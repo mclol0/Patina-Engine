@@ -1,0 +1,522 @@
+//! Stable string-keyed component & property schema registry (`editor-sdk-v1` / `EDITOR_DESIGN.md` `S1`).
+
+use std::collections::BTreeMap;
+
+use engine_core::{Entity, GlobalTransform, Transform, Visibility, World};
+use engine_ecs::Name;
+use serde_json::{Value, json};
+use thiserror::Error;
+
+/// Errors raised by `ComponentRegistry`, `SceneDocument`, `UndoStack`, or `PreviewSession`.
+#[derive(Debug, Error)]
+pub enum SceneSdkError {
+    /// Unregistered component stable ID.
+    #[error("Unknown component `{0}`")]
+    UnknownComponent(String),
+    /// Unknown property name on a registered component.
+    #[error("Unknown property `{field}` on component `{component}`")]
+    UnknownField {
+        /// Component stable ID.
+        component: String,
+        /// Property name.
+        field: String,
+    },
+    /// Property value violated its `FieldSpec` type, range, or enum constraint.
+    #[error("Invalid value for `{component}.{field}`: {reason}")]
+    ValidationFailed {
+        /// Component stable ID.
+        component: String,
+        /// Property name.
+        field: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Referenced `SceneEntityId` does not exist in `SceneDocument`.
+    #[error("Scene entity {0} does not exist")]
+    UnknownEntity(u64),
+    /// Referenced prefab ID does not exist in `PrefabRegistry`.
+    #[error("Prefab `{0}` is not registered")]
+    UnknownPrefab(String),
+    /// Referenced tile layer name does not exist in `SceneDocument`.
+    #[error("Tile layer `{0}` does not exist")]
+    UnknownLayer(String),
+    /// Unsupported future `schema_version` in `*.scene.json`.
+    #[error("Unsupported scene schema_version {found} (max supported: {max_supported})")]
+    UnsupportedSchemaVersion {
+        /// Version found in file.
+        found: u32,
+        /// Highest version supported by this build.
+        max_supported: u32,
+    },
+    /// JSON serialization/deserialization error.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Filesystem I/O error.
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
+/// Widget & validation kind for an editable property in the Inspector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FieldKind {
+    /// Floating-point number with optional inclusive `[min, max]` bounds.
+    Float {
+        /// Minimum allowed value.
+        min: Option<f64>,
+        /// Maximum allowed value.
+        max: Option<f64>,
+    },
+    /// Signed integer with optional inclusive `[min, max]` bounds.
+    Int {
+        /// Minimum allowed value.
+        min: Option<i64>,
+        /// Maximum allowed value.
+        max: Option<i64>,
+    },
+    /// Checkbox boolean.
+    Bool,
+    /// `[x, y]` float vector.
+    Vec2,
+    /// `[x, y]` integer grid vector.
+    IVec2,
+    /// `[r, g, b, a]` normalized colour picker.
+    Color,
+    /// Single-line string field.
+    String,
+    /// Multi-line text box (dialogue / notes).
+    Text,
+    /// Dropdown restricted to a static list of variant names.
+    Enum(&'static [&'static str]),
+    /// Asset picker filtered by asset category (`"image"`, `"audio"`, `"prefab"`, `"tilemap"`).
+    Asset {
+        /// Expected asset family slug.
+        kind: &'static str,
+    },
+}
+
+/// Inspector and validation metadata for one component field.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldSpec {
+    /// JSON key name on the serialized component object.
+    pub name: &'static str,
+    /// Friendly label shown in the Inspector.
+    pub label: &'static str,
+    /// Hover tooltip explaining what the property controls.
+    pub tooltip: &'static str,
+    /// Grouping section inside the Inspector (`"Transform"`, `"Movement"`, etc.).
+    pub category: &'static str,
+    /// Returns the default JSON value for "Reset to default".
+    pub default_value: fn() -> Value,
+    /// Optional UI drag/arrow increment step.
+    pub step: Option<f64>,
+    /// Hide from Simple Mode Inspector while keeping serialized compatibility.
+    pub hidden: bool,
+    /// Type and constraint specification.
+    pub kind: FieldKind,
+}
+
+impl FieldSpec {
+    /// Validates `val` against this `FieldSpec`'s type, range, and enum constraints.
+    pub fn validate(&self, component_id: &str, val: &Value) -> Result<(), SceneSdkError> {
+        let fail = |reason: String| {
+            Err(SceneSdkError::ValidationFailed {
+                component: component_id.to_owned(),
+                field: self.name.to_owned(),
+                reason,
+            })
+        };
+
+        match self.kind {
+            FieldKind::Float { min, max } => {
+                let Some(num) = val.as_f64() else {
+                    return fail("expected a number".into());
+                };
+                if !num.is_finite() {
+                    return fail("number must be finite".into());
+                }
+                if let Some(lo) = min
+                    && num < lo
+                {
+                    return fail(format!("value {num} is below minimum {lo}"));
+                }
+                if let Some(hi) = max
+                    && num > hi
+                {
+                    return fail(format!("value {num} exceeds maximum {hi}"));
+                }
+                Ok(())
+            }
+            FieldKind::Int { min, max } => {
+                let Some(num) = val.as_i64() else {
+                    return fail("expected an integer".into());
+                };
+                if let Some(lo) = min
+                    && num < lo
+                {
+                    return fail(format!("value {num} is below minimum {lo}"));
+                }
+                if let Some(hi) = max
+                    && num > hi
+                {
+                    return fail(format!("value {num} exceeds maximum {hi}"));
+                }
+                Ok(())
+            }
+            FieldKind::Bool => {
+                if val.is_boolean() {
+                    Ok(())
+                } else {
+                    fail("expected a boolean".into())
+                }
+            }
+            FieldKind::Vec2 => {
+                let Some(arr) = val.as_array() else {
+                    return fail("expected [x, y] float array".into());
+                };
+                if arr.len() == 2 && arr.iter().all(|v| v.as_f64().is_some()) {
+                    Ok(())
+                } else {
+                    fail("expected exactly 2 finite numbers [x, y]".into())
+                }
+            }
+            FieldKind::IVec2 => {
+                let Some(arr) = val.as_array() else {
+                    return fail("expected [x, y] integer array".into());
+                };
+                if arr.len() == 2 && arr.iter().all(|v| v.as_i64().is_some()) {
+                    Ok(())
+                } else {
+                    fail("expected exactly 2 integers [x, y]".into())
+                }
+            }
+            FieldKind::Color => {
+                let Some(arr) = val.as_array() else {
+                    return fail("expected [r, g, b, a] colour array".into());
+                };
+                if arr.len() == 4
+                    && arr
+                        .iter()
+                        .all(|v| v.as_f64().is_some_and(|c| (0.0..=1.0).contains(&c)))
+                {
+                    Ok(())
+                } else {
+                    fail("expected 4 channels [r, g, b, a] in 0.0..=1.0".into())
+                }
+            }
+            FieldKind::String | FieldKind::Text | FieldKind::Asset { .. } => {
+                if val.is_string() {
+                    Ok(())
+                } else {
+                    fail("expected a string".into())
+                }
+            }
+            FieldKind::Enum(variants) => {
+                let Some(s) = val.as_str() else {
+                    return fail("expected an enum string".into());
+                };
+                if variants.contains(&s) {
+                    Ok(())
+                } else {
+                    fail(format!("unknown variant `{s}` (allowed: {variants:?})"))
+                }
+            }
+        }
+    }
+}
+
+/// Registration entry describing how a component serializes, validates, and attaches to `hecs::World`.
+#[derive(Clone, Copy)]
+pub struct ComponentDescriptor {
+    /// Permanent cross-process identifier (e.g. `"engine.transform"`). Never use `TypeId`.
+    pub stable_id: &'static str,
+    /// Friendly name shown in "Add Component" and Inspector headers.
+    pub display_name: &'static str,
+    /// Grouping category.
+    pub category: &'static str,
+    /// Ordered Inspector property specifications.
+    pub fields: &'static [FieldSpec],
+    /// Produces a complete default JSON object for this component.
+    pub default_json: fn() -> Value,
+    /// Reads the live component on `entity` in `world` into JSON, if attached.
+    pub serialize_entity: fn(&World, Entity) -> Option<Value>,
+    /// Attaches or updates the component on `entity` in `world` from a validated JSON object.
+    pub apply_to_entity: fn(&mut World, Entity, &Value) -> Result<(), String>,
+}
+
+impl ComponentDescriptor {
+    /// Looks up a `FieldSpec` by field name.
+    pub fn field(&self, field_name: &str) -> Option<&FieldSpec> {
+        self.fields.iter().find(|f| f.name == field_name)
+    }
+
+    /// Validates all properties in `obj` against `self.fields`.
+    pub fn validate_object(&self, obj: &Value) -> Result<(), SceneSdkError> {
+        let Some(map) = obj.as_object() else {
+            return Err(SceneSdkError::ValidationFailed {
+                component: self.stable_id.to_owned(),
+                field: "<root>".to_owned(),
+                reason: "component data must be a JSON object".into(),
+            });
+        };
+        for (k, v) in map {
+            let spec = self.field(k).ok_or_else(|| SceneSdkError::UnknownField {
+                component: self.stable_id.to_owned(),
+                field: k.clone(),
+            })?;
+            spec.validate(self.stable_id, v)?;
+        }
+        Ok(())
+    }
+}
+
+/// Registry of all engine and game components editable in the Inspector and serializable in `*.scene.json`.
+#[derive(Default, Clone)]
+pub struct ComponentRegistry {
+    entries: BTreeMap<&'static str, ComponentDescriptor>,
+}
+
+impl ComponentRegistry {
+    /// Creates an empty `ComponentRegistry`.
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a `ComponentRegistry` pre-populated with `engine.transform`, `engine.name`, and `engine.visibility`.
+    pub fn with_engine_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register(builtin_name_descriptor());
+        reg.register(builtin_transform_descriptor());
+        reg.register(builtin_visibility_descriptor());
+        reg
+    }
+
+    /// Registers a `ComponentDescriptor` under its `stable_id`.
+    pub fn register(&mut self, descriptor: ComponentDescriptor) -> &mut Self {
+        self.entries.insert(descriptor.stable_id, descriptor);
+        self
+    }
+
+    /// Looks up a descriptor by `stable_id`.
+    pub fn get(&self, stable_id: &str) -> Option<&ComponentDescriptor> {
+        self.entries.get(stable_id)
+    }
+
+    /// Iterates all registered descriptors in deterministic `stable_id` order.
+    pub fn iter(&self) -> impl Iterator<Item = &ComponentDescriptor> {
+        self.entries.values()
+    }
+
+    /// Validates a single property edit `(component_id, field_name, value)`.
+    pub fn validate_property(
+        &self,
+        component_id: &str,
+        field_name: &str,
+        value: &Value,
+    ) -> Result<(), SceneSdkError> {
+        let desc = self
+            .get(component_id)
+            .ok_or_else(|| SceneSdkError::UnknownComponent(component_id.to_owned()))?;
+        let field = desc
+            .field(field_name)
+            .ok_or_else(|| SceneSdkError::UnknownField {
+                component: component_id.to_owned(),
+                field: field_name.to_owned(),
+            })?;
+        field.validate(component_id, value)
+    }
+}
+
+// ---------------- Built-in Engine Component Descriptors ----------------
+
+fn default_empty_name() -> Value {
+    json!("Entity")
+}
+fn default_vec2_zero() -> Value {
+    json!([0.0, 0.0])
+}
+fn default_f32_zero() -> Value {
+    json!(0.0)
+}
+fn default_vec2_one() -> Value {
+    json!([1.0, 1.0])
+}
+fn default_true() -> Value {
+    json!(true)
+}
+
+static NAME_FIELDS: &[FieldSpec] = &[FieldSpec {
+    name: "value",
+    label: "Name",
+    tooltip: "Display label shown in the scene hierarchy and inspector.",
+    category: "Identity",
+    default_value: default_empty_name,
+    step: None,
+    hidden: false,
+    kind: FieldKind::String,
+}];
+
+fn builtin_name_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        stable_id: "engine.name",
+        display_name: "Name",
+        category: "Core",
+        fields: NAME_FIELDS,
+        default_json: || json!({ "value": "Entity" }),
+        serialize_entity: |world, entity| {
+            world
+                .get::<&Name>(entity)
+                .ok()
+                .map(|n| json!({ "value": n.0 }))
+        },
+        apply_to_entity: |world, entity, val| {
+            let s = val
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("Entity")
+                .to_owned();
+            let _ = world.insert_one(entity, Name(s));
+            Ok(())
+        },
+    }
+}
+
+static TRANSFORM_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "xy",
+        label: "Position (X, Y)",
+        tooltip: "2D world coordinates in pixels/units.",
+        category: "Transform",
+        default_value: default_vec2_zero,
+        step: Some(1.0),
+        hidden: false,
+        kind: FieldKind::Vec2,
+    },
+    FieldSpec {
+        name: "z",
+        label: "Depth / Z",
+        tooltip: "3D depth coordinate preserved from day one for 2.5D & Phase 2 3D.",
+        category: "Transform",
+        default_value: default_f32_zero,
+        step: Some(0.5),
+        hidden: false,
+        kind: FieldKind::Float {
+            min: Some(-10_000.0),
+            max: Some(10_000.0),
+        },
+    },
+    FieldSpec {
+        name: "rotation_deg",
+        label: "Rotation (°)",
+        tooltip: "Counter-clockwise Z rotation in degrees.",
+        category: "Transform",
+        default_value: default_f32_zero,
+        step: Some(1.0),
+        hidden: false,
+        kind: FieldKind::Float {
+            min: Some(-360.0),
+            max: Some(360.0),
+        },
+    },
+    FieldSpec {
+        name: "scale_xy",
+        label: "Scale (X, Y)",
+        tooltip: "Local 2D scale multiplier.",
+        category: "Transform",
+        default_value: default_vec2_one,
+        step: Some(0.25),
+        hidden: false,
+        kind: FieldKind::Vec2,
+    },
+];
+
+fn builtin_transform_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        stable_id: "engine.transform",
+        display_name: "Transform",
+        category: "Spatial",
+        fields: TRANSFORM_FIELDS,
+        default_json: || {
+            json!({
+                "xy": [0.0, 0.0],
+                "z": 0.0,
+                "rotation_deg": 0.0,
+                "scale_xy": [1.0, 1.0]
+            })
+        },
+        serialize_entity: |world, entity| {
+            let t = world.get::<&Transform>(entity).ok()?;
+            Some(json!({
+                "xy": [t.position.x, t.position.y],
+                "z": t.position.z,
+                "rotation_deg": t.rotation_2d().to_degrees(),
+                "scale_xy": [t.scale.x, t.scale.y],
+            }))
+        },
+        apply_to_entity: |world, entity, val| {
+            let xy = val
+                .get("xy")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    [
+                        a.first().and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0]);
+            let z = val.get("z").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let deg = val
+                .get("rotation_deg")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let scale = val
+                .get("scale_xy")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    [
+                        a.first().and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                        a.get(1).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                    ]
+                })
+                .unwrap_or([1.0, 1.0]);
+
+            let mut tf = Transform::from_xyz(xy[0], xy[1], z).with_rotation_2d(deg.to_radians());
+            tf.scale = glam::Vec3::new(scale[0], scale[1], 1.0);
+            let _ = world.insert(entity, (tf, GlobalTransform::from(tf)));
+            Ok(())
+        },
+    }
+}
+
+static VISIBILITY_FIELDS: &[FieldSpec] = &[FieldSpec {
+    name: "visible",
+    label: "Visible",
+    tooltip: "Whether this entity is rendered.",
+    category: "Rendering",
+    default_value: default_true,
+    step: None,
+    hidden: false,
+    kind: FieldKind::Bool,
+}];
+
+fn builtin_visibility_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        stable_id: "engine.visibility",
+        display_name: "Visibility",
+        category: "Rendering",
+        fields: VISIBILITY_FIELDS,
+        default_json: || json!({ "visible": true }),
+        serialize_entity: |world, entity| {
+            world
+                .get::<&Visibility>(entity)
+                .ok()
+                .map(|v| json!({ "visible": v.visible }))
+        },
+        apply_to_entity: |world, entity, val| {
+            let vis = val.get("visible").and_then(Value::as_bool).unwrap_or(true);
+            let _ = world.insert_one(entity, Visibility { visible: vis });
+            Ok(())
+        },
+    }
+}

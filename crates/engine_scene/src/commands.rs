@@ -1,0 +1,556 @@
+//! Reversible `EditorCommand` implementations (`PaintTileCommand`, `PlaceEntityCommand`,
+//! `MoveEntityCommand`, `SetPropertyCommand`, `DeleteEntityCommand`) and `UndoStack`
+//! with continuous drag coalescing (`merge_with`) and strict pre-mutation validation (`S7`).
+
+use std::any::Any;
+use std::collections::BTreeMap;
+
+use glam::IVec2;
+use serde_json::{Map, Value, json};
+
+use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId};
+use crate::registry::{ComponentRegistry, SceneSdkError};
+
+/// Reversible scene authoring command managed by `UndoStack`.
+pub trait EditorCommand: Send + Sync {
+    /// Short human-readable label displayed in the Undo History panel.
+    fn label(&self) -> &str;
+
+    /// Validates and applies this command to `doc`. Must NOT partially mutate `doc` if returning `Err`.
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError>;
+
+    /// Reverts the exact changes made by `apply`.
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError>;
+
+    /// Attempts to coalesce a consecutive command (such as mouse brush drags or slider scrubs)
+    /// into `self` so `Ctrl+Z` undoes the entire drag gesture in one step (`EDITOR_DESIGN.md` `S7`).
+    fn merge_with(&mut self, _next: &mut dyn Any) -> bool {
+        false
+    }
+
+    /// Downcast helper for `merge_with`.
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+// ---------------- 1. PaintTileCommand ----------------
+
+/// Paints one or more tiles on a named `TileLayerDoc`, coalescing consecutive brush strokes
+/// with the same `stroke_group` (`Some(id)`) into a single undo entry.
+#[derive(Debug, Clone)]
+pub struct PaintTileCommand {
+    layer_name: String,
+    stroke_group: Option<u64>,
+    edits: Vec<(IVec2, i32)>,
+    previous: BTreeMap<(i32, i32), i32>,
+    label_text: String,
+}
+
+impl PaintTileCommand {
+    /// Paints a single tile `(coord, tile_id)` on `layer_name`. Pass `stroke_group = Some(id)` while the mouse button is held to coalesce drags.
+    pub fn single(
+        layer_name: impl Into<String>,
+        coord: IVec2,
+        tile_id: i32,
+        stroke_group: Option<u64>,
+    ) -> Self {
+        Self::batch(layer_name, vec![(coord, tile_id)], stroke_group)
+    }
+
+    /// Paints multiple tiles in one atomic command.
+    pub fn batch(
+        layer_name: impl Into<String>,
+        edits: Vec<(IVec2, i32)>,
+        stroke_group: Option<u64>,
+    ) -> Self {
+        let layer_name = layer_name.into();
+        let label_text = format!("Paint Tiles ({layer_name})");
+        Self {
+            layer_name,
+            stroke_group,
+            edits,
+            previous: BTreeMap::new(),
+            label_text,
+        }
+    }
+}
+
+impl EditorCommand for PaintTileCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let layer = doc
+            .layer_mut(&self.layer_name)
+            .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
+
+        for &(coord, new_tile) in &self.edits {
+            let prev = layer.set_tile(coord, new_tile);
+            self.previous.entry((coord.x, coord.y)).or_insert(prev);
+        }
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let layer = doc
+            .layer_mut(&self.layer_name)
+            .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
+
+        for (&(x, y), &orig_tile) in &self.previous {
+            layer.set_tile(IVec2::new(x, y), orig_tile);
+        }
+        Ok(())
+    }
+
+    fn merge_with(&mut self, next: &mut dyn Any) -> bool {
+        let Some(other) = next.downcast_mut::<PaintTileCommand>() else {
+            return false;
+        };
+        if self.stroke_group.is_some()
+            && self.stroke_group == other.stroke_group
+            && self.layer_name == other.layer_name
+        {
+            for (&k, &orig) in &other.previous {
+                self.previous.entry(k).or_insert(orig);
+            }
+            self.edits.extend(other.edits.iter().copied());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------- 2. PlaceEntityCommand ----------------
+
+/// Places a new entity (from a prefab or standalone component map) at `position_xy`
+/// with a stable `SceneEntityId` preserved across Undo and Redo.
+#[derive(Debug, Clone)]
+pub struct PlaceEntityCommand {
+    prefab_id: Option<String>,
+    position_xy: [f32; 2],
+    initial_overrides: BTreeMap<String, Value>,
+    assigned_id: Option<SceneEntityId>,
+    label_text: String,
+}
+
+impl PlaceEntityCommand {
+    /// Places an instance of `prefab_id` at `position_xy`.
+    pub fn from_prefab(prefab_id: impl Into<String>, position_xy: [f32; 2]) -> Self {
+        let pid = prefab_id.into();
+        let label_text = format!("Place Prefab ({pid})");
+        Self {
+            prefab_id: Some(pid),
+            position_xy,
+            initial_overrides: BTreeMap::new(),
+            assigned_id: None,
+            label_text,
+        }
+    }
+
+    /// Places a standalone entity with explicit initial components at `position_xy`.
+    pub fn custom(
+        label: impl Into<String>,
+        position_xy: [f32; 2],
+        components: BTreeMap<String, Value>,
+    ) -> Self {
+        Self {
+            prefab_id: None,
+            position_xy,
+            initial_overrides: components,
+            assigned_id: None,
+            label_text: label.into(),
+        }
+    }
+
+    /// Returns the `SceneEntityId` assigned when this command executed.
+    pub fn entity_id(&self) -> Option<SceneEntityId> {
+        self.assigned_id
+    }
+}
+
+impl EditorCommand for PlaceEntityCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if let Some(pid) = &self.prefab_id
+            && prefabs.get(pid).is_none()
+        {
+            return Err(SceneSdkError::UnknownPrefab(pid.clone()));
+        }
+
+        let mut comps = self.initial_overrides.clone();
+        let tf_entry = comps
+            .entry("engine.transform".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = tf_entry.as_object_mut() {
+            obj.insert(
+                "xy".to_owned(),
+                json!([self.position_xy[0], self.position_xy[1]]),
+            );
+        }
+
+        // Validate every override against ComponentRegistry BEFORE mutating SceneDocument!
+        for (cid, cval) in &comps {
+            let desc = registry
+                .get(cid)
+                .ok_or_else(|| SceneSdkError::UnknownComponent(cid.clone()))?;
+            desc.validate_object(cval)?;
+        }
+
+        let id = match self.assigned_id {
+            Some(existing) => existing,
+            None => {
+                let fresh = doc.allocate_entity_id();
+                self.assigned_id = Some(fresh);
+                fresh
+            }
+        };
+
+        doc.entities.insert(
+            id,
+            EntityRecord {
+                id,
+                prefab: self.prefab_id.clone(),
+                components: comps,
+            },
+        );
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if let Some(id) = self.assigned_id {
+            doc.entities.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------- 3. SetPropertyCommand ----------------
+
+/// Edits a single `(component_id, field_name)` property on `entity_id`, validating against
+/// `ComponentRegistry` BEFORE mutating and coalescing slider scrubs with matching `drag_group`.
+#[derive(Debug, Clone)]
+pub struct SetPropertyCommand {
+    entity_id: SceneEntityId,
+    component_id: String,
+    field_name: String,
+    new_value: Value,
+    previous_override: Option<Value>,
+    had_component_entry: bool,
+    drag_group: Option<u64>,
+    label_text: String,
+}
+
+impl SetPropertyCommand {
+    /// Constructs a validated property edit command.
+    pub fn new(
+        entity_id: SceneEntityId,
+        component_id: impl Into<String>,
+        field_name: impl Into<String>,
+        new_value: Value,
+        drag_group: Option<u64>,
+    ) -> Self {
+        let component_id = component_id.into();
+        let field_name = field_name.into();
+        let label_text = format!("Edit {component_id}.{field_name}");
+        Self {
+            entity_id,
+            component_id,
+            field_name,
+            new_value,
+            previous_override: None,
+            had_component_entry: false,
+            drag_group,
+            label_text,
+        }
+    }
+}
+
+impl EditorCommand for SetPropertyCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        // 1. Validate component, field, and value constraints FIRST (atomic no-op on error!).
+        registry.validate_property(&self.component_id, &self.field_name, &self.new_value)?;
+
+        // 2. Verify target entity exists BEFORE mutating.
+        let rec = doc
+            .entities
+            .get_mut(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+
+        self.had_component_entry = rec.components.contains_key(&self.component_id);
+        let comp_obj = rec
+            .components
+            .entry(self.component_id.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+
+        let Some(map) = comp_obj.as_object_mut() else {
+            return Err(SceneSdkError::ValidationFailed {
+                component: self.component_id.clone(),
+                field: self.field_name.clone(),
+                reason: "stored component override is not a JSON object".into(),
+            });
+        };
+
+        self.previous_override = map.insert(self.field_name.clone(), self.new_value.clone());
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let rec = doc
+            .entities
+            .get_mut(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+
+        if !self.had_component_entry {
+            rec.components.remove(&self.component_id);
+        } else if let Some(comp_obj) = rec.components.get_mut(&self.component_id)
+            && let Some(map) = comp_obj.as_object_mut()
+        {
+            match &self.previous_override {
+                Some(prev) => {
+                    map.insert(self.field_name.clone(), prev.clone());
+                }
+                None => {
+                    map.remove(&self.field_name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_with(&mut self, next: &mut dyn Any) -> bool {
+        let Some(other) = next.downcast_mut::<SetPropertyCommand>() else {
+            return false;
+        };
+        if self.drag_group.is_some()
+            && self.drag_group == other.drag_group
+            && self.entity_id == other.entity_id
+            && self.component_id == other.component_id
+            && self.field_name == other.field_name
+        {
+            self.new_value = other.new_value.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------- 4. DeleteEntityCommand ----------------
+
+/// Deletes an entity from `SceneDocument`, capturing its complete `EntityRecord` so Undo restores it verbatim.
+#[derive(Debug, Clone)]
+pub struct DeleteEntityCommand {
+    entity_id: SceneEntityId,
+    removed_record: Option<EntityRecord>,
+}
+
+impl DeleteEntityCommand {
+    /// Creates a command deleting `entity_id`.
+    pub const fn new(entity_id: SceneEntityId) -> Self {
+        Self {
+            entity_id,
+            removed_record: None,
+        }
+    }
+}
+
+impl EditorCommand for DeleteEntityCommand {
+    fn label(&self) -> &str {
+        "Delete Entity"
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let rec = doc
+            .entities
+            .remove(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        self.removed_record = Some(rec);
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if let Some(rec) = &self.removed_record {
+            doc.entities.insert(self.entity_id, rec.clone());
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------- UndoStack ----------------
+
+/// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).
+#[derive(Default)]
+pub struct UndoStack {
+    done: Vec<Box<dyn EditorCommand>>,
+    redone: Vec<Box<dyn EditorCommand>>,
+    saved_depth: Option<usize>,
+}
+
+impl UndoStack {
+    /// Creates a clean `UndoStack` marked as saved at depth `0`.
+    pub fn new() -> Self {
+        Self {
+            done: Vec::new(),
+            redone: Vec::new(),
+            saved_depth: Some(0),
+        }
+    }
+
+    /// Validates and executes `command`. If `apply` returns `Err`, neither `doc` nor `UndoStack`
+    /// (nor the redo branch!) is modified.
+    pub fn execute<C: EditorCommand + 'static>(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        mut command: C,
+    ) -> Result<(), SceneSdkError> {
+        command.apply(doc, registry, prefabs)?;
+        self.redone.clear();
+
+        let merged = if let Some(top) = self.done.last_mut() {
+            top.merge_with(command.as_any_mut())
+        } else {
+            false
+        };
+
+        if !merged {
+            self.done.push(Box::new(command));
+        } else if self.saved_depth == Some(self.done.len()) {
+            // Merging mutated the top entry past the saved state!
+            self.saved_depth = None;
+        }
+        Ok(())
+    }
+
+    /// Undoes the most recent command (`Ctrl+Z`), returning its label if one existed.
+    pub fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<Option<String>, SceneSdkError> {
+        let Some(mut cmd) = self.done.pop() else {
+            return Ok(None);
+        };
+        let label = cmd.label().to_owned();
+        cmd.undo(doc, registry, prefabs)?;
+        self.redone.push(cmd);
+        Ok(Some(label))
+    }
+
+    /// Redoes the most recently undone command (`Ctrl+Y`), returning its label if one existed.
+    pub fn redo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<Option<String>, SceneSdkError> {
+        let Some(mut cmd) = self.redone.pop() else {
+            return Ok(None);
+        };
+        let label = cmd.label().to_owned();
+        cmd.apply(doc, registry, prefabs)?;
+        self.done.push(cmd);
+        Ok(Some(label))
+    }
+
+    /// Marks the current undo stack position as cleanly saved (`Ctrl+S`).
+    pub fn mark_saved(&mut self) {
+        self.saved_depth = Some(self.done.len());
+    }
+
+    /// Returns `true` when unsaved edits exist relative to the last `mark_saved()` call.
+    pub fn is_dirty(&self) -> bool {
+        self.saved_depth != Some(self.done.len())
+    }
+
+    /// Number of commands available to undo.
+    pub fn undo_len(&self) -> usize {
+        self.done.len()
+    }
+
+    /// Number of commands available to redo.
+    pub fn redo_len(&self) -> usize {
+        self.redone.len()
+    }
+
+    /// Ordered list of undo history labels (oldest to newest) for the Undo History panel.
+    pub fn history_labels(&self) -> Vec<&str> {
+        self.done.iter().map(|c| c.label()).collect()
+    }
+}

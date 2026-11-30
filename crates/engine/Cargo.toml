@@ -10,10 +10,11 @@ description = "Modular Rust 2D/2.5D (and future 3D) game engine targeting web (w
 workspace = true
 
 [features]
-default = ["platform", "assets", "input", "render", "sprites", "tilemap", "text", "ui", "audio"]
+default = ["platform", "assets", "input", "scene", "render", "sprites", "tilemap", "text", "ui", "audio"]
 platform = ["dep:engine_platform"]
 assets = ["dep:engine_assets"]
 input = ["dep:engine_input", "platform"]
+scene = ["dep:engine_scene"]
 render = ["dep:engine_render", "platform", "assets"]
 sprites = ["dep:engine_sprite", "render"]
 tilemap = ["dep:engine_tilemap", "render"]
@@ -37,6 +38,7 @@ engine_text = { workspace = true, optional = true }
 engine_ui = { workspace = true, optional = true }
 engine_audio = { workspace = true, optional = true }
 engine_net = { workspace = true, optional = true }
+engine_scene = { workspace = true, optional = true }
 engine_debug = { workspace = true, optional = true }
 engine_steam = { workspace = true, optional = true }
 glam.workspace = true
@@ -45,6 +47,7 @@ log.workspace = true
 [dev-dependencies]
 wgpu.workspace = true
 pollster.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen.workspace = true

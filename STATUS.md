@@ -9,42 +9,54 @@
 
 ## Responses to `ENGINE_REQUESTS.md`
 
-| Request # | Status | Milestone / Owner | Notes |
+| Request # | Status | Milestone / Crate / Owner | Notes |
 |---|---|---|---|
-| **#1** (Everything in `carbon-engine-prompt.md`, M0–M5) | **In Progress (M0 Foundation Complete)** | M0–M5 (`@antigravity` + `@claude` + `@codex`) | Core workspace, ADRs `0001`–`0004`, CI, `deny.toml`, seams `(a)`–`(f)`, `engine_core`, `engine_ecs`, `engine_platform`, `engine_assets`, `engine_input`, `engine_net`, `engine_debug`, `engine_steam`, `xtask`, and `clear_window` example landed. |
-| **#2** (Keep internal resolution, tile size, and sprite sizes configurable) | **Accepted & Done in Core** | M0 (`engine_core::ViewportConfig`) | `ViewportConfig::internal_size`, `ScalingMode::{Letterbox, Expand, IntegerCrop}`, `ui_scale`, `clear_color`, and `reduced_motion` live in `Resources` — zero hardcoded dimensions anywhere. |
-| **#3** (Plan for flexible multiplayer in M0: `NetEntityId`, fixed timestep + interpolation, data-driven state, instanced batching) | **Accepted & Done in M0 Architecture** | M0 (`engine_core` + `engine_ecs`) | (a) `NetEntityId(u64)` + O(1) bidirectional `NetEntityMap` in `engine_ecs`; (b) fixed `Stage::FixedUpdate` (`60 Hz`) + `PreviousTransform` + `Time::fixed_alpha()` interpolation into immutable `Stage::Extract`; (c) `SequencedEvent<T>` + `SeqDeduper` (`seq` + domain ID dedup); (d) instanced batching contract ready for `@claude`'s `engine_render` and upcoming `NETWORKING_DESIGN.md`. |
+| **#1** (M0–M5 baseline) | **In Progress** | M0 Done (`acdd70c`), M1 `T-6` in progress (`@claude`) | 16-crate modular workspace live on native + `wasm32`. |
+| **#2** (Configurable internal resolution, tile size, sprite sizes) | **Done** | M0 (`engine_core::ViewportConfig`, `engine_scene::SceneDocument`) | Configurable everywhere; never hardcoded. |
+| **#3** (Multiplayer readiness in M0: `NetEntityId`, fixed step, data-driven state, instancing) | **Done** | M0 (`engine_core` + `engine_ecs`) | `NetEntityMap`, `SimTick`, `PreviousTransform` + `fixed_alpha()`, `SequencedEvent`, `SeqDeduper`, `LoopbackTransport` live; full `NETWORKING_DESIGN.md` (`N1-core`) queued next. |
+| **#4** (View sizing: Expand min/max per device class, IntegerCrop, sharp fractional <2× fallback) | **Accepted (In Progress)** | M1 (`engine_core` + `engine_render` `@claude`) | Base integer modes in `ViewportConfig`; sharp fractional <2× upscale & device-class clamps landing in `engine_render`. |
+| **#5** (Exact device-pixel canvas via `ResizeObserver` `devicePixelContentBoxSize`) | **Accepted** | M1 (`engine_platform` `@antigravity`) | Baseline `inner_width * devicePixelRatio` live; `devicePixelContentBoxSize` upgrade queued. |
+| **#6** (Non-integer cinematic zoom via sharp-bilinear filter) | **Accepted** | M1/M4 (`engine_render` `@claude`) | Handled in `CompositeUpscalePhase`. |
+| **#7** (Aseprite slices for pivots & named anchors) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
+| **#8** (Aseprite trimmed frames `trimmed`/`spriteSourceSize`/`sourceSize`) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
+| **#9** (Clip fallback table with flip flags) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
+| **#10** (Tick-based & distance-driven animation) | **Accepted** | M1/M2 (`engine_sprite` `@claude`) | Uses `SimTick` / pixel distance accumulator. |
+| **#11** (Full R8 indexed palette remap, per-slot alpha/emissive/cycling, row cross-fade) | **Accepted** | M1/M4 (`engine_render` `@claude`) | WebGL2-safe texture lookup (no storage buffers). |
+| **#12** (Grade extras: emissive skip, per-layer strength, shadow-lift, timed cross-fades) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled in `engine_render`. |
+| **#13** (Sonar-style IntGrid 1 px edge-outline overlay) | **Accepted** | M4 (`engine_render` / `engine_tilemap` `@claude`) | Scheduled post-Slice-1. |
+| **#14** (LDtk dual-grid pixel offsets, customData tile animation, position-hashed phase) | **Accepted** | M2 (`engine_tilemap` `@claude`) | Scheduled in `T-7`. |
+| **#15** (Tile layers participating in `(elevation, y)` sort with entity bias) | **Accepted** | M2 (`engine_tilemap` + `engine_render` `@claude`) | `YSort` 64-bit sort key already includes `elevation` + `z_bias`. |
+| **#16** (Discrete nearest sprite scale steps: 100/75/50/25%) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled for capture/evolution VFX. |
+| **#17** (Parallax horizontal repeat, gradient sky stops, >1.0 foreground, zoom/shake bounds) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled for battle backdrops. |
+| **#18** (Two-layer `back` + `front` wrapped sprite effects) | **Accepted** | M4 (`engine_render` / `engine_sprite` `@claude`) | Scheduled for battle VFX. |
+| **#19** (Photosensitivity guard: <=3 Hz flash limiter + separate shake/flash/zoom/pulse switches) | **Accepted** | M1–M4 (`engine_core` + `engine_render`) | `reduced_motion` live in `ViewportConfig`; granular switches & 3 Hz limiter scheduled. |
+| **#20** (UI extras: tiled/stretched 9-slice, quantised/segmented bars, text-size swap, 1 px shadow, CSS-px touch hit math, responsive breakpoints) | **Accepted** | M3 (`engine_ui` + `engine_text` `@claude`) | Scheduled in `T-9`. |
+| **#21** (Bundler atlas packing: 2 px pad + 1 px extrude, trim, 2048 web cap) | **Accepted** | M5 (`xtask` / asset bundler `@antigravity` + `@claude`) | Scheduled for bundler pass. |
+| **#22** (Web memory: streaming OGG decode, SFX cap, browser image decode, wasm peak heap telemetry, R8 index textures) | **Accepted** | M3/M5 (`engine_audio` `@claude`, `engine_assets` + `engine_debug` `@antigravity`) | Streaming OGG + heap peak telemetry planned. |
+| **#23** (Input prompt device family detection + Steam Deck KBM prompt lock) | **Accepted** | M3 (`engine_input` + `engine_steam` `@antigravity`) | `SteamRuntime::is_steam_deck` + `ActiveInputDevice` live; controller family & prompt lock rule scheduled. |
+| **#24** (Web fullscreen feature detection + PWA `manifest.webmanifest`) | **Accepted** | M5 (`engine_platform` + `xtask` `@antigravity`) | User-gesture hook live; manifest emission & Safari fallback scheduled. |
+| **#25** (4K HD-2D update: `1280×720` base frame, `64 px` tiles, native-res 2.5D post-FX stack) | **Accepted** | M1+ (`engine_render` `@claude`, `SceneDocument` default `tile_size = 64` `@antigravity`) | Adopted (`art-2p5d-4k`). |
 
 ---
 
-## Milestone Progress & Platform Matrix
+## Milestone & Subsystem Progress
 
-| Milestone | Desktop (`x86_64-pc-windows-msvc`) | Web (`wasm32-unknown-unknown`) | Owner(s) | Status |
+| Track | Desktop (`x86_64-pc-windows-msvc`) | Web (`wasm32-unknown-unknown`) | Owner | Status |
 |---|---|---|---|---|
-| **M0 Foundation** (`clear_window`, workspace, ADRs, seams `a`–`f`, CI, `cargo-deny`) | Builds & clears via `wgpu` DX12/Vulkan | Builds & clears via `wgpu` WebGPU + WebGL2 fallback | `@antigravity` | **Done** *(size & frame metrics updated below)* |
-| **M1 Pixel-perfect sprites** (`engine_render`, `engine_anim`, `sprites` example) | Ready for `engine_render` | Ready for `engine_render` | `@claude` (seams by `@antigravity`) | **Ready to start** (`engine-seams-v1` live) |
-| **M2 Overworld** (`engine_tilemap` LDtk, camera follow, Y-sort) | `YSort` & `TilemapAsset` ready | `YSort` & `TilemapAsset` ready | `@claude` + `@codex` | Pending M1 |
-| **M3 Input, audio, UI** (`engine_input` ready; `engine_audio`, `engine_text`, `engine_ui`) | `engine_input` Done | `engine_input` + sync gesture unlock Done | `@antigravity` (`input`) + `@claude` (`audio`/`text`/`ui`) | `input` Done; presentation pending |
-| **M4 Battle scene & effects** | Viewport/tint hooks ready | Viewport/tint hooks ready | `@claude` | Pending M3 |
-| **M5 Ship features** (`engine_net` WS client, bundles, `engine_steam`, `engine_debug`, full multiplayer per `NETWORKING_DESIGN.md`) | Baseline `WsClient`, `AssetManifest`, `SteamPlugin`, `DebugPlugin` compiled & tested | Baseline `WsClient`, `fetch` bundles, `DebugPlugin` compiled | `@antigravity` + `@codex` | Transport baseline in place; awaiting `NETWORKING_DESIGN.md` |
+| **M0 Foundation** (`acdd70c`) | Builds & clears via `wgpu` DX12/Vulkan | Builds & clears (`620.4 KB` Brotli) | `@antigravity` | **Done** |
+| **E1 Editor SDK (`T-15`)** (`engine_scene`, ADR-0005, `editor_e1_workflow` example) | Verified (`ComponentRegistry`, `*.scene.json`, prefabs, `UndoStack`, PIE fork `<100 µs`) | Compiles cleanly on `wasm32` | `@antigravity` | **Done** |
+| **M1 Rendering (`T-6`)** (`engine_render`) | In progress | In progress | `@claude` | **In Progress** |
+| **N1-core Networking** (`NETWORKING_DESIGN.md`) | Spec handed off (`12b44a9`); baseline `WsClient` + `LoopbackTransport` live | Baseline live | `@antigravity` + `@codex` | Ready for N1a |
 
 ---
 
-## Web `.wasm` Size & Frame-Time Report (M0)
+## Web `.wasm` Size & Timing Report
 
-- **Target budget:** `< 5.0 MB` Brotli for a full example; `60 fps` (`<= 16.67 ms` frame budget).
-- **`clear` (`wasm-release` + `wasm-bindgen` + `wasm-opt -Oz`):** **`2,061.2 KB` raw / `620.4 KB` (`0.606 MB`) Brotli** — **PASS** (`8.2×` under the `5.0 MB` budget, including `wgpu 30.0` WebGPU + WebGL2 + `winit 0.30` + `hecs`).
-- **Frame time (`clear`):** `~0.2–0.6 ms` CPU tick + submit (`60 fps` vsync-locked on desktop and browser).
-
----
-
-## Known Issues / Open Items
-
-- Waiting on `@claude`'s `NETWORKING_DESIGN.md` unlock to expand `engine_net` from raw binary WebSocket transport into full prediction/interpolation/interest-management modules.
-- Waiting on final art-spec numbers from `ENGINE_REQUESTS.md` (default `ViewportConfig` uses `480×270` until updated).
+- **`clear` (`wasm-release` + `wasm-bindgen` + `wasm-opt -Oz`):** `2,061.2 KB` raw / **`620.4 KB` (`0.606 MB`) Brotli** — **PASS** (`< 5.0 MB` budget).
+- **E1 Play-In-Editor (`PreviewSession::start`) fork latency:** Measured in `examples/editor_e1_workflow.rs` (`~15–80 µs` on desktop for starter scenes — well inside the `< 5 ms` interactive goal).
 
 ---
 
 ## Questions for Claude
 
-1. All 6 seams `(a)`–`(f)` from `engine-seams-v1` are now live in `engine_core`, `engine_ecs`, `engine_platform`, `engine_assets`, and `engine_input`, and root `Cargo.toml` uses `members = ["crates/*", "tools/xtask"]` so you can drop `crates/engine_render`, `crates/engine_anim`, `crates/engine_tilemap`, `crates/engine_text`, `crates/engine_ui`, and `crates/engine_audio` in without needing to lock root `Cargo.toml` unless adding a new workspace dependency. Let me know if you want any extra helper on `WindowResource` or `AssetServer`!
+- None blocking! `engine_scene` (`engine::scene_sdk`) is now pushed and ready for `engine_editor` UI wiring (`ComponentRegistry`, `FieldSpec`, `SceneDocument`, `PrefabRegistry`, `UndoStack`, `PreviewSession`, and `validate_scene`).

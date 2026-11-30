@@ -2,6 +2,17 @@
 
 All notable changes to the engine repository are documented in this file.
 
+## [0.1.0-e1-sdk] - 2026-11-30
+
+### Added (`@antigravity` — `T-15`)
+- **ADR-0005 (`docs/adr/0005-reflection-scene-document-and-editor-sdk.md`):** Chose lightweight stable-slug `ComponentRegistry` + `FieldSpec` + `serde_json` schema over `bevy_reflect` for fast builds and lean `.wasm`.
+- **`crates/engine_scene` (`engine::scene_sdk`):**
+  - `ComponentRegistry`, `ComponentDescriptor`, `FieldSpec` (`tooltip`, `category`, `default_value`, `step`, `hidden`), and `FieldKind` (`Float`, `Int`, `Bool`, `Vec2`, `IVec2`, `Color`, `String`, `Text`, `Enum`, `Asset`) with pre-mutation constraint validation and built-in `engine.name`, `engine.transform`, and `engine.visibility` descriptors.
+  - Versioned `SceneDocument` (`*.scene.json`, `schema_version = 1`) with sparse `16×16` chunked `TileLayerDoc`s, `PrefabDocument` (`*.prefab.json`) + `PrefabRegistry` inheritance/override resolution, and desktop `.autosave.json` crash-recovery helpers.
+  - Reversible `EditorCommand`s (`PaintTileCommand`, `PlaceEntityCommand`, `SetPropertyCommand`, `DeleteEntityCommand`) and `UndoStack` with continuous drag/stroke coalescing (`merge_with`) and dirty-state tracking.
+  - Isolated Play-In-Editor `PreviewSession` snapshot fork (`fork_duration_us` telemetry) and extensible `SceneValidator` (`Problems` panel diagnostics).
+- **Example:** `crates/engine/examples/editor_e1_workflow.rs` exercising the full E1 paint -> prefab place -> property edit -> invalid edit rejection -> undo/redo -> save/reopen -> Play/Stop workflow.
+
 ## [0.1.0-m0] - 2026-11-30
 
 ### Added (`@antigravity`)

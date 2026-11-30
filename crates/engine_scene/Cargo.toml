@@ -1,0 +1,19 @@
+[package]
+name = "engine_scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, component property registry, undo/redo command stack, validation, and PIE preview fork."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_ecs.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+web-time.workspace = true

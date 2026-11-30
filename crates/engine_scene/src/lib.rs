@@ -1,0 +1,228 @@
+#![forbid(unsafe_code)]
+//! E1 Public Scene & Editor SDK (`editor-sdk-v1` / `EDITOR_DESIGN.md`):
+//! - `ComponentRegistry`, `ComponentDescriptor`, `FieldSpec`, and `FieldKind` (`S1`)
+//! - Versioned `SceneDocument` (`*.scene.json`) and `PrefabDocument` (`*.prefab.json`) (`S2`, `S3`)
+//! - Reversible `EditorCommand`s and `UndoStack` with drag coalescing (`merge_with`) (`S7`)
+//! - Isolated Play-In-Editor `PreviewSession` snapshot fork (`S4`) and `SceneValidator` (`S9`).
+
+pub mod commands;
+pub mod document;
+pub mod preview;
+pub mod registry;
+
+pub use commands::{
+    DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,
+    UndoStack,
+};
+pub use document::{
+    EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,
+    SceneDocument, SceneEntityId, TILE_CHUNK_SIDE, TileLayerDoc,
+};
+pub use preview::{
+    BuiltInSceneValidator, PreviewSession, ProblemSeverity, SceneValidator, ValidationProblem,
+    validate_scene,
+};
+pub use registry::{ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, SceneSdkError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::{Entity, Transform, World};
+    use glam::IVec2;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct SampleNpc {
+        display_name: String,
+        walk_speed: f32,
+        patrol_mode: String,
+    }
+
+    fn default_npc_name() -> Value {
+        json!("Villager")
+    }
+    fn default_walk_speed() -> Value {
+        json!(2.0)
+    }
+    fn default_patrol() -> Value {
+        json!("idle")
+    }
+
+    static NPC_FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "display_name",
+            label: "NPC Name",
+            tooltip: "Name shown above dialogue box.",
+            category: "Character",
+            default_value: default_npc_name,
+            step: None,
+            hidden: false,
+            kind: FieldKind::String,
+        },
+        FieldSpec {
+            name: "walk_speed",
+            label: "Walk Speed",
+            tooltip: "Tiles per second in overworld.",
+            category: "Movement",
+            default_value: default_walk_speed,
+            step: Some(0.25),
+            hidden: false,
+            kind: FieldKind::Float {
+                min: Some(0.0),
+                max: Some(12.0),
+            },
+        },
+        FieldSpec {
+            name: "patrol_mode",
+            label: "Patrol Mode",
+            tooltip: "AI behaviour pattern.",
+            category: "Movement",
+            default_value: default_patrol,
+            step: None,
+            hidden: false,
+            kind: FieldKind::Enum(&["idle", "loop", "ping_pong"]),
+        },
+    ];
+
+    fn sample_npc_descriptor() -> ComponentDescriptor {
+        ComponentDescriptor {
+            stable_id: "sample.npc",
+            display_name: "Sample NPC",
+            category: "Gameplay",
+            fields: NPC_FIELDS,
+            default_json: || {
+                json!({
+                    "display_name": "Villager",
+                    "walk_speed": 2.0,
+                    "patrol_mode": "idle"
+                })
+            },
+            serialize_entity: |world: &World, entity: Entity| {
+                let npc = world.get::<&SampleNpc>(entity).ok()?;
+                serde_json::to_value(&*npc).ok()
+            },
+            apply_to_entity: |world: &mut World, entity: Entity, val: &Value| {
+                let npc: SampleNpc =
+                    serde_json::from_value(val.clone()).map_err(|e| e.to_string())?;
+                let _ = world.insert_one(entity, npc);
+                Ok(())
+            },
+        }
+    }
+
+    #[test]
+    fn e1_full_workflow_paint_place_edit_failed_edit_undo_redo_save_and_pie() {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(sample_npc_descriptor());
+
+        let mut prefabs = PrefabRegistry::new();
+        prefabs.register(
+            PrefabDocument::new("npc.villager", "Town Villager", "Characters")
+                .with_component("engine.transform", json!({ "xy": [0.0, 0.0], "z": 0.0 }))
+                .with_component(
+                    "sample.npc",
+                    json!({
+                        "display_name": "Villager",
+                        "walk_speed": 2.0,
+                        "patrol_mode": "idle"
+                    }),
+                ),
+        );
+
+        let mut doc = SceneDocument::new_template("Willowstep Sample", 64);
+        let mut undo = UndoStack::new();
+        assert!(!undo.is_dirty());
+
+        // 1. Paint 5 tiles in a single stroke_group=1 -> coalesces into ONE undo entry!
+        for x in 0..5 {
+            undo.execute(
+                &mut doc,
+                &registry,
+                &prefabs,
+                PaintTileCommand::single("Ground", IVec2::new(x, 0), 7, Some(1)),
+            )
+            .unwrap();
+        }
+        assert_eq!(doc.layer("Ground").unwrap().painted_tile_count(), 5);
+        assert_eq!(undo.undo_len(), 1);
+        assert!(undo.is_dirty());
+
+        // 2. Place an NPC from prefab -> stable SceneEntityId(1)
+        let mut place = PlaceEntityCommand::from_prefab("npc.villager", [128.0, 64.0]);
+        place.apply(&mut doc, &registry, &prefabs).unwrap();
+        let npc_id = place.entity_id().unwrap();
+        place.undo(&mut doc, &registry, &prefabs).unwrap();
+        undo.execute(&mut doc, &registry, &prefabs, place).unwrap();
+        assert_eq!(npc_id, SceneEntityId(1));
+
+        // 3. Edit NPC name and walk_speed
+        undo.execute(
+            &mut doc,
+            &registry,
+            &prefabs,
+            SetPropertyCommand::new(npc_id, "sample.npc", "display_name", json!("Bram"), None),
+        )
+        .unwrap();
+        undo.execute(
+            &mut doc,
+            &registry,
+            &prefabs,
+            SetPropertyCommand::new(npc_id, "sample.npc", "walk_speed", json!(4.5), None),
+        )
+        .unwrap();
+
+        // 4. Attempt a FAILED edit (negative walk_speed violates min: 0.0) -> rejected cleanly!
+        let snapshot_before_bad_edit = doc.clone();
+        let undo_len_before = undo.undo_len();
+        let bad_res = undo.execute(
+            &mut doc,
+            &registry,
+            &prefabs,
+            SetPropertyCommand::new(npc_id, "sample.npc", "walk_speed", json!(-3.0), None),
+        );
+        assert!(bad_res.is_err());
+        assert_eq!(doc, snapshot_before_bad_edit);
+        assert_eq!(undo.undo_len(), undo_len_before);
+
+        // 5. Undo one step (reverts walk_speed 4.5 back to prefab's 2.0) and Redo it back to 4.5!
+        undo.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(
+            doc.get_effective_property(npc_id, "sample.npc", "walk_speed", &registry, &prefabs)
+                .unwrap(),
+            Some(json!(2.0))
+        );
+        undo.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(
+            doc.get_effective_property(npc_id, "sample.npc", "walk_speed", &registry, &prefabs)
+                .unwrap(),
+            Some(json!(4.5))
+        );
+
+        // 6. Validate scene (0 problems), Save to JSON, mark saved, and Reopen!
+        assert!(validate_scene(&doc, &registry, &prefabs, &[]).is_empty());
+        let saved_json = doc.to_json_pretty().unwrap();
+        assert!(saved_json.contains("\"sample.npc\""));
+        undo.mark_saved();
+        assert!(!undo.is_dirty());
+
+        let reopened = SceneDocument::from_json(&saved_json).unwrap();
+        assert_eq!(reopened, doc);
+
+        // 7. Play-In-Editor (PIE): fork isolated PreviewSession, mutate runtime Transform & NPC, Stop -> authoring doc unchanged!
+        let preview = PreviewSession::start(&reopened, &registry, &prefabs).unwrap();
+        let live_entity = preview.map.scene_to_ecs[&npc_id];
+        {
+            let mut tf = preview.world().get::<&mut Transform>(live_entity).unwrap();
+            tf.position.x = 999.0;
+        }
+        preview.stop();
+
+        assert_eq!(
+            reopened
+                .get_effective_property(npc_id, "engine.transform", "xy", &registry, &prefabs)
+                .unwrap(),
+            Some(json!([128.0, 64.0]))
+        );
+    }
+}

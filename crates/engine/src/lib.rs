@@ -41,6 +41,9 @@ pub use engine_audio as audio;
 #[cfg(feature = "net")]
 pub use engine_net as net;
 
+#[cfg(feature = "scene")]
+pub use engine_scene as scene_sdk;
+
 #[cfg(feature = "debug")]
 pub use engine_debug as debug;
 
@@ -59,9 +62,9 @@ pub mod prelude {
 
     #[cfg(feature = "platform")]
     pub use crate::platform::{
-        FirstUserGestureEvent, PlatformPlugin, ScreenOrientationState, UserGestureUnlock,
-        WindowConfig, WindowLifecycleEvent, WindowMode, WindowResource,
-        register_gesture_unlock_callback,
+        register_gesture_unlock_callback, FirstUserGestureEvent, PlatformPlugin,
+        ScreenOrientationState, UserGestureUnlock, WindowConfig, WindowLifecycleEvent, WindowMode,
+        WindowResource,
     };
 
     #[cfg(feature = "assets")]

@@ -792,6 +792,7 @@ dependencies = [
  "engine_net",
  "engine_platform",
  "engine_render",
+ "engine_scene",
  "engine_sprite",
  "engine_steam",
  "engine_text",
@@ -800,6 +801,7 @@ dependencies = [
  "glam",
  "log",
  "pollster",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",
@@ -941,6 +943,19 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "engine_scene"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "engine_ecs",
+ "glam",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
