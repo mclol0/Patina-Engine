@@ -497,6 +497,7 @@ pub enum CommandAction {
     NewBlankScene,
     OpenSceneModal,
     SaveScene,
+    SaveAll,
     SaveSceneAsModal,
     Undo,
     Redo,
@@ -556,9 +557,15 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
     CommandPaletteEntry {
         action: CommandAction::SaveScene,
-        label: "Save Scene",
+        label: "Save Active Document",
         category: "File",
         shortcut: "Ctrl+S",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::SaveAll,
+        label: "Save All",
+        category: "File",
+        shortcut: "Ctrl+Alt+S",
     },
     CommandPaletteEntry {
         action: CommandAction::SaveSceneAsModal,
@@ -724,6 +731,77 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
 ];
 
+/// Editor-owned state of one open map while a different map occupies the viewport.
+struct MapTabState {
+    doc: SceneDocument,
+    #[cfg(not(target_arch = "wasm32"))]
+    scene_path: PathBuf,
+    undo: UndoStack,
+    camera: ViewportCamera,
+    selected_entity: Option<SceneEntityId>,
+    cursor_tile: IVec2,
+    active_layer: String,
+    layer_visibility: BTreeMap<String, bool>,
+    layer_locked: BTreeMap<String, bool>,
+    pending_fit_to_map: bool,
+    autosave_timer_secs: f32,
+    problems: Vec<ValidationProblem>,
+    script_owner: Option<SceneEntityId>,
+}
+
+impl MapTabState {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
+        Self {
+            scene_path,
+            selected_entity: doc.entities.keys().next().copied(),
+            active_layer: doc
+                .tile_layers
+                .first()
+                .map_or_else(|| "Ground".to_owned(), |l| l.name.clone()),
+            layer_visibility: doc
+                .tile_layers
+                .iter()
+                .map(|l| (l.name.clone(), l.name != "Collision"))
+                .collect(),
+            layer_locked: doc
+                .tile_layers
+                .iter()
+                .map(|l| (l.name.clone(), false))
+                .collect(),
+            doc,
+            undo: UndoStack::new(),
+            camera: ViewportCamera::default(),
+            cursor_tile: IVec2::ZERO,
+            pending_fit_to_map: true,
+            autosave_timer_secs: 0.0,
+            problems: Vec::new(),
+            script_owner: None,
+        }
+    }
+
+    fn swap_with_active(&mut self, active: &mut StudioState) {
+        use std::mem::swap;
+        swap(&mut self.doc, &mut active.doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        swap(&mut self.scene_path, &mut active.scene_path);
+        swap(&mut self.undo, &mut active.undo);
+        swap(&mut self.camera, &mut active.camera);
+        swap(&mut self.selected_entity, &mut active.selected_entity);
+        swap(&mut self.cursor_tile, &mut active.cursor_tile);
+        swap(&mut self.active_layer, &mut active.active_layer);
+        swap(&mut self.layer_visibility, &mut active.layer_visibility);
+        swap(&mut self.layer_locked, &mut active.layer_locked);
+        swap(&mut self.pending_fit_to_map, &mut active.pending_fit_to_map);
+        swap(
+            &mut self.autosave_timer_secs,
+            &mut active.autosave_timer_secs,
+        );
+        swap(&mut self.problems, &mut active.problems);
+        swap(&mut self.script_owner, &mut active.scripts.owner_entity);
+    }
+}
+
 /// Complete authoring, validation, and preview state for **Patina Studio**.
 pub struct StudioState {
     /// Active authoring `SceneDocument` (`*.scene.json`).
@@ -803,6 +881,7 @@ pub struct StudioState {
     pub scripts: ScriptWorkspaceState,
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
+    parked_maps: BTreeMap<String, MapTabState>,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
 }
@@ -883,6 +962,7 @@ impl StudioState {
             focus_map_view: false,
             scripts,
             files: ProjectExplorerState::new_with_sample(),
+            parked_maps: BTreeMap::new(),
             should_exit_app: false,
         };
         studio.refresh_validation();
@@ -955,7 +1035,7 @@ impl StudioState {
 
     /// Requests opening the `"Meadowbrook Sample"` scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_open_sample(&mut self) {
-        if self.undo.is_dirty() {
+        if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenSample,
             });
@@ -967,7 +1047,7 @@ impl StudioState {
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
-        if self.undo.is_dirty() {
+        if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::NewScene { name, tile_size },
             });
@@ -980,7 +1060,7 @@ impl StudioState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn request_open_scene(&mut self, path: impl Into<String>) -> Result<(), SceneSdkError> {
         let path_str = path.into();
-        if self.undo.is_dirty() {
+        if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenScene { path: path_str },
             });
@@ -1006,7 +1086,7 @@ impl StudioState {
     /// Guards window close (`WindowEvent::CloseRequested`): returns `true` immediately when clean,
     /// or opens `Save / Discard / Cancel` and returns `false` when unsaved edits exist.
     pub fn request_close_window(&mut self) -> bool {
-        if self.undo.is_dirty() {
+        if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::CloseWindow,
             });
@@ -1037,7 +1117,7 @@ impl StudioState {
             self.install_recovery(recovered);
             return Ok(());
         }
-        if let Err(err) = self.save_scene() {
+        if let Err(err) = self.save_all_documents() {
             let msg = format!(
                 "Save failed (`{}`): {err} — current scene and undo history preserved.",
                 self.scene_path.display()
@@ -1056,7 +1136,21 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let PendingDestructiveAction::OpenScene { path } = &pending {
+            // Validate the replacement before discarding the project drafts named in this prompt.
+            self.open_scene_with_decision(Path::new(path.trim()), true)?;
+            self.modal = None;
+            return Ok(());
+        }
+        let replacing = matches!(
+            pending,
+            PendingDestructiveAction::NewScene { .. } | PendingDestructiveAction::OpenSample
+        );
         self.execute_pending_destructive_action(pending)?;
+        if replacing {
+            self.scripts.discard_dirty_drafts();
+        }
         self.modal = None;
         Ok(())
     }
@@ -1143,6 +1237,12 @@ impl StudioState {
 
     /// Resets `doc` to the `"Meadowbrook Sample"` starter scene (use `request_open_sample` from UI to guard dirty edits).
     pub fn open_sample_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/meadowbrook_sample.scene.json") {
+            return;
+        }
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -1153,9 +1253,7 @@ impl StudioState {
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.scene_path = PathBuf::from("scenes/meadowbrook_sample.scene.json");
-        }
+        self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
         self.e1_progress.opened_sample = true;
@@ -1165,15 +1263,33 @@ impl StudioState {
 
     /// Replaces `doc` with a clean blank template scene.
     pub fn new_blank_scene(&mut self, name: impl Into<String>, tile_size: u32) {
-        if self.pie.is_some() {
-            self.stop_play();
-        }
         let name = name.into();
         let clean_name = if name.trim().is_empty() {
             "Untitled Scene".to_owned()
         } else {
             name.trim().to_owned()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let slug: String = clean_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if !self.set_replacement_map_target(&format!("scenes/{slug}.scene.json")) {
+                return;
+            }
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
         self.doc = SceneDocument::new_template(clean_name.clone(), tile_size.clamp(16, 256));
         // Spawn a default player spawn so a blank template is playable immediately.
         let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [0.0, 0.0]);
@@ -1188,19 +1304,7 @@ impl StudioState {
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let slug: String = clean_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            self.scene_path = PathBuf::from(format!("scenes/{slug}.scene.json"));
-        }
+        self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
         self.refresh_validation();
@@ -1208,6 +1312,22 @@ impl StudioState {
             LogLevel::Info,
             format!("Created new template scene '{clean_name}' ({tile_size}px grid)."),
         );
+    }
+
+    /// Installs the new/sample target only after checking for a conflicting unsaved document.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_replacement_map_target(&mut self, rel: &str) -> bool {
+        let target = self
+            .files
+            .project_root
+            .as_ref()
+            .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
+        if let Err(err) = self.ensure_map_target_available(&target) {
+            self.last_error_banner = Some(err.to_string());
+            return false;
+        }
+        self.scene_path = target;
+        true
     }
 
     fn sync_layer_visibility(&mut self) {
@@ -1670,33 +1790,35 @@ impl StudioState {
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
+        if let Err(err) = self.ensure_map_target_available(path) {
+            self.last_error_banner = Some(err.to_string());
+            return Err(err);
+        }
+        let old_path = self.current_map_path();
         if let Err(err) = self.doc.save_to_path(path) {
             let msg = format!("Failed to save `{}`: {err}", path.display());
             self.last_error_banner = Some(msg.clone());
             self.log(LogLevel::Error, msg);
             return Err(err);
         }
-        let referenced_scripts: Vec<String> = self
-            .doc
-            .entities
-            .values()
-            .filter_map(|rec| {
-                rec.resolve_components(&self.registry, &self.prefabs)
-                    .ok()
-                    .and_then(|res| {
-                        res.get("patina.behavior")
-                            .and_then(|v| v.get("asset"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-            })
-            .collect();
-        if let Err(script_err) = self.scripts.save_all_drafts_near(path, &referenced_scripts) {
+        let referenced_scripts = self.referenced_scripts(&self.doc);
+        let project_root = self
+            .files
+            .project_root
+            .as_ref()
+            .filter(|root| path.starts_with(root))
+            .cloned()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(path));
+        if let Err(script_err) = self
+            .scripts
+            .save_all_drafts_under(&project_root, &referenced_scripts)
+        {
             self.last_error_banner = Some(script_err.clone());
             self.log(LogLevel::Error, script_err.clone());
             return Err(SceneSdkError::Io(script_err));
         }
         self.scene_path = path.to_path_buf();
+        self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
         self.modal = None;
@@ -1713,6 +1835,24 @@ impl StudioState {
     /// On failure, preserves the existing authoring `SceneDocument` untouched.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_scene_from(&mut self, path: &Path) -> Result<(), SceneSdkError> {
+        self.open_scene_with_decision(path, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_scene_with_decision(
+        &mut self,
+        path: &Path,
+        discard_edits: bool,
+    ) -> Result<(), SceneSdkError> {
+        let old_path = self.current_map_path();
+        let key = self.map_key(path);
+        if !discard_edits && self.parked_maps.contains_key(&key) {
+            self.activate_map_document(&key)?;
+            self.files
+                .open_or_focus_tab(OpenTabKind::MapScene { rel_path: key });
+            self.scripts.surface = WorkspaceSurface::Map;
+            return Ok(());
+        }
         let loaded = match SceneDocument::load_from_path(path) {
             Ok(d) => d,
             Err(err) => {
@@ -1722,30 +1862,86 @@ impl StudioState {
                 return Err(err);
             }
         };
+        if discard_edits {
+            // The confirmed whole-project discard differs from switching editor tabs.
+            self.scripts.discard_dirty_drafts();
+            self.parked_maps
+                .retain(|name, map| name != &key && !map.undo.is_dirty());
+        }
+        // A loose scene opened by desktop --scene has no explicit Files project. Its script
+        // paths belong to the scene's inferred root, just like an explicitly opened project's.
+        let in_current_project = match &self.files.project_root {
+            Some(root) => path.starts_with(root),
+            None => {
+                ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
+                    == ScriptWorkspaceState::project_root_for_scene(path)
+            }
+        };
+        if !in_current_project {
+            if self.scripts.has_dirty_scripts()
+                || self.parked_maps.values().any(|map| map.undo.is_dirty())
+            {
+                return Err(self.map_change_error(
+                    "Save or discard edits in the other open documents before changing projects.",
+                ));
+            }
+            self.clear_project_documents();
+            self.files = ProjectExplorerState::new_with_sample();
+            self.files.open_tabs.clear();
+            self.files.entries.retain(|_, entry| {
+                !matches!(
+                    entry.kind,
+                    ProjectItemKind::MapScene | ProjectItemKind::Script
+                )
+            });
+        }
+        self.install_loaded_scene(path, loaded);
+        self.retarget_map_tab(&old_path);
+        self.files
+            .open_or_focus_tab(OpenTabKind::MapScene { rel_path: key });
+        self.scripts.surface = WorkspaceSurface::Map;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn referenced_scripts(&self, doc: &SceneDocument) -> Vec<String> {
+        doc.entities
+            .values()
+            .filter_map(|record| {
+                let components = record
+                    .resolve_components(&self.registry, &self.prefabs)
+                    .ok()?;
+                Some(
+                    components
+                        .get("patina.behavior")?
+                        .get("asset")?
+                        .as_str()?
+                        .replace('\\', "/"),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_loaded_scene(&mut self, path: &Path, loaded: SceneDocument) {
         if self.pie.is_some() {
             self.stop_play();
         }
         self.doc = loaded;
-        let referenced_scripts: Vec<String> = self
-            .doc
-            .entities
-            .values()
-            .filter_map(|rec| {
-                rec.resolve_components(&self.registry, &self.prefabs)
-                    .ok()
-                    .and_then(|res| {
-                        res.get("patina.behavior")
-                            .and_then(|v| v.get("asset"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-            })
-            .collect();
+        let referenced_scripts = self.referenced_scripts(&self.doc);
+        let root = self
+            .files
+            .project_root
+            .clone()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(path));
         self.scripts
-            .load_referenced_drafts_near(path, referenced_scripts.iter().map(String::as_str));
-        if let Some(first_path) = referenced_scripts.first() {
-            self.scripts.active_script = Some(first_path.clone());
+            .load_missing_drafts_from(&root, &referenced_scripts);
+        for asset in &referenced_scripts {
+            self.files
+                .register_script_entry(asset, !self.scripts.documents.contains_key(asset));
         }
+        self.scripts.active_script = referenced_scripts.first().cloned();
+        self.scripts.owner_entity = None;
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
         self.undo = UndoStack::new();
@@ -1757,7 +1953,6 @@ impl StudioState {
             LogLevel::Info,
             format!("Opened scene `{}`.", path.display()),
         );
-        Ok(())
     }
 
     /// Checks whether a crash-recovery `.autosave.json` exists for `self.scene_path`.
@@ -2621,10 +2816,16 @@ end
                     input_path: default_path,
                 });
             }
-            CommandAction::SaveScene =>
+            CommandAction::SaveScene => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(tab) = self.files.open_tabs.get(self.files.active_tab).cloned() {
+                    self.last_error_banner = self.save_document(&tab).err().map(|e| e.to_string());
+                }
+            }
+            CommandAction::SaveAll =>
             {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Err(e) = self.save_scene() {
+                if let Err(e) = self.save_all_documents() {
                     self.last_error_banner = Some(e.to_string());
                 }
             }
@@ -2712,25 +2913,174 @@ end
 
     // ---------------- Project Files & Persistent Document Tabs (`T-35`) ----------------
 
-    /// True if either the active `SceneDocument` or any open `.pscript` buffer has unsaved edits.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn map_key(&self, path: &Path) -> String {
+        self.files
+            .project_root
+            .as_ref()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn map_change_error(&mut self, message: impl Into<String>) -> SceneSdkError {
+        let message = message.into();
+        self.last_error_banner = Some(message.clone());
+        SceneSdkError::Io(message)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_map_target_available(&mut self, path: &Path) -> Result<(), SceneSdkError> {
+        let key = self.map_key(path);
+        if self
+            .parked_maps
+            .get(&key)
+            .is_some_and(|map| map.undo.is_dirty())
+        {
+            return Err(
+                self.map_change_error(format!("Map {key} has unsaved edits in another tab."))
+            );
+        }
+        Ok(())
+    }
+
+    /// Reconciles the map tab after successfully replacing a document or saving it under a new name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retarget_map_tab(&mut self, old_path: &str) {
+        let next = self.current_map_path();
+        if next == old_path {
+            return;
+        }
+        self.files.register_map_entry(&next);
+        self.parked_maps.remove(&next);
+        let old_index = self.files.open_tabs.iter().position(
+            |tab| matches!(tab, OpenTabKind::MapScene {rel_path} if rel_path == old_path),
+        );
+        let target_exists = self
+            .files
+            .open_tabs
+            .iter()
+            .any(|tab| tab.canonical_path() == next);
+        if let Some(index) = old_index {
+            if target_exists {
+                self.files.open_tabs.remove(index);
+            } else {
+                self.files.open_tabs[index] = OpenTabKind::MapScene {
+                    rel_path: next.clone(),
+                };
+            }
+        }
+        self.files
+            .open_or_focus_tab(OpenTabKind::MapScene { rel_path: next });
+        self.scripts.surface = WorkspaceSurface::Map;
+    }
+
+    /// A map's project-relative identity also stays valid while a script or preview is selected.
+    pub(crate) fn current_map_path(&self) -> String {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.map_key(&self.scene_path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            "scenes/meadowbrook_sample.scene.json".to_owned()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dirty_map_paths(&self) -> Vec<String> {
+        let mut paths: Vec<_> = self
+            .parked_maps
+            .iter()
+            .filter(|(_, map)| map.undo.is_dirty())
+            .map(|(path, _)| path.clone())
+            .collect();
+        if self.undo.is_dirty() {
+            paths.push(self.current_map_path());
+        }
+        paths
+    }
+
+    /// Switches the viewport document without changing the selected tab or writing any files.
+    pub(crate) fn activate_map_document(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        let current = self.current_map_path();
+        if current == rel {
+            return Ok(());
+        }
+        let mut next = if let Some(map) = self.parked_maps.remove(rel) {
+            map
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            return Err(SceneSdkError::Io(format!("Map {rel} is unavailable")));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let path = self
+                    .files
+                    .project_root
+                    .as_ref()
+                    .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
+                let doc = SceneDocument::load_from_path(&path)?;
+                let referenced = self.referenced_scripts(&doc);
+                let root = self
+                    .files
+                    .project_root
+                    .clone()
+                    .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&path));
+                self.scripts.load_missing_drafts_from(&root, &referenced);
+                MapTabState::new(doc, path)
+            }
+        };
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        // A freshly created or Save-As map can still be the viewport document before Files has
+        // registered it. Give unsaved edits an addressable tab before parking them.
+        if self.undo.is_dirty()
+            && !self
+                .files
+                .open_tabs
+                .iter()
+                .any(|tab| tab.canonical_path() == current)
+        {
+            self.files.register_map_entry(&current);
+            self.files.open_tabs.push(OpenTabKind::MapScene {
+                rel_path: current.clone(),
+            });
+        }
+        next.swap_with_active(self);
+        if self
+            .files
+            .open_tabs
+            .iter()
+            .any(|tab| matches!(tab, OpenTabKind::MapScene { rel_path } if *rel_path == current))
+        {
+            self.parked_maps.insert(current, next);
+        }
+        self.refresh_validation();
+        self.last_error_banner = None;
+        Ok(())
+    }
+
+    /// True if any open map or script has unsaved edits.
     pub fn has_any_unsaved_changes(&self) -> bool {
-        self.undo.is_dirty() || self.scripts.has_dirty_scripts()
+        self.undo.is_dirty()
+            || self.parked_maps.values().any(|map| map.undo.is_dirty())
+            || self.scripts.has_dirty_scripts()
     }
 
     /// Checks whether a specific project-relative path has unsaved edits.
     pub fn is_project_path_dirty(&self, rel_path: &str) -> bool {
         let norm = rel_path.replace('\\', "/");
         if norm.ends_with(".scene.json") {
-            let active_map_norm = self
-                .files
-                .open_tabs
-                .iter()
-                .find_map(|t| match t {
-                    OpenTabKind::MapScene { rel_path } => Some(rel_path.as_str()),
-                    _ => None,
-                })
-                .unwrap_or("scenes/meadowbrook_sample.scene.json");
-            return norm == active_map_norm && self.undo.is_dirty();
+            if norm == self.current_map_path() {
+                return self.undo.is_dirty();
+            }
+            return self
+                .parked_maps
+                .get(&norm)
+                .is_some_and(|map| map.undo.is_dirty());
         }
         if let Some(doc) = self.scripts.documents.get(&norm) {
             return doc.is_dirty();
@@ -2742,13 +3092,18 @@ end
     pub fn diagnostics_for_project_path(&self, rel_path: &str) -> (usize, usize) {
         let norm = rel_path.replace('\\', "/");
         if norm.ends_with(".scene.json") {
-            let errs = self
-                .problems
+            let problems = if norm == self.current_map_path() {
+                &self.problems
+            } else if let Some(map) = self.parked_maps.get(&norm) {
+                &map.problems
+            } else {
+                return (0, 0);
+            };
+            let errs = problems
                 .iter()
                 .filter(|p| p.severity == ProblemSeverity::Error)
                 .count();
-            let warns = self
-                .problems
+            let warns = problems
                 .iter()
                 .filter(|p| p.severity == ProblemSeverity::Warning)
                 .count();
@@ -2783,15 +3138,9 @@ end
             }
             match entry.kind {
                 ProjectItemKind::MapScene => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(ref root) = self.files.project_root.clone() {
-                        let candidate = root.join(&norm);
-                        if candidate.exists()
-                            && candidate != self.scene_path
-                            && !self.undo.is_dirty()
-                        {
-                            let _ = self.open_scene_from(&candidate);
-                        }
+                    if let Err(err) = self.activate_map_document(&norm) {
+                        self.last_error_banner = Some(format!("Failed to open {norm}: {err}"));
+                        return;
                     }
                     self.files
                         .open_or_focus_tab(OpenTabKind::MapScene { rel_path: norm });
@@ -2833,9 +3182,12 @@ end
         let Some(tab) = self.files.open_tabs.get(tab_index).cloned() else {
             return;
         };
-        self.files.active_tab = tab_index;
         match tab {
-            OpenTabKind::MapScene { .. } => {
+            OpenTabKind::MapScene { rel_path } => {
+                if let Err(err) = self.activate_map_document(&rel_path) {
+                    self.last_error_banner = Some(format!("Failed to open {rel_path}: {err}"));
+                    return;
+                }
                 self.scripts.surface = WorkspaceSurface::Map;
             }
             OpenTabKind::Script { rel_path } => {
@@ -2850,6 +3202,7 @@ end
                 self.scripts.surface = WorkspaceSurface::Map;
             }
         }
+        self.files.active_tab = tab_index;
     }
 
     /// Requests closing `open_tabs[tab_index]`. Prompts `Save / Discard / Cancel` if the document is dirty!
@@ -2859,24 +3212,140 @@ end
         }
         let rel = self.files.open_tabs[tab_index].canonical_path().to_owned();
         if self.is_project_path_dirty(&rel) {
+            self.last_error_banner = None;
             self.files.pending_close_dirty_tab = Some(tab_index);
         } else {
             self.remove_tab_unchecked(tab_index);
         }
     }
 
-    /// Saves the dirty document at `tab_index` and closes its tab if saving succeeds!
+    /// Runs a file operation against its named map and restores the prior map view.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_map_document(
+        &mut self,
+        path: &str,
+        operation: impl FnOnce(&mut Self) -> Result<(), SceneSdkError>,
+    ) -> Result<(), SceneSdkError> {
+        let previous = self.current_map_path();
+        if previous == path {
+            return operation(self);
+        }
+        self.activate_map_document(path)?;
+        let result = operation(self);
+        let restore = self.activate_map_document(&previous);
+        result.and(restore)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_map_document(&mut self) -> Result<(), SceneSdkError> {
+        self.doc.save_to_path(&self.scene_path).map_err(|err| {
+            SceneSdkError::Io(format!(
+                "Failed saving map `{}`: {err}",
+                self.scene_path.display()
+            ))
+        })?;
+        self.undo.mark_saved();
+        self.autosave_timer_secs = 0.0;
+        self.e1_progress.saved_scene = true;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
+        // Reopen only scene data. Loading the whole project would replace sibling script drafts.
+        let saved = SceneDocument::load_from_path(&self.scene_path).map_err(|err| {
+            SceneSdkError::Io(format!(
+                "Failed restoring map `{}`: {err}",
+                self.scene_path.display()
+            ))
+        })?;
+        let recovery = engine_scene::document::autosave_path_for(&self.scene_path);
+        match std::fs::remove_file(&recovery) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SceneSdkError::Io(format!(
+                    "Failed clearing recovery `{}`: {err}",
+                    recovery.display()
+                )));
+            }
+        }
+        self.doc = saved;
+        self.undo = UndoStack::new();
+        self.selected_entity = self
+            .selected_entity
+            .filter(|id| self.doc.entities.contains_key(id));
+        self.sync_layer_visibility();
+        self.refresh_validation();
+        self.autosave_timer_secs = 0.0;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
+        match tab {
+            OpenTabKind::MapScene { rel_path } => {
+                self.with_map_document(rel_path, Self::save_map_document)
+            }
+            OpenTabKind::Script { rel_path } => {
+                let root = self.files.project_root.clone().unwrap_or_else(|| {
+                    ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
+                });
+                self.scripts
+                    .save_draft_under(&root, rel_path)
+                    .map_err(SceneSdkError::Io)
+            }
+            OpenTabKind::AssetPreview { .. } => Ok(()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
+        let active = self.current_map_path();
+        let mut dirty_maps = self.dirty_map_paths();
+        if !self.scene_path.try_exists().map_err(|e| {
+            SceneSdkError::Io(format!(
+                "Cannot inspect map `{}`: {e}",
+                self.scene_path.display()
+            ))
+        })? && !dirty_maps.contains(&active)
+        {
+            dirty_maps.push(active);
+        }
+        let mut required = self.referenced_scripts(&self.doc);
+        for path in dirty_maps {
+            self.with_map_document(&path, |studio| {
+                required.extend(studio.referenced_scripts(&studio.doc));
+                studio.save_map_document()
+            })?;
+        }
+        let root = self
+            .files
+            .project_root
+            .clone()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
+        self.scripts
+            .save_dirty_drafts_under(&root, &required)
+            .map_err(SceneSdkError::Io)
+    }
+
+    /// Saves the dirty document at `tab_index` and closes its tab if saving succeeds.
     pub fn confirm_save_and_close_tab(&mut self, tab_index: usize) -> Result<(), SceneSdkError> {
+        let Some(tab) = self.files.open_tabs.get(tab_index).cloned() else {
+            return Ok(());
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.save_scene()?;
-        }
+        let result = self.save_document(&tab);
         #[cfg(target_arch = "wasm32")]
-        if let Some(tab) = self.files.open_tabs.get(tab_index)
-            && let Some(doc) = self.scripts.documents.get_mut(tab.canonical_path())
-        {
-            doc.mark_saved();
+        let result: Result<(), SceneSdkError> = Err(SceneSdkError::Io(format!(
+            "Storage is unavailable for `{}`.",
+            tab.canonical_path()
+        )));
+        if let Err(err) = result {
+            self.last_error_banner = Some(err.to_string());
+            return Err(err);
         }
+        self.last_error_banner = None;
         self.files.pending_close_dirty_tab = None;
         self.remove_tab_unchecked(tab_index);
         Ok(())
@@ -2884,18 +3353,32 @@ end
 
     /// Explicitly discards unsaved edits on `open_tabs[tab_index]` and closes the tab.
     pub fn force_discard_and_close_tab(&mut self, tab_index: usize) {
-        if let Some(tab) = self.files.open_tabs.get(tab_index).cloned()
-            && let OpenTabKind::Script { rel_path } = tab
-            && let Some(doc) = self.scripts.documents.get_mut(&rel_path)
-        {
-            let saved = doc.saved_source.clone();
-            if !saved.is_empty() {
-                doc.source = saved;
-                doc.saved_rev = Some(doc.draft_rev);
-                let reg = self.scripts.behavior_registry.clone();
-                doc.recompile(&reg);
+        match self.files.open_tabs.get(tab_index).cloned() {
+            Some(OpenTabKind::Script { rel_path }) => {
+                if let Some(doc) = self.scripts.documents.get_mut(&rel_path) {
+                    if doc.saved_rev.is_some() {
+                        doc.discard_changes();
+                    } else {
+                        self.scripts.documents.remove(&rel_path);
+                    }
+                    self.scripts.recompile_all_package();
+                }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(OpenTabKind::MapScene { rel_path }) => {
+                if let Err(err) = self.with_map_document(&rel_path, Self::discard_map_document) {
+                    self.last_error_banner = Some(err.to_string());
+                    return;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            Some(OpenTabKind::MapScene { .. }) => {
+                self.last_error_banner = Some("No stored map is available to restore.".to_owned());
+                return;
+            }
+            _ => {}
         }
+        self.last_error_banner = None;
         self.files.pending_close_dirty_tab = None;
         self.remove_tab_unchecked(tab_index);
     }
@@ -2904,11 +3387,26 @@ end
         if self.files.open_tabs.len() <= 1 || tab_index >= self.files.open_tabs.len() {
             return;
         }
-        self.files.open_tabs.remove(tab_index);
-        if self.files.active_tab >= self.files.open_tabs.len() {
-            self.files.active_tab = self.files.open_tabs.len() - 1;
+        let removed = self.files.open_tabs.remove(tab_index);
+        if let OpenTabKind::MapScene { rel_path } = removed {
+            self.parked_maps.remove(&rel_path);
+            // With a script selected, its beside-map viewport must still point to an open map.
+            if rel_path == self.current_map_path()
+                && let Some(other) = self.files.open_tabs.iter().find_map(|tab| match tab {
+                    OpenTabKind::MapScene { rel_path } => Some(rel_path.clone()),
+                    _ => None,
+                })
+                && let Err(err) = self.activate_map_document(&other)
+            {
+                self.last_error_banner = Some(err.to_string());
+            }
         }
-        let next = self.files.active_tab;
+        let next = if tab_index < self.files.active_tab {
+            self.files.active_tab - 1
+        } else {
+            self.files.active_tab.min(self.files.open_tabs.len() - 1)
+        };
+        self.files.active_tab = next;
         self.activate_open_tab(next);
     }
 
@@ -2940,6 +3438,15 @@ end
         self.open_project_directory(project_dir)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clear_project_documents(&mut self) {
+        self.parked_maps.clear();
+        self.scripts.documents.clear();
+        self.scripts.active_script = None;
+        self.scripts.owner_entity = None;
+        self.scripts.surface = WorkspaceSurface::Map;
+    }
+
     /// Opens an existing project directory on disk (`scenes/*.scene.json` + `behaviors/*.pscript`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
@@ -2965,12 +3472,27 @@ end
             found.unwrap_or(default_scene)
         };
 
-        self.open_scene_from(&scene_to_open)?;
         let rel_scene = scene_to_open
             .strip_prefix(project_dir)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| "scenes/meadowbrook.scene.json".to_owned());
+        if self.files.project_root.as_deref() == Some(project_dir) {
+            self.activate_map_document(&rel_scene)?;
+            self.files.open_or_focus_tab(OpenTabKind::MapScene {
+                rel_path: rel_scene,
+            });
+            self.scripts.surface = WorkspaceSurface::Map;
+            return Ok(());
+        }
+        if self.has_any_unsaved_changes() {
+            return Err(self.map_change_error(
+                "Save or discard the current project's edits before opening another project.",
+            ));
+        }
+        let loaded = SceneDocument::load_from_path(&scene_to_open)?;
+        self.clear_project_documents();
         self.files.scan_project_directory(project_dir, &rel_scene);
+        self.install_loaded_scene(&scene_to_open, loaded);
 
         // Surface any `patina.behavior` assets referenced by `self.doc` that are missing on disk!
         for rec in self.doc.entities.values() {

@@ -415,10 +415,6 @@ impl ProjectExplorerState {
                 is_missing: false,
             },
         );
-        // Update primary MapScene tab if it was pointing at the default in-memory path.
-        if let Some(OpenTabKind::MapScene { rel_path: existing }) = self.open_tabs.first_mut() {
-            *existing = normalized;
-        }
     }
 
     /// Focuses an existing open tab for `rel_path` or appends a new tab, returning `(tab_index, OpenTabKind)`.
@@ -623,6 +619,11 @@ impl ProjectExplorerState {
         self.entries
             .retain(|_, e| !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script));
 
+        self.open_tabs.clear();
+        self.pending_close_dirty_tab = None;
+        self.open_or_focus_tab(OpenTabKind::MapScene {
+            rel_path: active_scene_rel.to_owned(),
+        });
         self.register_map_entry(active_scene_rel);
 
         for sub in ["scenes", "Maps", "behaviors", "Scripts"] {

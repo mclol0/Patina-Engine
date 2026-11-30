@@ -1,0 +1,284 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use engine_editor::StudioState;
+use engine_scene::SceneDocument;
+use glam::{IVec2, Vec2};
+
+const A: &str = "scenes/meadowbrook.scene.json";
+const B: &str = "Maps/north/cabin.scene.json";
+const GUIDE: &str = "behaviors/guide.pscript";
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new() -> Self {
+        static ID: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "patina-map-tabs-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut seed = StudioState::new_with_sample();
+        seed.bootstrap_and_open_sample_project(&root).unwrap();
+        let mut other = SceneDocument::load_from_path(&root.join(A)).unwrap();
+        other.name = "Cabin".into();
+        fs::create_dir_all(root.join(B).parent().unwrap()).unwrap();
+        other.save_to_path(&root.join(B)).unwrap();
+        Self(root)
+    }
+    fn open(&self) -> StudioState {
+        let mut state = StudioState::new_with_sample();
+        state.open_project_directory(&self.0).unwrap();
+        state
+    }
+    fn files(&self) -> Vec<Vec<u8>> {
+        [A, B, GUIDE]
+            .map(|p| fs::read(self.0.join(p)).unwrap())
+            .to_vec()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tab(studio: &StudioState, path: &str) -> usize {
+    studio
+        .files
+        .open_tabs
+        .iter()
+        .position(|t| t.canonical_path() == path)
+        .unwrap()
+}
+
+#[test]
+fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
+    let project = Project::new();
+    let before = project.files();
+    let mut studio = project.open();
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(studio.files.open_tabs[0].canonical_path(), A);
+    let tile = IVec2::new(42, -9);
+    studio
+        .paint_specific_tile_at("Ground", tile, 4, None)
+        .unwrap();
+    studio.selected_entity = studio.doc.entities.keys().next_back().copied();
+    let selected = studio.selected_entity;
+    studio.cursor_tile = IVec2::new(-2, 11);
+    studio.camera.center_world = Vec2::new(81.0, 43.0);
+    studio.active_layer = "Decor".into();
+    studio.pending_fit_to_map = false;
+    studio.autosave_timer_secs = 42.0;
+    studio.layer_locked.insert("Collision".into(), true);
+    studio.open_project_file(B);
+    assert_eq!(studio.scene_path, project.0.join(B));
+    assert_eq!(studio.doc.name, "Cabin");
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
+    assert!(studio.is_project_path_dirty(A));
+    assert!(!studio.is_project_path_dirty(B));
+    assert_ne!(studio.camera.center_world, Vec2::new(81.0, 43.0));
+    assert!(studio.has_any_unsaved_changes());
+    studio
+        .paint_specific_tile_at("Ground", tile, 7, None)
+        .unwrap();
+    studio.undo().unwrap();
+    studio.cursor_tile = IVec2::new(9, -4);
+    studio.activate_open_tab(tab(&studio, A));
+    assert_eq!(studio.scene_path, project.0.join(A));
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 4);
+    assert_eq!(studio.selected_entity, selected);
+    assert_eq!(studio.cursor_tile, IVec2::new(-2, 11));
+    assert_eq!(studio.camera.center_world, Vec2::new(81.0, 43.0));
+    assert_eq!(studio.active_layer, "Decor");
+    assert!(studio.layer_locked["Collision"]);
+    assert_eq!(studio.autosave_timer_secs, 42.0);
+    assert!(!studio.pending_fit_to_map);
+    studio.undo().unwrap();
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
+    assert!(!studio.is_project_path_dirty(A));
+    studio.open_project_file(B);
+    assert_eq!(studio.cursor_tile, IVec2::new(9, -4));
+    studio.redo().unwrap();
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 7);
+    assert!(studio.is_project_path_dirty(B));
+    studio.activate_open_tab(tab(&studio, A));
+    assert!(!studio.is_project_path_dirty(A));
+    assert!(studio.is_project_path_dirty(B));
+    assert_eq!(studio.files.open_tabs.len(), 2);
+    assert_eq!(project.files(), before);
+}
+
+#[test]
+fn switching_maps_with_the_same_behavior_preserves_the_script_draft_and_history() {
+    let project = Project::new();
+    let mut studio = project.open();
+    studio.open_project_file(GUIDE);
+    let script = studio.scripts.documents.get_mut(GUIDE).unwrap();
+    let draft = format!("{}\n# still editing", script.source);
+    script.set_source(draft.clone(), &studio.scripts.behavior_registry);
+    let revision = script.draft_rev;
+    let history = script.undo_len();
+    let before = project.files();
+    studio.open_project_file(B);
+    assert_eq!(
+        studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+        B
+    );
+    studio.activate_open_tab(tab(&studio, A));
+    studio.activate_open_tab(tab(&studio, GUIDE));
+    let script = &studio.scripts.documents[GUIDE];
+    assert_eq!(script.source, draft);
+    assert_eq!(script.draft_rev, revision);
+    assert_eq!(script.undo_len(), history);
+    assert!(studio.is_project_path_dirty(GUIDE));
+    assert_eq!(project.files(), before);
+}
+
+#[test]
+fn failed_map_load_preserves_the_real_active_tab_and_dirty_document() {
+    let project = Project::new();
+    let mut studio = project.open();
+    fs::write(project.0.join(B), "{").unwrap();
+    let tile = IVec2::new(38, -10);
+    studio
+        .paint_specific_tile_at("Ground", tile, 8, None)
+        .unwrap();
+    studio.open_project_file(B);
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(
+        studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+        A
+    );
+    assert_eq!(studio.scene_path, project.0.join(A));
+    assert!(studio.last_error_banner.as_deref().unwrap().contains(B));
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 8);
+    assert!(studio.is_project_path_dirty(A));
+}
+
+#[test]
+fn standalone_open_and_save_as_follow_the_active_tab_on_every_ctrl_s() {
+    use engine_editor::CommandAction;
+
+    let project = Project::new();
+    let sample = PathBuf::from("scenes/meadowbrook_sample.scene.json");
+    let sample_before = fs::read(&sample).ok();
+    let first = project.0.join(A);
+    let renamed = project.0.join("scenes/renamed.scene.json");
+    let norm = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let mut studio = StudioState::new_with_sample();
+    studio.open_scene_from(&first).unwrap();
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(
+        studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+        norm(&first)
+    );
+    let tile = IVec2::new(48, -19);
+    studio
+        .paint_specific_tile_at("Ground", tile, 3, None)
+        .unwrap();
+    studio.execute_command_action(CommandAction::SaveScene);
+    assert!(!studio.is_project_path_dirty(&norm(&first)));
+    assert_eq!(
+        SceneDocument::load_from_path(&first)
+            .unwrap()
+            .layer("Ground")
+            .unwrap()
+            .get_tile(tile),
+        3
+    );
+    let first_saved = fs::read(&first).unwrap();
+    studio.save_scene_to(&renamed).unwrap();
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(
+        studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+        norm(&renamed)
+    );
+    studio
+        .paint_specific_tile_at("Ground", tile, 6, None)
+        .unwrap();
+    studio.execute_command_action(CommandAction::SaveScene);
+    assert!(!studio.is_project_path_dirty(&norm(&renamed)));
+    assert_eq!(
+        SceneDocument::load_from_path(&renamed)
+            .unwrap()
+            .layer("Ground")
+            .unwrap()
+            .get_tile(tile),
+        6
+    );
+    assert_eq!(fs::read(&first).unwrap(), first_saved);
+    studio.open_project_file(&norm(&first));
+    assert_eq!(studio.scene_path, first);
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 3);
+    assert_eq!(studio.files.open_tabs.len(), 2);
+    assert_eq!(fs::read(sample).ok(), sample_before);
+}
+
+#[test]
+fn direct_scene_open_preserves_shared_drafts_and_project_change_refuses_to_drop_them() {
+    let first = Project::new();
+    let second = Project::new();
+    let other_map = first.0.join("scenes/other.scene.json");
+    fs::copy(first.0.join(B), &other_map).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_scene_from(&first.0.join(A)).unwrap();
+    let doc = studio.scripts.documents.get_mut(GUIDE).unwrap();
+    let draft = format!("{}\n# incomplete draft", doc.source);
+    doc.set_source(draft.clone(), &studio.scripts.behavior_registry);
+    studio.open_scene_from(&other_map).unwrap();
+    assert_eq!(studio.doc.name, "Cabin");
+    assert_eq!(studio.scripts.documents[GUIDE].source, draft);
+    assert!(studio.is_project_path_dirty(GUIDE));
+    let second_before = second.files();
+    assert!(studio.open_scene_from(&second.0.join(A)).is_err());
+    assert!(studio.open_project_directory(&second.0).is_err());
+    assert_eq!(studio.scene_path, other_map);
+    assert_eq!(studio.scripts.documents[GUIDE].source, draft);
+    assert_eq!(second.files(), second_before);
+}
+
+#[test]
+fn changing_projects_does_not_reuse_cached_maps_with_the_same_relative_path() {
+    let first = Project::new();
+    let second = Project::new();
+    let mut second_cabin = SceneDocument::load_from_path(&second.0.join(B)).unwrap();
+    second_cabin.name = "Second Cabin".into();
+    second_cabin.save_to_path(&second.0.join(B)).unwrap();
+    let mut studio = first.open();
+    studio.open_project_file(B);
+    let tile = IVec2::new(31, -12);
+    studio
+        .paint_specific_tile_at("Ground", tile, 5, None)
+        .unwrap();
+    studio.open_project_file(A);
+    assert!(studio.open_project_directory(&second.0).is_err());
+    assert!(studio.open_scene_from(&second.0.join(B)).is_err());
+    assert!(studio.is_project_path_dirty(B));
+    studio.open_project_file(B);
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 5);
+    studio.undo().unwrap();
+    studio.open_project_file(A);
+    studio.open_project_directory(&second.0).unwrap();
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    studio.open_project_file(B);
+    assert_eq!(studio.scene_path, second.0.join(B));
+    assert_eq!(studio.doc.name, "Second Cabin");
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
+    studio.new_blank_scene("Paper Boat", 32);
+    assert_eq!(
+        studio.scene_path,
+        second.0.join("scenes/paper_boat.scene.json")
+    );
+    assert_eq!(
+        studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+        "scenes/paper_boat.scene.json"
+    );
+    assert!(!studio.scene_path.exists());
+}

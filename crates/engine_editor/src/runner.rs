@@ -705,7 +705,7 @@ fn inject_files_keyboard_acceptance_frame(
             ));
         }
         13 | 14 => push_key(raw_input, Key::ArrowUp),
-        17 => push_key_mods(raw_input, Key::S, cmd),
+        17 => push_key_mods(raw_input, Key::S, Modifiers { alt: true, ..cmd }),
         _ => {}
     }
 }
@@ -745,7 +745,7 @@ fn verify_files_keyboard_acceptance(
     }
     if studio.has_any_unsaved_changes() {
         return Err(
-            "Files keyboard acceptance failed: expected Ctrl+S to save all dirty files".into(),
+            "Files keyboard acceptance failed: expected Save All to save all dirty files".into(),
         );
     }
 

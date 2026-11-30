@@ -1150,6 +1150,9 @@ pub fn draw_dirty_tab_close_modal(ctx: &egui::Context, studio: &mut StudioState)
                     .color(p.text_secondary),
             );
             ui.add_space(10.0);
+            if let Some(error) = &studio.last_error_banner {
+                ui.colored_label(p.error, error);
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add(

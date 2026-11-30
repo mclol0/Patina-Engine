@@ -403,7 +403,7 @@ impl SceneDocument {
 
 /// Flush a complete sibling file before replacing a saved scene or its recovery copy.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_replacement(
+pub fn write_replacement(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {

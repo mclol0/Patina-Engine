@@ -375,7 +375,9 @@ fn handle_global_shortcuts(
     if studio.scripts.surface == WorkspaceSurface::Script {
         let wants_kb = ctx.egui_wants_keyboard_input();
         ctx.input(|i| {
-            if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
+            if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
+                studio.execute_command_action(CommandAction::SaveAll);
+            } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
                 studio.execute_command_action(CommandAction::SaveSceneAsModal);
             } else if i.modifiers.command && i.key_pressed(Key::S) {
                 studio.execute_command_action(CommandAction::SaveScene);
@@ -399,7 +401,9 @@ fn handle_global_shortcuts(
     let wants_text_kb = ctx.egui_wants_keyboard_input();
 
     ctx.input(|i| {
-        if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
+        if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
+            studio.execute_command_action(CommandAction::SaveAll);
+        } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
             studio.execute_command_action(CommandAction::SaveSceneAsModal);
         } else if i.modifiers.command && i.key_pressed(Key::S) {
             studio.execute_command_action(CommandAction::SaveScene);
@@ -535,8 +539,12 @@ fn draw_title_menu_bar(root_ui: &mut Ui, studio: &mut StudioState) {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Save Scene  (Ctrl+S)").clicked() {
+                        if ui.button("Save Active Document  (Ctrl+S)").clicked() {
                             studio.execute_command_action(CommandAction::SaveScene);
+                            ui.close();
+                        }
+                        if ui.button("Save All  (Ctrl+Alt+S)").clicked() {
+                            studio.execute_command_action(CommandAction::SaveAll);
                             ui.close();
                         }
                         if ui.button("Save Scene As...  (Ctrl+Shift+S)").clicked() {
@@ -3859,8 +3867,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "`{}` has unsaved edits. Save before {action_desc}?",
-                            studio.doc.name
+                            "The project has unsaved edits. Save before {action_desc}?"
                         ))
                         .strong(),
                     );

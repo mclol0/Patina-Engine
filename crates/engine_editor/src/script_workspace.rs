@@ -383,6 +383,25 @@ impl ScriptDocument {
         self.saved_source = self.source.clone();
         self.saved_rev = Some(self.draft_rev);
     }
+
+    /// Restores the last saved source, including a deliberately empty file.
+    pub fn discard_changes(&mut self) {
+        self.source.clone_from(&self.saved_source);
+        self.draft_rev += 1;
+        self.saved_rev = Some(self.draft_rev);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_under(&mut self, root: &Path) -> Result<(), String> {
+        use std::io::Write;
+        let path = root.join(&self.asset_path);
+        engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
+            .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
+        self.mark_saved();
+        Ok(())
+    }
 }
 
 /// Isolated disposable preview used by `Run example` in the offline `F1` Help manual.
@@ -587,6 +606,20 @@ impl ScriptWorkspaceState {
         self.documents.values().any(ScriptDocument::is_dirty)
     }
 
+    /// Applies the project-level Discard decision to surviving script buffers.
+    pub(crate) fn discard_dirty_drafts(&mut self) {
+        self.documents.retain(|_, doc| {
+            if doc.saved_rev.is_none() {
+                return false;
+            }
+            if doc.is_dirty() {
+                doc.discard_changes();
+            }
+            true
+        });
+        self.recompile_all_package();
+    }
+
     /// Re-links all `.pscript` documents together via `compile_package` so `extends` inheritance
     /// and transitive `artifact_hash` invalidation stay synchronized across files!
     pub fn recompile_all_package(&mut self) {
@@ -766,20 +799,51 @@ impl ScriptWorkspaceState {
         scene_path: &Path,
         referenced_assets: &[String],
     ) -> Result<(), String> {
-        let root = Self::project_root_for_scene(scene_path);
+        self.save_all_drafts_under(&Self::project_root_for_scene(scene_path), referenced_assets)
+    }
+
+    /// Saves a named script without changing sibling drafts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_draft_under(&mut self, root: &Path, rel: &str) -> Result<(), String> {
+        self.documents
+            .get_mut(rel)
+            .ok_or_else(|| format!("No open script `{rel}`."))?
+            .save_under(root)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_all_drafts_under(
+        &mut self,
+        root: &Path,
+        referenced_assets: &[String],
+    ) -> Result<(), String> {
         for (rel_path, doc) in &mut self.documents {
             let is_referenced = referenced_assets.iter().any(|r| r == rel_path);
             if !doc.is_dirty() && !is_referenced && !root.join(rel_path).exists() {
                 continue;
             }
-            let full = root.join(rel_path);
-            if let Some(dir) = full.parent() {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| format!("Failed creating `{}`: {e}", dir.display()))?;
+            doc.save_under(root)?;
+        }
+        Ok(())
+    }
+
+    /// Writes only changed scripts and new files needed by the saved project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_dirty_drafts_under(
+        &mut self,
+        root: &Path,
+        required: &[String],
+    ) -> Result<(), String> {
+        for (rel, doc) in &mut self.documents {
+            let new_or_required = doc.saved_rev.is_none() || required.contains(rel);
+            let missing = new_or_required
+                && !root
+                    .join(rel)
+                    .try_exists()
+                    .map_err(|err| format!("Cannot inspect script `{rel}`: {err}"))?;
+            if doc.is_dirty() || missing {
+                doc.save_under(root)?;
             }
-            std::fs::write(&full, doc.source.as_bytes())
-                .map_err(|e| format!("Failed saving script `{}`: {e}", full.display()))?;
-            doc.mark_saved();
         }
         Ok(())
     }
@@ -793,6 +857,27 @@ impl ScriptWorkspaceState {
         referenced_assets: impl IntoIterator<Item = &'a str>,
     ) {
         let root = Self::project_root_for_scene(scene_path);
+        self.load_referenced_drafts_from(&root, referenced_assets);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load_missing_drafts_from(&mut self, root: &Path, paths: &[String]) {
+        let missing: Vec<_> = paths
+            .iter()
+            .filter(|path| !self.documents.contains_key(*path))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            self.load_referenced_drafts_from(root, missing);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_referenced_drafts_from<'a>(
+        &mut self,
+        root: &Path,
+        referenced_assets: impl IntoIterator<Item = &'a str>,
+    ) {
         for rel in referenced_assets {
             let full = root.join(rel);
             if let Ok(text) = std::fs::read_to_string(&full) {
