@@ -41,6 +41,10 @@ PAGES = [
     ("script-editor", "light", "script-editor-light.png", 1920, 1080, 1),
     ("script-editor:broken-play", "dark", "script-editor-broken-play-dark.png", 1920, 1080, 1),
     ("start-screen", "dark", "start-screen-dark.png", 1920, 1080, 1),
+    ("explorer", "dark", "explorer-map-dark.png", 1920, 1080, 1),
+    ("explorer:script", "dark", "explorer-script-dark.png", 1920, 1080, 1),
+    ("explorer:sprite", "dark", "explorer-sprite-dark.png", 1920, 1080, 1),
+    ("explorer:compact", "dark", "explorer-compact-dark.png", 1024, 640, 1),
 ]
 # Sheets render last: the contact sheet embeds the PNGs above and the icon sheet.
 SHEETS = [("icons-sheet", "dark", "icons-sheet.png", 1600, 900, 1), ("preview", "dark", "preview.png", 1920, 1080, 1)]
@@ -82,11 +86,26 @@ def logo(m):
 
 
 def variant_blocks(text, variant):
-    """Keep <!--IF name-->...<!--ELSE-->...<!--ENDIF--> branches for the page variant (no nesting)."""
-    def pick(m):
-        cond, yes, no = m.group(1), m.group(2), m.group(4) or ""
-        return yes if cond == variant else no
-    return re.sub(r"<!--IF ([a-z0-9-]+)-->(.*?)(<!--ELSE-->(.*?))?<!--ENDIF-->", pick, text, flags=re.S)
+    """Keep <!--IF name-->...<!--ELSE-->...<!--ENDIF--> branches for the page variant. Blocks may nest.
+    `name` may list several variants (`a|b`); `default` means the page without a variant."""
+    out, stack = [], []          # stack of (branch_is_active, parent_active, else_seen)
+    active = True
+    for part in re.split(r"(<!--IF [a-z0-9|-]+-->|<!--ELSE-->|<!--ENDIF-->)", text):
+        if part.startswith("<!--IF "):
+            names = part[7:-3].split("|")
+            hit = variant in names or ("default" in names and not variant)
+            stack.append((hit, active))
+            active = active and hit
+        elif part == "<!--ELSE-->":
+            hit, parent = stack[-1]
+            active = parent and not hit
+        elif part == "<!--ENDIF-->":
+            _, active = stack.pop()
+        elif active:
+            out.append(part)
+    if stack:
+        raise SystemExit("unbalanced <!--IF--> blocks")
+    return "".join(out)
 
 
 def build_html():
@@ -158,9 +177,10 @@ def prepare():
     """Copy the game art the mockups use into mockups/assets (native resolution, nearest-neighbour)."""
     from PIL import Image, ImageDraw
 
-    flavour = ART / "2026-11-30-flavour" / "stills" / "overworld_4k.png"
+    # The editor viewport needs a raw map frame. The later flavour still (2026-11-30-flavour) bakes in game UI
+    # (a dialogue card and a location badge) and 4K post effects, so the viewport keeps the b2w2 S still.
     b2w2 = ART / "2026-11-30-b2w2"
-    still_path = flavour if flavour.exists() else b2w2 / "stills" / "overworld_S_4k.png"
+    still_path = b2w2 / "stills" / "overworld_S_4k.png"
     print("overworld still:", still_path)
     ASSETS.mkdir(parents=True, exist_ok=True)
     still4k = Image.open(still_path).convert("RGBA")
@@ -243,7 +263,22 @@ def prepare():
     overL = overL.resize((overL.width // 3, overL.height // 3), Image.NEAREST)          # native 1280x720
     overL.crop((40, 150, 680, 510)).save(ASSETS / "thumb_adventure.png")
     still.convert("RGB").save(ASSETS / "thumb_sample.png")
-    print("assets ready in", ASSETS)
+
+    # File explorer mocks: Rowan's 8-direction turnaround (one shared crop box keeps the frames aligned),
+    # Nana Wren and a few props from the flavour pass.
+    turns = [Image.open(ART / "2026-11-30-4k" / f"A_player_64_{i}.png").convert("RGBA") for i in range(8)]
+    boxes = [content_box(t) for t in turns]
+    union = (min(b[0] for b in boxes) - 2, min(b[1] for b in boxes) - 2, max(b[2] for b in boxes) + 2, max(b[3] for b in boxes) + 2)
+    for i, t in enumerate(turns):
+        t.crop(union).save(ASSETS / f"rowan_turn_{i}.png")
+    flavour = ART / "2026-11-30-flavour"
+    for src, name in ((flavour / "characters" / "elder64_south.png", "nana_wren.png"),
+                      (flavour / "overworld" / "bench64x48.png", "bench.png"),
+                      (flavour / "overworld" / "willow_small96x128.png", "willow_small.png"),
+                      (flavour / "overworld" / "cottage_mustard160x144.png", "cottage_mustard.png")):
+        im = Image.open(src).convert("RGBA")
+        im.crop(content_box(im)).save(ASSETS / name)
+    print("assets ready in", ASSETS, "turnaround box", union)
 
 
 if __name__ == "__main__":

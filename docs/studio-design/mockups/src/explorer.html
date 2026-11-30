@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina Studio — Files</title>
+<!--HEAD-->
+<style>
+  .doc-icon.proj { background: var(--bg-raised); color: var(--text-secondary); box-shadow: inset 0 0 0 1px var(--border-default); }
+  /* compact (1024 x 640): one side panel, smaller chrome */
+  .compact .titlebar { height: 36px; } .compact .titlebar .brand { font-size: 13.5px; }
+  .compact .menu-item { height: 28px; padding: 0 8px; font-size: 13.5px; } .compact .winctl { width: 40px; height: 36px; }
+  .compact .docbar { height: 56px; padding: 0 12px; gap: 10px; } .compact .doc-icon { width: 36px; height: 36px; }
+  .compact .doc-name { font-size: 18px; line-height: 22px; } .compact .crumbs { font-size: 12.5px; margin-top: 0; }
+  .compact .rail-act { width: 64px; } .compact .rail-item { width: 56px; height: 54px; font-size: 12px; }
+  .compact .files { width: 272px; } .compact .qf { flex-wrap: nowrap; gap: 4px; } .compact .qf .filter { padding: 0 6px; font-size: 12px; gap: 4px; } .compact .files-head { height: 42px; }
+  .compact .trow { height: 28px; font-size: 13.5px; } .compact .trow.folder { height: 30px; }
+  .compact .doctabs { height: 36px; } .compact .dtab { font-size: 13px; padding: 0 8px 0 10px; }
+  .compact .vtoolbar { height: 44px; padding: 0 6px; gap: 2px; } .compact .vtool { height: 32px; min-width: 32px; padding: 0 6px; font-size: 13px; }
+  .compact .hintbar { height: 34px; font-size: 12.5px; gap: 7px; padding: 0 10px; } .compact .statusbar { height: 24px; font-size: 12px; }
+  .compact .problems-btn { height: 32px; } .compact .btn.play { height: 32px; }
+  .code .l .caret { height: 20px; }
+  .bubble { position: absolute; z-index: 20; width: 330px; }
+  .bubble .dialogue { position: relative; left: 0; right: 0; bottom: 0; }
+  .bubble .tagd { display: inline-flex; margin-bottom: 18px; }
+  .linkchip { position: absolute; z-index: 21; height: 26px; padding: 0 9px; border-radius: 7px; display: flex; align-items: center; gap: 6px;
+    background: rgba(14,18,18,.86); color: #ECEFEF; font: 550 12.5px/16px var(--font-ui); box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+  .linkchip .i { width: 14px; height: 14px; color: #EBA477; }
+  .sp-field { padding: 8px 16px; }
+  .sp-sec { padding: 12px 0 6px; border-bottom: 1px solid var(--border-subtle); }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app<!--IF compact--> compact<!--ENDIF-->">
+<!--INCLUDE titlebar-->
+
+  <div class="docbar">
+    <div class="doc-id">
+      <div class="doc-icon proj">{i:folder 24}</div>
+      <div>
+        <div class="doc-name">Keepkin <span class="chip unsaved">2 unsaved</span></div>
+<!--IF compact-->
+        <div class="crumbs"><span class="file">D:\Games\keepkin</span></div>
+<!--ELSE-->
+        <div class="crumbs">Project <span class="slash">·</span> <span class="file">D:\Games\keepkin</span> <span class="slash">·</span> Patina Script 1</div>
+<!--ENDIF-->
+      </div>
+    </div>
+    <div class="grow"></div>
+<!--IF compact-->
+<!--ELSE-->
+    <div class="seg"><span class="on">Simple</span><span>Advanced</span></div>
+    <div class="sep" style="margin:14px 6px"></div>
+<!--ENDIF-->
+    <div class="problems-btn err">{i:error 18} <span class="lbl">Problems</span> <span class="count e">1</span><span class="count">2</span></div>
+<!--IF script|sprite-->
+    <div class="rev-badge" style="margin-left:12px">{i:history 18} Preview: rev 12 <span class="dim">· edited since</span></div>
+    <div class="btn stop lg">{i:stop 18} Stop <kbd>Esc</kbd></div>
+<!--ELSE-->
+    <div class="btn play<!--IF compact--><!--ELSE--> lg<!--ENDIF-->" style="margin-left:12px">{i:play 18} Play<!--IF compact--><!--ELSE--> <kbd>F5</kbd><!--ENDIF--></div>
+<!--ENDIF-->
+  </div>
+
+  <div class="workspace">
+    <!-- activity rail: labelled in Simple mode -->
+    <div class="rail-act">
+      <div class="rail-item">{i:map} Map</div>
+      <div class="rail-item active">{i:folder} Files<span class="dot"></span></div>
+      <div class="rail-item">{i:search} Search</div>
+      <div class="grow"></div>
+      <div class="rail-item">{i:help} Help</div>
+    </div>
+
+    <!-- Files: the project tree -->
+    <div class="panel left files" style="position:relative">
+      <div class="files-head"><div class="title">Files <span class="t-small c3" style="font-weight:400">Keepkin</span></div>
+        <span class="icon-btn sm">{i:plus 18}</span><span class="icon-btn sm">{i:folder 18}</span><span class="icon-btn sm">{i:more 18}</span></div>
+      <div style="padding:10px 12px 8px"><div class="input" style="height:32px">{i:search 16}<span class="ph">Filter files</span><kbd style="margin-left:auto">Ctrl P</kbd></div></div>
+      <div class="qf"><span class="filter"><span class="dirty"></span>Unsaved <span class="n">2</span></span><span class="filter">{i:error 14} Problems <span class="n">3</span></span><span class="filter">Missing <span class="n">1</span></span><!--IF compact--><!--ENDIF--></div>
+      <div class="tree">
+<!--IF compact-->
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Maps<span class="tail"><span class="dirty"></span><span class="cnt">2</span></span></div>
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Scripts<span class="tail"><span class="pbadge e">{i:error}1</span><span class="cnt">3</span></span></div>
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Sprites<span class="tail"><span class="cnt">5</span></span></div>
+<!--ELSE-->
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Maps<span class="tail"><span class="cnt">2</span></span></div>
+        <div class="trow<!--IF default--> selected<!--ENDIF-->"><span class="ind" style="width:24px"></span><svg class="i ti map"><use href="#i-map"/></svg><span class="nm">meadowbrook<span class="ext">.scene</span></span><span class="tail"><span class="dirty" title="Unsaved"></span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti map"><use href="#i-map"/></svg><span class="nm">willowstep<span class="ext">.scene</span></span><span class="tail"><span class="pbadge w">{i:warning}1</span></span></div>
+
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Scripts<span class="tail"><span class="cnt">3</span></span></div>
+        <div class="trow<!--IF script--> selected<!--ENDIF-->"><span class="ind" style="width:24px"></span><svg class="i ti script"><use href="#i-script"/></svg><span class="nm">guide<span class="ext">.pscript</span></span><span class="tail"><!--IF script|sprite--><span class="dirty"></span><!--ENDIF--><span class="pbadge e">{i:error}1</span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti script"><use href="#i-script"/></svg><span class="nm">gate<span class="ext">.pscript</span></span></div>
+<!--IF compact-->
+<!--ELSE-->
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti script"><use href="#i-script"/></svg><span class="nm">shopkeeper<span class="ext">.pscript</span></span></div>
+<!--ENDIF-->
+
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Sprites<span class="tail"><span class="cnt">5</span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-image"/></svg><span class="nm">cottage_mustard<span class="ext">.png</span></span></div>
+        <div class="trow<!--IF default--> dragging<!--ENDIF-->"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-image"/></svg><span class="nm">nana_wren<span class="ext">.sprite</span></span><!--IF default--><span class="tail"><span class="t-small cA">dragging</span></span><!--ENDIF--></div>
+<!--IF sprite-->
+        <div class="trow selected" style="padding-right:4px"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-image"/></svg><div class="rename-field">rowan_guide<span class="selx"></span><span class="ext">.sprite</span><span class="caret" style="height:16px;vertical-align:-3px"></span></div><span class="dirty"></span></div>
+<!--ELSE-->
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-image"/></svg><span class="nm">rowan<span class="ext">.sprite</span></span><span class="tail"><!--IF script--><span class="dirty"></span><!--ENDIF--></span></div>
+<!--ENDIF-->
+<!--IF compact-->
+<!--ELSE-->
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-image"/></svg><span class="nm">willow_small<span class="ext">.png</span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti img"><use href="#i-tiles"/></svg><span class="nm">meadow<span class="ext">.tileset</span></span></div>
+<!--ENDIF-->
+
+<!--ENDIF-->
+<!--IF compact|sprite-->
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Sounds<span class="tail"><span class="miss-chip">1 missing</span><span class="cnt">3</span></span></div>
+<!--ELSE-->
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Sounds<span class="tail"><span class="cnt">3</span></span></div>
+        <div class="trow<!--IF script--> hover<!--ENDIF-->"><span class="ind" style="width:24px"></span><svg class="i ti snd"><use href="#i-sound"/></svg><span class="nm">meadow_theme<span class="ext">.ogg</span></span><!--IF script--><span class="tail"><span class="icon-btn sm" style="width:22px;height:22px">{i:play 14}</span></span><!--ENDIF--></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti snd"><use href="#i-sound"/></svg><span class="nm">ui_click<span class="ext">.wav</span></span></div>
+        <div class="trow" style="color:var(--error)"><span class="ind" style="width:24px"></span><svg class="i ti" style="color:var(--error)"><use href="#i-sound"/></svg><span class="nm">door_creak<span class="ext">.ogg</span></span><span class="tail"><span class="miss-chip">Missing</span></span></div>
+<!--ENDIF-->
+
+<!--IF compact-->
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Prefabs<span class="tail"><span class="cnt">3</span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti prefab"><use href="#i-prefab"/></svg><span class="nm">guide<span class="ext">.prefab</span></span></div>
+        <div class="trow selected focus-inset"><span class="ind" style="width:24px"></span><svg class="i ti prefab"><use href="#i-prefab"/></svg><span class="nm">villager<span class="ext">.prefab</span></span></div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti prefab"><use href="#i-prefab"/></svg><span class="nm">willow<span class="ext">.prefab</span></span></div>
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Libraries<span class="tail"><span class="cnt">3</span></span></div>
+<!--ELSE-->
+        <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Prefabs<span class="tail"><span class="cnt">3</span></span></div>
+        <div class="trow folder"><svg class="i chev"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Libraries<span class="tail"><span class="cnt">3</span></span></div>
+        <div class="sublabel">{i:brush} IN THIS PROJECT · EDITABLE</div>
+        <div class="trow"><span class="ind" style="width:24px"></span><svg class="i ti prefab"><use href="#i-folder"/></svg><span class="nm">village-behaviors</span><span class="tail"><span class="ownchip">Project</span></span></div>
+        <div class="sublabel">{i:lock} INSTALLED · READ-ONLY</div>
+        <div class="trow ro"><span class="ind" style="width:24px"></span><svg class="i ti lib"><use href="#i-prefab"/></svg><span class="nm">dialogue-kit</span><span class="tail"><span class="verpill">{i:lock}1.2.0</span></span></div>
+        <div class="trow ro"><span class="ind" style="width:24px"></span><svg class="i ti lib"><use href="#i-prefab"/></svg><span class="nm">creature-battles</span><span class="tail"><span class="rolabel">update 0.3.2</span><span class="verpill">{i:lock}0.3.1</span></span></div>
+<!--ENDIF-->
+      </div>
+<!--IF compact-->
+<!--ELSE-->
+      <div class="files-foot">{i:lock 16}<span>Installed libraries are pinned and read-only. <span class="link">Make an editable copy</span></span></div>
+<!--ENDIF-->
+
+<!--IF script-->
+      <!-- hover preview on a sound -->
+      <div class="hover-prev" style="left:332px;top:520px">
+        <div class="wave"><svg width="300" height="76" viewBox="0 0 300 76" style="display:block">
+          <rect x="62" y="0" width="150" height="76" fill="rgba(61,190,163,.12)"/>
+          <path d="M62 0V76M212 0V76" stroke="#3DBEA3" stroke-width="1.5" stroke-dasharray="3 3"/>
+          <g fill="#C9B3F0"><rect x="4" y="32" width="2.5" height="13" rx="1"/><rect x="8" y="28" width="2.5" height="19" rx="1"/><rect x="12" y="28" width="2.5" height="20" rx="1"/><rect x="16" y="24" width="2.5" height="27" rx="1"/><rect x="20" y="22" width="2.5" height="31" rx="1"/><rect x="24" y="26" width="2.5" height="24" rx="1"/><rect x="28" y="26" width="2.5" height="24" rx="1"/><rect x="32" y="17" width="2.5" height="42" rx="1"/><rect x="36" y="23" width="2.5" height="30" rx="1"/><rect x="40" y="24" width="2.5" height="28" rx="1"/><rect x="44" y="18" width="2.5" height="40" rx="1"/><rect x="48" y="24" width="2.5" height="28" rx="1"/><rect x="52" y="22" width="2.5" height="31" rx="1"/><rect x="56" y="26" width="2.5" height="23" rx="1"/><rect x="60" y="26" width="2.5" height="24" rx="1"/><rect x="64" y="30" width="2.5" height="17" rx="1"/><rect x="68" y="26" width="2.5" height="25" rx="1"/><rect x="72" y="23" width="2.5" height="30" rx="1"/><rect x="76" y="24" width="2.5" height="28" rx="1"/><rect x="80" y="21" width="2.5" height="34" rx="1"/><rect x="84" y="20" width="2.5" height="35" rx="1"/><rect x="88" y="26" width="2.5" height="25" rx="1"/><rect x="92" y="19" width="2.5" height="38" rx="1"/><rect x="96" y="21" width="2.5" height="34" rx="1"/><rect x="100" y="25" width="2.5" height="26" rx="1"/><rect x="104" y="28" width="2.5" height="19" rx="1"/><rect x="108" y="24" width="2.5" height="28" rx="1"/><rect x="112" y="28" width="2.5" height="19" rx="1"/><rect x="116" y="28" width="2.5" height="19" rx="1"/><rect x="120" y="28" width="2.5" height="21" rx="1"/><rect x="124" y="28" width="2.5" height="21" rx="1"/><rect x="128" y="26" width="2.5" height="24" rx="1"/><rect x="132" y="29" width="2.5" height="18" rx="1"/><rect x="136" y="26" width="2.5" height="23" rx="1"/><rect x="140" y="28" width="2.5" height="19" rx="1"/><rect x="144" y="26" width="2.5" height="25" rx="1"/><rect x="148" y="24" width="2.5" height="27" rx="1"/><rect x="152" y="28" width="2.5" height="19" rx="1"/><rect x="156" y="27" width="2.5" height="22" rx="1"/><rect x="160" y="24" width="2.5" height="27" rx="1"/><rect x="164" y="14" width="2.5" height="47" rx="1"/><rect x="168" y="18" width="2.5" height="39" rx="1"/><rect x="172" y="14" width="2.5" height="47" rx="1"/><rect x="176" y="18" width="2.5" height="40" rx="1"/><rect x="180" y="15" width="2.5" height="46" rx="1"/><rect x="184" y="18" width="2.5" height="41" rx="1"/><rect x="188" y="20" width="2.5" height="37" rx="1"/><rect x="192" y="18" width="2.5" height="39" rx="1"/><rect x="196" y="21" width="2.5" height="34" rx="1"/><rect x="200" y="20" width="2.5" height="35" rx="1"/><rect x="204" y="24" width="2.5" height="27" rx="1"/><rect x="208" y="24" width="2.5" height="27" rx="1"/><rect x="212" y="26" width="2.5" height="24" rx="1"/><rect x="216" y="26" width="2.5" height="23" rx="1"/><rect x="220" y="28" width="2.5" height="19" rx="1"/><rect x="224" y="31" width="2.5" height="14" rx="1"/><rect x="228" y="28" width="2.5" height="20" rx="1"/><rect x="232" y="28" width="2.5" height="21" rx="1"/><rect x="236" y="26" width="2.5" height="23" rx="1"/><rect x="240" y="27" width="2.5" height="22" rx="1"/><rect x="244" y="24" width="2.5" height="28" rx="1"/><rect x="248" y="26" width="2.5" height="24" rx="1"/><rect x="252" y="18" width="2.5" height="39" rx="1"/><rect x="256" y="20" width="2.5" height="37" rx="1"/><rect x="260" y="22" width="2.5" height="33" rx="1"/><rect x="264" y="24" width="2.5" height="29" rx="1"/><rect x="268" y="15" width="2.5" height="46" rx="1"/><rect x="272" y="14" width="2.5" height="47" rx="1"/><rect x="276" y="25" width="2.5" height="26" rx="1"/><rect x="280" y="20" width="2.5" height="36" rx="1"/><rect x="284" y="25" width="2.5" height="26" rx="1"/><rect x="288" y="28" width="2.5" height="19" rx="1"/><rect x="292" y="28" width="2.5" height="20" rx="1"/><rect x="296" y="26" width="2.5" height="25" rx="1"/></g>
+          <path d="M100 6V70" stroke="#DA8A52" stroke-width="2"/></svg></div>
+        <div class="hp-body"><div class="hp-title">{i:sound 16} meadow_theme.ogg</div>1:42 · stereo · loops 0:24 – 1:12 · used by 2 maps<div class="row gap2" style="margin-top:6px"><kbd>Space</kbd> play preview <kbd>Enter</kbd> open</div></div>
+      </div>
+<!--ENDIF-->
+<!--IF sprite-->
+      <!-- reference-safe rename -->
+      <div class="confirm" style="left:332px;top:318px">
+        <div class="ch">{i:link 18} Rename updates 3 references</div>
+        <div class="cb">Studio changes these to <span class="mono c1">rowan_guide.sprite</span> in the same step. Undo puts everything back.</div>
+        <div style="padding:0 16px 6px">
+          <div class="ref">{i:map}<span><b>meadowbrook.scene</b> · Rowan's Sprite</span></div>
+          <div class="ref">{i:prefab}<span><b>guide.prefab</b> · default Sprite</span></div>
+          <div class="ref">{i:script}<span><b>guide.pscript</b> line 6 <code>asset("sprites/rowan.sprite")</code> · open draft</span></div>
+        </div>
+        <div class="cf"><span class="t-small c3">No name clash · case unchanged</span><span class="grow"></span><span class="btn sm">Cancel</span><span class="btn sm primary">Rename and update 3 <kbd style="background:rgba(0,0,0,.14);color:inherit;border-color:rgba(0,0,0,.18)">Enter</kbd></span></div>
+      </div>
+<!--ENDIF-->
+    </div>
+
+    <!-- documents -->
+<!--IF script-->
+    <div class="main" style="flex-direction:row">
+      <div class="pane">
+        <div class="doctabs"><div class="dtab active">{i:map 17} meadowbrook.scene <span class="dirty"></span>{i:close 16}</div></div>
+        <div class="vtoolbar">
+          <span class="vtool active">{i:select} Select</span><span class="vtool">{i:move}</span><div class="sep"></div><span class="vtool">{i:brush}</span><span class="vtool">{i:eraser}</span>
+          <div class="sep"></div><span class="vtool dd"><span class="layer-sw sw-ground"></span><span class="val">Ground</span>{i:chevron}</span>
+          <div class="grow"></div><span class="vtool dd outline"><span class="val mono" style="font-size:13px">200%</span>{i:chevron}</span>
+        </div>
+        <div class="stage" style="display:block">
+          <div class="map" style="position:absolute;left:-40px;top:-258px;width:1280px;height:1088px;box-shadow:none">
+            <img class="art" src="assets/scene.png" style="width:1280px;height:1088px;top:0" alt="">
+            <div class="grid" style="background-position:0 0"></div>
+            <div class="name-tag" style="left:252px;top:470px">{i:character} Rowan <span class="sub">Guide</span></div>
+            <div class="sel-box" style="left:252px;top:508px;width:70px;height:150px"></div>
+            <div class="sel-handle" style="left:247px;top:503px"></div><div class="sel-handle" style="left:317px;top:503px"></div>
+            <div class="sel-handle" style="left:247px;top:653px"></div><div class="sel-handle" style="left:317px;top:653px"></div>
+            <div class="linkchip" style="left:332px;top:548px">{i:script} guide.pscript · open beside</div>
+          </div>
+          <div class="bubble" style="left:150px;top:86px">
+            <span class="chip unsaved tagd">Draft greeting · shows in Play after you save or press Play</span>
+            <div class="dialogue"><span class="who">Rowan</span>Welcome to Meadowbrook, traveller!</div>
+          </div>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="doctabs">
+          <div class="dtab active">{i:script 17} guide.pscript <span class="dirty"></span>{i:close 16}</div>
+          <div class="dtab">{i:image 17} rowan.sprite <span class="dirty"></span>{i:close 16}</div>
+          <div class="tabmore">{i:chevron 16} Open files 3</div>
+        </div>
+        <div class="vtoolbar">
+          <div class="seg"><span>{i:cards 16} Cards</span><span class="on">{i:code 16} Text</span></div>
+          <div class="sep"></div>
+          <span class="chip err" style="height:28px">{i:error} 1 error</span>
+          <div class="grow"></div>
+          <span class="vtool">{i:book} <span class="lbl" style="color:var(--text-secondary)">Help</span></span>
+        </div>
+        <div class="editor">
+          <div class="gutter">
+            <div class="ln">1</div><div class="ln">2</div><div class="ln">3</div><div class="ln cur">4<span class="chg"></span></div><div class="ln">5</div>
+            <div class="ln">6</div><div class="ln">7</div><div class="ln">8</div><div class="ln">9</div><div class="ln">10</div>
+            <div class="ln">11</div><div class="ln">12</div><div class="ln">13</div><div class="ln">14</div><div class="ln">15</div>
+            <div class="ln">16</div><div class="ln">17</div><div class="ln">18</div><div class="ln">19</div>
+            <div class="ln"><svg class="i mark c-err" aria-hidden="true"><use href="#i-error"/></svg>20</div><div class="ln">21</div><div class="ln">22</div>
+          </div>
+          <div class="code">
+<div class="l"><span class="c"># Rowan, the guide in Meadowbrook.</span></div>
+<div class="l"><span class="c"># Greets every visitor and gives a sunberry to the first one.</span></div>
+<div class="l"><span class="k">object</span> <span class="t">Guide</span></div>
+<div class="l cur">  <span class="k">param</span> greeting<span class="p">:</span> <span class="t">Text</span> <span class="p">=</span> <span class="s">"Welcome to Meadowbrook, traveller!"</span><span class="caret"></span></div>
+<div class="l">  <span class="k">param</span> gift<span class="p">:</span> <span class="t">Asset</span><span class="p">&lt;</span><span class="t">Item</span><span class="p">&gt;</span> <span class="p">=</span> <span class="f">asset</span><span class="p">(</span><span class="s">"items/sunberry.item"</span><span class="p">)</span></div>
+<div class="l">  <span class="k">param</span> look<span class="p">:</span> <span class="t">Asset</span><span class="p">&lt;</span><span class="t">Sprite</span><span class="p">&gt;</span> <span class="p">=</span> <span class="f">asset</span><span class="p">(</span><span class="s">"sprites/rowan.sprite"</span><span class="p">)</span></div>
+<div class="l">  <span class="k">state</span> gave_berry<span class="p">:</span> <span class="t">Bool</span> <span class="p">=</span> <span class="n">false</span></div>
+<div class="l">  <span class="k">on</span> <span class="e">interact</span><span class="p">(</span>player<span class="p">)</span></div>
+<div class="l">    <span class="k">say</span> greeting <span class="k">to</span> player</div>
+<div class="l">    <span class="k">if not</span> gave_berry</div>
+<div class="l">      <span class="k">say</span> <span class="s">"Take this, it's good for the road."</span> <span class="k">to</span> player</div>
+<div class="l">      <span class="k">do</span> <span class="f">inventory</span><span class="p">.</span><span class="f">give</span><span class="p">(</span>owner<span class="p">:</span> player<span class="p">,</span> item<span class="p">:</span> gift<span class="p">,</span> count<span class="p">:</span> <span class="n">1</span><span class="p">)</span></div>
+<div class="l">      <span class="k">set</span> gave_berry <span class="p">=</span> <span class="n">true</span></div>
+<div class="l">    <span class="k">else</span></div>
+<div class="l">      <span class="k">call</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> player<span class="p">)</span></div>
+<div class="l">    <span class="k">end</span></div>
+<div class="l">  <span class="k">end</span></div>
+<div class="l"> </div>
+<div class="l">  <span class="k">proc</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> <span class="t">Entity</span><span class="p">)</span></div>
+<div class="l">    <span class="k">say</span> <span class="s">"The old bridge is east."</span> <span class="k">to</span> <span class="sq">playr</span></div>
+<div class="l">  <span class="k">end</span></div>
+<div class="l"><span class="k">end</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+<!--ELSE-->
+    <div class="main">
+      <div class="doctabs">
+<!--IF sprite-->
+        <div class="dtab">{i:map 17} meadowbrook.scene <span class="dirty"></span>{i:close 16}</div>
+        <div class="dtab">{i:script 17} guide.pscript <span class="dirty"></span>{i:close 16}</div>
+        <div class="dtab active">{i:image 17} rowan.sprite <span class="dirty"></span>{i:close 16}</div>
+        <div class="tabmore">{i:chevron 16} Open files 3</div>
+<!--ELSE-->
+        <div class="dtab active">{i:map 17} meadowbrook.scene <span class="dirty"></span>{i:close 16}</div>
+        <div class="dtab">{i:script 17} guide.pscript{i:close 16}</div>
+<!--IF compact-->
+        <div class="tabmore">More {i:chevron 16}</div>
+<!--ELSE-->
+        <div class="dtab">{i:image 17} rowan.sprite{i:close 16}</div>
+        <div class="tabmore">{i:chevron 16} Open files 3</div>
+<!--ENDIF-->
+<!--ENDIF-->
+      </div>
+<!--IF sprite-->
+      <div class="vtoolbar">
+        <span class="vtool dd outline"><span class="lbl">Animation</span><span class="val">turnaround</span>{i:chevron}</span>
+        <div class="sep"></div>
+        <span class="vtool">{i:arrow-left 18}</span><span class="vtool active">{i:play 18}</span><span class="vtool" style="transform:scaleX(-1)">{i:arrow-left 18}</span>
+        <span class="vtool active">{i:history 18} Loop</span>
+        <span class="vtool active">{i:layers 18} Onion skin</span>
+        <div class="sep"></div>
+        <span class="vtool active">{i:place 18} Pivot</span>
+        <span class="vtool">{i:grid 18} Pixel grid</span>
+        <div class="grow"></div>
+        <span class="vtool dd outline"><span class="val mono" style="font-size:13px">600%</span>{i:chevron}</span>
+        <span class="btn">{i:external 18} Open original</span>
+      </div>
+      <div class="sprite-ed">
+        <div class="sp-stage">
+          <div class="sp-frame" style="width:240px;height:444px">
+            <img class="onion" src="assets/rowan_turn_1.png" style="width:240px;height:444px" alt="">
+            <img src="assets/rowan_turn_2.png" style="width:240px;height:444px" alt="">
+            <div class="px-grid"></div><div class="bounds"></div>
+            <svg class="pivot" style="left:120px;top:432px" viewBox="0 0 26 26"><circle cx="13" cy="13" r="8" fill="none" stroke="rgba(8,18,14,.8)" stroke-width="4"/><circle cx="13" cy="13" r="8" fill="none" stroke="#DA8A52" stroke-width="2"/><path d="M13 0v26M0 13h26" stroke="#DA8A52" stroke-width="1.5"/></svg>
+          </div>
+          <div class="cursor-label" style="position:absolute;left:calc(50% + 80px);top:calc(50% + 206px)">Foot pivot <span class="mono">20, 72</span> · drag or use arrows</div>
+          <span class="ov-chip" style="position:absolute;left:16px;top:14px;height:26px">{i:layers 14} Onion skin: frame 2 shown in teal</span>
+        </div>
+        <div class="sp-side">
+          <div class="panel-head" style="height:46px"><div class="title">Frame 3 of 8</div><span class="chip">{i:image 14} 40 × 74 px</span></div>
+          <div class="field" style="padding-top:12px">
+            <div class="field-label"><span class="modified"></span>Duration {i:help 16}<span class="reset">{i:undo 14} Reset</span></div>
+            <div class="slider-row"><div class="slider"><div class="track"></div><div class="fill" style="width:24%"></div><div class="default-mark" style="left:20%"></div><div class="thumb focus" style="left:24%"></div></div>
+              <div class="input num">120<span class="suffix">ms</span></div></div>
+            <span class="link t-small">Use 120 ms for all 8 frames</span>
+          </div>
+          <div class="field">
+            <div class="field-label">Pivot {i:help 16}<span class="reset">Snap to feet</span></div>
+            <div class="row gap2"><div class="input num" style="width:50%"><span class="c3">X</span> 20<span class="suffix">px</span></div><div class="input num" style="width:50%"><span class="c3">Y</span> 72<span class="suffix">px</span></div></div>
+          </div>
+          <div class="field">
+            <div class="checkbox"><span class="box on">{i:check}</span> Loop</div>
+            <div class="row gap2 t-small c3">Speed <div class="input num" style="width:96px;height:30px">1.0<span class="suffix">×</span></div> total <span class="mono c2">0.94 s</span></div>
+          </div>
+          <div class="hsep" style="margin:6px 0"></div>
+          <div class="field">
+            <div class="field-label">Source</div>
+            <div class="t-small c2"><span class="mono">rowan_turn.png</span> · 8 frames · imported from Aseprite</div>
+            <div class="t-small c3">Pixels are edited in your art tool. Timing and pivots are edited here.</div>
+          </div>
+          <div class="field">
+            <div class="field-label">Used by</div>
+            <div class="t-small c2">{i:map 14} meadowbrook.scene · Rowan<br>{i:prefab 14} guide.prefab · default Sprite</div>
+          </div>
+        </div>
+        <div class="sp-bottom">
+          <div class="row gap3"><b class="t-label c1">Frames</b><span class="t-small c3">8 · drag to reorder · Alt+arrows move a frame</span><span class="grow"></span><span class="t-small c3">Frame 3 selected · <kbd>,</kbd> <kbd>.</kbd> step</span></div>
+          <div class="frames">
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_0.png" alt=""></div><div class="fl"><b>1</b>100</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_1.png" alt=""></div><div class="fl"><b>2</b>100</div></div>
+            <div class="fr on"><div class="fi"><img src="assets/rowan_turn_2.png" alt=""></div><div class="fl"><b>3</b>120</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_3.png" alt=""></div><div class="fl"><b>4</b>100</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_4.png" alt=""></div><div class="fl"><b>5</b>100</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_5.png" alt=""></div><div class="fl"><b>6</b>100</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_6.png" alt=""></div><div class="fl"><b>7</b>100</div></div>
+            <div class="fr"><div class="fi"><img src="assets/rowan_turn_7.png" alt=""></div><div class="fl"><b>8</b>220</div></div>
+          </div>
+          <div class="timeline">
+            <div class="blk" style="width:10.6%">1</div><div class="blk" style="width:10.6%">2</div><div class="blk on" style="width:12.8%">3 · 120 ms</div>
+            <div class="blk" style="width:10.6%">4</div><div class="blk" style="width:10.6%">5</div><div class="blk" style="width:10.6%">6</div>
+            <div class="blk" style="width:10.6%">7</div><div class="blk" style="width:23.6%;border-right:0">8 · 220 ms (hold)</div>
+            <div class="head" style="left:27%"></div>
+          </div>
+          <div class="ruler"><span>0 s</span><span>0.2</span><span>0.4</span><span>0.6</span><span>0.8</span><span>0.94 s</span></div>
+        </div>
+      </div>
+<!--ELSE-->
+      <div class="vtoolbar">
+        <span class="vtool active">{i:select}<!--IF compact--><!--ELSE--> Select <kbd>V</kbd><!--ENDIF--></span><span class="vtool">{i:move}</span>
+        <div class="sep"></div><span class="vtool">{i:brush}</span><span class="vtool">{i:eraser}</span><span class="vtool">{i:fill}</span>
+        <div class="sep"></div><span class="vtool dd"><!--IF compact--><!--ELSE--><span class="lbl">Layer</span><!--ENDIF--><span class="layer-sw" style="background:#E7C36A"></span><span class="val">Characters</span>{i:chevron}</span>
+        <div class="grow"></div>
+<!--IF compact-->
+        <span class="vtool dd outline"><span class="val">More</span>{i:chevron}</span>
+<!--ELSE-->
+        <span class="vtool">{i:undo}</span><span class="vtool">{i:redo}</span><div class="sep"></div>
+        <span class="vtool dd outline"><span class="val">Top down</span>{i:chevron}</span>
+        <span class="vtool dd outline"><span class="val mono" style="font-size:13px">200%</span>{i:chevron}</span>
+<!--ENDIF-->
+      </div>
+      <div class="stage"<!--IF compact--> style="display:block"<!--ENDIF-->>
+<!--IF compact-->
+        <div class="map" style="position:absolute;left:-150px;top:-250px;width:1280px;height:720px;box-shadow:none">
+<!--ELSE-->
+        <div class="map" style="width:1280px;height:720px">
+<!--ENDIF-->
+          <img class="art" src="assets/scene.png" style="width:1280px;height:1088px;top:-128px" alt="">
+          <div class="grid"></div>
+          <div class="name-tag" style="left:252px;top:342px">{i:character} Rowan <span class="sub">Guide</span></div>
+<!--IF default-->
+          <!-- dragging nana_wren.sprite from Files: target cell, ghost and keyboard alternative -->
+          <div class="drop-cell" style="left:512px;top:384px;width:64px;height:64px"></div>
+          <img class="drag-ghost" src="assets/nana_wren.png" style="left:517px;top:296px;width:54px;height:144px" alt="">
+          <div class="cursor-label" style="left:586px;top:408px">{i:plus 14} Place Nana Wren · Characters <span class="mono">8, 6</span></div>
+          <svg class="mouse" style="left:548px;top:356px" viewBox="0 0 24 24"><path d="M5 3.5 18.5 11l-6 1.7-2.8 6z" fill="#fff" stroke="#0d1412" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <div class="kbd-hint" style="left:620px;top:200px">
+            <div class="hh">{i:keyboard} No mouse? Same result from the keyboard</div>
+            Select <span class="mono c1">nana_wren.sprite</span> in Files, press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<b class="c1">Place on map…</b>), move the cell with the arrow keys, then <kbd>Enter</kbd>.
+          </div>
+<!--ENDIF-->
+        </div>
+<!--IF compact-->
+        <!-- context menu on villager.prefab -->
+        <div class="ctx" style="left:-6px;top:96px">
+          <div class="mi">{i:file} Open<kbd>Enter</kbd></div>
+          <div class="mi hover">{i:place} Place on map…<kbd>Ctrl Enter</kbd></div>
+          <div class="sepm"></div>
+          <div class="mi">{i:plus} New<span class="sub">{i:chevron-right 16}</span></div>
+          <div class="mi">{i:code} Rename…<kbd>F2</kbd></div>
+          <div class="mi">{i:copy} Duplicate<kbd>Ctrl D</kbd></div>
+          <div class="mi">{i:close} Move to Trash<span class="note">undoable</span><kbd>Del</kbd></div>
+          <div class="sepm"></div>
+          <div class="mi">{i:folder} Reveal in folder</div>
+          <div class="mi">{i:link} Copy relative path</div>
+        </div>
+<!--ENDIF-->
+      </div>
+<!--ENDIF-->
+      <div class="hintbar">
+<!--IF sprite-->
+        <b>Sprite</b><span class="dot">·</span><kbd>Space</kbd> play or pause<span class="dot">·</span><kbd>,</kbd> <kbd>.</kbd> previous / next frame<span class="dot">·</span>arrows nudge the pivot one pixel<span class="dot">·</span><kbd>Ctrl S</kbd> save timing and pivots
+<!--ELSE-->
+<!--IF compact-->
+        <b>Files</b><span class="dot">·</span><kbd>Enter</kbd> open<span class="dot">·</span><kbd>Ctrl Enter</kbd> place on map<span class="dot">·</span><kbd>F2</kbd> rename
+<!--ELSE-->
+        <b>Dragging nana_wren.sprite</b><span class="dot">·</span>drop on a cell to place it<span class="dot">·</span><kbd>Esc</kbd> cancel<span class="dot">·</span>keyboard: <kbd>Ctrl Enter</kbd> then arrows and <kbd>Enter</kbd><span class="dot">·</span><kbd>Ctrl Z</kbd> undo the placement
+<!--ENDIF-->
+<!--ENDIF-->
+      </div>
+    </div>
+<!--ENDIF-->
+  </div>
+
+  <div class="statusbar">
+    <span class="sb"><span style="width:8px;height:8px;border-radius:50%;background:var(--copper)"></span><span class="strong">2 unsaved</span></span>
+<!--IF compact-->
+<!--ELSE-->
+    <span class="sb">meadowbrook.scene, guide.pscript</span>
+<!--ENDIF-->
+    <div class="grow"></div>
+<!--IF script-->
+    <span class="sb mono">Ln 4, Col 61</span><span class="sb">guide.pscript · Patina Script 1</span>
+<!--ELSE-->
+<!--IF sprite-->
+    <span class="sb">rowan.sprite · frame 3 · 120 ms</span>
+<!--ELSE-->
+    <span class="sb">Characters · Floor 1</span><span class="sb mono">X 8&nbsp;&nbsp;Y 6</span>
+<!--ENDIF-->
+<!--ENDIF-->
+  </div>
+</div>
+</body>
+</html>

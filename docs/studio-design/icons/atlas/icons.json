@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "source": "docs/studio-design/icons/*.svg",
   "generator": "python docs/studio-design/tools/atlas.py",
   "color": "RGB is always white (255, 255, 255); alpha is straight (not premultiplied). Tint at draw time.",
@@ -1055,6 +1055,21 @@
       },
       "2x": {
         "x": 196,
+        "y": 196,
+        "w": 40,
+        "h": 40
+      }
+    },
+    "link": {
+      "index": 69,
+      "1x": {
+        "x": 122,
+        "y": 98,
+        "w": 20,
+        "h": 20
+      },
+      "2x": {
+        "x": 244,
         "y": 196,
         "w": 40,
         "h": 40

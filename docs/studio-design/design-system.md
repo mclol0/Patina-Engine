@@ -286,6 +286,13 @@ A 320 px list plus a 300 px detail pane. Rows 32 px in the code font; a 20 px ki
 ### Status bar and hint bar
 Status bar: 28 px, `bg.app`, 13 px `text.tertiary` with `text.secondary` for the important word. Left: save state with a copper dot when unsaved. Right: selection, layer and floor, coordinates (code font), view and zoom. Hint bar: 44 px under the viewport or editor; the active tool's name in bold, then what the mouse and keys do, with key caps. It is the in-context help for first-timers.
 
+### Files (project explorer)
+Flows: [studio-project-files.md](../design/studio-project-files.md). A 76 px activity rail on the far left (64 at compact) holds **Map**, **Files** and **Search** as icon-over-label items (22 px icon, 12.5/600 label; never icon-only in Simple). The active item uses the selected recipe with a 3 px leading `accent` bar. The Files panel is 340 px (272 at compact):
+- a filter field with **Ctrl P**, then quick filters that state counts in words ("Unsaved 2", "Problems 3", "Missing 1");
+- tree rows 30 px (folders 32, 13.5/650 in `text.secondary`), 24 px indent, a 16 px chevron, an 18 px type icon tinted by type (map green, script copper, image blue, sound lilac, prefab verdigris), the name with its extension in `text.tertiary`, and at the right an unsaved dot (copper, 8 px), a problem badge (`error`/`warning` subtle pill with icon and count) or a **Missing** chip;
+- Libraries are split under two labels: *In this project · editable* (a verdigris **Project** chip) and *Installed · read-only* (names in `text.secondary`, a version pill in the code font with a lock, and "update 0.3.2" when one exists). A footer offers **Make an editable copy**.
+Document tabs are 42 px on `bg.app`. The active tab is `bg.panel` with a 2 px `accent` top edge. An unsaved tab shows the copper dot before its close button. Overflowing tabs go into a named **Open files** menu. Drag feedback on the map: a dashed focus-colour cell, the sprite at 78% with a soft shadow, a cursor label naming what and where, and a keyboard hint card. Rename uses an inline field in the row (accent border and focus ring) and a confirmation that lists every reference it will update, with Enter bound to **Rename and update N**.
+
 ### Panels, docking and Advanced mode
 Panels are flat `bg.panel` with a 1 px `border.default` edge toward the viewport. Advanced mode adds the asset tree, hierarchy, undo history, console and profiler as docked panels and a bottom drawer that use the same header (48 px), tab and row styles. Dock tabs (egui_dock) use the side-tab recipe: underline for the focused dock, plain `text.secondary` otherwise; the drop preview is `accent` at 20% with a 2 px `accent` border.
 
