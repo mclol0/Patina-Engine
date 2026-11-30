@@ -1,0 +1,47 @@
+# Building maps in Patina Studio
+
+## Paint a path and walk it
+
+Open the sample and choose **Tiles**. Ground is already selected. Pick a path tile and paint from the player spawn to the gate. The brush outline shows which cells the next click will change. Choose **Place**, pick a villager, and click beside the path. In **Inspector**, give the villager a name. Switch to Collision, paint a fence across the path as one stroke, and leave one opening beside the villager. Press **Play** and walk through the opening. Stop returns to the same selection, camera, and unsaved map. Undo the fence stroke in one action, then save.
+
+This is the entry point for all map projects. Simple mode keeps Tiles, Place, Inspector, Play and the Problems badge visible. Map makers can finish this exercise before opening a hierarchy or choosing a projection. The E1 Studio workflow and its implementation under T-19 retain their existing ownership. The tools and admission tests below are proposals for subsequent work. [E1 Studio design](../../EDITOR_DESIGN.md)
+
+## Work on the right object
+
+The viewport toolbar shows the active floor, writable layer and snap interval. Ground, Decor and Collision use distinct icons and text. Locking a layer prevents edits through brushes, selection transforms and keyboard shortcuts. Show Collision overlays hatched cells with a legend. Solo Floor dims adjacent floors and excludes them from normal picking. These visibility and selection preferences belong to the editor session.
+
+Brush, Erase and bounded Fill work on the active layer. Fill previews the affected bounds and cell count before committing. Place previews a prefab at its authored pivot. Tiles always snap to cell coordinates. Entities can snap their pivot to a cell center, corner or configurable world-unit increment. The Inspector names the coordinate space and units. A Move gizmo constrains dragging to one axis or the active plane. During a drag the status line gives the before and after coordinates. Escape or Cancel restores the starting value.
+
+Click selects the frontmost unlocked object on the active floor. **Pick from stack** lists all candidates under the pointer with name, prefab, floor and layer, using display order and a stable ID to break ties. A canopy can therefore stay visible while selecting a villager underneath. The hierarchy offers the same selection through searchable names and IDs. Every drag has a click-to-place or numeric alternative. Labeled axis handles, distinct shapes, keyboard focus, grid nudges, zoom buttons and a Frame Selection command keep editing usable with limited pointer precision or color perception.
+
+## Keep floors, artwork and walking rules explicit
+
+A bridge illustrates why the map needs three editing views. On Ground, paint the path under the bridge. In the proposed Floors inspector, add a deck floor, draw its walkable footprint, and connect its entrances to the ground path with explicit transitions. On Decor, place the canopy and set its foot pivot or draw order. At the same XY cell, a player on the deck follows deck collision while a player below follows ground collision. Moving the canopy's pivot changes its occlusion against those players. Only an edit to the collision footprint or a floor transition changes where they can walk.
+
+The published `TileLayerDoc` has a name, an `elevation: f32` and sparse chunks. Elevation alone cannot identify a walkable floor or encode its exits. The proposed schema gives each floor and layer a persistent ID. Each collision layer names its floor and uses a project-defined collision legend. Visual layers retain elevation and drawing order. A floor transition names both endpoints and can be validated without a renderer. V1 maps open on one default floor with their original tile values. Saving new floor data requires an explicit schema migration and a recoverable original. [Published scene document](../../crates/engine_scene/src/document.rs)
+
+### Isometric editing
+
+The proposed **Diamond** view projects the same signed grid as Top Down. For cell center `(x,y)`, diamond width `w`, height `h` and active floor's projected rise `r`, the center appears at `u=(x−y)w/2`, `v=(x+y)h/2−r` before camera pan and zoom. Picking reverses the camera transform, adds back the selected floor's rise and inverts the grid projection. Round to the nearest cell center in logical grid space, with half-cell ties toward the increasing coordinate. Draw brush footprints from those logical cells, including multi-cell stamps. Pick from stack can examine the same pixel against each visible floor. A label on the cursor shows floor, layer and cell before painting. Switching views preserves the selection, tile data and entity IDs.
+
+## Save the same scene the game plays
+
+Studio and the runtime share `*.scene.json` and `*.prefab.json`. The published `SceneDocument` stores entities under scene-local `SceneEntityId(u64)` keys. An `EntityRecord` holds its ID, an optional prefab slug and a `components` map. A placed prefab stores sparse property overrides there. Show inherited values and allow a single property to revert to its prefab value. A hierarchy row points to the stable scene ID. Proposed folders organize rows independently of transform parenting. Reparenting is an explicit command that rejects cycles and preserves world pose by default. Copy allocates fresh IDs and remaps references internal to the selection. External references retain their original targets.
+
+Commit one gesture as one reversible command. The SDK already supports `PaintTileCommand::batch`, `UndoStack` and prefab placement. Multi-object commands should preflight every target, then change the whole selection together. Show dirty status after edits. Save should stage and validate the new document before replacing the last good file. Recovery autosaves remain separate from deliberate saves. Play uses `PreviewSession::start` on the current document and mounts the same game plugins, collision legend and asset versions as the runtime. Stop drops preview state. [Command SDK](../../crates/engine_scene/src/commands.rs) · [Preview SDK](../../crates/engine_scene/src/preview.rs)
+
+## Extend the map tools in stages
+
+**2D first.** Deliver the existing E1 paint/place/edit/undo/save/preview loop. Then add E2 stamps, multi-select and LDtk import. Scene data uses sparse 16-by-16 tile chunks and signed cell coordinates. A stroke crossing zero or a chunk edge records each changed cell once. Preview and rebuild only dirty visible chunks and their affected neighbors. Keep untouched chunks out of the undo record. For a large fill or stamp, compute the patch against a document revision, show progress, allow cancellation, and discard the patch if the source changed.
+
+**2.5D next.** Admit floor transitions when save/load, runtime movement, foot-pivot sorting and the collision overlay agree on the bridge case. Plugins can supply prefab categories, component descriptors, validators and proposed tool extensions that emit ordinary undoable commands. Problems should identify the offending entity, layer and cell and offer **Focus**. Extend the current entity/asset diagnostics with floor and cell locations for overlapping transitions, unknown collision values or an unreachable endpoint.
+
+**3D after renderer support.** Keep the top-down tools available. Add an opt-in perspective viewport, orbit and orthographic views, XY/XZ/YZ work planes, translation, rotation and scale gizmos, and surface snapping with a visible hit point and normal. Distinguish parent-local and world transforms on each edit. Enable these controls when the separate Phase 2 renderer supplies mesh drawing, depth-correct picking and a matching runtime camera. The existing core transform supports 3D, while the E1 scene descriptor exposes only `xy` and `z`. Full rotation and scale need versioned serialization and round-trip tests. [Renderer direction](../adr/0002-renderer-structure-pixel-perfect-and-3d-path.md) · [Published component descriptors](../../crates/engine_scene/src/registry.rs)
+
+## Acceptance walks
+
+- A first-time maker completes the opening exercise with the visible controls, reopens the map, and finds the villager's name and fence opening intact. Repeat using keyboard navigation and numeric placement.
+- Paint across four chunks around the origin. Undo once and compare serialized tile data with the starting scene. Cancel a large fill mid-preview and verify the map, dirty state and undo depth remain unchanged.
+- In Diamond view, paint a stamp across the negative-X chunk boundary on an elevated deck. Switch to Top Down, pan and zoom, then return to Diamond. The same cells and floor must be selected and the ground below must be intact.
+- Pick the villager through the canopy, walk both levels of the bridge in Play and the standalone runtime, and compare floor, collision and occlusion at each crossing. Break one transition and use Problems to focus its endpoint.
+- Once 3D is available, place a mesh on a sloped surface, rotate around a single local axis, and compare its saved transform and runtime placement after reopening. Existing 2D samples must still load and pass the original paint-and-walk exercise.
