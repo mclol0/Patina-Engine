@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui_winit::accesskit_winit;
+use engine_scene::SceneDocument;
+use glam::IVec2;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -85,7 +87,10 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
 
+    let keyboard_baseline = options.run_keyboard_acceptance.then(|| studio.doc.clone());
     let mut app = PatinaStudioDesktopApp {
+        keyboard_baseline,
+        exit_error: None,
         studio,
         ui_state: StudioUiInteraction::new(),
         options,
@@ -98,7 +103,14 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
 
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("EventLoop run failed: {e}"))
+        .map_err(|e| format!("EventLoop run failed: {e}"))?;
+    if let Some(error) = app.exit_error {
+        return Err(error);
+    }
+    if app.keyboard_baseline.is_some() {
+        return Err("Window closed before keyboard acceptance finished".to_owned());
+    }
+    Ok(())
 }
 
 struct DesktopGpuState {
@@ -116,6 +128,8 @@ struct DesktopGpuState {
 }
 
 struct PatinaStudioDesktopApp {
+    keyboard_baseline: Option<SceneDocument>,
+    exit_error: Option<String>,
     studio: StudioState,
     ui_state: StudioUiInteraction,
     options: StudioLaunchOptions,
@@ -350,9 +364,27 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                         .render(&mut static_pass, &paint_jobs, &screen_desc);
                 }
 
+                if self.rendered_frames >= KEYBOARD_CHECK_FRAME
+                    && let Some(before) = self.keyboard_baseline.take()
+                {
+                    if let Err(error) = verify_keyboard_acceptance(&before, &self.studio) {
+                        full_output.textures_delta.clear();
+                        self.exit_error = Some(error);
+                        event_loop.exit();
+                        return;
+                    }
+                    if self.options.screenshot_path.is_none()
+                        && !self.options.keep_open_after_screenshot
+                    {
+                        full_output.textures_delta.clear();
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
                 // 7. Optional full-window PNG capture once layout, fit-to-map & optional keyboard sequence settle!
                 let capture_frame = if self.options.run_keyboard_acceptance {
-                    12
+                    KEYBOARD_CHECK_FRAME
                 } else {
                     6
                 };
@@ -426,7 +458,9 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                         gpu.surface_config.format,
                         out_path,
                     ) {
-                        log::error!("Screenshot capture failed: {err}");
+                        self.exit_error = Some(format!("Screenshot capture failed: {err}"));
+                        event_loop.exit();
+                        return;
                     } else {
                         log::info!(
                             "Saved Patina Studio window screenshot to {}",
@@ -477,52 +511,78 @@ fn push_key(raw_input: &mut egui::RawInput, key: egui::Key) {
     });
 }
 
-/// Feeds real keyboard events (`Arrow` navigation + `Enter` tile painting + `Enter` prefab placement)
-/// into `egui::RawInput` so `--keyboard-accept` verifies keyboard-only map authoring end-to-end.
+const KEYBOARD_PAINT_START: IVec2 = IVec2::new(-3, 1);
+const KEYBOARD_PLACE_CELL: IVec2 = IVec2::new(-1, 2);
+const KEYBOARD_CHECK_FRAME: u32 = 14;
+
+/// Start at a known cell. Every subsequent movement and edit goes through Studio's input handler.
 fn inject_keyboard_acceptance_frame(
     frame: u32,
     raw_input: &mut egui::RawInput,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
 ) {
-    match frame {
-        2 => {
-            ui_state.request_map_keyboard_focus = true;
-            studio.cursor_tile = glam::IVec2::new(-3, 1);
-            push_key(raw_input, egui::Key::Enter);
-        }
-        3 => {
-            push_key(raw_input, egui::Key::ArrowRight);
-            push_key(raw_input, egui::Key::Enter);
-        }
-        4 => {
-            push_key(raw_input, egui::Key::ArrowRight);
-            push_key(raw_input, egui::Key::Enter);
-        }
-        5 => {
-            push_key(raw_input, egui::Key::ArrowDown);
-            push_key(raw_input, egui::Key::Enter);
-        }
-        6 => {
-            // Switch to Move/Place via real `W` shortcut and move cursor onto clear meadow at `(0, 1)`!
-            studio.cursor_tile = glam::IVec2::new(0, 1);
-            push_key(raw_input, egui::Key::W);
-        }
-        7 => {
-            // Press `Enter` to place Town Villager at `(0, 1)` via keyboard!
-            push_key(raw_input, egui::Key::Enter);
-        }
-        8 => {
-            // Return to Brush (`B`), keep keyboard focus on Map, and step to `(-1, 2)`!
-            ui_state.request_map_keyboard_focus = true;
-            studio.cursor_tile = glam::IVec2::new(-1, 2);
-            push_key(raw_input, egui::Key::B);
-        }
-        9..=13 => {
-            ui_state.request_map_keyboard_focus = true;
-        }
-        _ => {}
+    use egui::Key;
+    if frame == 1 {
+        ui_state.request_map_keyboard_focus = true;
+        studio.cursor_tile = KEYBOARD_PAINT_START;
     }
+    let key = match frame {
+        2 | 11 => Key::B,
+        3 | 5 | 7 | 10 => Key::Enter,
+        4 | 8 => Key::ArrowRight,
+        6 => Key::ArrowDown,
+        9 => Key::W,
+        12 => Key::ArrowLeft,
+        _ => return,
+    };
+    push_key(raw_input, key);
+}
+
+fn verify_keyboard_acceptance(before: &SceneDocument, studio: &StudioState) -> Result<(), String> {
+    let original = before
+        .layer("Ground")
+        .ok_or("Missing original Ground layer")?;
+    let ground = studio
+        .doc
+        .layer("Ground")
+        .ok_or("Missing edited Ground layer")?;
+    let painted = [KEYBOARD_PAINT_START, IVec2::new(-2, 1), IVec2::new(-2, 2)];
+    if !painted
+        .iter()
+        .any(|&cell| original.get_tile(cell) != ground.get_tile(cell))
+        || painted.iter().any(|&cell| ground.get_tile(cell) != 3)
+    {
+        return Err(
+            "Keyboard acceptance failed: expected the dirt brush to change the three Ground cells"
+                .into(),
+        );
+    }
+    let entity = studio
+        .selected_entity
+        .and_then(|id| studio.doc.entity(id))
+        .ok_or("Keyboard acceptance failed: no placed entity selected")?;
+    if studio.doc.entities.len() != before.entities.len() + 1
+        || before.entities.contains_key(&entity.id)
+        || entity.prefab.as_deref() != Some("npc.villager")
+    {
+        return Err("Keyboard acceptance failed: expected one new selected Town Villager".into());
+    }
+    let components = entity
+        .resolve_components(&studio.registry, &studio.prefabs)
+        .map_err(|err| err.to_string())?;
+    let cell = studio.world_to_tile(crate::state::extract_xy(&components));
+    if cell != KEYBOARD_PLACE_CELL
+        || studio.cursor_tile != IVec2::new(-2, 2)
+        || studio.active_tool != StudioTool::Brush
+        || !studio.undo.is_dirty()
+    {
+        return Err(format!(
+            "Keyboard acceptance failed: villager at {cell:?}, brush at {:?}",
+            studio.cursor_tile
+        ));
+    }
+    Ok(())
 }
 
 async fn init_desktop_gpu(
