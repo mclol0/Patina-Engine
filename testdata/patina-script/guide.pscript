@@ -1,0 +1,12 @@
+object Guide
+  state greeted: Bool = false
+
+  on interact(player)
+    if not greeted
+      say "Welcome to the valley!" to player
+      set greeted = true
+    else
+      say "The bridge is east of here." to player
+    end
+  end
+end

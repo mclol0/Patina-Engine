@@ -1,0 +1,58 @@
+{
+  "format_version": 1,
+  "source": "guide.pscript",
+  "object": "Guide",
+  "guide_instances": [7, 8],
+  "sessions": {
+    "alice": 3,
+    "bea": 4
+  },
+  "worker_counts": [1, 2, 4],
+  "checkpoint_after_tick": 10,
+  "redeliver_committed_cues_at_ticks": [12],
+  "ticks": [
+    {
+      "tick": 10,
+      "intents": [
+        { "session": "alice", "sequence": 1, "target": 7 },
+        { "session": "alice", "sequence": 1, "target": 7 }
+      ],
+      "expected_greeted": [7],
+      "expected_dialogue": [
+        { "from": 7, "to": 3, "text": "Welcome to the valley!" }
+      ]
+    },
+    {
+      "tick": 11,
+      "intents": [
+        { "session": "alice", "sequence": 1, "target": 7 },
+        { "session": "bea", "sequence": 1, "target": 7 }
+      ],
+      "expected_greeted": [7],
+      "expected_dialogue": [
+        { "from": 7, "to": 4, "text": "The bridge is east of here." }
+      ]
+    },
+    {
+      "tick": 12,
+      "intents": [
+        { "session": "bea", "sequence": 2, "target": 8 },
+        { "session": "alice", "sequence": 2, "target": 8 }
+      ],
+      "expected_greeted": [7, 8],
+      "expected_dialogue": [
+        { "from": 8, "to": 4, "text": "Welcome to the valley!" },
+        { "from": 8, "to": 3, "text": "The bridge is east of here." }
+      ]
+    },
+    {
+      "tick": 13,
+      "intents": [
+        { "session": "alice", "sequence": 2, "target": 8 },
+        { "session": "bea", "sequence": 2, "target": 8 }
+      ],
+      "expected_greeted": [7, 8],
+      "expected_dialogue": []
+    }
+  ]
+}
