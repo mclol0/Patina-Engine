@@ -1,0 +1,22 @@
+[package]
+name = "engine_debug"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Developer diagnostics, FPS/frame-time telemetry, entity inspector metadata, and collision gizmo queues (debug feature only)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+egui_overlay = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+
+[dependencies]
+engine_core.workspace = true
+engine_ecs.workspace = true
+glam.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }

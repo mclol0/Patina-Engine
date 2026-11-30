@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Tests & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux windowing & audio headers)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (native, default + optional features)
+        run: cargo clippy --workspace --all-targets --features "net,debug,steam" -- -D warnings
+
+      - name: Clippy (wasm32-unknown-unknown)
+        run: cargo clippy --workspace --lib --examples --exclude xtask --exclude engine_steam --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace --exclude xtask
+
+      - name: Verify modular feature subsets (sprites + audio without tilemap/net)
+        run: |
+          cargo check -p engine --no-default-features --features "sprites,audio"
+          cargo check -p engine --no-default-features --features "sprites,audio" --target wasm32-unknown-unknown
+
+      - name: Build web examples & report Brotli .wasm sizes
+        run: cargo run -p xtask -- size-report --release
+
+      - name: Enforce permissive licenses with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check licenses bans sources
+
+  windows-build:
+    name: Windows Native Build & Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build workspace & examples (Windows)
+        run: cargo build --workspace --examples --features debug
+      - name: Run tests (Windows)
+        run: cargo test --workspace --exclude xtask

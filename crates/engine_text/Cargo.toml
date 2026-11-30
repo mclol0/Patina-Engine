@@ -1,0 +1,17 @@
+[package]
+name = "engine_text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AngelCode BMFont and fixed-grid bitmap font layout, kerning, colour spans, and typewriter reveal."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_assets.workspace = true
+engine_render.workspace = true
+glam.workspace = true
+serde.workspace = true

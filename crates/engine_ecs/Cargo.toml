@@ -1,0 +1,16 @@
+[package]
+name = "engine_ecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ECS world extensions, parent-child hierarchy propagation, and NetEntityId <-> Entity mapping."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+hecs.workspace = true
+glam.workspace = true
+serde.workspace = true

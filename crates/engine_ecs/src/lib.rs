@@ -1,0 +1,183 @@
+#![forbid(unsafe_code)]
+//! ECS extensions over `hecs`: stable network entity mapping (`NetEntityId`, `NetEntityMap`),
+//! entity `Name` labels, and parent-child `Transform` / `Visibility` propagation (`HierarchyPlugin`).
+
+use std::collections::HashMap;
+
+use engine_core::{
+    App, GlobalTransform, InheritedVisibility, Plugin, Resources, Stage, Transform, Visibility,
+};
+pub use hecs::{
+    Bundle, CommandBuffer, DynamicBundle, Entity, NoSuchEntity, Query, QueryBorrow, World,
+};
+use serde::{Deserialize, Serialize};
+
+/// Stable network entity identifier assigned by an authoritative server (`ENGINE_REQUESTS.md` #3a).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct NetEntityId(pub u64);
+
+/// Human-readable debug label attached to an ECS entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Name(pub String);
+
+impl Name {
+    /// Creates a new `Name` component.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+}
+
+/// Parent link in a scene transform hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parent(pub Entity);
+
+/// Cached list of child entities attached to a parent.
+#[derive(Debug, Clone, Default)]
+pub struct Children(pub Vec<Entity>);
+
+/// O(1) bidirectional registry mapping authoritative `NetEntityId`s to local `hecs::Entity` handles.
+#[derive(Debug, Default)]
+pub struct NetEntityMap {
+    net_to_local: HashMap<NetEntityId, Entity>,
+    local_to_net: HashMap<Entity, NetEntityId>,
+}
+
+impl NetEntityMap {
+    /// Creates an empty `NetEntityMap`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds `net_id` to `entity`, cleaning up any stale previous association.
+    pub fn insert(&mut self, net_id: NetEntityId, entity: Entity) {
+        if let Some(prev_entity) = self.net_to_local.insert(net_id, entity) {
+            self.local_to_net.remove(&prev_entity);
+        }
+        if let Some(prev_net) = self.local_to_net.insert(entity, net_id)
+            && prev_net != net_id
+        {
+            self.net_to_local.remove(&prev_net);
+        }
+    }
+
+    /// Looks up the local `Entity` for `net_id`.
+    #[inline]
+    pub fn get_local(&self, net_id: NetEntityId) -> Option<Entity> {
+        self.net_to_local.get(&net_id).copied()
+    }
+
+    /// Looks up the `NetEntityId` for a local `Entity`.
+    #[inline]
+    pub fn get_net(&self, entity: Entity) -> Option<NetEntityId> {
+        self.local_to_net.get(&entity).copied()
+    }
+
+    /// Removes the mapping by `NetEntityId` and returns the associated local `Entity`, if any.
+    pub fn remove_by_net(&mut self, net_id: NetEntityId) -> Option<Entity> {
+        let entity = self.net_to_local.remove(&net_id)?;
+        self.local_to_net.remove(&entity);
+        Some(entity)
+    }
+
+    /// Removes the mapping by local `Entity` and returns the associated `NetEntityId`, if any.
+    pub fn remove_by_local(&mut self, entity: Entity) -> Option<NetEntityId> {
+        let net_id = self.local_to_net.remove(&entity)?;
+        self.net_to_local.remove(&net_id);
+        Some(net_id)
+    }
+
+    /// Despawns the entity mapped to `net_id` from `world` and removes its mapping.
+    pub fn despawn_by_net(&mut self, world: &mut World, net_id: NetEntityId) -> bool {
+        if let Some(entity) = self.remove_by_net(net_id) {
+            let _ = world.despawn(entity);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of active networked entities tracked.
+    pub fn len(&self) -> usize {
+        self.net_to_local.len()
+    }
+
+    /// Returns `true` if no networked entities are currently registered.
+    pub fn is_empty(&self) -> bool {
+        self.net_to_local.is_empty()
+    }
+}
+
+/// Plugin registering `NetEntityMap` and parent-child `GlobalTransform` / `InheritedVisibility` propagation.
+#[derive(Debug, Default)]
+pub struct HierarchyPlugin;
+
+impl Plugin for HierarchyPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(NetEntityMap::new());
+        app.add_system(Stage::PostUpdate, propagate_transforms_and_visibility);
+    }
+}
+
+/// Propagates `Transform` -> `GlobalTransform` and `Visibility` -> `InheritedVisibility` for parented entities.
+pub fn propagate_transforms_and_visibility(world: &mut World, _resources: &mut Resources) {
+    let mut updates: Vec<(Entity, GlobalTransform, InheritedVisibility)> = Vec::new();
+
+    for (child, parent, local_tf) in world.query::<(Entity, &Parent, &Transform)>().iter() {
+        let parent_tf = world
+            .get::<&GlobalTransform>(parent.0)
+            .map(|g| g.0)
+            .or_else(|_| {
+                world
+                    .get::<&Transform>(parent.0)
+                    .map(|t| t.compute_matrix())
+            })
+            .unwrap_or(glam::Mat4::IDENTITY);
+        let parent_vis = world
+            .get::<&InheritedVisibility>(parent.0)
+            .map(|v| v.0)
+            .or_else(|_| world.get::<&Visibility>(parent.0).map(|v| v.visible))
+            .unwrap_or(true);
+        let self_vis = world
+            .get::<&Visibility>(child)
+            .map(|v| v.visible)
+            .unwrap_or(true);
+
+        updates.push((
+            child,
+            GlobalTransform(parent_tf * local_tf.compute_matrix()),
+            InheritedVisibility(parent_vis && self_vis),
+        ));
+    }
+
+    for (entity, global_tf, inh_vis) in updates {
+        if let Ok(mut g) = world.get::<&mut GlobalTransform>(entity) {
+            *g = global_tf;
+        }
+        if let Ok(mut v) = world.get::<&mut InheritedVisibility>(entity) {
+            *v = inh_vis;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_entity_map_tracks_spawn_and_despawn_cleanly() {
+        let mut world = World::new();
+        let mut map = NetEntityMap::new();
+
+        let e1 = world.spawn((NetEntityId(101), Transform::from_xy(4.0, 8.0)));
+        map.insert(NetEntityId(101), e1);
+
+        assert_eq!(map.get_local(NetEntityId(101)), Some(e1));
+        assert_eq!(map.get_net(e1), Some(NetEntityId(101)));
+
+        assert!(map.despawn_by_net(&mut world, NetEntityId(101)));
+        assert!(map.get_local(NetEntityId(101)).is_none());
+        assert!(!world.contains(e1));
+    }
+}

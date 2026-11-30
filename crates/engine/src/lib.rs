@@ -1,0 +1,88 @@
+#![forbid(unsafe_code)]
+//! Thin modular facade crate re-exporting engine subsystems behind granular Cargo features.
+//!
+//! Games can depend on `engine` with default features or pick minimal subsets such as
+//! `default-features = false, features = ["sprites", "audio"]`.
+
+pub use engine_core as core;
+pub use engine_ecs as ecs;
+pub use glam;
+pub use log;
+
+#[cfg(feature = "platform")]
+pub use engine_platform as platform;
+#[cfg(feature = "platform")]
+pub use engine_platform as window;
+
+#[cfg(feature = "assets")]
+pub use engine_assets as assets;
+
+#[cfg(feature = "input")]
+pub use engine_input as input;
+
+#[cfg(feature = "render")]
+pub use engine_render as render;
+
+#[cfg(feature = "sprites")]
+pub use engine_sprite as sprite;
+
+#[cfg(feature = "tilemap")]
+pub use engine_tilemap as tilemap;
+
+#[cfg(feature = "text")]
+pub use engine_text as text;
+
+#[cfg(feature = "ui")]
+pub use engine_ui as ui;
+
+#[cfg(feature = "audio")]
+pub use engine_audio as audio;
+
+#[cfg(feature = "net")]
+pub use engine_net as net;
+
+#[cfg(feature = "debug")]
+pub use engine_debug as debug;
+
+#[cfg(all(feature = "steam", not(target_arch = "wasm32")))]
+pub use engine_steam as steam;
+
+/// Commonly used types re-exported for ergonomic app setup.
+pub mod prelude {
+    pub use crate::core::{
+        App, AppConfig, Color, ComputedViewport, Entity, EventReader, EventSeq, EventSeqGenerator,
+        Events, GlobalTransform, InheritedVisibility, LocalStorage, Plugin, PreviousTransform,
+        RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent,
+        SimTick, Stage, Time, Transform, ViewportConfig, Visibility, World, YSort,
+    };
+    pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
+
+    #[cfg(feature = "platform")]
+    pub use crate::platform::{
+        FirstUserGestureEvent, PlatformPlugin, ScreenOrientationState, UserGestureUnlock,
+        WindowConfig, WindowLifecycleEvent, WindowMode, WindowResource,
+        register_gesture_unlock_callback,
+    };
+
+    #[cfg(feature = "assets")]
+    pub use crate::assets::{
+        AnimationSetAsset, AnimationSetHandle, Asset, AssetEvent, AssetLoadState, AssetManifest,
+        AssetPlugin, AssetServer, AtlasAsset, AtlasHandle, AudioAsset, AudioFormat, AudioHandle,
+        AudioLoopMeta, FontAsset, FontHandle, Handle, ImageAsset, ImageHandle, PaletteAsset,
+        PaletteHandle, TilemapAsset, TilemapHandle,
+    };
+
+    #[cfg(feature = "input")]
+    pub use crate::input::{
+        ActionMap, ActiveInputDevice, GamepadButtonKind, InputBinding, InputPlugin, InputState,
+        KeyCode, MouseButton, VirtualTouchControls,
+    };
+
+    #[cfg(feature = "net")]
+    pub use crate::net::{
+        LoopbackTransport, NetEvent, NetPlugin, Transport, WsClient, WsConfig, WsError,
+    };
+
+    #[cfg(feature = "debug")]
+    pub use crate::debug::{DebugGizmo, DebugGizmos, DebugPlugin, FrameDiagnostics, RenderStats};
+}

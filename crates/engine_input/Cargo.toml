@@ -1,0 +1,27 @@
+[package]
+name = "engine_input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Action mapping, runtime rebinding, keyboard/mouse/gamepad/touch state, active-device detection, and virtual D-pad helpers."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_platform.workspace = true
+glam.workspace = true
+winit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gilrs.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true

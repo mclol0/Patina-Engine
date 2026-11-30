@@ -1,0 +1,15 @@
+# Build artifacts (also redirected outside OneDrive via .cargo/config.toml)
+/target/
+/dist/
+/web-dist/
+
+# Local settings / temp files
+*.log
+.DS_Store
+Thumbs.db
+
+# Never commit secrets
+.env
+.env.*
+*.pem
+*.key

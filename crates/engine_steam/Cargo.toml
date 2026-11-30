@@ -1,0 +1,15 @@
+[package]
+name = "engine_steam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional desktop-only Steam / Steam Deck runtime integration."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+log.workspace = true
+serde.workspace = true

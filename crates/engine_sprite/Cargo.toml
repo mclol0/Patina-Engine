@@ -1,0 +1,19 @@
+[package]
+name = "engine_sprite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Aseprite JSON and fixed-grid sprite-sheet animation clips, tags, ping-pong playback, and frame events."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_ecs.workspace = true
+engine_assets.workspace = true
+engine_render.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

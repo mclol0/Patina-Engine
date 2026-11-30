@@ -1,0 +1,51 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Modular Rust 2D/2.5D (and future 3D) game engine targeting web (wasm32) and desktop."
+
+[lints]
+workspace = true
+
+[features]
+default = ["platform", "assets", "input", "render", "sprites", "tilemap", "text", "ui", "audio"]
+platform = ["dep:engine_platform"]
+assets = ["dep:engine_assets"]
+input = ["dep:engine_input", "platform"]
+render = ["dep:engine_render", "platform", "assets"]
+sprites = ["dep:engine_sprite", "render"]
+tilemap = ["dep:engine_tilemap", "render"]
+text = ["dep:engine_text", "render"]
+ui = ["dep:engine_ui", "text", "input"]
+audio = ["dep:engine_audio", "assets", "platform"]
+net = ["dep:engine_net"]
+debug = ["dep:engine_debug"]
+steam = ["dep:engine_steam"]
+
+[dependencies]
+engine_core.workspace = true
+engine_ecs.workspace = true
+engine_platform = { workspace = true, optional = true }
+engine_assets = { workspace = true, optional = true }
+engine_input = { workspace = true, optional = true }
+engine_render = { workspace = true, optional = true }
+engine_sprite = { workspace = true, optional = true }
+engine_tilemap = { workspace = true, optional = true }
+engine_text = { workspace = true, optional = true }
+engine_ui = { workspace = true, optional = true }
+engine_audio = { workspace = true, optional = true }
+engine_net = { workspace = true, optional = true }
+engine_debug = { workspace = true, optional = true }
+engine_steam = { workspace = true, optional = true }
+glam.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+wgpu.workspace = true
+pollster.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true

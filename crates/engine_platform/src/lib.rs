@@ -1,0 +1,618 @@
+#![forbid(unsafe_code)]
+//! Cross-platform `winit` window lifecycle, desktop fullscreen/borderless/Steam Deck presets,
+//! web `<canvas>` auto-attachment, `visibilitychange` tab-hidden pause, raw input forwarding,
+//! and synchronous browser user-gesture unlock hooks (`engine-seams-v1` seams `(d)` & `(f)`).
+
+pub mod gesture;
+
+use std::sync::Arc;
+
+use engine_core::{App, AppConfig, Plugin, Stage, Time};
+use glam::{UVec2, Vec2};
+use serde::{Deserialize, Serialize};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::window::Fullscreen;
+use winit::window::{Window, WindowAttributes, WindowId};
+
+pub use gesture::{FirstUserGestureEvent, UserGestureUnlock, register_gesture_unlock_callback};
+/// Re-exported raw `winit` window type so `engine_render` and examples don't need a separate direct `winit` import just to name `Arc<WinitWindow>`.
+pub use winit::window::Window as WinitWindow;
+
+/// Desktop window presentation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowMode {
+    /// Resizable OS window.
+    #[default]
+    Windowed,
+    /// Borderless fullscreen on the current monitor (ideal for Steam / Steam Deck).
+    BorderlessFullscreen,
+    /// Exclusive fullscreen (falls back to borderless where unsupported).
+    ExclusiveFullscreen,
+}
+
+/// Device screen orientation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScreenOrientationState {
+    /// Width >= Height.
+    #[default]
+    Landscape,
+    /// Height > Width.
+    Portrait,
+}
+
+impl ScreenOrientationState {
+    /// Infers orientation from `size`.
+    pub fn from_size(size: UVec2) -> Self {
+        if size.y > size.x {
+            Self::Portrait
+        } else {
+            Self::Landscape
+        }
+    }
+}
+
+/// Configuration for `PlatformPlugin`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowConfig {
+    /// Initial logical window size on desktop (`1280×720` default; use `steam_deck()` for `1280×800`).
+    pub initial_size: UVec2,
+    /// Minimum logical window size.
+    pub min_size: UVec2,
+    /// Initial window mode.
+    pub mode: WindowMode,
+    /// Request vertical sync (`PresentMode::Fifo`).
+    pub vsync: bool,
+    /// Allow window resizing.
+    pub resizable: bool,
+    /// HTML `<canvas>` element ID to attach or create on `wasm32`.
+    pub canvas_id: String,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            initial_size: UVec2::new(1280, 720),
+            min_size: UVec2::new(320, 180),
+            mode: WindowMode::Windowed,
+            vsync: true,
+            resizable: true,
+            canvas_id: "engine-canvas".to_owned(),
+        }
+    }
+}
+
+impl WindowConfig {
+    /// Preset targeting Steam Deck native display (`1280×800`).
+    pub fn steam_deck() -> Self {
+        Self {
+            initial_size: UVec2::new(1280, 800),
+            ..Self::default()
+        }
+    }
+}
+
+/// Shared window resource inserted into `App.resources` once the OS/browser window is ready.
+///
+/// `window` is an `Arc<winit::window::Window>`, which implements `HasWindowHandle + HasDisplayHandle + Send + Sync + 'static`,
+/// allowing `engine_render` to call `wgpu::Instance::create_surface(win.window.clone())` in 100% safe Rust!
+pub struct WindowResource {
+    /// Underlying `winit` window handle.
+    pub window: Arc<Window>,
+    /// Current backing framebuffer size in physical pixels.
+    pub physical_size: UVec2,
+    /// Current DPI scale factor.
+    pub scale_factor: f64,
+    /// Current window mode.
+    pub mode: WindowMode,
+    /// Requested vsync preference (`engine_render` reads this when configuring `SurfaceConfiguration`).
+    pub vsync: bool,
+    /// Whether the window currently has input focus.
+    pub focused: bool,
+    /// Whether the window/tab is currently visible (`false` when minimized or browser tab hidden).
+    pub visible: bool,
+    /// Current portrait/landscape orientation.
+    pub orientation: ScreenOrientationState,
+}
+
+impl WindowResource {
+    /// Applies a new `WindowMode` at runtime (desktop windowed <-> borderless fullscreen, or web Fullscreen API).
+    pub fn set_mode(&mut self, mode: WindowMode) {
+        self.mode = mode;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match mode {
+                WindowMode::Windowed => self.window.set_fullscreen(None),
+                WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen => {
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if matches!(
+                mode,
+                WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen
+            ) && let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(el) = doc.document_element()
+            {
+                let _ = el.request_fullscreen();
+            }
+        }
+    }
+}
+
+/// Lifecycle events emitted into `Events<WindowLifecycleEvent>` (`engine-seams-v1` seam `(d)`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowLifecycleEvent {
+    /// Window and raw surface handle are ready for `engine_render` initialization.
+    Created {
+        /// Initial physical framebuffer size.
+        physical_size: UVec2,
+        /// Initial DPI scale factor.
+        scale_factor: f64,
+    },
+    /// Physical framebuffer size changed.
+    Resized {
+        /// New physical size in pixels (`>= 1×1`).
+        physical_size: UVec2,
+        /// Current DPI scale factor.
+        scale_factor: f64,
+    },
+    /// Monitor DPI scale factor changed.
+    ScaleFactorChanged {
+        /// New DPI scale factor.
+        scale_factor: f64,
+        /// Updated physical size.
+        physical_size: UVec2,
+    },
+    /// Input focus gained or lost.
+    FocusChanged(bool),
+    /// Window/tab visibility changed (`false` = hidden tab / minimized).
+    VisibilityChanged(bool),
+    /// Device orientation switched between Portrait and Landscape.
+    OrientationChanged(ScreenOrientationState),
+    /// User requested window close.
+    CloseRequested,
+}
+
+/// Raw keyboard, mouse, and touch events forwarded from `winit` into `Events<RawInputEvent>`
+/// for consumption by `engine_input`, `engine_ui`, and `engine_debug`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawInputEvent {
+    /// Physical keyboard key state change.
+    Key {
+        /// Physical key code.
+        key: KeyCode,
+        /// Pressed or released.
+        pressed: bool,
+        /// True if generated by key auto-repeat.
+        repeat: bool,
+    },
+    /// Mouse button state change.
+    MouseButton {
+        /// Mouse button.
+        button: MouseButton,
+        /// Pressed or released.
+        pressed: bool,
+    },
+    /// Cursor moved in physical window coordinates.
+    CursorMoved {
+        /// Physical pixel position `(x, y)`.
+        position: Vec2,
+    },
+    /// Mouse wheel scrolled.
+    MouseWheel {
+        /// Scroll delta `(dx, dy)` in lines/pixels.
+        delta: Vec2,
+    },
+    /// Multi-touch contact event.
+    Touch {
+        /// Unique finger/contact identifier.
+        id: u64,
+        /// Started, Moved, Ended, or Cancelled.
+        phase: TouchPhaseKind,
+        /// Physical pixel position `(x, y)`.
+        position: Vec2,
+    },
+}
+
+/// Simplified serializable touch phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchPhaseKind {
+    /// Finger touched screen.
+    Started,
+    /// Finger moved across screen.
+    Moved,
+    /// Finger lifted cleanly.
+    Ended,
+    /// Touch interrupted by OS/browser.
+    Cancelled,
+}
+
+/// Platform plugin registering window events, gesture unlock hooks, and the `winit` runner.
+#[derive(Debug, Clone, Default)]
+pub struct PlatformPlugin {
+    /// Window creation settings.
+    pub window: WindowConfig,
+}
+
+impl Plugin for PlatformPlugin {
+    fn build(&self, app: &mut App) {
+        let cfg = self.window.clone();
+        app.insert_resource(cfg);
+        app.insert_resource(UserGestureUnlock::new());
+        app.add_event::<WindowLifecycleEvent>();
+        app.add_event::<RawInputEvent>();
+        app.add_event::<FirstUserGestureEvent>();
+
+        // Flush first-gesture unlock event into ECS Events<FirstUserGestureEvent> in PreUpdate.
+        app.add_system(Stage::PreUpdate, |_world, res| {
+            let fired = res
+                .get_mut::<UserGestureUnlock>()
+                .map(UserGestureUnlock::take_newly_unlocked_event)
+                .unwrap_or(false);
+            if fired {
+                res.send_event(FirstUserGestureEvent);
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            sync_web_visibility_and_canvas_size(res);
+        });
+
+        app.set_runner(run_winit_app);
+    }
+}
+
+struct WinitAppHandler {
+    app: App,
+    window_id: Option<WindowId>,
+}
+
+impl ApplicationHandler for WinitAppHandler {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.resources.contains::<WindowResource>() {
+            return;
+        }
+
+        let title = self
+            .app
+            .resources
+            .get::<AppConfig>()
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Engine".to_owned());
+        let win_cfg = self
+            .app
+            .resources
+            .get::<WindowConfig>()
+            .cloned()
+            .unwrap_or_default();
+
+        let mut attrs = WindowAttributes::default()
+            .with_title(title)
+            .with_resizable(win_cfg.resizable)
+            .with_inner_size(LogicalSize::new(
+                f64::from(win_cfg.initial_size.x),
+                f64::from(win_cfg.initial_size.y),
+            ))
+            .with_min_inner_size(LogicalSize::new(
+                f64::from(win_cfg.min_size.x),
+                f64::from(win_cfg.min_size.y),
+            ));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            win_cfg.mode,
+            WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen
+        ) {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            attrs = attach_or_create_web_canvas(attrs, &win_cfg.canvas_id);
+            gesture::install_web_dom_gesture_listeners();
+        }
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create winit window"),
+        );
+        self.window_id = Some(window.id());
+
+        let inner: PhysicalSize<u32> = window.inner_size();
+        let physical_size = UVec2::new(inner.width.max(1), inner.height.max(1));
+        let scale_factor = window.scale_factor();
+        let orientation = ScreenOrientationState::from_size(physical_size);
+
+        self.app.resources.insert(WindowResource {
+            window: Arc::clone(&window),
+            physical_size,
+            scale_factor,
+            mode: win_cfg.mode,
+            vsync: win_cfg.vsync,
+            focused: true,
+            visible: true,
+            orientation,
+        });
+
+        self.app
+            .resources
+            .send_event(WindowLifecycleEvent::Created {
+                physical_size,
+                scale_factor,
+            });
+
+        self.app.run_startup_if_needed();
+        window.request_redraw();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.window_id != Some(window_id) {
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.app
+                    .resources
+                    .send_event(WindowLifecycleEvent::CloseRequested);
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                let physical_size = UVec2::new(new_size.width.max(1), new_size.height.max(1));
+                let mut prev_orientation = ScreenOrientationState::Landscape;
+                let mut scale_factor = 1.0;
+                if let Some(win) = self.app.resources.get_mut::<WindowResource>() {
+                    prev_orientation = win.orientation;
+                    win.physical_size = physical_size;
+                    scale_factor = win.scale_factor;
+                    win.orientation = ScreenOrientationState::from_size(physical_size);
+                }
+                self.app
+                    .resources
+                    .send_event(WindowLifecycleEvent::Resized {
+                        physical_size,
+                        scale_factor,
+                    });
+                let next_orientation = ScreenOrientationState::from_size(physical_size);
+                if next_orientation != prev_orientation {
+                    self.app
+                        .resources
+                        .send_event(WindowLifecycleEvent::OrientationChanged(next_orientation));
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                inner_size_writer: _,
+            } => {
+                let mut physical_size = UVec2::new(1, 1);
+                if let Some(win) = self.app.resources.get_mut::<WindowResource>() {
+                    let s = win.window.inner_size();
+                    physical_size = UVec2::new(s.width.max(1), s.height.max(1));
+                    win.scale_factor = scale_factor;
+                    win.physical_size = physical_size;
+                }
+                self.app
+                    .resources
+                    .send_event(WindowLifecycleEvent::ScaleFactorChanged {
+                        scale_factor,
+                        physical_size,
+                    });
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(win) = self.app.resources.get_mut::<WindowResource>() {
+                    win.focused = focused;
+                }
+                self.app
+                    .resources
+                    .send_event(WindowLifecycleEvent::FocusChanged(focused));
+            }
+            WindowEvent::Occluded(occluded) => {
+                let visible = !occluded;
+                if let Some(win) = self.app.resources.get_mut::<WindowResource>() {
+                    win.visible = visible;
+                }
+                if let Some(time) = self.app.resources.get_mut::<Time>() {
+                    time.set_paused(!visible);
+                }
+                self.app
+                    .resources
+                    .send_event(WindowLifecycleEvent::VisibilityChanged(visible));
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    let pressed = event.state == ElementState::Pressed;
+                    if pressed {
+                        gesture::notify_user_gesture();
+                    }
+                    self.app.resources.send_event(RawInputEvent::Key {
+                        key,
+                        pressed,
+                        repeat: event.repeat,
+                    });
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if pressed {
+                    gesture::notify_user_gesture();
+                }
+                self.app
+                    .resources
+                    .send_event(RawInputEvent::MouseButton { button, pressed });
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.app.resources.send_event(RawInputEvent::CursorMoved {
+                    position: Vec2::new(position.x as f32, position.y as f32),
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => Vec2::new(x, y),
+                    MouseScrollDelta::PixelDelta(p) => Vec2::new(p.x as f32, p.y as f32),
+                };
+                self.app
+                    .resources
+                    .send_event(RawInputEvent::MouseWheel { delta: d });
+            }
+            WindowEvent::Touch(touch) => {
+                if matches!(touch.phase, TouchPhase::Started) {
+                    gesture::notify_user_gesture();
+                }
+                let phase = match touch.phase {
+                    TouchPhase::Started => TouchPhaseKind::Started,
+                    TouchPhase::Moved => TouchPhaseKind::Moved,
+                    TouchPhase::Ended => TouchPhaseKind::Ended,
+                    TouchPhase::Cancelled => TouchPhaseKind::Cancelled,
+                };
+                self.app.resources.send_event(RawInputEvent::Touch {
+                    id: touch.id,
+                    phase,
+                    position: Vec2::new(touch.location.x as f32, touch.location.y as f32),
+                });
+            }
+            WindowEvent::RedrawRequested => {
+                self.app.tick_frame();
+                if let Some(win) = self.app.resources.get::<WindowResource>()
+                    && win.visible
+                {
+                    win.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(win) = self.app.resources.get::<WindowResource>()
+            && win.visible
+        {
+            win.window.request_redraw();
+        }
+    }
+}
+
+fn run_winit_app(app: App) {
+    let event_loop = EventLoop::new().expect("Failed to create winit EventLoop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut handler = WinitAppHandler {
+            app,
+            window_id: None,
+        };
+        event_loop
+            .run_app(&mut handler)
+            .expect("winit event loop exited with error");
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        let handler = WinitAppHandler {
+            app,
+            window_id: None,
+        };
+        event_loop.spawn_app(handler);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attach_or_create_web_canvas(attrs: WindowAttributes, canvas_id: &str) -> WindowAttributes {
+    use wasm_bindgen::JsCast;
+    use winit::platform::web::WindowAttributesExtWebSys;
+
+    let Some(window) = web_sys::window() else {
+        return attrs;
+    };
+    let Some(document) = window.document() else {
+        return attrs;
+    };
+
+    let canvas: Option<web_sys::HtmlCanvasElement> = document
+        .get_element_by_id(canvas_id)
+        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+        .or_else(|| {
+            let el = document.create_element("canvas").ok()?;
+            el.set_id(canvas_id);
+            let _ = el.set_attribute(
+                "style",
+                "display:block;width:100vw;height:100vh;touch-action:none;image-rendering:pixelated;outline:none;",
+            );
+            if let Some(body) = document.body() {
+                let _ = body.append_child(&el);
+            }
+            el.dyn_into::<web_sys::HtmlCanvasElement>().ok()
+        });
+
+    attrs.with_canvas(canvas)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_web_visibility_and_canvas_size(res: &mut engine_core::Resources) {
+    let Some(web_win) = web_sys::window() else {
+        return;
+    };
+    let Some(doc) = web_win.document() else {
+        return;
+    };
+
+    let is_visible = doc.visibility_state() != web_sys::VisibilityState::Hidden;
+    let mut vis_changed = false;
+    let mut resize_event: Option<(UVec2, f64)> = None;
+
+    if let Some(win_res) = res.get_mut::<WindowResource>() {
+        if win_res.visible != is_visible {
+            win_res.visible = is_visible;
+            vis_changed = true;
+        }
+        let dpr = web_win.device_pixel_ratio().max(1.0);
+        let css_w = web_win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1280.0);
+        let css_h = web_win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(720.0);
+        let target_phys = UVec2::new(
+            ((css_w * dpr).round() as u32).max(1),
+            ((css_h * dpr).round() as u32).max(1),
+        );
+        if target_phys != win_res.physical_size {
+            let _ = win_res
+                .window
+                .request_inner_size(PhysicalSize::new(target_phys.x, target_phys.y));
+            win_res.physical_size = target_phys;
+            win_res.scale_factor = dpr;
+            resize_event = Some((target_phys, dpr));
+        }
+    }
+
+    if vis_changed {
+        if let Some(time) = res.get_mut::<Time>() {
+            time.set_paused(!is_visible);
+        }
+        res.send_event(WindowLifecycleEvent::VisibilityChanged(is_visible));
+    }
+    if let Some((physical_size, scale_factor)) = resize_event {
+        res.send_event(WindowLifecycleEvent::Resized {
+            physical_size,
+            scale_factor,
+        });
+    }
+}

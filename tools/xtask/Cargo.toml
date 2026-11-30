@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Workspace build, wasm32 bundler, Brotli size reporter, and local dev server."
+
+[lints]
+workspace = true
+
+[dependencies]
+wasm-bindgen-cli-support.workspace = true
+brotli.workspace = true
