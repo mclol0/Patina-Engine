@@ -619,12 +619,6 @@ impl JobPool {
                 if cancel.is_cancelled() {
                     return Err(JobError::Cancelled);
                 }
-                // Route single-worker reference through the worker thread when native so thread accounting & queue bounds apply!
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.inner.is_some() && items.len() <= 64 {
-                    let f_arc = Arc::new(&f);
-                    let _ = f_arc;
-                }
                 let val = f(idx, item, cancel).map_err(JobError::TaskFailed)?;
                 out.push(val);
             }
@@ -794,17 +788,13 @@ pub struct DeterministicBatchReport<E> {
     pub conflict_replays: usize,
 }
 
-type SpeculativeEntry<E> = (
-    AccessFootprint,
-    Option<(BTreeMap<u64, u64>, StagedBatch<E>)>,
-);
+type SpeculativeEntry<E> = Option<(BTreeMap<u64, u64>, StagedBatch<E>)>;
 
-/// Evaluates `handlers` speculatively in parallel on `pool` against an immutable snapshot of `state`
-/// and commits in **strict canonical sequence order `0..handlers.len()`** (`SCRIPTING_DESIGN.md` lines 156–160).
+/// Evaluates a batch in canonical handler order. One worker evaluates each handler once against
+/// the preceding writes. Multiple workers may speculate using the host's declared read sets.
 ///
-/// Any handler whose read-set versions were invalidated by an earlier handler's write in the same
-/// tick (or marked `serial_only`) is deterministically re-evaluated on the serial commit lane so
-/// `1`, `2`, `4`, and `N` workers ALWAYS produce bit-for-bit identical `VersionedState` and `committed_effects`!
+/// Evaluation must stage all effects in the returned batch. Successful completion publishes state
+/// and returns its ordered effects together. Cancellation observed before publication discards both.
 pub fn execute_deterministic_handlers<H, E, EvalFn>(
     pool: &JobPool,
     state: &mut VersionedState,
@@ -831,21 +821,15 @@ where
 
     let snapshot = Arc::new(state.clone());
     let eval_arc = Arc::new(evaluate);
-    let foot_arc = Arc::new(footprint_of);
-
-    // Stage 1: Speculative parallel evaluation of all non-serial handlers against `snapshot`!
-    let eval_for_pool = Arc::clone(&eval_arc);
-    let foot_for_pool = Arc::clone(&foot_arc);
-    let snap_for_pool = Arc::clone(&snapshot);
-
-    let speculative: Vec<SpeculativeEntry<E>> =
-        pool.par_map_ordered(handlers, cancel, move |seq_idx, h, tok| {
-            if tok.is_cancelled() {
-                return Err("cancelled".to_owned());
-            }
-            let fp = foot_for_pool(h);
+    let speculative: Vec<SpeculativeEntry<E>> = if pool.worker_count() == 1 {
+        vec![None; handlers.len()]
+    } else {
+        let eval_for_pool = Arc::clone(&eval_arc);
+        let snap_for_pool = Arc::clone(&snapshot);
+        let results = pool.par_map_ordered(handlers, cancel, move |seq_idx, h, _| {
+            let fp = footprint_of(h);
             if fp.serial_only {
-                return Ok((fp, None));
+                return Ok(None);
             }
             let mut read_versions = BTreeMap::new();
             for &rk in &fp.reads {
@@ -853,15 +837,21 @@ where
                 read_versions.insert(rk, ver);
             }
             let batch = eval_for_pool(seq_idx, h, &snap_for_pool);
-            Ok((fp, Some((read_versions, batch))))
-        })?;
+            Ok(Some((read_versions, batch)))
+        });
+        if cancel.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+        results?
+    };
 
-    // Stage 2: Canonical serial commit in strict enqueue order `0..handlers.len()`!
+    // Reuse the snapshot storage for private ordered writes until the whole batch succeeds.
+    let mut working = Arc::unwrap_or_clone(snapshot);
     let mut committed_effects = Vec::new();
     let mut speculative_evaluations = 0;
     let mut conflict_replays = 0;
 
-    for (seq_idx, (h, (fp, spec_opt))) in handlers.iter().zip(speculative).enumerate() {
+    for (seq_idx, (h, spec_opt)) in handlers.iter().zip(speculative).enumerate() {
         if cancel.is_cancelled() {
             return Err(JobError::Cancelled);
         }
@@ -870,26 +860,27 @@ where
                 speculative_evaluations += 1;
                 let conflict = read_versions
                     .iter()
-                    .any(|(&rk, &snap_ver)| state.get_versioned(rk).0 != snap_ver);
+                    .any(|(&rk, &snap_ver)| working.get_versioned(rk).0 != snap_ver);
                 if conflict {
                     conflict_replays += 1;
-                    eval_arc(seq_idx, h, state)
+                    eval_arc(seq_idx, h, &working)
                 } else {
                     staged
                 }
             }
-            None => {
-                let _ = fp;
-                eval_arc(seq_idx, h, state)
-            }
+            None => eval_arc(seq_idx, h, &working),
         };
 
-        state.apply_writes(&final_batch.writes);
+        working.apply_writes(&final_batch.writes);
         for eff in final_batch.effects {
             committed_effects.push((seq_idx, eff));
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(JobError::Cancelled);
+    }
+    *state = working;
     Ok(DeterministicBatchReport {
         committed_effects,
         speculative_evaluations,
@@ -901,6 +892,79 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn single_worker_reference_evaluates_once_against_each_preceding_commit() {
+        let pool = JobPool::single_worker_reference();
+        let mut state = VersionedState::new();
+        state.insert(7, 4);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&observed);
+        let report = execute_deterministic_handlers(
+            &pool,
+            &mut state,
+            &[2, 1, 5],
+            &JobCancelToken::new(),
+            |_| AccessFootprint {
+                reads: BTreeSet::from([7]),
+                writes: BTreeSet::from([7]),
+                serial_only: false,
+            },
+            move |seq, delta, current| {
+                let before = current.get(7);
+                recorder.lock().unwrap().push((seq, before));
+                StagedBatch {
+                    writes: BTreeMap::from([(7, before + delta)]),
+                    effects: vec![before + delta],
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*observed.lock().unwrap(), [(0, 4), (1, 6), (2, 7)]);
+        assert_eq!(state.get_versioned(7), (4, 12));
+        assert_eq!(report.committed_effects, [(0, 6), (1, 7), (2, 12)]);
+        assert_eq!(report.speculative_evaluations, 0);
+        assert_eq!(report.conflict_replays, 0);
+    }
+
+    #[test]
+    fn cancellation_inside_a_handler_preserves_the_entire_pre_batch_state() {
+        for pool in [
+            JobPool::single_worker_reference(),
+            JobPool::with_workers(2, 4),
+            JobPool::with_workers(4, 4),
+        ] {
+            for stop_at in [1, 2] {
+                let mut state = VersionedState::new();
+                state.insert(7, 10);
+                let before = state.clone();
+                let cancel = JobCancelToken::new();
+                let trigger = cancel.clone();
+                let result = execute_deterministic_handlers(
+                    &pool,
+                    &mut state,
+                    &[0, 1, 2],
+                    &cancel,
+                    |_| AccessFootprint {
+                        serial_only: true,
+                        ..Default::default()
+                    },
+                    move |seq, _, current| {
+                        if seq == stop_at {
+                            trigger.cancel();
+                        }
+                        let next = current.get(7) + 1;
+                        StagedBatch {
+                            writes: BTreeMap::from([(7, next)]),
+                            effects: vec![next],
+                        }
+                    },
+                );
+                assert_eq!(result, Err(JobError::Cancelled), "cancel at {stop_at}");
+                assert_eq!(state, before, "cancel at {stop_at}");
+            }
+        }
+    }
 
     #[test]
     fn bounded_queue_enforces_capacity_and_cancellation_skips_teardown_jobs() {
@@ -1071,7 +1135,10 @@ mod tests {
         assert_eq!(st_4, ref_state);
         assert_eq!(rep_2.committed_effects, ref_rep.committed_effects);
         assert_eq!(rep_4.committed_effects, ref_rep.committed_effects);
-        // Shared door was touched 8 times in one tick -> 7 conflict replays resolved deterministically!
-        assert_eq!(rep_4.conflict_replays, 7);
+        // Eight door operations cause seven conflict replays only on a speculative backend.
+        let expected_replays = if pool_4.worker_count() > 1 { 7 } else { 0 };
+        assert_eq!(rep_4.conflict_replays, expected_replays);
+        assert_eq!(ref_rep.conflict_replays, 0);
+        assert_eq!(ref_rep.speculative_evaluations, 0);
     }
 }
