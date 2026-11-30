@@ -120,43 +120,67 @@ impl Plugin for HierarchyPlugin {
     }
 }
 
-/// Propagates `Transform` -> `GlobalTransform` and `Visibility` -> `InheritedVisibility` for parented entities.
+/// Propagates `Transform` -> `GlobalTransform` and `Visibility` -> `InheritedVisibility`
+/// topologically from root parents down through arbitrary child/grandchild depths (`#155`).
 pub fn propagate_transforms_and_visibility(world: &mut World, _resources: &mut Resources) {
-    let mut updates: Vec<(Entity, GlobalTransform, InheritedVisibility)> = Vec::new();
-
+    // Gather all parented entities (`child -> (parent, local_matrix, self_visible)`).
+    let mut parented: HashMap<Entity, (Entity, glam::Mat4, bool)> = HashMap::new();
     for (child, parent, local_tf) in world.query::<(Entity, &Parent, &Transform)>().iter() {
-        let parent_tf = world
-            .get::<&GlobalTransform>(parent.0)
-            .map(|g| g.0)
-            .or_else(|_| {
-                world
-                    .get::<&Transform>(parent.0)
-                    .map(|t| t.compute_matrix())
-            })
-            .unwrap_or(glam::Mat4::IDENTITY);
-        let parent_vis = world
-            .get::<&InheritedVisibility>(parent.0)
-            .map(|v| v.0)
-            .or_else(|_| world.get::<&Visibility>(parent.0).map(|v| v.visible))
-            .unwrap_or(true);
         let self_vis = world
             .get::<&Visibility>(child)
             .map(|v| v.visible)
             .unwrap_or(true);
-
-        updates.push((
-            child,
-            GlobalTransform(parent_tf * local_tf.compute_matrix()),
-            InheritedVisibility(parent_vis && self_vis),
-        ));
+        parented.insert(child, (parent.0, local_tf.compute_matrix(), self_vis));
+    }
+    if parented.is_empty() {
+        return;
     }
 
-    for (entity, global_tf, inh_vis) in updates {
-        if let Ok(mut g) = world.get::<&mut GlobalTransform>(entity) {
-            *g = global_tf;
+    let mut resolved: HashMap<Entity, (glam::Mat4, bool)> = HashMap::with_capacity(parented.len());
+
+    fn resolve_chain(
+        entity: Entity,
+        world: &World,
+        parented: &HashMap<Entity, (Entity, glam::Mat4, bool)>,
+        resolved: &mut HashMap<Entity, (glam::Mat4, bool)>,
+        depth: u32,
+    ) -> (glam::Mat4, bool) {
+        if let Some(&cached) = resolved.get(&entity) {
+            return cached;
         }
-        if let Ok(mut v) = world.get::<&mut InheritedVisibility>(entity) {
-            *v = inh_vis;
+        // Guard against accidental cycles in user hierarchy components!
+        if depth > 64 {
+            return (glam::Mat4::IDENTITY, true);
+        }
+        if let Some(&(parent, local_mat, self_vis)) = parented.get(&entity) {
+            let (parent_mat, parent_vis) =
+                resolve_chain(parent, world, parented, resolved, depth + 1);
+            let out = (parent_mat * local_mat, parent_vis && self_vis);
+            resolved.insert(entity, out);
+            out
+        } else {
+            let root_mat = world
+                .get::<&GlobalTransform>(entity)
+                .map(|g| g.0)
+                .or_else(|_| world.get::<&Transform>(entity).map(|t| t.compute_matrix()))
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let root_vis = world
+                .get::<&InheritedVisibility>(entity)
+                .map(|v| v.0)
+                .or_else(|_| world.get::<&Visibility>(entity).map(|v| v.visible))
+                .unwrap_or(true);
+            (root_mat, root_vis)
+        }
+    }
+
+    let keys: Vec<Entity> = parented.keys().copied().collect();
+    for child in keys {
+        let (mat, vis) = resolve_chain(child, world, &parented, &mut resolved, 0);
+        if let Ok(mut g) = world.get::<&mut GlobalTransform>(child) {
+            *g = GlobalTransform(mat);
+        }
+        if let Ok(mut v) = world.get::<&mut InheritedVisibility>(child) {
+            *v = InheritedVisibility(vis);
         }
     }
 }
@@ -179,5 +203,48 @@ mod tests {
         assert!(map.despawn_by_net(&mut world, NetEntityId(101)));
         assert!(map.get_local(NetEntityId(101)).is_none());
         assert!(!world.contains(e1));
+    }
+
+    #[test]
+    fn hierarchy_plugin_preserves_parent_child_grandchild_global_transforms_after_app_tick() {
+        let mut app = App::default();
+        app.add_plugin(HierarchyPlugin);
+
+        let root = app.world.spawn((
+            Transform::from_xy(100.0, 50.0),
+            GlobalTransform::IDENTITY,
+            Visibility::VISIBLE,
+            InheritedVisibility::default(),
+        ));
+        let child = app.world.spawn((
+            Parent(root),
+            Transform::from_xy(20.0, -10.0),
+            GlobalTransform::IDENTITY,
+            Visibility::VISIBLE,
+            InheritedVisibility::default(),
+        ));
+        let grandchild = app.world.spawn((
+            Parent(child),
+            Transform::from_xy(5.0, 3.0),
+            GlobalTransform::IDENTITY,
+            Visibility::VISIBLE,
+            InheritedVisibility::default(),
+        ));
+
+        app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+
+        let child_gt = app
+            .world
+            .get::<&GlobalTransform>(child)
+            .unwrap()
+            .translation();
+        assert!((child_gt.x - 120.0).abs() < 1e-4 && (child_gt.y - 40.0).abs() < 1e-4);
+
+        let grand_gt = app
+            .world
+            .get::<&GlobalTransform>(grandchild)
+            .unwrap()
+            .translation();
+        assert!((grand_gt.x - 125.0).abs() < 1e-4 && (grand_gt.y - 43.0).abs() < 1e-4);
     }
 }

@@ -167,6 +167,16 @@ impl Plugin for DebugPlugin {
             }
         });
 
+        // Mirror `engine_render::RenderFrameStats` into `RenderStats` cleanly (`#155` item 4)!
+        app.add_render_system(|_render_world, _res, render_res| {
+            if let Some(frame_stats) = render_res.get::<engine_render::RenderFrameStats>().copied()
+                && let Some(out) = render_res.get_mut::<RenderStats>()
+            {
+                out.draw_calls = frame_stats.draw_calls;
+                out.sprite_count = frame_stats.sprites.drawn as u32;
+            }
+        });
+
         app.add_system(Stage::Last, |_world, res| {
             if let Some(gizmos) = res.get_mut::<DebugGizmos>() {
                 gizmos.clear();

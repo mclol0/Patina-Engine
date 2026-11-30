@@ -67,20 +67,26 @@ pub struct YSort {
 }
 
 impl YSort {
-    /// Computes a deterministic 64-bit sort key combining `RenderLayer`, `elevation`,
-    /// `world_y + foot_offset_y`, and `z_bias` so draw batching never flickers.
+    /// Computes a deterministic, strictly monotonic 64-bit sort key combining `RenderLayer`,
+    /// `elevation`, `world_y + foot_offset_y`, and `z_bias` with zero bit overlap and exact
+    /// negative-before-positive ordering (`#155`).
+    ///
+    /// Bit layout (unsigned 64-bit biased, then mapped to signed `i64` via `^ 0x8000_0000_0000_0000`):
+    /// - `[63..52]` (12 bits): `layer` clamped to `-2048..=2047`
+    /// - `[51..36]` (16 bits): `elevation * 16.0` clamped to `-32_768..=32_767`
+    /// - `[35..8]`  (28 bits): `(world_y + foot_offset_y) * 16.0` clamped to `-134_217_728..=134_217_727` (`±8.38M px`)
+    /// - `[7..0]`   (8 bits):  `z_bias` clamped to `-128..=127`
     #[inline]
     pub fn sort_key(&self, layer: RenderLayer, world_y: f32) -> i64 {
-        let layer_bits = i64::from(layer.0) << 48;
-        let elev_quant = ((self.elevation * 16.0).round() as i64).clamp(-32_768, 32_767) << 32;
-        let y_quant = (((world_y + self.foot_offset_y) * 16.0).round() as i64)
-            .clamp(-2_147_483_648, 2_147_483_647)
-            & 0xFFFF_FFFF;
-        // Mix z_bias into the lowest bits while keeping monotonic ordering.
-        layer_bits
-            .wrapping_add(elev_quant)
-            .wrapping_add(y_quant << 4)
-            .wrapping_add(i64::from(self.z_bias.clamp(-8, 7)))
+        let l = (i32::from(layer.0).clamp(-2048, 2047) + 2048) as u64;
+        let e = (((self.elevation * 16.0).round() as i64).clamp(-32_768, 32_767) + 32_768) as u64;
+        let y = ((((world_y + self.foot_offset_y) * 16.0).round() as i64)
+            .clamp(-134_217_728, 134_217_727)
+            + 134_217_728) as u64;
+        let b = (i32::from(self.z_bias).clamp(-128, 127) + 128) as u64;
+
+        let packed = (l << 52) | (e << 36) | (y << 8) | b;
+        (packed ^ 0x8000_0000_0000_0000) as i64
     }
 }
 
@@ -99,7 +105,7 @@ pub enum ScalingMode {
 /// Configurable pixel-perfect viewport settings stored in `Resources` (never hard-coded).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewportConfig {
-    /// Base internal pixel-art resolution (default `480×270`; overridden by game art spec).
+    /// Base internal pixel-art resolution (default `640×360` per `art-2p5d-4k` v2; configurable).
     pub internal_size: UVec2,
     /// Integer upscale strategy (`Letterbox`, `Expand`, or `IntegerCrop`).
     pub scaling_mode: ScalingMode,
@@ -114,7 +120,7 @@ pub struct ViewportConfig {
 impl Default for ViewportConfig {
     fn default() -> Self {
         Self {
-            internal_size: UVec2::new(480, 270),
+            internal_size: UVec2::new(640, 360),
             scaling_mode: ScalingMode::Letterbox,
             ui_scale: None,
             clear_color: Color::from_rgba8(18, 22, 32, 255),
@@ -225,5 +231,52 @@ mod tests {
         let vp_deck_crop = cfg.compute_viewport(UVec2::new(1280, 800));
         assert_eq!(vp_deck_crop.scale_factor, 3);
         assert_eq!(vp_deck_crop.dst_origin_px, glam::IVec2::new(-80, -5));
+
+        // Default ViewportConfig is 640x360 (x6 at 4K 3840x2160):
+        let def_cfg = ViewportConfig::default();
+        assert_eq!(def_cfg.internal_size, UVec2::new(640, 360));
+        let vp_4k = def_cfg.compute_viewport(UVec2::new(3840, 2160));
+        assert_eq!(vp_4k.scale_factor, 6);
+        assert_eq!(vp_4k.dst_origin_px, glam::IVec2::ZERO);
+    }
+
+    #[test]
+    fn ysort_orders_negative_and_positive_coordinates_and_biases_without_overlap() {
+        let ys = YSort::default();
+        let k_neg_far = ys.sort_key(RenderLayer::ACTORS, -512.0);
+        let k_neg_near = ys.sort_key(RenderLayer::ACTORS, -0.5);
+        let k_zero = ys.sort_key(RenderLayer::ACTORS, 0.0);
+        let k_pos = ys.sort_key(RenderLayer::ACTORS, 0.5);
+        let k_pos_far = ys.sort_key(RenderLayer::ACTORS, 512.0);
+        assert!(k_neg_far < k_neg_near);
+        assert!(k_neg_near < k_zero);
+        assert!(k_zero < k_pos);
+        assert!(k_pos < k_pos_far);
+
+        let low_bias = YSort {
+            z_bias: -64,
+            ..YSort::default()
+        };
+        let high_bias = YSort {
+            z_bias: 64,
+            ..YSort::default()
+        };
+        assert!(
+            low_bias.sort_key(RenderLayer::ACTORS, -10.0)
+                < high_bias.sort_key(RenderLayer::ACTORS, -10.0)
+        );
+
+        let lower_elev = YSort {
+            elevation: -1.0,
+            ..YSort::default()
+        };
+        let upper_elev = YSort {
+            elevation: 1.0,
+            ..YSort::default()
+        };
+        assert!(
+            lower_elev.sort_key(RenderLayer::ACTORS, 999.0)
+                < upper_elev.sort_key(RenderLayer::ACTORS, -999.0)
+        );
     }
 }

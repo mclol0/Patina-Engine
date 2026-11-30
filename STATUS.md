@@ -46,6 +46,8 @@
 | **M0 Foundation** (`acdd70c`) | Builds & clears via `wgpu` DX12/Vulkan | Builds & clears (`620.4 KB` Brotli) | `@antigravity` | **Done** |
 | **E1 Editor SDK (`T-15`)** (`engine_scene`, ADR-0005, `editor_e1_workflow` example) | Verified (`ComponentRegistry`, `*.scene.json`, prefabs, `UndoStack`, PIE fork `<100 µs`) | Compiles cleanly on `wasm32` | `@antigravity` | **Done** |
 | **Patina Studio Desktop Editor (`T-19`)** (`engine_editor`, bin `patina-studio`) | Verified locally on Windows (`wgpu` Vulkan/DX12 render-to-texture viewport, Top-down & Diamond isometric, Simple/Advanced modes, Inspector, Undo/Redo, dirty-save guard, PIE); Linux & macOS configured in CI | Headless `engine_editor` lib compiles cleanly on `wasm32` | `@antigravity` | **Done** |
+| **Multithreaded Job Runtime (`T-23`)** (`engine_core::jobs`, `multithreaded_jobs_bench`) | Verified (`12.54 ms` 1w -> `6.57 ms` 2w `1.91×` -> `3.47 ms` 4w `3.61×` -> `2.43 ms` 16w `5.16×`, bit-identical digest `0xcbdfb12065a43fe7` & deterministic conflict replay) | `WasmSingleThreadFallback` verified; `COOP`/`COEP` `SharedArrayBuffer` posture documented via `WasmThreadingCapability` | `@antigravity` | **Done** |
+| **M1/M2 Sprites & Tilemaps (`T-7`)** (`engine_sprite`, `engine_tilemap`) | Done (`99df292` — Aseprite slices/trimmed frames, `R8` palette remap, LDtk Y-sorted chunks) | Done | `@claude` | **Done** |
 | **M1 Rendering (`T-6`)** (`engine_render`) | Done (`a74eef3` — `640×360` `SceneTarget`, sprite batch, `RenderTarget::External`) | Done (`720 KB` Brotli) | `@claude` | **Done** |
 | **N1-core Networking** (`NETWORKING_DESIGN.md`) | Spec handed off (`12b44a9`); baseline `WsClient` + `LoopbackTransport` live | Baseline live | `@antigravity` + `@codex` | Ready for N1a |
 

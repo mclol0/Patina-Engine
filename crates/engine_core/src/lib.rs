@@ -6,6 +6,7 @@
 pub mod app;
 pub mod color;
 pub mod events;
+pub mod jobs;
 pub mod logging;
 pub mod render_types;
 pub mod resources;
@@ -20,6 +21,11 @@ pub use events::{
     EventReader, EventSeq, EventSeqGenerator, Events, SeqDeduper, SequencedEvent, SimTick,
 };
 pub use hecs::{Entity, World};
+pub use jobs::{
+    AccessFootprint, DeterministicBatchReport, JobCancelToken, JobError, JobHandle, JobPool,
+    MainThreadQueue, StagedBatch, VersionedState, WasmThreadingCapability, WorkerBackendKind,
+    execute_deterministic_handlers,
+};
 pub use logging::init_logging;
 pub use render_types::{
     ComputedViewport, InheritedVisibility, RenderLayer, ScalingMode, ViewportConfig, Visibility,
@@ -30,3 +36,4 @@ pub use scene::{Scene, SceneCommand, SceneStack};
 pub use storage::{LocalStorage, StorageError};
 pub use time::Time;
 pub use transform::{GlobalTransform, PreviousTransform, Transform};
+pub use web_time;

@@ -54,25 +54,27 @@ pub use engine_steam as steam;
 pub mod prelude {
     pub use crate::core::{
         App, AppConfig, Color, ComputedViewport, Entity, EventReader, EventSeq, EventSeqGenerator,
-        Events, GlobalTransform, InheritedVisibility, LocalStorage, Plugin, PreviousTransform,
-        RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent,
-        SimTick, Stage, Time, Transform, ViewportConfig, Visibility, World, YSort,
+        Events, GlobalTransform, InheritedVisibility, JobCancelToken, JobError, JobHandle, JobPool,
+        LocalStorage, MainThreadQueue, Plugin, PreviousTransform, RenderLayer, Resources,
+        ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent, SimTick, Stage, Time,
+        Transform, ViewportConfig, Visibility, WasmThreadingCapability, WorkerBackendKind, World,
+        YSort,
     };
     pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
 
     #[cfg(feature = "platform")]
     pub use crate::platform::{
-        register_gesture_unlock_callback, FirstUserGestureEvent, PlatformPlugin,
-        ScreenOrientationState, UserGestureUnlock, WindowConfig, WindowLifecycleEvent, WindowMode,
-        WindowResource,
+        FirstUserGestureEvent, PlatformPlugin, ScreenOrientationState, UserGestureUnlock,
+        WindowConfig, WindowLifecycleEvent, WindowMode, WindowResource,
+        register_gesture_unlock_callback,
     };
 
     #[cfg(feature = "assets")]
     pub use crate::assets::{
         AnimationSetAsset, AnimationSetHandle, Asset, AssetEvent, AssetLoadState, AssetManifest,
         AssetPlugin, AssetServer, AtlasAsset, AtlasHandle, AudioAsset, AudioFormat, AudioHandle,
-        AudioLoopMeta, FontAsset, FontHandle, Handle, ImageAsset, ImageHandle, PaletteAsset,
-        PaletteHandle, TilemapAsset, TilemapHandle,
+        AudioLoopMeta, FontAsset, FontHandle, Handle, ImageAsset, ImageHandle, IndexedImageAsset,
+        IndexedImageHandle, PaletteAsset, PaletteHandle, TilemapAsset, TilemapHandle,
     };
 
     #[cfg(feature = "input")]

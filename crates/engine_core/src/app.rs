@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use hecs::World;
 
 use crate::events::Events;
+use crate::jobs::{JobCancelToken, JobPool, MainThreadQueue};
 use crate::logging::init_logging;
 use crate::render_types::ViewportConfig;
 use crate::resources::Resources;
@@ -20,10 +21,14 @@ use crate::transform::{GlobalTransform, PreviousTransform, Transform};
 pub enum Stage {
     /// Executed once before the main loop starts.
     Startup,
-    /// Platform/window input pump, async asset completion, network receive queues.
+    /// Platform/window input pump, main-thread worker handoff drain, async asset completion.
     PreUpdate,
+    /// Deterministic pre-step hook inside each fixed tick (`CM21` networking & script intake).
+    FixedPreUpdate,
     /// Deterministic fixed-rate simulation step (default `60 Hz`).
     FixedUpdate,
+    /// Deterministic post-step hook inside each fixed tick (`CM21` replication & script commit).
+    FixedPostUpdate,
     /// Variable-rate frame update (animations, camera follow, UI focus/layout).
     Update,
     /// Transform hierarchy propagation (`Transform -> GlobalTransform`).
@@ -69,15 +74,18 @@ pub struct AppConfig {
     pub max_fixed_steps_per_frame: u32,
     /// Initial pixel-art viewport configuration.
     pub viewport: ViewportConfig,
+    /// Optional explicit worker count (`None` uses default hardware parallelism; `Some(1)` uses reference mode).
+    pub worker_threads: Option<usize>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            title: "Engine App".to_owned(),
+            title: "Patina App".to_owned(),
             fixed_hz: 60.0,
             max_fixed_steps_per_frame: 8,
             viewport: ViewportConfig::default(),
+            worker_threads: None,
         }
     }
 }
@@ -107,6 +115,14 @@ pub struct App {
     startup_ran: bool,
     max_fixed_steps_per_frame: u32,
     runner: Option<RunnerFn>,
+    world_cancel_token: JobCancelToken,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Automatically cancel any in-flight jobs scoped to this App/World on teardown (`T-23`)!
+        self.world_cancel_token.cancel();
+    }
 }
 
 impl Default for App {
@@ -116,12 +132,23 @@ impl Default for App {
 }
 
 impl App {
-    /// Creates a new `App` pre-populated with `Time`, `ViewportConfig`, and `AppConfig`.
+    /// Creates a new `App` pre-populated with `Time`, `ViewportConfig`, `JobPool`,
+    /// `MainThreadQueue`, `JobCancelToken`, and `AppConfig`.
     pub fn new(config: AppConfig) -> Self {
         init_logging();
         let mut resources = Resources::new();
         resources.insert(Time::new(config.fixed_hz));
         resources.insert(config.viewport.clone());
+        let job_pool = match config.worker_threads {
+            Some(1) => JobPool::single_worker_reference(),
+            Some(n) => JobPool::with_workers(n, JobPool::DEFAULT_QUEUE_CAPACITY),
+            None => JobPool::new_default(),
+        };
+        let main_queue = MainThreadQueue::new();
+        let world_cancel_token = JobCancelToken::new();
+        resources.insert(job_pool);
+        resources.insert(main_queue);
+        resources.insert(world_cancel_token.clone());
         let max_steps = config.max_fixed_steps_per_frame.max(1);
         resources.insert(config);
 
@@ -139,7 +166,13 @@ impl App {
             startup_ran: false,
             max_fixed_steps_per_frame: max_steps,
             runner: None,
+            world_cancel_token,
         }
+    }
+
+    /// Root cancellation token automatically cancelled when this `App` is dropped.
+    pub fn cancel_token(&self) -> &JobCancelToken {
+        &self.world_cancel_token
     }
 
     /// Registers a `Plugin` onto this `App`.
@@ -253,7 +286,10 @@ impl App {
     }
 
     fn execute_frame_pipeline(&mut self) {
-        // 1. PreUpdate
+        // 1. Drain worker -> main-thread handoff callbacks first, then run PreUpdate!
+        if let Some(mq) = self.resources.get::<MainThreadQueue>().cloned() {
+            mq.drain_on_main_thread(&mut self.world, &mut self.resources, usize::MAX);
+        }
         self.run_sim_stage(Stage::PreUpdate);
 
         // 2. FixedUpdate loop (clamped to max_fixed_steps_per_frame)
@@ -268,9 +304,11 @@ impl App {
                 break;
             }
             snapshot_previous_transforms(&mut self.world);
+            self.run_sim_stage(Stage::FixedPreUpdate);
             self.run_sim_stage(Stage::FixedUpdate);
             self.scenes
                 .run_fixed_update(&mut self.world, &mut self.resources);
+            self.run_sim_stage(Stage::FixedPostUpdate);
             steps += 1;
         }
 
@@ -278,9 +316,9 @@ impl App {
         self.run_sim_stage(Stage::Update);
         self.scenes.run_update(&mut self.world, &mut self.resources);
 
-        // 4. PostUpdate + root transform sync
-        self.run_sim_stage(Stage::PostUpdate);
+        // 4. Sync root local -> GlobalTransform FIRST, then run PostUpdate (HierarchyPlugin child propagation, `#155`)!
         sync_standalone_global_transforms(&mut self.world);
+        self.run_sim_stage(Stage::PostUpdate);
 
         // 5. Extract (compile-time immutable &World and &Resources!)
         for sys in &mut self.extract_systems {

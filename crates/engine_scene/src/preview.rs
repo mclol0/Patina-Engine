@@ -1,6 +1,6 @@
 //! Play-In-Editor (`PreviewSession`) isolated world fork (`S4`) and scene `Validator` API (`S9`).
 
-use engine_core::{App, AppConfig, World};
+use engine_core::{App, AppConfig, JobCancelToken, World};
 use web_time::Instant;
 
 use crate::document::{InstantiatedScene, PrefabRegistry, SceneDocument, SceneEntityId};
@@ -20,6 +20,14 @@ pub struct PreviewSession {
     pub fork_duration_us: u64,
     /// Banner message displayed in the Editor UI while Play mode is active.
     pub banner: &'static str,
+    /// Preview-scoped cancellation token cancelled automatically on `stop()` or `Drop` (`T-23`).
+    pub cancel_token: JobCancelToken,
+}
+
+impl Drop for PreviewSession {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
 }
 
 impl PreviewSession {
@@ -32,8 +40,10 @@ impl PreviewSession {
         let t0 = Instant::now();
         let mut app = App::new(AppConfig {
             title: format!("Preview — {}", authoring_doc.name),
+            worker_threads: Some(1), // Lightweight 1-worker preview app so 56us fork stays instant!
             ..AppConfig::default()
         });
+        let cancel_token = app.cancel_token().child_token();
         let map = authoring_doc.instantiate(&mut app.world, registry, prefabs)?;
         let fork_duration_us = t0.elapsed().as_micros() as u64;
 
@@ -42,6 +52,7 @@ impl PreviewSession {
             map,
             fork_duration_us,
             banner: "Play Mode Active — runtime edits are temporary and discarded on Stop",
+            cancel_token,
         })
     }
 

@@ -242,6 +242,106 @@ impl ImageAsset {
     }
 }
 
+/// Raw `R8` palette-indexed image asset (`ENGINE_REQUESTS.md` `#11` & `#22`, `@claude` `#209`),
+/// preserving 1-byte-per-texel PNG-8 colour indices (`0..=255`) without expanding to RGBA8!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedImageAsset {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Tightly-packed `width * height` `R8` palette index bytes (`0..=255`).
+    pub indices_r8: Vec<u8>,
+    /// Embedded `PLTE` + `tRNS` RGBA8 palette entries (`<= 256`), when present in the PNG.
+    pub embedded_palette: Vec<[u8; 4]>,
+}
+impl Asset for IndexedImageAsset {}
+
+impl IndexedImageAsset {
+    /// Decodes an indexed (`ColorType::Indexed`, 1/2/4/8-bit) or grayscale PNG into `1 byte/px` `R8` indices.
+    pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, AssetDecodeError> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        // Keep `Transformations::IDENTITY` so `png` does NOT expand indexed palettes into RGB!
+        decoder.set_transformations(png::Transformations::IDENTITY);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| AssetDecodeError::Png(e.to_string()))?;
+
+        let embedded_palette = {
+            let info = reader.info();
+            match info.palette.as_deref() {
+                Some(plte) => {
+                    let trns = info.trns.as_deref().unwrap_or(&[]);
+                    plte.chunks_exact(3)
+                        .enumerate()
+                        .map(|(idx, rgb)| {
+                            let a = trns.get(idx).copied().unwrap_or(255);
+                            [rgb[0], rgb[1], rgb[2], a]
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            }
+        };
+
+        let buf_len = reader
+            .output_buffer_size()
+            .ok_or_else(|| AssetDecodeError::Png("PNG output buffer size overflow".into()))?;
+        let mut buf = vec![0u8; buf_len];
+        let out_info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| AssetDecodeError::Png(e.to_string()))?;
+        let raw = &buf[..out_info.buffer_size()];
+
+        if !matches!(
+            out_info.color_type,
+            png::ColorType::Indexed | png::ColorType::Grayscale
+        ) {
+            return Err(AssetDecodeError::Png(format!(
+                "Expected Indexed or Grayscale PNG for IndexedImageAsset, found {:?}",
+                out_info.color_type
+            )));
+        }
+
+        let w = out_info.width as usize;
+        let h = out_info.height as usize;
+        let indices_r8 = match out_info.bit_depth {
+            png::BitDepth::Eight => raw.to_vec(),
+            png::BitDepth::Four => unpack_subbyte_rows(raw, w, h, 4),
+            png::BitDepth::Two => unpack_subbyte_rows(raw, w, h, 2),
+            png::BitDepth::One => unpack_subbyte_rows(raw, w, h, 1),
+            other => {
+                return Err(AssetDecodeError::Png(format!(
+                    "Unsupported bit depth {other:?} for IndexedImageAsset"
+                )));
+            }
+        };
+
+        Ok(Self {
+            width: out_info.width,
+            height: out_info.height,
+            indices_r8,
+            embedded_palette,
+        })
+    }
+}
+
+fn unpack_subbyte_rows(raw: &[u8], width: usize, height: usize, bits: usize) -> Vec<u8> {
+    let row_bytes = (width * bits).div_ceil(8);
+    let mask = ((1u16 << bits) - 1) as u8;
+    let pixels_per_byte = 8 / bits;
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width {
+            let byte = row[x / pixels_per_byte];
+            let shift = 8 - bits * ((x % pixels_per_byte) + 1);
+            out.push((byte >> shift) & mask);
+        }
+    }
+    out
+}
+
 /// Palette-strip texture asset (`colors_per_row` columns wide × `row_count` palette rows tall).
 /// Row `0` is the base/reference palette; rows `1..row_count` are alternate palettes.
 #[derive(Debug, Clone)]
@@ -351,6 +451,8 @@ impl Asset for AudioAsset {}
 
 /// Convenience handle aliases matching `engine-seams-v1` seam `(e)`.
 pub type ImageHandle = Handle<ImageAsset>;
+/// Handle to a `1 byte/px` `R8` `IndexedImageAsset` (`ENGINE_REQUESTS.md` `#11` & `#22`).
+pub type IndexedImageHandle = Handle<IndexedImageAsset>;
 /// Handle to a `PaletteAsset`.
 pub type PaletteHandle = Handle<PaletteAsset>;
 /// Handle to an `AtlasAsset`.
@@ -470,6 +572,18 @@ impl Default for AssetServer {
     }
 }
 
+impl std::fmt::Debug for AssetServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("AssetServer");
+        s.field("base_dir", &self.base_dir)
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .field("asset_types_count", &self.storages.len());
+        #[cfg(not(target_arch = "wasm32"))]
+        s.field("watched_files_count", &self.watched_files.len());
+        s.finish()
+    }
+}
+
 impl AssetServer {
     /// Creates an `AssetServer` rooted at `base_dir` (filesystem directory on desktop, URL prefix on web).
     pub fn new(base_dir: impl Into<String>) -> Self {
@@ -549,6 +663,13 @@ impl AssetServer {
     pub fn load_image(&mut self, logical_path: &str) -> ImageHandle {
         self.load_with_decoder(logical_path, None, |bytes, _meta, _path| {
             ImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Loads a PNG-8 `IndexedImageAsset` (`R8` raw palette indices without RGBA expansion).
+    pub fn load_indexed_image(&mut self, logical_path: &str) -> IndexedImageHandle {
+        self.load_with_decoder(logical_path, None, |bytes, _meta, _path| {
+            IndexedImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
         })
     }
 
@@ -878,6 +999,7 @@ impl Plugin for AssetPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(AssetServer::new(self.base_dir.clone()));
         app.add_event::<AssetEvent<ImageAsset>>();
+        app.add_event::<AssetEvent<IndexedImageAsset>>();
         app.add_event::<AssetEvent<PaletteAsset>>();
         app.add_event::<AssetEvent<AtlasAsset>>();
         app.add_event::<AssetEvent<AnimationSetAsset>>();
@@ -909,5 +1031,28 @@ mod tests {
         let img = server.get(&handle).unwrap();
         assert_eq!((img.width, img.height), (16, 16));
         assert_eq!(res.events::<AssetEvent<ImageAsset>>().unwrap().len(), 1);
+        assert!(format!("{server:?}").contains("AssetServer"));
+    }
+
+    #[test]
+    fn indexed_png8_preserves_raw_r8_palette_indices_without_rgba_expansion() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            // Palette with duplicate RGB entries at indices 1 and 3 — raw indices must still survive!
+            enc.set_palette(&[0, 0, 0, 20, 40, 60, 200, 100, 50, 20, 40, 60]);
+            enc.set_trns(&[0, 255, 255, 128]);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[0, 1, 2, 3]).unwrap();
+        }
+
+        let indexed = IndexedImageAsset::from_png_bytes(&png_bytes).unwrap();
+        assert_eq!((indexed.width, indexed.height), (4, 1));
+        assert_eq!(indexed.indices_r8, vec![0, 1, 2, 3]);
+        assert_eq!(indexed.embedded_palette.len(), 4);
+        assert_eq!(indexed.embedded_palette[0], [0, 0, 0, 0]);
+        assert_eq!(indexed.embedded_palette[3], [20, 40, 60, 128]);
     }
 }

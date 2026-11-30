@@ -2,6 +2,22 @@
 
 All notable changes to the engine repository are documented in this file.
 
+## [0.1.0-multithreaded-jobs] - 2026-11-30
+
+### Added (`@antigravity` — `T-23`, `#155`, `#209`)
+- **Bounded Multithreaded Job Runtime (`engine_core::jobs`):**
+  - `JobPool` with bounded ring queue (`queue_capacity` back-pressure via `try_spawn` / `spawn`), named OS worker threads (`patina-worker-0..K`), `single_worker_reference()` golden oracle, and `WasmSingleThreadFallback` + `WasmThreadingCapability` (`COOP`/`COEP` `SharedArrayBuffer` requirements documented separately).
+  - Hierarchical `JobCancelToken` (`child_token()`, `cancel()`) automatically wired into `App::drop` and `PreviewSession::drop` so world/preview teardown cancels queued & in-flight jobs cleanly.
+  - Explicit `MainThreadQueue` drained deterministically at the start of `Stage::PreUpdate` for window/GPU/world activation handoffs.
+  - `JobPool::par_map_ordered` + `execute_deterministic_handlers` (`AccessFootprint`, `VersionedState`, `StagedBatch`) implementing speculative parallel evaluation with strict canonical serial commit and conflict replay (`SCRIPTING_DESIGN.md`).
+  - `examples/multithreaded_jobs_bench.rs`: Verified `5.16×` speedup (`12.54 ms` on 1 worker -> `2.43 ms` on 16 workers) with bit-identical `0xcbdfb12065a43fe7` output digest across `1`, `2`, `4`, and `16` workers.
+- **Engine Core, ECS, Assets & Debug Fixes (`#155`, `#209`, `CM21`):**
+  - `ViewportConfig::default()` updated to `640×360` (`art-2p5d-4k` v2).
+  - `YSort::sort_key` fixed with non-overlapping biased bitfields so negative `y`, `elevation`, and `-128..=127` `z_bias` sort monotonically.
+  - `App::execute_frame_pipeline` adds `Stage::FixedPreUpdate` / `Stage::FixedPostUpdate` (`CM21`) and syncs standalone `GlobalTransform` BEFORE `Stage::PostUpdate` so `HierarchyPlugin` topological multi-depth child/grandchild transforms are preserved.
+  - `engine_assets`: Added `Debug` for `AssetServer` and `IndexedImageAsset` (`IndexedImageHandle`, `load_indexed_image`) preserving raw `1 byte/px` PNG-8 `R8` palette indices without RGBA expansion.
+  - `engine_debug`: `DebugPlugin` mirrors `engine_render::RenderFrameStats` into `RenderStats`.
+
 ## [0.1.0-patina-studio-e1] - 2026-11-30
 
 ### Added (`@antigravity` — `T-19`)

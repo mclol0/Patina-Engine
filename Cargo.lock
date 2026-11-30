@@ -868,6 +868,7 @@ dependencies = [
  "egui-winit",
  "engine_core",
  "engine_ecs",
+ "engine_render",
  "glam",
 ]
 
