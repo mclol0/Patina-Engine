@@ -62,26 +62,24 @@ impl StudioTool {
     }
 }
 
-/// Top-level Studio layout mode (`EDITOR_DESIGN.md` Sec 3).
+/// Top-level Studio layout mode (`EDITOR_DESIGN.md` Sec 3 & `docs/studio-design/`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
-    /// Streamlined 4-tab creator workflow (`Tiles | Place | Inspector | ▶ Play`).
+    /// Streamlined 3-tab contextual workflow (`Tiles | Place | Inspector`) with one primary `Play` header action.
     Simple,
     /// Full docked desktop layout (`Asset Browser`, `Hierarchy`, `Viewport`, `Inspector`, `Bottom Dock`).
     Advanced,
 }
 
-/// Primary workflow step in `UiMode::Simple`.
+/// Contextual side-panel tab in `UiMode::Simple` (`#185` / `T-25`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleTab {
-    /// Paint terrain & decor tiles.
+    /// Paint terrain & decor tiles and manage layers.
     Tiles,
-    /// Place & move prefabs.
+    /// Place & move prefabs and browse scene instances.
     Place,
-    /// Inspect & tweak properties.
+    /// Inspect & tweak component properties.
     Inspector,
-    /// Play-In-Editor preview.
-    Play,
 }
 
 /// Active tab in the bottom dock (`UiMode::Advanced`).
@@ -169,15 +167,17 @@ pub enum GridProjection {
     Isometric2to1,
 }
 
-/// Viewport 2D camera with integer zoom steps, projection mode, and overlay toggles (`EDITOR_DESIGN.md` Sec 2.2).
+/// Viewport 2D camera with integer zoom steps, HiDPI whole-pixel scaling, projection mode, and overlay toggles.
 #[derive(Debug, Clone)]
 pub struct ViewportCamera {
     /// Camera center in projected view-world pixels.
     pub center_world: Vec2,
     /// Active grid projection (`Orthogonal` or `Isometric2to1`).
     pub projection: GridProjection,
-    /// Zoom step index into `ZOOM_SCALES` (`0 -> 0.5x`, `1 -> 1.0x`, `2 -> 2.0x`, `3 -> 3.0x`, `4 -> 4.0x`).
+    /// Zoom step index into `ZOOM_SCALES` (`0 -> 50%`, `1 -> 100%`, `2 -> 200%`, `3 -> 300%`, `4 -> 400%`).
     pub zoom_index: usize,
+    /// Display scale factor (`ctx.pixels_per_point()`, `1.0` in headless tests) for whole-pixel art scaling.
+    pub pixels_per_point: f32,
     /// Draw logical tile grid lines.
     pub show_grid: bool,
     /// Draw translucent collision overlay tiles.
@@ -188,7 +188,7 @@ pub struct ViewportCamera {
     pub show_camera_frame: bool,
 }
 
-/// Supported pixel-clean zoom multipliers (`0.5x` overview + `1x..4x` integer pixel steps).
+/// Supported pixel-clean logical zoom multipliers (`0.5x` overview + `1x..4x` integer pixel steps).
 pub const ZOOM_SCALES: [f32; 5] = [0.5, 1.0, 2.0, 3.0, 4.0];
 
 impl Default for ViewportCamera {
@@ -196,7 +196,8 @@ impl Default for ViewportCamera {
         Self {
             center_world: Vec2::ZERO,
             projection: GridProjection::Orthogonal,
-            zoom_index: 1, // 1.0x pixel-exact default
+            zoom_index: 2, // 200% crisp pixel-art default on desktop (`map-workspace-dark`)
+            pixels_per_point: 1.0,
             show_grid: true,
             show_collision: false,
             show_bounds: true,
@@ -206,9 +207,20 @@ impl Default for ViewportCamera {
 }
 
 impl ViewportCamera {
-    /// Active pixels-per-world-pixel zoom factor.
+    /// Active logical zoom factor (`0.5`..=`4.0`).
     pub fn scale(&self) -> f32 {
         ZOOM_SCALES[self.zoom_index.min(ZOOM_SCALES.len() - 1)]
+    }
+
+    /// Physical pixels per art pixel on the offscreen render target (whole integer `>= 1.0` for `>= 100%` zoom).
+    pub fn effective_px_scale(&self) -> f32 {
+        let ppp = self.pixels_per_point.max(0.5);
+        let logical = self.scale();
+        if logical >= 1.0 {
+            (logical * ppp).round().max(1.0)
+        } else {
+            (logical * ppp).max(0.5)
+        }
     }
 
     /// Steps zoom in (`delta > 0`) or out (`delta < 0`) in discrete integer steps.
@@ -248,16 +260,17 @@ impl ViewportCamera {
         }
     }
 
-    /// Converts a viewport-local pixel coordinate `(px, py)` inside `(vp_w, vp_h)` to logical world space.
+    /// Converts a viewport-local physical pixel coordinate `(px, py)` inside `(vp_w, vp_h)` to logical world space.
     pub fn screen_to_world(&self, local_px: Vec2, viewport_size: Vec2, tile_size: f32) -> Vec2 {
-        let view_pos = self.center_world + (local_px - viewport_size * 0.5) / self.scale();
+        let view_pos =
+            self.center_world + (local_px - viewport_size * 0.5) / self.effective_px_scale();
         self.view_to_logical(view_pos, tile_size)
     }
 
-    /// Converts a logical world-space coordinate to viewport-local pixel coordinates.
+    /// Converts a logical world-space coordinate to viewport-local physical pixel coordinates.
     pub fn world_to_screen(&self, logical_pos: Vec2, viewport_size: Vec2, tile_size: f32) -> Vec2 {
         let view_pos = self.logical_to_view(logical_pos, tile_size);
-        (view_pos - self.center_world) * self.scale() + viewport_size * 0.5
+        (view_pos - self.center_world) * self.effective_px_scale() + viewport_size * 0.5
     }
 }
 
@@ -439,6 +452,10 @@ pub struct LivePieRuntime {
     pub saved_camera_center: Vec2,
     /// Authoring selection saved at Play start and restored on Stop.
     pub saved_selection: Option<SceneEntityId>,
+    /// Authoring tool saved at Play start and restored on Stop (`T-28`).
+    pub saved_tool: StudioTool,
+    /// Authoring Simple-mode tab saved at Play start and restored on Stop (`T-28`).
+    pub saved_simple_tab: SimpleTab,
     /// Elapsed preview simulation time in seconds.
     pub elapsed_secs: f32,
     /// Active proximity dialogue or sign caption `(speaker, text)`.
@@ -690,13 +707,17 @@ pub struct StudioState {
     pub active_layer: String,
     /// Per-layer visibility toggles in the Viewport.
     pub layer_visibility: BTreeMap<String, bool>,
+    /// Per-layer write-lock toggles preventing accidental edits (`studio-map-editor.md`).
+    pub layer_locked: BTreeMap<String, bool>,
+    /// Brush square cell footprint (`1`, `2`, or `3` for `1×1`, `2×2`, `3×3`).
+    pub brush_footprint: u8,
     /// Selected tile ID (`1..=8`) in the Tile Palette.
     pub selected_tile_id: i32,
     /// Selected prefab ID (`"npc.villager"`, etc.) in the Asset/Prefab Browser.
     pub selected_prefab_id: String,
     /// Snap entity placement and dragging to `doc.tile_size`.
     pub snap_to_grid: bool,
-    /// Simple (4-tab) or Advanced (docked panels) UI layout.
+    /// Simple (3-tab) or Advanced (docked panels) UI layout.
     pub ui_mode: UiMode,
     /// Active tab in `UiMode::Simple`.
     pub simple_tab: SimpleTab,
@@ -706,6 +727,10 @@ pub struct StudioState {
     pub theme: StudioTheme,
     /// 2D viewport camera state.
     pub camera: ViewportCamera,
+    /// Fit map bounds into the viewport automatically once the first desktop frame measures panel size.
+    pub pending_fit_to_map: bool,
+    /// Request restoring keyboard focus to the pre-Play widget on the frame after `Stop`.
+    pub restore_focus_after_stop: bool,
     /// Target file path on desktop (`scenes/meadowbrook_sample.scene.json`).
     #[cfg(not(target_arch = "wasm32"))]
     pub scene_path: PathBuf,
@@ -762,8 +787,10 @@ impl StudioState {
             .or_else(|| doc.entities.keys().next().copied());
 
         let mut layer_visibility = BTreeMap::new();
+        let mut layer_locked = BTreeMap::new();
         for l in &doc.tile_layers {
             layer_visibility.insert(l.name.clone(), l.name != "Collision");
+            layer_locked.insert(l.name.clone(), false);
         }
 
         let mut studio = Self {
@@ -777,7 +804,9 @@ impl StudioState {
             active_tool: StudioTool::Brush,
             active_layer: "Ground".to_owned(),
             layer_visibility,
-            selected_tile_id: 3, // Cobble Path ready to paint out of the box
+            layer_locked,
+            brush_footprint: 1,
+            selected_tile_id: 3, // Dirt Path ready to paint out of the box
             selected_prefab_id: "npc.villager".to_owned(),
             snap_to_grid: true,
             ui_mode: UiMode::Simple, // Simple Mode by default; Advanced Dock opt-in (`#190`/`#195`)
@@ -785,6 +814,8 @@ impl StudioState {
             bottom_tab: BottomTab::TilePalette,
             theme: StudioTheme::PatinaDark,
             camera: ViewportCamera::default(),
+            pending_fit_to_map: true,
+            restore_focus_after_stop: false,
             #[cfg(not(target_arch = "wasm32"))]
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
@@ -1023,7 +1054,7 @@ impl StudioState {
         }
     }
 
-    /// Moves the keyboard map cell cursor by `delta` tiles and keeps it inside the viewport camera.
+    /// Moves the keyboard map cell cursor by `delta` tiles, panning smoothly only when approaching view edges.
     pub fn move_cursor_tile(&mut self, delta: IVec2) {
         self.cursor_tile += delta;
         let ts = self.doc.tile_size.max(1) as f32;
@@ -1031,7 +1062,11 @@ impl StudioState {
             self.cursor_tile.x as f32 * ts,
             self.cursor_tile.y as f32 * ts,
         );
-        self.camera.center_world = self.camera.logical_to_view(logical, ts);
+        let view_pos = self.camera.logical_to_view(logical, ts);
+        let diff = view_pos - self.camera.center_world;
+        if diff.x.abs() > ts * 8.0 || diff.y.abs() > ts * 4.5 {
+            self.camera.center_world = view_pos;
+        }
     }
 
     /// Applies the active map tool (`Brush`, `Eraser`, `Fill`, or `Place` prefab) at `self.cursor_tile` via keyboard.
@@ -1067,6 +1102,7 @@ impl StudioState {
         self.undo = UndoStack::new();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
         self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.scene_path = PathBuf::from("scenes/meadowbrook_sample.scene.json");
@@ -1127,10 +1163,84 @@ impl StudioState {
 
     fn sync_layer_visibility(&mut self) {
         self.layer_visibility.clear();
+        self.layer_locked.clear();
         for l in &self.doc.tile_layers {
             self.layer_visibility
                 .insert(l.name.clone(), l.name != "Collision");
+            self.layer_locked.insert(l.name.clone(), false);
         }
+    }
+
+    /// Computes painted map bounds `(min_cell, max_cell_inclusive)` across all layers (falls back to `20×12` around origin).
+    pub fn painted_map_tile_bounds(&self) -> (IVec2, IVec2) {
+        let mut min_c = IVec2::new(i32::MAX, i32::MAX);
+        let mut max_c = IVec2::new(i32::MIN, i32::MIN);
+        let mut any = false;
+        for layer in &self.doc.tile_layers {
+            for (key, chunk) in &layer.chunks {
+                let Some((cx_s, cy_s)) = key.split_once(',') else {
+                    continue;
+                };
+                let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
+                    continue;
+                };
+                for (idx, &tid) in chunk.iter().enumerate() {
+                    if tid != 0 {
+                        let lx = (idx % 16) as i32;
+                        let ly = (idx / 16) as i32;
+                        let cell = IVec2::new(cx * 16 + lx, cy * 16 + ly);
+                        min_c = min_c.min(cell);
+                        max_c = max_c.max(cell);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            (min_c, max_c)
+        } else {
+            (IVec2::new(-10, -6), IVec2::new(9, 5))
+        }
+    }
+
+    /// Centers `camera` on the painted map and chooses the largest whole-pixel zoom that fits inside `viewport_logical_size`.
+    pub fn fit_camera_to_map(&mut self, viewport_logical_size: Vec2) {
+        let ts = self.doc.tile_size.max(1) as f32;
+        let (min_c, max_c) = self.painted_map_tile_bounds();
+        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
+        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let logical_center = (min_w + max_w) * 0.5;
+        self.camera.center_world = self.camera.logical_to_view(logical_center, ts);
+
+        let map_size = (max_w - min_w).max(Vec2::splat(ts * 4.0));
+        let projected_size = match self.camera.projection {
+            GridProjection::Orthogonal => map_size,
+            GridProjection::Isometric2to1 => Vec2::new(
+                (map_size.x + map_size.y) * 0.5,
+                (map_size.x + map_size.y) * 0.28,
+            ),
+        };
+        let usable = viewport_logical_size * 0.94;
+        let mut best_idx = 0usize;
+        for (idx, &scale) in ZOOM_SCALES.iter().enumerate() {
+            if projected_size.x * scale <= usable.x && projected_size.y * scale <= usable.y {
+                best_idx = idx;
+            }
+        }
+        self.camera.zoom_index = best_idx;
+        self.pending_fit_to_map = false;
+    }
+
+    fn guard_layer_writable(&mut self, layer_name: &str) -> Result<(), SceneSdkError> {
+        if self.layer_locked.get(layer_name).copied().unwrap_or(false) {
+            let msg = format!(
+                "Layer '{layer_name}' is locked — unlock it in the Layers panel before painting."
+            );
+            self.last_error_banner = Some(msg.clone());
+            self.log(LogLevel::Warn, msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+        Ok(())
     }
 
     fn guard_not_playing(&mut self, action_desc: &str) -> Result<(), SceneSdkError> {
@@ -1166,18 +1276,50 @@ impl StudioState {
         )
     }
 
-    /// Paints `self.selected_tile_id` at `coord` on `self.active_layer` through `UndoStack`.
+    /// Paints `self.selected_tile_id` at `coord` (using `self.brush_footprint`) on `self.active_layer` through `UndoStack`.
     pub fn paint_tile_at(
         &mut self,
         coord: IVec2,
         stroke_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        self.paint_specific_tile_at(
-            &self.active_layer.clone(),
-            coord,
-            self.selected_tile_id,
-            stroke_group,
-        )
+        let layer_name = self.active_layer.clone();
+        let fp = i32::from(self.brush_footprint.clamp(1, 3));
+        if fp == 1 {
+            return self.paint_specific_tile_at(
+                &layer_name,
+                coord,
+                self.selected_tile_id,
+                stroke_group,
+            );
+        }
+        self.guard_not_playing("Paint Tile")?;
+        self.guard_layer_writable(&layer_name)?;
+        let Some(layer) = self.doc.layer(&layer_name) else {
+            return Err(SceneSdkError::UnknownLayer(layer_name));
+        };
+        let half = fp / 2;
+        let mut edits = Vec::new();
+        for dy in 0..fp {
+            for dx in 0..fp {
+                let c = IVec2::new(coord.x + dx - half, coord.y + dy - half);
+                if layer.get_tile(c) != self.selected_tile_id {
+                    edits.push((c, self.selected_tile_id));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let n = edits.len();
+        let cmd = PaintTileCommand::batch(layer_name, edits, stroke_group);
+        self.undo
+            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        if self.selected_tile_id != 0 {
+            self.e1_progress.tiles_painted += n;
+        }
+        self.last_error_banner = None;
+        self.refresh_validation();
+        Ok(())
     }
 
     /// Paints `tile_id` on `layer_name` at `coord` through `UndoStack`.
@@ -1189,6 +1331,7 @@ impl StudioState {
         stroke_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
         self.guard_not_playing("Paint Tile")?;
+        self.guard_layer_writable(layer_name)?;
         let existing = self
             .doc
             .layer(layer_name)
@@ -1221,6 +1364,7 @@ impl StudioState {
     pub fn flood_fill_at(&mut self, start_coord: IVec2) -> Result<usize, SceneSdkError> {
         self.guard_not_playing("Flood Fill")?;
         let layer_name = self.active_layer.clone();
+        self.guard_layer_writable(&layer_name)?;
         let fill_id = self.selected_tile_id;
         let Some(layer) = self.doc.layer(&layer_name) else {
             return Err(SceneSdkError::UnknownLayer(layer_name));
@@ -1633,6 +1777,8 @@ impl StudioState {
 
         let saved_camera_center = self.camera.center_world;
         let saved_selection = self.selected_entity;
+        let saved_tool = self.active_tool;
+        let saved_simple_tab = self.simple_tab;
 
         // Locate PlayerSpawn entity in preview World, or spawn a temporary preview actor at (0, 0).
         let found_player = session
@@ -1680,16 +1826,15 @@ impl StudioState {
             npc_patrols,
             saved_camera_center,
             saved_selection,
+            saved_tool,
+            saved_simple_tab,
             elapsed_secs: 0.0,
             active_interaction: None,
             discarded_edit_notice: None,
         });
-        self.simple_tab = SimpleTab::Play;
         self.log(
             LogLevel::Info,
-            format!(
-                "▶ Play-In-Editor started in {fork_us} µs (WASD / Arrows to walk, Esc to Stop)."
-            ),
+            format!("Play-In-Editor started in {fork_us} µs (WASD / Arrows to walk, Esc to Stop)."),
         );
         Ok(fork_us)
     }
@@ -1846,17 +1991,21 @@ impl StudioState {
         pie.active_interaction = nearest_msg.map(|(_, who, text)| (who, text));
     }
 
-    /// Stops Play-In-Editor (`Esc` / `■ Stop`), discarding all temporary runtime state and
-    /// restoring `self.doc`, `self.camera.center_world`, and `self.selected_entity` intact.
+    /// Stops Play-In-Editor (`Esc` / `Stop`), discarding all temporary runtime state and
+    /// restoring `self.doc`, `self.camera.center_world`, `self.selected_entity`, `self.active_tool`,
+    /// `self.simple_tab`, and keyboard focus intact (`T-28`).
     pub fn stop_play(&mut self) {
         if let Some(pie) = self.pie.take() {
             self.camera.center_world = pie.saved_camera_center;
             self.selected_entity = pie.saved_selection;
+            self.active_tool = pie.saved_tool;
+            self.simple_tab = pie.saved_simple_tab;
+            self.restore_focus_after_stop = true;
             pie.session.stop();
             self.e1_progress.played_and_stopped = true;
             self.log(
                 LogLevel::Info,
-                "■ Stopped Play-In-Editor — authoring scene, camera, and selection restored intact.",
+                "Stopped Play-In-Editor — authoring scene, tool, camera, selection, and focus restored.",
             );
         }
     }
@@ -1868,7 +2017,7 @@ impl StudioState {
             CommandAction::LoadSampleScene => self.request_open_sample(),
             CommandAction::NewBlankScene => self.open_modal(StudioModal::NewScene {
                 name: "New Meadow".to_owned(),
-                tile_size: 64,
+                tile_size: 32,
             }),
             CommandAction::OpenSceneModal => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1949,7 +2098,7 @@ impl StudioState {
             CommandAction::ToggleSnapToGrid => self.snap_to_grid = !self.snap_to_grid,
             CommandAction::ResetCameraView => {
                 self.camera.center_world = Vec2::ZERO;
-                self.camera.zoom_index = 1;
+                self.pending_fit_to_map = true;
             }
             CommandAction::ShowControlsHelp => self.open_modal(StudioModal::ControlsHelp),
             CommandAction::DeleteSelectedEntity => {
@@ -1958,15 +2107,18 @@ impl StudioState {
         }
     }
 
-    /// Populates an E1 showcase state on top of the sample scene (paints 5 timber bridge/path tiles,
-    /// places a Town Villager NPC, customizes name `"Bram"` and `walk_speed = 4.5` in the Inspector,
-    /// exercises Undo + Redo, and selects `"Bram"` so every panel shows rich, meaningful authoring data).
+    /// Populates an E1 showcase state on top of the sample scene (paints a 5-tile dirt spur,
+    /// places a Town Villager NPC, customizes name `"Bram"` and `walk_speed = 3.5` in the Inspector,
+    /// exercises Undo + Redo, and selects `"Rowan"` / `"Bram"`).
     pub fn apply_e1_demo_showcase(&mut self) {
         let stroke = self.allocate_interaction_group();
-        for x in -4..=0 {
-            let _ = self.paint_specific_tile_at("Ground", IVec2::new(x, 1), 7, Some(stroke));
+        for y in 0..=2 {
+            let _ = self.paint_specific_tile_at("Ground", IVec2::new(-1, y), 3, Some(stroke));
         }
-        if let Ok(npc_id) = self.place_prefab_at("npc.villager", Vec2::new(-128.0, 64.0)) {
+        for x in -1..=0 {
+            let _ = self.paint_specific_tile_at("Ground", IVec2::new(x, 0), 3, Some(stroke));
+        }
+        if let Ok(npc_id) = self.place_prefab_at("npc.villager", Vec2::new(0.0, 32.0)) {
             let _ = self.set_entity_property(
                 npc_id,
                 "engine.name",
@@ -1976,7 +2128,7 @@ impl StudioState {
             );
             let _ =
                 self.set_entity_property(npc_id, "sample.npc", "display_name", json!("Bram"), None);
-            let _ = self.set_entity_property(npc_id, "sample.npc", "walk_speed", json!(4.5), None);
+            let _ = self.set_entity_property(npc_id, "sample.npc", "walk_speed", json!(3.5), None);
             let _ = self.undo();
             let _ = self.redo();
             self.selected_entity = Some(npc_id);

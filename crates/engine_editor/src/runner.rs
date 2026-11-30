@@ -1,19 +1,22 @@
 //! Cross-platform native desktop shell (`Windows`, `macOS`, `Linux`) for **Patina Studio**
-//! built on `winit 0.30`, `wgpu 30`, `egui 0.37`, `egui-winit 0.37`, and `egui-wgpu 0.37`.
+//! built on `winit 0.30`, `wgpu 30`, `egui 0.37`, `egui-winit 0.37` (`accesskit` enabled), and `egui-wgpu 0.37`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use egui_winit::accesskit_winit;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::state::{GridProjection, StudioModal, StudioState, UiMode};
+use crate::state::{
+    GridProjection, SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode,
+};
 use crate::ui::{StudioUiInteraction, draw_studio_ui};
-use crate::viewport_gpu::{ViewportRenderTarget, WgpuViewportRenderer};
+use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRenderer};
 
 /// Launch configuration for the `patina-studio` desktop application.
 #[derive(Debug, Clone, Default)]
@@ -22,14 +25,22 @@ pub struct StudioLaunchOptions {
     pub initial_scene: Option<PathBuf>,
     /// Show the Welcome / Start Screen modal on startup.
     pub show_start_screen: bool,
-    /// Start in Simple 4-tab mode (default) or opt into Advanced Dock mode (`--advanced`).
+    /// Start in Simple 3-tab mode (default) or opt into Advanced Dock mode (`--advanced`).
     pub start_simple_mode: bool,
     /// Start in Advanced Dock mode (`--advanced`).
     pub start_advanced_mode: bool,
+    /// Optional initial Simple-mode tab (`--tab tiles|place|inspector`).
+    pub initial_tab: Option<SimpleTab>,
+    /// Optional theme override (`--theme dark|light`).
+    pub initial_theme: Option<StudioTheme>,
+    /// Optional UI scale factor (`--ui-zoom 2.0` for 200% high-DPI capture).
+    pub ui_zoom_factor: Option<f32>,
     /// Start viewport in 2:1 Diamond Isometric projection.
     pub start_isometric: bool,
-    /// Pre-populate the E1 creator showcase edits (painted path, Villager Bram at 4.5 speed, undo history).
+    /// Pre-populate the E1 creator showcase edits.
     pub apply_demo_e1: bool,
+    /// Run live keyboard navigation + paint + place sequence across early frames (`--keyboard-accept`).
+    pub run_keyboard_acceptance: bool,
     /// Optional PNG path to capture the rendered native desktop window frame into.
     pub screenshot_path: Option<PathBuf>,
     /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
@@ -38,7 +49,7 @@ pub struct StudioLaunchOptions {
     pub window_logical_size: Option<(f64, f64)>,
 }
 
-/// Runs the native **Patina Studio** desktop window event loop.
+/// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
 pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     let mut studio = StudioState::new_with_sample();
     if let Some(ref path) = options.initial_scene {
@@ -52,6 +63,15 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     } else if options.start_simple_mode {
         studio.ui_mode = UiMode::Simple;
     }
+    if let Some(tab) = options.initial_tab {
+        studio.simple_tab = tab;
+        if tab == SimpleTab::Inspector {
+            studio.active_tool = StudioTool::Select;
+        }
+    }
+    if let Some(theme) = options.initial_theme {
+        studio.theme = theme;
+    }
     if options.start_isometric {
         studio.camera.projection = GridProjection::Isometric2to1;
     }
@@ -59,13 +79,17 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         studio.open_modal(StudioModal::StartScreen);
     }
 
-    let event_loop = EventLoop::new().map_err(|e| format!("EventLoop init failed: {e}"))?;
+    let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event()
+        .build()
+        .map_err(|e| format!("EventLoop init failed: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let proxy = event_loop.create_proxy();
 
     let mut app = PatinaStudioDesktopApp {
         studio,
         ui_state: StudioUiInteraction::new(),
         options,
+        proxy,
         gpu: None,
         last_frame_instant: Instant::now(),
         rendered_frames: 0,
@@ -86,6 +110,7 @@ struct DesktopGpuState {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    atlas_egui_tex: egui::TextureHandle,
     viewport_target: ViewportRenderTarget,
     viewport_renderer: WgpuViewportRenderer,
 }
@@ -94,23 +119,26 @@ struct PatinaStudioDesktopApp {
     studio: StudioState,
     ui_state: StudioUiInteraction,
     options: StudioLaunchOptions,
+    proxy: EventLoopProxy<accesskit_winit::Event>,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
     rendered_frames: u32,
     screenshot_saved: bool,
 }
 
-impl ApplicationHandler for PatinaStudioDesktopApp {
+impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
         }
 
         let (win_w, win_h) = self.options.window_logical_size.unwrap_or((1440.0, 900.0));
+        // `accesskit_winit::Adapter` requires creating the window invisible first, attaching AccessKit, then showing it!
         let attrs = WindowAttributes::default()
             .with_title(self.studio.window_title())
             .with_inner_size(LogicalSize::new(win_w, win_h))
-            .with_min_inner_size(LogicalSize::new(800.0, 540.0));
+            .with_min_inner_size(LogicalSize::new(800.0, 540.0))
+            .with_visible(false);
 
         let window = Arc::new(
             event_loop
@@ -118,10 +146,38 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                 .expect("Failed to create Patina Studio OS window"),
         );
 
-        let gpu = pollster::block_on(init_desktop_gpu(event_loop, Arc::clone(&window)));
+        let gpu = pollster::block_on(init_desktop_gpu(
+            event_loop,
+            Arc::clone(&window),
+            self.proxy.clone(),
+            self.options.ui_zoom_factor,
+        ));
+        window.set_visible(true);
         self.last_frame_instant = Instant::now();
         window.request_redraw();
         self.gpu = Some(gpu);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: accesskit_winit::Event) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        if event.window_id != gpu.window.id() {
+            return;
+        }
+        match event.window_event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => {
+                gpu.egui_ctx.enable_accesskit();
+                gpu.window.request_redraw();
+            }
+            accesskit_winit::WindowEvent::ActionRequested(req) => {
+                gpu.egui_state.on_accesskit_action_request(req);
+                gpu.window.request_redraw();
+            }
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                gpu.egui_ctx.disable_accesskit();
+            }
+        }
     }
 
     fn window_event(
@@ -166,11 +222,28 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                     return;
                 }
 
-                // 1. Run egui UI pass to update layout, input, and viewport rect!
-                let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+                // 1. Run egui UI pass to update layout, input, AccessKit tree, and viewport rect!
+                let mut raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+                if self.options.run_keyboard_acceptance {
+                    inject_keyboard_acceptance_frame(
+                        self.rendered_frames,
+                        &mut raw_input,
+                        &mut self.studio,
+                        &mut self.ui_state,
+                    );
+                }
+
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
+                let atlas_tex_id = gpu.atlas_egui_tex.id();
                 let mut full_output = gpu.egui_ctx.run_ui(raw_input, |root_ui| {
-                    draw_studio_ui(root_ui, &mut self.studio, &mut self.ui_state, vp_tex_id, dt);
+                    draw_studio_ui(
+                        root_ui,
+                        &mut self.studio,
+                        &mut self.ui_state,
+                        vp_tex_id,
+                        atlas_tex_id,
+                        dt,
+                    );
                 });
 
                 // Always drain `textures_delta.set` immediately so epaint's Drop assertion is satisfied on every exit path!
@@ -259,9 +332,9 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                             depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.08,
-                                    g: 0.10,
-                                    b: 0.13,
+                                    r: 0.075,
+                                    g: 0.086,
+                                    b: 0.090,
                                     a: 1.0,
                                 }),
                                 store: wgpu::StoreOp::Store,
@@ -277,9 +350,14 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                         .render(&mut static_pass, &paint_jobs, &screen_desc);
                 }
 
-                // 7. Optional full-window PNG capture on frame >= 6 (once layout & viewport resize settle)!
+                // 7. Optional full-window PNG capture once layout, fit-to-map & optional keyboard sequence settle!
+                let capture_frame = if self.options.run_keyboard_acceptance {
+                    12
+                } else {
+                    6
+                };
                 let should_capture = !self.screenshot_saved
-                    && self.rendered_frames >= 6
+                    && self.rendered_frames >= capture_frame
                     && self.options.screenshot_path.is_some();
 
                 let mut capture_tex: Option<wgpu::Texture> = None;
@@ -308,9 +386,9 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                             depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.08,
-                                    g: 0.10,
-                                    b: 0.13,
+                                    r: 0.075,
+                                    g: 0.086,
+                                    b: 0.090,
                                     a: 1.0,
                                 }),
                                 store: wgpu::StoreOp::Store,
@@ -363,7 +441,7 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
                 }
 
                 self.rendered_frames = self.rendered_frames.saturating_add(1);
-                if self.rendered_frames < 10 || self.studio.pie.is_some() {
+                if self.rendered_frames < 16 || self.studio.pie.is_some() {
                     gpu.window.request_redraw();
                 }
             }
@@ -375,14 +453,84 @@ impl ApplicationHandler for PatinaStudioDesktopApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gpu) = &self.gpu
-            && (self.rendered_frames < 10 || self.studio.pie.is_some())
+            && (self.rendered_frames < 16 || self.studio.pie.is_some())
         {
             gpu.window.request_redraw();
         }
     }
 }
 
-async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> DesktopGpuState {
+fn push_key(raw_input: &mut egui::RawInput, key: egui::Key) {
+    raw_input.events.push(egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    raw_input.events.push(egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+}
+
+/// Feeds real keyboard events (`Arrow` navigation + `Enter` tile painting + `Enter` prefab placement)
+/// into `egui::RawInput` so `--keyboard-accept` verifies keyboard-only map authoring end-to-end.
+fn inject_keyboard_acceptance_frame(
+    frame: u32,
+    raw_input: &mut egui::RawInput,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
+    match frame {
+        2 => {
+            ui_state.request_map_keyboard_focus = true;
+            studio.cursor_tile = glam::IVec2::new(-3, 1);
+            push_key(raw_input, egui::Key::Enter);
+        }
+        3 => {
+            push_key(raw_input, egui::Key::ArrowRight);
+            push_key(raw_input, egui::Key::Enter);
+        }
+        4 => {
+            push_key(raw_input, egui::Key::ArrowRight);
+            push_key(raw_input, egui::Key::Enter);
+        }
+        5 => {
+            push_key(raw_input, egui::Key::ArrowDown);
+            push_key(raw_input, egui::Key::Enter);
+        }
+        6 => {
+            // Switch to Move/Place via real `W` shortcut and move cursor onto clear meadow at `(0, 1)`!
+            studio.cursor_tile = glam::IVec2::new(0, 1);
+            push_key(raw_input, egui::Key::W);
+        }
+        7 => {
+            // Press `Enter` to place Town Villager at `(0, 1)` via keyboard!
+            push_key(raw_input, egui::Key::Enter);
+        }
+        8 => {
+            // Return to Brush (`B`), keep keyboard focus on Map, and step to `(-1, 2)`!
+            ui_state.request_map_keyboard_focus = true;
+            studio.cursor_tile = glam::IVec2::new(-1, 2);
+            push_key(raw_input, egui::Key::B);
+        }
+        9..=13 => {
+            ui_state.request_map_keyboard_focus = true;
+        }
+        _ => {}
+    }
+}
+
+async fn init_desktop_gpu(
+    event_loop: &ActiveEventLoop,
+    window: Arc<Window>,
+    proxy: EventLoopProxy<accesskit_winit::Event>,
+    ui_zoom_factor: Option<f32>,
+) -> DesktopGpuState {
     let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -436,7 +584,18 @@ async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> 
     surface.configure(&device, &surface_config);
 
     let egui_ctx = egui::Context::default();
-    let egui_state = egui_winit::State::new(
+    egui_ctx.enable_accesskit();
+    {
+        let repaint_win = Arc::clone(&window);
+        egui_ctx.set_request_repaint_callback(move |_| {
+            repaint_win.request_redraw();
+        });
+    }
+    if let Some(z) = ui_zoom_factor {
+        egui_ctx.set_zoom_factor(z.clamp(0.75, 3.0));
+    }
+
+    let mut egui_state = egui_winit::State::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
         event_loop,
@@ -444,6 +603,7 @@ async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> 
         window.theme(),
         Some(device.limits().max_texture_dimension_2d as usize),
     );
+    egui_state.init_accesskit(event_loop, &window, proxy);
 
     let mut egui_renderer = egui_wgpu::Renderer::new(
         &device,
@@ -451,8 +611,15 @@ async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> 
         egui_wgpu::RendererOptions::default(),
     );
 
+    let atlas = StudioAtlasData::build();
+    let atlas_egui_tex = egui_ctx.load_texture(
+        "patina_studio_pixel_atlas",
+        atlas.to_egui_color_image(),
+        egui::TextureOptions::NEAREST,
+    );
+
     let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
-    let viewport_renderer = WgpuViewportRenderer::new(&device, &queue);
+    let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
 
     DesktopGpuState {
         window,
@@ -463,6 +630,7 @@ async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> 
         egui_ctx,
         egui_state,
         egui_renderer,
+        atlas_egui_tex,
         viewport_target,
         viewport_renderer,
     }

@@ -466,4 +466,50 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn t28_fit_map_layer_lock_brush_footprint_and_play_stop_restore_tool_tab_focus() {
+        let mut studio = StudioState::new_with_sample();
+        assert_eq!(studio.doc.tile_size, 32);
+        let (min_c, max_c) = studio.painted_map_tile_bounds();
+        assert_eq!((max_c.x - min_c.x + 1, max_c.y - min_c.y + 1), (20, 12));
+
+        // Fit-to-map chooses 200% on desktop (1560x860) and 100% on compact (720x460).
+        studio.fit_camera_to_map(Vec2::new(1560.0, 860.0));
+        assert_eq!(studio.camera.scale(), 2.0);
+        studio.fit_camera_to_map(Vec2::new(720.0, 460.0));
+        assert_eq!(studio.camera.scale(), 1.0);
+
+        // Locking Ground prevents painting without mutating scene or undo stack.
+        let before_lock = studio.doc.clone();
+        studio.layer_locked.insert("Ground".to_owned(), true);
+        studio.selected_tile_id = 7;
+        assert!(studio.paint_tile_at(IVec2::ZERO, None).is_err());
+        assert_eq!(studio.doc, before_lock);
+        assert_eq!(studio.undo.undo_len(), 0);
+
+        // Unlocking Ground + 2x2 footprint commits 4 cells as a single undoable command.
+        studio.layer_locked.insert("Ground".to_owned(), false);
+        studio.brush_footprint = 2;
+        studio.paint_tile_at(IVec2::new(0, 0), None).unwrap();
+        assert_eq!(studio.undo.undo_len(), 1);
+        assert_eq!(studio.e1_progress.tiles_painted, 4);
+
+        // Play -> Stop restores active_tool, simple_tab, camera, selection, and focus request!
+        studio.simple_tab = SimpleTab::Inspector;
+        studio.active_tool = StudioTool::Move;
+        studio.camera.center_world = Vec2::new(-64.0, 32.0);
+        let pre_cam = studio.camera.center_world;
+        let pre_sel = studio.selected_entity;
+
+        studio.start_play().unwrap();
+        studio.step_play(0.1, Vec2::new(1.0, 0.0));
+        studio.stop_play();
+
+        assert_eq!(studio.simple_tab, SimpleTab::Inspector);
+        assert_eq!(studio.active_tool, StudioTool::Move);
+        assert_eq!(studio.camera.center_world, pre_cam);
+        assert_eq!(studio.selected_entity, pre_sel);
+        assert!(studio.restore_focus_after_stop);
+    }
 }

@@ -1,13 +1,16 @@
-//! Desktop `egui 0.37` interface for **Patina Studio** (`EDITOR_DESIGN.md` & `docs/design/studio-workspace.md`):
-//! - Simple Mode (`Tiles | Place | Inspector | ▶ Play`), Advanced Docked Mode, and `F11` Focus Map View
-//! - Responsive compact layout (`1024×640` safe) and `15 px` readable body typography
-//! - Auto-generated `ComponentRegistry` + `FieldSpec` Inspector with tooltips, override badges & Reset
-//! - Dirty-scene data-loss protection (`Save / Discard / Cancel`), `Ctrl+P` Command Palette, and `F1` Controls
-//! - Interactive `wgpu` Render-to-Texture Viewport (`Top down` & `Diamond isometric`, keyboard cell cursor, drag-drop prefabs, and live `WASD` Play-In-Editor).
+//! Desktop `egui 0.37` interface for **Patina Studio** (`EDITOR_DESIGN.md`, `docs/design/studio-workspace.md`,
+//! and `docs/studio-design/`):
+//! - Approved Simple Mode (`Tiles | Place | Inspector` contextual panel + single primary copper `Play (F5)` / `Stop (Esc)` header button)
+//! - Advanced Docked Mode (`F4`) and `F11` Focus Map View
+//! - Responsive compact layout (`1024×640` safe, `< 1120 px`) and `15 px` readable body typography
+//! - Real nearest-neighbour pixel-art thumbnails (`Meadowbrook` Wang tiles, character portraits, prefab previews)
+//! - Contextual `Layers` panel with visibility (`Eye`) and write-protection (`Lock`) toggles + `Editing` badge
+//! - Full native OS accessibility tree (`egui::accesskit::Role` + `WidgetInfo` on all custom controls & Map canvas).
 
+use egui::accesskit::Role;
 use egui::{
-    Align, Color32, Frame, Id, Key, Layout, Margin, MenuBar, Panel, Pos2, Rect, RichText, Sense,
-    Stroke, Ui,
+    Align, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, MenuBar, Panel, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
 use engine_scene::{FieldKind, FieldSpec, ProblemSeverity, SceneEntityId};
 use glam::{IVec2, Vec2};
@@ -20,9 +23,11 @@ use crate::state::{
 };
 use crate::theme::{
     ALERT_CORAL, PATINA_BRONZE, PATINA_TEAL, PLAY_EMERALD, WARN_AMBER, apply_studio_theme,
+    paint_focus_ring, palette_for,
 };
+use crate::viewport_gpu::{AtlasUv, atlas_uvs};
 
-/// Transient per-gesture interaction tracking for `egui` pointer drags and viewport layout.
+/// Transient per-gesture interaction tracking for `egui` pointer drags, focus restoration, and viewport layout.
 #[derive(Default)]
 pub struct StudioUiInteraction {
     /// Active stroke/drag group ID while primary mouse button is held in Viewport or Inspector sliders.
@@ -35,10 +40,16 @@ pub struct StudioUiInteraction {
     pub dragging_prefab: Option<String>,
     /// World coordinate under the mouse cursor inside the Viewport (used for GPU hover ghost).
     pub hovered_world_pos: Option<Vec2>,
-    /// Pixel size `(width, height)` of the central Viewport image widget on the latest frame.
+    /// Physical pixel size `(width, height)` of the central Viewport image widget on the latest frame.
     pub viewport_pixel_size: [u32; 2],
     /// Category filter in the Prefab Browser (`"All"`, `"Characters"`, etc.).
     pub prefab_category_filter: String,
+    /// Widget `Id` that held focus right before `Play` started, restored on `Stop` (`T-28`).
+    pub focused_before_play: Option<Id>,
+    /// Programmatic request to move keyboard focus onto the Map Viewport canvas.
+    pub request_map_keyboard_focus: bool,
+    /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
+    pub variants_expanded_compact: bool,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
 }
@@ -54,12 +65,37 @@ impl StudioUiInteraction {
     }
 }
 
+fn draw_atlas_thumb(ui: &mut Ui, atlas_tex_id: egui::TextureId, uv: AtlasUv, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_atlas_in_rect(ui, rect, atlas_tex_id, uv);
+}
+
+fn paint_atlas_in_rect(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: AtlasUv) {
+    let aspect = uv.px_size[0].max(1) as f32 / uv.px_size[1].max(1) as f32;
+    let fit_size = if rect.width() / rect.height().max(1.0) > aspect {
+        vec2(rect.height() * aspect, rect.height())
+    } else {
+        vec2(rect.width(), rect.width() / aspect)
+    };
+    let dst = Rect::from_center_size(rect.center(), fit_size);
+    ui.painter().image(
+        atlas_tex_id,
+        dst,
+        Rect::from_min_max(
+            Pos2::new(uv.min[0], uv.min[1]),
+            Pos2::new(uv.max[0], uv.max[1]),
+        ),
+        Color32::WHITE,
+    );
+}
+
 /// Draws the entire Patina Studio desktop frame inside `root_ui` (`egui 0.37` root `Ui`).
 pub fn draw_studio_ui(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
     viewport_tex_id: egui::TextureId,
+    atlas_tex_id: egui::TextureId,
     dt_secs: f32,
 ) {
     let ctx = root_ui.ctx().clone();
@@ -68,7 +104,17 @@ pub fn draw_studio_ui(
         ui_state.applied_theme = Some(studio.theme);
     }
 
-    handle_global_shortcuts(&ctx, studio);
+    studio.camera.pixels_per_point = ctx.pixels_per_point();
+
+    handle_global_shortcuts(&ctx, studio, ui_state);
+
+    // Restore keyboard focus to the pre-Play control immediately after `Stop` (`T-28`)!
+    if studio.restore_focus_after_stop {
+        studio.restore_focus_after_stop = false;
+        let fallback_id = Id::unique("patina_primary_play_stop_btn");
+        let target_id = ui_state.focused_before_play.take().unwrap_or(fallback_id);
+        ctx.memory_mut(|m| m.request_focus(target_id));
+    }
 
     // Step Play-In-Editor live world when active!
     if studio.pie.is_some() {
@@ -80,20 +126,29 @@ pub fn draw_studio_ui(
     }
 
     let window_logical_width = root_ui.available_width();
-    let compact_width = window_logical_width < 1120.0;
+    let compact_width = window_logical_width < 1180.0;
+    let tight_toolbar = window_logical_width < 1340.0;
 
-    draw_top_bar(root_ui, studio, compact_width);
-    draw_status_footer(root_ui, studio, ui_state);
+    draw_title_menu_bar(root_ui, studio);
+    draw_document_header(root_ui, &ctx, studio, ui_state, compact_width);
+    draw_status_footer(root_ui, studio, ui_state, compact_width);
 
     if !studio.focus_map_view {
         if compact_width || studio.ui_mode == UiMode::Simple {
-            draw_simple_mode_panels(root_ui, studio, ui_state);
+            draw_simple_mode_panels(root_ui, studio, ui_state, atlas_tex_id, compact_width);
         } else {
-            draw_advanced_mode_panels(root_ui, studio, ui_state);
+            draw_advanced_mode_panels(root_ui, studio, ui_state, atlas_tex_id);
         }
     }
 
-    draw_central_viewport(root_ui, &ctx, studio, ui_state, viewport_tex_id);
+    draw_central_workspace(
+        root_ui,
+        &ctx,
+        studio,
+        ui_state,
+        viewport_tex_id,
+        tight_toolbar,
+    );
     draw_command_palette(&ctx, studio);
     draw_active_modal(&ctx, studio);
 
@@ -132,8 +187,21 @@ fn gather_play_movement_input(ctx: &egui::Context) -> Vec2 {
     })
 }
 
-fn handle_global_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
-    // Note: Tab and Shift+Tab are NEVER intercepted here so egui focus navigation works everywhere!
+fn start_play_saving_focus(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
+    ui_state.focused_before_play = ctx.memory(|m| m.focused());
+    let _ = studio.start_play();
+}
+
+fn handle_global_shortcuts(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
+    // Note: Tab and Shift+Tab are NEVER intercepted here so egui/AccessKit focus navigation works everywhere!
     let (ctrl_p, esc, f5, f1, f4, f11) = ctx.input(|i| {
         (
             i.modifiers.command && i.key_pressed(Key::P),
@@ -181,7 +249,11 @@ fn handle_global_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
     }
 
     if f5 {
-        studio.execute_command_action(CommandAction::TogglePlayStop);
+        if studio.pie.is_some() {
+            studio.stop_play();
+        } else {
+            start_play_saving_focus(ctx, studio, ui_state);
+        }
         return;
     }
     if f4 {
@@ -197,7 +269,9 @@ fn handle_global_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
         return;
     }
 
-    if ctx.egui_wants_keyboard_input() {
+    let map_canvas_focused =
+        ctx.memory(|m| m.focused() == Some(Id::unique("patina_map_viewport_canvas")));
+    if ctx.egui_wants_keyboard_input() && !map_canvas_focused {
         return;
     }
 
@@ -278,22 +352,44 @@ fn handle_global_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
     });
 }
 
-// ---------------- Top Menu & Tool Bar ----------------
+// ---------------- Row 1: Title & Menu Bar (`bg_app`) ----------------
 
-fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool) {
-    let panel_frame = Frame::side_top_panel(root_ui.style()).inner_margin(Margin::symmetric(10, 6));
-    Panel::top("patina_top_bar")
-        .frame(panel_frame)
+fn draw_title_menu_bar(root_ui: &mut Ui, studio: &mut StudioState) {
+    let p = palette_for(studio.theme);
+    let frame = Frame::NONE
+        .fill(p.bg_app)
+        .inner_margin(Margin::symmetric(12, 4))
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
+    Panel::top("patina_title_bar")
+        .exact_size(34.0)
+        .frame(frame)
         .show(root_ui, |ui| {
-            // Row 1: Brand + Menus + Document Header + Mode Switcher + Problems
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("PATINA STUDIO")
-                        .strong()
-                        .size(15.5)
-                        .color(PATINA_TEAL),
+            ui.horizontal_centered(|ui| {
+                // Patina Studio rounded copper-verdigris mark (`P.`)
+                let (mark_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(mark_rect, CornerRadius::same(5), p.copper);
+                ui.painter().text(
+                    mark_rect.center() - vec2(1.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    "P",
+                    egui::FontId::proportional(13.0),
+                    Color32::WHITE,
                 );
-                ui.separator();
+                ui.painter().circle_filled(
+                    Pos2::new(mark_rect.max.x - 4.0, mark_rect.max.y - 4.0),
+                    2.0,
+                    p.accent,
+                );
+
+                ui.label(
+                    RichText::new("Patina Studio")
+                        .strong()
+                        .size(13.5)
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
 
                 MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
@@ -325,9 +421,7 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         if studio.has_autosave_recovery() {
                             ui.separator();
                             if ui
-                                .button(
-                                    RichText::new("Recover Crash Autosave").color(WARN_AMBER),
-                                )
+                                .button(RichText::new("Recover Crash Autosave").color(p.warning))
                                 .clicked()
                             {
                                 let _ = studio.request_recover_autosave();
@@ -340,7 +434,6 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         let undo_lbl = format!("Undo ({})  (Ctrl+Z)", studio.undo.undo_len());
                         if ui
                             .add_enabled(studio.undo.undo_len() > 0, egui::Button::new(undo_lbl))
-                            .on_disabled_hover_text("No commands available to undo")
                             .clicked()
                         {
                             let _ = studio.undo();
@@ -349,7 +442,6 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         let redo_lbl = format!("Redo ({})  (Ctrl+Y)", studio.undo.redo_len());
                         if ui
                             .add_enabled(studio.undo.redo_len() > 0, egui::Button::new(redo_lbl))
-                            .on_disabled_hover_text("No undone commands available to redo")
                             .clicked()
                         {
                             let _ = studio.redo();
@@ -361,7 +453,6 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                                 studio.selected_entity.is_some(),
                                 egui::Button::new("Delete Selected Entity  (Delete)"),
                             )
-                            .on_disabled_hover_text("Select an entity in the Viewport or Hierarchy first")
                             .clicked()
                         {
                             let _ = studio.delete_selected_entity();
@@ -379,34 +470,38 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
 
                     ui.menu_button("View", |ui| {
                         if ui
+                            .selectable_value(
+                                &mut studio.ui_mode,
+                                UiMode::Simple,
+                                "Simple Mode  (F4)",
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut studio.ui_mode,
+                                UiMode::Advanced,
+                                "Advanced Dock Mode  (F4)",
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
                             .checkbox(&mut studio.focus_map_view, "Focus Map View  (F11)")
                             .clicked()
                         {
                             ui.close();
                         }
-                        ui.separator();
                         ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
-                        ui.checkbox(
-                            &mut studio.camera.show_collision,
-                            "Collision Overlay  (C)",
-                        );
-                        ui.checkbox(&mut studio.camera.show_bounds, "Entity Bounds");
+                        ui.checkbox(&mut studio.camera.show_collision, "Collision Overlay  (C)");
                         ui.checkbox(
                             &mut studio.camera.show_camera_frame,
                             "640×360 Game Camera Frame",
                         );
-                        ui.separator();
-                        if ui
-                            .button("Switch Top down / Diamond isometric  (I)")
-                            .clicked()
-                        {
-                            studio.execute_command_action(CommandAction::ToggleProjection);
-                            ui.close();
-                        }
-                        if ui.button("Reset Camera to Origin  (Home)").clicked() {
-                            studio.execute_command_action(CommandAction::ResetCameraView);
-                            ui.close();
-                        }
                         ui.separator();
                         let theme_label = match studio.theme {
                             StudioTheme::PatinaDark => "Switch to Patina Light Theme",
@@ -418,8 +513,35 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         }
                     });
 
+                    ui.menu_button("Map", |ui| {
+                        if ui.button("Fit Map in Viewport  (Home)").clicked() {
+                            studio.execute_command_action(CommandAction::ResetCameraView);
+                            ui.close();
+                        }
+                        if ui
+                            .button("Switch Top down / Diamond isometric  (I)")
+                            .clicked()
+                        {
+                            studio.execute_command_action(CommandAction::ToggleProjection);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
+                            studio.execute_command_action(CommandAction::SelectLayerGround);
+                            ui.close();
+                        }
+                        if ui.button("Edit Decor Layer  (Alt+2)").clicked() {
+                            studio.execute_command_action(CommandAction::SelectLayerDecor);
+                            ui.close();
+                        }
+                        if ui.button("Edit Collision Layer  (Alt+3)").clicked() {
+                            studio.execute_command_action(CommandAction::SelectLayerCollision);
+                            ui.close();
+                        }
+                    });
+
                     ui.menu_button("Help", |ui| {
-                        if ui.button("Controls & Shortcuts  (F1)").clicked() {
+                        if ui.button("Controls & Quick Tour  (F1)").clicked() {
                             studio.open_modal(StudioModal::ControlsHelp);
                             ui.close();
                         }
@@ -429,35 +551,138 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         }
                     });
                 });
+            });
+        });
+}
 
-                ui.separator();
-                let dirty_badge = if studio.undo.is_dirty() {
-                    RichText::new(format!("{} • Unsaved", studio.doc.name))
-                        .strong()
-                        .color(PATINA_BRONZE)
-                } else {
-                    RichText::new(format!("{} (Saved)", studio.doc.name))
-                        .color(Color32::from_rgb(166, 180, 198))
-                };
-                ui.label(dirty_badge);
+// ---------------- Row 2: Document Header (`#185` / `T-25`) ----------------
 
+fn draw_document_header(
+    root_ui: &mut Ui,
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    compact_width: bool,
+) {
+    let p = palette_for(studio.theme);
+    let header_h = if compact_width { 58.0 } else { 66.0 };
+    let frame = Frame::NONE
+        .fill(p.bg_panel)
+        .inner_margin(Margin::symmetric(14, if compact_width { 7 } else { 10 }))
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
+    Panel::top("patina_doc_header")
+        .exact_size(header_h)
+        .frame(frame)
+        .show(root_ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                // Rounded verdigris map badge
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(icon_rect, CornerRadius::same(8), p.bg_selected);
+                ui.painter().rect_stroke(
+                    icon_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, p.accent),
+                    StrokeKind::Inside,
+                );
+                paint_map_fold_icon(ui.painter(), icon_rect.center(), 16.0, p.accent_text);
+
+                ui.add_space(4.0);
+
+                // Document title + Unsaved/Saved chip + breadcrumb
+                let doc_display = studio
+                    .doc
+                    .name
+                    .strip_suffix(" Sample")
+                    .unwrap_or(&studio.doc.name);
+                let file_name = studio
+                    .scene_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "meadowbrook.scene.json".to_owned());
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(doc_display)
+                                .strong()
+                                .size(if compact_width { 17.5 } else { 19.5 })
+                                .color(p.text_primary),
+                        );
+                        if studio.undo.is_dirty() {
+                            draw_status_chip(ui, "Unsaved", p.copper, p.bg_raised);
+                        } else {
+                            draw_status_chip(ui, "Saved", p.text_tertiary, p.bg_raised);
+                        }
+                    });
+                    let crumb = if compact_width {
+                        file_name
+                    } else {
+                        format!("Starter Project  /  Maps  /  {file_name}")
+                    };
+                    ui.label(
+                        RichText::new(crumb)
+                            .size(12.5)
+                            .color(p.text_tertiary)
+                            .monospace(),
+                    );
+                });
+
+                // Right-aligned primary actions: [Play / Stop] [Problems] [Simple | Advanced]
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Always-visible Problems badge (`studio-workspace.md` line 13)
+                    draw_primary_play_stop_button(ui, ctx, studio, ui_state, compact_width);
+
+                    ui.add_space(4.0);
+
+                    // Always-visible Problems pill button
                     let prob_count = studio.problems.len();
                     let err_count = studio
                         .problems
                         .iter()
-                        .filter(|p| p.severity == ProblemSeverity::Error)
+                        .filter(|pr| pr.severity == ProblemSeverity::Error)
                         .count();
-                    let (badge_text, badge_col) = if err_count > 0 {
-                        (format!("Problems: {prob_count} ({err_count} Errors)"), ALERT_CORAL)
+                    let (prob_col, prob_label, a11y_label) = if err_count > 0 {
+                        (
+                            p.error,
+                            format!("Problems  {prob_count}"),
+                            format!("Problems ({prob_count}, {err_count} errors)"),
+                        )
                     } else if prob_count > 0 {
-                        (format!("Problems: {prob_count} Warnings"), WARN_AMBER)
+                        (
+                            p.warning,
+                            format!("Problems  {prob_count}"),
+                            format!("Problems ({prob_count} warnings)"),
+                        )
                     } else {
-                        ("Problems: 0".to_owned(), PLAY_EMERALD)
+                        (
+                            p.text_secondary,
+                            "Problems  0".to_owned(),
+                            "Problems (0 issues)".to_owned(),
+                        )
                     };
-                    if ui
-                        .button(RichText::new(badge_text).color(badge_col).strong())
+
+                    let prob_btn = egui::Button::new(
+                        RichText::new(&prob_label)
+                            .strong()
+                            .size(13.5)
+                            .color(prob_col),
+                    )
+                    .fill(p.bg_raised)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if prob_count > 0 {
+                            prob_col
+                        } else {
+                            p.border_default
+                        },
+                    ))
+                    .min_size(vec2(if compact_width { 96.0 } else { 112.0 }, 34.0));
+
+                    let prob_resp = ui.add(prob_btn);
+                    prob_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a11y_label));
+                    if prob_resp
                         .on_hover_text("Open Validation Problems panel")
                         .clicked()
                     {
@@ -466,309 +691,939 @@ fn draw_top_bar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool)
                         studio.bottom_tab = BottomTab::Problems;
                     }
 
+                    // Simple | Advanced segmented toggle (moves into View menu below 1180 px per `README.md` §Notes)
                     if !compact_width {
-                        if ui
-                            .button("Controls (F1)")
-                            .on_hover_text("Keyboard & mouse reference (F1)")
-                            .clicked()
-                        {
-                            studio.open_modal(StudioModal::ControlsHelp);
-                        }
-                        if ui
-                            .button("Commands (Ctrl+P)")
-                            .on_hover_text("Search all commands & shortcuts (Ctrl+P)")
-                            .clicked()
-                        {
-                            studio.command_palette_open = true;
-                            studio.command_palette_query.clear();
-                            studio.command_palette_selected = 0;
-                            studio.command_palette_just_opened = true;
-                        }
-                        ui.separator();
-                        ui.selectable_value(&mut studio.ui_mode, UiMode::Advanced, "Advanced")
-                            .on_hover_text("Full docked desktop panels (F4)");
-                        ui.selectable_value(&mut studio.ui_mode, UiMode::Simple, "Simple")
-                            .on_hover_text("Guided 4-tab creator layout (F4)");
+                        ui.add_space(6.0);
+                        Frame::NONE
+                            .fill(p.bg_sunken)
+                            .corner_radius(CornerRadius::same(7))
+                            .stroke(Stroke::new(1.0, p.border_default))
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    // Inside right-to-left layout, emit Advanced then Simple so screen order is [Simple | Advanced]!
+                                    for (mode, title, a11y) in [
+                                        (
+                                            UiMode::Advanced,
+                                            "Advanced",
+                                            "Advanced docked workspace mode (F4)",
+                                        ),
+                                        (UiMode::Simple, "Simple", "Simple workspace mode (F4)"),
+                                    ] {
+                                        let active = studio.ui_mode == mode;
+                                        let btn = egui::Button::new(
+                                            RichText::new(title).size(13.0).color(if active {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            }),
+                                        )
+                                        .fill(if active {
+                                            p.bg_raised
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            Stroke::new(1.0, p.border_control)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .min_size(vec2(68.0, 26.0));
+                                        let r = ui.add(btn);
+                                        r.widget_info(|| {
+                                            WidgetInfo::selected(
+                                                Role::RadioButton,
+                                                true,
+                                                active,
+                                                a11y,
+                                            )
+                                        });
+                                        if r.clicked() {
+                                            studio.ui_mode = mode;
+                                        }
+                                    }
+                                });
+                            });
                     }
                 });
-            });
-
-            ui.add_space(3.0);
-
-            // Row 2: Tool Strip + Layer Selector + Undo/Redo + Save + Play/Stop
-            ui.horizontal_wrapped(|ui| {
-                for tool in [
-                    StudioTool::Select,
-                    StudioTool::Move,
-                    StudioTool::Brush,
-                    StudioTool::Eraser,
-                    StudioTool::Fill,
-                ] {
-                    let text = format!("{} ({})", tool.label(), tool.shortcut());
-                    let resp = ui
-                        .selectable_label(studio.active_tool == tool, text)
-                        .on_hover_text(format!(
-                            "{} tool — shortcut [{}]",
-                            tool.label(),
-                            tool.shortcut()
-                        ));
-                    if resp.clicked() {
-                        studio.active_tool = tool;
-                    }
-                }
-
-                ui.separator();
-                ui.checkbox(&mut studio.snap_to_grid, "Grid Snap")
-                    .on_hover_text("Snap entity placement & movement to tile grid (Alt+S)");
-
-                ui.separator();
-                ui.label("Layer:");
-                egui::ComboBox::from_id_salt("active_layer_combo")
-                    .selected_text(&studio.active_layer)
-                    .width(100.0)
-                    .show_ui(ui, |ui| {
-                        for layer in &studio.doc.tile_layers {
-                            ui.selectable_value(
-                                &mut studio.active_layer,
-                                layer.name.clone(),
-                                &layer.name,
-                            );
-                        }
-                    });
-
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        studio.undo.undo_len() > 0 && studio.pie.is_none(),
-                        egui::Button::new(format!("Undo ({})", studio.undo.undo_len())),
-                    )
-                    .on_hover_text("Undo last command (Ctrl+Z)")
-                    .on_disabled_hover_text("Nothing to undo (or Stop Play mode first)")
-                    .clicked()
-                {
-                    let _ = studio.undo();
-                }
-                if ui
-                    .add_enabled(
-                        studio.undo.redo_len() > 0 && studio.pie.is_none(),
-                        egui::Button::new(format!("Redo ({})", studio.undo.redo_len())),
-                    )
-                    .on_hover_text("Redo command (Ctrl+Y)")
-                    .on_disabled_hover_text("Nothing to redo (or Stop Play mode first)")
-                    .clicked()
-                {
-                    let _ = studio.redo();
-                }
-                if ui
-                    .add_enabled(studio.pie.is_none(), egui::Button::new("Save (Ctrl+S)"))
-                    .on_hover_text("Write *.scene.json to disk (Ctrl+S)")
-                    .on_disabled_hover_text("Stop Play mode before saving")
-                    .clicked()
-                {
-                    studio.execute_command_action(CommandAction::SaveScene);
-                }
-
-                ui.separator();
-                if studio.pie.is_some() {
-                    let stop_btn = egui::Button::new(
-                        RichText::new("Stop (Esc)")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(196, 62, 62));
-                    if ui
-                        .add(stop_btn)
-                        .on_hover_text(
-                            "Stop Play-In-Editor and restore authoring scene, camera & selection (Esc)",
-                        )
-                        .clicked()
-                    {
-                        studio.stop_play();
-                    }
-                } else {
-                    let play_btn = egui::Button::new(
-                        RichText::new("Play (F5)")
-                            .strong()
-                            .color(Color32::from_rgb(10, 26, 20)),
-                    )
-                    .fill(PLAY_EMERALD);
-                    if ui
-                        .add(play_btn)
-                        .on_hover_text(
-                            "Launch isolated Play-In-Editor preview from the unsaved scene (F5)",
-                        )
-                        .clicked()
-                    {
-                        let _ = studio.start_play();
-                    }
-                }
             });
         });
 }
 
-// ---------------- Bottom Status Footer ----------------
+fn draw_status_chip(ui: &mut Ui, text: &str, dot_col: Color32, bg_col: Color32) {
+    let p = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    Frame::NONE
+        .fill(bg_col)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, p))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
+                ui.label(RichText::new(text).size(12.0).strong().color(dot_col));
+            });
+        });
+}
 
-fn draw_status_footer(root_ui: &mut Ui, studio: &StudioState, ui_state: &StudioUiInteraction) {
+fn draw_primary_play_stop_button(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    compact_width: bool,
+) {
+    let p = palette_for(studio.theme);
+    let playing = studio.pie.is_some();
+    let btn_w = if compact_width { 88.0 } else { 114.0 };
+    let btn_h = 36.0;
+    let btn_id = Id::unique("patina_primary_play_stop_btn");
+
+    let (rect, _) = ui.allocate_exact_size(vec2(btn_w, btn_h), Sense::hover());
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let a11y_name = if playing {
+        "Stop preview (Escape)"
+    } else {
+        "Play scene (F5)"
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, a11y_name));
+
+    let fill = if playing {
+        if resp.hovered() {
+            p.bg_hover
+        } else {
+            p.bg_raised
+        }
+    } else if resp.hovered() {
+        p.copper_text
+    } else {
+        p.copper
+    };
+    let stroke = if playing {
+        Stroke::new(1.5, p.copper)
+    } else {
+        Stroke::new(1.0, p.copper)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+    paint_focus_ring(ui, &resp, studio.theme);
+
+    let fg = if playing {
+        p.text_primary
+    } else {
+        p.text_on_copper
+    };
+    let icon_center = Pos2::new(rect.min.x + 20.0, rect.center().y);
+    if playing {
+        let sq = Rect::from_center_size(icon_center, vec2(10.0, 10.0));
+        ui.painter()
+            .rect_filled(sq, CornerRadius::same(2), p.copper);
+    } else {
+        let pts = vec![
+            Pos2::new(icon_center.x - 4.5, icon_center.y - 6.0),
+            Pos2::new(icon_center.x + 6.0, icon_center.y),
+            Pos2::new(icon_center.x - 4.5, icon_center.y + 6.0),
+        ];
+        ui.painter()
+            .add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+    }
+
+    let label = if playing { "Stop" } else { "Play" };
+    ui.painter().text(
+        Pos2::new(rect.min.x + 33.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.5),
+        fg,
+    );
+
+    if !compact_width {
+        let cap_text = if playing { "Esc" } else { "F5" };
+        let cap_rect = Rect::from_min_size(
+            Pos2::new(rect.max.x - 32.0, rect.center().y - 9.0),
+            vec2(24.0, 18.0),
+        );
+        ui.painter().rect_filled(
+            cap_rect,
+            CornerRadius::same(4),
+            Color32::from_black_alpha(if playing { 60 } else { 42 }),
+        );
+        ui.painter().text(
+            cap_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            cap_text,
+            egui::FontId::monospace(11.5),
+            fg,
+        );
+    }
+
+    let hover_tip = if playing {
+        "Stop Play-In-Editor and restore your tool, camera, selection & focus (Esc)"
+    } else {
+        "Play the current unsaved map inside the Viewport (F5)"
+    };
+    if resp.on_hover_text(hover_tip).clicked() {
+        if playing {
+            studio.stop_play();
+        } else {
+            start_play_saving_focus(ctx, studio, ui_state);
+        }
+    }
+}
+
+// ---------------- Bottom Status Bar (`bg_app`) ----------------
+
+fn draw_status_footer(
+    root_ui: &mut Ui,
+    studio: &StudioState,
+    ui_state: &StudioUiInteraction,
+    compact_width: bool,
+) {
+    let p = palette_for(studio.theme);
+    let frame = Frame::NONE
+        .fill(p.bg_app)
+        .inner_margin(Margin::symmetric(12, 3))
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
     Panel::bottom("patina_status_footer")
         .exact_size(26.0)
+        .frame(frame)
         .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.monospace(format!("{}", studio.scene_path.display()));
-                ui.separator();
-                let proj_name = match studio.camera.projection {
-                    GridProjection::Orthogonal => "Top down",
-                    GridProjection::Isometric2to1 => "Diamond isometric",
+                let (dot_col, state_lbl) = if studio.undo.is_dirty() {
+                    (p.copper, "Unsaved changes")
+                } else {
+                    (p.success, "Saved")
                 };
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.5, dot_col);
                 ui.label(
-                    RichText::new(format!(
-                        "{proj_name}  •  Zoom {:.1}×  •  Grid {}px  •  Entities {}",
-                        studio.camera.scale(),
-                        studio.doc.tile_size,
-                        studio.doc.entities.len(),
-                    ))
-                    .small(),
-                );
-                let active_tile = ui_state
-                    .hovered_world_pos
-                    .map(|hw| studio.world_to_tile(hw))
-                    .unwrap_or(studio.cursor_tile);
-                ui.separator();
-                ui.monospace(
-                    RichText::new(format!(
-                        "Cell ({}, {}) on {}",
-                        active_tile.x, active_tile.y, studio.active_layer
-                    ))
-                    .color(PATINA_TEAL),
+                    RichText::new(state_lbl)
+                        .size(12.5)
+                        .strong()
+                        .color(p.text_primary),
                 );
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !compact_width && studio.has_autosave_recovery() {
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
-                            "E1 Flow: {}/7",
-                            studio.e1_progress.completed_steps()
-                        ))
-                        .small()
-                        .color(PATINA_BRONZE),
+                        RichText::new("Recovery copy available")
+                            .size(12.0)
+                            .color(p.text_tertiary),
                     );
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let zoom_pct = (studio.camera.scale() * 100.0).round() as i32;
+                    let proj_name = match studio.camera.projection {
+                        GridProjection::Orthogonal => "Top down",
+                        GridProjection::Isometric2to1 => "Diamond",
+                    };
+                    if compact_width {
+                        ui.monospace(
+                            RichText::new(format!("{zoom_pct}%"))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{proj_name} · {zoom_pct}%"))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    }
+                    ui.separator();
+
+                    let active_tile = ui_state
+                        .hovered_world_pos
+                        .map(|hw| studio.world_to_tile(hw))
+                        .unwrap_or(studio.cursor_tile);
+                    ui.monospace(
+                        RichText::new(format!("X {}  Y {}", active_tile.x, active_tile.y))
+                            .size(12.0)
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+
+                    let (lcol, _) = layer_visual(&studio.active_layer);
+                    let (sw, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(sw, CornerRadius::same(2), lcol);
+                    let floor_lbl = if compact_width {
+                        studio.active_layer.clone()
+                    } else {
+                        format!("{} · Floor 1", studio.active_layer)
+                    };
+                    ui.label(RichText::new(floor_lbl).size(12.0).color(p.text_secondary));
+
+                    if !compact_width
+                        && let Some(sel_id) = studio.selected_entity
+                        && let Some(rec) = studio.doc.entity(sel_id)
+                        && let Ok(res) = rec.resolve_components(&studio.registry, &studio.prefabs)
+                    {
+                        let nm = entity_short_name(&res);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{nm} selected"))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    }
                 });
             });
         });
 }
 
-// ---------------- Simple Mode (4 Guided Tabs) ----------------
+// ---------------- Simple Mode Left Contextual Panel (`Tiles | Place | Inspector`) ----------------
 
 fn draw_simple_mode_panels(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+    compact_width: bool,
 ) {
+    let p = palette_for(studio.theme);
+    let default_w = if compact_width { 276.0 } else { 328.0 };
+    let frame = Frame::NONE
+        .fill(p.bg_panel)
+        .inner_margin(Margin::ZERO)
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
     Panel::left("patina_simple_drawer")
-        .default_size(310.0)
-        .min_size(250.0)
+        .default_size(default_w)
+        .min_size(248.0)
         .max_size(420.0)
         .resizable(true)
+        .frame(frame)
         .show(root_ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_value(&mut studio.simple_tab, SimpleTab::Tiles, "Tiles")
-                    .clicked()
-                {
-                    studio.active_tool = StudioTool::Brush;
-                }
-                if ui
-                    .selectable_value(&mut studio.simple_tab, SimpleTab::Place, "Place")
-                    .clicked()
-                {
-                    studio.active_tool = StudioTool::Move;
-                }
-                if ui
-                    .selectable_value(&mut studio.simple_tab, SimpleTab::Inspector, "Inspector")
-                    .clicked()
-                {
-                    studio.active_tool = StudioTool::Select;
-                }
-                if ui
-                    .selectable_value(&mut studio.simple_tab, SimpleTab::Play, "Play")
-                    .clicked()
-                    && studio.pie.is_none()
-                {
-                    let _ = studio.start_play();
-                }
-            });
-            ui.separator();
+            // 3-tab strip (`Tiles | Place | Inspector`) with verdigris active underline
+            Frame::NONE
+                .inner_margin(Margin::symmetric(10, 0))
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (tab, label, tool, a11y) in [
+                            (
+                                SimpleTab::Tiles,
+                                "Tiles",
+                                StudioTool::Brush,
+                                "Tiles tab (terrain palette, brush & layers)",
+                            ),
+                            (
+                                SimpleTab::Place,
+                                "Place",
+                                StudioTool::Move,
+                                "Place tab (prefabs & scene instances)",
+                            ),
+                            (
+                                SimpleTab::Inspector,
+                                "Inspector",
+                                StudioTool::Select,
+                                "Inspector tab (selected object properties)",
+                            ),
+                        ] {
+                            let active = studio.simple_tab == tab;
+                            let tab_w = if compact_width { 80.0 } else { 94.0 };
+                            let (trect, _) =
+                                ui.allocate_exact_size(vec2(tab_w, 40.0), Sense::hover());
+                            let r = ui.interact(
+                                trect,
+                                Id::unique(("simple_tab_btn", label)),
+                                Sense::click(),
+                            );
+                            r.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, a11y));
+                            if r.hovered() && !active {
+                                ui.painter().rect_filled(
+                                    trect.shrink(3.0),
+                                    CornerRadius::same(6),
+                                    p.bg_hover,
+                                );
+                            }
+                            let fg = if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            };
+                            ui.painter().text(
+                                trect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(14.0),
+                                fg,
+                            );
+                            if active {
+                                let bar = Rect::from_min_max(
+                                    Pos2::new(trect.min.x + 8.0, trect.max.y - 3.0),
+                                    Pos2::new(trect.max.x - 8.0, trect.max.y),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, CornerRadius::same(2), p.accent);
+                            }
+                            paint_focus_ring(ui, &r, studio.theme);
+                            if r.clicked() {
+                                studio.simple_tab = tab;
+                                studio.active_tool = tool;
+                            }
+                        }
+                    });
+                });
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    match studio.simple_tab {
-                        SimpleTab::Tiles => {
-                            ui.heading("Paint Tiles");
-                            ui.label(
-                                RichText::new(
-                                    "Pick a tile below, then drag in the Viewport (Brush [B], Eraser [E], Fill [G], or Arrow keys + Enter).",
-                                )
-                                .small(),
-                            );
-                            ui.add_space(4.0);
-                            draw_tile_palette_grid(ui, studio);
-                        }
-                        SimpleTab::Place => {
-                            ui.heading("Place & Move Prefabs");
-                            ui.label(
-                                RichText::new(
-                                    "Drag a prefab onto the map, Shift+Click on a cell, or click '+ Place'.",
-                                )
-                                .small(),
-                            );
-                            ui.add_space(4.0);
-                            draw_prefab_browser(ui, studio, ui_state);
-                            ui.separator();
-                            draw_entity_hierarchy(ui, studio);
-                        }
-                        SimpleTab::Inspector => {
-                            draw_inspector_panel(ui, studio, ui_state);
-                        }
-                        SimpleTab::Play => {
-                            ui.heading("Play-In-Editor");
-                            if let Some(pie) = &studio.pie {
-                                ui.colored_label(
-                                    PLAY_EMERALD,
-                                    format!(
-                                        "Playing isolated preview ({} µs fork • {:.1}s)",
-                                        pie.session.fork_duration_us, pie.elapsed_secs
-                                    ),
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| match studio.simple_tab {
+                            SimpleTab::Tiles => {
+                                draw_tiles_tab_content(
+                                    ui,
+                                    studio,
+                                    ui_state,
+                                    atlas_tex_id,
+                                    compact_width,
                                 );
-                                ui.label("• Walk with WASD or Arrow keys.");
-                                ui.label("• Approach characters or signs to read dialogue.");
-                                ui.label("• Press Esc or Stop to restore your authoring scene.");
-                                ui.add_space(6.0);
-                                if ui.button("Stop Preview (Esc)").clicked() {
-                                    studio.stop_play();
-                                }
-                            } else {
-                                ui.label(
-                                    "Launch the unsaved scene inside the Viewport. Runtime changes are discarded on Stop.",
-                                );
-                                ui.add_space(6.0);
-                                if ui
-                                    .button(
-                                        RichText::new("Start Play Preview (F5)")
-                                            .strong()
-                                            .color(PLAY_EMERALD),
-                                    )
-                                    .clicked()
-                                {
-                                    let _ = studio.start_play();
-                                }
                             }
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    draw_e1_onboarding_card(ui, studio);
+                            SimpleTab::Place => {
+                                draw_prefab_browser(ui, studio, ui_state, atlas_tex_id);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                draw_entity_hierarchy(ui, studio);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                draw_contextual_layers_panel(ui, studio);
+                            }
+                            SimpleTab::Inspector => {
+                                draw_inspector_panel(ui, studio, ui_state, atlas_tex_id);
+                            }
+                        });
                 });
         });
+}
+
+fn draw_tiles_tab_content(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+    compact_width: bool,
+) {
+    let p = palette_for(studio.theme);
+
+    // 1. Tile palette header
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Tile palette")
+                .strong()
+                .size(15.0)
+                .color(p.text_primary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.monospace(
+                RichText::new(format!("{} px", studio.doc.tile_size))
+                    .size(12.5)
+                    .color(p.text_tertiary),
+            );
+        });
+    });
+    ui.label(
+        RichText::new("Meadow tileset")
+            .size(13.0)
+            .color(p.text_secondary),
+    );
+    ui.add_space(4.0);
+
+    // Primary terrain cards with real nearest-neighbour pixel art!
+    let featured: &[(i32, &str)] = if compact_width {
+        &[(3, "Dirt path"), (1, "Grass"), (2, "Tall grass")]
+    } else {
+        &[
+            (3, "Dirt path"),
+            (1, "Meadow grass"),
+            (2, "Tall grass"),
+            (5, "Clear water"),
+        ]
+    };
+
+    if compact_width {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let card_w = ((ui.available_width() - 12.0) / 3.0).max(72.0);
+            for &(tid, title) in featured {
+                draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 72.0));
+            }
+        });
+    } else {
+        let card_w = ((ui.available_width() - 8.0) * 0.5).max(110.0);
+        egui::Grid::new("featured_terrain_cards")
+            .num_columns(2)
+            .spacing([8.0, 8.0])
+            .show(ui, |ui| {
+                for (i, &(tid, title)) in featured.iter().enumerate() {
+                    draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 82.0));
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    ui.add_space(6.0);
+
+    // 16 Wang tile variants + extra swatches (collapsed by default in compact 1024x640 so Brush & Layers fit cleanly!)
+    if compact_width {
+        let arrow = if ui_state.variants_expanded_compact {
+            "v"
+        } else {
+            ">"
+        };
+        let hdr = ui.add(
+            egui::Button::new(
+                RichText::new(format!("{arrow}  Tiles in Dirt path & accents  (16)"))
+                    .size(12.5)
+                    .color(p.text_secondary),
+            )
+            .frame(false),
+        );
+        if hdr.clicked() {
+            ui_state.variants_expanded_compact = !ui_state.variants_expanded_compact;
+        }
+        if ui_state.variants_expanded_compact {
+            draw_variant_and_extra_swatches(ui, studio, atlas_tex_id);
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Tiles in Dirt path")
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.monospace(RichText::new("16").size(12.0).color(p.text_tertiary));
+            });
+        });
+        draw_variant_and_extra_swatches(ui, studio, atlas_tex_id);
+        ui.label(
+            RichText::new("Studio picks the right edge tile automatically as you paint.")
+                .size(12.0)
+                .color(p.text_tertiary),
+        );
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 2. Brush footprint (`1x1 | 2x2 | 3x3`)
+    if compact_width {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Footprint")
+                    .size(13.0)
+                    .color(p.text_secondary),
+            );
+            draw_footprint_selector(ui, studio);
+        });
+    } else {
+        ui.label(
+            RichText::new("Brush")
+                .strong()
+                .size(15.0)
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Footprint")
+                .size(12.5)
+                .color(p.text_secondary),
+        );
+        draw_footprint_selector(ui, studio);
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 3. Contextual Layers (`Decor`, `Ground [Editing]`, `Collision`)
+    draw_contextual_layers_panel(ui, studio);
+}
+
+fn draw_terrain_card(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    atlas_tex_id: egui::TextureId,
+    tile_id: i32,
+    title: &str,
+    size: egui::Vec2,
+) {
+    let p = palette_for(studio.theme);
+    let selected = studio.selected_tile_id == tile_id;
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, Id::unique(("terrain_card", tile_id)), Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            Role::RadioButton,
+            true,
+            selected,
+            format!("Terrain: {title}"),
+        )
+    });
+
+    let bg = if selected {
+        p.bg_selected
+    } else if resp.hovered() {
+        p.bg_hover
+    } else {
+        p.bg_raised
+    };
+    let stroke = if selected {
+        Stroke::new(2.0, p.accent)
+    } else {
+        Stroke::new(1.0, p.border_default)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+
+    let art_h = (size.y - 26.0).max(32.0);
+    let art_rect = Rect::from_min_size(rect.min + vec2(3.0, 3.0), vec2(size.x - 6.0, art_h));
+    // Tile 2x1 / cropped pixel-art preview across the top of the card
+    let uv = atlas_uvs::terrain_card_preview(tile_id);
+    ui.painter().image(
+        atlas_tex_id,
+        art_rect,
+        Rect::from_min_max(
+            Pos2::new(uv.min[0], uv.min[1]),
+            Pos2::new(uv.max[0], uv.min[1] + (uv.max[1] - uv.min[1]) * 0.65),
+        ),
+        Color32::WHITE,
+    );
+
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+    paint_focus_ring(ui, &resp, studio.theme);
+
+    let cap_y = rect.max.y - 13.0;
+    ui.painter().text(
+        Pos2::new(rect.min.x + 8.0, cap_y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(13.0),
+        p.text_primary,
+    );
+    if selected {
+        paint_checkmark(
+            ui.painter(),
+            Pos2::new(rect.max.x - 12.0, cap_y),
+            p.accent_text,
+        );
+    }
+
+    if resp.clicked() {
+        select_palette_tile(studio, tile_id);
+    }
+}
+
+fn draw_variant_and_extra_swatches(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    atlas_tex_id: egui::TextureId,
+) {
+    let p = palette_for(studio.theme);
+    let order = [6usize, 9, 3, 11, 1, 7, 10, 2, 5, 4, 14, 15, 8, 0, 13, 12];
+    egui::Grid::new("wang_16_variants_grid")
+        .num_columns(8)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for (pos, &v_idx) in order.iter().enumerate() {
+                let uv = if studio.selected_tile_id == 2 {
+                    atlas_uvs::tall_variant(v_idx)
+                } else {
+                    atlas_uvs::path_variant(v_idx)
+                };
+                let (r_box, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                let resp = ui.interact(r_box, Id::unique(("wang_var", pos)), Sense::click());
+                resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, format!("Tile variant {}", v_idx + 1))
+                });
+                paint_atlas_in_rect(ui, r_box, atlas_tex_id, uv);
+                ui.painter().rect_stroke(
+                    r_box,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, p.border_default),
+                    StrokeKind::Inside,
+                );
+                if resp.clicked() {
+                    if studio.selected_tile_id != 2 {
+                        studio.selected_tile_id = 3;
+                    }
+                    studio.active_tool = StudioTool::Brush;
+                }
+                if pos % 8 == 7 {
+                    ui.end_row();
+                }
+            }
+        });
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for &(tid, short_name) in &[(6, "Flowers"), (7, "Timber"), (4, "Sand"), (8, "Collision")] {
+            let active = studio.selected_tile_id == tid;
+            let r = ui.selectable_label(active, short_name);
+            if r.clicked() {
+                select_palette_tile(studio, tid);
+            }
+        }
+    });
+}
+
+fn select_palette_tile(studio: &mut StudioState, tile_id: i32) {
+    studio.selected_tile_id = tile_id;
+    studio.active_tool = StudioTool::Brush;
+    if let Some(entry) = STUDIO_TILE_PALETTE.iter().find(|e| e.id == tile_id) {
+        if tile_id == 8 {
+            studio.active_layer = "Collision".to_owned();
+        } else if tile_id == 2 || tile_id == 6 {
+            studio.active_layer = "Decor".to_owned();
+        } else if studio.active_layer == "Collision" {
+            studio.active_layer = entry.layer_hint.to_owned();
+        }
+    }
+}
+
+fn draw_footprint_selector(ui: &mut Ui, studio: &mut StudioState) {
+    let p = palette_for(studio.theme);
+    Frame::NONE
+        .fill(p.bg_sunken)
+        .corner_radius(CornerRadius::same(7))
+        .stroke(Stroke::new(1.0, p.border_default))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = ((ui.available_width() - 12.0) / 3.0).clamp(48.0, 92.0);
+                for (fp, lbl) in [(1u8, "1 × 1"), (2, "2 × 2"), (3, "3 × 3")] {
+                    let active = studio.brush_footprint == fp;
+                    let btn = egui::Button::new(RichText::new(lbl).size(13.0).color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    }))
+                    .fill(if active {
+                        p.bg_raised
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.0, p.border_control)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .min_size(vec2(w, 26.0));
+                    let r = ui.add(btn);
+                    r.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::RadioButton,
+                            true,
+                            active,
+                            format!("Brush footprint {lbl}"),
+                        )
+                    });
+                    if r.clicked() {
+                        studio.brush_footprint = fp;
+                        studio.active_tool = StudioTool::Brush;
+                    }
+                }
+            });
+        });
+}
+
+// ---------------- Contextual Layers Panel (`Decor`, `Ground`, `Collision`) ----------------
+
+fn layer_visual(name: &str) -> (Color32, bool) {
+    match name {
+        "Decor" => (Color32::from_rgb(218, 138, 82), false),
+        "Collision" => (Color32::from_rgb(108, 127, 147), true),
+        _ => (Color32::from_rgb(122, 199, 79), false),
+    }
+}
+
+fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
+    let p = palette_for(studio.theme);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Layers")
+                .strong()
+                .size(15.0)
+                .color(p.text_primary),
+        );
+    });
+    ui.add_space(3.0);
+
+    for layer_name in ["Decor", "Ground", "Collision"] {
+        let is_editing = studio.active_layer == layer_name;
+        let is_visible = studio
+            .layer_visibility
+            .get(layer_name)
+            .copied()
+            .unwrap_or(layer_name != "Collision");
+        let is_locked = studio
+            .layer_locked
+            .get(layer_name)
+            .copied()
+            .unwrap_or(false);
+
+        let row_fill = if is_editing {
+            p.bg_selected
+        } else {
+            Color32::TRANSPARENT
+        };
+        let row_stroke = if is_editing {
+            Stroke::new(1.0, p.accent)
+        } else {
+            Stroke::new(1.0, Color32::TRANSPARENT)
+        };
+
+        Frame::NONE
+            .fill(row_fill)
+            .corner_radius(CornerRadius::same(7))
+            .stroke(row_stroke)
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (swatch_col, hatched) = layer_visual(layer_name);
+                    let (sw_rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(sw_rect, CornerRadius::same(3), swatch_col);
+                    if hatched {
+                        ui.painter().line_segment(
+                            [sw_rect.left_bottom(), sw_rect.right_top()],
+                            Stroke::new(1.5, p.bg_panel),
+                        );
+                    }
+
+                    let sel_resp = ui.add(
+                        egui::Button::new(RichText::new(layer_name).size(14.0).strong().color(
+                            if is_visible {
+                                p.text_primary
+                            } else {
+                                p.text_tertiary
+                            },
+                        ))
+                        .frame(false),
+                    );
+                    sel_resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::RadioButton,
+                            true,
+                            is_editing,
+                            format!("Select {layer_name} layer for editing"),
+                        )
+                    });
+                    if sel_resp.clicked() {
+                        studio.active_layer = layer_name.to_owned();
+                    }
+
+                    if is_editing {
+                        Frame::NONE
+                            .fill(Color32::from_black_alpha(45))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Editing")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.accent_text),
+                                );
+                            });
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Lock / Unlock icon button
+                        let (lk_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        let lk_resp = ui.interact(
+                            lk_rect,
+                            Id::unique(("layer_lock_btn", layer_name)),
+                            Sense::click(),
+                        );
+                        lk_resp.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::CheckBox,
+                                true,
+                                is_locked,
+                                format!("Lock {layer_name} layer"),
+                            )
+                        });
+                        paint_lock_icon(
+                            ui.painter(),
+                            lk_rect.center(),
+                            is_locked,
+                            if is_locked {
+                                p.warning
+                            } else {
+                                p.text_tertiary
+                            },
+                        );
+                        paint_focus_ring(ui, &lk_resp, studio.theme);
+                        if lk_resp
+                            .on_hover_text(if is_locked {
+                                format!("Unlock {layer_name} layer")
+                            } else {
+                                format!("Lock {layer_name} layer against edits")
+                            })
+                            .clicked()
+                        {
+                            studio
+                                .layer_locked
+                                .insert(layer_name.to_owned(), !is_locked);
+                        }
+
+                        // Eye / Eye-Off visibility icon button
+                        let (ey_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        let ey_resp = ui.interact(
+                            ey_rect,
+                            Id::unique(("layer_vis_btn", layer_name)),
+                            Sense::click(),
+                        );
+                        ey_resp.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::CheckBox,
+                                true,
+                                is_visible,
+                                format!("Show {layer_name} layer"),
+                            )
+                        });
+                        paint_eye_icon(
+                            ui.painter(),
+                            ey_rect.center(),
+                            is_visible,
+                            if is_visible {
+                                p.text_secondary
+                            } else {
+                                p.text_disabled
+                            },
+                        );
+                        paint_focus_ring(ui, &ey_resp, studio.theme);
+                        if ey_resp
+                            .on_hover_text(if is_visible {
+                                format!("Hide {layer_name} layer")
+                            } else {
+                                format!("Show {layer_name} layer")
+                            })
+                            .clicked()
+                        {
+                            studio
+                                .layer_visibility
+                                .insert(layer_name.to_owned(), !is_visible);
+                            if layer_name == "Collision" {
+                                studio.camera.show_collision = !is_visible;
+                            }
+                        }
+                    });
+                });
+            });
+    }
 }
 
 // ---------------- Advanced Mode (Docked Studio Layout) ----------------
@@ -777,10 +1632,10 @@ fn draw_advanced_mode_panels(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
 ) {
-    // Bottom Dock: Tile Palette | Problems | Undo History | Console
     Panel::bottom("patina_bottom_dock")
-        .default_size(185.0)
+        .default_size(180.0)
         .min_size(125.0)
         .max_size(320.0)
         .resizable(true)
@@ -797,151 +1652,125 @@ fn draw_advanced_mode_panels(
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::UndoHistory, undo_label);
                 let console_label = format!("Console ({})", studio.console.len());
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::Console, console_label);
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for layer_name in ["Collision", "Decor", "Ground"] {
-                        let vis = studio
-                            .layer_visibility
-                            .entry(layer_name.to_owned())
-                            .or_insert(layer_name != "Collision");
-                        ui.checkbox(vis, format!("Show {layer_name}"));
-                    }
-                });
             });
             ui.separator();
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match studio.bottom_tab {
-                    BottomTab::TilePalette => draw_tile_palette_horizontal(ui, studio),
+                    BottomTab::TilePalette => {
+                        draw_tile_palette_horizontal(ui, studio, atlas_tex_id);
+                    }
                     BottomTab::Problems => draw_problems_panel(ui, studio),
                     BottomTab::UndoHistory => draw_undo_history_panel(ui, studio),
                     BottomTab::Console => draw_console_panel(ui, studio),
                 });
         });
 
-    // Left Dock: Prefab Browser + Scene Hierarchy + E1 Guide
     Panel::left("patina_left_dock")
-        .default_size(285.0)
-        .min_size(230.0)
+        .default_size(290.0)
+        .min_size(235.0)
         .max_size(400.0)
         .resizable(true)
         .show(root_ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    draw_prefab_browser(ui, studio, ui_state);
+                    draw_prefab_browser(ui, studio, ui_state, atlas_tex_id);
                     ui.add_space(6.0);
                     ui.separator();
                     draw_entity_hierarchy(ui, studio);
                     ui.add_space(6.0);
                     ui.separator();
-                    draw_e1_onboarding_card(ui, studio);
+                    draw_contextual_layers_panel(ui, studio);
                 });
         });
 
-    // Right Dock: Dynamic ComponentRegistry + FieldSpec Inspector
     Panel::right("patina_right_inspector")
-        .default_size(390.0)
-        .min_size(310.0)
-        .max_size(490.0)
+        .default_size(360.0)
+        .min_size(300.0)
+        .max_size(480.0)
         .resizable(true)
         .show(root_ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    draw_inspector_panel(ui, studio, ui_state);
+                    draw_inspector_panel(ui, studio, ui_state, atlas_tex_id);
                 });
         });
 }
 
-// ---------------- Sub-Panels ----------------
-
-fn draw_tile_palette_grid(ui: &mut Ui, studio: &mut StudioState) {
-    egui::Grid::new("tile_palette_2col")
-        .num_columns(2)
-        .spacing([8.0, 8.0])
-        .show(ui, |ui| {
-            for (idx, entry) in STUDIO_TILE_PALETTE.iter().enumerate() {
-                draw_tile_swatch_button(ui, studio, entry.id);
-                if idx % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-}
-
-fn draw_tile_palette_horizontal(ui: &mut Ui, studio: &mut StudioState) {
+fn draw_tile_palette_horizontal(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    atlas_tex_id: egui::TextureId,
+) {
+    let p = palette_for(studio.theme);
     ui.horizontal_wrapped(|ui| {
         for entry in STUDIO_TILE_PALETTE {
-            draw_tile_swatch_button(ui, studio, entry.id);
+            let selected = studio.selected_tile_id == entry.id;
+            Frame::group(ui.style())
+                .stroke(if selected {
+                    Stroke::new(2.0, p.accent)
+                } else {
+                    Stroke::new(1.0, p.border_default)
+                })
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_atlas_thumb(
+                            ui,
+                            atlas_tex_id,
+                            atlas_uvs::palette_tile(entry.id),
+                            vec2(24.0, 24.0),
+                        );
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!("[{}] {}", entry.shortcut_digit, entry.name),
+                            )
+                            .clicked()
+                        {
+                            select_palette_tile(studio, entry.id);
+                        }
+                    });
+                });
         }
     });
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Keys [1]–[8] select a tile • [B] Brush • [E] Eraser • [G] Flood Fill • Arrow keys + Enter paint by keyboard.",
-        )
-        .small()
-        .color(Color32::from_rgb(156, 170, 190)),
-    );
 }
 
-fn draw_tile_swatch_button(ui: &mut Ui, studio: &mut StudioState, tile_id: i32) {
-    let Some(entry) = STUDIO_TILE_PALETTE.iter().find(|e| e.id == tile_id) else {
-        return;
-    };
-    let selected = studio.selected_tile_id == entry.id;
-    let border = if selected {
-        Stroke::new(2.0, PATINA_TEAL)
-    } else {
-        Stroke::new(1.0, Color32::from_rgb(62, 74, 92))
-    };
+// ---------------- Place Tab: Prefab Browser + Hierarchy ----------------
 
-    Frame::group(ui.style())
-        .stroke(border)
-        .inner_margin(Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (swatch_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
-                let [r, g, b, _] = entry.primary_rgba;
-                let [ar, ag, ab, _] = entry.accent_rgba;
-                ui.painter()
-                    .rect_filled(swatch_rect, 3.0, Color32::from_rgb(r, g, b));
-                let inner = Rect::from_min_size(
-                    swatch_rect.min + egui::vec2(5.0, 5.0),
-                    egui::vec2(8.0, 8.0),
-                );
-                ui.painter()
-                    .rect_filled(inner, 2.0, Color32::from_rgb(ar, ag, ab));
-
-                let btn_text = format!("[{}] {}", entry.shortcut_digit, entry.name);
-                if ui
-                    .selectable_label(selected, btn_text)
-                    .on_hover_text(format!(
-                        "Tile #{} ({}) — suggested layer: {}",
-                        entry.id, entry.name, entry.layer_hint
-                    ))
-                    .clicked()
-                {
-                    studio.selected_tile_id = entry.id;
-                    studio.active_tool = StudioTool::Brush;
-                    if studio.active_layer == "Collision" && entry.layer_hint != "Collision" {
-                        studio.active_layer = entry.layer_hint.to_owned();
-                    }
-                }
-            });
-        });
+fn prefab_thumb_uv(prefab_id: &str) -> AtlasUv {
+    match prefab_id {
+        "player.spawn" => atlas_uvs::PLAYER_SOUTH,
+        "npc.ranger" | "npc.villager" => atlas_uvs::NPC_ROWAN,
+        "prop.cottage" => atlas_uvs::COTTAGE,
+        "prop.oak_tree" => atlas_uvs::OAK_TREE,
+        "prop.signpost" => atlas_uvs::SIGNPOST,
+        "trigger.portal" => atlas_uvs::PORTAL_PAD,
+        _ => atlas_uvs::WAYSTONE,
+    }
 }
 
-fn draw_prefab_browser(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUiInteraction) {
+fn draw_prefab_browser(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+) {
+    let p = palette_for(studio.theme);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Prefab Browser").strong());
+        ui.label(
+            RichText::new("Place objects")
+                .strong()
+                .size(15.0)
+                .color(p.text_primary),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt("prefab_cat_filter")
                 .selected_text(&ui_state.prefab_category_filter)
-                .width(98.0)
+                .width(102.0)
                 .show_ui(ui, |ui| {
                     for cat in [
                         "All",
@@ -960,39 +1789,67 @@ fn draw_prefab_browser(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut Stu
                 });
         });
     });
-    ui.label(RichText::new("Drag onto map, Shift+Click a cell, or click '+ Place':").small());
+    ui.label(
+        RichText::new("Drag onto map, Shift+Click a cell, or click '+ Place':")
+            .size(12.5)
+            .color(p.text_secondary),
+    );
+    ui.add_space(4.0);
 
     let prefabs: Vec<(String, String, String)> = studio
         .prefabs
         .iter()
-        .filter(|p| {
+        .filter(|pr| {
             ui_state.prefab_category_filter == "All"
-                || p.category == ui_state.prefab_category_filter
+                || pr.category == ui_state.prefab_category_filter
         })
-        .map(|p| {
+        .map(|pr| {
             (
-                p.prefab_id.clone(),
-                p.display_name.clone(),
-                p.category.clone(),
+                pr.prefab_id.clone(),
+                pr.display_name.clone(),
+                pr.category.clone(),
             )
         })
         .collect();
 
     for (pid, dname, cat) in prefabs {
         let is_sel = studio.selected_prefab_id == pid;
-        Frame::group(ui.style())
+        Frame::NONE
+            .fill(if is_sel { p.bg_selected } else { p.bg_raised })
+            .corner_radius(CornerRadius::same(7))
             .stroke(if is_sel {
-                Stroke::new(1.5, PATINA_TEAL)
+                Stroke::new(1.5, p.accent)
             } else {
-                Stroke::new(1.0, Color32::from_rgb(52, 62, 78))
+                Stroke::new(1.0, p.border_default)
             })
-            .inner_margin(Margin::symmetric(7, 4))
+            .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::Label::new(RichText::new(format!("{dname}  [{cat}]")).strong())
-                            .sense(Sense::click_and_drag()),
+                    let (well, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        well,
+                        CornerRadius::same(5),
+                        Color32::from_rgb(158, 212, 102),
                     );
+                    paint_atlas_in_rect(ui, well.shrink(2.0), atlas_tex_id, prefab_thumb_uv(&pid));
+
+                    let resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{dname}  ·  {cat}"))
+                                .size(13.5)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .sense(Sense::click_and_drag()),
+                    );
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            is_sel,
+                            format!("Prefab {dname} ({cat})"),
+                        )
+                    });
                     if resp.clicked() {
                         studio.selected_prefab_id = pid.clone();
                     }
@@ -1000,16 +1857,14 @@ fn draw_prefab_browser(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut Stu
                         studio.selected_prefab_id = pid.clone();
                         ui_state.dragging_prefab = Some(pid.clone());
                     }
-                    resp.on_hover_text(format!(
-                        "Prefab `{pid}` — drag onto Viewport or click '+ Place'"
-                    ));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("+ Place")
-                            .on_hover_text(
-                                "Place an instance at the current cell cursor / view center",
-                            )
+                        let place_btn = ui.small_button("+ Place");
+                        place_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, format!("Place {dname} on map"))
+                        });
+                        if place_btn
+                            .on_hover_text("Place an instance at the current cell cursor / center")
                             .clicked()
                         {
                             studio.selected_prefab_id = pid.clone();
@@ -1028,8 +1883,29 @@ fn draw_prefab_browser(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut Stu
     }
 }
 
+fn entity_short_name(resolved: &std::collections::BTreeMap<String, Value>) -> String {
+    resolved
+        .get("sample.npc")
+        .and_then(|v| v.get("display_name"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            resolved
+                .get("engine.name")
+                .and_then(|v| v.get("value"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("Entity")
+        .to_owned()
+}
+
 fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
-    ui.label(RichText::new(format!("Scene Instances ({})", studio.doc.entities.len())).strong());
+    let p = palette_for(studio.theme);
+    ui.label(
+        RichText::new(format!("Scene instances ({})", studio.doc.entities.len()))
+            .strong()
+            .size(14.5)
+            .color(p.text_primary),
+    );
 
     let rows: Vec<(SceneEntityId, String, String, Vec2)> = studio
         .doc
@@ -1039,18 +1915,7 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
             let resolved = rec
                 .resolve_components(&studio.registry, &studio.prefabs)
                 .unwrap_or_default();
-            let label = resolved
-                .get("sample.npc")
-                .and_then(|v| v.get("display_name"))
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    resolved
-                        .get("engine.name")
-                        .and_then(|v| v.get("value"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("Entity")
-                .to_owned();
+            let label = entity_short_name(&resolved);
             let kind = rec.prefab.clone().unwrap_or_else(|| "custom".to_owned());
             let xy = extract_xy(&resolved);
             (id, label, kind, xy)
@@ -1068,61 +1933,45 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
             let ts = studio.doc.tile_size.max(1) as f32;
             studio.camera.center_world = studio.camera.logical_to_view(xy, ts);
         }
-        row_resp.on_hover_text("Click to inspect • Double-click to center camera");
     }
 }
 
-// ---------------- Dynamic ComponentRegistry + FieldSpec Inspector ----------------
+// ---------------- Dynamic ComponentRegistry + FieldSpec Inspector (`T-25` Card Style) ----------------
 
-fn draw_inspector_panel(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUiInteraction) {
-    ui.horizontal(|ui| {
-        ui.heading("Inspector");
-        if let Some(id) = studio.selected_entity {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button(RichText::new("Delete").color(ALERT_CORAL))
-                    .on_hover_text("Delete selected entity (Delete key)")
-                    .clicked()
-                {
-                    let _ = studio.delete_selected_entity();
-                }
-                if ui
-                    .small_button("Center View")
-                    .on_hover_text("Center viewport camera on this entity")
-                    .clicked()
-                    && let Some(rec) = studio.doc.entity(id)
-                    && let Ok(res) = rec.resolve_components(&studio.registry, &studio.prefabs)
-                {
-                    let ts = studio.doc.tile_size.max(1) as f32;
-                    studio.camera.center_world =
-                        studio.camera.logical_to_view(extract_xy(&res), ts);
-                }
-            });
-        }
-    });
+fn draw_inspector_panel(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+) {
+    let p = palette_for(studio.theme);
 
     if let Some(err) = studio.last_error_banner.clone() {
-        Frame::group(ui.style())
-            .stroke(Stroke::new(1.5, ALERT_CORAL))
+        Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(120, 28, 28, 95))
+            .corner_radius(CornerRadius::same(7))
+            .stroke(Stroke::new(1.5, p.error))
+            .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ALERT_CORAL, format!("Error: {err}"));
+                    ui.colored_label(p.error, format!("Error: {err}"));
                     if ui.small_button("Dismiss").clicked() {
                         studio.last_error_banner = None;
                     }
                 });
             });
+        ui.add_space(6.0);
     }
 
     let Some(entity_id) = studio.selected_entity else {
-        ui.add_space(12.0);
-        ui.label("No entity selected.");
+        ui.add_space(8.0);
+        ui.label(RichText::new("No object selected").strong().size(15.0));
         ui.label(
             RichText::new(
-                "Click a character, tree, or signpost in the Viewport (Select [V] or Move [W]), or choose one from Scene Instances.",
+                "Click a character, cottage, tree, or signpost in the Viewport (Select [V] or Move [W]) to inspect its properties.",
             )
-            .small(),
+            .size(13.0)
+            .color(p.text_secondary),
         );
         return;
     };
@@ -1135,29 +1984,67 @@ fn draw_inspector_panel(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut St
     let resolved = match rec_snapshot.resolve_components(&studio.registry, &studio.prefabs) {
         Ok(r) => r,
         Err(e) => {
-            ui.colored_label(ALERT_CORAL, format!("Component resolution error: {e}"));
+            ui.colored_label(p.error, format!("Component resolution error: {e}"));
             return;
         }
     };
 
-    let xy = extract_xy(&resolved);
-    let cell = studio.world_to_tile(xy);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("Entity #{}", entity_id.0))
-                .strong()
-                .color(PATINA_TEAL),
-        );
-        if let Some(pid) = &rec_snapshot.prefab {
-            ui.label(
-                RichText::new(format!("Prefab: {pid}"))
-                    .small()
-                    .color(PATINA_BRONZE),
-            );
-        }
-        ui.monospace(format!("Cell ({}, {})", cell.x, cell.y));
-    });
-    ui.separator();
+    // Entity header card (`Rowan · Guide · npc.ranger`) with real pixel-art portrait!
+    let ent_title = entity_short_name(&resolved);
+    let prefab_slug = rec_snapshot.prefab.as_deref().unwrap_or("custom.entity");
+    let thumb_uv = prefab_thumb_uv(prefab_slug);
+
+    Frame::NONE
+        .fill(p.bg_raised)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, p.border_default))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (portrait_rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.painter().rect_filled(
+                    portrait_rect,
+                    CornerRadius::same(7),
+                    Color32::from_rgb(169, 216, 108),
+                );
+                paint_atlas_in_rect(ui, portrait_rect.shrink(2.0), atlas_tex_id, thumb_uv);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(&ent_title)
+                            .strong()
+                            .size(16.0)
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("{prefab_slug} · #{}", entity_id.0))
+                            .size(12.0)
+                            .color(p.accent_text),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("Frame")
+                            .on_hover_text("Center viewport camera on this entity")
+                            .clicked()
+                        {
+                            let ts = studio.doc.tile_size.max(1) as f32;
+                            studio.camera.center_world =
+                                studio.camera.logical_to_view(extract_xy(&resolved), ts);
+                        }
+                        if ui
+                            .small_button(RichText::new("Delete").color(p.error))
+                            .on_hover_text("Delete selected entity (Delete key)")
+                            .clicked()
+                        {
+                            let _ = studio.delete_selected_entity();
+                        }
+                    });
+                });
+            });
+        });
+
+    ui.add_space(8.0);
 
     let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
     let mut pending_reset: Option<(String, String)> = None;
@@ -1165,14 +2052,16 @@ fn draw_inspector_panel(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut St
     for (comp_id, comp_val) in &resolved {
         let Some(desc) = studio.registry.get(comp_id).copied() else {
             ui.collapsing(format!("Unsupported Component ({comp_id})"), |ui| {
-                ui.label("Preserved losslessly in *.scene.json:");
                 ui.monospace(comp_val.to_string());
             });
             continue;
         };
 
         egui::CollapsingHeader::new(
-            RichText::new(format!("{}  [{}]", desc.display_name, desc.category)).strong(),
+            RichText::new(desc.display_name)
+                .strong()
+                .size(14.5)
+                .color(p.text_primary),
         )
         .id_salt(("inspector_comp", entity_id.0, comp_id.as_str()))
         .default_open(true)
@@ -1191,95 +2080,72 @@ fn draw_inspector_panel(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut St
                     .get(field.name)
                     .cloned()
                     .unwrap_or_else(|| (field.default_value)());
+                let def_val = (field.default_value)();
 
+                // Stacked label + Reset header row so sliders and inputs NEVER clip!
                 ui.horizontal(|ui| {
-                    let prefix = if is_overridden { "* " } else { "" };
+                    if is_overridden {
+                        let (dr, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.0, p.copper);
+                    }
                     let lbl_col = if is_overridden {
-                        PATINA_BRONZE
+                        p.text_primary
                     } else {
-                        ui.visuals().text_color()
+                        p.text_secondary
                     };
-                    let def_val = (field.default_value)();
-                    ui.label(RichText::new(format!("{prefix}{}", field.label)).color(lbl_col))
+                    ui.label(RichText::new(field.label).size(13.0).color(lbl_col))
                         .on_hover_text(format!(
-                            "{}\nDefault: {}\nField: `{}.{}`{}",
-                            field.tooltip,
-                            def_val,
-                            comp_id,
-                            field.name,
-                            if is_overridden {
-                                "\n(Overrides inherited prefab default)"
-                            } else {
-                                ""
-                            }
+                            "{}\nDefault: {}\nField: `{}.{}`",
+                            field.tooltip, def_val, comp_id, field.name
                         ));
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("Reset")
-                            .on_hover_text("Reset property to inherited / default value")
-                            .clicked()
-                        {
-                            pending_reset = Some((comp_id.clone(), field.name.to_owned()));
-                        }
-
-                        if let Some((new_val, drag_grp)) = render_field_widget(
-                            ui,
-                            entity_id,
-                            comp_id,
-                            field,
-                            &current_val,
-                            ui_state,
-                            &mut || studio.allocate_interaction_group(),
-                        ) {
-                            pending_edit =
-                                Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
-                        }
-                    });
+                    if is_overridden {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let rst = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Reset").size(12.0).color(p.accent_text),
+                                )
+                                .frame(false),
+                            );
+                            rst.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    format!("Reset {} to default", field.label),
+                                )
+                            });
+                            if rst
+                                .on_hover_text("Revert property to prefab default")
+                                .clicked()
+                            {
+                                pending_reset = Some((comp_id.clone(), field.name.to_owned()));
+                            }
+                        });
+                    }
                 });
+
+                if let Some((new_val, drag_grp)) = render_field_widget(
+                    ui,
+                    entity_id,
+                    comp_id,
+                    field,
+                    &current_val,
+                    ui_state,
+                    &mut || studio.allocate_interaction_group(),
+                ) {
+                    pending_edit =
+                        Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
+                }
+                ui.add_space(4.0);
             }
         });
-        ui.add_space(4.0);
+        ui.separator();
     }
 
     if let Some((cid, fname)) = pending_reset {
         let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
     } else if let Some((cid, fname, val, grp)) = pending_edit {
         let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
-    }
-
-    let attachable: Vec<(&'static str, &'static str)> = studio
-        .registry
-        .iter()
-        .filter(|d| !resolved.contains_key(d.stable_id))
-        .map(|d| (d.stable_id, d.display_name))
-        .collect();
-    if !attachable.is_empty() && studio.pie.is_none() {
-        ui.separator();
-        egui::ComboBox::from_id_salt(("add_comp_combo", entity_id.0))
-            .selected_text("+ Add Component...")
-            .show_ui(ui, |ui| {
-                for (cid, dname) in attachable {
-                    if ui
-                        .selectable_label(false, format!("{dname} ({cid})"))
-                        .clicked()
-                        && let Some(desc) = studio.registry.get(cid)
-                    {
-                        let def_obj = (desc.default_json)();
-                        if let Some(first_field) = desc.fields.first()
-                            && let Some(v) = def_obj.get(first_field.name)
-                        {
-                            let _ = studio.set_entity_property(
-                                entity_id,
-                                cid,
-                                first_field.name,
-                                v.clone(),
-                                None,
-                            );
-                        }
-                    }
-                }
-            });
     }
 }
 
@@ -1292,21 +2158,32 @@ fn render_field_widget(
     ui_state: &mut StudioUiInteraction,
     alloc_group: &mut dyn FnMut() -> u64,
 ) -> Option<(Value, Option<u64>)> {
-    ui.spacing_mut().slider_width = 88.0;
+    let avail_w = ui.available_width().max(140.0);
+    ui.spacing_mut().slider_width = (avail_w - 86.0).clamp(80.0, 200.0);
+
     match field.kind {
         FieldKind::Float { min, max } => {
             let mut v = current_val.as_f64().unwrap_or(0.0);
             let orig = v;
             let step = field.step.unwrap_or(0.1);
+            let suffix = if field.name.contains("speed") {
+                " tiles/s"
+            } else {
+                ""
+            };
             let resp = if let (Some(lo), Some(hi)) = (min, max) {
                 ui.add(
                     egui::Slider::new(&mut v, lo..=hi)
                         .step_by(step)
-                        .max_decimals(2),
+                        .max_decimals(2)
+                        .suffix(suffix),
                 )
             } else {
-                ui.add(egui::DragValue::new(&mut v).speed(step))
+                ui.add(egui::DragValue::new(&mut v).speed(step).suffix(suffix))
             };
+            if resp.hovered() || resp.has_focus() {
+                resp.clone().on_hover_text(field.tooltip);
+            }
             if resp.changed() && (v - orig).abs() > 1e-6 {
                 let grp = Some(
                     *ui_state
@@ -1335,7 +2212,7 @@ fn render_field_widget(
         }
         FieldKind::Bool => {
             let mut b = current_val.as_bool().unwrap_or(false);
-            if ui.checkbox(&mut b, "").changed() {
+            if ui.checkbox(&mut b, "Enabled").changed() {
                 return Some((json!(b), None));
             }
         }
@@ -1351,9 +2228,13 @@ fn render_field_widget(
                 .unwrap_or(0.0);
             let (ox, oy) = (x, y);
             let step = field.step.unwrap_or(1.0);
-            let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y: ").speed(step));
-            let rx = ui.add(egui::DragValue::new(&mut x).prefix("X: ").speed(step));
-            if (rx.changed() || ry.changed()) && ((x - ox).abs() > 1e-6 || (y - oy).abs() > 1e-6) {
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                let rx = ui.add(egui::DragValue::new(&mut x).prefix("X: ").speed(step));
+                let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y: ").speed(step));
+                changed = rx.changed() || ry.changed();
+            });
+            if changed && ((x - ox).abs() > 1e-6 || (y - oy).abs() > 1e-6) {
                 let grp = Some(
                     *ui_state
                         .active_pointer_group
@@ -1373,9 +2254,13 @@ fn render_field_widget(
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let (ox, oy) = (x, y);
-            let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y: "));
-            let rx = ui.add(egui::DragValue::new(&mut x).prefix("X: "));
-            if (rx.changed() || ry.changed()) && (x != ox || y != oy) {
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                let rx = ui.add(egui::DragValue::new(&mut x).prefix("X: "));
+                let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y: "));
+                changed = rx.changed() || ry.changed();
+            });
+            if changed && (x != ox || y != oy) {
                 let grp = Some(
                     *ui_state
                         .active_pointer_group
@@ -1415,7 +2300,7 @@ fn render_field_widget(
             let orig = s.clone();
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut s)
-                    .desired_width(142.0)
+                    .desired_width(f32::INFINITY)
                     .id_salt(("str_field", entity_id.0, comp_id, field.name)),
             );
             if resp.changed() && s != orig {
@@ -1432,8 +2317,8 @@ fn render_field_widget(
             let orig = s.clone();
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut s)
-                    .desired_rows(2)
-                    .desired_width(160.0)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
                     .id_salt(("txt_field", entity_id.0, comp_id, field.name)),
             );
             if resp.changed() && s != orig {
@@ -1452,7 +2337,7 @@ fn render_field_widget(
             let mut chosen = cur;
             egui::ComboBox::from_id_salt(("enum_field", entity_id.0, comp_id, field.name))
                 .selected_text(chosen)
-                .width(126.0)
+                .width(avail_w)
                 .show_ui(ui, |ui| {
                     for &var in variants {
                         ui.selectable_value(&mut chosen, var, var);
@@ -1466,7 +2351,7 @@ fn render_field_widget(
     None
 }
 
-// ---------------- Problems, Undo History, Console & E1 Checklist ----------------
+// ---------------- Problems, Undo History & Console ----------------
 
 fn draw_problems_panel(ui: &mut Ui, studio: &mut StudioState) {
     if studio.problems.is_empty() {
@@ -1519,14 +2404,6 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
         {
             let _ = studio.redo();
         }
-        ui.label(
-            RichText::new(if studio.undo.is_dirty() {
-                "• Unsaved changes"
-            } else {
-                "Saved"
-            })
-            .small(),
-        );
     });
     ui.separator();
 
@@ -1546,83 +2423,72 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
 }
 
 fn draw_console_panel(ui: &mut Ui, studio: &StudioState) {
+    let p = palette_for(studio.theme);
     for entry in studio.console.iter().rev() {
         let col = match entry.level {
-            LogLevel::Info => Color32::from_rgb(190, 204, 222),
-            LogLevel::Warn => WARN_AMBER,
-            LogLevel::Error => ALERT_CORAL,
+            LogLevel::Info => p.text_secondary,
+            LogLevel::Warn => p.warning,
+            LogLevel::Error => p.error,
         };
         ui.colored_label(col, &entry.text);
     }
 }
 
-fn draw_e1_onboarding_card(ui: &mut Ui, studio: &StudioState) {
-    let p = &studio.e1_progress;
-    ui.label(
-        RichText::new(format!(
-            "First-Timer E1 Checklist ({}/7)",
-            p.completed_steps()
-        ))
-        .strong()
-        .color(PATINA_TEAL),
-    );
-    let item = |ui: &mut Ui, done: bool, text: &str| {
-        let mark = if done { "[x]" } else { "[ ]" };
-        let col = if done {
-            PLAY_EMERALD
-        } else {
-            Color32::from_rgb(174, 186, 204)
-        };
-        ui.label(RichText::new(format!("{mark} {text}")).small().color(col));
-    };
-    item(ui, p.opened_sample, "Open Meadowbrook Sample");
-    item(
-        ui,
-        p.tiles_painted >= 5,
-        &format!(
-            "Paint 5 tiles with Brush [B] ({}/5)",
-            p.tiles_painted.min(5)
-        ),
-    );
-    item(
-        ui,
-        p.placed_or_moved_entity,
-        "Place or Move [W] an NPC prefab",
-    );
-    item(
-        ui,
-        p.edited_inspector,
-        "Change NPC Name / Walk Speed in Inspector",
-    );
-    item(ui, p.used_undo_redo, "Undo [Ctrl+Z] and Redo [Ctrl+Y]");
-    item(ui, p.saved_scene, "Save Scene [Ctrl+S]");
-    item(
-        ui,
-        p.played_and_stopped,
-        "Play [F5], walk with WASD, Stop [Esc]",
-    );
-}
+// ---------------- Central Workspace: Viewport Toolbar + Stage + Hint Bar ----------------
 
-// ---------------- Central wgpu Render-to-Texture Viewport ----------------
-
-fn draw_central_viewport(
+fn draw_central_workspace(
     root_ui: &mut Ui,
     ctx: &egui::Context,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
     viewport_tex_id: egui::TextureId,
+    compact_width: bool,
 ) {
-    let central_frame = Frame::central_panel(root_ui.style()).inner_margin(Margin::same(0));
+    let p = palette_for(studio.theme);
+    let central_frame = Frame::NONE.fill(p.bg_canvas).inner_margin(Margin::ZERO);
+
     egui::CentralPanel::default()
         .frame(central_frame)
         .show(root_ui, |ui| {
+            // 1. Viewport Toolbar (`vtoolbar`, 44 px)
+            draw_viewport_toolbar(ui, studio, compact_width);
+
+            // 2. Bottom Contextual Hint Bar (`hintbar`, 34 px)
+            let map_has_focus =
+                ctx.memory(|m| m.focused() == Some(Id::unique("patina_map_viewport_canvas")));
+            draw_viewport_hint_bar(ui, studio, map_has_focus, compact_width);
+
+            // 3. Remaining central area = interactive Map Viewport Stage!
             let avail = ui.available_size();
             let ppp = ctx.pixels_per_point();
             let px_w = ((avail.x * ppp).round() as u32).clamp(64, 4096);
             let px_h = ((avail.y * ppp).round() as u32).clamp(64, 4096);
             ui_state.viewport_pixel_size = [px_w, px_h];
 
-            let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+            if studio.pending_fit_to_map && avail.x > 120.0 && avail.y > 120.0 {
+                studio.fit_camera_to_map(Vec2::new(avail.x, avail.y));
+            }
+
+            let map_id = Id::unique("patina_map_viewport_canvas");
+            let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+            let response = ui.interact(rect, map_id, Sense::click_and_drag());
+            response.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Canvas,
+                    true,
+                    format!(
+                        "Map viewport ({}) — cell {}, {} on {}",
+                        studio.doc.name,
+                        studio.cursor_tile.x,
+                        studio.cursor_tile.y,
+                        studio.active_layer
+                    ),
+                )
+            });
+            if ui_state.request_map_keyboard_focus {
+                ui_state.request_map_keyboard_focus = false;
+                response.request_focus();
+            }
 
             // Paint the offscreen wgpu render target directly into the Viewport rect!
             ui.painter().image(
@@ -1631,6 +2497,23 @@ fn draw_central_viewport(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+
+            // 2 px border: copper while playing (`design-system.md` §6), focus colour when keyboard-focused!
+            if studio.pie.is_some() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, p.copper),
+                    StrokeKind::Inside,
+                );
+            } else if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, p.focus),
+                    StrokeKind::Inside,
+                );
+            }
 
             // Compute logical world coordinate under pointer (or fall back to keyboard cursor_tile)
             let vp_px_vec = Vec2::new(px_w as f32, px_h as f32);
@@ -1663,8 +2546,8 @@ fn draw_central_viewport(
                 || (space_held && response.dragged_by(egui::PointerButton::Primary));
             if is_panning {
                 let delta_pts = response.drag_delta();
-                let delta_world =
-                    Vec2::new(delta_pts.x * ppp, delta_pts.y * ppp) / studio.camera.scale();
+                let delta_world = Vec2::new(delta_pts.x * ppp, delta_pts.y * ppp)
+                    / studio.camera.effective_px_scale();
                 studio.camera.center_world -= delta_world;
             } else if studio.modal.is_none()
                 && !studio.command_palette_open
@@ -1675,7 +2558,393 @@ fn draw_central_viewport(
                 handle_viewport_authoring_pointer(ctx, &response, studio, ui_state, world_pos);
             }
 
-            draw_viewport_overlays(ui, rect, studio, ui_state);
+            let map_focused_now = map_has_focus || response.has_focus();
+            draw_viewport_overlays(
+                ui,
+                rect,
+                vp_px_vec,
+                ppp,
+                studio,
+                ui_state,
+                map_focused_now,
+                response.hover_pos().is_some(),
+            );
+        });
+}
+
+fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: bool) {
+    let p = palette_for(studio.theme);
+    let frame = Frame::NONE
+        .fill(p.bg_panel)
+        .inner_margin(Margin::symmetric(10, 6))
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
+    Panel::top("patina_viewport_toolbar")
+        .exact_size(44.0)
+        .frame(frame)
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for tool in [
+                    StudioTool::Select,
+                    StudioTool::Move,
+                    StudioTool::Brush,
+                    StudioTool::Eraser,
+                    StudioTool::Fill,
+                ] {
+                    if tool == StudioTool::Brush {
+                        ui.separator();
+                    }
+                    let active = studio.active_tool == tool;
+                    let text = if active {
+                        if compact_width {
+                            tool.label().to_owned()
+                        } else {
+                            format!("{} [{}]", tool.label(), tool.shortcut())
+                        }
+                    } else if compact_width {
+                        tool.shortcut().to_owned()
+                    } else {
+                        tool.label().to_owned()
+                    };
+                    let btn = egui::Button::new(RichText::new(&text).size(13.5).strong().color(
+                        if active {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
+                    .fill(if active {
+                        p.bg_selected
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.5, p.accent)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .min_size(vec2(if active { 64.0 } else { 32.0 }, 30.0));
+
+                    let r = ui.add(btn);
+                    r.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::RadioButton,
+                            true,
+                            active,
+                            format!("{} tool ({})", tool.label(), tool.shortcut()),
+                        )
+                    });
+                    if r.on_hover_text(format!(
+                        "{} tool — shortcut [{}]",
+                        tool.label(),
+                        tool.shortcut()
+                    ))
+                    .clicked()
+                    {
+                        studio.active_tool = tool;
+                    }
+                }
+
+                ui.separator();
+                let (lcol, _) = layer_visual(&studio.active_layer);
+                let (sw, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().rect_filled(sw, CornerRadius::same(2), lcol);
+                egui::ComboBox::from_id_salt("vtoolbar_layer_combo")
+                    .selected_text(&studio.active_layer)
+                    .width(88.0)
+                    .show_ui(ui, |ui| {
+                        for layer in &studio.doc.tile_layers {
+                            ui.selectable_value(
+                                &mut studio.active_layer,
+                                layer.name.clone(),
+                                &layer.name,
+                            );
+                        }
+                    });
+
+                if !compact_width {
+                    ui.separator();
+                    let snap_lbl = if studio.snap_to_grid {
+                        format!("Snap {} px", studio.doc.tile_size)
+                    } else {
+                        "Snap Off".to_owned()
+                    };
+                    let sr = ui.selectable_label(studio.snap_to_grid, snap_lbl);
+                    sr.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::CheckBox,
+                            true,
+                            studio.snap_to_grid,
+                            "Grid snap (Alt+S)",
+                        )
+                    });
+                    if sr.clicked() {
+                        studio.snap_to_grid = !studio.snap_to_grid;
+                    }
+                }
+
+                // Right-aligned Undo, Redo, Projection, Zoom %, Focus/More
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_width {
+                        ui.menu_button("More", |ui| {
+                            if ui.button("Fit Map in View  (Home)").clicked() {
+                                studio.execute_command_action(CommandAction::ResetCameraView);
+                                ui.close();
+                            }
+                            if ui.button("Switch Top down / Diamond  (I)").clicked() {
+                                studio.execute_command_action(CommandAction::ToggleProjection);
+                                ui.close();
+                            }
+                            ui.checkbox(&mut studio.snap_to_grid, "Grid Snap  (Alt+S)");
+                            ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
+                            ui.checkbox(
+                                &mut studio.camera.show_collision,
+                                "Collision Overlay  (C)",
+                            );
+                            if ui
+                                .button(format!("Redo ({})  (Ctrl+Y)", studio.undo.redo_len()))
+                                .clicked()
+                            {
+                                let _ = studio.redo();
+                                ui.close();
+                            }
+                        });
+                    } else {
+                        let foc = ui.selectable_label(studio.focus_map_view, "Focus");
+                        foc.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::CheckBox,
+                                true,
+                                studio.focus_map_view,
+                                "Focus map view (F11)",
+                            )
+                        });
+                        if foc.on_hover_text("Focus Map View (F11)").clicked() {
+                            studio.focus_map_view = !studio.focus_map_view;
+                        }
+                    }
+
+                    let zoom_pct = (studio.camera.scale() * 100.0).round() as i32;
+                    egui::ComboBox::from_id_salt("vtoolbar_zoom_combo")
+                        .selected_text(format!("{zoom_pct}%"))
+                        .width(68.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, &sc) in ZOOM_SCALES.iter().enumerate() {
+                                let pct = (sc * 100.0).round() as i32;
+                                ui.selectable_value(
+                                    &mut studio.camera.zoom_index,
+                                    idx,
+                                    format!("{pct}%"),
+                                );
+                            }
+                            ui.separator();
+                            if ui.button("Fit Map (Home)").clicked() {
+                                studio.pending_fit_to_map = true;
+                            }
+                        });
+
+                    if !compact_width {
+                        let proj_lbl = match studio.camera.projection {
+                            GridProjection::Orthogonal => "Top down",
+                            GridProjection::Isometric2to1 => "Diamond",
+                        };
+                        egui::ComboBox::from_id_salt("vtoolbar_proj_combo")
+                            .selected_text(proj_lbl)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        studio.camera.projection == GridProjection::Orthogonal,
+                                        "Top down",
+                                    )
+                                    .clicked()
+                                    && studio.camera.projection != GridProjection::Orthogonal
+                                {
+                                    studio.execute_command_action(CommandAction::ToggleProjection);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        studio.camera.projection == GridProjection::Isometric2to1,
+                                        "Diamond isometric",
+                                    )
+                                    .clicked()
+                                    && studio.camera.projection != GridProjection::Isometric2to1
+                                {
+                                    studio.execute_command_action(CommandAction::ToggleProjection);
+                                }
+                            });
+
+                        let redo_r = ui.add_enabled(
+                            studio.undo.redo_len() > 0 && studio.pie.is_none(),
+                            egui::Button::new("Redo"),
+                        );
+                        redo_r.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                studio.undo.redo_len() > 0,
+                                "Redo (Ctrl+Y)",
+                            )
+                        });
+                        if redo_r.on_hover_text("Redo (Ctrl+Y)").clicked() {
+                            let _ = studio.redo();
+                        }
+                    }
+
+                    let undo_r = ui.add_enabled(
+                        studio.undo.undo_len() > 0 && studio.pie.is_none(),
+                        egui::Button::new("Undo"),
+                    );
+                    undo_r.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            studio.undo.undo_len() > 0,
+                            "Undo (Ctrl+Z)",
+                        )
+                    });
+                    if undo_r.on_hover_text("Undo (Ctrl+Z)").clicked() {
+                        let _ = studio.undo();
+                    }
+                });
+            });
+        });
+}
+
+fn draw_viewport_hint_bar(
+    ui: &mut Ui,
+    studio: &StudioState,
+    map_has_focus: bool,
+    compact_width: bool,
+) {
+    let p = palette_for(studio.theme);
+    let frame = Frame::NONE
+        .fill(p.bg_panel)
+        .inner_margin(Margin::symmetric(12, 6))
+        .stroke(Stroke::new(1.0, p.border_subtle));
+
+    Panel::bottom("patina_viewport_hint_bar")
+        .exact_size(34.0)
+        .frame(frame)
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if studio.pie.is_some() {
+                    ui.label(
+                        RichText::new("Playing")
+                            .strong()
+                            .size(12.5)
+                            .color(p.copper_text),
+                    );
+                    draw_keycap(ui, "WASD / Arrows");
+                    ui.label(RichText::new("walk").size(12.5).color(p.text_secondary));
+                    ui.label(RichText::new("·").color(p.text_tertiary));
+                    draw_keycap(ui, "Esc");
+                    ui.label(
+                        RichText::new("stop & restore editor")
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                } else if map_has_focus {
+                    ui.label(
+                        RichText::new("Keyboard")
+                            .strong()
+                            .size(12.5)
+                            .color(p.text_primary),
+                    );
+                    draw_keycap(ui, "Arrows");
+                    ui.label(
+                        RichText::new("move the cell")
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                    draw_keycap(ui, "Enter");
+                    let verb = match studio.active_tool {
+                        StudioTool::Brush | StudioTool::Fill => "paint",
+                        StudioTool::Eraser => "erase",
+                        StudioTool::Select | StudioTool::Move => "select / place",
+                    };
+                    ui.label(RichText::new(verb).size(12.5).color(p.text_secondary));
+                    if !compact_width {
+                        draw_keycap(ui, "Ctrl Z");
+                        ui.label(RichText::new("undo").size(12.5).color(p.text_secondary));
+                    }
+                    draw_keycap(ui, "Tab");
+                    ui.label(
+                        RichText::new("leave the map")
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                } else {
+                    match studio.active_tool {
+                        StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill => {
+                            ui.label(
+                                RichText::new(studio.active_tool.label())
+                                    .strong()
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("·  Click or drag to paint")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                            if !compact_width {
+                                draw_keycap(ui, "Space");
+                                ui.label(
+                                    RichText::new("+ drag to pan")
+                                        .size(12.5)
+                                        .color(p.text_secondary),
+                                );
+                            }
+                            draw_keycap(ui, "Ctrl Z");
+                            ui.label(
+                                RichText::new("undo stroke")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        StudioTool::Select | StudioTool::Move => {
+                            ui.label(
+                                RichText::new(studio.active_tool.label())
+                                    .strong()
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("·  Click to select  ·  Drag to move")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                            draw_keycap(ui, "Arrows");
+                            ui.label(
+                                RichText::new("nudge cell")
+                                    .size(12.5)
+                                    .color(p.text_secondary),
+                            );
+                            if !compact_width {
+                                draw_keycap(ui, "Tab");
+                                ui.label(
+                                    RichText::new("next control")
+                                        .size(12.5)
+                                        .color(p.text_secondary),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        });
+}
+
+fn draw_keycap(ui: &mut Ui, label: &str) {
+    let p = ui.visuals().widgets.inactive;
+    Frame::NONE
+        .fill(p.bg_fill)
+        .corner_radius(CornerRadius::same(4))
+        .stroke(p.bg_stroke)
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.monospace(RichText::new(label).size(11.5));
         });
 }
 
@@ -1775,72 +3044,222 @@ fn handle_viewport_authoring_pointer(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn draw_viewport_overlays(
     ui: &mut Ui,
     rect: Rect,
-    studio: &mut StudioState,
+    vp_px_vec: Vec2,
+    ppp: f32,
+    studio: &StudioState,
     ui_state: &StudioUiInteraction,
+    map_has_focus: bool,
+    pointer_inside: bool,
 ) {
-    let hud_w = (rect.width() - 20.0).clamp(240.0, 620.0);
-    let hud_rect = Rect::from_min_size(rect.min + egui::vec2(10.0, 10.0), egui::vec2(hud_w, 34.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-        Frame::popup(ui.style())
-            .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 226))
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let is_ortho = studio.camera.projection == GridProjection::Orthogonal;
-                    if ui
-                        .selectable_label(is_ortho, "Top down")
-                        .on_hover_text("Orthogonal top-down projection (shortcut: I)")
-                        .clicked()
-                        && !is_ortho
-                    {
-                        studio.execute_command_action(CommandAction::ToggleProjection);
-                    }
-                    if ui
-                        .selectable_label(!is_ortho, "Diamond isometric")
-                        .on_hover_text("2:1 Diamond isometric projection (shortcut: I)")
-                        .clicked()
-                        && is_ortho
-                    {
-                        studio.execute_command_action(CommandAction::ToggleProjection);
-                    }
-                    ui.separator();
-                    if ui.small_button("−").on_hover_text("Zoom Out").clicked() {
-                        studio.camera.step_zoom(-1);
-                    }
-                    ui.label(
-                        RichText::new(format!("{:.1}×", ZOOM_SCALES[studio.camera.zoom_index]))
-                            .small(),
-                    );
-                    if ui.small_button("+").on_hover_text("Zoom In").clicked() {
-                        studio.camera.step_zoom(1);
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut studio.camera.show_grid, "Grid");
-                    ui.checkbox(&mut studio.camera.show_collision, "Collision");
-                    ui.checkbox(&mut studio.camera.show_camera_frame, "640×360");
-                });
-            });
-    });
+    let p = palette_for(studio.theme);
+    let ts = studio.doc.tile_size.max(1) as f32;
 
-    if let Some(pid) = &ui_state.dragging_prefab {
-        let banner_rect = Rect::from_min_size(
-            Pos2::new(rect.center().x - 150.0, rect.min.y + 52.0),
-            egui::vec2(300.0, 32.0),
+    // 1. Selected entity floating name pill (`Rowan · Guide`) + X/Y lettered axis badges (`Select`/`Move` only)
+    if studio.pie.is_none()
+        && let Some(sel_id) = studio.selected_entity
+        && let Some(rec) = studio.doc.entity(sel_id)
+        && let Ok(res) = rec.resolve_components(&studio.registry, &studio.prefabs)
+    {
+        let pos = extract_xy(&res);
+        let foot_world = pos + Vec2::new(ts * 0.5, ts);
+        let foot_px = studio.camera.world_to_screen(foot_world, vp_px_vec, ts);
+        let foot_pt = Pos2::new(rect.min.x + foot_px.x / ppp, rect.min.y + foot_px.y / ppp);
+        let sprite_h_pts = (67.0 * studio.camera.effective_px_scale() / ppp).clamp(28.0, 260.0);
+        let tag_center = Pos2::new(foot_pt.x, foot_pt.y - sprite_h_pts - 14.0);
+        if rect.shrink(16.0).contains(tag_center) {
+            let nm = entity_short_name(&res);
+            let role_sub = match rec.prefab.as_deref() {
+                Some("npc.ranger") => "Guide",
+                Some("npc.villager") => "Villager",
+                Some("player.spawn") => "Spawn",
+                _ => "Object",
+            };
+            let pill_text = format!("{nm}  {role_sub}");
+            let pill_w = (pill_text.len() as f32 * 7.6 + 18.0).clamp(76.0, 180.0);
+            let pill_rect = Rect::from_center_size(tag_center, vec2(pill_w, 22.0));
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(11), p.accent);
+            ui.painter().text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &pill_text,
+                egui::FontId::proportional(12.5),
+                p.text_on_accent,
+            );
+
+            if matches!(studio.active_tool, StudioTool::Select | StudioTool::Move) {
+                let arm_pts =
+                    (ts * 1.15 * studio.camera.effective_px_scale() / ppp).clamp(28.0, 120.0);
+                let x_badge = Rect::from_center_size(
+                    Pos2::new(foot_pt.x + arm_pts + 10.0, foot_pt.y),
+                    vec2(18.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    x_badge,
+                    CornerRadius::same(5),
+                    Color32::from_rgb(255, 138, 92),
+                );
+                ui.painter().text(
+                    x_badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "X",
+                    egui::FontId::proportional(11.0),
+                    Color32::from_rgb(26, 12, 5),
+                );
+
+                let y_badge = Rect::from_center_size(
+                    Pos2::new(foot_pt.x, foot_pt.y + arm_pts + 10.0),
+                    vec2(18.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    y_badge,
+                    CornerRadius::same(5),
+                    Color32::from_rgb(92, 200, 255),
+                );
+                ui.painter().text(
+                    y_badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Y",
+                    egui::FontId::proportional(11.0),
+                    Color32::from_rgb(4, 19, 28),
+                );
+            }
+        }
+    }
+
+    // 2. Keyboard map focus badge + cell cursor label (`map-workspace-compact-dark.png`)
+    if studio.pie.is_none() && map_has_focus {
+        let kb_badge = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(188.0, 28.0));
+        ui.painter().rect_filled(
+            kb_badge,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(18, 22, 24, 232),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(banner_rect), |ui| {
-            Frame::popup(ui.style())
-                .stroke(Stroke::new(1.5, PATINA_TEAL))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("Drop on map to place `{pid}`"))
-                            .color(PATINA_TEAL)
-                            .strong(),
-                    );
-                });
-        });
+        ui.painter().rect_stroke(
+            kb_badge,
+            CornerRadius::same(7),
+            Stroke::new(1.0, p.focus),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            kb_badge.center(),
+            egui::Align2::CENTER_CENTER,
+            "Map has keyboard focus",
+            egui::FontId::proportional(12.5),
+            Color32::WHITE,
+        );
+    }
+
+    if studio.pie.is_none() && (map_has_focus || pointer_inside) {
+        let tc = studio.cursor_tile;
+        let cell_world = Vec2::new((tc.x as f32 + 1.0) * ts, tc.y as f32 * ts);
+        let cell_px = studio.camera.world_to_screen(cell_world, vp_px_vec, ts);
+        let anchor = Pos2::new(
+            (rect.min.x + cell_px.x / ppp + 8.0).clamp(rect.min.x + 12.0, rect.max.x - 220.0),
+            (rect.min.y + cell_px.y / ppp - 12.0).clamp(rect.min.y + 44.0, rect.max.y - 36.0),
+        );
+        let caption = if map_has_focus {
+            let action = match studio.active_tool {
+                StudioTool::Brush | StudioTool::Fill => "Enter paints",
+                StudioTool::Eraser => "Enter erases",
+                StudioTool::Select | StudioTool::Move => "Enter places / selects",
+            };
+            format!(
+                "Cell {}, {} · {} · {action}",
+                tc.x, tc.y, studio.active_layer
+            )
+        } else if matches!(studio.active_tool, StudioTool::Brush | StudioTool::Fill) {
+            let tile_nm = STUDIO_TILE_PALETTE
+                .iter()
+                .find(|e| e.id == studio.selected_tile_id)
+                .map(|e| e.name)
+                .unwrap_or("Tile");
+            format!("{tile_nm} -> {} {}, {}", studio.active_layer, tc.x, tc.y)
+        } else {
+            String::new()
+        };
+
+        if !caption.is_empty() {
+            let cw = (caption.len() as f32 * 7.1 + 18.0).clamp(120.0, 260.0);
+            let crect = Rect::from_min_size(anchor, vec2(cw, 24.0));
+            ui.painter().rect_filled(
+                crect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(16, 20, 22, 232),
+            );
+            ui.painter().rect_stroke(
+                crect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, p.border_control),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                crect.center(),
+                egui::Align2::CENTER_CENTER,
+                &caption,
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(236, 239, 239),
+            );
+        }
+    }
+
+    // 3. Map dimensions & 640x360 camera caption below painted bounds (when visible)
+    if studio.pie.is_none() {
+        let (bmin, bmax) = studio.painted_map_tile_bounds();
+        let w_tiles = (bmax.x - bmin.x + 1).max(1);
+        let h_tiles = (bmax.y - bmin.y + 1).max(1);
+        let bl_px = studio.camera.world_to_screen(
+            Vec2::new(bmin.x as f32 * ts, (bmax.y + 1) as f32 * ts),
+            vp_px_vec,
+            ts,
+        );
+        let cap_pos = Pos2::new(
+            rect.min.x + bl_px.x / ppp,
+            rect.min.y + bl_px.y / ppp + 10.0,
+        );
+        if rect.shrink(8.0).contains(cap_pos) {
+            ui.painter().text(
+                cap_pos,
+                egui::Align2::LEFT_CENTER,
+                format!(
+                    "{} · {w_tiles} × {h_tiles} tiles · camera frame 640 × 360",
+                    studio
+                        .doc
+                        .name
+                        .strip_suffix(" Sample")
+                        .unwrap_or(&studio.doc.name)
+                ),
+                egui::FontId::proportional(11.5),
+                p.text_tertiary,
+            );
+        }
+    }
+
+    // 4. Dragging prefab drop indicator + Play-In-Editor live status & dialogue box
+    if let Some(pid) = &ui_state.dragging_prefab {
+        let drop_rect = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.min.y + 26.0),
+            vec2(260.0, 28.0),
+        );
+        ui.painter()
+            .rect_filled(drop_rect, CornerRadius::same(7), p.bg_selected);
+        ui.painter().rect_stroke(
+            drop_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.5, p.accent),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            drop_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("Release on map to place `{pid}`"),
+            egui::FontId::proportional(12.5),
+            p.accent_text,
+        );
     }
 
     if let Some(pie) = &studio.pie {
@@ -1849,24 +3268,25 @@ fn draw_viewport_overlays(
         let interaction = pie.active_interaction.clone();
 
         let top_banner = Rect::from_min_size(
-            Pos2::new(rect.min.x + 12.0, rect.min.y + 52.0),
-            egui::vec2((rect.width() - 24.0).clamp(240.0, 700.0), 58.0),
+            Pos2::new(rect.min.x + 12.0, rect.min.y + 12.0),
+            vec2((rect.width() - 24.0).clamp(240.0, 560.0), 34.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(top_banner), |ui| {
             Frame::popup(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(14, 46, 38, 236))
-                .stroke(Stroke::new(1.5, PLAY_EMERALD))
-                .inner_margin(Margin::symmetric(10, 6))
+                .fill(Color32::from_rgba_unmultiplied(24, 20, 18, 236))
+                .stroke(Stroke::new(1.5, p.copper))
+                .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "PLAYING ({fork_us} µs fork) — Walk with WASD / Arrows • Esc or Stop restores authoring scene"
+                            "Playing isolated preview ({fork_us} µs fork) · Esc or Stop returns to editor"
                         ))
                         .strong()
-                        .color(PLAY_EMERALD),
+                        .size(12.5)
+                        .color(p.copper_text),
                     );
                     if let Some(warn) = discarded {
-                        ui.colored_label(WARN_AMBER, warn);
+                        ui.colored_label(p.warning, warn);
                     }
                 });
         });
@@ -1874,25 +3294,126 @@ fn draw_viewport_overlays(
         if let Some((speaker, text)) = interaction {
             let dlg_w = (rect.width() - 48.0).clamp(240.0, 520.0);
             let dlg_rect = Rect::from_min_size(
-                Pos2::new(rect.center().x - dlg_w * 0.5, rect.max.y - 96.0),
-                egui::vec2(dlg_w, 78.0),
+                Pos2::new(rect.center().x - dlg_w * 0.5, rect.max.y - 92.0),
+                vec2(dlg_w, 74.0),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(dlg_rect), |ui| {
                 Frame::popup(ui.style())
-                    .fill(Color32::from_rgba_unmultiplied(18, 24, 34, 244))
-                    .stroke(Stroke::new(2.0, PATINA_BRONZE))
+                    .fill(Color32::from_rgba_unmultiplied(20, 24, 27, 246))
+                    .stroke(Stroke::new(2.0, p.copper))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(&speaker)
                                 .strong()
-                                .color(PATINA_BRONZE)
-                                .size(15.5),
+                                .color(p.copper_text)
+                                .size(14.5),
                         );
-                        ui.label(RichText::new(&text).color(Color32::WHITE));
+                        ui.label(RichText::new(&text).color(Color32::WHITE).size(14.0));
                     });
             });
         }
+    }
+}
+
+// ---------------- Crisp Vector Icons (Zero Missing-Glyph Tofu) ----------------
+
+fn paint_map_fold_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let h = size * 0.42;
+    let w = size * 0.46;
+    let st = Stroke::new(1.6, col);
+    let p0 = Pos2::new(center.x - w, center.y - h * 0.7);
+    let p1 = Pos2::new(center.x - w * 0.33, center.y - h);
+    let p2 = Pos2::new(center.x + w * 0.33, center.y - h * 0.7);
+    let p3 = Pos2::new(center.x + w, center.y - h);
+    let b0 = Pos2::new(p0.x, center.y + h);
+    let b1 = Pos2::new(p1.x, center.y + h * 0.7);
+    let b2 = Pos2::new(p2.x, center.y + h);
+    let b3 = Pos2::new(p3.x, center.y + h * 0.7);
+    for (a, b) in [
+        (p0, p1),
+        (p1, p2),
+        (p2, p3),
+        (b0, b1),
+        (b1, b2),
+        (b2, b3),
+        (p0, b0),
+        (p1, b1),
+        (p2, b2),
+        (p3, b3),
+    ] {
+        painter.line_segment([a, b], st);
+    }
+}
+
+fn paint_checkmark(painter: &egui::Painter, center: Pos2, col: Color32) {
+    let st = Stroke::new(2.0, col);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 4.5, center.y + 0.5),
+            Pos2::new(center.x - 1.2, center.y + 3.8),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 1.2, center.y + 3.8),
+            Pos2::new(center.x + 4.8, center.y - 3.2),
+        ],
+        st,
+    );
+}
+
+fn paint_eye_icon(painter: &egui::Painter, center: Pos2, open: bool, col: Color32) {
+    let st = Stroke::new(1.5, col);
+    let l = Pos2::new(center.x - 6.5, center.y);
+    let r = Pos2::new(center.x + 6.5, center.y);
+    let t = Pos2::new(center.x, center.y - 4.0);
+    let b = Pos2::new(center.x, center.y + 4.0);
+    painter.line_segment([l, t], st);
+    painter.line_segment([t, r], st);
+    painter.line_segment([l, b], st);
+    painter.line_segment([b, r], st);
+    if open {
+        painter.circle_filled(center, 2.0, col);
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(center.x - 6.0, center.y + 5.0),
+                Pos2::new(center.x + 6.0, center.y - 5.0),
+            ],
+            st,
+        );
+    }
+}
+
+fn paint_lock_icon(painter: &egui::Painter, center: Pos2, locked: bool, col: Color32) {
+    let st = Stroke::new(1.5, col);
+    let body = Rect::from_center_size(Pos2::new(center.x, center.y + 2.5), vec2(10.0, 7.5));
+    painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
+    let shackle_top = Pos2::new(center.x, center.y - 5.0);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 3.0, body.min.y),
+            Pos2::new(center.x - 3.0, shackle_top.y),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 3.0, shackle_top.y),
+            Pos2::new(center.x + 3.0, shackle_top.y),
+        ],
+        st,
+    );
+    if locked {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + 3.0, shackle_top.y),
+                Pos2::new(center.x + 3.0, body.min.y),
+            ],
+            st,
+        );
     }
 }
 
@@ -2060,22 +3581,22 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                 .fixed_size([460.0, 280.0])
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Open a playable sample, paint tiles, place characters, and press Play.")
-                            .color(PATINA_TEAL),
+                        RichText::new(
+                            "Open a playable sample, paint tiles, place characters, and press Play.",
+                        )
+                        .color(PATINA_TEAL),
                     );
                     ui.add_space(8.0);
-                    if ui
-                        .button(
-                            RichText::new("Open Meadowbrook Sample Scene (Recommended)").strong(),
-                        )
-                        .clicked()
-                    {
+                    let open_btn = ui.button(
+                        RichText::new("Open Meadowbrook Sample Scene (Recommended)").strong(),
+                    );
+                    if open_btn.clicked() {
                         studio.request_open_sample();
                     }
                     if ui.button("New Scene from Template...").clicked() {
                         studio.open_modal(StudioModal::NewScene {
                             name: "New Meadow".to_owned(),
-                            tile_size: 64,
+                            tile_size: 32,
                         });
                     }
                     if ui.button("Open Existing *.scene.json...").clicked() {
@@ -2085,9 +3606,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                     }
                     if studio.has_autosave_recovery()
                         && ui
-                            .button(
-                                RichText::new("Recover Unsaved Crash Autosave").color(WARN_AMBER),
-                            )
+                            .button(RichText::new("Recover Unsaved Crash Autosave").color(WARN_AMBER))
                             .clicked()
                     {
                         let _ = studio.request_recover_autosave();
@@ -2203,7 +3722,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                     ui.horizontal(|ui| {
                         ui.label("Logical Tile Size:");
                         let c2 = ui
-                            .selectable_value(&mut tile_size, 32, "32 px (Set S)")
+                            .selectable_value(&mut tile_size, 32, "32 px (Default)")
                             .changed();
                         let c3 = ui.selectable_value(&mut tile_size, 64, "64 px").changed();
                         if c1 || c2 || c3 {
@@ -2226,11 +3745,11 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
         }
 
         StudioModal::ControlsHelp => {
-            egui::Window::new("Patina Studio Controls & Shortcuts")
+            egui::Window::new("Patina Studio — Controls & Quick Tour")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([520.0, 360.0])
+                .fixed_size([540.0, 420.0])
                 .show(ctx, |ui| {
                     egui::Grid::new("controls_help_grid")
                         .num_columns(2)
@@ -2269,6 +3788,33 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                                 ui.end_row();
                             }
                         });
+
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new(format!(
+                        "Quick Tour Progress ({}/7)",
+                        studio.e1_progress.completed_steps()
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let pr = &studio.e1_progress;
+                        for (done, txt) in [
+                            (pr.opened_sample, "1. Open Meadowbrook Sample"),
+                            (pr.tiles_painted >= 5, "2. Paint 5 tiles with Brush [B]"),
+                            (pr.placed_or_moved_entity, "3. Place or move a prefab"),
+                            (pr.edited_inspector, "4. Edit a field in the Inspector"),
+                            (pr.used_undo_redo, "5. Undo [Ctrl+Z] and Redo [Ctrl+Y]"),
+                            (pr.saved_scene, "6. Save Scene [Ctrl+S]"),
+                            (pr.played_and_stopped, "7. Play [F5], walk, Stop [Esc]"),
+                        ] {
+                            let mark = if done { "[x]" } else { "[ ]" };
+                            ui.label(
+                                RichText::new(format!("{mark} {txt}"))
+                                    .small()
+                                    .color(if done { PLAY_EMERALD } else { PATINA_BRONZE }),
+                            );
+                        }
+                    });
+
                     ui.add_space(10.0);
                     if ui.button("Close (Esc)").clicked() {
                         studio.cancel_modal();

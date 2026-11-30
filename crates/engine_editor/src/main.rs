@@ -19,8 +19,35 @@ fn main() -> std::process::ExitCode {
             "--start-screen" => opts.show_start_screen = true,
             "--simple" => opts.start_simple_mode = true,
             "--advanced" => opts.start_advanced_mode = true,
+            "--tab" => {
+                if let Some(t) = args.next() {
+                    opts.initial_tab = match t.to_ascii_lowercase().as_str() {
+                        "tiles" => Some(engine_editor::SimpleTab::Tiles),
+                        "place" => Some(engine_editor::SimpleTab::Place),
+                        "inspector" => Some(engine_editor::SimpleTab::Inspector),
+                        _ => None,
+                    };
+                }
+            }
+            "--theme" => {
+                if let Some(th) = args.next() {
+                    opts.initial_theme = match th.to_ascii_lowercase().as_str() {
+                        "light" => Some(engine_editor::StudioTheme::PatinaLight),
+                        "dark" => Some(engine_editor::StudioTheme::PatinaDark),
+                        _ => None,
+                    };
+                }
+            }
+            "--ui-zoom" => {
+                if let Some(z) = args.next()
+                    && let Ok(val) = z.parse::<f32>()
+                {
+                    opts.ui_zoom_factor = Some(val);
+                }
+            }
             "--iso" => opts.start_isometric = true,
             "--demo-e1" => opts.apply_demo_e1 = true,
+            "--keyboard-accept" => opts.run_keyboard_acceptance = true,
             "--screenshot" => {
                 if let Some(p) = args.next() {
                     opts.screenshot_path = Some(std::path::PathBuf::from(p));
@@ -37,14 +64,19 @@ fn main() -> std::process::ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Patina Studio (E1 Desktop Editor)\n\
+                    "Patina Studio (Desktop Editor)\n\
                      Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
                      Options:\n  \
                        --scene <path.scene.json>   Open a scene file on startup\n  \
                        --start-screen              Open Welcome / Start Screen modal\n  \
-                       --simple                    Launch in guided 4-tab Simple Mode\n  \
+                       --simple | --advanced       Choose Simple (default) or Advanced Dock layout\n  \
+                       --tab <tiles|place|inspector> Initial contextual tab in Simple Mode\n  \
+                       --theme <dark|light>        Initial Patina Dark or Light theme\n  \
+                       --ui-zoom <factor>          UI zoom factor (e.g. 2.0 for 200% high-DPI)\n  \
                        --iso                       Launch in 2:1 Diamond Isometric view\n  \
                        --demo-e1                   Populate E1 showcase edits on startup\n  \
+                       --keyboard-accept           Execute keyboard paint + place acceptance flow\n  \
+                       --size <WxH>                Logical window dimensions (e.g. 1920x1080, 1024x640)\n  \
                        --screenshot <output.png>   Capture rendered desktop window PNG\n  \
                        --keep-open                 Stay open after saving --screenshot"
                 );

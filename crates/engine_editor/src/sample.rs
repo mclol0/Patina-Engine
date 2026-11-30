@@ -1,5 +1,6 @@
 //! Game-agnostic sample components, prefabs, tile palette definitions, and the
-//! `"Meadowbrook Sample"` starter scene for **Patina Studio** (`EDITOR_DESIGN.md` Sec 2.1).
+//! `"Meadowbrook Sample"` starter scene (`32 px` logical grid, `20 × 12` tiles matching
+//! the `640 × 360` camera frame) for **Patina Studio** (`EDITOR_DESIGN.md` & `docs/studio-design/`).
 
 use engine_core::{Entity, World};
 use engine_scene::{
@@ -10,12 +11,12 @@ use glam::IVec2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Visual and authoring metadata for one tile in Patina Studio's built-in E1 Tile Palette.
+/// Visual and authoring metadata for one terrain/tile in Patina Studio's built-in Tile Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TilePaletteEntry {
     /// Non-zero tile ID stored inside `TileLayerDoc` (`0` = empty).
     pub id: i32,
-    /// Human-readable tile label.
+    /// Human-readable terrain/tile label.
     pub name: &'static str,
     /// Suggested target layer (`"Ground"`, `"Decor"`, or `"Collision"`).
     pub layer_hint: &'static str,
@@ -27,70 +28,70 @@ pub struct TilePaletteEntry {
     pub shortcut_digit: u8,
 }
 
-/// Built-in 8-tile E1 starter palette used by the Tile Palette panel and `wgpu` viewport atlas.
+/// Built-in 8-tile starter palette used by the Tile Palette panel and `wgpu` viewport atlas.
 pub static STUDIO_TILE_PALETTE: &[TilePaletteEntry] = &[
     TilePaletteEntry {
         id: 1,
-        name: "Lush Grass",
+        name: "Meadow Grass",
         layer_hint: "Ground",
-        primary_rgba: [72, 152, 84, 255],
-        accent_rgba: [96, 178, 102, 255],
+        primary_rgba: [158, 214, 98, 255],
+        accent_rgba: [132, 194, 78, 255],
         shortcut_digit: 1,
     },
     TilePaletteEntry {
         id: 2,
         name: "Tall Grass",
         layer_hint: "Decor",
-        primary_rgba: [44, 118, 68, 255],
+        primary_rgba: [52, 126, 68, 255],
         accent_rgba: [82, 168, 98, 255],
         shortcut_digit: 2,
     },
     TilePaletteEntry {
         id: 3,
-        name: "Cobble Path",
+        name: "Dirt Path",
         layer_hint: "Ground",
-        primary_rgba: [186, 158, 118, 255],
-        accent_rgba: [152, 126, 90, 255],
+        primary_rgba: [222, 190, 146, 255],
+        accent_rgba: [188, 154, 112, 255],
         shortcut_digit: 3,
     },
     TilePaletteEntry {
         id: 4,
         name: "Sandy Shore",
         layer_hint: "Ground",
-        primary_rgba: [218, 196, 138, 255],
-        accent_rgba: [198, 174, 116, 255],
+        primary_rgba: [232, 212, 152, 255],
+        accent_rgba: [204, 182, 122, 255],
         shortcut_digit: 4,
     },
     TilePaletteEntry {
         id: 5,
         name: "Clear Water",
         layer_hint: "Ground",
-        primary_rgba: [52, 128, 196, 255],
-        accent_rgba: [110, 184, 236, 255],
+        primary_rgba: [64, 146, 214, 255],
+        accent_rgba: [118, 192, 242, 255],
         shortcut_digit: 5,
     },
     TilePaletteEntry {
         id: 6,
         name: "Wildflowers",
         layer_hint: "Decor",
-        primary_rgba: [78, 156, 88, 255],
-        accent_rgba: [242, 198, 76, 255],
+        primary_rgba: [142, 204, 92, 255],
+        accent_rgba: [246, 206, 84, 255],
         shortcut_digit: 6,
     },
     TilePaletteEntry {
         id: 7,
         name: "Timber Floor",
         layer_hint: "Ground",
-        primary_rgba: [148, 104, 68, 255],
-        accent_rgba: [116, 78, 48, 255],
+        primary_rgba: [158, 112, 74, 255],
+        accent_rgba: [122, 84, 52, 255],
         shortcut_digit: 7,
     },
     TilePaletteEntry {
         id: 8,
-        name: "Stone Cliff",
+        name: "Collision Wall",
         layer_hint: "Collision",
-        primary_rgba: [96, 104, 118, 255],
-        accent_rgba: [134, 144, 158, 255],
+        primary_rgba: [108, 127, 147, 255],
+        accent_rgba: [148, 166, 186, 255],
         shortcut_digit: 8,
     },
 ];
@@ -124,7 +125,8 @@ impl Default for SampleNpc {
             walk_speed: 2.0,
             patrol_mode: "ping_pong".to_owned(),
             patrol_span_tiles: 3,
-            greeting: "Hello traveller! Edit my name or speed in the Inspector.".to_owned(),
+            greeting: "Welcome to Meadowbrook! Edit my name or walk speed in the Inspector."
+                .to_owned(),
         }
     }
 }
@@ -136,7 +138,7 @@ pub struct PlayerSpawn {
     pub spawn_tag: String,
     /// Player walk speed in tiles per second during Play-In-Editor (`0.5..=16.0`).
     pub move_speed: f32,
-    /// Cloak/marker RGBA colour (`0.0..=1.0`).
+    /// Tunic/marker RGBA colour (`0.0..=1.0`).
     pub tint: [f32; 4],
 }
 
@@ -145,7 +147,7 @@ impl Default for PlayerSpawn {
         Self {
             spawn_tag: "default".to_owned(),
             move_speed: 4.5,
-            tint: [0.22, 0.82, 0.72, 1.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
         }
     }
 }
@@ -153,7 +155,7 @@ impl Default for PlayerSpawn {
 /// Sample scenery / prop / trigger component (`"sample.prop"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SampleProp {
-    /// Visual archetype rendered in the viewport (`"oak_tree"`, `"signpost"`, `"boulder"`, `"waystone"`, `"portal_pad"`).
+    /// Visual archetype rendered in the viewport (`"oak_tree"`, `"cottage"`, `"signpost"`, `"boulder"`, `"waystone"`, `"portal_pad"`).
     pub sprite_kind: String,
     /// Whether this prop blocks player movement during Play-In-Editor.
     pub solid: bool,
@@ -186,13 +188,13 @@ fn def_npc_span() -> Value {
     json!(3)
 }
 fn def_npc_greeting() -> Value {
-    json!("Hello traveller! Edit my name or speed in the Inspector.")
+    json!("Welcome to Meadowbrook! Edit my name or walk speed in the Inspector.")
 }
 
 static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "display_name",
-        label: "NPC Name",
+        label: "Name",
         tooltip: "Character name shown above the NPC and in dialogue.",
         category: "Character",
         default_value: def_npc_name,
@@ -202,8 +204,8 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "walk_speed",
-        label: "Walk Speed (tiles/s)",
-        tooltip: "Overworld walking speed in tiles per second (0.0 to 12.0).",
+        label: "Walk speed",
+        tooltip: "How many tiles this character walks each second (0.0 to 12.0 tiles/s).",
         category: "Movement",
         default_value: def_npc_speed,
         step: Some(0.25),
@@ -215,8 +217,8 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "patrol_mode",
-        label: "Patrol Pattern",
-        tooltip: "AI movement loop used during Play-In-Editor.",
+        label: "Patrol pattern",
+        tooltip: "Movement behavior used during Play-In-Editor.",
         category: "Movement",
         default_value: def_npc_patrol,
         step: None,
@@ -225,8 +227,8 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "patrol_span_tiles",
-        label: "Patrol Span (tiles)",
-        tooltip: "Distance in tiles the NPC patrols from its origin.",
+        label: "Patrol span (tiles)",
+        tooltip: "Distance in tiles the character patrols from its origin.",
         category: "Movement",
         default_value: def_npc_span,
         step: Some(1.0),
@@ -238,8 +240,8 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "greeting",
-        label: "Greeting Text",
-        tooltip: "Dialogue bubble displayed when the player approaches in Play mode.",
+        label: "Greeting",
+        tooltip: "Dialogue line displayed when the player approaches in Play mode.",
         category: "Dialogue",
         default_value: def_npc_greeting,
         step: None,
@@ -255,13 +257,13 @@ fn def_player_speed() -> Value {
     json!(4.5)
 }
 fn def_player_tint() -> Value {
-    json!([0.22, 0.82, 0.72, 1.0])
+    json!([1.0, 1.0, 1.0, 1.0])
 }
 
 static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "spawn_tag",
-        label: "Spawn Tag",
+        label: "Spawn tag",
         tooltip: "Identifier matched when entering this scene from a portal.",
         category: "Spawn",
         default_value: def_spawn_tag,
@@ -271,8 +273,8 @@ static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "move_speed",
-        label: "Move Speed (tiles/s)",
-        tooltip: "Player movement speed during Play-In-Editor preview.",
+        label: "Move speed",
+        tooltip: "Player movement speed in tiles/s during Play-In-Editor preview.",
         category: "Movement",
         default_value: def_player_speed,
         step: Some(0.5),
@@ -284,8 +286,8 @@ static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "tint",
-        label: " Tunic Colour",
-        tooltip: "RGBA tint applied to the preview player sprite.",
+        label: "Sprite tint",
+        tooltip: "RGBA tint multiplier applied to the player sprite.",
         category: "Appearance",
         default_value: def_player_tint,
         step: None,
@@ -307,17 +309,24 @@ fn def_prop_caption() -> Value {
 static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "sprite_kind",
-        label: "Prop Visual",
+        label: "Prop visual",
         tooltip: "Built-in starter visual used in the viewport.",
         category: "Appearance",
         default_value: def_prop_kind,
         step: None,
         hidden: false,
-        kind: FieldKind::Enum(&["oak_tree", "signpost", "boulder", "waystone", "portal_pad"]),
+        kind: FieldKind::Enum(&[
+            "oak_tree",
+            "cottage",
+            "signpost",
+            "boulder",
+            "waystone",
+            "portal_pad",
+        ]),
     },
     FieldSpec {
         name: "solid",
-        label: "Blocks Movement",
+        label: "Blocks the player",
         tooltip: "Whether characters collide with this prop in Play mode.",
         category: "Collision",
         default_value: def_prop_solid,
@@ -327,7 +336,7 @@ static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "caption",
-        label: "Sign / Trigger Label",
+        label: "Sign / trigger text",
         tooltip: "Optional text shown when inspecting or stepping onto this object.",
         category: "Interaction",
         default_value: def_prop_caption,
@@ -341,7 +350,7 @@ static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
 pub fn sample_npc_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         stable_id: "sample.npc",
-        display_name: "NPC Character",
+        display_name: "Character",
         category: "Gameplay",
         fields: SAMPLE_NPC_FIELDS,
         default_json: || serde_json::to_value(SampleNpc::default()).unwrap_or_else(|_| json!({})),
@@ -447,8 +456,8 @@ pub fn register_studio_sample_pack(registry: &mut ComponentRegistry, prefabs: &m
     );
 
     prefabs.register(
-        PrefabDocument::new("npc.ranger", "Trail Ranger", "Characters")
-            .with_component("engine.name", json!({ "value": "Ranger Rowan" }))
+        PrefabDocument::new("npc.ranger", "Guide", "Characters")
+            .with_component("engine.name", json!({ "value": "Rowan" }))
             .with_component(
                 "engine.transform",
                 json!({ "xy": [0.0, 0.0], "z": 0.0, "rotation_deg": 0.0, "scale_xy": [1.0, 1.0] }),
@@ -457,17 +466,34 @@ pub fn register_studio_sample_pack(registry: &mut ComponentRegistry, prefabs: &m
                 "sample.npc",
                 json!({
                     "display_name": "Rowan",
-                    "walk_speed": 2.5,
-                    "patrol_mode": "ping_pong",
-                    "patrol_span_tiles": 3,
-                    "greeting": "Mind the tall grass north of the path!"
+                    "walk_speed": 2.0,
+                    "patrol_mode": "idle",
+                    "patrol_span_tiles": 2,
+                    "greeting": "Welcome to Meadowbrook! The old bridge is east of here, past the tall grass."
                 }),
             ),
     );
 
     prefabs.register(
-        PrefabDocument::new("prop.oak_tree", "Oak Tree", "Scenery")
-            .with_component("engine.name", json!({ "value": "Oak Tree" }))
+        PrefabDocument::new("prop.cottage", "Village Cottage", "Scenery")
+            .with_component("engine.name", json!({ "value": "Village Cottage" }))
+            .with_component(
+                "engine.transform",
+                json!({ "xy": [0.0, 0.0], "z": 1.0, "rotation_deg": 0.0, "scale_xy": [1.0, 1.0] }),
+            )
+            .with_component(
+                "sample.prop",
+                json!({
+                    "sprite_kind": "cottage",
+                    "solid": true,
+                    "caption": ""
+                }),
+            ),
+    );
+
+    prefabs.register(
+        PrefabDocument::new("prop.oak_tree", "Meadow Tree", "Scenery")
+            .with_component("engine.name", json!({ "value": "Meadow Tree" }))
             .with_component(
                 "engine.transform",
                 json!({ "xy": [0.0, 0.0], "z": 1.0, "rotation_deg": 0.0, "scale_xy": [1.0, 1.0] }),
@@ -501,7 +527,7 @@ pub fn register_studio_sample_pack(registry: &mut ComponentRegistry, prefabs: &m
 
     prefabs.register(
         PrefabDocument::new("trigger.portal", "Area Portal", "Triggers")
-            .with_component("engine.name", json!({ "value": "East Gate Portal" }))
+            .with_component("engine.name", json!({ "value": "East Gate" }))
             .with_component(
                 "engine.transform",
                 json!({ "xy": [0.0, 0.0], "z": 0.0, "rotation_deg": 0.0, "scale_xy": [1.0, 1.0] }),
@@ -517,69 +543,86 @@ pub fn register_studio_sample_pack(registry: &mut ComponentRegistry, prefabs: &m
     );
 }
 
-/// Builds the ready-to-play `"Meadowbrook Sample"` starter scene (`64 px` logical grid).
+/// Builds the ready-to-play `"Meadowbrook Sample"` starter scene (`32 px` logical grid, `20 × 12` tiles = `640 × 384 px`).
 pub fn build_meadowbrook_sample_scene(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> SceneDocument {
     use engine_scene::{EditorCommand, PlaceEntityCommand};
 
-    let mut doc = SceneDocument::new_template("Meadowbrook Sample", 64);
+    let mut doc = SceneDocument::new_template("Meadowbrook Sample", 32);
 
-    // 1. Paint lush meadow ground, sandy bank, and eastern stream (-7..=7, -4..=4).
+    // 1. Paint 20×12 meadow clearing (-10..=9, -6..=5) with winding dirt path from Rowan's cottage east.
     if let Some(ground) = doc.layer_mut("Ground") {
-        for y in -4..=4 {
-            for x in -7..=7 {
-                let tile = if x >= 6 {
-                    5 // Clear Water
-                } else if x == 5 {
-                    4 // Sandy Shore
-                } else if y == 0 || (x == 0 && (-2..=2).contains(&y)) {
-                    3 // Cobble Path
+        for y in -6..=5 {
+            for x in -10..=9 {
+                let on_cottage_walk = (-6..=-4).contains(&x) && (0..=4).contains(&y);
+                let on_south_road = (-6..=9).contains(&x) && (3..=4).contains(&y);
+                let tile = if on_cottage_walk || on_south_road {
+                    3 // Dirt Path
                 } else {
-                    1 // Lush Grass
+                    1 // Meadow Grass
                 };
                 ground.set_tile(IVec2::new(x, y), tile);
             }
         }
     }
 
-    // 2. Paint tall grass patch & wildflowers on Decor layer.
+    // 2. Paint rounded tall-grass patch in the northeast clearing + wildflower accents on Decor.
     if let Some(decor) = doc.layer_mut("Decor") {
-        for y in -3..=-2 {
-            for x in 1..=4 {
-                decor.set_tile(IVec2::new(x, y), 2); // Tall Grass
+        for y in -3..=1 {
+            for x in 1..=7 {
+                let corner = (x == 1 || x == 7) && (y == -3 || y == 1);
+                if !corner {
+                    decor.set_tile(IVec2::new(x, y), 2); // Tall Grass
+                }
             }
         }
-        decor.set_tile(IVec2::new(-3, -2), 6); // Wildflowers
-        decor.set_tile(IVec2::new(-2, 2), 6);
-        decor.set_tile(IVec2::new(2, 3), 6);
+        for pos in [
+            IVec2::new(-2, -1),
+            IVec2::new(-1, 1),
+            IVec2::new(-8, 2),
+            IVec2::new(0, -4),
+        ] {
+            decor.set_tile(pos, 6); // Wildflowers
+        }
     }
 
-    // 3. Mark stream tiles as solid on the Collision layer.
+    // 3. Mark cottage footprint on Collision so Play mode respects building walls.
     if let Some(col) = doc.layer_mut("Collision") {
-        for y in -4..=4 {
-            col.set_tile(IVec2::new(6, y), 8);
-            col.set_tile(IVec2::new(7, y), 8);
+        for y in -3..=-1 {
+            for x in -6..=-4 {
+                col.set_tile(IVec2::new(x, y), 8);
+            }
         }
     }
 
     // 4. Place starter entities using PlaceEntityCommand so every override is registry-validated.
-    let mut place_spawn = PlaceEntityCommand::from_prefab("player.spawn", [-256.0, 0.0]);
-    let _ = place_spawn.apply(&mut doc, registry, prefabs);
+    let mut place_cottage = PlaceEntityCommand::from_prefab("prop.cottage", [-160.0, -32.0]);
+    let _ = place_cottage.apply(&mut doc, registry, prefabs);
 
-    let mut place_ranger = PlaceEntityCommand::from_prefab("npc.ranger", [64.0, -64.0]);
+    let mut place_ranger = PlaceEntityCommand::from_prefab("npc.ranger", [-160.0, 32.0]);
     let _ = place_ranger.apply(&mut doc, registry, prefabs);
 
-    let mut place_sign = PlaceEntityCommand::from_prefab("prop.signpost", [-64.0, -64.0]);
+    let mut place_spawn = PlaceEntityCommand::from_prefab("player.spawn", [64.0, 96.0]);
+    let _ = place_spawn.apply(&mut doc, registry, prefabs);
+
+    let mut place_sign = PlaceEntityCommand::from_prefab("prop.signpost", [-96.0, 64.0]);
     let _ = place_sign.apply(&mut doc, registry, prefabs);
 
-    for pos in [[-320.0, -192.0], [-256.0, 192.0], [192.0, 192.0]] {
+    for pos in [
+        [-256.0, -96.0],
+        [-32.0, -128.0],
+        [224.0, -128.0],
+        [-224.0, 32.0],
+        [256.0, 64.0],
+        [-32.0, 160.0],
+    ] {
         let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
         let _ = tree.apply(&mut doc, registry, prefabs);
     }
 
-    let mut portal = PlaceEntityCommand::from_prefab("trigger.portal", [256.0, 0.0]);
+    let mut portal = PlaceEntityCommand::from_prefab("trigger.portal", [256.0, 96.0]);
     let _ = portal.apply(&mut doc, registry, prefabs);
 
     doc
