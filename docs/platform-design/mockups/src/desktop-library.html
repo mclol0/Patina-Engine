@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina desktop — Library</title>
+<!--ACTIVE library-->
+<!--HEAD-->
+<style>
+  .cont { display: grid; grid-template-columns: 560px 1fr; gap: 0; border-radius: 16px; overflow: hidden; border: 1px solid var(--border-default); background: var(--bg-panel); height: 252px; grid-template-rows: 252px; }
+  .cont .art { position: relative; }
+  .cont .art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cont .info { padding: 20px 24px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .cont .name { font: 750 30px/36px var(--font-ui); letter-spacing: -0.015em; }
+  .upd { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--copper-subtle); border: 1px solid color-mix(in srgb, var(--copper) 35%, transparent); }
+  .ltable { border-radius: 14px; border: 1px solid var(--border-default); background: var(--bg-panel); overflow: hidden; }
+  .lrow { display: grid; grid-template-columns: 112px 1.25fr 1.6fr 1fr 0.7fr 0.9fr 0.55fr 220px; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); font: 400 14px/20px var(--font-ui); color: var(--text-secondary); }
+  .lrow:last-child { border-bottom: 0; }
+  .lrow.head { padding: 10px 16px; font: 650 12px/16px var(--font-ui); letter-spacing: .04em; color: var(--text-tertiary); background: var(--bg-raised); }
+  .lrow .th { width: 112px; height: 63px; border-radius: 8px; overflow: hidden; }
+  .lrow .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .lrow .th img.pixel { image-rendering: pixelated; }
+  .lrow .nm { font: 650 15.5px/20px var(--font-ui); color: var(--text-primary); }
+  .lrow .sub { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); }
+  .lrow .acts { display: flex; gap: 6px; justify-content: flex-end; }
+  .lrow.hover { background: var(--bg-hover); }
+  .st { display: inline-flex; align-items: center; gap: 6px; }
+  .st .i { width: 16px; height: 16px; }
+  .reply { display: flex; gap: 10px; padding: 9px 10px; border-radius: 10px; }
+  .reply .ico { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: var(--accent-subtle); color: var(--accent-text); flex: none; }
+  .reply .t { font: 600 14px/19px var(--font-ui); }
+  .reply .d { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); }
+  .unread { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; display: grid; place-items: center; background: var(--copper); color: var(--text-on-copper); font: 700 11.5px/1 var(--font-ui); margin-left: auto; flex: none; }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app">
+<!--INCLUDE dtitle-->
+  <div class="workspace">
+<!--INCLUDE dnav-->
+    <div class="page">
+      <div class="page-inner" style="gap:18px">
+        <div class="row gap4" style="align-items:flex-end">
+          <div><div class="page-title">Library</div><div class="page-sub">14 games · 3 installed on this PC · 2 updates ready</div></div>
+          <div class="grow"></div>
+          <div class="seg lg"><span class="on">All</span><span>Installed</span><span>Updates <span class="tag" style="height:18px;padding:0 6px;margin-left:2px">2</span></span><span>Favourites</span></div>
+          <div class="input" style="width:260px;height:36px">{i:search 18}<span class="ph">Filter your library</span></div>
+          <span class="filter">{i:filter} Last played {i:chevron}</span>
+        </div>
+
+        <div class="cont">
+          <div class="art"><img src="assets/keepkin_willowstep.jpg" alt=""><span class="ov-chip" style="position:absolute;left:12px;top:12px;height:26px">{i:clock} Continue playing</span></div>
+          <div class="info">
+            <div class="row gap3"><div class="name">Keepkin</div><span class="tag rate">All ages</span><span class="t-small c3">by Willowstep Collective</span></div>
+            <div class="row gap4 t-small c2" style="font-size:14px">
+              <span class="st">{i:clock} Last played 2 hours ago</span><span class="st">{i:clock} 14 h total</span><span class="st c-ok">{i:check} Plays offline</span>
+              <span class="st">{i:monitor} Installed 0.4.1 · 48 MB</span></div>
+            <div class="upd">{i:download}<div class="grow"><div class="t-label c1">Update to 0.4.2 is ready</div><div class="t-small c3">Catch rate shown before you throw · second line for Nana Wren · 12 MB</div></div><span class="btn sm">Update</span></div>
+            <div class="row gap3" style="margin-top:auto">
+              <span class="btn play lg">{i:play 18} Play</span>
+              <div class="row gap2"><div class="avstack"><img src="assets/avatar_ashpaw.png" alt=""></div><span class="t-small"><b class="cC">ashpaw</b> <span class="c3">is playing in Willowstep ·</span> <span class="link">Join</span></span></div>
+              <span class="grow"></span><span class="icon-btn">{i:more}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ltable">
+          <div class="lrow head"><span></span><span>GAME</span><span>ON THIS PC</span><span>LAST PLAYED</span><span>SIZE</span><span>FRIENDS</span><span>OFFLINE</span><span></span></div>
+          <div class="lrow hover">
+            <div class="th"><img class="pixel" src="assets/cover_lantern-deep.png" alt=""></div>
+            <div><div class="nm">Lantern Deep</div><div class="sub">quillbyte · 10+</div></div>
+            <div class="st c-warn">{i:download} Update ready · 0.9.0 → 0.9.1</div>
+            <div>Yesterday</div><div class="mono t-small">212 MB</div>
+            <div class="row gap2"><div class="avstack"><img src="assets/avatar_lumenkit.png" alt=""></div><span class="t-small cC">lumenkit</span></div>
+            <div class="c-ok">{i:check 18}</div>
+            <div class="acts"><span class="btn sm">Update</span><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+          <div class="lrow">
+            <div class="th"><img class="pixel" src="assets/cover_frostline-couriers.png" alt=""></div>
+            <div><div class="nm">Frostline Couriers</div><div class="sub">bramblejack · All ages</div></div>
+            <div class="st c-ok">{i:check} Installed 1.2.0 · up to date</div>
+            <div>3 days ago</div><div class="mono t-small">96 MB</div>
+            <div class="t-small c3">—</div>
+            <div class="c3">—</div>
+            <div class="acts"><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+          <div class="lrow">
+            <div class="th"><img class="pixel" src="assets/cover_night-market.png" alt=""></div>
+            <div><div class="nm">Night Market</div><div class="sub">petalforge · 13+</div></div>
+            <div class="st">{i:browser} Played in the browser · not installed</div>
+            <div>Last week</div><div class="mono t-small c3">—</div>
+            <div class="row gap2"><div class="avstack"><img src="assets/avatar_tinkerwren.png" alt=""><img src="assets/avatar_quillbyte.png" alt=""></div><span class="t-small c3">2 friends play</span></div>
+            <div class="c3">—</div>
+            <div class="acts"><span class="btn sm">{i:download 16} Install</span><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+          <div class="lrow">
+            <div class="th"><img class="pixel" src="assets/cover_glasshouse.png" alt=""></div>
+            <div><div class="nm">Glasshouse</div><div class="sub">dewdrop_dev · All ages</div></div>
+            <div class="st c-ok">{i:check} Installed 0.2.0 · up to date</div>
+            <div>2 weeks ago</div><div class="mono t-small">64 MB</div>
+            <div class="t-small c3">—</div>
+            <div class="t-small c3">Needs a connection</div>
+            <div class="acts"><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+          <div class="lrow">
+            <div class="th"><img class="pixel" src="assets/cover_tidebound.png" alt=""></div>
+            <div><div class="nm">Tidebound</div><div class="sub">orbit_owl · 10+</div></div>
+            <div class="st">{i:browser} Played in the browser · not installed</div>
+            <div>Last month</div><div class="mono t-small c3">—</div>
+            <div class="t-small c3">—</div>
+            <div class="c3">—</div>
+            <div class="acts"><span class="btn sm">{i:download 16} Install</span><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+          <div class="lrow">
+            <div class="th"><img class="pixel" src="assets/cover_paper-skies.png" alt=""></div>
+            <div><div class="nm">Paper Skies</div><div class="sub">nimbus_tea · All ages</div></div>
+            <div class="st">{i:lock} Private · invited by nimbus_tea</div>
+            <div>Never</div><div class="mono t-small c3">—</div>
+            <div class="t-small c3">—</div>
+            <div class="c3">—</div>
+            <div class="acts"><span class="btn sm play">{i:play 16} Play</span><span class="icon-btn sm">{i:more 18}</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rail">
+      <div class="rail-head">{i:users} Friends <span class="chip ok" style="height:22px;font-size:12px">4 online</span><span class="grow"></span>
+        <span class="filter" style="height:30px;font-size:13px"><span class="pres online" style="width:8px;height:8px;border-width:2px;border-color:var(--bg-raised)"></span>Online {i:chevron}</span></div>
+      <div class="rail-sec">
+        <div class="friend hover"><div class="av-wrap">{av:ashpaw}<span class="pres ingame"></span></div>
+          <div class="grow"><div class="who">ashpaw</div><div class="what game">Playing Keepkin</div></div><span class="btn sm primary">Join</span></div>
+        <div class="friend"><div class="av-wrap">{av:lumenkit}<span class="pres ingame"></span></div>
+          <div class="grow"><div class="who">lumenkit</div><div class="what game">Playing Lantern Deep</div></div><span class="btn sm ghost">Invite me</span></div>
+        <div class="friend"><div class="av-wrap">{av:quillbyte}<span class="pres online"></span></div>
+          <div class="grow"><div class="who">quillbyte</div><div class="what">Online · in Patina Studio</div></div><span class="icon-btn sm">{i:chat 18}</span></div>
+        <div class="friend"><div class="av-wrap">{av:petalforge}<span class="pres away"></span></div>
+          <div class="grow"><div class="who">petalforge</div><div class="what">Away · 12 min</div></div><span class="icon-btn sm">{i:chat 18}</span></div>
+      </div>
+      <div class="hsep" style="margin:4px 0"></div>
+      <div class="rail-sec">
+        <div class="lab">{i:forum 14} FORUM REPLIES FOR YOU</div>
+        <div class="reply"><span class="ico">{i:forum 16}</span><div class="grow" style="min-width:0"><div class="t ellipsis">Best team for the creek?</div><div class="d">Keepkin · 2 new replies</div></div><span class="unread">2</span></div>
+        <div class="reply"><span class="ico">{i:forum 16}</span><div class="grow" style="min-width:0"><div class="t ellipsis">Lamp puzzle 4, stuck</div><div class="d">Lantern Deep · 1 new reply</div></div><span class="unread">1</span></div>
+        <div class="lab" style="margin-top:10px">{i:book 14} GUIDES FOR YOUR GAMES</div>
+        <div class="reply"><span class="ico" style="background:var(--bg-raised);color:var(--text-secondary)">{i:book 16}</span><div class="grow"><div class="t">Catch your first Keepkin</div><div class="d">Updated for 0.4.2 · by fernhollow</div></div></div>
+        <div class="reply"><span class="ico" style="background:var(--bg-raised);color:var(--text-secondary)">{i:book 16}</span><div class="grow"><div class="t">Delivery routes, fastest first</div><div class="d">Frostline Couriers · by orbit_owl</div></div></div>
+      </div>
+      <div class="grow"></div>
+      <div style="padding:14px 18px;border-top:1px solid var(--border-subtle)" class="footer-safety">{i:shield} Your game is hidden from friends while you appear Away. <span class="link">Presence</span></div>
+    </div>
+  </div>
+  <div class="statusbar">
+    <span class="sb">{i:download} <span class="strong">Downloads:</span> Keepkin 0.4.2 queued · Lantern Deep 0.9.1 queued</span>
+    <div class="grow"></div>
+    <span class="sb">Games on this PC: 1.2 GB</span>
+    <span class="sb">Patina 0.1.0 · Windows x64</span>
+  </div>
+</div>
+</body>
+</html>

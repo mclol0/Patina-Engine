@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina — Discover</title>
+<!--ACTIVE discover-->
+<!--HEAD-->
+<style>
+  .hero-row { display: grid; grid-template-columns: 1fr 380px; gap: 18px; height: 300px; }
+  .side-stack { display: grid; grid-template-rows: 1fr 1fr; gap: 14px; }
+  .jam { padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 8px; color: #ECEFEF; }
+  .jam .bgimg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; opacity: .55; }
+  .jam .shade2 { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(10,12,13,.9), rgba(10,12,13,.35)); }
+  .jam > *:not(.bgimg):not(.shade2) { position: relative; }
+  .jam .k { font: 700 12px/16px var(--font-ui); letter-spacing: .08em; color: #9BEBD8; display: flex; gap: 6px; align-items: center; }
+  .jam .h { font: 700 21px/26px var(--font-ui); }
+  .jam .s { font: 400 13.5px/19px var(--font-ui); color: #C9D1D3; }
+  .guide-card { padding: 14px 18px; display: flex; flex-direction: column; gap: 6px; }
+  .guide-card .k { font: 700 12px/16px var(--font-ui); letter-spacing: .08em; color: var(--accent-text); display: flex; gap: 6px; align-items: center; }
+  .guide-card .h { font: 650 18px/24px var(--font-ui); }
+  .guide-card code { font: 400 13px/18px var(--font-code); padding: 6px 10px; border-radius: 8px; background: var(--bg-sunken); border: 1px solid var(--border-default); display: block; }
+  .guide-card code .k2 { color: var(--syntax-keyword); } .guide-card code .s2 { color: var(--syntax-string); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app">
+<!--INCLUDE webbar-->
+  <div class="workspace">
+    <div class="page">
+      <div class="page-inner">
+        <div class="row gap4" style="align-items:flex-end">
+          <div><div class="page-title">Discover</div><div class="page-sub">Small worlds made by people like you. Play in your browser or on desktop.</div></div>
+          <div class="grow"></div>
+          <div class="toolbar-row">
+            <span class="filter on">{i:shield} All ages {i:chevron}</span>
+            <span class="filter">Genre {i:chevron}</span>
+            <span class="filter">{i:users} Players: <b>Any</b> {i:chevron}</span>
+            <span class="filter">{i:browser} Plays in browser</span>
+            <span class="filter">{i:filter} Sort: <b>Trending</b> {i:chevron}</span>
+          </div>
+        </div>
+
+        <div class="hero-row">
+          <div class="hero">
+            <img class="bg" src="assets/keepkin_willowstep.jpg" alt="">
+            <div class="shade"></div>
+            <div class="content">
+              <div class="eyebrow">{i:sparkle 16} FEATURED · MADE IN PATINA</div>
+              <h2>Keepkin</h2>
+              <p>Befriend the little creatures of Willowstep, settle their squabbles in gentle turn-based battles, and find out why the Great Willow is waking.</p>
+              <div class="row gap3" style="margin-top:4px">
+                <span class="btn play lg">{i:play 18} Play</span>
+                <span class="btn lg" style="background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.18);color:#fff">View game</span>
+                <span class="ov-chip" style="height:28px"><span class="live-dot"></span>1,284 playing</span>
+              </div>
+            </div>
+            <div class="dots"><span class="on"></span><span></span><span></span><span></span></div>
+          </div>
+          <div class="side-stack">
+            <div class="side-card jam">
+              <img class="bgimg" src="assets/cover_starfold-station.png" alt=""><div class="shade2"></div>
+              <div class="k">{i:trophy 16} GAME JAM #3 · 9 DAYS LEFT</div>
+              <div class="h">Theme: “Small worlds”</div>
+              <div class="s">212 entries so far. Make something tiny in Patina Studio, then publish it unlisted to enter.</div>
+            </div>
+            <div class="side-card guide-card">
+              <div class="k">{i:book 16} GUIDE · 5 MIN · PATINA SCRIPT 1</div>
+              <div class="h">Make a character talk</div>
+              <code><span class="k2">on</span> interact(player)<br>&nbsp;&nbsp;<span class="k2">say</span> <span class="s2">"Hello!"</span> <span class="k2">to</span> player<br><span class="k2">end</span></code>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="shelf-head"><span class="t">{i:sparkle} Trending</span><span class="s">Most played this week</span>
+            <span class="more"><span class="link t-small" style="margin-right:8px">See all</span><span class="arrow">{i:arrow-left 18}</span><span class="arrow">{i:chevron-right 18}</span></span></div>
+          <div class="cards" style="grid-template-columns:repeat(6,1fr)">
+            <div class="gcard hover">
+              <div class="cover"><img src="assets/keepkin_battle.jpg" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span><span class="ov-chip">{i:monitor} Desktop</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>1,284</span></div></div>
+              <div class="body"><div class="name">Keepkin</div><div class="by">{av:willowstep sm} <b>Willowstep Collective</b></div>
+                <div class="tags"><span class="tag rate">All ages</span><span class="tag">Creatures</span><span class="tag">Co-op</span></div></div>
+            </div>
+            <div class="gcard">
+              <div class="cover"><img class="pixel" src="assets/cover_lantern-deep.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>642</span></div></div>
+              <div class="body"><div class="name">Lantern Deep</div><div class="by">{av:quillbyte sm} <b>quillbyte</b></div>
+                <div class="tags"><span class="tag rate">10+</span><span class="tag">Exploration</span><span class="tag">Puzzle</span></div></div>
+            </div>
+            <div class="gcard">
+              <div class="cover"><img class="pixel" src="assets/cover_night-market.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span><span class="ov-chip">{i:monitor} Desktop</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>511</span></div></div>
+              <div class="body"><div class="name">Night Market</div><div class="by">{av:petalforge sm} <b>petalforge</b></div>
+                <div class="tags"><span class="tag rate">13+</span><span class="tag">Social</span><span class="tag">Trading</span></div></div>
+            </div>
+            <div class="gcard">
+              <div class="cover"><img class="pixel" src="assets/cover_frostline-couriers.png" alt=""><div class="badges"><span class="ov-chip">{i:monitor} Desktop</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>377</span></div></div>
+              <div class="body"><div class="name">Frostline Couriers</div><div class="by">{av:bramblejack sm} <b>bramblejack</b></div>
+                <div class="tags"><span class="tag rate">All ages</span><span class="tag">Co-op</span><span class="tag">Delivery</span></div></div>
+            </div>
+            <div class="gcard">
+              <div class="cover"><img class="pixel" src="assets/cover_tidebound.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>290</span></div></div>
+              <div class="body"><div class="name">Tidebound</div><div class="by">{av:orbit_owl sm} <b>orbit_owl</b></div>
+                <div class="tags"><span class="tag rate">10+</span><span class="tag">Sailing</span><span class="tag">Strategy</span></div></div>
+            </div>
+            <div class="gcard">
+              <div class="cover"><img class="pixel" src="assets/cover_mossy-keep.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span><span class="ov-chip">{i:monitor} Desktop</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>188</span></div></div>
+              <div class="body"><div class="name">Mossy Keep</div><div class="by">{av:fernhollow sm} <b>fernhollow</b></div>
+                <div class="tags"><span class="tag rate">All ages</span><span class="tag">Adventure</span></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="two">
+          <div>
+            <div class="shelf-head"><span class="t">{i:clock} New</span><span class="s">Published this week</span><span class="more"><span class="link t-small">See all</span></span></div>
+            <div class="cards" style="grid-template-columns:repeat(3,1fr)">
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_paper-skies.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>64</span></div></div>
+                <div class="body"><div class="name">Paper Skies</div><div class="by">{av:nimbus_tea sm} <b>nimbus_tea</b></div>
+                  <div class="tags"><span class="tag rate">All ages</span><span class="tag">Relaxing</span></div></div>
+              </div>
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_glasshouse.png" alt=""><div class="badges"><span class="ov-chip">{i:browser} Web</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>41</span></div></div>
+                <div class="body"><div class="name">Glasshouse</div><div class="by">{av:dewdrop_dev sm} <b>dewdrop_dev</b></div>
+                  <div class="tags"><span class="tag rate">All ages</span><span class="tag">Cozy</span></div></div>
+              </div>
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_dune-signal.png" alt=""><div class="badges"><span class="ov-chip">{i:monitor} Desktop</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>23</span></div></div>
+                <div class="body"><div class="name">Dune Signal</div><div class="by">{av:corvel sm} <b>corvel</b></div>
+                  <div class="tags"><span class="tag rate">10+</span><span class="tag">Mystery</span></div></div>
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="shelf-head"><span class="t">{i:brush} Made in Patina</span><span class="s">First games by new creators, started from a Studio template</span><span class="more"><span class="link t-small">See all</span></span></div>
+            <div class="cards" style="grid-template-columns:repeat(3,1fr)">
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_orchard-rush.png" alt=""><div class="badges"><span class="ov-chip">{i:sparkle} First game</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>37</span></div></div>
+                <div class="body"><div class="name">Orchard Rush</div><div class="by">{av:tinkerwren sm} <b>tinkerwren</b></div>
+                  <div class="tags"><span class="tag rate">All ages</span><span class="tag">Top-down adventure</span></div></div>
+              </div>
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_starfold-station.png" alt=""><div class="badges"><span class="ov-chip">{i:sparkle} First game</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>19</span></div></div>
+                <div class="body"><div class="name">Starfold Station</div><div class="by">{av:starling88 sm} <b>starling88</b></div>
+                  <div class="tags"><span class="tag rate">All ages</span><span class="tag">Empty map</span></div></div>
+              </div>
+              <div class="gcard">
+                <div class="cover"><img class="pixel" src="assets/cover_hollow-bells.png" alt=""><div class="badges"><span class="ov-chip">{i:sparkle} First game</span></div><div class="live"><span class="ov-chip"><span class="live-dot"></span>12</span></div></div>
+                <div class="body"><div class="name">Hollow Bells</div><div class="by">{av:pixelwhit sm} <b>pixelwhit</b></div>
+                  <div class="tags"><span class="tag rate">10+</span><span class="tag">Creature battle</span></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- friends and presence -->
+    <div class="rail">
+      <div class="rail-head">{i:users} Friends <span class="chip ok" style="height:22px;font-size:12px">4 online</span><span class="grow"></span><span class="icon-btn sm">{i:plus 18}</span></div>
+      <div class="rail-sec" style="padding-top:10px">
+        <div class="filter" style="width:100%;justify-content:flex-start"><span class="pres online" style="border-color:var(--bg-raised)"></span> You appear <b>Online</b><span class="grow"></span>{i:chevron}</div>
+      </div>
+      <div class="rail-sec">
+        <div class="lab">PLAYING NOW</div>
+        <div class="friend hover"><div class="av-wrap">{av:ashpaw}<span class="pres ingame"></span></div>
+          <div class="grow"><div class="who">ashpaw</div><div class="what game">Playing Keepkin · Willowstep</div></div>
+          <span class="btn primary sm">Join</span></div>
+        <div class="friend"><div class="av-wrap">{av:lumenkit}<span class="pres ingame"></span></div>
+          <div class="grow"><div class="who">lumenkit</div><div class="what game">Playing Lantern Deep · private session</div></div>
+          <span class="btn sm ghost">Ask to join</span></div>
+        <div class="lab" style="margin-top:12px">ONLINE</div>
+        <div class="friend"><div class="av-wrap">{av:quillbyte}<span class="pres online"></span></div>
+          <div class="grow"><div class="who">quillbyte</div><div class="what">In Patina Studio</div></div><span class="icon-btn sm">{i:chat 18}</span></div>
+        <div class="friend"><div class="av-wrap">{av:tinkerwren}<span class="pres online"></span></div>
+          <div class="grow"><div class="who">tinkerwren</div><div class="what">Browsing Discover</div></div><span class="icon-btn sm">{i:chat 18}</span></div>
+        <div class="friend"><div class="av-wrap">{av:petalforge}<span class="pres away"></span></div>
+          <div class="grow"><div class="who">petalforge</div><div class="what">Away · 12 min</div></div><span class="icon-btn sm">{i:chat 18}</span></div>
+        <div class="friend" style="color:var(--text-tertiary)">{i:chevron-right 18}<span class="t-small">Offline · 9</span></div>
+      </div>
+      <div class="hsep" style="margin:6px 0"></div>
+      <div class="rail-sec">
+        <div class="lab">FRIEND REQUESTS · 1</div>
+        <div class="friend"><div class="av-wrap">{av:sootmoth}</div>
+          <div class="grow"><div class="who">sootmoth</div><div class="what">2 mutual friends</div></div>
+          <span class="btn sm primary">Accept</span><span class="icon-btn sm">{i:more 18}</span></div>
+        <div class="lab" style="margin-top:12px">GAME ROOMS</div>
+        <div class="friend"><span class="icon-btn" style="background:var(--copper-subtle);color:var(--copper-text)">{i:chat 18}</span>
+          <div class="grow"><div class="who">Keepkin room</div><div class="what">34 chatting · moderated</div></div>{i:chevron-right 18}</div>
+      </div>
+      <div class="grow"></div>
+      <div style="padding:14px 18px;border-top:1px solid var(--border-subtle)" class="footer-safety">{i:shield} Only friends can message you. <span class="link">Safety settings</span></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

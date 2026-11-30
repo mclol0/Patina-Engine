@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina — Keepkin</title>
+<!--ACTIVE discover-->
+<!--HEAD-->
+<style>
+  .detail { display: grid; grid-template-columns: 1fr 600px; gap: 32px; padding: 18px 32px 0; min-height: 0; flex: 1 1 auto; overflow: hidden; }
+  .shot-main { position: relative; border-radius: 14px; overflow: hidden; border: 1px solid var(--border-default); height: 620px; background: #0b0d0e; }
+  .shot-main img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 100%; display: block; }
+  .shot-main .nav-btn { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center;
+    background: rgba(12,15,16,.72); color: #fff; backdrop-filter: blur(6px); }
+  .shot-main .count { position: absolute; right: 14px; bottom: 14px; }
+  .thumbs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-top: 12px; }
+  .thumbs div { height: 96px; border-radius: 9px; overflow: hidden; border: 1px solid var(--border-default); opacity: .75; }
+  .thumbs div.on { opacity: 1; box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent); }
+  .thumbs img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tabs2 { display: flex; gap: 4px; border-bottom: 1px solid var(--border-default); margin-top: 18px; }
+  .tabs2 span { padding: 10px 14px; font: 600 15px/20px var(--font-ui); color: var(--text-secondary); position: relative; display: flex; gap: 8px; align-items: center; }
+  .tabs2 span.on { color: var(--text-primary); }
+  .tabs2 span.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
+  .tabs2 .n { font-weight: 500; color: var(--text-tertiary); }
+  .about { display: grid; grid-template-columns: 1fr 340px; gap: 28px; padding-top: 14px; }
+  .about p { font: 400 15.5px/24px var(--font-ui); color: var(--text-secondary); }
+  .info-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .g-title { font: 750 40px/46px var(--font-ui); letter-spacing: -0.02em; }
+  .by-line { display: flex; align-items: center; gap: 8px; font: 500 15px/20px var(--font-ui); color: var(--text-secondary); }
+  .by-line b { color: var(--text-primary); }
+  .rating-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font: 500 14px/20px var(--font-ui); color: var(--text-secondary); }
+  .ways { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .way { border-radius: 12px; padding: 12px 14px; background: var(--bg-panel); border: 1px solid var(--border-default); display: flex; gap: 12px; align-items: flex-start; }
+  .way .i { color: var(--text-tertiary); margin-top: 2px; }
+  .way .t { font: 650 15px/20px var(--font-ui); }
+  .way .d { font: 400 13px/18px var(--font-ui); color: var(--text-tertiary); margin-top: 2px; }
+  .way.on { background: var(--bg-selected); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .way.on .i { color: var(--accent-text); }
+  .radio { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--border-control); flex: none; margin-top: 1px; margin-left: auto; }
+  .radio.on { border-color: var(--accent); box-shadow: inset 0 0 0 3px var(--bg-selected), inset 0 0 0 9px var(--accent); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .rel { padding: 12px 16px 14px; }
+  .rel ul { list-style: none; display: flex; flex-direction: column; gap: 5px; margin-top: 8px; font: 400 13.5px/19px var(--font-ui); color: var(--text-secondary); }
+  .rel li { display: flex; gap: 8px; }
+  .rel li::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-top: 7px; flex: none; }
+  .comm { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg-panel); border: 1px solid var(--border-default); }
+  .comm .ico { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-subtle); color: var(--accent-text); flex: none; }
+  .comm .ico.c { background: var(--copper-subtle); color: var(--copper-text); }
+  .comm .t { font: 600 14.5px/19px var(--font-ui); }
+  .comm .d { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); }
+  .lib-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: 7px; background: var(--bg-sunken); border: 1px solid var(--border-default); font: 500 12.5px/16px var(--font-code); color: var(--text-primary); }
+  .lib-pill .i { width: 14px; height: 14px; color: var(--text-tertiary); }
+  /* launching overlay */
+  .scrim { position: absolute; inset: 64px 0 0 0; background: rgba(6,8,9,.72); backdrop-filter: blur(3px); z-index: 60; display: grid; place-items: center; }
+  .launch { width: 740px; border-radius: 18px; overflow: hidden; background: var(--bg-overlay); border: 1px solid var(--border-default); box-shadow: var(--shadow-e3); }
+  .launch .art { height: 170px; position: relative; overflow: hidden; }
+  .launch .art img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 40%; display: block; }
+  .launch .art .shade { position: absolute; inset: 0; background: linear-gradient(0deg, rgba(14,17,18,.95), rgba(14,17,18,.1) 70%); }
+  .launch .art .ttl { position: absolute; left: 24px; bottom: 16px; color: #fff; }
+  .launch .art .ttl .a { font: 700 26px/32px var(--font-ui); }
+  .launch .art .ttl .b { font: 400 14px/20px var(--font-ui); color: #C9D1D3; }
+  .launch .body2 { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; }
+  .launch .foot { padding: 14px 24px; display: flex; align-items: center; gap: 12px; border-top: 1px solid var(--border-subtle); background: color-mix(in srgb, var(--bg-sunken) 45%, var(--bg-overlay)); }
+  .region { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-control); background: var(--bg-sunken); }
+  .bars { display: inline-flex; gap: 2px; align-items: flex-end; height: 14px; }
+  .bars span { width: 4px; border-radius: 1px; background: var(--success); }
+  .joinbox { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: var(--copper-subtle); border: 1px solid color-mix(in srgb, var(--copper) 35%, transparent); }
+  .toggle { width: 38px; height: 22px; border-radius: 11px; background: var(--accent); position: relative; flex: none; }
+  .toggle::after { content: ""; position: absolute; right: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--text-on-accent); }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app" style="position:relative">
+<!--INCLUDE webbar-->
+  <div class="detail">
+    <div style="min-width:0">
+      <div class="crumb">{i:compass} Discover <span>›</span> Creatures <span>›</span> <span class="c2">Keepkin</span></div>
+      <div class="shot-main" style="margin-top:12px">
+        <img src="assets/keepkin_willowstep.jpg" alt="Keepkin: Willowstep village">
+        <span class="nav-btn" style="left:14px">{i:arrow-left}</span>
+        <span class="nav-btn" style="right:14px">{i:chevron-right}</span>
+        <span class="count ov-chip" style="height:28px">{i:image} 1 / 5 · Willowstep</span>
+      </div>
+      <div class="thumbs">
+        <div class="on"><img src="assets/keepkin_willowstep.jpg" alt=""></div>
+        <div><img src="assets/keepkin_battle.jpg" alt=""></div>
+        <div><img src="assets/keepkin_meadow.jpg" alt=""></div>
+        <div><img src="assets/keepkin_battle_classic.jpg" alt=""></div>
+        <div><img src="assets/keepkin_meadow_large.jpg" alt=""></div>
+      </div>
+      <div class="tabs2"><span class="on">About</span><span>Releases <span class="n">7</span></span><span>Guides <span class="n">18</span></span><span>Forum <span class="n">342</span></span><span>Ratings <span class="n">2,314</span></span></div>
+      <div class="about">
+        <p>Keepkin is a cosy creature-keeping adventure. Befriend the little Keepkin of Willowstep, settle their squabbles in gentle turn-based battles, and help Nana Wren find out why the Great Willow is waking. Play alone, or open your village to two friends.</p>
+        <div class="col gap2">
+          <div class="row gap2" style="flex-wrap:wrap"><span class="tag">Creature collecting</span><span class="tag">Turn-based</span><span class="tag">Co-op · 1–3</span><span class="tag">Pixel art</span><span class="tag">Cosy</span></div>
+          <div class="footer-safety">{i:shield} All ages · mild cartoon battles · moderated game room</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="info-col">
+      <div>
+        <div class="row gap3"><div class="g-title">Keepkin</div><span class="pill-vis public" style="margin-top:6px">{i:globe} Public</span></div>
+        <div class="by-line" style="margin-top:6px">{av:willowstep sm} by <b>Willowstep Collective</b> {i:success 16}</div>
+      </div>
+      <div class="rating-row">
+        <span class="stars">{i:star}{i:star}{i:star}{i:star}<svg class="i half" aria-hidden="true"><use href="#i-star"/></svg></span>
+        <b class="c1">4.8</b> · 2,314 ratings <span class="tag rate">All ages</span>
+        <span class="ov-chip" style="height:26px;background:var(--bg-raised);color:var(--text-primary)"><span class="live-dot"></span>1,284 playing</span>
+      </div>
+<!--IF launching-->
+      <div class="btn play xl pressed" style="width:100%;filter:saturate(.8)">{i:play} Starting…</div>
+<!--ELSE-->
+      <div class="btn play xl" style="width:100%">{i:play} Play <kbd style="font-size:12px">Enter</kbd></div>
+<!--ENDIF-->
+      <div class="ways">
+        <div class="way on">{i:browser}<div><div class="t">Play in browser</div><div class="d">Edge, Chrome or Firefox · nothing to install</div></div><span class="radio on"></span></div>
+        <div class="way">{i:monitor}<div><div class="t">Play on desktop</div><div class="d">Windows · installed 0.4.1, update ready</div></div><span class="radio"></span></div>
+      </div>
+      <div class="t-small c3" style="margin-top:-6px">{i:info 14} macOS and Linux builds are not available yet. Play in the browser instead.</div>
+      <div class="row gap2">
+        <span class="btn">{i:heart 18} Favourite</span><span class="btn">{i:share 18} Share</span><span class="btn">{i:plus 18} Follow</span>
+        <span class="grow"></span><span class="report">{i:flag} Report</span>
+      </div>
+      <div class="grid2">
+        <div class="box rel">
+          <div class="row gap2"><b class="t-label">Release 0.4.2</b><span class="t-small c3">· 2 days ago</span><span class="grow"></span><span class="link t-small">All releases</span></div>
+          <ul><li>Catch rate shown before you throw</li><li>Nana Wren's greeting has a second line</li><li>Fixed the creek bridge collision</li></ul>
+        </div>
+        <div class="box rel">
+          <div class="row gap2"><b class="t-label">Built with</b><span class="grow"></span><span class="t-small c3">pinned</span></div>
+          <div class="col gap1" style="margin-top:10px;align-items:flex-start">
+            <span class="lib-pill">{i:prefab} dialogue-kit 1.2.0</span>
+            <span class="lib-pill">{i:prefab} creature-battles 0.3.1</span>
+          </div>
+        </div>
+      </div>
+      <div class="box" style="padding:14px 16px;display:flex;align-items:center;gap:14px">
+        {av:willowstep lg}
+        <div class="grow"><div class="t-label c1" style="font-size:15px">Willowstep Collective</div><div class="t-small c3">3 games · 4.1k followers · creating since 2026</div></div>
+        <span class="btn sm">Follow</span><span class="icon-btn sm">{i:more 18}</span>
+      </div>
+      <div class="grid2">
+        <div class="comm"><span class="ico">{i:forum 18}</span><div><div class="t">Forum</div><div class="d">342 threads · 12 new</div></div></div>
+        <div class="comm"><span class="ico">{i:book 18}</span><div><div class="t">Guides</div><div class="d">18 · Catch your first Keepkin</div></div></div>
+        <div class="comm"><span class="ico c">{i:chat 18}</span><div><div class="t">Game room</div><div class="d">34 chatting · moderated</div></div></div>
+        <div class="comm"><span class="ico">{i:users 18}</span><div class="grow"><div class="t">Friends here</div><div class="d">ashpaw is playing now</div></div><div class="avstack"><img src="assets/avatar_ashpaw.png" alt=""><img src="assets/avatar_lumenkit.png" alt=""></div></div>
+      </div>
+      <div class="box" style="padding:14px 16px;display:grid;grid-template-columns:120px 1fr;gap:6px 16px;align-items:center">
+        <div style="grid-row:span 5"><div style="font:750 40px/44px var(--font-ui)">4.8</div><span class="stars">{i:star}{i:star}{i:star}{i:star}<svg class="i half" aria-hidden="true"><use href="#i-star"/></svg></span><div class="t-small c3" style="margin-top:4px">2,314 ratings from players with 30+ min</div></div>
+        <div class="row gap2 t-small c3"><span style="width:14px">5</span><div class="progress grow"><span style="width:82%;background:var(--warning)"></span></div><span class="mono" style="width:34px">82%</span></div>
+        <div class="row gap2 t-small c3"><span style="width:14px">4</span><div class="progress grow"><span style="width:12%;background:var(--warning)"></span></div><span class="mono" style="width:34px">12%</span></div>
+        <div class="row gap2 t-small c3"><span style="width:14px">3</span><div class="progress grow"><span style="width:4%;background:var(--warning)"></span></div><span class="mono" style="width:34px">4%</span></div>
+        <div class="row gap2 t-small c3"><span style="width:14px">2</span><div class="progress grow"><span style="width:1%;background:var(--warning)"></span></div><span class="mono" style="width:34px">1%</span></div>
+        <div class="row gap2 t-small c3"><span style="width:14px">1</span><div class="progress grow"><span style="width:1%;background:var(--warning)"></span></div><span class="mono" style="width:34px">1%</span></div>
+      </div>
+    </div>
+  </div>
+
+<!--IF launching-->
+  <div class="scrim">
+    <div class="launch">
+      <div class="art"><div style="position:absolute;inset:0;background:url(assets/keepkin_willowstep.jpg) -300px -400px / 1480px 832px"></div><div class="shade"></div>
+        <div class="ttl"><div class="a">Starting Keepkin</div><div class="b">Release 0.4.2 · in your browser · build 7f3a91c</div></div></div>
+      <div class="body2">
+        <div class="step"><span class="mk done">{i:check}</span><div class="grow"><div class="t">Release checked</div><div class="d">Signed build for this browser, verified</div></div></div>
+        <div class="step"><span class="mk now">2</span><div class="grow"><div class="row"><div class="t">Downloading the game</div><span class="grow"></span><span class="t-small c2 mono">31 / 48 MB · about 6 s</span></div>
+          <div class="progress copper" style="margin-top:8px"><span style="width:64%"></span></div></div></div>
+        <div class="step"><span class="mk">3</span><div class="grow"><div class="t" style="color:var(--text-secondary)">Joining a session</div><div class="d">Next: Willowstep, with your friend</div></div></div>
+        <div class="row gap3">
+          <div class="region grow">{i:server}<div class="grow"><div class="t-label c1">Server region</div><div class="t-small c3">Europe West · chosen for you</div></div>
+            <span class="bars"><span style="height:6px"></span><span style="height:10px"></span><span style="height:14px"></span></span><span class="mono t-small c2">38 ms</span>{i:chevron 16}</div>
+        </div>
+        <div class="joinbox">
+          <div class="avstack"><img src="assets/avatar_ashpaw.png" alt=""></div>
+          <div class="grow"><div class="t-label c1">ashpaw is in Willowstep</div><div class="t-small c3">Their session has room for 1 more. You were invited.</div></div>
+          <span class="t-small c2">Join their session</span><span class="toggle"></span>
+        </div>
+        <div class="footer-safety">{i:shield} Game room chat is set to <b class="c2">friends only</b> for you. <span class="link">Change</span></div>
+      </div>
+      <div class="foot">
+        <span class="t-small c3">{i:info 14} Keep this tab open while the game starts.</span>
+        <span class="grow"></span>
+        <span class="link t-small">Play on desktop instead</span>
+        <span class="btn focus">{i:close 18} Cancel <kbd>Esc</kbd></span>
+      </div>
+    </div>
+  </div>
+<!--ENDIF-->
+</div>
+</body>
+</html>

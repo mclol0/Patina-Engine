@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina desktop — Create</title>
+<!--ACTIVE create-->
+<!--HEAD-->
+<style>
+  .projs { display: grid; grid-template-columns: 1.45fr 1fr 1fr; gap: 18px; }
+  .proj { border-radius: 14px; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--border-default); display: flex; flex-direction: column; }
+  .proj .art { height: 236px; position: relative; overflow: hidden; background: #0b0d0e; }
+  .proj .art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .proj .art img.pixel { image-rendering: pixelated; }
+  .proj .art .tl { position: absolute; left: 10px; top: 10px; display: flex; gap: 6px; }
+  .proj .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 9px; flex: 1; }
+  .proj .nm { font: 700 19px/24px var(--font-ui); display: flex; align-items: center; gap: 10px; }
+  .proj .path { font: 400 12.5px/17px var(--font-code); color: var(--text-tertiary); }
+  .bstat { display: flex; gap: 8px; align-items: flex-start; font: 400 13.5px/19px var(--font-ui); color: var(--text-secondary); }
+  .bstat .i { width: 17px; height: 17px; margin-top: 1px; flex: none; }
+  .bstat b { color: var(--text-primary); font-weight: 600; }
+  .proj.new { border-style: dashed; border-color: var(--border-control); background: transparent; align-items: center; justify-content: center; gap: 10px; color: var(--text-secondary); font: 600 15px/20px var(--font-ui); }
+  .tpls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .tpl { border-radius: 12px; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--border-default); display: flex; }
+  .tpl .th { width: 168px; height: 116px; flex: none; position: relative; overflow: hidden; }
+  .tpl .th img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .tpl .tb { padding: 10px 12px; min-width: 0; }
+  .tpl .tn { font: 650 15px/20px var(--font-ui); }
+  .tpl .td { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); margin-top: 3px; }
+  .feed-item { display: flex; gap: 12px; padding: 12px 6px; border-bottom: 1px solid var(--border-subtle); }
+  .feed-item:last-child { border-bottom: 0; }
+  .feed-item .ico { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; flex: none; background: var(--accent-subtle); color: var(--accent-text); }
+  .feed-item .ico.c { background: var(--copper-subtle); color: var(--copper-text); }
+  .feed-item .ico.w { background: var(--warning-subtle); color: var(--warning); }
+  .feed-item .ico.i2 { background: var(--info-subtle); color: var(--info); }
+  .feed-item .t { font: 500 14px/20px var(--font-ui); color: var(--text-primary); }
+  .feed-item .t b { font-weight: 650; }
+  .feed-item .d { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); margin-top: 2px; }
+  .feed-item q { display: block; font: italic 400 13.5px/19px var(--font-ui); color: var(--text-secondary); margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--border-control); quotes: none; }
+  .libcard { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px; background: var(--bg-panel); border: 1px solid var(--border-default); }
+  .libcard .ico { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-subtle); color: var(--accent-text); flex: none; }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app">
+<!--INCLUDE dtitle-->
+  <div class="workspace">
+<!--INCLUDE dnav-->
+    <div class="page">
+      <div class="page-inner" style="gap:26px">
+        <div class="row gap4" style="align-items:flex-end">
+          <div><div class="page-title">Create</div><div class="page-sub">Your games, your libraries and everything you need to start one.</div></div>
+          <div class="grow"></div>
+          <span class="btn lg">{i:folder 18} Open a project folder…</span>
+          <span class="btn lg">{i:plus 18} New project</span>
+          <span class="btn lg primary focus">{logo 18} Open in Patina Studio</span>
+        </div>
+
+        <div>
+          <div class="shelf-head"><span class="t">{i:folder} Your projects</span><span class="s">On this PC and linked to your account</span></div>
+          <div class="projs">
+            <div class="proj">
+              <div class="art"><img src="assets/keepkin_battle.jpg" alt="">
+                <div class="tl"><span class="ov-chip">{i:sparkle} Sample project</span><span class="ov-chip">{i:users} Team of 2</span></div></div>
+              <div class="body">
+                <div class="nm">Keepkin <span class="pill-vis public">{i:globe} Public</span><span class="grow"></span><span class="icon-btn sm">{i:more 18}</span></div>
+                <div class="path">D:\Games\keepkin · linked to Willowstep Collective</div>
+                <div class="bstat">{i:success}<span><b>Release 0.4.2 is live</b> · 1,284 playing now</span></div>
+                <div class="bstat"><svg class="i c-ok"><use href="#i-check"/></svg><span><b>Draft 0.5.0 built</b> · checks passed, 1 warning · not published</span></div>
+                <div class="row gap2" style="margin-top:4px">
+                  <span class="btn primary">{logo 16} Open in Patina Studio</span>
+                  <span class="btn">{i:upload 18} Publish…</span>
+                  <span class="grow"></span><span class="link t-small">Game page</span>
+                </div>
+              </div>
+            </div>
+            <div class="proj">
+              <div class="art" style="background:#a9d86c"><img class="pixel" src="assets/cover_glasshouse.png" alt="" style="opacity:.0"><div style="position:absolute;inset:0;background:url(assets/keepkin_meadow.jpg) -90px -150px / 860px 484px"></div>
+                <div class="tl"><span class="ov-chip">{i:script} First publishing fixture</span></div></div>
+              <div class="body">
+                <div class="nm">Talking character <span class="pill-vis unlisted">{i:link} Unlisted</span></div>
+                <div class="path">Documents\Patina\talking-character</div>
+                <div class="bstat"><svg class="i c-ok"><use href="#i-check"/></svg><span><b>Release 0.3 is live</b> · shared by link</span></div>
+                <div class="bstat"><svg class="i c3"><use href="#i-info"/></svg><span>No draft changes</span></div>
+                <div class="row gap2" style="margin-top:auto"><span class="btn">{logo 16} Open in Studio</span><span class="icon-btn">{i:link}</span></div>
+              </div>
+            </div>
+            <div class="proj">
+              <div class="art"><img class="pixel" src="assets/cover_lantern-deep.png" alt="" style="filter:saturate(.6) brightness(.8)">
+                <div class="tl"><span class="ov-chip">{i:lock} Local only</span></div></div>
+              <div class="body">
+                <div class="nm">Cave test <span class="pill-vis private">{i:lock} Private</span></div>
+                <div class="path">Documents\Patina\cave-test</div>
+                <div class="bstat"><svg class="i c-warn"><use href="#i-warning"/></svg><span><b>Draft has 2 problems</b> · never published</span></div>
+                <div class="bstat"><svg class="i c3"><use href="#i-info"/></svg><span>Not linked to your account yet</span></div>
+                <div class="row gap2" style="margin-top:auto"><span class="btn">{logo 16} Open in Studio</span><span class="btn ghost">Link</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="shelf-head"><span class="t">{i:sparkle} New from template</span><span class="s">Each one starts small and already plays</span></div>
+          <div class="tpls">
+            <div class="tpl"><div class="th"><img src="assets/keepkin_meadow_large.jpg" alt=""></div><div class="tb"><div class="tn">Top-down adventure</div><div class="td">Player, camera, cottage, 2 tilesets</div></div></div>
+            <div class="tpl"><div class="th"><img src="assets/keepkin_battle_classic.jpg" alt=""></div><div class="tb"><div class="tn">Creature battle</div><div class="td">Battle scene, 2 creatures, HUD</div></div></div>
+            <div class="tpl"><div class="th"><img src="assets/keepkin_meadow.jpg" alt="" style="object-position:20% 60%"></div><div class="tb"><div class="tn">Talking character</div><div class="td">One guide, one greeting script</div></div></div>
+            <div class="tpl"><div class="th" style="background:url(assets/cover_orchard-rush.png) 50% 50% / 206px 116px;image-rendering:pixelated"></div><div class="tb"><div class="tn">Empty map</div><div class="td">Blank 20 × 12 map, starter tiles</div></div></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="shelf-head"><span class="t">{i:prefab} Your libraries</span><span class="s">Reusable Patina Script packages you publish</span></div>
+          <div class="row gap4">
+            <div class="libcard grow"><span class="ico">{i:prefab}</span><div class="grow"><div class="t-label c1" style="font-size:15px">dialogue-kit <span class="mono t-small c3">1.3.0</span></div><div class="t-small c3">Talking characters, choices, shops · used by 41 projects</div></div><span class="pill-vis public">{i:globe} Public</span></div>
+            <div class="libcard grow"><span class="ico">{i:prefab}</span><div class="grow"><div class="t-label c1" style="font-size:15px">creature-battles <span class="mono t-small c3">0.3.1</span></div><div class="t-small c3">Turn order, techniques, catch rules · used by 6 projects</div></div><span class="pill-vis unlisted">{i:link} Unlisted</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rail">
+      <div class="rail-head">{i:history} Recent activity<span class="grow"></span><span class="link t-small">All</span></div>
+      <div class="rail-sec" style="padding:4px 14px">
+        <div class="feed-item"><span class="ico">{i:upload 18}</span><div><div class="t">You published <b>Talking character 0.3</b> as unlisted</div><div class="d">3 hours ago · link opened 11 times</div></div></div>
+        <div class="feed-item"><span class="ico c">{i:star 18}</span><div><div class="t"><b>2 new reviews</b> on Keepkin</div><div class="d">★★★★★ from tinkerwren and orbit_owl · today</div><q>Nana Wren's new line made me laugh. The creek is lovely.</q></div></div>
+        <div class="feed-item"><span class="ico i2">{i:prefab 18}</span><div><div class="t"><b>dialogue-kit 1.3.0</b> is out. Keepkin pins 1.2.0</div><div class="d">Compatible · try it in a draft before upgrading</div>
+          <div class="row gap2" style="margin-top:8px"><span class="btn sm">Review the upgrade</span></div></div></div>
+        <div class="feed-item"><span class="ico">{i:users 18}</span><div><div class="t"><b>ashpaw</b> joined Willowstep Collective</div><div class="d">Yesterday · can preview drafts</div></div></div>
+        <div class="feed-item"><span class="ico">{i:book 18}</span><div><div class="t">Guide <b>Catch your first Keepkin</b> updated for 0.4.2</div><div class="d">by fernhollow · 2 days ago</div></div></div>
+        <div class="feed-item"><span class="ico w">{i:flag 18}</span><div><div class="t"><b>1 report</b> in the Keepkin room</div><div class="d">Moderator ashpaw resolved it · message hidden</div></div></div>
+      </div>
+      <div class="grow"></div>
+      <div style="padding:14px 18px;border-top:1px solid var(--border-subtle)" class="footer-safety">{i:shield} Drafts are private until you publish.</div>
+    </div>
+  </div>
+  <div class="statusbar">
+    <span class="sb">{i:success} <span class="strong">All projects synced</span></span>
+    <div class="grow"></div>
+    <span class="sb">Patina Studio 0.1.0 installed</span>
+    <span class="sb">Patina 0.1.0 · Windows x64</span>
+  </div>
+</div>
+</body>
+</html>

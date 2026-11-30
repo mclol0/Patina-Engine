@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina platform — contact sheet</title>
+<!--HEAD-->
+<style>
+  body { background: radial-gradient(1400px 600px at 15% -20%, color-mix(in srgb, var(--copper) 10%, transparent), transparent 70%), var(--bg-canvas); }
+  .wrap { padding: 30px 40px; display: flex; flex-direction: column; height: 100%; }
+  .head { display: flex; align-items: center; gap: 16px; margin-bottom: 26px; }
+  .head h1 { font: 700 28px/34px var(--font-ui); letter-spacing: -0.01em; }
+  .head .sub { font: 400 15px/22px var(--font-ui); color: var(--text-tertiary); }
+  .head .tags { margin-left: auto; display: flex; gap: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px 26px; }
+  .shot { display: flex; flex-direction: column; gap: 10px; }
+  .frame { aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px var(--border-default), var(--shadow-e2); }
+  .frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cap { display: flex; align-items: center; gap: 10px; font: 600 15px/20px var(--font-ui); }
+  .cap .n { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; background: var(--accent-subtle); color: var(--accent-text); font: 700 12px/1 var(--font-ui); }
+  .cap .meta { margin-left: auto; font: 400 13px/18px var(--font-code); color: var(--text-tertiary); }
+  .flow { margin-top: auto; display: flex; align-items: center; gap: 10px; font: 500 14px/20px var(--font-ui); color: var(--text-tertiary); }
+  .flow .i { width: 16px; height: 16px; }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="wrap">
+  <div class="head">{logo 44}
+    <div><h1>Patina platform · design mockups</h1><div class="sub">One flow on the web hub (a–d) and two desktop-client screens (e–f), on the Patina Studio tokens, type and icons. All names and numbers are fictional.</div></div>
+    <div class="tags"><span class="chip">1920 × 1080</span><span class="chip accent">dark</span><span class="chip">web + desktop</span></div>
+  </div>
+  <div class="grid">
+    <div class="shot"><div class="frame"><img src="../discover.png"></div><div class="cap"><span class="n">a</span>Discover<span class="meta">discover.png</span></div></div>
+    <div class="shot"><div class="frame"><img src="../game-detail.png"></div><div class="cap"><span class="n">b</span>Game page · Keepkin<span class="meta">game-detail.png</span></div></div>
+    <div class="shot"><div class="frame"><img src="../play-launching.png"></div><div class="cap"><span class="n">c</span>After pressing Play<span class="meta">play-launching.png</span></div></div>
+    <div class="shot"><div class="frame"><img src="../creator-publish.png"></div><div class="cap"><span class="n">d</span>Creator: publish a release<span class="meta">creator-publish.png</span></div></div>
+    <div class="shot"><div class="frame"><img src="../desktop-library.png"></div><div class="cap"><span class="n">e</span>Desktop client · Library<span class="meta">desktop-library.png</span></div></div>
+    <div class="shot"><div class="frame"><img src="../desktop-create.png"></div><div class="cap"><span class="n">f</span>Desktop client · Create<span class="meta">desktop-create.png</span></div></div>
+  </div>
+  <div class="flow">{i:compass} Discover {i:chevron-right} {i:gamepad} Game page {i:chevron-right} {i:play} Play {i:chevron-right} launching ·
+    <span style="margin-left:12px">{i:brush} Create {i:chevron-right} {i:upload} Publish unlisted {i:chevron-right} {i:link} share the link</span>
+    <span class="grow"></span><span class="design-tag">Design mockups, not screenshots</span></div>
+</div>
+</body>
+</html>
