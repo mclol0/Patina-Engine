@@ -14,8 +14,11 @@
 //!      or an [`ExternalTarget`] texture such as an editor viewport) at an integer scale
 //!      ([`ViewportLayout`]), shifted by `-round(frac * scale)` physical pixels for smooth
 //!      sub-pixel camera motion, with sRGB-aware output ([`CompositeUniform`]).
-//!    - The native-resolution post stack (`PostLights` … `PostFog`), `Ui` ([`UiTarget`]) and
-//!      `DebugOverlay` phases are reserved, ordered, empty slots.
+//!    - `Ui` draws the [`ExtractedUi`] quads (written by a UI crate such as `engine_ui`) into
+//!      their own integer-scaled canvas ([`UiTarget`], UI pixels, painter's order) and
+//!      composites it crisp-nearest over the output with premultiplied alpha.
+//!    - The native-resolution post stack (`PostLights` … `PostFog`) and `DebugOverlay` phases
+//!      are reserved, ordered, empty slots.
 //!
 //! # Coordinate conventions
 //!
@@ -52,6 +55,7 @@ mod scene_target;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod shader_validation;
 mod sprite_batch;
+mod ui_pass;
 
 pub use components::{Camera2d, Sprite, SpritePalette, SpriteRect};
 pub use composite::{CompositePass, CompositeUniform, OutputPlan};
@@ -76,6 +80,7 @@ pub use renderer::{
 };
 pub use scene_target::SceneTarget;
 pub use sprite_batch::{SpriteBatch, SpriteBatcher, SpritePrepareStats};
+pub use ui_pass::{ExtractedUi, UiCompositeUniform, UiQuad, ui_source_pixel};
 
 /// Re-exported so downstream crates can name GPU types without a direct `wgpu` dependency.
 pub use wgpu;

@@ -15,6 +15,7 @@ use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
 use crate::phases::{RenderPhase, UiTarget};
 use crate::scene_target::SceneTarget;
 use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
+use crate::ui_pass::{ExtractedUi, UiCompositeUniform, UiLayer};
 
 /// Where `CompositeUpscale` writes. Insert into `RenderResources` to switch (default `Surface`).
 #[derive(Debug, Clone, Default)]
@@ -57,7 +58,9 @@ pub struct RenderFrameStats {
     pub shift: IVec2,
     /// Sprite counters.
     pub sprites: SpritePrepareStats,
-    /// Draw calls recorded (sprite batches + composite).
+    /// UI quad counters of the `Ui` phase ([`ExtractedUi`]).
+    pub ui: SpritePrepareStats,
+    /// Draw calls recorded (sprite batches + composite + UI batches and composite).
     pub draw_calls: u32,
 }
 
@@ -109,6 +112,7 @@ pub struct Renderer {
     sprites: SpriteBatcher,
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
+    ui_layer: Option<UiLayer>,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
     palette_reader: EventReader<AssetEvent<PaletteAsset>>,
@@ -155,6 +159,7 @@ impl Renderer {
             sprites,
             composites: Vec::new(),
             ui_target: None,
+            ui_layer: None,
             lifecycle_reader: EventReader::default(),
             image_reader: EventReader::default(),
             palette_reader: EventReader::default(),
@@ -183,7 +188,7 @@ impl Renderer {
         &self.sprites
     }
 
-    /// UI canvas computed for the last frame (placeholder until `engine_ui`).
+    /// UI canvas used by the last frame's `Ui` phase.
     pub fn ui_target(&self) -> Option<UiTarget> {
         self.ui_target
     }
@@ -206,9 +211,11 @@ impl Renderer {
             for event in self.image_reader.read(events) {
                 match event {
                     AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
-                        self.sprites.invalidate_image(handle.id().raw());
+                        invalidate_image(&mut self.sprites, &mut self.ui_layer, handle.id().raw());
                     }
-                    AssetEvent::Unloaded(id) => self.sprites.invalidate_image(id.raw()),
+                    AssetEvent::Unloaded(id) => {
+                        invalidate_image(&mut self.sprites, &mut self.ui_layer, id.raw());
+                    }
                     AssetEvent::Failed { .. } => {}
                 }
             }
@@ -353,6 +360,7 @@ impl Renderer {
                 label: Some("engine_render_frame"),
             });
         let mut draw_calls = 0;
+        let mut ui_stats = SpritePrepareStats::default();
         for phase in RenderPhase::ORDERED {
             match phase {
                 RenderPhase::World2d => {
@@ -368,8 +376,23 @@ impl Renderer {
                     draw_calls += 1;
                 }
                 RenderPhase::Ui => {
-                    self.ui_target =
-                        Some(UiTarget::compute(&viewport, output_size, plan.layout.scale));
+                    let ui = render_world.get::<ExtractedUi>();
+                    let ui_target = match ui.and_then(|u| u.scale) {
+                        Some(scale) => UiTarget::with_scale(output_size, scale),
+                        None => UiTarget::compute(&viewport, output_size, plan.layout.scale),
+                    };
+                    self.ui_target = Some(ui_target);
+                    if let Some(ui) = ui.filter(|u| !u.quads.is_empty()) {
+                        let layer = self
+                            .ui_layer
+                            .get_or_insert_with(|| UiLayer::new(&self.gpu, ui_target.logical_size));
+                        let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
+                        ui_stats = layer.prepare(&self.gpu, &ui_target, ui, assets);
+                        let uniform =
+                            UiCompositeUniform::new(output_size, &ui_target, plan.srgb_output);
+                        draw_calls +=
+                            layer.encode(&self.gpu, &mut encoder, output, output_format, &uniform);
+                    }
                 }
                 // Reserved phases: Opaque3d, LightingAndGrade, Transition, the native-resolution
                 // post stack (PostLights .. PostFog) and DebugOverlay record nothing yet.
@@ -387,8 +410,16 @@ impl Renderer {
             scale: plan.layout.scale,
             shift,
             sprites: sprite_stats,
+            ui: ui_stats,
             draw_calls,
         }
+    }
+}
+
+fn invalidate_image(sprites: &mut SpriteBatcher, ui: &mut Option<UiLayer>, image: u64) {
+    sprites.invalidate_image(image);
+    if let Some(ui) = ui.as_mut() {
+        ui.invalidate_image(image);
     }
 }
 

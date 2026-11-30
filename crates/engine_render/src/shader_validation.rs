@@ -64,3 +64,15 @@ fn composite_shader_is_valid_and_webgl2_translatable() {
         ],
     );
 }
+
+#[test]
+fn ui_composite_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "ui_composite.wgsl",
+        include_str!("shaders/ui_composite.wgsl"),
+        &[
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_main"),
+        ],
+    );
+}

@@ -1,0 +1,109 @@
+{
+  "images": { "skin": "", "rings": "", "icons": "" },
+  "colors": {
+    "ink": "#2b2836",
+    "cream": "#f6efdc",
+    "grey": "#8a8496",
+    "mint": "#a9e4c9",
+    "tan": "#ead1a0",
+    "leaf": "#7cc46a",
+    "salmon": "#f4a48c",
+    "sand": "#e6cfa6",
+    "butter": "#f6dc7a",
+    "seafoam": "#9fe0cf",
+    "lilac": "#cdbdf0",
+    "teal": "#2f9c8e",
+    "teal_light": "#7fd6c8",
+    "hp_mid": "#e8b64a",
+    "hp_low": "#e0604f",
+    "purple": "#9b8ad6",
+    "red": "#e05a4a",
+    "green": "#6fb85c",
+    "focus": "#2b2836",
+    "focus_alt": "#e0803a"
+  },
+  "text_styles": {
+    "body": { "font": "pixel", "color": "ink", "line_spacing": 2 },
+    "dialogue": { "extends": "body", "large_font": "pixel_bold" },
+    "name": { "font": "pixel_bold", "color": "ink" },
+    "caption": { "font": "pixel_bold", "color": "teal" },
+    "value": { "font": "pixel_bold", "color": "ink" },
+    "level": { "font": "pixel_bold", "color": "ink" },
+    "command": { "font": "pixel", "color": "ink", "shadow": "#ffffff99" },
+    "tab": { "font": "pixel_bold", "color": "#ffffff", "shadow": "#2b283688" },
+    "title": { "font": "pixel_bold", "color": "ink" },
+    "subtitle": { "font": "pixel", "color": "grey" }
+  },
+  "slices": {
+    "cream": { "image": "skin", "rect": [0, 0, 24, 26], "border": [8, 8, 8, 10], "edges": "tile", "center": "stretch" },
+    "tab": { "image": "skin", "rect": [24, 0, 16, 18], "border": [5, 5, 5, 7], "edges": "stretch" },
+    "button": { "image": "skin", "rect": [40, 0, 16, 20], "border": [5, 5, 5, 8], "edges": "stretch" },
+    "button_pressed": { "image": "skin", "rect": [56, 0, 16, 20], "border": [5, 5, 5, 8], "edges": "stretch" },
+    "track": { "image": "skin", "rect": [72, 0, 8, 8], "border": 3, "edges": "stretch" }
+  },
+  "panels": {
+    "dialogue": { "slice": "cream", "padding": [10, 10, 10, 11] },
+    "badge": { "slice": "cream", "padding": [8, 8, 9, 11] },
+    "dock": { "slice": "cream", "padding": [8, 12, 8, 11] },
+    "banner": { "slice": "cream", "padding": [10, 8, 12, 11] },
+    "modal": { "slice": "cream", "padding": [10, 12, 10, 12] },
+    "name_tab": { "slice": "tab", "tint": "mint", "padding": [6, 3, 6, 6] },
+    "creature_tab": { "extends": "name_tab", "tint": "tan" },
+    "turn_tab": { "extends": "name_tab", "tint": "leaf" },
+    "accent_purple": { "color": "purple" },
+    "accent_red": { "color": "red" },
+    "accent_green": { "color": "green" }
+  },
+  "buttons": {
+    "command": {
+      "normal": "button",
+      "pressed": "button_pressed",
+      "pressed_offset": [0, 2],
+      "disabled_tint": "#c8c3cc",
+      "text_style": "command",
+      "text_color": "ink",
+      "disabled_text_color": "grey",
+      "padding": [3, 4, 3, 8]
+    },
+    "cmd_techniques": { "extends": "command", "tint": "salmon" },
+    "cmd_pack": { "extends": "command", "tint": "sand" },
+    "cmd_catch": { "extends": "command", "tint": "butter" },
+    "cmd_team": { "extends": "command", "tint": "seafoam" },
+    "cmd_flee": { "extends": "command", "tint": "lilac" },
+    "list": { "extends": "command", "tint": "cream", "padding": [6, 3, 6, 8] }
+  },
+  "bars": {
+    "hp": {
+      "track": "track",
+      "fill_inset": 2,
+      "fill_color": "teal",
+      "fill_highlight": "teal_light",
+      "fill_colors": [
+        { "below": 0.2, "color": "hp_low" },
+        { "below": 0.5, "color": "hp_mid" }
+      ],
+      "height": 8
+    }
+  },
+  "rings": {
+    "level_ring": { "image": "rings", "frame_size": [22, 22], "frames": 13, "columns": 13 }
+  },
+  "icons": {
+    "fire": { "image": "icons", "rect": [0, 0, 12, 12] },
+    "paw": { "image": "icons", "rect": [12, 0, 12, 12] },
+    "leaf": { "image": "icons", "rect": [24, 0, 12, 12] },
+    "claw": { "image": "icons", "rect": [36, 0, 12, 12] },
+    "bag": { "image": "icons", "rect": [48, 0, 12, 12] },
+    "house": { "image": "icons", "rect": [60, 0, 12, 12] },
+    "paws": { "image": "icons", "rect": [72, 0, 12, 12] },
+    "boot": { "image": "icons", "rect": [84, 0, 12, 12] },
+    "next": { "image": "icons", "rect": [96, 0, 12, 12] },
+    "cursor": { "image": "icons", "rect": [108, 0, 12, 12] }
+  },
+  "focus": { "color": "focus", "alt_color": "focus_alt", "width": 1, "offset": 2, "pulse_hz": 1.0 },
+  "spacing": { "s": 4, "m": 8 },
+  "touch": { "min_target_css_px": 44 },
+  "cursor": { "icon": "cursor", "hotspot": [1, 1] },
+  "modal_dim": "#2b283660",
+  "breakpoints": [ { "name": "compact", "max_width": 480 } ]
+}

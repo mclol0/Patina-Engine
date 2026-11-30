@@ -15,7 +15,7 @@ pub enum PhaseResolution {
     Ui,
 }
 
-/// Render phases in execution order. Only `World2d` and `CompositeUpscale` are implemented;
+/// Render phases in execution order. `World2d`, `CompositeUpscale` and `Ui` are implemented;
 /// every other phase is a reserved, named, empty slot so later features slot in without API
 /// breaks (the enum is `#[non_exhaustive]`).
 #[non_exhaustive]
@@ -41,7 +41,8 @@ pub enum RenderPhase {
     PostDepthOfField,
     /// Native-resolution post stack, step 5: fog (reserved).
     PostFog,
-    /// Retained pixel-art UI from the `UiTarget` (reserved).
+    /// Retained pixel-art UI: `ExtractedUi` quads drawn into the `UiTarget` canvas and
+    /// composited crisp-nearest at the integer UI scale.
     Ui,
     /// Developer overlay (reserved).
     DebugOverlay,
@@ -110,12 +111,13 @@ impl RenderPhase {
 
     /// Whether the phase records GPU work in this version.
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::World2d | Self::CompositeUpscale)
+        matches!(self, Self::World2d | Self::CompositeUpscale | Self::Ui)
     }
 }
 
-/// Placeholder for the retained-UI render target (ADR-0004): its size and integer scale are
-/// computed every frame, but no texture is allocated until `engine_ui` lands.
+/// The retained-UI canvas (ADR-0004): its size in UI pixels and its integer scale, computed
+/// every frame from the output size. The `Ui` phase allocates a matching texture (with the
+/// same 1-texel margin as the `SceneTarget`) only while an `ExtractedUi` list is non-empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiTarget {
     /// UI canvas size in UI pixels (`output / scale`, floored, at least `1×1`).
@@ -128,6 +130,15 @@ impl UiTarget {
     /// Computes the UI canvas for an output of `output_size` pixels.
     pub fn compute(config: &ViewportConfig, output_size: UVec2, world_scale: u32) -> Self {
         let scale = config.ui_scale.unwrap_or(world_scale).max(1);
+        Self {
+            logical_size: (output_size / scale).max(UVec2::ONE),
+            scale,
+        }
+    }
+
+    /// The canvas for an output of `output_size` pixels at an explicit integer `scale`.
+    pub fn with_scale(output_size: UVec2, scale: u32) -> Self {
+        let scale = scale.max(1);
         Self {
             logical_size: (output_size / scale).max(UVec2::ONE),
             scale,
@@ -169,5 +180,11 @@ mod tests {
         cfg.ui_scale = Some(4);
         let fixed = UiTarget::compute(&cfg, UVec2::new(3840, 2161), 3);
         assert_eq!((fixed.scale, fixed.logical_size), (4, UVec2::new(960, 540)));
+        let explicit = UiTarget::with_scale(UVec2::new(1930, 1090), 3);
+        assert_eq!(
+            (explicit.scale, explicit.logical_size),
+            (3, UVec2::new(643, 363))
+        );
+        assert!(RenderPhase::Ui.is_implemented());
     }
 }
