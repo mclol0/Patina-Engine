@@ -38,7 +38,7 @@
     <div class="doc-id">
       <div class="doc-icon proj">{i:folder 24}</div>
       <div>
-        <div class="doc-name">Keepkin <span class="chip unsaved">2 unsaved</span></div>
+        <div class="doc-name">Keepkin <span class="chip unsaved"><!--IF default|compact-->1<!--ELSE-->3<!--ENDIF--> unsaved</span></div>
 <!--IF compact-->
         <div class="crumbs"><span class="file">D:\Games\keepkin</span></div>
 <!--ELSE-->
@@ -75,8 +75,8 @@
     <div class="panel left files" style="position:relative">
       <div class="files-head"><div class="title">Files <span class="t-small c3" style="font-weight:400">Keepkin</span></div>
         <span class="icon-btn sm">{i:plus 18}</span><span class="icon-btn sm">{i:folder 18}</span><span class="icon-btn sm">{i:more 18}</span></div>
-      <div style="padding:10px 12px 8px"><div class="input" style="height:32px">{i:search 16}<span class="ph">Filter files</span><kbd style="margin-left:auto">Ctrl P</kbd></div></div>
-      <div class="qf"><span class="filter"><span class="dirty"></span>Unsaved <span class="n">2</span></span><span class="filter">{i:error 14} Problems <span class="n">3</span></span><span class="filter">Missing <span class="n">1</span></span><!--IF compact--><!--ENDIF--></div>
+      <div style="padding:10px 12px 8px"><div class="input" style="height:32px">{i:search 16}<span class="ph">Filter files</span><kbd style="margin-left:auto">Ctrl Shift F</kbd></div></div>
+      <div class="qf"><span class="filter"><span class="dirty"></span>Unsaved <span class="n"><!--IF default|compact-->1<!--ELSE-->3<!--ENDIF--></span></span><span class="filter">{i:error 14} Problems <span class="n">3</span></span><span class="filter">Missing <span class="n">1</span></span><!--IF compact--><!--ENDIF--></div>
       <div class="tree">
 <!--IF compact-->
         <div class="trow folder"><svg class="i chev closed"><use href="#i-chevron"/></svg><svg class="i ti"><use href="#i-folder"/></svg>Maps<span class="tail"><span class="dirty"></span><span class="cnt">2</span></span></div>
@@ -400,10 +400,12 @@
   </div>
 
   <div class="statusbar">
-    <span class="sb"><span style="width:8px;height:8px;border-radius:50%;background:var(--copper)"></span><span class="strong">2 unsaved</span></span>
-<!--IF compact-->
-<!--ELSE-->
-    <span class="sb">meadowbrook.scene, guide.pscript</span>
+    <span class="sb"><span style="width:8px;height:8px;border-radius:50%;background:var(--copper)"></span><span class="strong"><!--IF default|compact-->1<!--ELSE-->3<!--ENDIF--> unsaved</span></span>
+<!--IF default-->
+    <span class="sb">meadowbrook.scene</span>
+<!--ENDIF-->
+<!--IF script|sprite-->
+    <span class="sb">meadowbrook.scene, guide.pscript, rowan.sprite</span>
 <!--ENDIF-->
     <div class="grow"></div>
 <!--IF script-->
@@ -412,7 +414,7 @@
 <!--IF sprite-->
     <span class="sb">rowan.sprite · frame 3 · 120 ms</span>
 <!--ELSE-->
-    <span class="sb">Characters · Floor 1</span><span class="sb mono">X 8&nbsp;&nbsp;Y 6</span>
+    <span class="sb mono">{i:map} Maps/meadowbrook.scene.json</span><span class="sb">Characters · Floor 1</span><span class="sb mono">X 8&nbsp;&nbsp;Y 6</span>
 <!--ENDIF-->
 <!--ENDIF-->
   </div>

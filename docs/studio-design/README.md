@@ -12,7 +12,7 @@ All the PNGs here are **design mockups** rendered from HTML. They are not screen
 |---|---|
 | [design-system.md](design-system.md) | colour tokens with contrast ratios, type, spacing, radii, elevation, density, every component state, viewport overlays, icon rules |
 | [tokens.json](tokens.json) | the same tokens for tools (generated) |
-| [icons/](icons) | 69 original SVG icons, 24 px grid, 1.75 px stroke, `currentColor`; sheet: [icons-sheet.png](icons-sheet.png) |
+| [icons/](icons) | 70 original SVG icons, 24 px grid, 1.75 px stroke, `currentColor`; sheet: [icons-sheet.png](icons-sheet.png) |
 | `mockups/src/*.html` | mockup sources (templates) |
 | `mockups/*.html` | built, standalone pages: CSS and icons inlined, nothing loaded from the network |
 | `mockups/assets/` | game art used by the mocks, copied at native resolution from `MonsterGame/assets/art-tests` |

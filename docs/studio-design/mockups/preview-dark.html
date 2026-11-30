@@ -886,11 +886,11 @@ kbd {
   .head .sub { font: 400 15px/22px var(--font-ui); color: var(--text-tertiary); }
   .head .tags { margin-left: auto; display: flex; gap: 8px; }
   .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px 24px; }
-  .shot { display: flex; flex-direction: column; gap: 9px; }
-  .shot .frame { aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; background: var(--bg-app); box-shadow: 0 0 0 1px var(--border-default), var(--shadow-e2); display: grid; place-items: center; }
-  .shot .frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .shot .cap { display: flex; align-items: center; gap: 8px; font: 600 14.5px/20px var(--font-ui); }
-  .shot .cap .meta { margin-left: auto; font: 400 13px/18px var(--font-code); color: var(--text-tertiary); }
+  .shot { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+  .shot .frame { aspect-ratio: 16 / 10; border-radius: 10px; overflow: hidden; background: var(--bg-app); box-shadow: 0 0 0 1px var(--border-default), var(--shadow-e2); display: grid; place-items: center; }
+  .shot .frame img { width: 100%; height: 100%; object-fit: cover; object-position: 0 0; display: block; }
+  .shot .cap { display: flex; align-items: center; gap: 8px; font: 600 14px/19px var(--font-ui); white-space: nowrap; }
+  .shot .cap .meta { overflow: hidden; text-overflow: ellipsis; min-width: 0; margin-left: auto; font: 400 13px/18px var(--font-code); color: var(--text-tertiary); }
   .unused { margin-top: auto; display: grid; grid-template-columns: 1fr 1fr 0.8fr; gap: 24px; }
   .frame.swatches { place-items: stretch; }
   .card.in { border: 0; border-radius: 0; height: 100%; display: flex; flex-direction: column; justify-content: center; }
@@ -898,9 +898,9 @@ kbd {
   .card h3 { font: 650 14px/20px var(--font-ui); color: var(--text-secondary); margin-bottom: 12px; display: flex; gap: 8px; align-items: center; }
   .sw-row { display: flex; gap: 8px; }
   .sw { flex: 1; }
-  .sw .chipc { height: 46px; border-radius: 8px; box-shadow: inset 0 0 0 1px rgba(127,127,127,.25); }
-  .sw .n { font: 500 11.5px/15px var(--font-ui); color: var(--text-secondary); margin-top: 6px; white-space: nowrap; }
-  .sw .h { font: 400 11px/14px var(--font-code); color: var(--text-tertiary); }
+  .sw .chipc { height: 34px; border-radius: 8px; box-shadow: inset 0 0 0 1px rgba(127,127,127,.25); }
+  .sw .n { font: 500 10px/13px var(--font-ui); color: var(--text-secondary); margin-top: 6px; white-space: nowrap; }
+  .sw .h { font: 400 9.5px/12px var(--font-code); color: var(--text-tertiary); }
   .typo .big { font: 650 22px/28px var(--font-ui); }
   .typo .body { font: 400 15px/22px var(--font-ui); color: var(--text-secondary); margin-top: 4px; }
   .typo .mono { font: 400 14px/22px var(--font-code); margin-top: 8px; color: var(--syntax-name); }
@@ -985,19 +985,21 @@ kbd {
     <div><h1>Patina Studio · design mockups</h1><div class="sub">Simple mode on the UX baseline layout · verdigris for editing, copper for Play · Keepkin art at integer scale</div></div>
     <div class="tags"><span class="chip">1920 × 1080</span><span class="chip">1024 × 640</span><span class="chip">200% capture</span><span class="chip">Inter + JetBrains Mono</span><span class="chip accent">dark + light</span></div>
   </div>
-  <div class="grid">
-    <div class="shot"><div class="frame"><img src="../map-workspace-dark.png"></div><div class="cap">Map · Tiles · dark<span class="meta">map-workspace-dark</span></div></div>
-    <div class="shot"><div class="frame"><img src="../map-workspace-light.png"></div><div class="cap">Map · Tiles · light<span class="meta">map-workspace-light</span></div></div>
+  <div class="grid" style="grid-template-columns:repeat(5,minmax(0,1fr));gap:26px 20px">
+    <div class="shot"><div class="frame"><img src="../map-workspace-dark.png"></div><div class="cap">Map · Tiles<span class="meta">map-workspace-dark</span></div></div>
+    <div class="shot"><div class="frame"><img src="../map-workspace-light.png"></div><div class="cap">Map · Tiles · light<span class="meta">…-light</span></div></div>
     <div class="shot"><div class="frame"><img src="../map-workspace-inspector-dark.png"></div><div class="cap">Map · Inspector · focus<span class="meta">…-inspector-dark</span></div></div>
-    <div class="shot"><div class="frame"><img src="../map-workspace-compact-dark.png"></div><div class="cap">Compact 1024 × 640<span class="meta">…-compact-dark</span></div></div>
-    <div class="shot"><div class="frame"><img src="../script-editor-dark.png"></div><div class="cap">Script editor · dark<span class="meta">script-editor-dark</span></div></div>
-    <div class="shot"><div class="frame"><img src="../script-editor-light.png"></div><div class="cap">Script editor · light<span class="meta">script-editor-light</span></div></div>
+    <div class="shot"><div class="frame"><img src="../map-workspace-compact-dark.png"></div><div class="cap">Map · 1024 × 640<span class="meta">…-compact-dark</span></div></div>
     <div class="shot"><div class="frame"><img src="../start-screen-dark.png"></div><div class="cap">Start screen<span class="meta">start-screen-dark</span></div></div>
-    <div class="shot"><div class="frame"><img src="../script-editor-broken-play-dark.png"></div><div class="cap">Play blocked by an error<span class="meta">…-broken-play-dark</span></div></div>
-  </div>
-  <div class="grid" style="margin-top:22px">
-    <div class="shot"><div class="frame"><img src="../icons-sheet.png"></div><div class="cap">Icon set · 69 icons<span class="meta">icons-sheet</span></div></div>
-    <div class="shot"><div class="frame" style="background:url(../map-workspace-dark@2x.png) -1430px -1086px / 3840px 2160px no-repeat"></div><div class="cap">200% capture · 1 : 1 detail<span class="meta">map-workspace-dark@2x</span></div></div>
+    <div class="shot"><div class="frame"><img src="../script-editor-dark.png"></div><div class="cap">Script editor<span class="meta">script-editor-dark</span></div></div>
+    <div class="shot"><div class="frame"><img src="../script-editor-light.png"></div><div class="cap">Script editor · light<span class="meta">…-light</span></div></div>
+    <div class="shot"><div class="frame"><img src="../script-editor-broken-play-dark.png"></div><div class="cap">Play blocked by an error<span class="meta">…-broken-play</span></div></div>
+    <div class="shot"><div class="frame"><img src="../explorer-map-dark.png"></div><div class="cap">Files · drag to map<span class="meta">explorer-map</span></div></div>
+    <div class="shot"><div class="frame"><img src="../explorer-script-dark.png"></div><div class="cap">Files · map + script<span class="meta">explorer-script</span></div></div>
+    <div class="shot"><div class="frame"><img src="../explorer-sprite-dark.png"></div><div class="cap">Files · sprite + rename<span class="meta">explorer-sprite</span></div></div>
+    <div class="shot"><div class="frame"><img src="../explorer-compact-dark.png"></div><div class="cap">Files · 1024 × 640<span class="meta">explorer-compact</span></div></div>
+    <div class="shot"><div class="frame"><img src="../icons-sheet.png"></div><div class="cap">Icon set · 70 icons<span class="meta">icons-sheet</span></div></div>
+    <div class="shot"><div class="frame" style="background:url(../map-workspace-dark@2x.png) -1430px -1086px / 3840px 2160px no-repeat"></div><div class="cap">200% · 1 : 1 detail<span class="meta">…-dark@2x</span></div></div>
     <div class="shot"><div class="frame swatches"><div class="card in"><h3><svg class="i i18" aria-hidden="true"><use href="#i-moon"/></svg> Dark tokens</h3>
       <div class="sw-row">
         <div class="sw"><div class="chipc" style="background:#131617"></div><div class="n">bg.app</div><div class="h">#131617</div></div>
@@ -1009,18 +1011,7 @@ kbd {
         <div class="sw"><div class="chipc" style="background:#F2705F"></div><div class="n">error</div><div class="h">#F2705F</div></div>
       </div>
     </div>
-</div><div class="cap">Dark theme<span class="meta">tokens.json</span></div></div>
-    <div class="shot"><div class="frame swatches"><div class="card in"><h3><svg class="i i18" aria-hidden="true"><use href="#i-sun"/></svg> Light tokens</h3>
-      <div class="sw-row">
-        <div class="sw"><div class="chipc" style="background:#E4E8E8"></div><div class="n">bg.app</div><div class="h">#E4E8E8</div></div>
-        <div class="sw"><div class="chipc" style="background:#F6F7F7"></div><div class="n">bg.panel</div><div class="h">#F6F7F7</div></div>
-        <div class="sw"><div class="chipc" style="background:#FFFFFF"></div><div class="n">bg.raised</div><div class="h">#FFFFFF</div></div>
-        <div class="sw"><div class="chipc" style="background:#157C6A"></div><div class="n">accent</div><div class="h">#157C6A</div></div>
-        <div class="sw"><div class="chipc" style="background:#B0561F"></div><div class="n">copper</div><div class="h">#B0561F</div></div>
-        <div class="sw"><div class="chipc" style="background:#9A6200"></div><div class="n">warning</div><div class="h">#9A6200</div></div>
-        <div class="sw"><div class="chipc" style="background:#C2362B"></div><div class="n">error</div><div class="h">#C2362B</div></div>
-      </div>
-    </div></div><div class="cap">Light theme<span class="meta">tokens.json</span></div></div>
+</div><div class="cap">Dark tokens<span class="meta">tokens.json</span></div></div>
   </div>
 </div>
 </body>
