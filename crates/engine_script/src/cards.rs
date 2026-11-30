@@ -5,6 +5,7 @@
 //! targeted AST expression's `Span`, preserving `# comments`, blank lines, and surrounding formatting.
 
 use crate::ast::{BinOp, Expr, ExprKind, MemberDecl, ScriptFile, Stmt, StmtKind, UnaryOp};
+use crate::parser::{literal_token_span, parse_pscript};
 use crate::types::Span;
 use serde::{Deserialize, Serialize};
 
@@ -154,7 +155,7 @@ fn stmt_to_card(stmt: &Stmt, source: &str) -> ScriptCard {
     let kind = match &stmt.kind {
         StmtKind::Say { text, recipient } => {
             let (txt, lit_sp) = match &text.kind {
-                ExprKind::Text(s) => (s.clone(), Some(text.span)),
+                ExprKind::Text(s) => (s.clone(), literal_token_span(source, text)),
                 _ => (expr_summary(text, source), None),
             };
             ScriptCardKind::Say {
@@ -171,7 +172,11 @@ fn stmt_to_card(stmt: &Stmt, source: &str) -> ScriptCard {
             ScriptCardKind::SetState {
                 name: name.clone(),
                 value_summary: expr_summary(value, source),
-                value_span: value.span,
+                value_span: if bool_lit.is_some() {
+                    literal_token_span(source, value).unwrap_or(value.span)
+                } else {
+                    value.span
+                },
                 bool_literal: bool_lit,
             }
         }
@@ -257,11 +262,7 @@ fn expr_summary(expr: &Expr, source: &str) -> String {
 }
 
 fn slice_span(source: &str, span: Span) -> &str {
-    if span.start <= span.end && span.end <= source.len() {
-        &source[span.start..span.end]
-    } else {
-        ""
-    }
+    source.get(span.start..span.end).unwrap_or_default()
 }
 
 /// Escapes raw UTF-8 text into a `.pscript` string body (without outer quotes).
@@ -283,7 +284,7 @@ pub fn escape_pscript_string(raw: &str) -> String {
 /// Applies a targeted **Say** card text edit directly onto `literal_span` in `source`,
 /// preserving 100% of `# comments`, indentation, and unrelated statements!
 pub fn apply_card_say_edit(source: &str, literal_span: Span, new_unquoted_text: &str) -> String {
-    if literal_span.start > literal_span.end || literal_span.end > source.len() {
+    if source.get(literal_span.start..literal_span.end).is_none() {
         return source.to_owned();
     }
     let quoted = format!("\"{}\"", escape_pscript_string(new_unquoted_text));
@@ -296,7 +297,7 @@ pub fn apply_card_say_edit(source: &str, literal_span: Span, new_unquoted_text: 
 
 /// Applies a targeted boolean toggle (`true` <-> `false`) on a `SetState` card's `value_span`.
 pub fn apply_card_bool_toggle(source: &str, value_span: Span, new_val: bool) -> String {
-    if value_span.start > value_span.end || value_span.end > source.len() {
+    if source.get(value_span.start..value_span.end).is_none() {
         return source.to_owned();
     }
     let rep = if new_val { "true" } else { "false" };
@@ -307,30 +308,67 @@ pub fn apply_card_bool_toggle(source: &str, value_span: Span, new_val: bool) -> 
     out
 }
 
-/// Appends a new `say "..." to player` statement at the end of a handler block (`handler_span`),
-/// preserving comments and indentation.
+fn indentation_at(source: &str, pos: usize) -> &str {
+    let line = source[..pos].rsplit('\n').next().unwrap_or_default();
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// Appends a Say statement using the interaction's bound recipient and the handler's layout.
 pub fn append_say_card_to_handler(source: &str, handler_span: Span, line_text: &str) -> String {
-    if handler_span.end > source.len() || handler_span.end < 3 {
+    let (Some(file), _) = parse_pscript(source) else {
+        return source.to_owned();
+    };
+    let Some(handler) = file.object.members.iter().find_map(|member| match member {
+        MemberDecl::Handler(h)
+            if h.span.start == handler_span.start && h.span.end == handler_span.end =>
+        {
+            Some(h)
+        }
+        _ => None,
+    }) else {
+        return source.to_owned();
+    };
+    let Some(before_end) = source[..handler.span.end].strip_suffix("end") else {
+        return source.to_owned();
+    };
+    let line_start = before_end.rfind('\n').map_or(0, |at| at + 1);
+    if !before_end[line_start..]
+        .trim_matches([' ', '\t'])
+        .is_empty()
+    {
         return source.to_owned();
     }
-    // Insert right before the closing `end` of `handler_span`
-    let insert_at = handler_span.end.saturating_sub(3);
-    if &source[insert_at..handler_span.end] != "end" {
-        return source.to_owned();
-    }
-    // Walk back to start of the `end` line so indentation stays clean
-    let mut line_start = insert_at;
-    while line_start > 0 && source.as_bytes()[line_start - 1] == b' ' {
-        line_start -= 1;
-    }
-    let indent = &source[line_start..insert_at];
-    let stmt_line = format!(
-        "{indent}  say \"{}\" to player\n",
+
+    let recipient = match handler.trigger.as_str() {
+        "interact" | "patina.interact" => {
+            let Some((name, _)) = handler.params.first() else {
+                return source.to_owned();
+            };
+            name.as_str()
+        }
+        _ => "player",
+    };
+    let indent = if let Some(stmt) = handler.body.first() {
+        indentation_at(source, stmt.span.start).to_owned()
+    } else {
+        let header_indent = indentation_at(source, handler.span.start);
+        let object_indent = indentation_at(source, file.object.span.start);
+        let unit = header_indent
+            .strip_prefix(object_indent)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("  ");
+        format!("{header_indent}{unit}")
+    };
+    let newline = if source[..line_start].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let statement = format!(
+        "{indent}say \"{}\" to {recipient}{newline}",
         escape_pscript_string(line_text)
     );
-    let mut out = String::with_capacity(source.len() + stmt_line.len());
-    out.push_str(&source[..line_start]);
-    out.push_str(&stmt_line);
-    out.push_str(&source[line_start..]);
+    let mut out = source.to_owned();
+    out.insert_str(line_start, &statement);
     out
 }

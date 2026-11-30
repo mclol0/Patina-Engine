@@ -54,6 +54,28 @@ pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>
     (file, parser.diags)
 }
 
+/// Locates a text or boolean token within its enclosing, possibly parenthesized expression.
+pub(crate) fn literal_token_span(source: &str, expr: &Expr) -> Option<Span> {
+    let span = expr.span;
+    let expression = source.get(span.start..span.end)?;
+    if !expression.starts_with('(') {
+        return Some(span);
+    }
+    // Grouped expressions in this grammar occupy one line. Reuse the lexer so quoted
+    // parentheses, escape sequences and Unicode columns keep their original meaning.
+    let token = lex(expression, &mut Vec::new())
+        .into_iter()
+        .find(|t| matches!(&t.kind, TokKind::Str(_) | TokKind::Ident(_)))?
+        .span;
+    Some(Span {
+        start: span.start + token.start,
+        end: span.start + token.end,
+        col: span.col + token.col - 1,
+        end_col: span.col + token.end_col - 1,
+        ..span
+    })
+}
+
 fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
     let mut out = Vec::new();
     let bytes = source.as_bytes();
