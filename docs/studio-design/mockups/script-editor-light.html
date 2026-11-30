@@ -732,6 +732,25 @@ kbd {
 .group-label .what { font-weight: 450; letter-spacing: 0; }
 .snip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 8px; background: var(--bg-raised); border: 1px solid var(--border-default); font: 500 13.5px/18px var(--font-code); color: var(--text-primary); }
 .snip .i { width: 15px; height: 15px; color: var(--accent-text); }
+
+/* ---------------------------------------------------------------- preview state (Play / Stop) */
+.btn.stop { background: var(--bg-raised); color: var(--text-primary); border: 1px solid var(--copper); padding: 0 16px 0 12px; }
+.btn.stop .i { fill: currentColor; color: var(--copper-text); }
+.btn.stop kbd { margin-left: 2px; }
+.rev-badge {
+  height: 34px; display: inline-flex; align-items: center; gap: 7px; padding: 0 12px 0 10px; border-radius: var(--radius-md);
+  background: var(--copper-subtle); color: var(--copper-text); font: 600 14px/20px var(--font-ui); white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--copper) 35%, transparent);
+}
+.rev-badge .dim { font-weight: 450; color: var(--text-secondary); }
+.play-banner {
+  height: 48px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 16px;
+  background: var(--error-subtle); color: var(--text-primary); border-bottom: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
+  font: 400 14.5px/20px var(--font-ui); white-space: nowrap;
+}
+.play-banner > .i { color: var(--error); }
+.play-banner b { font-weight: 650; }
+.play-banner .mono { font-size: 13.5px; }
 </style>
 
 <style>
@@ -740,8 +759,21 @@ kbd {
   .doc-icon.script { background: var(--copper-subtle); color: var(--copper-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--copper) 30%, transparent); }
   .attached { margin: 14px 16px 6px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--bg-raised); border: 1px solid var(--border-default); display: flex; gap: 10px; align-items: center; }
   .attached .thumb-well { width: 40px; height: 40px; }
-  .rev { display: inline-flex; align-items: center; gap: 6px; }
   .help-head-search { margin: 12px 20px 0; }
+  .fullcall { display: flex; flex-direction: column; gap: 6px; }
+  .fullcall .lbl { font: 600 13px/18px var(--font-ui); color: var(--text-tertiary); display: flex; gap: 6px; align-items: center; }
+  .fullcall .lbl .i { width: 16px; height: 16px; color: var(--accent-text); }
+  .fullcall .sigbox { font-size: 13px; font-weight: 400; padding: 10px 12px; white-space: nowrap; }
+  .prob-row { display: flex; gap: 10px; padding: 10px 10px 10px 12px; border-radius: var(--radius-md); position: relative; }
+  .prob-row .i { margin-top: 1px; }
+  .prob-row .msg { font: 500 14.5px/20px var(--font-ui); color: var(--text-primary); }
+  .prob-row .msg code { font-family: var(--font-code); font-size: 13.5px; }
+  .prob-row .loc { font: 400 12.5px/17px var(--font-code); color: var(--text-tertiary); margin-top: 2px; }
+  .prob-row.selected { background: var(--bg-selected); }
+  .prob-row.selected::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--accent); }
+  .prob-group { font: 650 12.5px/16px var(--font-ui); color: var(--text-tertiary); letter-spacing: .02em; margin: 14px 0 4px 12px; display: flex; align-items: center; gap: 6px; }
+  .editor.kbd-focus { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .code .tok-focus { background: color-mix(in srgb, var(--error) 18%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--error) 70%, transparent); border-radius: 3px; }
 </style>
 </head>
 <body>
@@ -844,12 +876,17 @@ kbd {
     <div class="seg"><span class="on">Simple</span><span>Advanced</span></div>
     <div class="sep" style="margin:14px 6px"></div>
     <div class="problems-btn err"><svg class="i i18" aria-hidden="true"><use href="#i-error"/></svg> <span class="lbl">Problems</span> <span class="count e">1</span><span class="count">2</span></div>
-    <div class="btn play lg"><svg class="i i18" aria-hidden="true"><use href="#i-play"/></svg> Play <kbd>F5</kbd></div>
+
+    <!-- a preview is running an older revision: the badge says which one, next to Stop -->
+    <div class="rev-badge" style="margin-left:12px"><svg class="i i18" aria-hidden="true"><use href="#i-history"/></svg> Preview: rev 12 <span class="dim">· edited since</span></div>
+    <div class="btn stop lg"><svg class="i i18" aria-hidden="true"><use href="#i-stop"/></svg> Stop <kbd>Esc</kbd></div>
+
   </div>
 
   <div class="workspace">
     <!-- side panel: same structure as the map workspace -->
     <div class="panel left side">
+
       <div class="side-tabs">
         <div class="side-tab active"><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg> Outline</div>
         <div class="side-tab"><svg class="i" aria-hidden="true"><use href="#i-problems"/></svg> Problems <span class="badge">3</span></div>
@@ -863,7 +900,7 @@ kbd {
         <div style="padding:0 8px">
           <div class="group-label">PARAMETERS <span class="what">· set per character</span></div>
           <div class="outline-row"><svg class="i" aria-hidden="true"><use href="#i-inspector"/></svg> greeting <span class="ty">Text</span></div>
-          <div class="outline-row"><svg class="i" aria-hidden="true"><use href="#i-prefab"/></svg> gift <span class="ty">Item</span></div>
+          <div class="outline-row"><svg class="i" aria-hidden="true"><use href="#i-prefab"/></svg> gift <span class="ty">Asset&lt;Item&gt;</span></div>
           <div class="group-label">STATE <span class="what">· remembered</span></div>
           <div class="outline-row"><svg class="i" aria-hidden="true"><use href="#i-save"/></svg> gave_berry <span class="ty">Bool</span></div>
           <div class="group-label">EVENTS</div>
@@ -886,6 +923,7 @@ kbd {
           <div class="tiny-hint" style="margin-top:12px"><svg class="i" aria-hidden="true"><use href="#i-cards"/></svg> Every snippet is also a card in the Cards view.</div>
         </div>
       </div>
+
     </div>
 
     <!-- editor column -->
@@ -897,7 +935,9 @@ kbd {
         <span class="vtool"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg> <span class="lbl" style="color:var(--text-secondary)">Find</span></span>
         <div class="sep"></div>
         <span class="chip err" style="height:28px"><svg class="i" aria-hidden="true"><use href="#i-error"/></svg> Draft has 1 error</span>
-        <span class="chip" style="height:28px"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg> Play uses revision 3, the last good one</span>
+
+        <span class="chip" style="height:28px"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg> Preview keeps rev 12 until the draft builds</span>
+
         <div class="grow"></div>
         <span class="vtool"><svg class="i i18" aria-hidden="true"><use href="#i-minus"/></svg></span>
         <span class="vtool"><span class="val mono" style="font-size:13px">15 px</span></span>
@@ -905,6 +945,7 @@ kbd {
         <div class="sep"></div>
         <span class="vtool active"><svg class="i" aria-hidden="true"><use href="#i-book"/></svg> Help <kbd>F1</kbd></span>
       </div>
+
 
       <div class="editor">
         <div class="gutter">
@@ -936,14 +977,16 @@ kbd {
 <div class="l"><span class="c"># Greets every visitor and gives a sunberry to the first one.</span></div>
 <div class="l"><span class="k">object</span> <span class="t">Guide</span></div>
 <div class="l">  <span class="k">param</span> greeting<span class="p">:</span> <span class="t">Text</span> <span class="p">=</span> <span class="s">"Welcome to Meadowbrook!"</span></div>
-<div class="l">  <span class="k">param</span> gift<span class="p">:</span> <span class="t">Item</span> <span class="p">=</span> <span class="f">asset</span><span class="p">(</span><span class="s">"items/sunberry.item"</span><span class="p">)</span></div>
+<div class="l">  <span class="k">param</span> gift<span class="p">:</span> <span class="t">Asset</span><span class="p">&lt;</span><span class="t">Item</span><span class="p">&gt;</span> <span class="p">=</span> <span class="f">asset</span><span class="p">(</span><span class="s">"items/sunberry.item"</span><span class="p">)</span></div>
 <div class="l">  <span class="k">state</span> gave_berry<span class="p">:</span> <span class="t">Bool</span> <span class="p">=</span> <span class="n">false</span></div>
 <div class="l"> </div>
 <div class="l">  <span class="k">on</span> <span class="e">interact</span><span class="p">(</span>player<span class="p">)</span></div>
 <div class="l">    <span class="k">say</span> greeting <span class="k">to</span> player</div>
 <div class="l">    <span class="k">if not</span> gave_berry</div>
 <div class="l">      <span class="k">say</span> <span class="s">"Take this, it's good for the road."</span> <span class="k">to</span> player</div>
+
 <div class="l cur">      <span class="k">do</span> <span class="f">inventory</span><span class="p">.</span><span class="caret"></span></div>
+
 <div class="l">      <span class="k">set</span> gave_berry <span class="p">=</span> <span class="n">true</span></div>
 <div class="l">    <span class="k">else</span></div>
 <div class="l">      <span class="k">call</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> player<span class="p">)</span></div>
@@ -951,10 +994,13 @@ kbd {
 <div class="l">  <span class="k">end</span></div>
 <div class="l"> </div>
 <div class="l">  <span class="k">proc</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> <span class="t">Entity</span><span class="p">)</span></div>
+
 <div class="l">    <span class="k">say</span> <span class="s">"The old bridge is east, past the tall grass."</span> <span class="k">to</span> <span class="sq">playr</span></div>
+
 <div class="l">  <span class="k">end</span></div>
 <div class="l"><span class="k">end</span></div>
         </div>
+
 
         <!-- completion popup under the caret on line 12 -->
         <div class="ac" style="left:150px;top:304px">
@@ -965,13 +1011,14 @@ kbd {
             <div class="item"><span class="kind">A</span><span><span class="m">inventory.</span>take</span><span class="sig">action</span></div>
           </div>
           <div class="doc">
-            <div class="sigline">give(owner: Entity, item: Item, count: Int = 1)</div>
+            <div class="sigline">give(owner: Entity, item: Asset&lt;Item&gt;, count: Int = 1)</div>
             Puts items in someone's bag and shows a small “Got 1 Sunberry” note.
             <div class="foot"><kbd>Enter</kbd> insert <kbd>F1</kbd> more · from keepkin.items 0.1</div>
           </div>
         </div>
 
-        <!-- diagnostic hover card on the squiggle (line 20) -->
+
+        <!-- diagnostic card on the squiggle (line 20) -->
         <div class="hovercard" style="left:580px;top:504px">
           <div class="hc-head"><svg class="i c-err" aria-hidden="true"><use href="#i-error"/></svg> Unknown name <code>playr</code> <span class="code-id">PS0102 · error</span></div>
           <div class="hc-body">Nothing called <code>playr</code> exists in <code>farewell</code>. Its only input is <code>player</code>.</div>
@@ -981,10 +1028,12 @@ kbd {
       </div>
 
       <div class="hintbar">
+
         <b>Text view</b><span class="dot">·</span><kbd>Ctrl Space</kbd> suggestions<span class="dot">·</span>
         <kbd>F1</kbd> help for the word at the cursor<span class="dot">·</span>
         <kbd>F8</kbd> next problem<span class="dot">·</span>
         <kbd>Ctrl S</kbd> save the draft, even with errors
+
       </div>
     </div>
 
@@ -1006,6 +1055,10 @@ kbd {
           <span class="pn">text</span><span class="pt">Text</span><span>What to show, up to 200 characters.</span>
           <span class="pn">player</span><span class="pt">Entity</span><span>Who sees it. Usually the player from the event.</span>
         </div>
+        <div class="fullcall">
+          <div class="lbl"><svg class="i" aria-hidden="true"><use href="#i-info"/></svg> Your line 9, written as the full call</div>
+          <div class="sigbox"><span style="color:var(--syntax-keyword)">do</span> <span style="color:var(--syntax-call)">patina.show_dialogue</span><span class="c3">(</span>text<span class="c3">:</span> greeting<span class="c3">,</span> to<span class="c3">:</span> player<span class="c3">)</span></div>
+        </div>
         <div class="example">
           <div class="code">
 <div class="l"><span class="k">on</span> <span class="e">interact</span><span class="p">(</span>player<span class="p">)</span></div>
@@ -1018,14 +1071,13 @@ kbd {
             <span class="grow"></span><span class="t-small c3">Runs in a throwaway preview</span>
           </div>
         </div>
-        <div class="preview-frame" style="width:440px;height:200px">
-          <div class="pv-art" style="width:440px;height:200px;background:url(assets/scene.png) -92px -470px / 1280px 1088px"></div>
+        <div class="preview-frame" style="width:440px;height:168px">
+          <div class="pv-art" style="width:440px;height:168px;background:url(assets/scene.png) -92px -490px / 1280px 1088px"></div>
           <div class="pv-tag"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg> Example preview</div>
           <div class="dialogue"><span class="who">Rowan</span>Lovely weather for a walk!</div>
         </div>
         <div class="bullets">
           <div><svg class="i" aria-hidden="true"><use href="#i-lightbulb"/></svg> The box stays open until the player closes it. Your script does not wait for that.</div>
-          <div><svg class="i" aria-hidden="true"><use href="#i-info"/></svg> Same as <code>do patina.show_dialogue(text:, to:)</code></div>
         </div>
         <div class="t-small c3">Related: <span class="link">on interact</span> · <span class="link">if … else</span> · <span class="link">do</span></div>
       </div>
@@ -1033,10 +1085,14 @@ kbd {
   </div>
 
   <div class="statusbar">
+
     <span class="sb"><span style="width:8px;height:8px;border-radius:50%;background:var(--copper)"></span><span class="strong">Draft not saved</span></span>
-    <span class="sb">Play runs revision 3</span>
+    <span class="sb"><svg class="i" aria-hidden="true"><use href="#i-history"/></svg> Preview running rev 12, edited since</span>
+
     <div class="grow"></div>
+
     <span class="sb mono">Ln 12, Col 20</span>
+
     <span class="sb">Patina Script 1</span>
     <span class="sb">2 spaces · UTF-8</span>
     <span class="sb c-err"><svg class="i" aria-hidden="true"><use href="#i-error"/></svg> 1</span>

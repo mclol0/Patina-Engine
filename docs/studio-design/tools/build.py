@@ -38,6 +38,7 @@ PAGES = [
     ("map-workspace-compact", "dark", "map-workspace-compact-dark.png", 1024, 640, 1),
     ("script-editor", "dark", "script-editor-dark.png", 1920, 1080, 1),
     ("script-editor", "light", "script-editor-light.png", 1920, 1080, 1),
+    ("script-editor:broken-play", "dark", "script-editor-broken-play-dark.png", 1920, 1080, 1),
     ("start-screen", "dark", "start-screen-dark.png", 1920, 1080, 1),
 ]
 # Sheets render last: the contact sheet embeds the PNGs above and the icon sheet.

@@ -134,7 +134,7 @@ Other checked pairs: the Problems count digit on `warning` is 9.4:1 dark and 5.1
 |---|---|---|---|
 | `syntax.keyword` | `#E39A6B` | `#A44E17` | `object param state on if not else end say to do set call proc`, semibold |
 | `syntax.event` | `#62D5BC` | `#0F6E5D` | trigger names after `on`, such as `interact` |
-| `syntax.type` | `#8CC4F5` | `#1F5FA8` | `Text Bool Int Entity Tile Item`, object names |
+| `syntax.type` | `#8CC4F5` | `#1F5FA8` | `Text Bool Int Entity Tile`, asset types such as `Asset<Item>`, object names |
 | `syntax.string` | `#B5D98A` | `#3E7A12` | string literals |
 | `syntax.number` | `#E8C26A` | `#8A5A00` | numbers, `true`, `false` |
 | `syntax.call` | `#C9B3F0` | `#6D45B0` | procedures, registry actions and queries such as `inventory.give`, `asset(...)` |
@@ -233,12 +233,16 @@ Track `bg.sunken` with a `border.default` edge, 3 px padding, radius 9. Segment 
 | Primary | `accent` fill, `text.on-accent` | `accent.hover` | `accent.pressed` | `bg.raised`, `text.disabled` |
 | Play | `copper` fill, `text.on-copper`, filled play icon, `F5` key cap | `copper.hover` | `copper.pressed` | never disabled: if the scene cannot run, Play opens Problems at the cause |
 | Stop (while playing) | same slot and size as Play, `bg.raised` with a 1 px `copper` border, stop icon, "Stop", `Esc` | `bg.hover` | `bg.pressed` | n/a |
+| Revision badge | shown left of Stop when the running preview is older than the draft: `copper.subtle` fill, history icon, "Preview: rev 12" in `copper.text`, "· edited since" in `text.secondary`, same height as Play | `bg.hover` | n/a | hidden when the preview matches the draft or nothing runs |
 | Secondary | `bg.raised`, 1 px `border.default` | `bg.hover`, `border.control` | `bg.pressed` | transparent, `border.subtle` |
 | Ghost | transparent, `text.secondary` | `bg.hover`, `text.primary` | `bg.pressed` | `text.disabled` |
 | Dashed (add) | transparent, 1 px dashed `border.control`, `text.secondary` | `bg.hover` | `bg.pressed` | `text.disabled` |
 | Icon button | 34 × 34 (28 small), transparent, icon `text.secondary` | `bg.hover` | `bg.pressed` | `text.disabled` |
 
 Heights 28 / 34 / 40, radius 7 (5 for small), label 14/550 (13 for small, 15 for large), icon 18, gap 8.
+
+### Play blocked banner
+When Play is pressed on a draft with errors, no preview starts and Play stays Play. A 48 px banner appears under the editor toolbar: `error.subtle` fill, a 1 px `error` rule at 40%, the error icon, a bold "Fix 1 problem to play." and one plain sentence ("Play didn't start because guide.pscript line 20 has an error. Your draft is safe."), plus **Show all problems** and a close button. At the same time the Problems tab opens with the first error selected, keyboard focus moves to the error's span in the editor (inset focus ring on the editor, the span tinted `error` at 18% with a 1 px `error` outline), and the error card opens with Enter bound to its fix. Warnings never block Play.
 
 ### Problems button
 Kept apart from Play by the header divider and 12 px. Severity decides its style: warnings only → `warning.subtle` fill, `warning` triangle icon, count pill on `warning`; any error → `error.subtle`, octagon icon, and one count pill per severity (error first). Zero problems → a secondary button with a `success` check and "No problems". The label "Problems" stays visible at every width.
