@@ -8,7 +8,7 @@ use glam::{UVec2, Vec2};
 
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
-use crate::instance::{SpriteInstance, pack_sprite_instance};
+use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom};
 use crate::math::SceneView;
 use crate::palette::index_texels;
 use crate::scene_target::SceneTarget;
@@ -271,7 +271,7 @@ impl SpriteBatcher {
                 stats.missing_image += 1;
                 continue;
             };
-            let Some(instance) = pack_sprite_instance(sprite, size) else {
+            let Some(instance) = pack_sprite_instance_for_zoom(sprite, size, view.zoom) else {
                 stats.missing_image += 1;
                 continue;
             };

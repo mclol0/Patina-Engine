@@ -130,6 +130,15 @@ pub struct ViewportConfig {
     /// (`scale_factor = 1`, keeping integer UI scale independent).
     #[serde(default)]
     pub sharp_upscale_below_scale: Option<u32>,
+    /// Opt-in internal scene sample density per logical world pixel (`1` by default; `2` renders
+    /// a `2×` `SceneTarget` such as `1280×720` for a `640×360` logical view while preserving
+    /// logical coordinates, physics, camera framing, and independent UI scale).
+    #[serde(default = "default_scene_density")]
+    pub scene_density: u32,
+}
+
+const fn default_scene_density() -> u32 {
+    1
 }
 
 impl Default for ViewportConfig {
@@ -143,6 +152,7 @@ impl Default for ViewportConfig {
             min_view_size: None,
             max_view_size: None,
             sharp_upscale_below_scale: None,
+            scene_density: 1,
         }
     }
 }

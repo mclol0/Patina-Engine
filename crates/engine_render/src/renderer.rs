@@ -150,7 +150,7 @@ impl Renderer {
             .as_ref()
             .map_or(viewport.internal_size, SurfaceState::size);
         let layout = ViewportLayout::compute_clamped(viewport, size, gpu.max_texture_dimension());
-        let scene = SceneTarget::new(&gpu.device, layout.logical_size);
+        let scene = SceneTarget::new(&gpu.device, layout.scene_size());
         let sprites = SpriteBatcher::new(&gpu);
         Self {
             gpu,
@@ -331,10 +331,18 @@ impl Renderer {
             output_format,
             self.gpu.max_texture_dimension(),
         );
-        self.scene
-            .ensure_size(&self.gpu.device, plan.layout.logical_size);
-        let view = SceneView::new(camera.position, camera.zoom, plan.layout.logical_size);
-        let shift = sub_pixel_shift(view.snap.frac, plan.layout.scale);
+        let scene_size = plan.layout.scene_size();
+        let density = plan.layout.scene_density.max(1);
+        self.scene.ensure_size(&self.gpu.device, scene_size);
+        let view = SceneView::new(
+            camera.position,
+            camera.zoom.saturating_mul(density),
+            scene_size,
+        );
+        let shift = plan
+            .layout
+            .texel_upscale()
+            .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts));
 
         let sprites = render_world
             .get::<ExtractedSprites>()

@@ -440,3 +440,91 @@ fn composite_sharp_bilinear_960x540_and_capped_expand_1600x900() {
     let ui = renderer.ui_target().unwrap();
     assert_eq!((ui.scale, ui.logical_size), (2, UVec2::new(800, 450)));
 }
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn scene_density_2x_renders_hd_sprites_1_to_1_at_1280x720_and_downsamples_at_960x540() {
+    let gpu = gpu();
+    let cfg = ViewportConfig {
+        internal_size: LOGICAL,
+        scaling_mode: ScalingMode::Expand,
+        min_view_size: Some(UVec2::new(568, 320)),
+        max_view_size: Some(UVec2::new(880, 400)),
+        sharp_upscale_below_scale: Some(2),
+        scene_density: 2,
+        clear_color: Color::from_rgba8(CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3]),
+        ..ViewportConfig::default()
+    };
+
+    // A 2x2 HD sprite drawn with linear scale 0.5 covers 1x1 logical world unit = exact 2x2
+    // physical pixels at 1280x720 (`1:1` native HD texels!).
+    let mut assets = AssetServer::new("");
+    let hd_quad = assets.insert(image(2, 2, &[R, G, B, Y]));
+    let mut hd_sprite = sprite(&hd_quad, 0.0, 0.0, RenderLayer::ACTORS, 1);
+    hd_sprite.linear = glam::Mat2::from_diagonal(Vec2::splat(0.5));
+    // Also place a 1x1 sprite at bottom-right logical corner (639, 359) to prove 960x540 downsample
+    // covers the entire 640x360 logical frame without cropping.
+    const MAGENTA: Rgba = [255, 0, 255, 255];
+    let corner_img = assets.insert(image(1, 1, &[MAGENTA]));
+    let corner_sprite = sprite(&corner_img, 639.0, 359.0, RenderLayer::ACTORS, 2);
+
+    let mut res = Resources::new();
+    res.insert(assets);
+    let mut render_world = Resources::new();
+    render_world.insert(ExtractedSprites {
+        sprites: vec![hd_sprite, corner_sprite],
+    });
+    render_world.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: LOGICAL.as_vec2() * 0.5,
+            zoom: 1,
+        },
+        viewport: cfg.clone(),
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &cfg);
+
+    // 1) Exact 1280x720: 1:1 native HD texels (pixel (0,0)=R, (1,0)=G, (0,1)=B, (1,1)=Y), while UI
+    // stays at crisp 2x (640x360).
+    let hd_size = UVec2::new(1280, 720);
+    let tex_720 = output_texture(renderer.gpu(), hd_size, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let target_720 = ExternalTarget {
+        view: tex_720.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: hd_size,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    let stats_720 = renderer.render_to_external(&render_world, &res, &target_720);
+    assert!(stats_720.rendered);
+    assert_eq!((stats_720.scale, stats_720.output_size), (2, hd_size));
+    let ui_720 = renderer.ui_target().unwrap();
+    assert_eq!((ui_720.scale, ui_720.logical_size), (2, LOGICAL));
+
+    let px_720 = read_texture_rgba8(renderer.gpu(), &tex_720).unwrap();
+    assert_eq!(pixel(&px_720, hd_size.x, 0, 0), R);
+    assert_eq!(pixel(&px_720, hd_size.x, 1, 0), G);
+    assert_eq!(pixel(&px_720, hd_size.x, 0, 1), B);
+    assert_eq!(pixel(&px_720, hd_size.x, 1, 1), Y);
+    assert_eq!(pixel(&px_720, hd_size.x, 1279, 719), MAGENTA);
+
+    // 2) Graceful reduced 960x540 viewport: full 1280x720 scene downsampled into 960x540 (bottom-right
+    // corner sprite at logical (639, 359) lands on physical (959, 539), UI stays 1x 960x540).
+    let small_size = UVec2::new(960, 540);
+    let tex_540 = output_texture(
+        renderer.gpu(),
+        small_size,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let target_540 = ExternalTarget {
+        view: tex_540.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: small_size,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    let stats_540 = renderer.render_to_external(&render_world, &res, &target_540);
+    assert!(stats_540.rendered);
+    assert_eq!((stats_540.scale, stats_540.output_size), (1, small_size));
+    let ui_540 = renderer.ui_target().unwrap();
+    assert_eq!((ui_540.scale, ui_540.logical_size), (1, small_size));
+
+    let px_540 = read_texture_rgba8(renderer.gpu(), &tex_540).unwrap();
+    assert_eq!(pixel(&px_540, small_size.x, 959, 539), MAGENTA);
+}

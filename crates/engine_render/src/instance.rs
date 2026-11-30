@@ -80,6 +80,16 @@ fn resolve_source_rect(rect: Option<SpriteRect>, image_size: UVec2) -> Option<Sp
 /// is snapped to whole world pixels (`floor(x + 0.5)`) so sprites never change texel phase.
 /// Returns `None` for empty frames or non-finite transforms.
 pub fn pack_sprite_instance(sprite: &ExtractedSprite, image_size: UVec2) -> Option<SpriteInstance> {
+    pack_sprite_instance_for_zoom(sprite, image_size, 1)
+}
+
+/// Same as [`pack_sprite_instance`], snapping the quad origin to `1 / zoom` world units (i.e.
+/// whole `SceneTarget` texels when rendering at higher `scene_density` or camera `zoom`).
+pub fn pack_sprite_instance_for_zoom(
+    sprite: &ExtractedSprite,
+    image_size: UVec2,
+    zoom: u32,
+) -> Option<SpriteInstance> {
     if image_size.x == 0 || image_size.y == 0 {
         return None;
     }
@@ -99,7 +109,8 @@ pub fn pack_sprite_instance(sprite: &ExtractedSprite, image_size: UVec2) -> Opti
     if !origin.is_finite() || !linear.is_finite() || !sprite.translation.z.is_finite() {
         return None;
     }
-    let origin = (origin + Vec2::splat(0.5)).floor();
+    let z = zoom.max(1) as f32;
+    let origin = (origin * z + Vec2::splat(0.5)).floor() / z;
     let axis_x = linear * Vec2::new(size.x, 0.0);
     let axis_y = linear * Vec2::new(0.0, size.y);
 

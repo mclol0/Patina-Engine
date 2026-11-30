@@ -14,15 +14,18 @@ pub const DEPTH_RANGE: f32 = 65_536.0;
 pub struct ViewportLayout {
     /// Physical surface size in pixels.
     pub surface_size: UVec2,
-    /// Logical scene size `W × H` in texels (excluding the 1-texel margin). Equals
+    /// Logical scene size `W × H` in world units (excluding the margin). Equals
     /// `ViewportConfig::internal_size` except in `Expand` mode, where it grows to fill the
-    /// window in whole texels.
+    /// window in whole logical units.
     pub logical_size: UVec2,
-    /// Whole-number upscale factor `S >= 1`.
+    /// Whole-number logical upscale factor `S >= 1`.
     pub scale: u32,
+    /// Internal `SceneTarget` sample density per logical world unit (`1` by default; `2` for
+    /// opt-in `2×` HD world rendering).
+    pub scene_density: u32,
     /// Top-left of the `W*S × H*S` aperture on the surface (negative when cropped).
     pub dst_origin: IVec2,
-    /// Aperture size `logical_size * scale` in physical pixels.
+    /// Aperture size `logical_size * scale` in physical pixels (or fitted aspect size).
     pub dst_size: UVec2,
 }
 
@@ -38,20 +41,22 @@ impl ViewportLayout {
             surface_size,
             logical_size: vp.logical_size.max(UVec2::ONE),
             scale: vp.scale_factor.max(1),
+            scene_density: config.scene_density.max(1),
             dst_origin: vp.dst_origin_px,
             dst_size: vp.dst_size_px,
         }
     }
 
     /// Same as [`compute`](Self::compute), but clamps the logical size so the
-    /// `(W+2)×(H+2)` scene target fits in `max_texture_dimension` texels.
+    /// `(W*D + 2) × (H*D + 2)` scene target fits in `max_texture_dimension` texels.
     pub fn compute_clamped(
         config: &ViewportConfig,
         surface_size: UVec2,
         max_texture_dimension: u32,
     ) -> Self {
         let mut layout = Self::compute(config, surface_size);
-        let max_logical = UVec2::splat(max_texture_dimension.saturating_sub(2).max(1));
+        let density = layout.scene_density.max(1);
+        let max_logical = UVec2::splat((max_texture_dimension.saturating_sub(2) / density).max(1));
         if layout.logical_size.cmpgt(max_logical).any() {
             let clamped = layout.logical_size.min(max_logical);
             let old_dst = layout.dst_size;
@@ -80,9 +85,24 @@ impl ViewportLayout {
         self.dst_size != self.logical_size * self.scale.max(1)
     }
 
+    /// Interior `SceneTarget` resolution in texels (`logical_size * scene_density`, excluding the
+    /// 1-texel margin on each side).
+    pub fn scene_size(&self) -> UVec2 {
+        self.logical_size.max(UVec2::ONE) * self.scene_density.max(1)
+    }
+
+    /// Whole-number physical pixels per `SceneTarget` texel when `dst_size` is an exact integer
+    /// multiple of [`scene_size`](Self::scene_size), or `None` when fractional / downsampling
+    /// composite filtering is required.
+    pub fn texel_upscale(&self) -> Option<u32> {
+        let density = self.scene_density.max(1);
+        (!self.is_fractional_upscale() && self.scale.is_multiple_of(density))
+            .then(|| (self.scale / density).max(1))
+    }
+
     /// Size of the scene target including the 1-texel margin on every edge.
     pub fn scene_target_size(&self) -> UVec2 {
-        self.logical_size + UVec2::splat(2)
+        self.scene_size() + UVec2::splat(2)
     }
 }
 
@@ -138,14 +158,14 @@ pub fn composite_source_texel(
     if d.x < 0 || d.y < 0 || d.x >= size.x || d.y >= size.y {
         return None;
     }
-    let scale = layout.scale.max(1) as i32;
+    let scale = layout.texel_upscale().unwrap_or(layout.scale.max(1)) as i32;
     let max = layout.scene_target_size().as_ivec2() - IVec2::ONE;
     Some(((d + shift) / scale + IVec2::ONE).clamp(IVec2::ZERO, max))
 }
 
-/// 4-tap sharp-bilinear sample coordinates `(t0, t1, blend)` in `SceneTarget` texel space for
-/// physical pixel `pixel`, or `None` for a letterbox bar. Mirrors the fractional branch of
-/// `composite.wgsl`.
+/// 4-tap sharp-bilinear (or linear-light bilinear downsample when `dst_size < scene_size`) sample
+/// coordinates `(t0, t1, blend)` in `SceneTarget` texel space for physical pixel `pixel`, or
+/// `None` for a letterbox bar. Mirrors the filtered branch of `composite.wgsl`.
 pub fn composite_sharp_bilinear_sample(
     layout: &ViewportLayout,
     sub_texel_frac: Vec2,
@@ -156,27 +176,20 @@ pub fn composite_sharp_bilinear_sample(
     if d.x < 0 || d.y < 0 || d.x >= dst.x || d.y >= dst.y {
         return None;
     }
-    let logical = layout.logical_size.max(UVec2::ONE).as_ivec2();
-    let scale_xy = (dst.as_vec2() / logical.as_vec2()).max(Vec2::ONE);
+    let scene = layout.scene_size().max(UVec2::ONE).as_ivec2();
+    let raw_scale_xy = (dst.as_vec2() / scene.as_vec2()).max(Vec2::splat(0.0001));
+    let sharpness = raw_scale_xy.max(Vec2::ONE);
     let frac = sub_texel_frac.clamp(Vec2::ZERO, Vec2::ONE);
-    let src = (d.as_vec2() + Vec2::splat(0.5)) / scale_xy + frac;
+    let src = (d.as_vec2() + Vec2::splat(0.5)) / raw_scale_xy + frac;
     let centered = src - Vec2::splat(0.5);
     let base_floor = centered.floor();
     let f = centered - base_floor;
     let f_sharp =
-        ((f - Vec2::splat(0.5)) * scale_xy + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
+        ((f - Vec2::splat(0.5)) * sharpness + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
     let min_t = IVec2::ONE;
     let max_t = IVec2::new(
-        if frac.x > 0.0 {
-            logical.x + 1
-        } else {
-            logical.x
-        },
-        if frac.y > 0.0 {
-            logical.y + 1
-        } else {
-            logical.y
-        },
+        if frac.x > 0.0 { scene.x + 1 } else { scene.x },
+        if frac.y > 0.0 { scene.y + 1 } else { scene.y },
     );
     let base_i = base_floor.as_ivec2();
     let t0 = (base_i + IVec2::ONE).clamp(min_t, max_t);
@@ -576,5 +589,46 @@ mod tests {
         assert!(actor_a < actor_b);
         assert_eq!(actor_b_bias.z_bias(), 1);
         assert_eq!(overhead.layer(), RenderLayer::OVERHEAD.0);
+    }
+
+    #[test]
+    fn scene_density_2x_preserves_logical_layout_while_doubling_scene_target() {
+        let cfg = ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            scene_density: 2,
+            ..ViewportConfig::default()
+        };
+
+        // 1280x720: logical 640x360, UI scale 2, SceneTarget 1280x720 -> exact 1:1 texel_upscale.
+        let l_720 = ViewportLayout::compute(&cfg, UVec2::new(1280, 720));
+        assert_eq!(l_720.logical_size, UVec2::new(640, 360));
+        assert_eq!(l_720.scale, 2);
+        assert_eq!(l_720.scene_size(), UVec2::new(1280, 720));
+        assert_eq!(l_720.texel_upscale(), Some(1));
+
+        // 1440x810 (960x540 @ 150% DPI): logical 720x400, SceneTarget 1440x800 -> exact 1:1 texel_upscale.
+        let l_810 = ViewportLayout::compute(&cfg, UVec2::new(1440, 810));
+        assert_eq!(l_810.logical_size, UVec2::new(720, 400));
+        assert_eq!(l_810.scene_size(), UVec2::new(1440, 800));
+        assert_eq!(l_810.texel_upscale(), Some(1));
+
+        // 1920x1080: logical 640x360, UI scale 3, SceneTarget 1280x720 -> 1.5x sharp-bilinear.
+        let l_1080 = ViewportLayout::compute(&cfg, UVec2::new(1920, 1080));
+        assert_eq!(l_1080.scale, 3);
+        assert_eq!(l_1080.scene_size(), UVec2::new(1280, 720));
+        assert_eq!(l_1080.texel_upscale(), None);
+
+        // 960x540: graceful 0.75x downsample of full 1280x720 SceneTarget into 960x540 (no crop).
+        let l_540 = ViewportLayout::compute(&cfg, UVec2::new(960, 540));
+        assert_eq!(l_540.scale, 1);
+        assert_eq!(l_540.scene_size(), UVec2::new(1280, 720));
+        assert_eq!(l_540.texel_upscale(), None);
+        let (t0, t1, _) =
+            composite_sharp_bilinear_sample(&l_540, Vec2::ZERO, IVec2::new(959, 539)).unwrap();
+        assert_eq!((t0, t1), (IVec2::new(1279, 719), IVec2::new(1280, 720)));
     }
 }

@@ -39,7 +39,7 @@ impl CompositeUniform {
             dst_origin: layout.dst_origin.to_array(),
             dst_size: layout.dst_size.as_ivec2().to_array(),
             shift: shift.to_array(),
-            scale: layout.scale.max(1) as i32,
+            scale: layout.texel_upscale().unwrap_or(0) as i32,
             srgb_output: u32::from(srgb_output),
             bar_color: bar_color.to_array(),
         }

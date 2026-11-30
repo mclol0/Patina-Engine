@@ -64,7 +64,7 @@ pub use extract::{
     extract_sprites,
 };
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
-pub use instance::{SpriteInstance, pack_sprite_instance};
+pub use instance::{SpriteInstance, pack_sprite_instance, pack_sprite_instance_for_zoom};
 pub use math::{
     CameraSnap, DEPTH_RANGE, SceneView, SpriteSortKey, ViewportLayout,
     composite_sharp_bilinear_sample, composite_source_texel, ordered_f32_bits, sub_pixel_shift,

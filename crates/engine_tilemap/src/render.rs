@@ -146,6 +146,9 @@ pub struct TilemapConfig {
     pub levels: Option<Vec<String>>,
     /// Skip layers saved hidden in the editor (default `true`).
     pub respect_editor_visibility: bool,
+    /// Texture pixel multiplier relative to the LDtk logical `tile_grid_size` (`1` by default;
+    /// `2` when mounting a `2×` HD tileset atlas such as `64×64` tiles onto a `32×32` logical grid).
+    pub atlas_scale: u32,
 }
 
 impl Default for TilemapConfig {
@@ -157,11 +160,19 @@ impl Default for TilemapConfig {
             animation_schema: TileAnimationSchema::default(),
             levels: None,
             respect_editor_visibility: true,
+            atlas_scale: 1,
         }
     }
 }
 
 impl TilemapConfig {
+    /// Builder: sets the HD tileset pixel scale relative to the logical LDtk grid (`1` by default).
+    #[must_use]
+    pub fn with_atlas_scale(mut self, scale: u32) -> Self {
+        self.atlas_scale = scale.max(1);
+        self
+    }
+
     /// Builder: settings for layer `identifier`.
     #[must_use]
     pub fn with_layer(
@@ -457,6 +468,12 @@ impl Tilemap {
         params: &TileExtractParams,
     ) -> usize {
         let mut drawn = 0;
+        let atlas_scale = self.config.atlas_scale.max(1);
+        let tile_linear = if atlas_scale == 1 {
+            Mat2::IDENTITY
+        } else {
+            Mat2::from_diagonal(Vec2::splat(1.0 / atlas_scale as f32))
+        };
         for layer in &self.layers {
             let Some(image) = self.images.get(&layer.tileset_uid) else {
                 continue;
@@ -470,7 +487,10 @@ impl Tilemap {
                 }
                 drawn += 1;
                 for tile in &chunk.tiles {
-                    let rect = match tile.animation.and_then(|a| self.animations.get(a as usize)) {
+                    let logical_rect = match tile
+                        .animation
+                        .and_then(|a| self.animations.get(a as usize))
+                    {
                         Some(anim) => {
                             let frame =
                                 anim.animation
@@ -479,11 +499,23 @@ impl Tilemap {
                         }
                         None => tile.rect,
                     };
-                    let size = rect.size().as_vec2();
+                    let logical_size = logical_rect.size().as_vec2();
+                    let rect = if atlas_scale == 1 {
+                        logical_rect
+                    } else {
+                        SpriteRect::new(
+                            logical_rect.x.saturating_mul(atlas_scale),
+                            logical_rect.y.saturating_mul(atlas_scale),
+                            logical_rect.width.saturating_mul(atlas_scale),
+                            logical_rect.height.saturating_mul(atlas_scale),
+                        )
+                    };
                     let position = tile.position + params.offset;
-                    // Centre pivot: flipping mirrors the tile in place.
-                    let pivot = size * 0.5;
-                    let sort_key = settings.sort_key(position.y + size.y, layer.draw_index);
+                    // Centre pivot in source-texel space: flipping mirrors the tile in place inside
+                    // its logical cell (`position .. position + logical_size`).
+                    let pivot = rect.size().as_vec2() * 0.5;
+                    let logical_half = logical_size * 0.5;
+                    let sort_key = settings.sort_key(position.y + logical_size.y, layer.draw_index);
                     out.push(ExtractedSprite {
                         image: image.clone(),
                         source_rect: Some(rect),
@@ -492,8 +524,12 @@ impl Tilemap {
                         tint: Color::rgba(tint[0], tint[1], tint[2], tint[3] * tile.alpha),
                         pivot,
                         palette: settings.palette.clone(),
-                        translation: Vec3::new(position.x + pivot.x, position.y + pivot.y, 0.0),
-                        linear: Mat2::IDENTITY,
+                        translation: Vec3::new(
+                            position.x + logical_half.x,
+                            position.y + logical_half.y,
+                            0.0,
+                        ),
+                        linear: tile_linear,
                         sort_key,
                         stable_id: TILE_ID_BIT
                             | ((params.id_salt & 0x7FFF) << 48)
@@ -510,3 +546,90 @@ impl Tilemap {
 /// Tiles' stable ids have the top bit set, so at fully equal keys they sort after entity
 /// sprites (whose ids are entity bits).
 const TILE_ID_BIT: u64 = 1 << 63;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_render::pack_sprite_instance_for_zoom;
+    use glam::UVec2;
+
+    #[test]
+    fn atlas_scale_2x_extracts_64px_source_rects_into_exact_32px_logical_cells() {
+        let ldtk = r#"{
+            "defs": {
+                "tilesets": [{
+                    "uid": 1,
+                    "identifier": "Tiles",
+                    "relPath": "tiles.png",
+                    "pxWid": 512,
+                    "pxHei": 512,
+                    "tileGridSize": 32,
+                    "spacing": 0,
+                    "padding": 0,
+                    "customData": [],
+                    "enumTags": []
+                }],
+                "layers": [{
+                    "uid": 10,
+                    "identifier": "Ground",
+                    "type": "Tiles",
+                    "gridSize": 32,
+                    "intGridValues": []
+                }]
+            },
+            "levels": [{
+                "identifier": "L0",
+                "uid": 100,
+                "worldX": 0,
+                "worldY": 0,
+                "pxWid": 64,
+                "pxHei": 32,
+                "fieldInstances": [],
+                "layerInstances": [{
+                    "__identifier": "Ground",
+                    "__type": "Tiles",
+                    "__gridSize": 32,
+                    "__cWid": 2,
+                    "__cHei": 1,
+                    "__opacity": 1.0,
+                    "__pxTotalOffsetX": 0,
+                    "__pxTotalOffsetY": 0,
+                    "__tilesetDefUid": 1,
+                    "layerDefUid": 10,
+                    "visible": true,
+                    "intGridCsv": [],
+                    "autoLayerTiles": [],
+                    "gridTiles": [
+                        { "px": [0, 0], "src": [32, 64], "f": 0, "t": 33, "a": 1.0 },
+                        { "px": [32, 0], "src": [64, 64], "f": 1, "t": 34, "a": 1.0 }
+                    ],
+                    "entityInstances": []
+                }]
+            }]
+        }"#;
+        let project = Arc::new(LdtkProject::from_json(ldtk, "").unwrap());
+        let mut assets = AssetServer::new("");
+        let hd_atlas = assets.insert(ImageAsset::solid(1024, 1024, [255; 4]));
+        let map = Tilemap::new(project, TilemapConfig::default().with_atlas_scale(2))
+            .with_tileset_image(1, hd_atlas);
+
+        let mut out = Vec::new();
+        assert_eq!(map.extract_into(&mut out, &TileExtractParams::default()), 1);
+        assert_eq!(out.len(), 2);
+
+        // Tile 0: 64x64 source rect at (64, 128), packed at zoom=2 covers [0, 0]..[32, 32] logical
+        // with zero seam against Tile 1 at [32, 0]..[64, 32].
+        assert_eq!(out[0].source_rect, Some(SpriteRect::new(64, 128, 64, 64)));
+        let i0 = pack_sprite_instance_for_zoom(&out[0], UVec2::splat(1024), 2).unwrap();
+        let i1 = pack_sprite_instance_for_zoom(&out[1], UVec2::splat(1024), 2).unwrap();
+        assert_eq!(
+            (i0.origin, i0.axis_x, i0.axis_y),
+            ([0.0, 0.0], [32.0, 0.0], [0.0, 32.0])
+        );
+        assert_eq!(
+            (i1.origin, i1.axis_x, i1.axis_y),
+            ([32.0, 0.0], [32.0, 0.0], [0.0, 32.0])
+        );
+        assert!(out[1].flip_x);
+    }
+}

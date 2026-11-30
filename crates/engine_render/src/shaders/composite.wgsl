@@ -63,7 +63,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let size = vec2<i32>(textureDimensions(scene));
     let logical_size = max(size - vec2<i32>(2), vec2<i32>(1));
-    if (all(params.dst_size == logical_size * params.scale)) {
+    if (params.scale > 0 && all(params.dst_size == logical_size * params.scale)) {
         let texel = clamp(
             (d + params.shift) / params.scale + vec2<i32>(1),
             vec2<i32>(0),
@@ -77,14 +77,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(color, 1.0);
     }
 
-    let scale_xy = max(vec2<f32>(params.dst_size) / vec2<f32>(logical_size), vec2<f32>(1.0));
+    let raw_scale_xy = max(
+        vec2<f32>(params.dst_size) / vec2<f32>(logical_size),
+        vec2<f32>(0.0001),
+    );
+    let sharpness = max(raw_scale_xy, vec2<f32>(1.0));
     let frac = clamp(params.sub_texel_frac, vec2<f32>(0.0), vec2<f32>(1.0));
-    let src = (vec2<f32>(d) + vec2<f32>(0.5)) / scale_xy + frac;
+    let src = (vec2<f32>(d) + vec2<f32>(0.5)) / raw_scale_xy + frac;
     let centered = src - vec2<f32>(0.5);
     let base_floor = floor(centered);
     let f = centered - base_floor;
     let f_sharp = clamp(
-        (f - vec2<f32>(0.5)) * scale_xy + vec2<f32>(0.5),
+        (f - vec2<f32>(0.5)) * sharpness + vec2<f32>(0.5),
         vec2<f32>(0.0),
         vec2<f32>(1.0),
     );
