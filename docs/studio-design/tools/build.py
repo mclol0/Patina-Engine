@@ -40,7 +40,8 @@ PAGES = [
     ("script-editor", "light", "script-editor-light.png", 1920, 1080, 1),
     ("start-screen", "dark", "start-screen-dark.png", 1920, 1080, 1),
 ]
-SHEETS = [("preview", "dark", "preview.png", 1920, 1080, 1), ("icons-sheet", "dark", "icons-sheet.png", 1600, 900, 1)]
+# Sheets render last: the contact sheet embeds the PNGs above and the icon sheet.
+SHEETS = [("icons-sheet", "dark", "icons-sheet.png", 1600, 900, 1), ("preview", "dark", "preview.png", 1920, 1080, 1)]
 
 
 def html_name(page, theme):
@@ -95,6 +96,9 @@ def build_html():
         text = tpl.read_text(encoding="utf-8")
         text = re.sub(r"<!--INCLUDE ([a-z0-9-]+)-->",
                       lambda m: (SRC / "partials" / f"{m.group(1)}.html").read_text(encoding="utf-8"), text)
+        grid = "".join(f'<div class="cell"><div class="big">{{i:{f.stem} 24}}</div><div class="sm">{{i:{f.stem} 16}}</div>'
+                       f'<div class="nm">{f.stem}</div></div>' for f in sorted(ICONS.glob("*.svg")))
+        text = text.replace("<!--ICON-GRID-->", grid)
         text = text.replace("<!--HEAD-->", head).replace("<!--SPRITE-->", sprite)
         text = re.sub(r"\{i:([a-z0-9-]+)(?: (\d+))?\}", icon_ref, text)
         text = re.sub(r"\{logo(?: (\d+))?\}", logo, text)
