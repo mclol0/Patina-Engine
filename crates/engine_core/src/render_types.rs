@@ -115,6 +115,21 @@ pub struct ViewportConfig {
     pub clear_color: Color,
     /// Global accessibility switch suppressing camera shake and rapid white screen flashes.
     pub reduced_motion: bool,
+    /// Optional minimum logical view `(W_min, H_min)` used to choose integer scale `s` in
+    /// `Expand` mode (`s = min(phys_w / W_min, phys_h / H_min)`). When `None`, `internal_size`
+    /// is used.
+    #[serde(default)]
+    pub min_view_size: Option<UVec2>,
+    /// Optional maximum logical view `(W_max, H_max)` capping `Expand` mode; physical pixels
+    /// beyond `logical_size * scale_factor` receive centred `clear_color` bars.
+    #[serde(default)]
+    pub max_view_size: Option<UVec2>,
+    /// Optional minimum integer scale threshold (`>= 2`): when computed integer scale `s` falls
+    /// below this value (small browser windows), `compute_viewport` renders `internal_size` and
+    /// fits the largest aspect-preserving aperture in `physical_size` for sharp-bilinear upscale
+    /// (`scale_factor = 1`, keeping integer UI scale independent).
+    #[serde(default)]
+    pub sharp_upscale_below_scale: Option<u32>,
 }
 
 impl Default for ViewportConfig {
@@ -125,26 +140,53 @@ impl Default for ViewportConfig {
             ui_scale: None,
             clear_color: Color::from_rgba8(18, 22, 32, 255),
             reduced_motion: false,
+            min_view_size: None,
+            max_view_size: None,
+            sharp_upscale_below_scale: None,
         }
     }
 }
 
-/// Computed integer viewport placement for a given physical window size.
+/// Fits `base_w × base_h` as large as possible inside `phys_w × phys_h` preserving aspect ratio.
+fn fit_aspect_aperture(base_w: u32, base_h: u32, phys_w: u32, phys_h: u32) -> (UVec2, glam::IVec2) {
+    let lhs = u64::from(phys_w) * u64::from(base_h);
+    let rhs = u64::from(phys_h) * u64::from(base_w);
+    let (dst_w, dst_h) = if lhs == rhs {
+        (phys_w, phys_h)
+    } else if lhs < rhs {
+        let h = ((lhs + u64::from(base_w) / 2) / u64::from(base_w))
+            .max(1)
+            .min(u64::from(phys_h)) as u32;
+        (phys_w, h)
+    } else {
+        let w = ((rhs + u64::from(base_h) / 2) / u64::from(base_h))
+            .max(1)
+            .min(u64::from(phys_w)) as u32;
+        (w, phys_h)
+    };
+    let ox = (phys_w as i32 - dst_w as i32) / 2;
+    let oy = (phys_h as i32 - dst_h as i32) / 2;
+    (UVec2::new(dst_w, dst_h), glam::IVec2::new(ox, oy))
+}
+
+/// Computed integer (or sharp-fractional fallback) viewport placement for a physical window size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputedViewport {
-    /// Logical internal target resolution to render (`internal_size` for `Letterbox`/`IntegerCrop`,
-    /// expanded integer-divided resolution for `Expand`).
+    /// Logical internal target resolution to render (`internal_size` for `Letterbox`/`IntegerCrop`
+    /// or sharp-fractional fallback, expanded integer-divided resolution for `Expand`).
     pub logical_size: UVec2,
-    /// Whole-number upscale multiplier (`>= 1`).
+    /// Whole-number upscale multiplier (`>= 1`). Equals `1` during fractional sharp upscale so
+    /// independent UI layers keep a crisp `1×` pixel grid.
     pub scale_factor: u32,
     /// Destination pixel origin `(x, y)` on the physical surface (may be negative in `IntegerCrop`).
     pub dst_origin_px: glam::IVec2,
-    /// Destination scaled size `(logical_size * scale_factor)` in physical pixels.
+    /// Destination aperture size in physical pixels (`logical_size * scale_factor` for integer
+    /// modes, or fitted aspect-preserving size when `sharp_upscale_below_scale` triggers).
     pub dst_size_px: UVec2,
 }
 
 impl ViewportConfig {
-    /// Computes exact integer scaling and viewport placement for `physical_size`.
+    /// Computes exact scaling and viewport placement for `physical_size`.
     pub fn compute_viewport(&self, physical_size: UVec2) -> ComputedViewport {
         let base_w = self.internal_size.x.max(1);
         let base_h = self.internal_size.y.max(1);
@@ -153,7 +195,21 @@ impl ViewportConfig {
 
         match self.scaling_mode {
             ScalingMode::Letterbox => {
-                let scale = (phys_w / base_w).min(phys_h / base_h).max(1);
+                let raw_scale = (phys_w / base_w).min(phys_h / base_h);
+                if self
+                    .sharp_upscale_below_scale
+                    .is_some_and(|min_s| raw_scale < min_s)
+                {
+                    let (dst_size_px, dst_origin_px) =
+                        fit_aspect_aperture(base_w, base_h, phys_w, phys_h);
+                    return ComputedViewport {
+                        logical_size: UVec2::new(base_w, base_h),
+                        scale_factor: 1,
+                        dst_origin_px,
+                        dst_size_px,
+                    };
+                }
+                let scale = raw_scale.max(1);
                 let dst_w = base_w * scale;
                 let dst_h = base_h * scale;
                 let ox = (phys_w as i32 - dst_w as i32) / 2;
@@ -166,9 +222,40 @@ impl ViewportConfig {
                 }
             }
             ScalingMode::Expand => {
-                let scale = (phys_w / base_w).min(phys_h / base_h).max(1);
-                let exp_w = phys_w.div_ceil(scale).max(base_w);
-                let exp_h = phys_h.div_ceil(scale).max(base_h);
+                let min_v = self.min_view_size.map(|v| v.max(UVec2::ONE));
+                let raw_scale = match min_v {
+                    Some(mv) => (phys_w / mv.x).min(phys_h / mv.y),
+                    None => (phys_w / base_w).min(phys_h / base_h),
+                };
+                if self
+                    .sharp_upscale_below_scale
+                    .is_some_and(|min_s| raw_scale < min_s)
+                {
+                    let (dst_size_px, dst_origin_px) =
+                        fit_aspect_aperture(base_w, base_h, phys_w, phys_h);
+                    return ComputedViewport {
+                        logical_size: UVec2::new(base_w, base_h),
+                        scale_factor: 1,
+                        dst_origin_px,
+                        dst_size_px,
+                    };
+                }
+                let scale = raw_scale.max(1);
+                let (exp_w, exp_h) = if min_v.is_some() || self.max_view_size.is_some() {
+                    let lo = min_v.unwrap_or(UVec2::new(base_w, base_h));
+                    let hi = self
+                        .max_view_size
+                        .map_or(UVec2::splat(u32::MAX), |v| v.max(lo));
+                    (
+                        phys_w.div_ceil(scale).clamp(lo.x, hi.x),
+                        phys_h.div_ceil(scale).clamp(lo.y, hi.y),
+                    )
+                } else {
+                    (
+                        phys_w.div_ceil(scale).max(base_w),
+                        phys_h.div_ceil(scale).max(base_h),
+                    )
+                };
                 let dst_w = exp_w * scale;
                 let dst_h = exp_h * scale;
                 let ox = (phys_w as i32 - dst_w as i32) / 2;
@@ -238,6 +325,67 @@ mod tests {
         let vp_4k = def_cfg.compute_viewport(UVec2::new(3840, 2160));
         assert_eq!(vp_4k.scale_factor, 6);
         assert_eq!(vp_4k.dst_origin_px, glam::IVec2::ZERO);
+    }
+
+    #[test]
+    fn bounded_expand_and_sharp_fractional_fallback_match_view_sizing_contract() {
+        let cfg = ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            ..ViewportConfig::default()
+        };
+
+        // 960x540 small browser window: s = 1 < 2 -> 640x360 sharp fractional upscale to full 960x540!
+        let vp_960 = cfg.compute_viewport(UVec2::new(960, 540));
+        assert_eq!(vp_960.logical_size, UVec2::new(640, 360));
+        assert_eq!(vp_960.scale_factor, 1);
+        assert_eq!(vp_960.dst_size_px, UVec2::new(960, 540));
+        assert_eq!(vp_960.dst_origin_px, glam::IVec2::ZERO);
+
+        // 1024x600 small browser window: s = 1 < 2 -> 1.6x (1024x576) with 12 px bars top & bottom.
+        let vp_1024 = cfg.compute_viewport(UVec2::new(1024, 600));
+        assert_eq!(vp_1024.logical_size, UVec2::new(640, 360));
+        assert_eq!(vp_1024.scale_factor, 1);
+        assert_eq!(vp_1024.dst_size_px, UVec2::new(1024, 576));
+        assert_eq!(vp_1024.dst_origin_px, glam::IVec2::new(0, 12));
+
+        // 1280x720 -> exact 2x (640x360 -> 1280x720).
+        let vp_720 = cfg.compute_viewport(UVec2::new(1280, 720));
+        assert_eq!(vp_720.scale_factor, 2);
+        assert_eq!(vp_720.logical_size, UVec2::new(640, 360));
+        assert_eq!(vp_720.dst_size_px, UVec2::new(1280, 720));
+        assert_eq!(vp_720.dst_origin_px, glam::IVec2::ZERO);
+
+        // Steam Deck 1280x800 -> 2x (640x400 -> 1280x800).
+        let vp_deck = cfg.compute_viewport(UVec2::new(1280, 800));
+        assert_eq!(vp_deck.scale_factor, 2);
+        assert_eq!(vp_deck.logical_size, UVec2::new(640, 400));
+        assert_eq!(vp_deck.dst_size_px, UVec2::new(1280, 800));
+        assert_eq!(vp_deck.dst_origin_px, glam::IVec2::ZERO);
+
+        // 1600x900 -> 2x capped at 800x400 (1600x800 with 50 px bars top & bottom).
+        let vp_900 = cfg.compute_viewport(UVec2::new(1600, 900));
+        assert_eq!(vp_900.scale_factor, 2);
+        assert_eq!(vp_900.logical_size, UVec2::new(800, 400));
+        assert_eq!(vp_900.dst_size_px, UVec2::new(1600, 800));
+        assert_eq!(vp_900.dst_origin_px, glam::IVec2::new(0, 50));
+
+        // 1903x937 maximized 1080p browser window -> 2x capped at 880x400 (1760x800 with bars).
+        let vp_web1080 = cfg.compute_viewport(UVec2::new(1903, 937));
+        assert_eq!(vp_web1080.scale_factor, 2);
+        assert_eq!(vp_web1080.logical_size, UVec2::new(880, 400));
+        assert_eq!(vp_web1080.dst_size_px, UVec2::new(1760, 800));
+        assert_eq!(vp_web1080.dst_origin_px, glam::IVec2::new(71, 68));
+
+        // 1920x1080 -> 3x (640x360 -> 1920x1080).
+        let vp_1080 = cfg.compute_viewport(UVec2::new(1920, 1080));
+        assert_eq!(vp_1080.scale_factor, 3);
+        assert_eq!(vp_1080.logical_size, UVec2::new(640, 360));
+        assert_eq!(vp_1080.dst_size_px, UVec2::new(1920, 1080));
+        assert_eq!(vp_1080.dst_origin_px, glam::IVec2::ZERO);
     }
 
     #[test]

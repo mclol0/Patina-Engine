@@ -344,7 +344,8 @@ impl Renderer {
 
         let ci = self.composite_index(output_format);
         let uniform =
-            CompositeUniform::new(&plan.layout, shift, plan.srgb_output, viewport.clear_color);
+            CompositeUniform::new(&plan.layout, shift, plan.srgb_output, viewport.clear_color)
+                .with_sub_texel_frac(view.snap.frac);
         self.composites[ci].prepare(
             &self.gpu.device,
             &self.gpu.queue,

@@ -14,11 +14,11 @@ use crate::scene_target::SceneTarget;
 pub struct CompositeUniform {
     /// Output size in physical pixels.
     pub surface_size: [f32; 2],
-    /// Padding.
-    pub _pad0: [f32; 2],
+    /// Sub-texel camera remainder `frac` in `[0, 1)` for fractional sharp-bilinear upscale.
+    pub sub_texel_frac: [f32; 2],
     /// Aperture origin (may be negative).
     pub dst_origin: [i32; 2],
-    /// Aperture size `W*S × H*S`.
+    /// Aperture size in physical pixels (`W*S × H*S` for integer upscale, or fitted aspect size).
     pub dst_size: [i32; 2],
     /// Sub-pixel shift `round(frac * S)`.
     pub shift: [i32; 2],
@@ -35,7 +35,7 @@ impl CompositeUniform {
     pub fn new(layout: &ViewportLayout, shift: IVec2, srgb_output: bool, bar_color: Color) -> Self {
         Self {
             surface_size: layout.surface_size.as_vec2().to_array(),
-            _pad0: [0.0; 2],
+            sub_texel_frac: [0.0; 2],
             dst_origin: layout.dst_origin.to_array(),
             dst_size: layout.dst_size.as_ivec2().to_array(),
             shift: shift.to_array(),
@@ -43,6 +43,12 @@ impl CompositeUniform {
             srgb_output: u32::from(srgb_output),
             bar_color: bar_color.to_array(),
         }
+    }
+
+    /// Sets the continuous sub-texel camera remainder `frac` (`[0, 1)`) for fractional upscale.
+    pub fn with_sub_texel_frac(mut self, frac: glam::Vec2) -> Self {
+        self.sub_texel_frac = frac.clamp(glam::Vec2::ZERO, glam::Vec2::ONE).to_array();
+        self
     }
 }
 

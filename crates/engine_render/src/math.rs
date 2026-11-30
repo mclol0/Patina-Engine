@@ -54,12 +54,30 @@ impl ViewportLayout {
         let max_logical = UVec2::splat(max_texture_dimension.saturating_sub(2).max(1));
         if layout.logical_size.cmpgt(max_logical).any() {
             let clamped = layout.logical_size.min(max_logical);
-            let shrink = (layout.logical_size - clamped).as_ivec2() * layout.scale as i32;
+            let old_dst = layout.dst_size;
+            let new_dst = if layout.is_fractional_upscale() {
+                UVec2::new(
+                    ((u64::from(old_dst.x) * u64::from(clamped.x))
+                        / u64::from(layout.logical_size.x.max(1)))
+                    .max(1) as u32,
+                    ((u64::from(old_dst.y) * u64::from(clamped.y))
+                        / u64::from(layout.logical_size.y.max(1)))
+                    .max(1) as u32,
+                )
+            } else {
+                clamped * layout.scale
+            };
+            let shrink = old_dst.as_ivec2() - new_dst.as_ivec2();
             layout.logical_size = clamped;
-            layout.dst_size = clamped * layout.scale;
+            layout.dst_size = new_dst;
             layout.dst_origin += shrink / 2;
         }
         layout
+    }
+
+    /// Whether `dst_size` differs from `logical_size * scale` (fractional sharp-bilinear upscale).
+    pub fn is_fractional_upscale(&self) -> bool {
+        self.dst_size != self.logical_size * self.scale.max(1)
     }
 
     /// Size of the scene target including the 1-texel margin on every edge.
@@ -108,8 +126,8 @@ pub fn sub_pixel_shift(frac: Vec2, scale: u32) -> IVec2 {
     shift.clamp(IVec2::ZERO, IVec2::splat(s as i32))
 }
 
-/// Scene texel sampled by physical pixel `pixel` during `CompositeUpscale`, or `None` for a
-/// letterbox bar. Mirrors `composite.wgsl` exactly.
+/// Scene texel sampled by physical pixel `pixel` during integer `CompositeUpscale`, or `None`
+/// for a letterbox bar. Mirrors the exact integer branch of `composite.wgsl`.
 pub fn composite_source_texel(
     layout: &ViewportLayout,
     shift: IVec2,
@@ -123,6 +141,47 @@ pub fn composite_source_texel(
     let scale = layout.scale.max(1) as i32;
     let max = layout.scene_target_size().as_ivec2() - IVec2::ONE;
     Some(((d + shift) / scale + IVec2::ONE).clamp(IVec2::ZERO, max))
+}
+
+/// 4-tap sharp-bilinear sample coordinates `(t0, t1, blend)` in `SceneTarget` texel space for
+/// physical pixel `pixel`, or `None` for a letterbox bar. Mirrors the fractional branch of
+/// `composite.wgsl`.
+pub fn composite_sharp_bilinear_sample(
+    layout: &ViewportLayout,
+    sub_texel_frac: Vec2,
+    pixel: IVec2,
+) -> Option<(IVec2, IVec2, Vec2)> {
+    let d = pixel - layout.dst_origin;
+    let dst = layout.dst_size.as_ivec2();
+    if d.x < 0 || d.y < 0 || d.x >= dst.x || d.y >= dst.y {
+        return None;
+    }
+    let logical = layout.logical_size.max(UVec2::ONE).as_ivec2();
+    let scale_xy = (dst.as_vec2() / logical.as_vec2()).max(Vec2::ONE);
+    let frac = sub_texel_frac.clamp(Vec2::ZERO, Vec2::ONE);
+    let src = (d.as_vec2() + Vec2::splat(0.5)) / scale_xy + frac;
+    let centered = src - Vec2::splat(0.5);
+    let base_floor = centered.floor();
+    let f = centered - base_floor;
+    let f_sharp =
+        ((f - Vec2::splat(0.5)) * scale_xy + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
+    let min_t = IVec2::ONE;
+    let max_t = IVec2::new(
+        if frac.x > 0.0 {
+            logical.x + 1
+        } else {
+            logical.x
+        },
+        if frac.y > 0.0 {
+            logical.y + 1
+        } else {
+            logical.y
+        },
+    );
+    let base_i = base_floor.as_ivec2();
+    let t0 = (base_i + IVec2::ONE).clamp(min_t, max_t);
+    let t1 = (base_i + IVec2::splat(2)).clamp(min_t, max_t);
+    Some((t0, t1, f_sharp))
 }
 
 /// The camera as seen by the low-resolution scene for one frame.

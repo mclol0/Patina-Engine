@@ -12,8 +12,8 @@ use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};
 use engine_render::{
     CompositePass, CompositeUniform, ExternalTarget, ExtractedCamera, ExtractedSprite,
     ExtractedSprites, ExtractedView, GpuContext, OutputPlan, RenderSettings, Renderer, SceneTarget,
-    SceneView, SpriteBatcher, SpriteRect, SpriteSortKey, composite_source_texel,
-    encode_world_2d_pass, read_texture_rgba8, sub_pixel_shift,
+    SceneView, SpriteBatcher, SpriteRect, SpriteSortKey, composite_sharp_bilinear_sample,
+    composite_source_texel, encode_world_2d_pass, read_texture_rgba8, sub_pixel_shift,
 };
 use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
 
@@ -338,4 +338,105 @@ fn renderer_draws_into_external_srgb_target_sized_by_the_target() {
     assert_same(&actual, &expected, size.x, "external Rgba8UnormSrgb");
     let ui = renderer.ui_target().unwrap();
     assert_eq!((ui.scale, ui.logical_size), (4, UVec2::new(642, 362)));
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn composite_sharp_bilinear_960x540_and_capped_expand_1600x900() {
+    let gpu = gpu();
+    let cfg = ViewportConfig {
+        internal_size: LOGICAL,
+        scaling_mode: ScalingMode::Expand,
+        min_view_size: Some(UVec2::new(568, 320)),
+        max_view_size: Some(UVec2::new(880, 400)),
+        sharp_upscale_below_scale: Some(2),
+        clear_color: Color::from_rgba8(CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3]),
+        ..ViewportConfig::default()
+    };
+
+    // Build a crisp vertical 2-colour seam at world x = 0..1 (red) and x = 1..2 (green).
+    let mut assets = AssetServer::new("");
+    let seam = assets.insert(image(2, 2, &[R, G, R, G]));
+    let sprites = vec![sprite(&seam, 0.0, 0.0, RenderLayer::ACTORS, 1)];
+    let mut res = Resources::new();
+    res.insert(assets);
+    let mut render_world = Resources::new();
+    render_world.insert(ExtractedSprites { sprites });
+    render_world.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: LOGICAL.as_vec2() * 0.5,
+            zoom: 1,
+        },
+        viewport: cfg.clone(),
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &cfg);
+
+    // 1) 960x540 small browser window: 1.5x sharp-bilinear fill with UI scale = 1 (960x540).
+    let small_size = UVec2::new(960, 540);
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ] {
+        let texture = output_texture(renderer.gpu(), small_size, format);
+        let target = ExternalTarget {
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            size: small_size,
+            format,
+        };
+        let stats = renderer.render_to_external(&render_world, &res, &target);
+        assert!(stats.rendered);
+        assert_eq!((stats.scale, stats.output_size), (1, small_size));
+        let ui = renderer.ui_target().unwrap();
+        assert_eq!((ui.scale, ui.logical_size), (1, small_size));
+
+        let plan = OutputPlan::new(&cfg, small_size, format, 8192);
+        assert!(plan.layout.is_fractional_upscale());
+        assert_eq!(plan.layout.dst_origin, IVec2::ZERO);
+        assert_eq!(plan.layout.dst_size, small_size);
+        let (_, _, f0) = composite_sharp_bilinear_sample(&plan.layout, Vec2::ZERO, IVec2::ZERO)
+            .expect("inside aperture");
+        let (_, _, f1) =
+            composite_sharp_bilinear_sample(&plan.layout, Vec2::ZERO, IVec2::new(1, 0))
+                .expect("inside aperture");
+        let (_, _, f2) =
+            composite_sharp_bilinear_sample(&plan.layout, Vec2::ZERO, IVec2::new(2, 0))
+                .expect("inside aperture");
+        assert!((f0.x - 1.0).abs() < 1e-5);
+        assert!((f1.x - 0.5).abs() < 1e-5);
+        assert!(f2.x.abs() < 1e-5);
+
+        let actual = read_texture_rgba8(renderer.gpu(), &texture).unwrap();
+        // Pixel 0 is pure red, pixel 2 is pure green, pixel 1 is the anti-aliased 50/50 seam,
+        // and the bottom-right corner (959, 539) is pure scene CLEAR (no unrendered border).
+        assert_eq!(pixel(&actual, small_size.x, 0, 0), R, "{format:?} px 0");
+        assert_eq!(pixel(&actual, small_size.x, 2, 0), G, "{format:?} px 2");
+        let mid = pixel(&actual, small_size.x, 1, 0);
+        assert!(
+            mid[0] > 170 && mid[1] > 170 && mid[2] == 0,
+            "{format:?} seam px 1 should blend R+G in linear light, got {mid:?}"
+        );
+        assert_eq!(
+            pixel(&actual, small_size.x, 959, 539),
+            CLEAR,
+            "{format:?} bottom-right fills aperture"
+        );
+    }
+
+    // 2) 1600x900: 2x capped Expand (800x400 -> 1600x800 with 50 px top/bottom clear bars), UI scale = 2 (800x450).
+    let wide_size = UVec2::new(1600, 900);
+    let texture = output_texture(
+        renderer.gpu(),
+        wide_size,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let target = ExternalTarget {
+        view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: wide_size,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    let stats = renderer.render_to_external(&render_world, &res, &target);
+    assert_eq!((stats.scale, stats.output_size), (2, wide_size));
+    let ui = renderer.ui_target().unwrap();
+    assert_eq!((ui.scale, ui.logical_size), (2, UVec2::new(800, 450)));
 }

@@ -37,6 +37,18 @@ fn check(name: &str, source: &str, entry_points: &[(naga::ShaderStage, &str)]) {
         .and_then(|mut w| w.write())
         .unwrap_or_else(|e| panic!("{name}:{entry}: GLSL ES 300 translation failed: {e:?}"));
         assert!(glsl.starts_with("#version 300 es"), "{name}:{entry}");
+        // Guard against naga emitting integer/uint vector `mix(...)` from `select(ivecN, ...)`,
+        // which GLSL ES 3.00 (WebGL2 / ANGLE) rejects at shader compile time.
+        for (line_no, line) in glsl.lines().enumerate() {
+            if let Some(rest) = line.split("mix(").nth(1) {
+                assert!(
+                    !rest.trim_start().starts_with("ivec")
+                        && !rest.trim_start().starts_with("uvec"),
+                    "{name}:{entry}: invalid WebGL2 integer vector mix on GLSL line {}: {line}",
+                    line_no + 1
+                );
+            }
+        }
     }
 }
 
