@@ -134,10 +134,13 @@ pub fn draw_studio_ui(
     draw_status_footer(root_ui, studio, ui_state, compact_width);
 
     if !studio.focus_map_view {
+        if studio.ui_mode == UiMode::Advanced {
+            draw_advanced_bottom_dock(root_ui, studio, atlas_tex_id, compact_width);
+        }
         if compact_width || studio.ui_mode == UiMode::Simple {
             draw_simple_mode_panels(root_ui, studio, ui_state, atlas_tex_id, compact_width);
         } else {
-            draw_advanced_mode_panels(root_ui, studio, ui_state, atlas_tex_id);
+            draw_advanced_side_panels(root_ui, studio, ui_state, atlas_tex_id);
         }
     }
 
@@ -565,14 +568,13 @@ fn draw_document_header(
     compact_width: bool,
 ) {
     let p = palette_for(studio.theme);
-    let header_h = if compact_width { 58.0 } else { 66.0 };
     let frame = Frame::NONE
         .fill(p.bg_panel)
         .inner_margin(Margin::symmetric(14, if compact_width { 7 } else { 10 }))
         .stroke(Stroke::new(1.0, p.border_subtle));
 
     Panel::top("patina_doc_header")
-        .exact_size(header_h)
+        .exact_size(66.0)
         .frame(frame)
         .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
@@ -589,46 +591,6 @@ fn draw_document_header(
                 paint_map_fold_icon(ui.painter(), icon_rect.center(), 16.0, p.accent_text);
 
                 ui.add_space(4.0);
-
-                // Document title + Unsaved/Saved chip + breadcrumb
-                let doc_display = studio
-                    .doc
-                    .name
-                    .strip_suffix(" Sample")
-                    .unwrap_or(&studio.doc.name);
-                let file_name = studio
-                    .scene_path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "meadowbrook.scene.json".to_owned());
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(doc_display)
-                                .strong()
-                                .size(if compact_width { 17.5 } else { 19.5 })
-                                .color(p.text_primary),
-                        );
-                        if studio.undo.is_dirty() {
-                            draw_status_chip(ui, "Unsaved", p.copper, p.bg_raised);
-                        } else {
-                            draw_status_chip(ui, "Saved", p.text_tertiary, p.bg_raised);
-                        }
-                    });
-                    let crumb = if compact_width {
-                        file_name
-                    } else {
-                        format!("Starter Project  /  Maps  /  {file_name}")
-                    };
-                    ui.label(
-                        RichText::new(crumb)
-                            .size(12.5)
-                            .color(p.text_tertiary)
-                            .monospace(),
-                    );
-                });
 
                 // Right-aligned primary actions: [Play / Stop] [Problems] [Simple | Advanced]
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -745,9 +707,65 @@ fn draw_document_header(
                                 });
                             });
                     }
+                    // Actions keep their space when a scene or filename is long.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        draw_document_identity(ui, studio, compact_width);
+                    });
                 });
             });
         });
+}
+
+fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool) {
+    let p = palette_for(studio.theme);
+    let title = studio
+        .doc
+        .name
+        .strip_suffix(" Sample")
+        .unwrap_or(&studio.doc.name);
+    let file_name = studio
+        .scene_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "meadowbrook.scene.json".to_owned());
+    let crumb = if compact_width {
+        file_name
+    } else {
+        format!("Starter Project  /  Maps  /  {file_name}")
+    };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.horizontal(|ui| {
+            let title_width = (ui.available_width() - 88.0).max(1.0);
+            ui.scope(|ui| {
+                ui.set_max_width(title_width);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .strong()
+                            .size(if compact_width { 17.5 } else { 19.5 })
+                            .color(p.text_primary),
+                    )
+                    .truncate(),
+                );
+            });
+            if studio.undo.is_dirty() {
+                draw_status_chip(ui, "Unsaved", p.copper, p.bg_raised);
+            } else {
+                draw_status_chip(ui, "Saved", p.text_tertiary, p.bg_raised);
+            }
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(crumb)
+                    .size(12.5)
+                    .color(p.text_tertiary)
+                    .monospace(),
+            )
+            .truncate(),
+        );
+    });
 }
 
 fn draw_status_chip(ui: &mut Ui, text: &str, dot_col: Color32, bg_col: Color32) {
@@ -1628,11 +1646,11 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
 
 // ---------------- Advanced Mode (Docked Studio Layout) ----------------
 
-fn draw_advanced_mode_panels(
+fn draw_advanced_bottom_dock(
     root_ui: &mut Ui,
     studio: &mut StudioState,
-    ui_state: &mut StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
+    compact_width: bool,
 ) {
     Panel::bottom("patina_bottom_dock")
         .default_size(180.0)
@@ -1652,6 +1670,9 @@ fn draw_advanced_mode_panels(
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::UndoHistory, undo_label);
                 let console_label = format!("Console ({})", studio.console.len());
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::Console, console_label);
+                if compact_width && ui.button("Back to Simple").clicked() {
+                    studio.ui_mode = UiMode::Simple;
+                }
             });
             ui.separator();
 
@@ -1666,7 +1687,14 @@ fn draw_advanced_mode_panels(
                     BottomTab::Console => draw_console_panel(ui, studio),
                 });
         });
+}
 
+fn draw_advanced_side_panels(
+    root_ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+) {
     Panel::left("patina_left_dock")
         .default_size(290.0)
         .min_size(235.0)
@@ -2585,64 +2613,73 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for tool in [
+                let tools = [
                     StudioTool::Select,
                     StudioTool::Move,
                     StudioTool::Brush,
                     StudioTool::Eraser,
                     StudioTool::Fill,
-                ] {
-                    if tool == StudioTool::Brush {
-                        ui.separator();
-                    }
-                    let active = studio.active_tool == tool;
-                    let text = if active {
-                        if compact_width {
-                            tool.label().to_owned()
-                        } else {
-                            format!("{} [{}]", tool.label(), tool.shortcut())
+                ];
+                if compact_width && ui.available_width() < 660.0 {
+                    egui::ComboBox::from_id_salt("vtoolbar_active_tool")
+                        .selected_text(format!("Tool: {}", studio.active_tool.label()))
+                        .show_ui(ui, |ui| {
+                            for tool in tools {
+                                ui.selectable_value(
+                                    &mut studio.active_tool,
+                                    tool,
+                                    format!("{} ({})", tool.label(), tool.shortcut()),
+                                );
+                            }
+                        });
+                } else {
+                    for tool in tools {
+                        if tool == StudioTool::Brush {
+                            ui.separator();
                         }
-                    } else if compact_width {
-                        tool.shortcut().to_owned()
-                    } else {
-                        tool.label().to_owned()
-                    };
-                    let btn = egui::Button::new(RichText::new(&text).size(13.5).strong().color(
-                        if active {
-                            p.accent_text
+                        let active = studio.active_tool == tool;
+                        let text = if active && !compact_width {
+                            format!("{} [{}]", tool.label(), tool.shortcut())
                         } else {
-                            p.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        p.bg_selected
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if active {
-                        Stroke::new(1.5, p.accent)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .min_size(vec2(if active { 64.0 } else { 32.0 }, 30.0));
-
-                    let r = ui.add(btn);
-                    r.widget_info(|| {
-                        WidgetInfo::selected(
-                            Role::RadioButton,
-                            true,
-                            active,
-                            format!("{} tool ({})", tool.label(), tool.shortcut()),
+                            tool.label().to_owned()
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(&text).size(13.5).strong().color(if active {
+                                p.accent_text
+                            } else {
+                                p.text_secondary
+                            }),
                         )
-                    });
-                    if r.on_hover_text(format!(
-                        "{} tool — shortcut [{}]",
-                        tool.label(),
-                        tool.shortcut()
-                    ))
-                    .clicked()
-                    {
-                        studio.active_tool = tool;
+                        .fill(if active {
+                            p.bg_selected
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active {
+                            Stroke::new(1.5, p.accent)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .min_size(vec2(if active { 64.0 } else { 32.0 }, 30.0));
+
+                        let r = ui.add(btn);
+                        r.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::RadioButton,
+                                true,
+                                active,
+                                format!("{} tool ({})", tool.label(), tool.shortcut()),
+                            )
+                        });
+                        if r.on_hover_text(format!(
+                            "{} tool — shortcut [{}]",
+                            tool.label(),
+                            tool.shortcut()
+                        ))
+                        .clicked()
+                        {
+                            studio.active_tool = tool;
+                        }
                     }
                 }
 
