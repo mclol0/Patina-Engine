@@ -28,18 +28,24 @@ ICONS = ROOT / "icons"
 RENDERS = ROOT                          # PNGs live next to the docs
 ART = Path(os.environ.get("PATINA_ART", ROOT.parents[2] / "MonsterGame" / "assets" / "art-tests"))
 
-# (template, theme, output png, logical width, height, device scale factor)
+# (template[:variant], theme, output png, logical width, height, device scale factor)
 PAGES = [
     ("map-workspace", "dark", "map-workspace-dark.png", 1920, 1080, 1),
     ("map-workspace", "light", "map-workspace-light.png", 1920, 1080, 1),
-    ("map-workspace", "dark", "map-workspace-1440-dark.png", 1440, 900, 1),
+    ("map-workspace:inspector", "dark", "map-workspace-inspector-dark.png", 1920, 1080, 1),
+    ("map-workspace:inspector", "light", "map-workspace-inspector-light.png", 1920, 1080, 1),
     ("map-workspace", "dark", "map-workspace-dark@2x.png", 1920, 1080, 2),
     ("map-workspace-compact", "dark", "map-workspace-compact-dark.png", 1024, 640, 1),
     ("script-editor", "dark", "script-editor-dark.png", 1920, 1080, 1),
     ("script-editor", "light", "script-editor-light.png", 1920, 1080, 1),
     ("start-screen", "dark", "start-screen-dark.png", 1920, 1080, 1),
 ]
-SHEETS = [("preview", "dark", "preview.png", 1920, 1080, 1), ("icons-sheet", "dark", "icons-sheet.png", 1400, 900, 1)]
+SHEETS = [("preview", "dark", "preview.png", 1920, 1080, 1), ("icons-sheet", "dark", "icons-sheet.png", 1600, 900, 1)]
+
+
+def html_name(page, theme):
+    stem, _, variant = page.partition(":")
+    return f"{stem}-{variant}-{theme}.html" if variant else f"{stem}-{theme}.html"
 
 
 # ------------------------------------------------------------------------------------------- icons
@@ -72,6 +78,14 @@ def logo(m):
             '<circle cx="16.2" cy="17.2" r="1.7" fill="#E9FFF8"/></svg>')
 
 
+def variant_blocks(text, variant):
+    """Keep <!--IF name-->...<!--ELSE-->...<!--ENDIF--> branches for the page variant (no nesting)."""
+    def pick(m):
+        cond, yes, no = m.group(1), m.group(2), m.group(4) or ""
+        return yes if cond == variant else no
+    return re.sub(r"<!--IF ([a-z0-9-]+)-->(.*?)(<!--ELSE-->(.*?))?<!--ENDIF-->", pick, text, flags=re.S)
+
+
 def build_html():
     css = (MOCK / "tokens.css").read_text(encoding="utf-8") + "\n" + (MOCK / "studio.css").read_text(encoding="utf-8")
     head = f"<style>\n{css}</style>\n"
@@ -79,14 +93,17 @@ def build_html():
     built = []
     for tpl in sorted(SRC.glob("*.html")):
         text = tpl.read_text(encoding="utf-8")
+        text = re.sub(r"<!--INCLUDE ([a-z0-9-]+)-->",
+                      lambda m: (SRC / "partials" / f"{m.group(1)}.html").read_text(encoding="utf-8"), text)
         text = text.replace("<!--HEAD-->", head).replace("<!--SPRITE-->", sprite)
         text = re.sub(r"\{i:([a-z0-9-]+)(?: (\d+))?\}", icon_ref, text)
         text = re.sub(r"\{logo(?: (\d+))?\}", logo, text)
-        themes = sorted({p[1] for p in PAGES + SHEETS if p[0] == tpl.stem}) or ["dark"]
-        for theme in themes:
-            page = text.replace('data-theme="dark"', f'data-theme="{theme}"', 1)
-            out = MOCK / f"{tpl.stem}-{theme}.html"
-            out.write_text(page, encoding="utf-8")
+        pages = sorted({(p[0], p[1]) for p in PAGES + SHEETS if p[0].partition(":")[0] == tpl.stem}) or [(tpl.stem, "dark")]
+        for page, theme in pages:
+            html = variant_blocks(text, page.partition(":")[2])
+            html = html.replace('data-theme="dark"', f'data-theme="{theme}"', 1)
+            out = MOCK / html_name(page, theme)
+            out.write_text(html, encoding="utf-8")
             built.append(out)
     print("built", len(built), "pages")
 
@@ -108,7 +125,7 @@ def render(pages):
     profile = tempfile.mkdtemp(prefix="patina-render-")
     try:
         for stem, theme, png, w, h, dsf in pages:
-            html = (MOCK / f"{stem}-{theme}.html").resolve()
+            html = (MOCK / html_name(stem, theme)).resolve()
             out = (RENDERS / png).resolve()
             cmd = [exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
                    f"--user-data-dir={profile}", f"--window-size={w},{h}", f"--force-device-scale-factor={dsf}",
@@ -228,6 +245,7 @@ if __name__ == "__main__":
     if what == "prepare":
         prepare()
         sys.exit()
+    sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE))
     import tokens
     tokens.write_css()

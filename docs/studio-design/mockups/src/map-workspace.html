@@ -2,32 +2,14 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<title>Patina Studio — Map workspace (Simple, Tiles)</title>
+<title>Patina Studio — Map workspace (Simple)</title>
 <!--HEAD-->
-<style>
-  .terrain-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .ts-pick { display: inline-flex; align-items: center; gap: 4px; font: 500 14px/20px var(--font-ui); color: var(--text-secondary); margin-top: -6px; margin-bottom: 14px; }
-  .ts-pick .i { width: 16px; height: 16px; color: var(--text-tertiary); }
-  .tiny-hint { font: 400 13px/18px var(--font-ui); color: var(--text-tertiary); margin-top: 10px; display: flex; gap: 8px; }
-  .tiny-hint .i { width: 16px; height: 16px; color: var(--accent-text); margin-top: 1px; }
-  .design-tag { font: 500 13px/18px var(--font-ui); color: var(--copper-text); padding: 2px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--copper) 40%, transparent); }
-</style>
 </head>
 <body>
 <!--SPRITE-->
 <div class="app">
 
-  <!-- title bar: brand + standard menus -->
-  <div class="titlebar">
-    <div class="brand">{logo 22} Patina Studio</div>
-    <div class="menu-item">File</div><div class="menu-item">Edit</div><div class="menu-item">View</div>
-    <div class="menu-item">Map</div><div class="menu-item">Help</div>
-    <div class="grow"></div>
-    <span class="design-tag">Design mockup</span>
-    <div class="winctl" style="margin-left:12px"><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg></div>
-    <div class="winctl"><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg></div>
-    <div class="winctl"><svg viewBox="0 0 12 12"><path d="m1.5 1.5 9 9M10.5 1.5l-9 9"/></svg></div>
-  </div>
+<!--INCLUDE titlebar-->
 
   <!-- document header: name, unsaved state, mode, Problems, Play -->
   <div class="docbar">
@@ -49,6 +31,66 @@
 
     <!-- contextual side panel -->
     <div class="panel left side">
+<!--IF inspector-->
+      <div class="side-tabs">
+        <div class="side-tab">{i:tiles} Tiles</div>
+        <div class="side-tab">{i:place} Place</div>
+        <div class="side-tab active">{i:inspector} Inspector</div>
+      </div>
+      <div class="side-scroll">
+        <div class="ent-card">
+          <div class="thumb-well pixel" style="background:#a9d86c url(assets/npc_rowan.png) center 3px / 54px 134px no-repeat"></div>
+          <div class="grow">
+            <div class="nm">Rowan</div>
+            <div class="pf">{i:prefab 14} Guide · <span class="link">guide.prefab</span></div>
+          </div>
+          <span class="icon-btn sm">{i:more 18}</span>
+        </div>
+
+        <div class="comp-head"><span class="ci">{i:character}</span> Character <span class="tail"><span class="icon-btn sm">{i:help 18}</span><span class="icon-btn sm">{i:chevron 18}</span></span></div>
+        <div class="field">
+          <div class="field-label">Name</div>
+          <div class="input">Rowan</div>
+        </div>
+        <div class="field">
+          <div class="field-label">Sprite {i:help 16}</div>
+          <div class="input asset-pick">
+            <div class="thumb-well" style="background-color:#a9d86c"><img src="assets/npc_rowan.png" style="height:36px" alt=""></div>
+            <div class="grow" style="line-height:18px"><div class="ellipsis">villager_redcap.png</div><div class="hint" style="font-size:12.5px">64 × 64 · 4 directions</div></div>
+            {i:chevron 16}
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label"><span class="modified"></span>Walk speed {i:help 16}<span class="reset">{i:undo 14} Reset</span></div>
+          <div class="slider-row">
+            <div class="slider">
+              <div class="track"></div><div class="fill" style="width:45.5%"></div>
+              <div class="default-mark" style="left:27.3%"></div>
+              <div class="thumb focus" style="left:45.5%"></div>
+            </div>
+            <div class="input num">3.0<span class="suffix">tiles/s</span></div>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label">Facing</div>
+          <div class="input select">Down, toward the camera {i:chevron 16}</div>
+        </div>
+        <div class="field" style="padding-top:4px">
+          <div class="checkbox"><span class="box on">{i:check}</span> Blocks the player</div>
+        </div>
+
+        <div class="comp-head" style="margin-top:8px"><span class="ci">{i:script}</span> Dialogue <span class="tail"><span class="icon-btn sm">{i:help 18}</span><span class="icon-btn sm">{i:chevron 18}</span></span></div>
+        <div class="field">
+          <div class="field-label">Greeting</div>
+          <div class="input textarea">Welcome to Meadowbrook! The old bridge is east of here, past the tall grass.</div>
+          <span class="counter">76 / 200</span>
+        </div>
+        <div class="behavior-row"><span class="ico">{i:script 18}</span>
+          <div class="grow"><div>guide.pscript</div><div class="sub">Talking character</div></div>
+          <span class="link" style="font-size:13px">Edit</span></div>
+        <div style="padding:14px 16px 0"><div class="btn dashed" style="width:100%">{i:plus 18} Add behavior</div></div>
+      </div>
+<!--ELSE-->
       <div class="side-tabs">
         <div class="side-tab active">{i:tiles} Tiles</div>
         <div class="side-tab">{i:place} Place</div>
@@ -103,15 +145,23 @@
         </div>
 
       </div>
+<!--ENDIF-->
     </div>
 
     <!-- viewport column -->
     <div class="main">
       <div class="vtoolbar">
+<!--IF inspector-->
+        <span class="vtool active">{i:select} Select <kbd>V</kbd></span>
+        <span class="vtool">{i:move}</span>
+        <div class="sep"></div>
+        <span class="vtool">{i:brush}</span>
+<!--ELSE-->
         <span class="vtool">{i:select}</span>
         <span class="vtool">{i:move}</span>
         <div class="sep"></div>
         <span class="vtool active">{i:brush} Brush <kbd>B</kbd></span>
+<!--ENDIF-->
         <span class="vtool">{i:eraser}</span>
         <span class="vtool">{i:fill}</span>
         <div class="sep"></div>
@@ -130,13 +180,8 @@
         <div class="map" style="width:1280px;height:720px">
           <img class="art" src="assets/scene.png" style="width:1280px;height:1088px;top:-128px" alt="">
           <div class="grid"></div>
-
-          <!-- hovered cell: brush footprint previews the tile it will paint -->
-          <div class="hover-cell" style="left:576px;top:448px;width:64px;height:64px"><img src="assets/tile_path_06.png" alt="" style="opacity:.85"></div>
-          <div class="cursor-label" style="left:652px;top:420px">Dirt path → Ground <span class="mono">9, 7</span></div>
-          <svg class="mouse" style="left:604px;top:474px" viewBox="0 0 24 24"><path d="M5 3.5 18.5 11l-6 1.7-2.8 6z" fill="#fff" stroke="#0d1412" stroke-width="1.5" stroke-linejoin="round"/></svg>
-
-          <!-- selected guide with move gizmo at its foot pivot -->
+<!--IF inspector-->
+          <!-- Select tool: the selection gets corner handles and the move gizmo at its foot pivot -->
           <div class="name-tag" style="left:252px;top:342px">{i:character} Rowan <span class="sub">Guide</span></div>
           <div class="sel-box" style="left:252px;top:380px;width:70px;height:150px"></div>
           <div class="sel-handle" style="left:247px;top:375px"></div><div class="sel-handle" style="left:317px;top:375px"></div>
@@ -159,16 +204,44 @@
               <text x="288" y="629" fill="#04131c">Y</text>
             </g>
           </svg>
+          <div class="cursor-label" style="left:414px;top:509px">Foot pivot <span class="mono">4.5, 8.2</span> · Floor 1</div>
+<!--ELSE-->
+          <!-- Brush tool: the selection stays visible as context only (outline + label, no handles or gizmo) -->
+          <div class="name-tag" style="left:252px;top:342px">{i:character} Rowan <span class="sub">Guide</span></div>
+          <div class="sel-box passive" style="left:252px;top:380px;width:70px;height:150px"></div>
+
+          <!-- hovered cell: the brush footprint previews the tile it will paint -->
+          <div class="hover-cell" style="left:576px;top:448px;width:64px;height:64px"><img src="assets/tile_path_06.png" alt="" style="opacity:.85"></div>
+          <div class="cursor-label" style="left:652px;top:420px">Dirt path → Ground <span class="mono">9, 7</span></div>
+          <svg class="mouse" style="left:604px;top:474px" viewBox="0 0 24 24"><path d="M5 3.5 18.5 11l-6 1.7-2.8 6z" fill="#fff" stroke="#0d1412" stroke-width="1.5" stroke-linejoin="round"/></svg>
+<!--ENDIF-->
         </div>
         <div class="map-label" style="left:calc(50% - 640px);top:calc(50% + 368px)">Meadowbrook · 20 × 12 tiles · camera frame 640 × 360</div>
+<!--IF inspector-->
+        <!-- keyboard focus is on the Walk speed slider; its tooltip shows on focus as well as on hover -->
+        <div class="tooltip arrow-left" style="left:14px;top:292px;width:372px;max-width:none;--ay:42px">
+          <div class="tt-title">Walk speed</div>
+          How many tiles Rowan walks each second.
+          <div class="tt-meta">0.5 – 6 tiles/s <span>·</span> Default 2.0 from guide.prefab</div>
+          <div class="tt-meta"><kbd>←</kbd><kbd>→</kbd> step 0.5 <span>·</span> <kbd>Shift</kbd> step 1 <span>·</span> <kbd>Esc</kbd> restore</div>
+        </div>
+<!--ENDIF-->
       </div>
 
       <div class="hintbar">
+<!--IF inspector-->
+        <b>Select</b><span class="dot">·</span>Click to select<span class="dot">·</span>
+        Drag an arrow to move along one axis<span class="dot">·</span>
+        <kbd>Arrows</kbd> nudge one cell<span class="dot">·</span>
+        <kbd>Tab</kbd> next field<span class="dot">·</span>
+        <kbd>Enter</kbd> keeps a change<span class="dot">·</span><kbd>Esc</kbd> restores it
+<!--ELSE-->
         <b>Brush</b><span class="dot">·</span>Click or drag to paint<span class="dot">·</span>
         <kbd>Shift</kbd> straight line<span class="dot">·</span>
         <kbd>Space</kbd> + drag to pan<span class="dot">·</span>
         <kbd>Esc</kbd> cancel stroke<span class="dot">·</span>
         <kbd>Ctrl Z</kbd> undo the whole stroke
+<!--ENDIF-->
       </div>
     </div>
   </div>
@@ -179,7 +252,11 @@
     <div class="grow"></div>
     <span class="sb">{i:character} <span class="strong">Rowan</span> selected</span>
     <span class="sb"><span class="layer-sw sw-ground" style="width:10px;height:10px;border-radius:3px"></span> Ground · Floor 1</span>
+<!--IF inspector-->
+    <span class="sb mono">X 4.5&nbsp;&nbsp;Y 8.2</span>
+<!--ELSE-->
     <span class="sb mono">X 9&nbsp;&nbsp;Y 7</span>
+<!--ENDIF-->
     <span class="sb">Top down · 200%</span>
   </div>
 </div>

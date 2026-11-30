@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina Studio — Map workspace, compact 1024 × 640</title>
+<!--HEAD-->
+<style>
+  /* Compact (< 1280 logical px): one side panel, secondary actions in named menus, hints optional. */
+  .compact .titlebar { height: 36px; }
+  .compact .titlebar .brand { font-size: 13.5px; margin-right: 4px; }
+  .compact .menu-item { height: 28px; padding: 0 8px; font-size: 13.5px; }
+  .compact .winctl { width: 40px; height: 36px; }
+  .compact .docbar { height: 60px; padding: 0 12px 0 14px; gap: 10px; }
+  .compact .doc-icon { width: 38px; height: 38px; border-radius: 9px; }
+  .compact .doc-name { font-size: 19px; line-height: 24px; gap: 10px; }
+  .compact .crumbs { font-size: 13px; margin-top: 0; }
+  .compact .side { width: 272px; }
+  .compact .side-tabs { height: 48px; padding: 0 6px; gap: 0; }
+  .compact .side-tab { padding: 0 9px; gap: 6px; font-size: 14px; }
+  .compact .side-tab .i { width: 18px; height: 18px; }
+  .compact .sblock { padding: 12px 12px 12px; }
+  .compact .sblock-head { margin-bottom: 8px; }
+  .compact .sblock-head .ttl { font-size: 15px; }
+  .compact .ts-pick { margin: -4px 0 10px; font-size: 13px; }
+  .compact .terrain-grid { grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .compact .tcard .thumb { height: 44px; }
+  .compact .tcard .cap .i { width: 16px; height: 16px; }
+  .compact .tcard .cap { height: 28px; font-size: 12.5px; padding: 0 6px; gap: 2px; white-space: nowrap; }
+  .compact .collapsed-row { height: 32px; display: flex; align-items: center; gap: 6px; margin-top: 8px; font: 600 13px/18px var(--font-ui); color: var(--text-tertiary); }
+  .compact .collapsed-row .r { margin-left: auto; font-weight: 500; }
+  .compact .layer-row { height: 34px; font-size: 14px; }
+  .compact .layer-row .icon-btn { width: 28px; height: 28px; }
+  .compact .seg > span { height: 28px; font-size: 13px; }
+  .compact .vtoolbar { height: 48px; padding: 0 8px; gap: 2px; }
+  .compact .vtool { height: 34px; min-width: 34px; padding: 0 7px; font-size: 13.5px; }
+  .compact .hintbar { height: 36px; font-size: 13px; gap: 8px; padding: 0 12px; }
+  .compact .statusbar { height: 24px; font-size: 12px; gap: 12px; }
+  .compact .problems-btn { height: 34px; }
+  .stage.kbd-focus { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .stage.kbd-focus::after {
+    content: ""; position: absolute; inset: 2px; border: 2px solid var(--bg-canvas); pointer-events: none; z-index: 30;
+  }
+  .cell-cursor { position: absolute; z-index: 12; }
+  .cell-cursor svg { position: absolute; inset: -6px; overflow: visible; }
+  .focus-chip {
+    position: absolute; z-index: 31; left: 10px; top: 10px; height: 26px; padding: 0 10px; display: flex; align-items: center; gap: 6px;
+    border-radius: 7px; background: var(--bg-overlay); color: var(--text-primary); border: 1px solid var(--border-default);
+    font: 550 12.5px/16px var(--font-ui); box-shadow: var(--shadow-e2);
+  }
+  .focus-chip .i { width: 15px; height: 15px; color: var(--accent-text); }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app compact">
+
+<!--INCLUDE titlebar-->
+
+  <div class="docbar">
+    <div class="doc-id">
+      <div class="doc-icon">{i:map 22}</div>
+      <div style="min-width:0">
+        <div class="doc-name">Meadowbrook <span class="chip unsaved">Unsaved</span></div>
+        <div class="crumbs ellipsis"><span class="file">meadowbrook.scene.json</span></div>
+      </div>
+    </div>
+    <div class="grow"></div>
+    <!-- Simple / Advanced moves into the View menu at compact widths -->
+    <div class="problems-btn">{i:warning 18} <span class="lbl">Problems</span> <span class="count">2</span></div>
+    <div class="btn play">{i:play 18} Play</div>
+  </div>
+
+  <div class="workspace">
+    <div class="panel left side">
+      <div class="side-tabs">
+        <div class="side-tab active">{i:tiles} Tiles</div>
+        <div class="side-tab">{i:place} Place</div>
+        <div class="side-tab">{i:inspector} Inspector</div>
+      </div>
+      <div class="side-scroll">
+        <div class="sblock">
+          <div class="sblock-head"><span class="ttl">Tile palette</span><span class="meta">32 px</span></div>
+          <div class="ts-pick">Meadow tileset {i:chevron}</div>
+          <div class="terrain-grid">
+            <div class="tcard selected">
+              <div class="thumb" style="background-image:url(assets/scene.png);background-size:1280px 1088px;background-position:-940px -660px"></div>
+              <div class="cap">Dirt path {i:check}</div>
+            </div>
+            <div class="tcard">
+              <div class="thumb" style="background-image:url(assets/scene.png);background-size:1280px 1088px;background-position:-600px -208px"></div>
+              <div class="cap">Grass</div>
+            </div>
+            <div class="tcard">
+              <div class="thumb" style="background-image:url(assets/scene.png);background-size:1280px 1088px;background-position:-860px -380px"></div>
+              <div class="cap">Tall grass</div>
+            </div>
+          </div>
+          <div class="collapsed-row">{i:chevron-right 16} Tiles in Dirt path <span class="r">16</span></div>
+        </div>
+        <div class="sblock">
+          <div class="row gap2"><span class="t-label c2" style="flex:none">Footprint</span>
+            <div class="seg fill grow"><span class="on">1×1</span><span>2×2</span><span>3×3</span></div></div>
+        </div>
+        <div class="sblock">
+          <div class="sblock-head" style="margin-bottom:4px"><span class="ttl">Layers</span></div>
+          <div class="col">
+            <div class="layer-row"><span class="layer-sw sw-decor"></span>Decor
+              <span class="tail"><span class="icon-btn">{i:eye 18}</span><span class="icon-btn">{i:unlock 18}</span></span></div>
+            <div class="layer-row selected"><span class="layer-sw sw-ground"></span>Ground <span class="state">Editing</span>
+              <span class="tail"><span class="icon-btn">{i:eye 18}</span><span class="icon-btn">{i:unlock 18}</span></span></div>
+            <div class="layer-row hidden-layer"><span class="layer-sw sw-collision"></span>Collision
+              <span class="tail"><span class="icon-btn">{i:eye-off 18}</span><span class="icon-btn">{i:lock 18}</span></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="main">
+      <!-- shortcut hints hidden at this size; the active tool and the active layer keep their text labels -->
+      <div class="vtoolbar">
+        <span class="vtool">{i:select}</span>
+        <span class="vtool">{i:move}</span>
+        <div class="sep"></div>
+        <span class="vtool active">{i:brush} Brush</span>
+        <span class="vtool">{i:eraser}</span>
+        <span class="vtool">{i:fill}</span>
+        <div class="sep"></div>
+        <span class="vtool dd"><span class="layer-sw sw-ground"></span><span class="val">Ground</span>{i:chevron}</span>
+        <div class="grow"></div>
+        <span class="vtool">{i:undo}</span>
+        <span class="vtool dd outline"><span class="val mono" style="font-size:12.5px">200%</span>{i:chevron}</span>
+        <span class="vtool dd outline"><span class="val">More</span>{i:chevron}</span>
+      </div>
+
+      <div class="stage kbd-focus" style="display:block">
+        <div class="map" style="position:absolute;left:-176px;top:-232px;width:1280px;height:720px;box-shadow:none">
+          <img class="art" src="assets/scene.png" style="width:1280px;height:1088px;top:-128px" alt="">
+          <div class="grid"></div>
+          <div class="name-tag" style="left:252px;top:342px">{i:character} Rowan <span class="sub">Guide</span></div>
+          <div class="sel-box passive" style="left:252px;top:380px;width:70px;height:150px"></div>
+          <!-- keyboard cell cursor: drawn in the focus colour with corner brackets, distinct from mouse hover -->
+          <div class="hover-cell" style="left:448px;top:448px;width:64px;height:64px;border-color:#9BEBD8"><img src="assets/tile_path_06.png" alt="" style="opacity:.8"></div>
+          <div class="cell-cursor" style="left:448px;top:448px;width:64px;height:64px">
+            <svg width="76" height="76" viewBox="0 0 76 76" fill="none" stroke-linecap="round">
+              <path d="M2 16V6a4 4 0 0 1 4-4h10M60 2h10a4 4 0 0 1 4 4v10M74 60v10a4 4 0 0 1-4 4H60M16 74H6a4 4 0 0 1-4-4V60" stroke="rgba(8,18,14,.8)" stroke-width="6"/>
+              <path d="M2 16V6a4 4 0 0 1 4-4h10M60 2h10a4 4 0 0 1 4 4v10M74 60v10a4 4 0 0 1-4 4H60M16 74H6a4 4 0 0 1-4-4V60" stroke="#9BEBD8" stroke-width="3"/>
+            </svg>
+          </div>
+          <div class="cursor-label" style="left:526px;top:464px">{i:keyboard 16} Cell <span class="mono">7, 7</span> · Ground · Enter paints</div>
+        </div>
+        <div class="focus-chip">{i:keyboard} Map has keyboard focus</div>
+      </div>
+
+      <div class="hintbar">
+        <b>Keyboard</b><span class="dot">·</span><kbd>Arrows</kbd> move the cell<span class="dot">·</span><kbd>Enter</kbd> paint<span class="dot">·</span><kbd>Esc</kbd> cancel<span class="dot">·</span><kbd>Tab</kbd> leave the map
+      </div>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <span class="sb"><span style="width:7px;height:7px;border-radius:50%;background:var(--copper)"></span><span class="strong">Unsaved</span></span>
+    <div class="grow"></div>
+    <span class="sb"><span class="layer-sw sw-ground" style="width:9px;height:9px;border-radius:3px"></span> Ground</span>
+    <span class="sb mono">X 7&nbsp;&nbsp;Y 7</span>
+    <span class="sb">200%</span>
+  </div>
+</div>
+</body>
+</html>
