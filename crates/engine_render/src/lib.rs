@@ -1,12 +1,98 @@
 #![forbid(unsafe_code)]
-//! `wgpu` 2D / 2.5D pixel-perfect renderer crate (owned by `@claude`; consumes `engine-seams-v1`).
+//! Pixel-perfect `wgpu` 2D / 2.5D renderer (ADR-0002).
+//!
+//! # Frame structure
+//!
+//! 1. **Extract** ([`extract_sprites`]): visible [`Sprite`] entities and the active [`Camera2d`]
+//!    are copied into the `RenderWorld` as [`ExtractedSprites`] and [`ExtractedView`].
+//! 2. **Render** ([`render_system`]): the [`Renderer`] walks [`RenderPhase::ORDERED`]:
+//!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
+//!      ([`SpriteInstance`]) grouped by texture, and draws them into the low-resolution
+//!      [`SceneTarget`] (`(W+2)×(H+2)` `Rgba8Unorm` + `Depth24Plus`) with the camera snapped to
+//!      whole texels ([`SceneView`]).
+//!    - `CompositeUpscale` blits the scene to the output ([`RenderTarget`]: the window surface
+//!      or an [`ExternalTarget`] texture such as an editor viewport) at an integer scale
+//!      ([`ViewportLayout`]), shifted by `-round(frac * scale)` physical pixels for smooth
+//!      sub-pixel camera motion, with sRGB-aware output ([`CompositeUniform`]).
+//!    - The native-resolution post stack (`PostLights` … `PostFog`), `Ui` ([`UiTarget`]) and
+//!      `DebugOverlay` phases are reserved, ordered, empty slots.
+//!
+//! # Coordinate conventions
+//!
+//! World space is in pixels, **+X right and +Y down** (the same convention as LDtk and
+//! `engine_core::YSort`, where a larger foot `y` is closer to the viewer). One world pixel is
+//! `Camera2d::zoom` scene texels. [`Camera2d::position`] is the world point at the centre of the
+//! view.
+//!
+//! # WebGL2 safety
+//!
+//! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
+//! no compute, no base-instance draws), and every texture is `Rgba8Unorm` with nearest sampling.
+
+mod components;
+mod composite;
+mod extract;
+mod gpu;
+mod instance;
+mod math;
+mod phases;
+#[cfg(not(target_arch = "wasm32"))]
+mod readback;
+mod renderer;
+mod scene_target;
+// `wgpu` only enables naga's GLSL writer where its GL backend is built (Windows/Linux).
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod shader_validation;
+mod sprite_batch;
+
+pub use components::{Camera2d, Sprite, SpriteRect};
+pub use composite::{CompositePass, CompositeUniform, OutputPlan};
+pub use extract::{
+    ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, extract_sprites,
+};
+pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
+pub use instance::{SpriteInstance, pack_sprite_instance};
+pub use math::{
+    CameraSnap, DEPTH_RANGE, SceneView, SpriteSortKey, ViewportLayout, composite_source_texel,
+    ordered_f32_bits, sub_pixel_shift,
+};
+pub use phases::{PhaseResolution, RenderPhase, UiTarget};
+#[cfg(not(target_arch = "wasm32"))]
+pub use readback::read_texture_rgba8;
+pub use renderer::{
+    ExternalTarget, RenderFrameStats, RenderTarget, Renderer, encode_world_2d_pass, render_system,
+};
+pub use scene_target::SceneTarget;
+pub use sprite_batch::{SpriteBatch, SpriteBatcher, SpritePrepareStats};
+
+/// Re-exported so downstream crates can name GPU types without a direct `wgpu` dependency.
+pub use wgpu;
 
 use engine_core::{App, Plugin};
 
-/// Placeholder `RenderPlugin` ready for `@claude`'s M1 `wgpu` implementation.
-#[derive(Debug, Default)]
-pub struct RenderPlugin;
+/// Internal resolution used when no `ViewportConfig` resource exists (art frame `640×360`,
+/// 32 px tiles). Every real frame uses `ViewportConfig::internal_size`.
+pub const DEFAULT_INTERNAL_SIZE: glam::UVec2 = glam::UVec2::new(640, 360);
+
+/// Registers the renderer: [`RenderSettings`] and [`RenderFrameStats`] in `RenderResources`,
+/// the [`extract_sprites`] extract system and the [`render_system`] render system.
+///
+/// GPU initialisation starts on the first frame after `engine_platform` has inserted its
+/// `WindowResource` (synchronously on native, asynchronously on the web).
+///
+/// Add `RenderPlugin` **before** any plugin whose extract system pushes extra draws into
+/// [`ExtractedSprites`], because [`extract_sprites`] clears that list every frame.
+#[derive(Debug, Clone, Default)]
+pub struct RenderPlugin {
+    /// Device, surface and presentation preferences.
+    pub settings: RenderSettings,
+}
 
 impl Plugin for RenderPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.insert_render_resource(self.settings.clone());
+        app.insert_render_resource(RenderFrameStats::default());
+        app.add_extract_system(extract_sprites);
+        app.add_render_system(render_system);
+    }
 }

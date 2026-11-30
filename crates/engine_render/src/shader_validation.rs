@@ -1,0 +1,65 @@
+//! Validates the WGSL shaders with `naga` (re-exported by `wgpu`) and translates every entry
+//! point to GLSL ES 3.00 for WebGL2, so WebGL2 regressions fail `cargo test` without a GPU.
+
+use wgpu::naga;
+
+fn check(name: &str, source: &str, entry_points: &[(naga::ShaderStage, &str)]) {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|e| panic!("{name}: WGSL parse error: {}", e.emit_to_string(source)));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{name}: validation error: {e:?}"));
+    let options = naga::back::glsl::Options {
+        version: naga::back::glsl::Version::Embedded {
+            version: 300,
+            is_webgl: true,
+        },
+        ..naga::back::glsl::Options::default()
+    };
+    for (stage, entry) in entry_points {
+        let pipeline = naga::back::glsl::PipelineOptions {
+            shader_stage: *stage,
+            entry_point: (*entry).to_owned(),
+            multiview: None,
+        };
+        let mut glsl = String::new();
+        naga::back::glsl::Writer::new(
+            &mut glsl,
+            &module,
+            &info,
+            &options,
+            &pipeline,
+            naga::proc::BoundsCheckPolicies::default(),
+        )
+        .and_then(|mut w| w.write())
+        .unwrap_or_else(|e| panic!("{name}:{entry}: GLSL ES 300 translation failed: {e:?}"));
+        assert!(glsl.starts_with("#version 300 es"), "{name}:{entry}");
+    }
+}
+
+#[test]
+fn sprite_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "sprite.wgsl",
+        include_str!("shaders/sprite.wgsl"),
+        &[
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_main"),
+        ],
+    );
+}
+
+#[test]
+fn composite_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "composite.wgsl",
+        include_str!("shaders/composite.wgsl"),
+        &[
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_main"),
+        ],
+    );
+}

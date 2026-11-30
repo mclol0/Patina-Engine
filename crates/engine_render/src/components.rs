@@ -1,0 +1,145 @@
+//! ECS components owned by the renderer: [`Camera2d`] and [`Sprite`].
+
+use engine_assets::{Handle, ImageAsset};
+use engine_core::Color;
+use glam::{UVec2, Vec2};
+
+/// 2D pixel-art camera.
+///
+/// Attach it to an entity (or insert it as a resource). When several entities carry a
+/// `Camera2d`, the one with the lowest entity id is used; an entity camera wins over a resource.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera2d {
+    /// World-space point (pixels, +Y down) shown at the centre of the view. May be fractional:
+    /// the renderer snaps the scene to whole texels and applies the remainder at upscale.
+    pub position: Vec2,
+    /// Whole-number zoom: one world pixel covers `zoom × zoom` scene texels (`>= 1`, default `1`).
+    pub zoom: u32,
+}
+
+impl Default for Camera2d {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            zoom: 1,
+        }
+    }
+}
+
+impl Camera2d {
+    /// Camera centred on `position` with zoom `1`.
+    pub const fn new(position: Vec2) -> Self {
+        Self { position, zoom: 1 }
+    }
+
+    /// Builder: sets the integer zoom (clamped to `>= 1` when rendering).
+    #[must_use]
+    pub const fn with_zoom(mut self, zoom: u32) -> Self {
+        self.zoom = zoom;
+        self
+    }
+}
+
+/// Source rectangle inside an image, in pixels (an atlas frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SpriteRect {
+    /// Left edge in pixels.
+    pub x: u32,
+    /// Top edge in pixels.
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl SpriteRect {
+    /// Creates a rectangle from its top-left corner and size.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Cell `(column, row)` of a uniform grid of `cell_size` cells (fixed-grid sprite sheets).
+    pub const fn grid_cell(cell_size: UVec2, column: u32, row: u32) -> Self {
+        Self::new(
+            column * cell_size.x,
+            row * cell_size.y,
+            cell_size.x,
+            cell_size.y,
+        )
+    }
+
+    /// Size as a vector.
+    pub const fn size(&self) -> UVec2 {
+        UVec2::new(self.width, self.height)
+    }
+}
+
+/// A textured quad drawn into the low-resolution scene.
+///
+/// The entity's `Transform` / `GlobalTransform` places the [`pivot`](Self::pivot) pixel; the
+/// sprite's top-left corner is snapped to whole world pixels so art never changes texel phase.
+#[derive(Debug, Clone)]
+pub struct Sprite {
+    /// Straight-alpha `RGBA8` image (raw sRGB bytes, uploaded as `Rgba8Unorm`).
+    pub image: Handle<ImageAsset>,
+    /// Optional atlas frame; `None` draws the whole image.
+    pub source_rect: Option<SpriteRect>,
+    /// Mirror horizontally around the pivot.
+    pub flip_x: bool,
+    /// Mirror vertically around the pivot.
+    pub flip_y: bool,
+    /// Multiplied with every texel (in the same raw sRGB space as the art). `WHITE` is exact.
+    pub tint: Color,
+    /// Anchor in pixels from the top-left of the (unflipped) frame. Flipping mirrors the pivot
+    /// too, so the pivot pixel stays at the transform position. Default `(0, 0)`.
+    pub pivot: Vec2,
+}
+
+impl Sprite {
+    /// Whole-image sprite with a top-left pivot and white tint.
+    pub fn new(image: Handle<ImageAsset>) -> Self {
+        Self {
+            image,
+            source_rect: None,
+            flip_x: false,
+            flip_y: false,
+            tint: Color::WHITE,
+            pivot: Vec2::ZERO,
+        }
+    }
+
+    /// Builder: draws only `rect` of the image.
+    #[must_use]
+    pub fn with_source_rect(mut self, rect: SpriteRect) -> Self {
+        self.source_rect = Some(rect);
+        self
+    }
+
+    /// Builder: sets the pivot in pixels from the frame's top-left corner.
+    #[must_use]
+    pub fn with_pivot(mut self, pivot: Vec2) -> Self {
+        self.pivot = pivot;
+        self
+    }
+
+    /// Builder: sets the tint colour.
+    #[must_use]
+    pub fn with_tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// Builder: sets horizontal and vertical flipping.
+    #[must_use]
+    pub fn with_flip(mut self, flip_x: bool, flip_y: bool) -> Self {
+        self.flip_x = flip_x;
+        self.flip_y = flip_y;
+        self
+    }
+}

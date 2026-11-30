@@ -1,0 +1,390 @@
+//! `wgpu` instance / adapter / device setup and the presentation surface.
+
+use std::fmt;
+use std::sync::Arc;
+
+use engine_platform::WinitWindow;
+use glam::UVec2;
+
+/// Renderer preferences, stored in `RenderResources` by `RenderPlugin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderSettings {
+    /// Adapter power preference (default `HighPerformance`).
+    pub power_preference: wgpu::PowerPreference,
+    /// Prefer an `*Srgb` swapchain format. The composite then converts with `srgb_to_linear`
+    /// so the hardware encode writes the exact artist bytes (ADR-0002 §2). Default `false`:
+    /// a plain `Unorm` swapchain is used when available, which is exact by construction.
+    pub prefer_srgb_surface: bool,
+    /// Overrides `WindowResource::vsync` when `Some`.
+    pub vsync: Option<bool>,
+    /// Create a surface on the platform window (default `true`). Set `false` when embedding
+    /// (for example in an editor): the device is created headless and frames are rendered
+    /// only into a `RenderTarget::External` texture.
+    pub present_to_window: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            prefer_srgb_surface: false,
+            vsync: None,
+            present_to_window: true,
+        }
+    }
+}
+
+/// Why GPU initialisation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderInitError {
+    /// The window surface could not be created.
+    CreateSurface(String),
+    /// No adapter matched (no WebGPU, WebGL2 or native GPU available).
+    NoAdapter(String),
+    /// The adapter refused the device request.
+    RequestDevice(String),
+    /// The adapter cannot present to the surface.
+    SurfaceUnsupported,
+}
+
+impl fmt::Display for RenderInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CreateSurface(e) => write!(f, "failed to create the window surface: {e}"),
+            Self::NoAdapter(e) => write!(f, "no suitable GPU adapter: {e}"),
+            Self::RequestDevice(e) => write!(f, "GPU device request failed: {e}"),
+            Self::SurfaceUnsupported => write!(f, "the adapter cannot present to this surface"),
+        }
+    }
+}
+
+impl std::error::Error for RenderInitError {}
+
+/// Instance, adapter, device and queue shared by every render pass.
+#[derive(Debug)]
+pub struct GpuContext {
+    /// `wgpu` instance (kept to recreate a lost surface).
+    pub instance: wgpu::Instance,
+    /// Selected adapter.
+    pub adapter: wgpu::Adapter,
+    /// Logical device.
+    pub device: wgpu::Device,
+    /// Submission queue.
+    pub queue: wgpu::Queue,
+}
+
+impl GpuContext {
+    /// Creates a context without a surface (offscreen rendering, GPU tests).
+    ///
+    /// Native: default backends (overridable with `WGPU_BACKEND`). Web: WebGPU if an adapter
+    /// is really available, otherwise WebGL2.
+    pub async fn new_headless(settings: &RenderSettings) -> Result<Self, RenderInitError> {
+        let instance = create_instance(None).await;
+        let adapter = request_adapter(&instance, None, settings).await?;
+        let (device, queue) = request_device(&adapter).await?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
+    }
+
+    /// Creates a context and a configured surface for `window` (`size` in physical pixels).
+    pub async fn new_for_window(
+        window: Arc<WinitWindow>,
+        size: UVec2,
+        vsync: bool,
+        settings: &RenderSettings,
+    ) -> Result<(Self, SurfaceState), RenderInitError> {
+        // The instance (and therefore WebGPU-vs-WebGL2) is decided BEFORE the canvas surface is
+        // created: once a canvas hands out a "webgpu" context it can no longer give a "webgl2"
+        // one, so the fallback must not depend on a failed surface or adapter request.
+        let instance = create_instance(Some(&window)).await;
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| RenderInitError::CreateSurface(e.to_string()))?;
+        let adapter = request_adapter(&instance, Some(&surface), settings).await?;
+        let (device, queue) = request_device(&adapter).await?;
+        let gpu = Self {
+            instance,
+            adapter,
+            device,
+            queue,
+        };
+        let state = SurfaceState::new(&gpu, window, surface, size, vsync, settings)?;
+        Ok((gpu, state))
+    }
+
+    /// Backend in use (`Dx12`, `Vulkan`, `Metal`, `Gl`, `BrowserWebGpu`).
+    pub fn backend(&self) -> wgpu::Backend {
+        self.adapter.get_info().backend
+    }
+
+    /// Largest 2D texture edge the device accepts.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+}
+
+/// Creates the `wgpu` instance.
+///
+/// On `wasm32` the descriptor enables `BROWSER_WEBGPU | GL` and goes through
+/// `wgpu::util::new_instance_with_webgpu_detection`: some browsers expose `navigator.gpu` but
+/// `requestAdapter()` resolves to `null`; with a plain `Instance::new` the instance would be
+/// WebGPU-only and adapter selection would fail instead of falling back. The detection asks for
+/// a real WebGPU adapter first and drops `BROWSER_WEBGPU` (leaving WebGL2) when there is none.
+async fn create_instance(window: Option<&Arc<WinitWindow>>) -> wgpu::Instance {
+    #[cfg(target_arch = "wasm32")]
+    let desc = {
+        let _ = window;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL;
+        desc
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let desc = {
+        // Default backends (`WGPU_BACKEND` may override). The display handle lets GL/Wayland
+        // present; Vulkan, Metal and DX12 ignore it.
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        match window {
+            Some(window) => desc.with_display_handle(Box::new(Arc::clone(window))),
+            None => desc,
+        }
+    };
+    wgpu::util::new_instance_with_webgpu_detection(desc).await
+}
+
+async fn request_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'static>>,
+    settings: &RenderSettings,
+) -> Result<wgpu::Adapter, RenderInitError> {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: settings.power_preference,
+            force_fallback_adapter: false,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| RenderInitError::NoAdapter(e.to_string()))?;
+    let info = adapter.get_info();
+    log::info!(
+        "engine_render adapter: {} ({:?}, {:?})",
+        info.name,
+        info.backend,
+        info.device_type
+    );
+    Ok(adapter)
+}
+
+/// Device limits: WebGL2 downlevel limits on the web and on GL (so both browser backends behave
+/// identically), downlevel defaults elsewhere; texture sizes follow the adapter.
+fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let base = if cfg!(target_arch = "wasm32") || adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::downlevel_defaults()
+    };
+    base.using_resolution(adapter.limits())
+}
+
+async fn request_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), RenderInitError> {
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("engine_render_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: required_limits(adapter),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        })
+        .await
+        .map_err(|e| RenderInitError::RequestDevice(e.to_string()))?;
+
+    // Release builds log GPU validation errors instead of panicking (debug builds keep the
+    // default panic so mistakes surface immediately).
+    if !cfg!(debug_assertions) {
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+            log::error!("engine_render GPU error: {e}");
+        }));
+    }
+    Ok((device, queue))
+}
+
+/// Picks the swapchain format: an 8-bit `Bgra8`/`Rgba8` format whose sRGB-ness matches
+/// `prefer_srgb` if offered, else the other 8-bit variant, else the first supported format.
+pub fn choose_surface_format(
+    formats: &[wgpu::TextureFormat],
+    prefer_srgb: bool,
+) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat as F;
+    let linear = [F::Bgra8Unorm, F::Rgba8Unorm];
+    let srgb = [F::Bgra8UnormSrgb, F::Rgba8UnormSrgb];
+    let (first, second) = if prefer_srgb {
+        (srgb, linear)
+    } else {
+        (linear, srgb)
+    };
+    first
+        .iter()
+        .chain(second.iter())
+        .copied()
+        .find(|f| formats.contains(f))
+        .or_else(|| formats.first().copied())
+}
+
+/// The window surface plus its configuration. Handles resize and surface loss.
+#[derive(Debug)]
+pub struct SurfaceState {
+    window: Arc<WinitWindow>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    needs_reconfigure: bool,
+}
+
+impl SurfaceState {
+    fn new(
+        gpu: &GpuContext,
+        window: Arc<WinitWindow>,
+        surface: wgpu::Surface<'static>,
+        size: UVec2,
+        vsync: bool,
+        settings: &RenderSettings,
+    ) -> Result<Self, RenderInitError> {
+        let max = gpu.max_texture_dimension().max(1);
+        let size = size.clamp(UVec2::ONE, UVec2::splat(max));
+        let mut config = surface
+            .get_default_config(&gpu.adapter, size.x, size.y)
+            .ok_or(RenderInitError::SurfaceUnsupported)?;
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if let Some(format) = choose_surface_format(&caps.formats, settings.prefer_srgb_surface) {
+            config.format = format;
+        }
+        config.present_mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+        }
+        surface.configure(&gpu.device, &config);
+        log::info!(
+            "engine_render surface: {:?} {}x{} ({:?})",
+            config.format,
+            config.width,
+            config.height,
+            config.present_mode
+        );
+        Ok(Self {
+            window,
+            surface,
+            config,
+            needs_reconfigure: false,
+        })
+    }
+
+    /// Swapchain format.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.config.format
+    }
+
+    /// Whether the swapchain format is sRGB (the composite must pre-linearise).
+    pub fn is_srgb(&self) -> bool {
+        self.config.format.is_srgb()
+    }
+
+    /// Configured size in physical pixels.
+    pub fn size(&self) -> UVec2 {
+        UVec2::new(self.config.width, self.config.height)
+    }
+
+    /// Reconfigures for a new physical size (clamped to `1..=max_texture_dimension`).
+    /// Returns `true` when the configuration changed.
+    pub fn resize(&mut self, gpu: &GpuContext, size: UVec2) -> bool {
+        let max = gpu.max_texture_dimension().max(1);
+        let size = size.clamp(UVec2::ONE, UVec2::splat(max));
+        if size == self.size() && !self.needs_reconfigure {
+            return false;
+        }
+        self.config.width = size.x;
+        self.config.height = size.y;
+        self.surface.configure(&gpu.device, &self.config);
+        self.needs_reconfigure = false;
+        true
+    }
+
+    /// Acquires the next swapchain texture, or `None` when this frame must be skipped.
+    ///
+    /// `Outdated` reconfigures, `Lost` recreates the surface from the window, `Suboptimal`
+    /// is presented and reconfigured on the next frame, `Timeout` / `Occluded` skip.
+    pub fn acquire(&mut self, gpu: &GpuContext) -> Option<wgpu::SurfaceTexture> {
+        if self.needs_reconfigure {
+            self.surface.configure(&gpu.device, &self.config);
+            self.needs_reconfigure = false;
+        }
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.needs_reconfigure = true;
+                Some(frame)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&gpu.device, &self.config);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.recreate(gpu);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
+            other => {
+                log::warn!("engine_render: surface acquire skipped ({other:?})");
+                None
+            }
+        }
+    }
+
+    fn recreate(&mut self, gpu: &GpuContext) {
+        match gpu.instance.create_surface(Arc::clone(&self.window)) {
+            Ok(surface) => {
+                log::warn!("engine_render: surface lost, recreated");
+                surface.configure(&gpu.device, &self.config);
+                self.surface = surface;
+            }
+            Err(e) => log::error!("engine_render: surface lost and recreation failed: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::TextureFormat as F;
+
+    #[test]
+    fn surface_format_prefers_matching_8bit_variant() {
+        let native = [F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba16Float];
+        assert_eq!(choose_surface_format(&native, false), Some(F::Bgra8Unorm));
+        assert_eq!(
+            choose_surface_format(&native, true),
+            Some(F::Bgra8UnormSrgb)
+        );
+        let webgl = [F::Rgba8UnormSrgb, F::Rgba8Unorm];
+        assert_eq!(choose_surface_format(&webgl, false), Some(F::Rgba8Unorm));
+        let only_srgb = [F::Rgba8UnormSrgb];
+        assert_eq!(
+            choose_surface_format(&only_srgb, false),
+            Some(F::Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            choose_surface_format(&[F::Rgb10a2Unorm], false),
+            Some(F::Rgb10a2Unorm)
+        );
+        assert_eq!(choose_surface_format(&[], false), None);
+    }
+}

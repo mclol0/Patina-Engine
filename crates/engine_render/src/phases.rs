@@ -1,0 +1,173 @@
+//! Ordered render phases (ADR-0002 §4 plus the native-resolution post stack) and the
+//! reserved UI target.
+
+use engine_core::ViewportConfig;
+use glam::UVec2;
+
+/// Which resolution a phase works at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhaseResolution {
+    /// The low-resolution `SceneTarget` (`(W+2)×(H+2)` texels).
+    Internal,
+    /// The output (surface or external texture) at physical resolution, after the upscale.
+    Native,
+    /// The `UiTarget`, at its own integer UI scale.
+    Ui,
+}
+
+/// Render phases in execution order. Only `World2d` and `CompositeUpscale` are implemented;
+/// every other phase is a reserved, named, empty slot so later features slot in without API
+/// breaks (the enum is `#[non_exhaustive]`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RenderPhase {
+    /// Phase 2 3D meshes sharing the scene's camera and `Depth24Plus` buffer (reserved).
+    Opaque3d,
+    /// Sprites (and later tiles, parallax, particles) into the `SceneTarget`.
+    World2d,
+    /// Low-resolution colour grade and palette effects (reserved).
+    LightingAndGrade,
+    /// Low-resolution screen transitions (reserved).
+    Transition,
+    /// Integer nearest upscale to the output with the sub-pixel camera shift.
+    CompositeUpscale,
+    /// Native-resolution post stack, step 1: 2D lights (reserved).
+    PostLights,
+    /// Native-resolution post stack, step 2: contact shadows (reserved).
+    PostContactShadows,
+    /// Native-resolution post stack, step 3: bloom (reserved).
+    PostBloom,
+    /// Native-resolution post stack, step 4: tilt-shift depth of field (reserved).
+    PostDepthOfField,
+    /// Native-resolution post stack, step 5: fog (reserved).
+    PostFog,
+    /// Retained pixel-art UI from the `UiTarget` (reserved).
+    Ui,
+    /// Developer overlay (reserved).
+    DebugOverlay,
+}
+
+impl RenderPhase {
+    /// Every phase, in execution order.
+    pub const ORDERED: [Self; 12] = [
+        Self::Opaque3d,
+        Self::World2d,
+        Self::LightingAndGrade,
+        Self::Transition,
+        Self::CompositeUpscale,
+        Self::PostLights,
+        Self::PostContactShadows,
+        Self::PostBloom,
+        Self::PostDepthOfField,
+        Self::PostFog,
+        Self::Ui,
+        Self::DebugOverlay,
+    ];
+
+    /// The native-resolution post stack that runs right after `CompositeUpscale`, in order.
+    pub const POST_STACK: [Self; 5] = [
+        Self::PostLights,
+        Self::PostContactShadows,
+        Self::PostBloom,
+        Self::PostDepthOfField,
+        Self::PostFog,
+    ];
+
+    /// Stable name for logs and profilers.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Opaque3d => "opaque_3d",
+            Self::World2d => "world_2d",
+            Self::LightingAndGrade => "lighting_and_grade",
+            Self::Transition => "transition",
+            Self::CompositeUpscale => "composite_upscale",
+            Self::PostLights => "post_lights",
+            Self::PostContactShadows => "post_contact_shadows",
+            Self::PostBloom => "post_bloom",
+            Self::PostDepthOfField => "post_depth_of_field",
+            Self::PostFog => "post_fog",
+            Self::Ui => "ui",
+            Self::DebugOverlay => "debug_overlay",
+        }
+    }
+
+    /// Resolution the phase works at.
+    pub const fn resolution(self) -> PhaseResolution {
+        match self {
+            Self::Opaque3d | Self::World2d | Self::LightingAndGrade | Self::Transition => {
+                PhaseResolution::Internal
+            }
+            Self::Ui => PhaseResolution::Ui,
+            Self::CompositeUpscale
+            | Self::PostLights
+            | Self::PostContactShadows
+            | Self::PostBloom
+            | Self::PostDepthOfField
+            | Self::PostFog
+            | Self::DebugOverlay => PhaseResolution::Native,
+        }
+    }
+
+    /// Whether the phase records GPU work in this version.
+    pub const fn is_implemented(self) -> bool {
+        matches!(self, Self::World2d | Self::CompositeUpscale)
+    }
+}
+
+/// Placeholder for the retained-UI render target (ADR-0004): its size and integer scale are
+/// computed every frame, but no texture is allocated until `engine_ui` lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiTarget {
+    /// UI canvas size in UI pixels (`output / scale`, floored, at least `1×1`).
+    pub logical_size: UVec2,
+    /// Integer UI scale: `ViewportConfig::ui_scale`, else the world's composite scale.
+    pub scale: u32,
+}
+
+impl UiTarget {
+    /// Computes the UI canvas for an output of `output_size` pixels.
+    pub fn compute(config: &ViewportConfig, output_size: UVec2, world_scale: u32) -> Self {
+        let scale = config.ui_scale.unwrap_or(world_scale).max(1);
+        Self {
+            logical_size: (output_size / scale).max(UVec2::ONE),
+            scale,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_are_ordered_with_post_stack_after_composite() {
+        let mut sorted = RenderPhase::ORDERED;
+        sorted.sort();
+        assert_eq!(sorted, RenderPhase::ORDERED);
+        let composite = RenderPhase::ORDERED
+            .iter()
+            .position(|p| *p == RenderPhase::CompositeUpscale)
+            .unwrap();
+        assert_eq!(
+            &RenderPhase::ORDERED[composite + 1..composite + 1 + RenderPhase::POST_STACK.len()],
+            &RenderPhase::POST_STACK
+        );
+        assert!(
+            RenderPhase::POST_STACK
+                .iter()
+                .all(|p| { p.resolution() == PhaseResolution::Native && !p.is_implemented() })
+        );
+        assert_eq!(RenderPhase::World2d.resolution(), PhaseResolution::Internal);
+        assert_eq!(RenderPhase::Ui.name(), "ui");
+    }
+
+    #[test]
+    fn ui_target_uses_explicit_or_world_scale() {
+        let mut cfg = ViewportConfig::default();
+        let auto = UiTarget::compute(&cfg, UVec2::new(3840, 2160), 6);
+        assert_eq!((auto.scale, auto.logical_size), (6, UVec2::new(640, 360)));
+        cfg.ui_scale = Some(4);
+        let fixed = UiTarget::compute(&cfg, UVec2::new(3840, 2161), 3);
+        assert_eq!((fixed.scale, fixed.logical_size), (4, UVec2::new(960, 540)));
+    }
+}

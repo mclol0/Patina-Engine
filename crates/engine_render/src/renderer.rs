@@ -1,0 +1,479 @@
+//! The per-frame renderer stored in `RenderResources`, its output targets and the render system.
+
+use std::sync::{Arc, Mutex};
+
+use engine_assets::{AssetEvent, AssetServer, ImageAsset};
+use engine_core::{Color, EventReader, Resources, ViewportConfig};
+use engine_platform::{WindowLifecycleEvent, WindowResource};
+use glam::{IVec2, UVec2};
+
+use crate::DEFAULT_INTERNAL_SIZE;
+use crate::composite::{CompositePass, CompositeUniform, OutputPlan};
+use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView};
+use crate::gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState};
+use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
+use crate::phases::{RenderPhase, UiTarget};
+use crate::scene_target::SceneTarget;
+use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
+
+/// Where `CompositeUpscale` writes. Insert into `RenderResources` to switch (default `Surface`).
+#[derive(Debug, Clone, Default)]
+pub enum RenderTarget {
+    /// The platform window's swapchain.
+    #[default]
+    Surface,
+    /// An external texture created on [`Renderer::gpu`]'s device (editor viewport, capture).
+    External(ExternalTarget),
+}
+
+/// An external colour target. Integer scaling is computed from `size` and the sRGB-aware
+/// conversion follows `format`, independent of the window.
+#[derive(Debug, Clone)]
+pub struct ExternalTarget {
+    /// View to render into (needs `RENDER_ATTACHMENT` usage).
+    pub view: wgpu::TextureView,
+    /// Size of the view in pixels.
+    pub size: UVec2,
+    /// Format of the view (`Rgba8Unorm[Srgb]` or `Bgra8Unorm[Srgb]`).
+    pub format: wgpu::TextureFormat,
+}
+
+/// What the last frame did, stored in `RenderResources` after every render.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RenderFrameStats {
+    /// `false` when the frame was skipped (no GPU yet, hidden window, surface unavailable).
+    pub rendered: bool,
+    /// Backend in use.
+    pub backend: Option<wgpu::Backend>,
+    /// Output size in pixels.
+    pub output_size: UVec2,
+    /// Output format.
+    pub output_format: Option<wgpu::TextureFormat>,
+    /// Logical scene size `W × H`.
+    pub logical_size: UVec2,
+    /// Integer upscale factor.
+    pub scale: u32,
+    /// Sub-pixel composite shift in physical pixels.
+    pub shift: IVec2,
+    /// Sprite counters.
+    pub sprites: SpritePrepareStats,
+    /// Draw calls recorded (sprite batches + composite).
+    pub draw_calls: u32,
+}
+
+/// Records the `World2d` phase: clears `scene` (colour to `clear`, raw sRGB; depth to `1.0`)
+/// and draws the prepared sprite batches. Returns the number of draw calls.
+pub fn encode_world_2d_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+    sprites: &SpriteBatcher,
+    clear: Color,
+) -> u32 {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("world_2d_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: scene.color_view(),
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                // The scene stores raw bytes, so the clear colour is used as-is.
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: f64::from(clear.r),
+                    g: f64::from(clear.g),
+                    b: f64::from(clear.b),
+                    a: f64::from(clear.a),
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: scene.depth_view(),
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    sprites.draw(&mut pass)
+}
+
+/// GPU state for the whole pipeline, stored in `RenderResources`.
+pub struct Renderer {
+    gpu: GpuContext,
+    surface: Option<SurfaceState>,
+    scene: SceneTarget,
+    sprites: SpriteBatcher,
+    composites: Vec<CompositePass>,
+    ui_target: Option<UiTarget>,
+    lifecycle_reader: EventReader<WindowLifecycleEvent>,
+    image_reader: EventReader<AssetEvent<ImageAsset>>,
+    pending_size: Option<UVec2>,
+    fallback_assets: AssetServer,
+}
+
+impl std::fmt::Debug for Renderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renderer")
+            .field("backend", &self.gpu.backend())
+            .field("surface", &self.surface)
+            .field("scene", &self.scene)
+            .field(
+                "composite_formats",
+                &self
+                    .composites
+                    .iter()
+                    .map(CompositePass::format)
+                    .collect::<Vec<_>>(),
+            )
+            .field("ui_target", &self.ui_target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Renderer {
+    /// Builds the renderer on `gpu`, optionally presenting to `surface`.
+    ///
+    /// Embedders that own their device can wrap it in a [`GpuContext`], insert
+    /// `Renderer::new(gpu, None, &viewport)` into `RenderResources` and render with
+    /// [`RenderTarget::External`].
+    pub fn new(gpu: GpuContext, surface: Option<SurfaceState>, viewport: &ViewportConfig) -> Self {
+        let size = surface
+            .as_ref()
+            .map_or(viewport.internal_size, SurfaceState::size);
+        let layout = ViewportLayout::compute_clamped(viewport, size, gpu.max_texture_dimension());
+        let scene = SceneTarget::new(&gpu.device, layout.logical_size);
+        let sprites = SpriteBatcher::new(&gpu);
+        Self {
+            gpu,
+            surface,
+            scene,
+            sprites,
+            composites: Vec::new(),
+            ui_target: None,
+            lifecycle_reader: EventReader::default(),
+            image_reader: EventReader::default(),
+            pending_size: None,
+            fallback_assets: AssetServer::new(""),
+        }
+    }
+
+    /// Device context (create external targets on `gpu().device`).
+    pub fn gpu(&self) -> &GpuContext {
+        &self.gpu
+    }
+
+    /// Window surface, if presenting to one.
+    pub fn surface(&self) -> Option<&SurfaceState> {
+        self.surface.as_ref()
+    }
+
+    /// The low-resolution scene target.
+    pub fn scene_target(&self) -> &SceneTarget {
+        &self.scene
+    }
+
+    /// The sprite batcher (instances and batches of the last frame).
+    pub fn sprite_batcher(&self) -> &SpriteBatcher {
+        &self.sprites
+    }
+
+    /// UI canvas computed for the last frame (placeholder until `engine_ui`).
+    pub fn ui_target(&self) -> Option<UiTarget> {
+        self.ui_target
+    }
+
+    /// Consumes window resize / scale-factor events and image change events.
+    pub fn handle_events(&mut self, res: &Resources) {
+        if let Some(events) = res.events::<WindowLifecycleEvent>() {
+            for event in self.lifecycle_reader.read(events) {
+                match event {
+                    WindowLifecycleEvent::Created { physical_size, .. }
+                    | WindowLifecycleEvent::Resized { physical_size, .. }
+                    | WindowLifecycleEvent::ScaleFactorChanged { physical_size, .. } => {
+                        self.pending_size = Some(*physical_size);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(events) = res.events::<AssetEvent<ImageAsset>>() {
+            for event in self.image_reader.read(events) {
+                match event {
+                    AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
+                        self.sprites.invalidate_image(handle.id().raw());
+                    }
+                    AssetEvent::Unloaded(id) => self.sprites.invalidate_image(id.raw()),
+                    AssetEvent::Failed { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// Renders one frame to `target` (window surface or external texture).
+    pub fn render_frame(
+        &mut self,
+        render_world: &Resources,
+        res: &Resources,
+        target: &RenderTarget,
+    ) -> RenderFrameStats {
+        self.handle_events(res);
+        match target {
+            RenderTarget::External(external) => self.draw(
+                render_world,
+                res,
+                &external.view,
+                external.size,
+                external.format,
+            ),
+            RenderTarget::Surface => self.render_to_surface(render_world, res),
+        }
+    }
+
+    /// Renders one frame into `target` only (no surface acquire / present).
+    pub fn render_to_external(
+        &mut self,
+        render_world: &Resources,
+        res: &Resources,
+        target: &ExternalTarget,
+    ) -> RenderFrameStats {
+        self.handle_events(res);
+        self.draw(render_world, res, &target.view, target.size, target.format)
+    }
+
+    fn render_to_surface(&mut self, render_world: &Resources, res: &Resources) -> RenderFrameStats {
+        let window = res.get::<WindowResource>();
+        if window.is_some_and(|w| !w.visible) {
+            return RenderFrameStats::default();
+        }
+        let Some(surface) = self.surface.as_mut() else {
+            return RenderFrameStats::default();
+        };
+        match (self.pending_size.take(), window) {
+            (Some(size), _) => {
+                surface.resize(&self.gpu, size);
+            }
+            (None, Some(w)) if w.physical_size != surface.size() => {
+                surface.resize(&self.gpu, w.physical_size);
+            }
+            _ => {}
+        }
+        let (size, format) = (surface.size(), surface.format());
+        let Some(frame) = surface.acquire(&self.gpu) else {
+            return RenderFrameStats::default();
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let stats = self.draw(render_world, res, &view, size, format);
+        self.gpu.queue.present(frame);
+        stats
+    }
+
+    fn composite_index(&mut self, format: wgpu::TextureFormat) -> usize {
+        if let Some(i) = self.composites.iter().position(|c| c.format() == format) {
+            return i;
+        }
+        self.composites
+            .push(CompositePass::new(&self.gpu.device, format));
+        self.composites.len() - 1
+    }
+
+    fn draw(
+        &mut self,
+        render_world: &Resources,
+        res: &Resources,
+        output: &wgpu::TextureView,
+        output_size: UVec2,
+        output_format: wgpu::TextureFormat,
+    ) -> RenderFrameStats {
+        let (camera, viewport) = match render_world.get::<ExtractedView>() {
+            Some(view) => (view.camera, view.viewport.clone()),
+            None => (
+                ExtractedCamera {
+                    position: glam::Vec2::ZERO,
+                    zoom: 1,
+                },
+                res.get::<ViewportConfig>()
+                    .cloned()
+                    .unwrap_or_else(|| ViewportConfig {
+                        internal_size: DEFAULT_INTERNAL_SIZE,
+                        ..ViewportConfig::default()
+                    }),
+            ),
+        };
+        let plan = OutputPlan::new(
+            &viewport,
+            output_size,
+            output_format,
+            self.gpu.max_texture_dimension(),
+        );
+        self.scene
+            .ensure_size(&self.gpu.device, plan.layout.logical_size);
+        let view = SceneView::new(camera.position, camera.zoom, plan.layout.logical_size);
+        let shift = sub_pixel_shift(view.snap.frac, plan.layout.scale);
+
+        let sprites = render_world
+            .get::<ExtractedSprites>()
+            .map_or(&[][..], |s| s.sprites.as_slice());
+        let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
+        let sprite_stats = self.sprites.prepare(&self.gpu, &view, sprites, assets);
+
+        let ci = self.composite_index(output_format);
+        let uniform =
+            CompositeUniform::new(&plan.layout, shift, plan.srgb_output, viewport.clear_color);
+        self.composites[ci].prepare(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.scene,
+            &uniform,
+            plan.clear_color(viewport.clear_color),
+        );
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("engine_render_frame"),
+            });
+        let mut draw_calls = 0;
+        for phase in RenderPhase::ORDERED {
+            match phase {
+                RenderPhase::World2d => {
+                    draw_calls += encode_world_2d_pass(
+                        &mut encoder,
+                        &self.scene,
+                        &self.sprites,
+                        viewport.clear_color,
+                    );
+                }
+                RenderPhase::CompositeUpscale => {
+                    self.composites[ci].encode(&mut encoder, output);
+                    draw_calls += 1;
+                }
+                RenderPhase::Ui => {
+                    self.ui_target =
+                        Some(UiTarget::compute(&viewport, output_size, plan.layout.scale));
+                }
+                // Reserved phases: Opaque3d, LightingAndGrade, Transition, the native-resolution
+                // post stack (PostLights .. PostFog) and DebugOverlay record nothing yet.
+                _ => {}
+            }
+        }
+        self.gpu.queue.submit(std::iter::once(encoder.finish()));
+
+        RenderFrameStats {
+            rendered: true,
+            backend: Some(self.gpu.backend()),
+            output_size: plan.layout.surface_size,
+            output_format: Some(output_format),
+            logical_size: plan.layout.logical_size,
+            scale: plan.layout.scale,
+            shift,
+            sprites: sprite_stats,
+            draw_calls,
+        }
+    }
+}
+
+type InitResult = Result<(GpuContext, Option<SurfaceState>), RenderInitError>;
+type InitSlot = Arc<Mutex<Option<InitResult>>>;
+
+/// Asynchronous initialisation state kept in `RenderResources` until the [`Renderer`] exists.
+enum RendererInit {
+    Pending(InitSlot),
+    Failed,
+}
+
+fn spawn_init<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    pollster::block_on(future);
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(future);
+}
+
+/// Starts or completes GPU initialisation. Returns `true` once a `Renderer` is available.
+fn poll_renderer_init(
+    render_world: &Resources,
+    res: &Resources,
+    render_res: &mut Resources,
+) -> bool {
+    if render_res.contains::<Renderer>() {
+        return true;
+    }
+    if render_res.get::<RendererInit>().is_none() {
+        let settings = render_res
+            .get::<RenderSettings>()
+            .cloned()
+            .unwrap_or_default();
+        let slot: InitSlot = Arc::default();
+        let out = Arc::clone(&slot);
+        if settings.present_to_window {
+            let Some(window) = res.get::<WindowResource>() else {
+                return false; // The platform has not created the window yet.
+            };
+            let (handle, size) = (Arc::clone(&window.window), window.physical_size);
+            let vsync = settings.vsync.unwrap_or(window.vsync);
+            spawn_init(async move {
+                let result = GpuContext::new_for_window(handle, size, vsync, &settings)
+                    .await
+                    .map(|(gpu, surface)| (gpu, Some(surface)));
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            });
+        } else {
+            spawn_init(async move {
+                let result = GpuContext::new_headless(&settings)
+                    .await
+                    .map(|gpu| (gpu, None));
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            });
+        }
+        render_res.insert(RendererInit::Pending(slot));
+    }
+
+    let result = match render_res.get::<RendererInit>() {
+        Some(RendererInit::Pending(slot)) => slot.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        _ => None,
+    };
+    match result {
+        Some(Ok((gpu, surface))) => {
+            let viewport = render_world
+                .get::<ExtractedView>()
+                .map(|v| v.viewport.clone())
+                .or_else(|| res.get::<ViewportConfig>().cloned())
+                .unwrap_or_default();
+            render_res.insert(Renderer::new(gpu, surface, &viewport));
+            render_res.remove::<RendererInit>();
+            true
+        }
+        Some(Err(error)) => {
+            log::error!("engine_render: GPU initialisation failed: {error}");
+            render_res.insert(RendererInit::Failed);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Render system registered by `RenderPlugin`: initialises the GPU on first use, then renders
+/// the extracted frame to the current [`RenderTarget`] and stores [`RenderFrameStats`].
+pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut Resources) {
+    if !poll_renderer_init(render_world, res, render_res) {
+        return;
+    }
+    let target = render_res
+        .get::<RenderTarget>()
+        .cloned()
+        .unwrap_or_default();
+    let Some(renderer) = render_res.get_mut::<Renderer>() else {
+        return;
+    };
+    let stats = renderer.render_frame(render_world, res, &target);
+    render_res.insert(stats);
+}
