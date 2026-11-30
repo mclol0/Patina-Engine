@@ -90,6 +90,12 @@ impl GpuContext {
         })
     }
 
+    /// Blocking [`new_headless`](Self::new_headless) for native tools and GPU tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_headless_blocking(settings: &RenderSettings) -> Result<Self, RenderInitError> {
+        pollster::block_on(Self::new_headless(settings))
+    }
+
     /// Creates a context and a configured surface for `window` (`size` in physical pixels).
     pub async fn new_for_window(
         window: Arc<WinitWindow>,

@@ -6,11 +6,12 @@ use engine_core::{
     Time, Transform, ViewportConfig, Visibility, World, YSort,
 };
 use engine_ecs::Parent;
-use glam::{Mat2, Mat4, Vec2, Vec3};
+use engine_platform::WindowResource;
+use glam::{Mat2, Mat4, UVec2, Vec2, Vec3};
 
 use crate::DEFAULT_INTERNAL_SIZE;
-use crate::components::{Camera2d, Sprite, SpriteRect};
-use crate::math::SpriteSortKey;
+use crate::components::{Camera2d, Sprite, SpritePalette, SpriteRect};
+use crate::math::{SceneView, SpriteSortKey, ViewportLayout};
 
 /// A sprite snapshot ready for sorting and instancing.
 #[derive(Debug, Clone)]
@@ -27,6 +28,8 @@ pub struct ExtractedSprite {
     pub tint: Color,
     /// Pivot in frame pixels.
     pub pivot: Vec2,
+    /// Indexed palette remap (`image` is then an index image).
+    pub palette: Option<SpritePalette>,
     /// World translation of the pivot (`z` is carried for the depth attachment).
     pub translation: Vec3,
     /// 2×2 linear part (rotation and scale) of the world transform.
@@ -47,6 +50,7 @@ impl ExtractedSprite {
             flip_y: sprite.flip_y,
             tint: sprite.tint,
             pivot: sprite.pivot,
+            palette: sprite.palette.clone(),
             translation: world.w_axis.truncate(),
             linear: Mat2::from_cols(
                 world.x_axis.truncate().truncate(),
@@ -93,7 +97,51 @@ pub struct ExtractedView {
     pub viewport: ViewportConfig,
 }
 
-/// Extract system: writes [`ExtractedSprites`] and [`ExtractedView`] into the `RenderWorld`.
+impl ExtractedView {
+    /// World rectangle the scene will cover when presented to an output of `output_size`
+    /// physical pixels (margin texels included), or to the bare internal resolution when the
+    /// output size is unknown.
+    pub fn world_bounds(&self, output_size: Option<UVec2>) -> ExtractedViewBounds {
+        let logical = output_size.map_or(self.viewport.internal_size, |size| {
+            ViewportLayout::compute(&self.viewport, size).logical_size
+        });
+        let logical = logical.max(self.viewport.internal_size);
+        let (min, max) =
+            SceneView::new(self.camera.position, self.camera.zoom, logical).world_bounds();
+        ExtractedViewBounds { min, max }
+    }
+}
+
+/// World-space rectangle visible this frame, written by [`extract_sprites`] next to
+/// [`ExtractedView`] so later extract systems (tile chunks, particles) can cull coarse work
+/// before pushing sprites. It is computed for the platform window; external targets of a
+/// different size may see slightly more or less, so callers should cull with a margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtractedViewBounds {
+    /// Top-left world corner (pixels, +Y down).
+    pub min: Vec2,
+    /// Bottom-right world corner.
+    pub max: Vec2,
+}
+
+impl ExtractedViewBounds {
+    /// The rectangle grown by `margin` world pixels on every side.
+    #[must_use]
+    pub fn expanded(self, margin: f32) -> Self {
+        Self {
+            min: self.min - Vec2::splat(margin),
+            max: self.max + Vec2::splat(margin),
+        }
+    }
+
+    /// Whether the rectangle `[min, max)` overlaps these bounds.
+    pub fn overlaps(&self, min: Vec2, max: Vec2) -> bool {
+        min.x < self.max.x && max.x > self.min.x && min.y < self.max.y && max.y > self.min.y
+    }
+}
+
+/// Extract system: writes [`ExtractedSprites`], [`ExtractedView`] and [`ExtractedViewBounds`]
+/// into the `RenderWorld`.
 ///
 /// A sprite is skipped when its `Visibility` is hidden or its `InheritedVisibility` is false.
 /// Root entities use their `Transform`, interpolated with `PreviousTransform` and
@@ -112,6 +160,8 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
                 ..ViewportConfig::default()
             }),
     };
+    let window_size = res.get::<WindowResource>().map(|w| w.physical_size);
+    render_world.insert(view.world_bounds(window_size));
     render_world.insert(view);
 
     let out = render_world.get_or_insert_default::<ExtractedSprites>();

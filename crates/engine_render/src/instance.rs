@@ -18,7 +18,7 @@ pub struct SpriteInstance {
     pub axis_x: [f32; 2],
     /// World-space edge from `v = 0` to `v = 1` (frame height after scale/rotation).
     pub axis_y: [f32; 2],
-    /// `[world z, reserved]`.
+    /// `[world z, palette row]` (the row is `0` and unused for plain RGBA sprites).
     pub depth: [f32; 2],
     /// Normalised UVs `[u0, v0, u1, v1]` for corners `(0,0)` and `(1,1)`; flips swap them.
     pub uv_rect: [f32; 4],
@@ -119,7 +119,10 @@ pub fn pack_sprite_instance(sprite: &ExtractedSprite, image_size: UVec2) -> Opti
         origin: origin.to_array(),
         axis_x: axis_x.to_array(),
         axis_y: axis_y.to_array(),
-        depth: [sprite.translation.z, 0.0],
+        depth: [
+            sprite.translation.z,
+            sprite.palette.as_ref().map_or(0.0, |p| p.row as f32),
+        ],
         uv_rect: [u0, v0, u1, v1],
         tint: sprite.tint.to_array(),
     })
@@ -142,6 +145,7 @@ mod tests {
             flip_y: false,
             tint: Color::WHITE,
             pivot: Vec2::ZERO,
+            palette: None,
             translation: Vec3::ZERO,
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(0, 0.0, 0.0, 0),
@@ -218,5 +222,19 @@ mod tests {
         s.source_rect = None;
         s.translation.x = f32::NAN;
         assert!(pack_sprite_instance(&s, UVec2::new(8, 8)).is_none());
+    }
+
+    #[test]
+    fn palette_row_travels_in_the_instance() {
+        let mut server = AssetServer::new("assets");
+        let mut s = extracted(&mut server);
+        let palette = server.insert(engine_assets::PaletteAsset {
+            colors_per_row: 1,
+            row_count: 8,
+            rgba8: vec![0; 32],
+        });
+        s.palette = Some(crate::SpritePalette::new(palette, 5));
+        let inst = pack_sprite_instance(&s, UVec2::new(4, 4)).unwrap();
+        assert_eq!(inst.depth, [0.0, 5.0]);
     }
 }

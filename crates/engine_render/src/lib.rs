@@ -24,10 +24,17 @@
 //! `Camera2d::zoom` scene texels. [`Camera2d::position`] is the world point at the centre of the
 //! view.
 //!
+//! # Indexed palette remap
+//!
+//! A [`Sprite`] with a [`SpritePalette`] draws its image as an `R8Unorm` index texture looked
+//! up in a palette strip, with the palette row per instance (see the [`palette`] module docs
+//! and [`decode_indexed_png`] for PNG-8 files kept as raw indices).
+//!
 //! # WebGL2 safety
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
-//! no compute, no base-instance draws), and every texture is `Rgba8Unorm` with nearest sampling.
+//! no compute, no base-instance draws), and every texture is `Rgba8Unorm` (or `R8Unorm` for
+//! palette indices) with nearest sampling.
 
 mod components;
 mod composite;
@@ -35,6 +42,7 @@ mod extract;
 mod gpu;
 mod instance;
 mod math;
+pub mod palette;
 mod phases;
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
@@ -45,16 +53,20 @@ mod scene_target;
 mod shader_validation;
 mod sprite_batch;
 
-pub use components::{Camera2d, Sprite, SpriteRect};
+pub use components::{Camera2d, Sprite, SpritePalette, SpriteRect};
 pub use composite::{CompositePass, CompositeUniform, OutputPlan};
 pub use extract::{
-    ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, extract_sprites,
+    ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, ExtractedViewBounds,
+    extract_sprites,
 };
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
 pub use instance::{SpriteInstance, pack_sprite_instance};
 pub use math::{
     CameraSnap, DEPTH_RANGE, SceneView, SpriteSortKey, ViewportLayout, composite_source_texel,
     ordered_f32_bits, sub_pixel_shift,
+};
+pub use palette::{
+    IndexedPng, decode_indexed_png, index_texels, load_indexed_image, palette_lookup,
 };
 pub use phases::{PhaseResolution, RenderPhase, UiTarget};
 #[cfg(not(target_arch = "wasm32"))]

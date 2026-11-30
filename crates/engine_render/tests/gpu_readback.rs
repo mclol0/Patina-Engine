@@ -66,6 +66,7 @@ fn sprite(
         flip_y: false,
         tint: Color::WHITE,
         pivot: Vec2::ZERO,
+        palette: None,
         translation: Vec3::new(x, y, 0.0),
         linear: Mat2::IDENTITY,
         sort_key: SpriteSortKey::new(layer, None, y),

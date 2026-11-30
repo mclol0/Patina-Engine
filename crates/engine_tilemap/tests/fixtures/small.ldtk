@@ -1,0 +1,169 @@
+{
+  "__header__": { "fileType": "LDtk Project JSON", "app": "LDtk", "doc": "https://ldtk.io/json" },
+  "iid": "a0000000-0000-0000-0000-000000000000",
+  "jsonVersion": "1.5.3",
+  "worldLayout": "Free",
+  "defs": {
+    "layers": [
+      { "__type": "Entities", "identifier": "Entities", "type": "Entities", "uid": 10, "gridSize": 8 },
+      { "__type": "Tiles", "identifier": "Tufts", "type": "Tiles", "uid": 11, "gridSize": 8, "tilesetDefUid": 1 },
+      { "__type": "IntGrid", "identifier": "Collision", "type": "IntGrid", "uid": 12, "gridSize": 8,
+        "intGridValues": [
+          { "value": 1, "identifier": "ground", "color": "#40A040" },
+          { "value": 2, "identifier": "water", "color": "#3070D0" }
+        ] },
+      { "__type": "Tiles", "identifier": "Ground", "type": "Tiles", "uid": 13, "gridSize": 8, "tilesetDefUid": 1 }
+    ],
+    "entities": [],
+    "tilesets": [
+      {
+        "__cWid": 4, "__cHei": 2, "identifier": "Terrain", "uid": 1, "relPath": "terrain.png",
+        "pxWid": 32, "pxHei": 16, "tileGridSize": 8, "spacing": 0, "padding": 0, "tags": ["outdoor"],
+        "tagsSourceEnumUid": 50,
+        "enumTags": [
+          { "enumValueId": "Water", "tileIds": [4, 5, 6, 7] },
+          { "enumValueId": "Grass", "tileIds": [0, 1, 3] }
+        ],
+        "customData": [
+          { "tileId": 2, "data": "{\"solid\": true}" },
+          { "tileId": 4, "data": "{\"anim\": {\"frames\": [4, 5, 6, 7], \"fps\": 10}}" }
+        ]
+      }
+    ],
+    "enums": [],
+    "externalEnums": [],
+    "levelFields": []
+  },
+  "externalLevels": false,
+  "worlds": [],
+  "levels": [
+    {
+      "identifier": "Level_0", "iid": "b0000000-0000-0000-0000-000000000000", "uid": 0,
+      "worldX": -16, "worldY": -8, "worldDepth": 0, "pxWid": 32, "pxHei": 24,
+      "__bgColor": "#202830", "externalRelPath": null,
+      "fieldInstances": [
+        { "__identifier": "music", "__type": "String", "__value": "calm", "__tile": null, "defUid": 90 }
+      ],
+      "layerInstances": [
+        {
+          "__identifier": "Entities", "__type": "Entities", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+          "__opacity": 1, "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0,
+          "__tilesetDefUid": null, "__tilesetRelPath": null,
+          "iid": "c0000000-0000-0000-0000-000000000000", "levelId": 0, "layerDefUid": 10,
+          "pxOffsetX": 0, "pxOffsetY": 0, "visible": true, "intGridCsv": [], "autoLayerTiles": [],
+          "seed": 1, "overrideTilesetUid": null, "gridTiles": [],
+          "entityInstances": [
+            {
+              "__identifier": "Hero", "__grid": [1, 2], "__pivot": [0.5, 1], "__tags": ["actor"],
+              "__tile": null, "__smartColor": "#BE4A2F", "iid": "e1000000-0000-0000-0000-000000000000",
+              "width": 8, "height": 16, "defUid": 20, "px": [12, 24], "__worldX": -4, "__worldY": 16,
+              "fieldInstances": [
+                { "__identifier": "name", "__type": "String", "__value": "hero", "__tile": null, "defUid": 21 },
+                { "__identifier": "hp", "__type": "Int", "__value": 3, "__tile": null, "defUid": 22 },
+                { "__identifier": "speed", "__type": "Float", "__value": 1.5, "__tile": null, "defUid": 23 },
+                { "__identifier": "brave", "__type": "Bool", "__value": true, "__tile": null, "defUid": 24 },
+                { "__identifier": "path", "__type": "Array<Point>",
+                  "__value": [ { "cx": 0, "cy": 0 }, { "cx": 3, "cy": 0 }, { "cx": 3, "cy": 2 } ],
+                  "__tile": null, "defUid": 25 },
+                { "__identifier": "kind", "__type": "LocalEnum.Kind", "__value": "Fast", "__tile": null, "defUid": 26 },
+                { "__identifier": "tint", "__type": "Color", "__value": "#FF0000", "__tile": null, "defUid": 27 },
+                { "__identifier": "friend", "__type": "EntityRef",
+                  "__value": { "entityIid": "e2000000-0000-0000-0000-000000000000",
+                    "layerIid": "c0000000-0000-0000-0000-000000000000",
+                    "levelIid": "b0000000-0000-0000-0000-000000000000",
+                    "worldIid": "a0000000-0000-0000-0000-000000000000" },
+                  "__tile": null, "defUid": 28 },
+                { "__identifier": "icon", "__type": "Tile",
+                  "__value": { "tilesetUid": 1, "x": 8, "y": 0, "w": 8, "h": 8 }, "__tile": null, "defUid": 29 },
+                { "__identifier": "nickname", "__type": "String", "__value": null, "__tile": null, "defUid": 30 }
+              ]
+            },
+            {
+              "__identifier": "Chest", "__grid": [3, 0], "__pivot": [0, 0], "__tags": [],
+              "__tile": { "tilesetUid": 1, "x": 16, "y": 0, "w": 8, "h": 8 },
+              "__smartColor": "#FFAA00", "iid": "e2000000-0000-0000-0000-000000000000",
+              "width": 8, "height": 8, "defUid": 31, "px": [24, 0], "__worldX": 8, "__worldY": -8,
+              "fieldInstances": []
+            }
+          ]
+        },
+        {
+          "__identifier": "Tufts", "__type": "Tiles", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+          "__opacity": 1, "__pxTotalOffsetX": 4, "__pxTotalOffsetY": 4,
+          "__tilesetDefUid": 1, "__tilesetRelPath": "terrain.png",
+          "iid": "c1000000-0000-0000-0000-000000000000", "levelId": 0, "layerDefUid": 11,
+          "pxOffsetX": 4, "pxOffsetY": 4, "visible": true, "intGridCsv": [], "autoLayerTiles": [],
+          "seed": 2, "overrideTilesetUid": null, "entityInstances": [],
+          "gridTiles": [
+            { "px": [0, 0], "src": [24, 0], "f": 0, "t": 3, "d": [0], "a": 1 },
+            { "px": [16, 8], "src": [24, 0], "f": 1, "t": 3, "d": [6], "a": 1 }
+          ]
+        },
+        {
+          "__identifier": "Collision", "__type": "IntGrid", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+          "__opacity": 0.5, "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0,
+          "__tilesetDefUid": 1, "__tilesetRelPath": "terrain.png",
+          "iid": "c2000000-0000-0000-0000-000000000000", "levelId": 0, "layerDefUid": 12,
+          "pxOffsetX": 0, "pxOffsetY": 0, "visible": true,
+          "intGridCsv": [1, 1, 1, 2, 1, 0, 1, 2, 1, 1, 1, 1],
+          "autoLayerTiles": [
+            { "px": [24, 0], "src": [0, 8], "f": 2, "t": 4, "d": [40, 3], "a": 1 },
+            { "px": [24, 8], "src": [0, 8], "f": 3, "t": 4, "d": [40, 7], "a": 1 }
+          ],
+          "seed": 3, "overrideTilesetUid": null, "gridTiles": [], "entityInstances": []
+        },
+        {
+          "__identifier": "Ground", "__type": "Tiles", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+          "__opacity": 1, "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0,
+          "__tilesetDefUid": 1, "__tilesetRelPath": "terrain.png",
+          "iid": "c3000000-0000-0000-0000-000000000000", "levelId": 0, "layerDefUid": 13,
+          "pxOffsetX": 0, "pxOffsetY": 0, "visible": true, "intGridCsv": [], "autoLayerTiles": [],
+          "seed": 4, "overrideTilesetUid": null, "entityInstances": [],
+          "gridTiles": [
+            { "px": [0, 0], "src": [0, 0], "f": 0, "t": 0, "d": [0] },
+            { "px": [8, 0], "src": [0, 0], "f": 0, "t": 0, "d": [1] },
+            { "px": [16, 0], "src": [8, 0], "f": 0, "t": 1, "d": [2] },
+            { "px": [24, 0], "src": [0, 8], "f": 0, "t": 4, "d": [3] },
+            { "px": [0, 8], "src": [0, 0], "f": 0, "t": 0, "d": [4] },
+            { "px": [8, 8], "src": [16, 0], "f": 1, "t": 2, "d": [5] },
+            { "px": [16, 8], "src": [0, 0], "f": 0, "t": 0, "d": [6] },
+            { "px": [24, 8], "src": [0, 8], "f": 0, "t": 4, "d": [7] },
+            { "px": [0, 16], "src": [8, 0], "f": 3, "t": 1, "d": [8] },
+            { "px": [8, 16], "src": [0, 0], "f": 0, "t": 0, "d": [9] },
+            { "px": [16, 16], "src": [8, 0], "f": 2, "t": 1, "d": [10] },
+            { "px": [24, 16], "src": [0, 0], "f": 0, "t": 0, "d": [11] }
+          ]
+        }
+      ],
+      "__neighbours": []
+    },
+    {
+      "identifier": "Level_1", "iid": "b1000000-0000-0000-0000-000000000000", "uid": 1,
+      "worldX": 16, "worldY": -8, "worldDepth": 0, "pxWid": 16, "pxHei": 8,
+      "__bgColor": "#202830", "externalRelPath": null, "fieldInstances": [],
+      "layerInstances": [
+        {
+          "__identifier": "Collision", "__type": "IntGrid", "__cWid": 2, "__cHei": 1, "__gridSize": 8,
+          "__opacity": 1, "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0,
+          "__tilesetDefUid": null, "__tilesetRelPath": null,
+          "iid": "c4000000-0000-0000-0000-000000000000", "levelId": 1, "layerDefUid": 12,
+          "pxOffsetX": 0, "pxOffsetY": 0, "visible": true, "intGridCsv": [2, 2],
+          "autoLayerTiles": [], "seed": 5, "overrideTilesetUid": null, "gridTiles": [], "entityInstances": []
+        },
+        {
+          "__identifier": "Ground", "__type": "Tiles", "__cWid": 2, "__cHei": 1, "__gridSize": 8,
+          "__opacity": 1, "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0,
+          "__tilesetDefUid": 1, "__tilesetRelPath": "terrain.png",
+          "iid": "c5000000-0000-0000-0000-000000000000", "levelId": 1, "layerDefUid": 13,
+          "pxOffsetX": 0, "pxOffsetY": 0, "visible": true, "intGridCsv": [], "autoLayerTiles": [],
+          "seed": 6, "overrideTilesetUid": null, "entityInstances": [],
+          "gridTiles": [
+            { "px": [0, 0], "src": [0, 8], "f": 0, "t": 4, "d": [0] },
+            { "px": [8, 0], "src": [8, 8], "f": 0, "t": 5, "d": [1] }
+          ]
+        }
+      ],
+      "__neighbours": []
+    }
+  ]
+}

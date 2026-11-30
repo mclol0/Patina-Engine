@@ -1,6 +1,6 @@
 //! ECS components owned by the renderer: [`Camera2d`] and [`Sprite`].
 
-use engine_assets::{Handle, ImageAsset};
+use engine_assets::{Handle, ImageAsset, PaletteAsset};
 use engine_core::Color;
 use glam::{UVec2, Vec2};
 
@@ -80,13 +80,40 @@ impl SpriteRect {
     }
 }
 
+/// Indexed palette remap for one sprite (ENGINE_REQUESTS #11, ADR-0003 §2 red-channel mode).
+///
+/// When a [`Sprite`] carries a `SpritePalette`, its `image` is an **index image**: the red
+/// channel of every texel is a palette slot (`0..=255`), uploaded once as an `R8Unorm` texture
+/// (see [`crate::decode_indexed_png`] for PNG-8 files kept as raw indices). The fragment shader
+/// looks the slot up in `palette` at texel `(slot, row)`; the palette texel's alpha is the
+/// slot's alpha (slot `0` is usually fully transparent). The sprite's `tint` still multiplies
+/// the result.
+///
+/// The row is per instance, so sprites that share an index image and a palette draw in one
+/// batch whatever rows they use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpritePalette {
+    /// Palette strip: `colors_per_row` slots wide, one palette per row.
+    pub palette: Handle<PaletteAsset>,
+    /// Palette row (clamped to the strip's last row on the GPU).
+    pub row: u32,
+}
+
+impl SpritePalette {
+    /// Remap through `row` of `palette`.
+    pub fn new(palette: Handle<PaletteAsset>, row: u32) -> Self {
+        Self { palette, row }
+    }
+}
+
 /// A textured quad drawn into the low-resolution scene.
 ///
 /// The entity's `Transform` / `GlobalTransform` places the [`pivot`](Self::pivot) pixel; the
 /// sprite's top-left corner is snapped to whole world pixels so art never changes texel phase.
 #[derive(Debug, Clone)]
 pub struct Sprite {
-    /// Straight-alpha `RGBA8` image (raw sRGB bytes, uploaded as `Rgba8Unorm`).
+    /// Straight-alpha `RGBA8` image (raw sRGB bytes, uploaded as `Rgba8Unorm`), or the index
+    /// image when [`palette`](Self::palette) is set.
     pub image: Handle<ImageAsset>,
     /// Optional atlas frame; `None` draws the whole image.
     pub source_rect: Option<SpriteRect>,
@@ -99,6 +126,8 @@ pub struct Sprite {
     /// Anchor in pixels from the top-left of the (unflipped) frame. Flipping mirrors the pivot
     /// too, so the pivot pixel stays at the transform position. Default `(0, 0)`.
     pub pivot: Vec2,
+    /// Optional indexed palette remap; `None` draws `image` as plain RGBA.
+    pub palette: Option<SpritePalette>,
 }
 
 impl Sprite {
@@ -111,7 +140,17 @@ impl Sprite {
             flip_y: false,
             tint: Color::WHITE,
             pivot: Vec2::ZERO,
+            palette: None,
         }
+    }
+
+    /// Index-image sprite remapped through `row` of `palette` (see [`SpritePalette`]).
+    pub fn indexed(
+        index_image: Handle<ImageAsset>,
+        palette: Handle<PaletteAsset>,
+        row: u32,
+    ) -> Self {
+        Self::new(index_image).with_palette(SpritePalette::new(palette, row))
     }
 
     /// Builder: draws only `rect` of the image.
@@ -132,6 +171,13 @@ impl Sprite {
     #[must_use]
     pub fn with_tint(mut self, tint: Color) -> Self {
         self.tint = tint;
+        self
+    }
+
+    /// Builder: draws `image` as an index image remapped through `palette`.
+    #[must_use]
+    pub fn with_palette(mut self, palette: SpritePalette) -> Self {
+        self.palette = Some(palette);
         self
     }
 

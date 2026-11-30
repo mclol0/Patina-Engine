@@ -1,0 +1,466 @@
+//! Fixture-based tests: LDtk parsing, queries, chunking, animation and the depth sort.
+
+use super::*;
+use engine_assets::ImageAsset;
+use engine_core::{AppConfig, Color, RenderLayer, YSort};
+use engine_render::{ExtractedSprite, SpriteRect, SpriteSortKey};
+use glam::{IVec2, Mat2, UVec2, Vec3};
+
+const FIXTURE: &str = include_str!("../tests/fixtures/small.ldtk");
+
+fn project() -> LdtkProject {
+    LdtkProject::from_json(FIXTURE, "maps").unwrap()
+}
+
+#[test]
+fn parses_levels_layers_tiles_and_offsets() {
+    let p = project();
+    assert_eq!(p.json_version, "1.5.3");
+    assert_eq!(p.worlds.len(), 1);
+    assert_eq!(p.levels().count(), 2);
+    let level = p.level("Level_0").unwrap();
+    assert_eq!(level.world_position, IVec2::new(-16, -8));
+    assert_eq!(level.size, UVec2::new(32, 24));
+    assert_eq!(level.bg_color.as_deref(), Some("#202830"));
+    assert_eq!(
+        level.field("music").and_then(FieldValue::as_str),
+        Some("calm")
+    );
+
+    let kinds: Vec<_> = level.layers.iter().map(|l| l.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            LayerKind::Entities,
+            LayerKind::Tiles,
+            LayerKind::IntGrid,
+            LayerKind::Tiles
+        ]
+    );
+
+    // Layer offsets (ENGINE_REQUESTS #14): the half-tile "Tufts" layer starts at (-12, -4).
+    let tufts = level.layer("Tufts").unwrap();
+    assert_eq!(tufts.px_total_offset, IVec2::new(4, 4));
+    assert_eq!(tufts.origin, Vec2::new(-12.0, -4.0));
+    assert_eq!(tufts.tiles[1].px, IVec2::new(16, 8));
+    assert!(tufts.tiles[1].flip_x && !tufts.tiles[1].flip_y);
+
+    // Auto-layer tiles of an IntGrid layer, with the vertical and double flip bits.
+    let collision = level.layer("Collision").unwrap();
+    assert_eq!(collision.tileset_uid, Some(1));
+    assert_eq!(collision.opacity, 0.5);
+    let flips: Vec<_> = collision
+        .tiles
+        .iter()
+        .map(|t| (t.flip_x, t.flip_y))
+        .collect();
+    assert_eq!(flips, vec![(false, true), (true, true)]);
+
+    let ground = level.layer("Ground").unwrap();
+    assert_eq!(ground.tiles.len(), 12);
+    assert_eq!(ground.tiles[5].src, UVec2::new(16, 0));
+    assert_eq!(ground.tiles[5].tile_id, 2);
+    assert_eq!(ground.tiles[0].alpha, 1.0);
+
+    // Tileset: custom data, enum tags, tile rects.
+    let tileset = p.tileset(1).unwrap();
+    assert_eq!(p.tileset_named("Terrain").unwrap().uid, 1);
+    assert_eq!(tileset.rel_path.as_deref(), Some("terrain.png"));
+    assert_eq!((tileset.tile_grid_size, tileset.columns), (8, 4));
+    assert_eq!(tileset.custom_data(2), Some(r#"{"solid": true}"#));
+    assert!(tileset.has_enum_tag(6, "Water"));
+    assert!(tileset.has_enum_tag(3, "Grass"));
+    assert!(tileset.enum_tags(2).is_empty());
+    assert_eq!(tileset.tile_rect(5), SpriteRect::new(8, 8, 8, 8));
+    let water = TileAnimationSchema::default()
+        .parse(tileset.custom_data(4).unwrap())
+        .unwrap();
+    assert_eq!(water.frames, vec![4, 5, 6, 7]);
+
+    let names = &p.layer_def("Collision").unwrap().int_grid_values;
+    assert_eq!(names[1].identifier.as_deref(), Some("water"));
+}
+
+#[test]
+fn entities_and_typed_fields() {
+    let p = project();
+    assert_eq!(p.entities().count(), 2);
+    let (level, hero) = p.entities_named("Hero").next().unwrap();
+    assert_eq!(level.identifier, "Level_0");
+    assert_eq!(hero.grid, IVec2::new(1, 2));
+    assert_eq!(hero.world, Vec2::new(-4.0, 16.0));
+    assert_eq!(hero.world_top_left(), Vec2::new(-8.0, 0.0));
+    assert_eq!(hero.size, UVec2::new(8, 16));
+    assert_eq!(hero.tags, vec!["actor".to_owned()]);
+
+    assert_eq!(
+        hero.field("name").and_then(FieldValue::as_str),
+        Some("hero")
+    );
+    assert_eq!(hero.field("hp").and_then(FieldValue::as_int), Some(3));
+    assert_eq!(
+        hero.field("speed").and_then(FieldValue::as_float),
+        Some(1.5)
+    );
+    assert_eq!(
+        hero.field("brave").and_then(FieldValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(hero.field("kind"), Some(&FieldValue::Enum("Fast".into())));
+    assert_eq!(
+        hero.field("tint"),
+        Some(&FieldValue::Color("#FF0000".into()))
+    );
+    assert_eq!(hero.field("nickname"), Some(&FieldValue::Null));
+    let path: Vec<IVec2> = hero
+        .field("path")
+        .and_then(FieldValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(FieldValue::as_point)
+        .collect();
+    assert_eq!(path, vec![IVec2::ZERO, IVec2::new(3, 0), IVec2::new(3, 2)]);
+    match hero.field("friend") {
+        Some(FieldValue::EntityRef { entity_iid, .. }) => {
+            assert_eq!(entity_iid, "e2000000-0000-0000-0000-000000000000");
+        }
+        other => panic!("{other:?}"),
+    }
+    match hero.field("icon") {
+        Some(FieldValue::Tile(t)) => assert_eq!(t.rect, SpriteRect::new(8, 0, 8, 8)),
+        other => panic!("{other:?}"),
+    }
+    let (_, chest) = p.entities_named("Chest").next().unwrap();
+    assert_eq!(chest.tile.unwrap().rect, SpriteRect::new(16, 0, 8, 8));
+    assert_eq!(chest.world, Vec2::new(8.0, -8.0));
+}
+
+#[test]
+fn world_to_tile_and_int_grid_queries_handle_negative_coordinates() {
+    let p = project();
+    let collision = p.level("Level_0").unwrap().layer("Collision").unwrap();
+    // The level starts at world (-16, -8).
+    assert_eq!(collision.world_to_tile(Vec2::new(-16.0, -8.0)), IVec2::ZERO);
+    assert_eq!(
+        collision.world_to_tile(Vec2::new(-16.5, -8.0)),
+        IVec2::new(-1, 0)
+    );
+    assert_eq!(
+        collision.world_to_tile(Vec2::new(-17.0, -9.0)),
+        IVec2::new(-1, -1)
+    );
+    assert_eq!(
+        collision.world_to_tile(Vec2::new(-40.0, -30.0)),
+        IVec2::new(-3, -3)
+    );
+    assert_eq!(
+        collision.world_to_tile(Vec2::new(15.9, 15.9)),
+        IVec2::new(3, 2)
+    );
+    assert_eq!(
+        collision.tile_to_world(IVec2::new(-1, 2)),
+        Vec2::new(-24.0, 8.0)
+    );
+
+    assert_eq!(collision.int_grid(IVec2::new(3, 0)), Some(2));
+    assert_eq!(collision.int_grid(IVec2::new(1, 1)), Some(0));
+    assert_eq!(collision.int_grid(IVec2::new(-1, 0)), None);
+    assert_eq!(collision.int_grid(IVec2::new(4, 0)), None);
+    assert_eq!(collision.int_grid_at_world(Vec2::new(-1.0, -1.0)), Some(1));
+    assert_eq!(collision.int_grid_at_world(Vec2::new(-1.0, 1.0)), Some(0));
+
+    // Project-wide lookups pick the level under the point.
+    assert_eq!(p.int_grid_at("Collision", Vec2::new(-15.0, -7.0)), Some(1));
+    assert_eq!(p.int_grid_at("Collision", Vec2::new(17.0, -7.0)), Some(2));
+    assert_eq!(p.int_grid_at("Collision", Vec2::new(-100.0, 0.0)), None);
+    assert_eq!(p.int_grid_at("Ground", Vec2::new(-15.0, -7.0)), None);
+    assert_eq!(
+        p.level_at(Vec2::new(20.0, -1.0)).unwrap().identifier,
+        "Level_1"
+    );
+    assert!(p.level_at(Vec2::new(20.0, 0.0)).is_none());
+}
+
+#[test]
+fn multi_world_and_linear_layouts() {
+    let json = r#"{
+        "jsonVersion": "1.5.3", "worldLayout": null, "defs": { "tilesets": [], "layers": [] },
+        "levels": [],
+        "worlds": [
+            { "identifier": "Overworld", "iid": "w1", "worldLayout": "LinearHorizontal",
+              "levels": [
+                { "identifier": "A", "uid": 0, "worldX": -1, "worldY": -1, "pxWid": 64, "pxHei": 32, "layerInstances": [] },
+                { "identifier": "B", "uid": 1, "worldX": -1, "worldY": -1, "pxWid": 48, "pxHei": 32, "layerInstances": [] }
+              ] },
+            { "identifier": "Caves", "iid": "w2", "worldLayout": "GridVania",
+              "levels": [
+                { "identifier": "C", "uid": 2, "worldX": 256, "worldY": -512, "pxWid": 16, "pxHei": 16,
+                  "layerInstances": null, "externalRelPath": "caves/C.ldtkl" }
+              ] }
+        ]
+    }"#;
+    let p = LdtkProject::from_json(json, "").unwrap();
+    assert_eq!(p.worlds.len(), 2);
+    assert_eq!(p.worlds[1].identifier, "Caves");
+    assert_eq!(p.level("A").unwrap().world_position, IVec2::ZERO);
+    assert_eq!(p.level("B").unwrap().world_position, IVec2::new(64, 0));
+    let c = p.level("C").unwrap();
+    assert_eq!(c.world_position, IVec2::new(256, -512));
+    assert_eq!(c.external_rel_path.as_deref(), Some("caves/C.ldtkl"));
+    assert!(c.layers.is_empty());
+    assert!(LdtkProject::from_json("{", "").is_err());
+}
+
+fn tilemap(config: TilemapConfig) -> (Tilemap, engine_assets::Handle<ImageAsset>) {
+    let mut server = AssetServer::new("");
+    let image = server.insert(ImageAsset::solid(32, 16, [255; 4]));
+    let map = Tilemap::new(Arc::new(project()), config).with_tileset_image(1, image.clone());
+    (map, image)
+}
+
+#[test]
+fn chunks_cull_against_the_view() {
+    let config = TilemapConfig {
+        chunk_size: 2,
+        ..TilemapConfig::default()
+    };
+    let (map, _) = tilemap(config);
+    // Level_0: Ground (4 chunks of 2x2 cells), Collision auto tiles (1 chunk), Tufts (2 chunks:
+    // one tile at layer px (0,0), one at (16,8)); Level_1: Ground (1 chunk).
+    let per_layer: Vec<(&str, &str, usize)> = map
+        .layers()
+        .iter()
+        .map(|l| (l.level.as_str(), l.identifier.as_str(), l.chunks.len()))
+        .collect();
+    assert_eq!(
+        per_layer,
+        vec![
+            ("Level_0", "Ground", 4),
+            ("Level_0", "Collision", 1),
+            ("Level_0", "Tufts", 2),
+            ("Level_1", "Ground", 1)
+        ]
+    );
+    assert_eq!(map.chunk_count(), 8);
+    assert_eq!(map.layers()[0].chunks[3].len(), 2); // bottom-right chunk: one row of 2 tiles
+    assert_eq!(map.animation_count(), 1);
+
+    let mut all = Vec::new();
+    assert_eq!(map.extract_into(&mut all, &TileExtractParams::default()), 8);
+    assert_eq!(all.len(), 12 + 2 + 2 + 2);
+
+    // A view over the top-left 8x8 pixels of Level_0 only touches the chunks covering it.
+    let bounds = ExtractedViewBounds {
+        min: Vec2::new(-16.0, -8.0),
+        max: Vec2::new(-8.0, 0.0),
+    };
+    let mut visible = Vec::new();
+    let params = TileExtractParams {
+        bounds: Some(bounds),
+        ..TileExtractParams::default()
+    };
+    assert_eq!(map.extract_into(&mut visible, &params), 2); // Ground (0,0) + Tufts (0,0)
+    assert_eq!(visible.len(), 4 + 1);
+
+    // Layers can be hidden from the config, and levels selected.
+    let config = TilemapConfig {
+        levels: Some(vec!["Level_1".into()]),
+        ..TilemapConfig::default()
+    };
+    let (map, _) = tilemap(config);
+    assert_eq!(map.layers().len(), 1);
+    let mut hidden = TileLayerSettings::ground();
+    hidden.visible = false;
+    let (map, _) = tilemap(TilemapConfig::default().with_layer("Ground", hidden));
+    assert!(map.layers().iter().all(|l| l.identifier != "Ground"));
+}
+
+#[test]
+fn extracted_tiles_keep_position_flips_opacity_and_animate() {
+    let (map, image) = tilemap(TilemapConfig::default());
+    let mut sprites = Vec::new();
+    map.extract_into(&mut sprites, &TileExtractParams::default());
+    assert!(
+        sprites
+            .iter()
+            .all(|s| s.image == image && s.linear == Mat2::IDENTITY)
+    );
+
+    // Top-left of a sprite after the centre-pivot placement (flips keep tiles in their cell).
+    let top_left = |s: &ExtractedSprite| s.translation.truncate() - s.pivot;
+    let rock = sprites
+        .iter()
+        .find(|s| s.source_rect == Some(SpriteRect::new(16, 0, 8, 8)))
+        .unwrap();
+    assert_eq!(top_left(rock), Vec2::new(-8.0, 0.0));
+    assert!(rock.flip_x && !rock.flip_y);
+    let tuft = sprites
+        .iter()
+        .filter(|s| s.source_rect == Some(SpriteRect::new(24, 0, 8, 8)))
+        .map(top_left)
+        .collect::<Vec<_>>();
+    assert_eq!(tuft, vec![Vec2::new(-12.0, -4.0), Vec2::new(4.0, 4.0)]);
+
+    // The Collision layer's opacity (0.5) multiplies the tint alpha.
+    let water_frames: Vec<SpriteRect> = (4..8)
+        .map(|id| project().tileset(1).unwrap().tile_rect(id))
+        .collect();
+    let collision: Vec<&ExtractedSprite> = sprites.iter().filter(|s| s.tint.a == 0.5).collect();
+    assert_eq!(collision.len(), 2);
+    assert!(
+        collision
+            .iter()
+            .all(|s| water_frames.contains(&s.source_rect.unwrap()))
+    );
+
+    // Animated tiles: 10 fps at 60 Hz = 6 ticks per frame; each copy has its own phase.
+    let frame_of = |tick: u64, at: Vec2| -> usize {
+        let mut out = Vec::new();
+        let params = TileExtractParams {
+            tick,
+            ..TileExtractParams::default()
+        };
+        map.extract_into(&mut out, &params);
+        let s = out
+            .iter()
+            .find(|s| {
+                top_left(s) == at
+                    && s.tint.a == 1.0
+                    && water_frames.contains(&s.source_rect.unwrap())
+            })
+            .unwrap();
+        water_frames
+            .iter()
+            .position(|r| Some(*r) == s.source_rect)
+            .unwrap()
+    };
+    let a = Vec2::new(8.0, -8.0); // Ground (3, 0) of Level_0
+    let b = Vec2::new(8.0, 0.0); // Ground (3, 1)
+    for tick in [0u64, 7, 100] {
+        assert_eq!(frame_of(tick + 6, a), (frame_of(tick, a) + 1) % 4);
+        assert_eq!(frame_of(tick + 24, b), frame_of(tick, b));
+    }
+    let phase = |cell: IVec2| tile_phase_hash(cell.x, cell.y, 13);
+    let expected = TileAnimation {
+        frames: vec![4, 5, 6, 7],
+        fps: 10.0,
+        sync: false,
+    };
+    assert_eq!(
+        frame_of(0, a),
+        expected.frame_at(0, 60.0, phase(IVec2::new(1, -1)))
+    );
+    assert_eq!(
+        frame_of(0, b),
+        expected.frame_at(0, 60.0, phase(IVec2::new(1, 0)))
+    );
+}
+
+#[test]
+fn tile_layers_interleave_with_sprites_by_elevation_and_y() {
+    let config = TilemapConfig::default()
+        .with_layer("Tufts", TileLayerSettings::y_sorted(0.0))
+        .with_layer(
+            "Collision",
+            TileLayerSettings::flat(RenderLayer::ACTORS, 1.0),
+        );
+    let (map, image) = tilemap(config);
+    let mut sprites = Vec::new();
+    map.extract_into(&mut sprites, &TileExtractParams::default());
+
+    let actor = |foot_y: f32, elevation: f32, id: u64| {
+        let ysort = YSort {
+            elevation,
+            ..YSort::default()
+        };
+        ExtractedSprite {
+            image: image.clone(),
+            source_rect: None,
+            flip_x: false,
+            flip_y: false,
+            tint: Color::WHITE,
+            pivot: Vec2::ZERO,
+            palette: None,
+            translation: Vec3::new(0.0, foot_y, 0.0),
+            linear: Mat2::IDENTITY,
+            sort_key: SpriteSortKey::new(RenderLayer::ACTORS, Some(&ysort), foot_y),
+            stable_id: id,
+        }
+    };
+    // Tuft bottoms: -4 + 8 = 4 and 4 + 8 = 12. The hero's foot is at 8: between them.
+    sprites.push(actor(8.0, 0.0, 1));
+    // A sprite standing on the elevated (bridge-like) Collision layer.
+    sprites.push(actor(-100.0, 1.0, 2));
+    sprites.sort_by(|a, b| {
+        a.sort_key
+            .cmp(&b.sort_key)
+            .then(a.stable_id.cmp(&b.stable_id))
+    });
+
+    let label = |s: &ExtractedSprite| -> &'static str {
+        match (s.stable_id, s.source_rect) {
+            (1, _) => "hero",
+            (2, _) => "bridge walker",
+            (_, Some(r)) if r == SpriteRect::new(24, 0, 8, 8) => "tuft",
+            _ if s.sort_key.layer() == RenderLayer::GROUND.0 => "ground",
+            _ => "deck",
+        }
+    };
+    let mut order: Vec<&str> = sprites.iter().map(label).collect();
+    order.dedup();
+    assert_eq!(
+        order,
+        vec!["ground", "tuft", "hero", "tuft", "deck", "bridge walker"]
+    );
+    let tuft_keys: Vec<SpriteSortKey> = sprites
+        .iter()
+        .filter(|s| label(s) == "tuft")
+        .map(|s| s.sort_key)
+        .collect();
+    assert_eq!(
+        tuft_keys,
+        vec![
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 4.0, 0),
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 12.0, 0)
+        ]
+    );
+}
+
+#[test]
+fn plugin_builds_from_a_source_and_extracts_after_the_renderer() {
+    let mut app = App::new(AppConfig::default());
+    let mut server = AssetServer::new("");
+    let ldtk = server.insert(TilemapAsset {
+        path: "maps/small.ldtk".into(),
+        base_dir: "maps".into(),
+        ldtk_json: FIXTURE.into(),
+    });
+    let image = server.insert(ImageAsset::solid(32, 16, [255; 4]));
+    app.insert_resource(server);
+    app.add_extract_system(engine_render::extract_sprites);
+    app.add_plugin(TilemapPlugin);
+    let entity = app
+        .world
+        .spawn((TilemapSource::new(ldtk, TilemapConfig::default()),));
+
+    app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+    let tilemap = app.world.get::<&Tilemap>(entity).unwrap();
+    // The project names `terrain.png`; the plugin started loading it relative to the project.
+    assert!(tilemap.tileset_image(1).is_some());
+    drop(tilemap);
+    app.world
+        .get::<&mut Tilemap>(entity)
+        .unwrap()
+        .set_tileset_image(1, image);
+    app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+    let stats = app.render_world.get::<TilemapExtractStats>().unwrap();
+    assert_eq!(stats.tiles, 18);
+    assert_eq!(
+        app.render_world
+            .get::<ExtractedSprites>()
+            .unwrap()
+            .sprites
+            .len(),
+        18
+    );
+}

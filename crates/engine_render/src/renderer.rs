@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use engine_assets::{AssetEvent, AssetServer, ImageAsset};
+use engine_assets::{AssetEvent, AssetServer, ImageAsset, PaletteAsset};
 use engine_core::{Color, EventReader, Resources, ViewportConfig};
 use engine_platform::{WindowLifecycleEvent, WindowResource};
 use glam::{IVec2, UVec2};
@@ -111,6 +111,7 @@ pub struct Renderer {
     ui_target: Option<UiTarget>,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
+    palette_reader: EventReader<AssetEvent<PaletteAsset>>,
     pending_size: Option<UVec2>,
     fallback_assets: AssetServer,
 }
@@ -156,6 +157,7 @@ impl Renderer {
             ui_target: None,
             lifecycle_reader: EventReader::default(),
             image_reader: EventReader::default(),
+            palette_reader: EventReader::default(),
             pending_size: None,
             fallback_assets: AssetServer::new(""),
         }
@@ -186,7 +188,7 @@ impl Renderer {
         self.ui_target
     }
 
-    /// Consumes window resize / scale-factor events and image change events.
+    /// Consumes window resize / scale-factor events and image / palette change events.
     pub fn handle_events(&mut self, res: &Resources) {
         if let Some(events) = res.events::<WindowLifecycleEvent>() {
             for event in self.lifecycle_reader.read(events) {
@@ -207,6 +209,17 @@ impl Renderer {
                         self.sprites.invalidate_image(handle.id().raw());
                     }
                     AssetEvent::Unloaded(id) => self.sprites.invalidate_image(id.raw()),
+                    AssetEvent::Failed { .. } => {}
+                }
+            }
+        }
+        if let Some(events) = res.events::<AssetEvent<PaletteAsset>>() {
+            for event in self.palette_reader.read(events) {
+                match event {
+                    AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
+                        self.sprites.invalidate_palette(handle.id().raw());
+                    }
+                    AssetEvent::Unloaded(id) => self.sprites.invalidate_palette(id.raw()),
                     AssetEvent::Failed { .. } => {}
                 }
             }

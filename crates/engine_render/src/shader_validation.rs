@@ -48,6 +48,7 @@ fn sprite_shader_is_valid_and_webgl2_translatable() {
         &[
             (naga::ShaderStage::Vertex, "vs_main"),
             (naga::ShaderStage::Fragment, "fs_main"),
+            (naga::ShaderStage::Fragment, "fs_palette"),
         ],
     );
 }

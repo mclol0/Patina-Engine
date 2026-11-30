@@ -3,20 +3,23 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use engine_assets::{AssetServer, ImageAsset};
+use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use glam::{UVec2, Vec2};
 
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, pack_sprite_instance};
 use crate::math::SceneView;
+use crate::palette::index_texels;
 use crate::scene_target::SceneTarget;
 
-/// A run of consecutive instances (in draw order) that share one texture.
+/// A run of consecutive instances (in draw order) that share one texture binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpriteBatch {
-    /// Raw `AssetId` of the image.
+    /// Raw `AssetId` of the image (the index image for palette batches).
     pub image: u64,
+    /// Raw `AssetId` of the palette strip for indexed batches, `None` for plain RGBA.
+    pub palette: Option<u64>,
     /// Instance range inside the frame's instance buffer.
     pub instances: Range<u32>,
 }
@@ -43,15 +46,29 @@ struct GpuImage {
     size: UVec2,
 }
 
+#[derive(Debug)]
+struct GpuTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: UVec2,
+}
+
 /// Uploads sprite images, sorts and packs sprites, and draws them as instanced quads.
 ///
-/// Draw order is `(SpriteSortKey, image id, stable id)`; consecutive sprites with the same
-/// image form one [`SpriteBatch`]. Every batch binds its own slice of the instance buffer, so
-/// no base-instance support is needed (WebGL2).
+/// Draw order is `(SpriteSortKey, image id, palette id, stable id)`; consecutive sprites with
+/// the same image (and palette strip, for indexed sprites) form one [`SpriteBatch`]. Every
+/// batch binds its own slice of the instance buffer, so no base-instance support is needed
+/// (WebGL2).
+///
+/// Indexed sprites ([`SpritePalette`](crate::SpritePalette)) use a second pipeline whose
+/// fragment shader reads the slot from an `R8Unorm` index texture and looks the colour up in
+/// the palette strip; the palette row is per instance.
 #[derive(Debug)]
 pub struct SpriteBatcher {
     pipeline: wgpu::RenderPipeline,
+    palette_pipeline: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
+    palette_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
@@ -59,6 +76,11 @@ pub struct SpriteBatcher {
     instance_capacity: usize,
     images: HashMap<u64, GpuImage>,
     rejected_images: HashSet<u64>,
+    index_images: HashMap<u64, GpuTexture>,
+    rejected_index_images: HashSet<u64>,
+    palettes: HashMap<u64, GpuTexture>,
+    rejected_palettes: HashSet<u64>,
+    palette_bind_groups: HashMap<(u64, u64), wgpu::BindGroup>,
     order: Vec<u32>,
     instances: Vec<SpriteInstance>,
     batches: Vec<SpriteBatch>,
@@ -88,68 +110,45 @@ impl SpriteBatcher {
                 count: None,
             }],
         });
+        let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sprite_texture_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &[texture_entry(0), sampler_entry],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sprite_pipeline_layout"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&texture_layout)],
-            immediate_size: 0,
+        // Index texture (R8Unorm) + sampler + palette strip (Rgba8Unorm, read with textureLoad).
+        let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sprite_palette_bgl"),
+            entries: &[texture_entry(0), sampler_entry, texture_entry(2)],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sprite_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(SpriteInstance::layout())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: SceneTarget::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SceneTarget::COLOR_FORMAT,
-                    // Straight alpha: rgb = src*a + dst*(1-a); a = src + dst*(1-src).
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = create_sprite_pipeline(
+            device,
+            &shader,
+            [&camera_layout, &texture_layout],
+            "fs_main",
+            "sprite_pipeline",
+        );
+        let palette_pipeline = create_sprite_pipeline(
+            device,
+            &shader,
+            [&camera_layout, &palette_layout],
+            "fs_palette",
+            "sprite_palette_pipeline",
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sprite_nearest_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -177,7 +176,9 @@ impl SpriteBatcher {
         let instance_buffer = create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY);
         Self {
             pipeline,
+            palette_pipeline,
             texture_layout,
+            palette_layout,
             sampler,
             camera_buffer,
             camera_bind_group,
@@ -185,22 +186,43 @@ impl SpriteBatcher {
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
             images: HashMap::new(),
             rejected_images: HashSet::new(),
+            index_images: HashMap::new(),
+            rejected_index_images: HashSet::new(),
+            palettes: HashMap::new(),
+            rejected_palettes: HashSet::new(),
+            palette_bind_groups: HashMap::new(),
             order: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
         }
     }
 
-    /// Drops the cached GPU texture of `image` (re-uploaded on next use). Call on
-    /// `AssetEvent::Modified` / `Unloaded`.
+    /// Drops the cached GPU textures of `image` (RGBA and index uploads; re-uploaded on next
+    /// use). Call on `AssetEvent::Modified` / `Unloaded`.
     pub fn invalidate_image(&mut self, image: u64) {
         self.images.remove(&image);
         self.rejected_images.remove(&image);
+        self.index_images.remove(&image);
+        self.rejected_index_images.remove(&image);
+        self.palette_bind_groups.retain(|(i, _), _| *i != image);
     }
 
-    /// Number of images currently resident on the GPU.
+    /// Drops the cached GPU texture of palette strip `palette`. Call on
+    /// `AssetEvent<PaletteAsset>::Modified` / `Unloaded` (CPU palette cycling rewrites rows).
+    pub fn invalidate_palette(&mut self, palette: u64) {
+        self.palettes.remove(&palette);
+        self.rejected_palettes.remove(&palette);
+        self.palette_bind_groups.retain(|(_, p), _| *p != palette);
+    }
+
+    /// Number of images currently resident on the GPU (RGBA and index uploads).
     pub fn cached_image_count(&self) -> usize {
-        self.images.len()
+        self.images.len() + self.index_images.len()
+    }
+
+    /// Number of palette strips currently resident on the GPU.
+    pub fn cached_palette_count(&self) -> usize {
+        self.palettes.len()
     }
 
     /// Batches built by the last `prepare`.
@@ -240,7 +262,12 @@ impl SpriteBatcher {
         for &index in &order {
             let sprite = &sprites[index as usize];
             let image_id = sprite.image.id().raw();
-            let Some(size) = self.ensure_image(gpu, sprite, assets) else {
+            let palette_id = sprite.palette.as_ref().map(|p| p.palette.id().raw());
+            let size = match &sprite.palette {
+                None => self.ensure_image(gpu, sprite, assets),
+                Some(palette) => self.ensure_indexed(gpu, &sprite.image, &palette.palette, assets),
+            };
+            let Some(size) = size else {
                 stats.missing_image += 1;
                 continue;
             };
@@ -256,9 +283,12 @@ impl SpriteBatcher {
             let slot = self.instances.len() as u32;
             self.instances.push(instance);
             match self.batches.last_mut() {
-                Some(batch) if batch.image == image_id => batch.instances.end = slot + 1,
+                Some(batch) if batch.image == image_id && batch.palette == palette_id => {
+                    batch.instances.end = slot + 1;
+                }
                 _ => self.batches.push(SpriteBatch {
                     image: image_id,
+                    palette: palette_id,
                     instances: slot..slot + 1,
                 }),
             }
@@ -287,17 +317,30 @@ impl SpriteBatcher {
         if self.batches.is_empty() {
             return 0;
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.camera_bind_group, &[]);
         let stride = std::mem::size_of::<SpriteInstance>() as u64;
         let mut draws = 0;
+        let mut bound_pipeline = None;
         for batch in &self.batches {
-            let Some(image) = self.images.get(&batch.image) else {
+            let bind_group = match batch.palette {
+                None => self.images.get(&batch.image).map(|i| &i.bind_group),
+                Some(palette) => self.palette_bind_groups.get(&(batch.image, palette)),
+            };
+            let Some(bind_group) = bind_group else {
                 continue;
             };
+            let indexed = batch.palette.is_some();
+            if bound_pipeline != Some(indexed) {
+                pass.set_pipeline(if indexed {
+                    &self.palette_pipeline
+                } else {
+                    &self.pipeline
+                });
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                bound_pipeline = Some(indexed);
+            }
             let start = u64::from(batch.instances.start) * stride;
             let end = u64::from(batch.instances.end) * stride;
-            pass.set_bind_group(1, &image.bind_group, &[]);
+            pass.set_bind_group(1, bind_group, &[]);
             pass.set_vertex_buffer(0, self.instance_buffer.slice(start..end));
             pass.draw(0..4, 0..batch.instances.len() as u32);
             draws += 1;
@@ -334,61 +377,20 @@ impl SpriteBatcher {
     }
 
     fn upload(&self, gpu: &GpuContext, asset: &ImageAsset) -> Option<GpuImage> {
-        let max = gpu.max_texture_dimension();
-        let expected = asset.width as usize * asset.height as usize * 4;
-        if asset.width == 0 || asset.height == 0 || asset.width > max || asset.height > max {
-            log::warn!(
-                "engine_render: image {}x{} is empty or exceeds the {max}px texture limit",
-                asset.width,
-                asset.height
-            );
-            return None;
-        }
-        if asset.rgba8.len() != expected {
-            log::warn!(
-                "engine_render: image has {} bytes, expected {expected}",
-                asset.rgba8.len()
-            );
-            return None;
-        }
-        let size = wgpu::Extent3d {
-            width: asset.width,
-            height: asset.height,
-            depth_or_array_layers: 1,
-        };
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sprite_image"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        let uploaded = upload_texture(
+            gpu,
+            "sprite_image",
+            UVec2::new(asset.width, asset.height),
+            wgpu::TextureFormat::Rgba8Unorm,
             &asset.rgba8,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(asset.width * 4),
-                rows_per_image: Some(asset.height),
-            },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        )?;
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sprite_image_bg"),
             layout: &self.texture_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(&uploaded.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -397,23 +399,221 @@ impl SpriteBatcher {
             ],
         });
         Some(GpuImage {
-            _texture: texture,
+            _texture: uploaded.texture,
             bind_group,
-            size: UVec2::new(asset.width, asset.height),
+            size: uploaded.size,
         })
+    }
+
+    /// Uploads the index image of an indexed sprite (its red channel, as `R8Unorm`) and its
+    /// palette strip, and builds their bind group. Returns the index image size; `None` while
+    /// either asset is not loaded (or invalid).
+    fn ensure_indexed(
+        &mut self,
+        gpu: &GpuContext,
+        image: &Handle<ImageAsset>,
+        palette: &Handle<PaletteAsset>,
+        assets: &AssetServer,
+    ) -> Option<UVec2> {
+        let image_id = image.id().raw();
+        let palette_id = palette.id().raw();
+        if !self.index_images.contains_key(&image_id) {
+            if self.rejected_index_images.contains(&image_id) {
+                return None;
+            }
+            let asset = assets.get(image)?;
+            let uploaded = index_texels(asset).and_then(|texels| {
+                upload_texture(
+                    gpu,
+                    "sprite_index_image",
+                    UVec2::new(asset.width, asset.height),
+                    wgpu::TextureFormat::R8Unorm,
+                    &texels,
+                )
+            });
+            let Some(uploaded) = uploaded else {
+                self.rejected_index_images.insert(image_id);
+                return None;
+            };
+            self.index_images.insert(image_id, uploaded);
+        }
+        if !self.palettes.contains_key(&palette_id) {
+            if self.rejected_palettes.contains(&palette_id) {
+                return None;
+            }
+            let asset = assets.get(palette)?;
+            let uploaded = upload_texture(
+                gpu,
+                "sprite_palette",
+                UVec2::new(asset.colors_per_row, asset.row_count),
+                wgpu::TextureFormat::Rgba8Unorm,
+                &asset.rgba8,
+            );
+            let Some(uploaded) = uploaded else {
+                self.rejected_palettes.insert(palette_id);
+                return None;
+            };
+            self.palettes.insert(palette_id, uploaded);
+        }
+        let index = self.index_images.get(&image_id)?;
+        if !self
+            .palette_bind_groups
+            .contains_key(&(image_id, palette_id))
+        {
+            let strip = self.palettes.get(&palette_id)?;
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sprite_palette_bg"),
+                layout: &self.palette_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&index.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&strip.view),
+                    },
+                ],
+            });
+            self.palette_bind_groups
+                .insert((image_id, palette_id), bind_group);
+        }
+        Some(index.size)
     }
 }
 
-/// Fills `order` with indices into `sprites` in draw order: `(sort_key, image id, stable id)`,
-/// with a stable sort so fully identical entries keep extraction order.
+/// Creates a sampled 2D texture of `format` (`Rgba8Unorm` or `R8Unorm`) and uploads `texels`.
+/// `None` (with a warning) for empty, oversized or mis-sized data.
+fn upload_texture(
+    gpu: &GpuContext,
+    label: &str,
+    size: UVec2,
+    format: wgpu::TextureFormat,
+    texels: &[u8],
+) -> Option<GpuTexture> {
+    let max = gpu.max_texture_dimension();
+    let bytes_per_texel = format.block_copy_size(None).unwrap_or(4);
+    let expected = size.x as usize * size.y as usize * bytes_per_texel as usize;
+    if size.x == 0 || size.y == 0 || size.x > max || size.y > max {
+        log::warn!(
+            "engine_render: {label} {}x{} is empty or exceeds the {max}px texture limit",
+            size.x,
+            size.y
+        );
+        return None;
+    }
+    if texels.len() != expected {
+        log::warn!(
+            "engine_render: {label} has {} bytes, expected {expected}",
+            texels.len()
+        );
+        return None;
+    }
+    let extent = wgpu::Extent3d {
+        width: size.x,
+        height: size.y,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.x * bytes_per_texel),
+            rows_per_image: Some(size.y),
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some(GpuTexture {
+        texture,
+        view,
+        size,
+    })
+}
+
+fn create_sprite_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    [camera_layout, texture_layout]: [&wgpu::BindGroupLayout; 2],
+    fragment_entry: &str,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(camera_layout), Some(texture_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(SpriteInstance::layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: SceneTarget::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: SceneTarget::COLOR_FORMAT,
+                // Straight alpha: rgb = src*a + dst*(1-a); a = src + dst*(1-src).
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Fills `order` with indices into `sprites` in draw order:
+/// `(sort_key, image id, palette id, stable id)` (plain RGBA before indexed for the same
+/// image), with a stable sort so fully identical entries keep extraction order.
 fn sort_draw_order(sprites: &[ExtractedSprite], order: &mut Vec<u32>) {
     order.clear();
     order.extend(0..sprites.len() as u32);
     order.sort_by(|&a, &b| {
         let (a, b) = (&sprites[a as usize], &sprites[b as usize]);
+        let palette = |s: &ExtractedSprite| s.palette.as_ref().map(|p| p.palette.id().raw());
         a.sort_key
             .cmp(&b.sort_key)
             .then_with(|| a.image.id().raw().cmp(&b.image.id().raw()))
+            .then_with(|| palette(a).cmp(&palette(b)))
             .then_with(|| a.stable_id.cmp(&b.stable_id))
     });
 }
@@ -447,6 +647,7 @@ mod tests {
             flip_y: false,
             tint: Color::WHITE,
             pivot: Vec2::ZERO,
+            palette: None,
             translation: Vec3::new(0.0, y, 0.0),
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(layer, 0.0, y, 0),
@@ -469,5 +670,26 @@ mod tests {
         let mut order = Vec::new();
         sort_draw_order(&sprites, &mut order);
         assert_eq!(order, vec![4, 3, 2, 0, 1]);
+    }
+
+    #[test]
+    fn indexed_sprites_sort_after_plain_ones_of_the_same_image() {
+        let mut server = AssetServer::new("assets");
+        let a = server.insert(ImageAsset::solid(1, 1, [255; 4]));
+        let strip = server.insert(PaletteAsset {
+            colors_per_row: 1,
+            row_count: 2,
+            rgba8: vec![255; 8],
+        });
+        let mut indexed_row1 = sprite(&a, 0, 5.0, 1);
+        indexed_row1.palette = Some(crate::SpritePalette::new(strip.clone(), 1));
+        let mut indexed_row0 = sprite(&a, 0, 5.0, 2);
+        indexed_row0.palette = Some(crate::SpritePalette::new(strip, 0));
+        let plain = sprite(&a, 0, 5.0, 3);
+        let sprites = vec![indexed_row1, plain, indexed_row0];
+        let mut order = Vec::new();
+        sort_draw_order(&sprites, &mut order);
+        // Plain first; both indexed sprites are adjacent (one batch, rows differ per instance).
+        assert_eq!(order, vec![1, 0, 2]);
     }
 }
