@@ -54,8 +54,14 @@ pub struct StudioLaunchOptions {
 /// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
 pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     let mut studio = StudioState::new_with_sample();
-    if let Some(ref path) = options.initial_scene {
-        let _ = studio.open_scene_from(path);
+    if let Some(ref path) = options.initial_scene
+        && let Err(error) = studio.open_scene_from(path)
+        && (options.run_keyboard_acceptance || options.screenshot_path.is_some())
+    {
+        return Err(format!(
+            "Failed to open requested scene {}: {error}",
+            path.display()
+        ));
     }
     if options.apply_demo_e1 {
         studio.apply_e1_demo_showcase();
@@ -81,15 +87,31 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         studio.open_modal(StudioModal::StartScreen);
     }
 
+    let keyboard_baseline = if options.run_keyboard_acceptance {
+        let ground = studio
+            .doc
+            .layer("Ground")
+            .ok_or("Keyboard acceptance needs a Ground layer")?;
+        if KEYBOARD_PAINT_CELLS
+            .iter()
+            .any(|&cell| ground.get_tile(cell) == 3)
+        {
+            return Err("Keyboard acceptance needs three starting cells without dirt".into());
+        }
+        Some(studio.doc.clone())
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event()
         .build()
         .map_err(|e| format!("EventLoop init failed: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
 
-    let keyboard_baseline = options.run_keyboard_acceptance.then(|| studio.doc.clone());
     let mut app = PatinaStudioDesktopApp {
         keyboard_baseline,
+        keyboard_input_step: 0,
         exit_error: None,
         studio,
         ui_state: StudioUiInteraction::new(),
@@ -129,6 +151,7 @@ struct DesktopGpuState {
 
 struct PatinaStudioDesktopApp {
     keyboard_baseline: Option<SceneDocument>,
+    keyboard_input_step: u32,
     exit_error: Option<String>,
     studio: StudioState,
     ui_state: StudioUiInteraction,
@@ -238,13 +261,15 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
 
                 // 1. Run egui UI pass to update layout, input, AccessKit tree, and viewport rect!
                 let mut raw_input = gpu.egui_state.take_egui_input(&gpu.window);
-                if self.options.run_keyboard_acceptance {
+                if self.keyboard_baseline.is_some() {
                     inject_keyboard_acceptance_frame(
-                        self.rendered_frames,
+                        self.keyboard_input_step,
                         &mut raw_input,
                         &mut self.studio,
                         &mut self.ui_state,
                     );
+                    // egui consumes this input even when the surface must retry presentation.
+                    self.keyboard_input_step = self.keyboard_input_step.saturating_add(1);
                 }
 
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
@@ -512,6 +537,8 @@ fn push_key(raw_input: &mut egui::RawInput, key: egui::Key) {
 }
 
 const KEYBOARD_PAINT_START: IVec2 = IVec2::new(-3, 1);
+const KEYBOARD_PAINT_CELLS: [IVec2; 3] =
+    [KEYBOARD_PAINT_START, IVec2::new(-2, 1), IVec2::new(-2, 2)];
 const KEYBOARD_PLACE_CELL: IVec2 = IVec2::new(-1, 2);
 const KEYBOARD_CHECK_FRAME: u32 = 14;
 
@@ -540,18 +567,13 @@ fn inject_keyboard_acceptance_frame(
 }
 
 fn verify_keyboard_acceptance(before: &SceneDocument, studio: &StudioState) -> Result<(), String> {
-    let original = before
-        .layer("Ground")
-        .ok_or("Missing original Ground layer")?;
     let ground = studio
         .doc
         .layer("Ground")
         .ok_or("Missing edited Ground layer")?;
-    let painted = [KEYBOARD_PAINT_START, IVec2::new(-2, 1), IVec2::new(-2, 2)];
-    if !painted
+    if KEYBOARD_PAINT_CELLS
         .iter()
-        .any(|&cell| original.get_tile(cell) != ground.get_tile(cell))
-        || painted.iter().any(|&cell| ground.get_tile(cell) != 3)
+        .any(|&cell| ground.get_tile(cell) != 3)
     {
         return Err(
             "Keyboard acceptance failed: expected the dirt brush to change the three Ground cells"
