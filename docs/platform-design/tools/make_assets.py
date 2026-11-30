@@ -241,6 +241,27 @@ def dune_signal(img, pal):
     d.point((70, 15), fill=hexc(pal["signal"]))
 
 
+def lighthouse(img, pal):
+    sky(img, pal["sky"])
+    stars(img, 18, ["#ffffff", "#ffe6b0"], 12, ymax=18)
+    d = ImageDraw.Draw(img)
+    d.polygon([(66, 14), (W + 20, 2), (W + 20, 26)], fill=hexc(pal["beam"]))
+    d.rectangle([0, 38, W, H], fill=hexc(pal["sea"][0]))
+    for y in range(40, H, 3):
+        d.line([(0, y), (W, y)], fill=hexc(pal["sea"][1]))
+    d.polygon([(40, 40), (52, 30), (78, 30), (92, 40)], fill=hexc(pal["rock"]))
+    d.polygon([(60, 30), (62, 14), (70, 14), (72, 30)], fill=hexc(pal["tower"]))
+    for y in (18, 24):
+        d.line([(61, y), (71, y)], fill=hexc(pal["stripe"]))
+    d.rectangle([60, 10, 72, 14], fill=hexc(pal["lamp"]))
+    d.polygon([(59, 10), (66, 6), (73, 10)], fill=hexc(pal["roof"]))
+    d.rectangle([14, 42, 22, 44], fill=hexc(pal["boat"]))
+    d.line([(18, 42), (18, 35)], fill=hexc(pal["boat"]))
+    d.polygon([(19, 35), (24, 41), (19, 41)], fill=hexc(pal["sail"]))
+    for x, y in ((30, 46), (36, 50), (8, 49)):
+        d.line([(x, y), (x + 3, y)], fill=hexc(pal["foam"]))
+
+
 SCENES = {
     "lantern-deep": (lantern_deep, {"sky": ["#120d24", "#2a1d4f", "#3b2a63"], "rock": "#0c0818", "glow": "#5a3f2a",
                                     "lamp": "#ffd36b", "figure": "#0c0818"}),
@@ -264,6 +285,9 @@ SCENES = {
                                 "moss": "#2f6b45"}),
     "paper-skies": (paper_skies, {"sky": ["#9fd3ff", "#ffd9e8"], "cloud": "#ffffff", "plane": "#fffaf0",
                                   "fold": "#c9d6e6", "trail": "#ffffff"}),
+    "lighthouse-letters": (lighthouse, {"sky": ["#14213d", "#2b3d6b", "#5d6fa3"], "beam": "#3c4f7a", "sea": ["#10304a", "#1a4566"],
+                                        "rock": "#0d1a26", "tower": "#f2efe6", "stripe": "#d65a4a", "lamp": "#ffe38a",
+                                        "roof": "#d65a4a", "boat": "#0d1a26", "sail": "#f2efe6", "foam": "#9fc4e0"}),
     "dune-signal": (dune_signal, {"sky": ["#3b6fb6", "#f2b880", "#ffe0a8"], "sun": "#fff2c2", "halo": "#ffd28a",
                                   "dune2": "#d9935a", "dune": "#b8703f", "tower": "#4a2c1c", "signal": "#ffffff"}),
 }
@@ -311,7 +335,7 @@ def avatar(name):
 
 
 USERS = ["mossfern", "quillbyte", "tinkerwren", "ashpaw", "lumenkit", "petalforge", "bramblejack", "pixelwhit",
-         "sootmoth", "dewdrop_dev", "orbit_owl", "willowstep", "corvel", "fernhollow", "starling88", "nimbus_tea"]
+         "sootmoth", "dewdrop_dev", "orbit_owl", "willowstep", "corvel", "fernhollow", "starling88", "nimbus_tea", "tidemark"]
 
 
 def main():

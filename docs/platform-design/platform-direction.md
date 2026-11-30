@@ -11,8 +11,8 @@ The Patina platform is the web hub and the desktop client around Patina Studio. 
 | a. Discover (web) | [discover.png](discover.png) | hero, Trending, New and Made in Patina shelves, search and filters, the friends-online rail, the game room, the safety note |
 | b. Game page (web) | [game-detail.png](game-detail.png) | Keepkin: Play, **Play in browser** / **Play on desktop**, screenshots, About, tags, creator, release and notes, pinned libraries, forum, guides, game room, ratings, Report |
 | c. After Play (web) | [play-launching.png](play-launching.png) | the launch panel: release check, download, server region, the friend's joinable session, chat default, Cancel |
-| d. Publish (web) | [creator-publish.png](creator-publish.png) | build checks and tested targets, release notes, **Public / Unlisted / Private** with plain explanations, content questions, **Publish unlisted**, Save draft, private preview, releases with rollback |
-| e. Desktop Library | [desktop-library.png](desktop-library.png) | installed and played games, update ready, offline play, friends playing, presence panel, forum replies and guides |
+| d. Publish (web) | [creator-publish.png](creator-publish.png) | project content checks, the platform-selected Patina Player, tested targets, release notes, **Public / Unlisted / Private** with plain explanations, content questions, **Publish unlisted**, Save draft, private preview, releases with rollback |
+| e. Desktop Library | [desktop-library.png](desktop-library.png) | installed and played games, game updates kept apart from the client's own update, verified sizes, offline play, friends playing, presence panel, forum replies and guides |
 | f. Desktop Create | [desktop-create.png](desktop-create.png) | Your projects (Keepkin as the sample, build status, visibility pills), New from template, **Open in Patina Studio**, your libraries, recent activity |
 
 All names, numbers, reviews and links are fictional (`patina.example` is a reserved example domain). The only real art is Keepkin's, from `MonsterGame/assets/art-tests`. The other covers are small pixel scenes drawn by `tools/make_assets.py` to stand in for creator uploads.
@@ -56,6 +56,8 @@ Rules:
 - Drafts are always private. Publishing has to be chosen, never implied. **Publish** names the visibility it will apply ("Publish unlisted").
 - The player's **Library** and Studio's **Files** panel are different things with different icons: `library` (a shelf) for the player's games, `folder` for a project's files. Never call the Studio explorer "Library".
 - Every release page advertises only the targets the team has actually tested. A target that isn't available shows its reason and another way to play.
+- Creators upload **project content** only: maps, sprites, sounds and `.pscript` files. Patina chooses the player. The publish page shows it as a read-only pill, "Runs on Patina Player 0.4 (selected by Patina)", with a lock. No screen asks for, or suggests uploading, JavaScript, Wasm or a runtime archive.
+- A private game never appears in Discover, search, rankings or anyone else's shelves. In these mocks *Paper Skies* is private and appears only in the invited player's Library; Discover shows public games only.
 
 ## 4. Cards and grids
 
@@ -93,6 +95,8 @@ The UI makes safety visible and boring: always in the same places, never hidden 
 
 **Presence** uses shape and words as well as colour: a filled green dot for Online, a copper dot plus "Playing *game*" in copper for In game, an amber ring for Away, grey for Offline. A friend in a game you can join shows **Join**. A session you can't join shows **Ask to join**. A stale invite shows an actionable message.
 
+**Unlisted links.** The share link exists only after a successful publish. Before that, the publish page shows the link row disabled with "Available after publishing" and offers a separate, clearly labelled **Private preview (collaborators only)** link that only the team can open.
+
 **Joinable sessions.** The launch panel shows when a friend is in the same release's session with room, and offers "Join their session" as a switch that defaults to on only when you were invited.
 
 ## 6. Libraries and releases
@@ -101,7 +105,15 @@ The UI makes safety visible and boring: always in the same places, never hidden 
 - A newer library version shows as an activity item ("dialogue-kit 1.3.0 is out. Keepkin pins 1.2.0") with **Review the upgrade**. It never upgrades silently.
 - A **release** shows its version, age, notes and build ID. The current release has a verdigris **Current** pill and a draft has a copper **Draft** pill. Rollback is a link on older releases.
 
-## 7. Re-render
+## 7. Updates
+
+Game updates and the client's own update look and live in different places, so a player never confuses them.
+
+- **Game updates** belong to a game. They sit on the game's row or card in an amber/copper treatment and name the game and version: "Game update: Keepkin 0.4.2 is available. Update before playing". The game's own Play and Update buttons stay next to them.
+- **The client update** belongs to Patina. It is one blue (info) card at the bottom of the desktop nav, above the Patina Studio card, plus a status-bar note: "Patina 0.1.1 is ready. Applies the next time Patina restarts. Open drafts and game sessions are kept." It never forces a restart; **Restart now** is a secondary button.
+- Every download shows its size and a small green **Verified** check once the digest matches, for example "12 MB · Verified". An update that fails verification is never applied; it shows an error and offers to download again.
+
+## 8. Re-render
 
 ```sh
 python docs/platform-design/tools/make_assets.py   # Keepkin screenshots, generated covers and avatars
@@ -111,7 +123,7 @@ python docs/platform-design/tools/build.py render discover.png
 
 The build reuses Studio's `tokens.css`, `studio.css`, icons and renderer read-only and adds `mockups/platform.css` and `icons/` (24 platform icons in the Studio style: bell, users, heart, star, flag, shield, globe, link, upload, download, chat, forum, compass, gamepad, filter, share, block, monitor, browser, home, server, trophy, library, calendar). Pages are standalone (CSS and icons inlined). Images are relative files in `mockups/assets`.
 
-## 8. Still open
+## 9. Still open
 
 - Desktop nav: the request said "Home" for the first item. The platform brief names it **Discover**, so the mocks use Discover on both surfaces.
 - Mobile and narrow web layouts, the light theme, profiles, a forum thread, the chat window and the moderation queue are not drawn yet.
