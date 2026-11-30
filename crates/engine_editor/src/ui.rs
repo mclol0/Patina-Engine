@@ -16,6 +16,7 @@ use engine_scene::{FieldKind, FieldSpec, ProblemSeverity, SceneEntityId};
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
+use crate::project_files::{LeftRailMode, OpenTabKind};
 use crate::sample::STUDIO_TILE_PALETTE;
 use crate::script_workspace::WorkspaceSurface;
 use crate::state::{
@@ -23,8 +24,8 @@ use crate::state::{
     SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode, ZOOM_SCALES, extract_xy,
 };
 use crate::theme::{
-    ALERT_CORAL, PATINA_BRONZE, PATINA_TEAL, PLAY_EMERALD, WARN_AMBER, apply_studio_theme,
-    paint_focus_ring, palette_for,
+    ALERT_CORAL, PATINA_BRONZE, PATINA_TEAL, PLAY_EMERALD, StudioIcon, WARN_AMBER,
+    apply_studio_theme, paint_focus_ring, paint_studio_icon_in, palette_for, semibold,
 };
 use crate::viewport_gpu::{AtlasUv, atlas_uvs};
 
@@ -45,6 +46,10 @@ pub struct StudioUiInteraction {
     pub viewport_pixel_size: [u32; 2],
     /// Category filter in the Prefab Browser (`"All"`, `"Characters"`, etc.).
     pub prefab_category_filter: String,
+    /// Category filter in the Tile Palette (`"All"`, `"Ground"`, `"Decor"`, `"Collision"`).
+    pub tile_category_filter: String,
+    /// Optional `icons@2x.png` v2 icon sheet texture handle (`T-25`).
+    pub icon_tex_id: Option<egui::TextureId>,
     /// Widget `Id` that held focus right before `Play` started, restored on `Stop` (`T-28`).
     pub focused_before_play: Option<Id>,
     /// Programmatic request to move keyboard focus onto the Map Viewport canvas.
@@ -61,6 +66,7 @@ impl StudioUiInteraction {
         Self {
             viewport_pixel_size: [960, 560],
             prefab_category_filter: "All".to_owned(),
+            tile_category_filter: "All".to_owned(),
             ..Self::default()
         }
     }
@@ -107,7 +113,11 @@ pub fn draw_studio_ui(
 
     studio.camera.pixels_per_point = ctx.pixels_per_point();
 
-    handle_global_shortcuts(&ctx, studio, ui_state);
+    let window_logical_width = root_ui.available_width();
+    let compact_width = window_logical_width < 1180.0;
+    let tight_toolbar = window_logical_width < 1340.0;
+
+    handle_global_shortcuts(&ctx, studio, ui_state, compact_width);
 
     // Restore keyboard focus to the pre-Play control immediately after `Stop` (`T-28`)!
     if studio.restore_focus_after_stop {
@@ -131,11 +141,15 @@ pub fn draw_studio_ui(
         studio.tick_autosave(dt_secs);
     }
 
-    let window_logical_width = root_ui.available_width();
-    let compact_width = window_logical_width < 1180.0;
-    let tight_toolbar = window_logical_width < 1340.0;
-
     draw_title_menu_bar(root_ui, studio);
+
+    if !studio.focus_map_view
+        && studio.pie.is_none()
+        && (compact_width || studio.ui_mode == UiMode::Simple)
+    {
+        crate::files_ui::draw_left_activity_rail(root_ui, studio, ui_state);
+    }
+
     if studio.scripts.surface == WorkspaceSurface::Script {
         crate::script_ui::draw_script_document_header(
             root_ui,
@@ -144,10 +158,23 @@ pub fn draw_studio_ui(
             ui_state,
             compact_width,
         );
+        if !studio.focus_map_view {
+            crate::files_ui::draw_document_tab_bar(root_ui, studio, ui_state, compact_width);
+        }
         draw_status_footer(root_ui, studio, ui_state, compact_width);
-        crate::script_ui::draw_script_workspace(root_ui, &ctx, studio, atlas_tex_id, compact_width);
+        crate::script_ui::draw_script_workspace(
+            root_ui,
+            &ctx,
+            studio,
+            ui_state,
+            atlas_tex_id,
+            compact_width,
+        );
     } else {
         draw_document_header(root_ui, &ctx, studio, ui_state, compact_width);
+        if !studio.focus_map_view {
+            crate::files_ui::draw_document_tab_bar(root_ui, studio, ui_state, compact_width);
+        }
         draw_status_footer(root_ui, studio, ui_state, compact_width);
 
         if !studio.focus_map_view {
@@ -155,23 +182,62 @@ pub fn draw_studio_ui(
                 draw_advanced_bottom_dock(root_ui, studio, atlas_tex_id, compact_width);
             }
             if compact_width || studio.ui_mode == UiMode::Simple {
-                draw_simple_mode_panels(root_ui, studio, ui_state, atlas_tex_id, compact_width);
+                draw_simple_mode_panels(
+                    root_ui,
+                    &ctx,
+                    studio,
+                    ui_state,
+                    atlas_tex_id,
+                    compact_width,
+                );
             } else {
-                draw_advanced_side_panels(root_ui, studio, ui_state, atlas_tex_id);
+                draw_advanced_side_panels(root_ui, &ctx, studio, ui_state, atlas_tex_id);
+            }
+            if studio.files.split_script_beside_map && studio.pie.is_none() && !compact_width {
+                crate::files_ui::draw_side_by_side_script_pane(root_ui, studio, ui_state);
             }
         }
 
-        draw_central_workspace(
-            root_ui,
-            &ctx,
-            studio,
-            ui_state,
-            viewport_tex_id,
-            tight_toolbar,
-        );
+        let active_asset_preview = if studio.pie.is_none() {
+            studio
+                .files
+                .open_tabs
+                .get(studio.files.active_tab)
+                .and_then(|t| match t {
+                    OpenTabKind::AssetPreview {
+                        rel_path,
+                        kind,
+                        is_missing,
+                    } => Some((rel_path.clone(), *kind, *is_missing)),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
+        if let Some((rel_path, kind, is_missing)) = active_asset_preview {
+            crate::files_ui::draw_asset_preview_tab_canvas(
+                root_ui,
+                studio,
+                atlas_tex_id,
+                &rel_path,
+                kind,
+                is_missing,
+            );
+        } else {
+            draw_central_workspace(
+                root_ui,
+                &ctx,
+                studio,
+                ui_state,
+                viewport_tex_id,
+                tight_toolbar,
+            );
+        }
     }
     draw_command_palette(&ctx, studio);
     draw_active_modal(&ctx, studio);
+    crate::files_ui::draw_dirty_tab_close_modal(&ctx, studio);
 
     if ctx.input(|i| !i.pointer.any_down()) {
         ui_state.active_pointer_group = None;
@@ -221,11 +287,14 @@ fn handle_global_shortcuts(
     ctx: &egui::Context,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
+    compact_width: bool,
 ) {
     // Note: Tab and Shift+Tab are NEVER intercepted here so egui/AccessKit focus navigation works everywhere!
-    let (ctrl_p, esc, f5, f1, f4, f11) = ctx.input(|i| {
+    let (ctrl_p, ctrl_shift_f, ctrl_shift_e, esc, f5, f1, f4, f11) = ctx.input(|i| {
         (
             i.modifiers.command && i.key_pressed(Key::P),
+            i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::F),
+            i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::E),
             i.key_pressed(Key::Escape),
             i.key_pressed(Key::F5),
             i.key_pressed(Key::F1),
@@ -269,6 +338,15 @@ fn handle_global_shortcuts(
         return;
     }
 
+    if ctrl_shift_f {
+        studio.execute_command_action(CommandAction::FindProjectFile);
+        return;
+    }
+    if ctrl_shift_e {
+        studio.execute_command_action(CommandAction::ToggleProjectFiles);
+        return;
+    }
+
     if f5 {
         if studio.pie.is_some() {
             studio.stop_play();
@@ -287,7 +365,7 @@ fn handle_global_shortcuts(
     }
     if f1 {
         if studio.scripts.surface == WorkspaceSurface::Script {
-            studio.scripts.help_open = !studio.scripts.help_open;
+            crate::script_ui::toggle_help(ctx, studio, compact_width);
         } else {
             studio.open_modal(StudioModal::ControlsHelp);
         }
@@ -316,9 +394,9 @@ fn handle_global_shortcuts(
 
     let map_canvas_focused =
         ctx.memory(|m| m.focused() == Some(Id::unique("patina_map_viewport_canvas")));
-    if ctx.egui_wants_keyboard_input() && !map_canvas_focused {
-        return;
-    }
+    let files_tree_focused =
+        ctx.memory(|m| m.focused() == Some(Id::unique("patina_files_tree_keyboard_host")));
+    let wants_text_kb = ctx.egui_wants_keyboard_input();
 
     ctx.input(|i| {
         if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
@@ -329,67 +407,69 @@ fn handle_global_shortcuts(
             studio.execute_command_action(CommandAction::OpenSceneModal);
         } else if i.modifiers.command && i.key_pressed(Key::N) {
             studio.execute_command_action(CommandAction::NewBlankScene);
-        } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
-            let _ = studio.redo();
-        } else if i.modifiers.command && i.key_pressed(Key::Z) {
-            let _ = studio.undo();
-        } else if i.modifiers.command && i.key_pressed(Key::Y) {
-            let _ = studio.redo();
-        } else if i.modifiers.alt && !i.modifiers.command {
-            if i.key_pressed(Key::Num1) {
-                studio.execute_command_action(CommandAction::SelectLayerGround);
-            } else if i.key_pressed(Key::Num2) {
-                studio.execute_command_action(CommandAction::SelectLayerDecor);
-            } else if i.key_pressed(Key::Num3) {
-                studio.execute_command_action(CommandAction::SelectLayerCollision);
-            } else if i.key_pressed(Key::S) {
-                studio.execute_command_action(CommandAction::ToggleSnapToGrid);
-            }
-        } else if studio.pie.is_none() && !i.modifiers.command && !i.modifiers.alt {
-            if i.key_pressed(Key::V) {
-                studio.active_tool = StudioTool::Select;
-            } else if i.key_pressed(Key::W) {
-                studio.active_tool = StudioTool::Move;
-            } else if i.key_pressed(Key::B) {
-                studio.active_tool = StudioTool::Brush;
-            } else if i.key_pressed(Key::E) {
-                studio.active_tool = StudioTool::Eraser;
-            } else if i.key_pressed(Key::G) {
-                studio.active_tool = StudioTool::Fill;
-            } else if i.key_pressed(Key::I) {
-                studio.execute_command_action(CommandAction::ToggleProjection);
-            } else if i.key_pressed(Key::H) {
-                studio.execute_command_action(CommandAction::ToggleGrid);
-            } else if i.key_pressed(Key::C) {
-                studio.execute_command_action(CommandAction::ToggleCollisionOverlay);
-            } else if i.key_pressed(Key::Home) {
-                studio.execute_command_action(CommandAction::ResetCameraView);
-            } else if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                let _ = studio.delete_selected_entity();
-            } else if i.key_pressed(Key::ArrowLeft) {
-                studio.move_cursor_tile(IVec2::new(-1, 0));
-            } else if i.key_pressed(Key::ArrowRight) {
-                studio.move_cursor_tile(IVec2::new(1, 0));
-            } else if i.key_pressed(Key::ArrowUp) {
-                studio.move_cursor_tile(IVec2::new(0, -1));
-            } else if i.key_pressed(Key::ArrowDown) {
-                studio.move_cursor_tile(IVec2::new(0, 1));
-            } else if i.key_pressed(Key::Enter) {
-                let _ = studio.apply_keyboard_map_action();
-            } else {
-                for (k, tid) in [
-                    (Key::Num1, 1),
-                    (Key::Num2, 2),
-                    (Key::Num3, 3),
-                    (Key::Num4, 4),
-                    (Key::Num5, 5),
-                    (Key::Num6, 6),
-                    (Key::Num7, 7),
-                    (Key::Num8, 8),
-                ] {
-                    if i.key_pressed(k) {
-                        studio.selected_tile_id = tid;
-                        studio.active_tool = StudioTool::Brush;
+        } else if !(wants_text_kb && !map_canvas_focused) && !files_tree_focused {
+            if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
+                let _ = studio.redo();
+            } else if i.modifiers.command && i.key_pressed(Key::Z) {
+                let _ = studio.undo();
+            } else if i.modifiers.command && i.key_pressed(Key::Y) {
+                let _ = studio.redo();
+            } else if i.modifiers.alt && !i.modifiers.command {
+                if i.key_pressed(Key::Num1) {
+                    studio.execute_command_action(CommandAction::SelectLayerGround);
+                } else if i.key_pressed(Key::Num2) {
+                    studio.execute_command_action(CommandAction::SelectLayerDecor);
+                } else if i.key_pressed(Key::Num3) {
+                    studio.execute_command_action(CommandAction::SelectLayerCollision);
+                } else if i.key_pressed(Key::S) {
+                    studio.execute_command_action(CommandAction::ToggleSnapToGrid);
+                }
+            } else if studio.pie.is_none() && !i.modifiers.command && !i.modifiers.alt {
+                if i.key_pressed(Key::V) {
+                    studio.active_tool = StudioTool::Select;
+                } else if i.key_pressed(Key::W) {
+                    studio.active_tool = StudioTool::Move;
+                } else if i.key_pressed(Key::B) {
+                    studio.active_tool = StudioTool::Brush;
+                } else if i.key_pressed(Key::E) {
+                    studio.active_tool = StudioTool::Eraser;
+                } else if i.key_pressed(Key::G) {
+                    studio.active_tool = StudioTool::Fill;
+                } else if i.key_pressed(Key::I) {
+                    studio.execute_command_action(CommandAction::ToggleProjection);
+                } else if i.key_pressed(Key::H) {
+                    studio.execute_command_action(CommandAction::ToggleGrid);
+                } else if i.key_pressed(Key::C) {
+                    studio.execute_command_action(CommandAction::ToggleCollisionOverlay);
+                } else if i.key_pressed(Key::Home) {
+                    studio.execute_command_action(CommandAction::ResetCameraView);
+                } else if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                    let _ = studio.delete_selected_entity();
+                } else if i.key_pressed(Key::ArrowLeft) {
+                    studio.move_cursor_tile(IVec2::new(-1, 0));
+                } else if i.key_pressed(Key::ArrowRight) {
+                    studio.move_cursor_tile(IVec2::new(1, 0));
+                } else if i.key_pressed(Key::ArrowUp) {
+                    studio.move_cursor_tile(IVec2::new(0, -1));
+                } else if i.key_pressed(Key::ArrowDown) {
+                    studio.move_cursor_tile(IVec2::new(0, 1));
+                } else if i.key_pressed(Key::Enter) {
+                    let _ = studio.apply_keyboard_map_action();
+                } else {
+                    for (k, tid) in [
+                        (Key::Num1, 1),
+                        (Key::Num2, 2),
+                        (Key::Num3, 3),
+                        (Key::Num4, 4),
+                        (Key::Num5, 5),
+                        (Key::Num6, 6),
+                        (Key::Num7, 7),
+                        (Key::Num8, 8),
+                    ] {
+                        if i.key_pressed(k) {
+                            studio.selected_tile_id = tid;
+                            studio.active_tool = StudioTool::Brush;
+                        }
                     }
                 }
             }
@@ -504,6 +584,10 @@ fn draw_title_menu_bar(root_ui: &mut Ui, studio: &mut StudioState) {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button("Find Project File...  (Ctrl+Shift+F)").clicked() {
+                            studio.execute_command_action(CommandAction::FindProjectFile);
+                            ui.close();
+                        }
                         if ui.button("Command Palette...  (Ctrl+P)").clicked() {
                             studio.command_palette_open = true;
                             studio.command_palette_query.clear();
@@ -514,6 +598,14 @@ fn draw_title_menu_bar(root_ui: &mut Ui, studio: &mut StudioState) {
                     });
 
                     ui.menu_button("View", |ui| {
+                        if ui
+                            .button("Project Files Explorer  (Ctrl+Shift+E)")
+                            .clicked()
+                        {
+                            studio.execute_command_action(CommandAction::ToggleProjectFiles);
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui
                             .selectable_value(
                                 &mut studio.ui_mode,
@@ -765,15 +857,17 @@ fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool
         .name
         .strip_suffix(" Sample")
         .unwrap_or(&studio.doc.name);
-    let file_name = studio
-        .scene_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "meadowbrook.scene.json".to_owned());
+    let rel_scene = studio
+        .files
+        .project_root
+        .as_ref()
+        .and_then(|root| studio.scene_path.strip_prefix(root).ok())
+        .map(|rp| rp.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| studio.scene_path.to_string_lossy().replace('\\', "/"));
     let crumb = if compact_width {
-        file_name
+        rel_scene
     } else {
-        format!("Starter Project  /  Maps  /  {file_name}")
+        format!("{}  /  {rel_scene}", studio.files.project_name)
     };
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -784,9 +878,7 @@ fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool
                 ui.set_max_width(title_width);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(title)
-                            .strong()
-                            .size(if compact_width { 17.5 } else { 19.5 })
+                        semibold(title, if compact_width { 17.5 } else { 19.5 })
                             .color(p.text_primary),
                     )
                     .truncate(),
@@ -952,7 +1044,7 @@ fn draw_status_footer(
         .frame(frame)
         .show(root_ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let (dot_col, state_lbl) = if studio.undo.is_dirty() {
+                let (dot_col, state_lbl) = if studio.has_any_unsaved_changes() {
                     (p.copper, "Unsaved changes")
                 } else {
                     (p.success, "Saved")
@@ -965,6 +1057,31 @@ fn draw_status_footer(
                         .strong()
                         .color(p.text_primary),
                 );
+                if !compact_width {
+                    let active_file_lbl = if studio.scripts.surface == WorkspaceSurface::Script {
+                        studio
+                            .scripts
+                            .active_script
+                            .clone()
+                            .unwrap_or_else(|| "behaviors/guide.pscript".to_owned())
+                    } else {
+                        studio
+                            .files
+                            .project_root
+                            .as_ref()
+                            .and_then(|r| studio.scene_path.strip_prefix(r).ok())
+                            .map(|rp| rp.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| {
+                                studio.scene_path.to_string_lossy().replace('\\', "/")
+                            })
+                    };
+                    ui.label(
+                        RichText::new(format!("·  {active_file_lbl}"))
+                            .size(11.5)
+                            .monospace()
+                            .color(p.text_tertiary),
+                    );
+                }
 
                 if !compact_width && studio.has_autosave_recovery() {
                     ui.add_space(6.0);
@@ -1039,13 +1156,14 @@ fn draw_status_footer(
 
 fn draw_simple_mode_panels(
     root_ui: &mut Ui,
+    ctx: &egui::Context,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
     compact_width: bool,
 ) {
     let p = palette_for(studio.theme);
-    let default_w = if compact_width { 276.0 } else { 328.0 };
+    let default_w = if compact_width { 264.0 } else { 324.0 };
     let frame = Frame::NONE
         .fill(p.bg_panel)
         .inner_margin(Margin::ZERO)
@@ -1053,40 +1171,52 @@ fn draw_simple_mode_panels(
 
     Panel::left("patina_simple_drawer")
         .default_size(default_w)
-        .min_size(248.0)
+        .min_size(236.0)
         .max_size(420.0)
         .resizable(true)
         .frame(frame)
         .show(root_ui, |ui| {
-            // 3-tab strip (`Tiles | Place | Inspector`) with verdigris active underline
+            if studio.files.rail_mode == LeftRailMode::Files {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        crate::files_ui::draw_files_panel_contents(ui, ctx, studio, ui_state);
+                    });
+                return;
+            }
+
+            // 3-tab strip (`Tiles | Place | Inspector`) with v2 icons & verdigris active underline
             Frame::NONE
-                .inner_margin(Margin::symmetric(10, 0))
+                .inner_margin(Margin::symmetric(8, 0))
                 .stroke(Stroke::new(1.0, p.border_subtle))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (tab, label, tool, a11y) in [
+                        for (tab, icon, label, tool, a11y) in [
                             (
                                 SimpleTab::Tiles,
+                                StudioIcon::Tiles,
                                 "Tiles",
                                 StudioTool::Brush,
                                 "Tiles tab (terrain palette, brush & layers)",
                             ),
                             (
                                 SimpleTab::Place,
+                                StudioIcon::Place,
                                 "Place",
                                 StudioTool::Move,
                                 "Place tab (prefabs & scene instances)",
                             ),
                             (
                                 SimpleTab::Inspector,
+                                StudioIcon::Inspector,
                                 "Inspector",
                                 StudioTool::Select,
                                 "Inspector tab (selected object properties)",
                             ),
                         ] {
                             let active = studio.simple_tab == tab;
-                            let tab_w = if compact_width { 80.0 } else { 94.0 };
+                            let tab_w = if compact_width { 76.0 } else { 96.0 };
                             let (trect, _) =
                                 ui.allocate_exact_size(vec2(tab_w, 40.0), Sense::hover());
                             let r = ui.interact(
@@ -1107,13 +1237,35 @@ fn draw_simple_mode_panels(
                             } else {
                                 p.text_secondary
                             };
-                            ui.painter().text(
-                                trect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                label,
-                                egui::FontId::proportional(14.0),
-                                fg,
-                            );
+                            if !compact_width {
+                                let ic_r = Rect::from_center_size(
+                                    Pos2::new(trect.min.x + 15.0, trect.center().y),
+                                    vec2(14.0, 14.0),
+                                );
+                                paint_studio_icon_in(
+                                    ui,
+                                    ui_state.icon_tex_id,
+                                    ic_r,
+                                    icon,
+                                    14.0,
+                                    if active { p.accent_text } else { fg },
+                                );
+                                ui.painter().text(
+                                    Pos2::new(trect.min.x + 26.0, trect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.5),
+                                    fg,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    trect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.5),
+                                    fg,
+                                );
+                            }
                             if active {
                                 let bar = Rect::from_min_max(
                                     Pos2::new(trect.min.x + 8.0, trect.max.y - 3.0),
@@ -1174,14 +1326,9 @@ fn draw_tiles_tab_content(
 ) {
     let p = palette_for(studio.theme);
 
-    // 1. Tile palette header
+    // 1. Tile palette header + raised hoverable category chips (`#224` item 3)
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Tile palette")
-                .strong()
-                .size(15.0)
-                .color(p.text_primary),
-        );
+        ui.label(semibold("Tile palette", 14.0).color(p.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.monospace(
                 RichText::new(format!("{} px", studio.doc.tile_size))
@@ -1190,46 +1337,85 @@ fn draw_tiles_tab_content(
             );
         });
     });
-    ui.label(
-        RichText::new("Meadow tileset")
-            .size(13.0)
-            .color(p.text_secondary),
-    );
     ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for cat in ["All", "Ground", "Decor", "Collision"] {
+            let active = ui_state.tile_category_filter == cat;
+            let chip = egui::Button::new(RichText::new(cat).size(12.0).strong().color(if active {
+                p.accent_text
+            } else {
+                p.text_secondary
+            }))
+            .fill(if active { p.bg_selected } else { p.bg_raised })
+            .stroke(Stroke::new(
+                1.0,
+                if active { p.accent } else { p.border_default },
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(vec2(46.0, 23.0));
+            let r = ui.add(chip);
+            r.widget_info(|| {
+                WidgetInfo::selected(
+                    Role::RadioButton,
+                    true,
+                    active,
+                    format!("Filter tiles by {cat}"),
+                )
+            });
+            if r.clicked() {
+                ui_state.tile_category_filter = cat.to_owned();
+            }
+        }
+    });
+    ui.add_space(6.0);
 
     // Primary terrain cards with real nearest-neighbour pixel art!
-    let featured: &[(i32, &str)] = if compact_width {
-        &[(3, "Dirt path"), (1, "Grass"), (2, "Tall grass")]
+    let all_featured: &[(i32, &str, &str)] = if compact_width {
+        &[
+            (3, "Dirt path", "Ground"),
+            (1, "Grass", "Ground"),
+            (2, "Tall grass", "Decor"),
+        ]
     } else {
         &[
-            (3, "Dirt path"),
-            (1, "Meadow grass"),
-            (2, "Tall grass"),
-            (5, "Clear water"),
+            (3, "Dirt path", "Ground"),
+            (1, "Meadow grass", "Ground"),
+            (2, "Tall grass", "Decor"),
+            (5, "Clear water", "Ground"),
         ]
     };
+    let featured: Vec<(i32, &str)> = all_featured
+        .iter()
+        .filter(|&&(_, _, cat)| {
+            ui_state.tile_category_filter == "All" || ui_state.tile_category_filter == cat
+        })
+        .map(|&(tid, title, _)| (tid, title))
+        .collect();
 
-    if compact_width {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let card_w = ((ui.available_width() - 12.0) / 3.0).max(72.0);
-            for &(tid, title) in featured {
-                draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 72.0));
-            }
-        });
-    } else {
-        let card_w = ((ui.available_width() - 8.0) * 0.5).max(110.0);
-        egui::Grid::new("featured_terrain_cards")
-            .num_columns(2)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (i, &(tid, title)) in featured.iter().enumerate() {
-                    draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 82.0));
-                    if i % 2 == 1 {
-                        ui.end_row();
-                    }
+    if !featured.is_empty() {
+        if compact_width {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let card_w = ((ui.available_width() - 12.0) / 3.0).max(72.0);
+                for &(tid, title) in &featured {
+                    draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 72.0));
                 }
             });
+        } else {
+            let card_w = ((ui.available_width() - 8.0) * 0.5).max(110.0);
+            egui::Grid::new("featured_terrain_cards")
+                .num_columns(2)
+                .spacing([8.0, 8.0])
+                .show(ui, |ui| {
+                    for (i, &(tid, title)) in featured.iter().enumerate() {
+                        draw_terrain_card(ui, studio, atlas_tex_id, tid, title, vec2(card_w, 82.0));
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
     }
 
     ui.add_space(6.0);
@@ -1733,19 +1919,29 @@ fn draw_advanced_bottom_dock(
 
 fn draw_advanced_side_panels(
     root_ui: &mut Ui,
+    ctx: &egui::Context,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
 ) {
     Panel::left("patina_left_dock")
-        .default_size(290.0)
-        .min_size(235.0)
-        .max_size(400.0)
+        .default_size(305.0)
+        .min_size(245.0)
+        .max_size(420.0)
         .resizable(true)
         .show(root_ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    egui::CollapsingHeader::new(semibold("Project Files", 13.5))
+                        .id_salt("adv_project_files_section")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.set_max_height(260.0);
+                            crate::files_ui::draw_files_panel_contents(ui, ctx, studio, ui_state);
+                        });
+                    ui.add_space(6.0);
+                    ui.separator();
                     draw_prefab_browser(ui, studio, ui_state, atlas_tex_id);
                     ui.add_space(6.0);
                     ui.separator();
@@ -2527,7 +2723,7 @@ fn draw_central_workspace(
         .frame(central_frame)
         .show(root_ui, |ui| {
             // 1. Viewport Toolbar (`vtoolbar`, 44 px)
-            draw_viewport_toolbar(ui, studio, compact_width);
+            draw_viewport_toolbar(ui, studio, ui_state, compact_width);
 
             // 2. Bottom Contextual Hint Bar (`hintbar`, 34 px)
             let map_has_focus =
@@ -2648,8 +2844,24 @@ fn draw_central_workspace(
         });
 }
 
-fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: bool) {
+fn icon_for_tool(tool: StudioTool) -> StudioIcon {
+    match tool {
+        StudioTool::Select => StudioIcon::Select,
+        StudioTool::Move => StudioIcon::Move,
+        StudioTool::Brush => StudioIcon::Brush,
+        StudioTool::Eraser => StudioIcon::Eraser,
+        StudioTool::Fill => StudioIcon::Fill,
+    }
+}
+
+fn draw_viewport_toolbar(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &StudioUiInteraction,
+    compact_width: bool,
+) {
     let p = palette_for(studio.theme);
+    let icon_tex = ui_state.icon_tex_id;
     let frame = Frame::NONE
         .fill(p.bg_panel)
         .inner_margin(Margin::symmetric(10, 6))
@@ -2659,6 +2871,9 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
         .exact_size(44.0)
         .frame(frame)
         .show(ui, |ui| {
+            let vp_avail_w = ui.available_width();
+            let narrow_vp = compact_width || vp_avail_w < 1140.0;
+            let dropdown_tools = vp_avail_w < 780.0;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let tools = [
@@ -2668,7 +2883,7 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
                     StudioTool::Eraser,
                     StudioTool::Fill,
                 ];
-                if compact_width && ui.available_width() < 660.0 {
+                if dropdown_tools {
                     egui::ComboBox::from_id_salt("vtoolbar_active_tool")
                         .selected_text(format!("Tool: {}", studio.active_tool.label()))
                         .show_ui(ui, |ui| {
@@ -2686,31 +2901,23 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
                             ui.separator();
                         }
                         let active = studio.active_tool == tool;
-                        let text = if active && !compact_width {
+                        let text = if active && !narrow_vp {
                             format!("{} [{}]", tool.label(), tool.shortcut())
                         } else {
                             tool.label().to_owned()
                         };
-                        let btn = egui::Button::new(
-                            RichText::new(&text).size(13.5).strong().color(if active {
-                                p.accent_text
-                            } else {
-                                p.text_secondary
-                            }),
-                        )
-                        .fill(if active {
-                            p.bg_selected
+                        let fg = if active {
+                            p.accent_text
                         } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if active {
-                            Stroke::new(1.5, p.accent)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .min_size(vec2(if active { 64.0 } else { 32.0 }, 30.0));
-
-                        let r = ui.add(btn);
+                            p.text_secondary
+                        };
+                        let galley = ui.painter().layout_no_wrap(
+                            text.clone(),
+                            egui::FontId::proportional(13.0),
+                            fg,
+                        );
+                        let btn_w = (galley.size().x + 34.0).max(if active { 76.0 } else { 58.0 });
+                        let (brect, r) = ui.allocate_exact_size(vec2(btn_w, 30.0), Sense::click());
                         r.widget_info(|| {
                             WidgetInfo::selected(
                                 Role::RadioButton,
@@ -2719,6 +2926,32 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
                                 format!("{} tool ({})", tool.label(), tool.shortcut()),
                             )
                         });
+                        if active || r.hovered() {
+                            ui.painter().rect_filled(
+                                brect,
+                                CornerRadius::same(6),
+                                if active { p.bg_selected } else { p.bg_hover },
+                            );
+                        }
+                        if active {
+                            ui.painter().rect_stroke(
+                                brect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.5, p.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let ic_rect = Rect::from_center_size(
+                            Pos2::new(brect.min.x + 14.0, brect.center().y),
+                            vec2(15.0, 15.0),
+                        );
+                        paint_studio_icon_in(ui, icon_tex, ic_rect, icon_for_tool(tool), 15.0, fg);
+                        ui.painter().galley(
+                            Pos2::new(brect.min.x + 25.0, brect.center().y - galley.size().y * 0.5),
+                            galley,
+                            fg,
+                        );
+                        paint_focus_ring(ui, &r, studio.theme);
                         if r.on_hover_text(format!(
                             "{} tool — shortcut [{}]",
                             tool.label(),
@@ -2748,7 +2981,7 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
                         }
                     });
 
-                if !compact_width {
+                if !narrow_vp {
                     ui.separator();
                     let snap_lbl = if studio.snap_to_grid {
                         format!("Snap {} px", studio.doc.tile_size)
@@ -2771,7 +3004,7 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
 
                 // Right-aligned Undo, Redo, Projection, Zoom %, Focus/More
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if compact_width {
+                    if narrow_vp {
                         ui.menu_button("More", |ui| {
                             if ui.button("Fit Map in View  (Home)").clicked() {
                                 studio.execute_command_action(CommandAction::ResetCameraView);
@@ -2829,7 +3062,7 @@ fn draw_viewport_toolbar(ui: &mut Ui, studio: &mut StudioState, compact_width: b
                             }
                         });
 
-                    if !compact_width {
+                    if !narrow_vp {
                         let proj_lbl = match studio.camera.projection {
                             GridProjection::Orthogonal => "Top down",
                             GridProjection::Isometric2to1 => "Diamond",

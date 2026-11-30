@@ -4,10 +4,13 @@
 //!
 //! Runtime game binaries NEVER depend on this crate (`EDITOR_DESIGN.md` Sec 4).
 
+pub mod project_files;
 pub mod sample;
 pub mod script_workspace;
 pub mod state;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod files_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +21,11 @@ pub mod theme;
 pub mod ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod viewport_gpu;
+
+pub use project_files::{
+    LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectFileEntry, ProjectItemKind,
+    VisibleTreeRow,
+};
 
 pub use sample::{
     PlayerSpawn, STUDIO_TILE_PALETTE, SampleNpc, SampleProp, TilePaletteEntry,
@@ -723,5 +731,116 @@ mod tests {
         let cue = studio.interact_with_entity_in_play(rowan_id).unwrap();
         assert!(cue.1.contains("Welcome to Meadowbrook!"));
         studio.stop_play();
+    }
+
+    #[test]
+    fn t35_project_files_filter_restore_deduped_tabs_dirty_close_guard_and_missing_resilience() {
+        let mut studio = StudioState::new_with_sample();
+        let rowan_id = studio.selected_entity.unwrap();
+        let path = studio
+            .attach_behavior_template(rowan_id, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+
+        // 1. Paint a tile and set cursor_tile BEFORE opening a script tab -> Map state & undo must survive!
+        studio.selected_tile_id = 7;
+        studio.paint_tile_at(IVec2::new(2, -1), None).unwrap();
+        studio.cursor_tile = IVec2::new(2, -1);
+        let undo_before = studio.undo.undo_len();
+
+        // 2. Open `behaviors/guide.pscript` TWICE -> only ONE tab per canonical path!
+        studio.open_project_file(&path);
+        studio.open_project_file(&path);
+        assert_eq!(studio.files.open_tabs.len(), 2);
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Script);
+
+        // 3. Duplicate basenames (`behaviors/north/gate.pscript` vs `behaviors/south/gate.pscript`) disambiguate!
+        studio
+            .files
+            .register_script_entry("behaviors/north/gate.pscript", false);
+        studio
+            .files
+            .register_script_entry("behaviors/south/gate.pscript", false);
+        studio.open_project_file("behaviors/north/gate.pscript");
+        studio.open_project_file("behaviors/south/gate.pscript");
+        let titles = studio.files.disambiguated_tab_titles();
+        assert!(titles.iter().any(|t| t == "north/gate.pscript"));
+        assert!(titles.iter().any(|t| t == "south/gate.pscript"));
+
+        // 4. Filter `Files` tree, then clear filter -> restores prior folder expansion & selection!
+        studio.files.expanded_folders.remove("Prefabs");
+        studio.files.selected_row_key = Some("file:behaviors/guide.pscript".to_owned());
+        studio.files.set_filter("cottage".to_owned());
+        let filtered_rows = studio.build_project_tree_rows();
+        assert!(filtered_rows.iter().any(|r| r.label.contains("cottage")));
+        studio.files.set_filter(String::new());
+        assert!(!studio.files.expanded_folders.contains("Prefabs"));
+        assert_eq!(
+            studio.files.selected_row_key.as_deref(),
+            Some("file:behaviors/guide.pscript")
+        );
+
+        // 5. Edit `guide.pscript` so it is dirty, then attempt to close its tab -> guarded by `pending_close_dirty_tab`!
+        studio.open_project_file("behaviors/guide.pscript");
+        studio.update_active_script_source(studio.scripts.active_doc().unwrap().source.replacen(
+            "Welcome to Meadowbrook!",
+            "Edited in tab!",
+            1,
+        ));
+        let guide_tab_idx = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == "behaviors/guide.pscript")
+            .unwrap();
+        let tab_count_before_close = studio.files.open_tabs.len();
+        studio.request_close_tab(guide_tab_idx);
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(guide_tab_idx));
+        assert_eq!(studio.files.open_tabs.len(), tab_count_before_close);
+        // Cancel close -> draft stays intact!
+        studio.files.pending_close_dirty_tab = None;
+        assert!(
+            studio.scripts.documents["behaviors/guide.pscript"]
+                .source
+                .contains("Edited in tab!")
+        );
+
+        // 6. Switch back to Map tab (`index 0`) -> `cursor_tile` and `UndoStack` are 100% preserved!
+        studio.activate_open_tab(0);
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Map);
+        assert_eq!(studio.cursor_tile, IVec2::new(2, -1));
+        assert_eq!(studio.undo.undo_len(), undo_before);
+
+        // 7. Missing file entry surfaces `Missing` marker without crashing or dropping drafts!
+        studio.files.entries.insert(
+            "behaviors/missing_quest.pscript".to_owned(),
+            ProjectFileEntry {
+                rel_path: "behaviors/missing_quest.pscript".to_owned(),
+                display_name: "missing_quest.pscript".to_owned(),
+                kind: ProjectItemKind::Script,
+                parent_folder: "Scripts".to_owned(),
+                is_missing: true,
+                library_version: None,
+                placeable_prefab: None,
+            },
+        );
+        let rows_with_missing = studio.build_project_tree_rows();
+        assert!(
+            rows_with_missing
+                .iter()
+                .any(|r| r.target_path == "behaviors/missing_quest.pscript" && r.is_missing)
+        );
+        studio.open_project_file("behaviors/missing_quest.pscript");
+        assert!(matches!(
+            studio.files.open_tabs.get(studio.files.active_tab),
+            Some(OpenTabKind::AssetPreview {
+                is_missing: true,
+                ..
+            })
+        ));
+        assert!(
+            studio.scripts.documents["behaviors/guide.pscript"]
+                .source
+                .contains("Edited in tab!")
+        );
     }
 }

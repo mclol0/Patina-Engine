@@ -1,0 +1,656 @@
+//! Headless-testable Studio **Project Files** explorer & persistent Document Tabs (`T-35`,
+//! `docs/design/studio-project-files.md`, and `docs/studio-design/explorer-*.png`).
+//!
+//! Features:
+//! - Familiar top-level project folders (`Maps`, `Scripts`, `Sprites`, `Sounds`, `Prefabs`, `Libraries`)
+//!   plus preservation of user-created subfolders on disk.
+//! - Live search filter (`Ctrl+Shift+F`) that restores prior folder expansion & row selection when cleared.
+//! - Keyboard tree traversal (`ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Enter` to open,
+//!   `Ctrl+Enter` to place prefab/character at the map cell cursor).
+//! - One working document tab per canonical asset identity (`Map`, `Script`, or `InspectorPreview`),
+//!   disambiguating duplicate basenames via parent folders, preserving unsaved drafts & undo stacks,
+//!   supporting side-by-side `Map + Script` split view, and guarding dirty tab closes (`Save / Discard / Cancel`).
+
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+
+/// Left navigation rail mode in `Simple` & `Compact` layouts (`Map` tools vs `Files` tree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeftRailMode {
+    /// Contextual Map tools (`Tiles | Place | Inspector`).
+    #[default]
+    MapTools,
+    /// Project `Files` tree (`Maps`, `Scripts`, `Sprites`, `Sounds`, `Prefabs`, `Libraries`).
+    Files,
+}
+
+/// Asset category of a file or folder inside the Studio `Files` tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectItemKind {
+    /// Collapsible directory (`Maps`, `Scripts`, user subfolder, etc.).
+    Folder,
+    /// `*.scene.json` map document.
+    MapScene,
+    /// `*.pscript` Patina Script behavior.
+    Script,
+    /// `*.sprite` / `*.png` sprite or tileset asset.
+    Sprite,
+    /// `*.ogg` / `*.wav` audio asset.
+    Sound,
+    /// `*.prefab.json` reusable entity prefab.
+    Prefab,
+    /// Editable local `.pscript` library folder/module.
+    EditableLibrary,
+    /// Read-only version-pinned installed package (`1.2.0`).
+    InstalledLibrary,
+}
+
+impl ProjectItemKind {
+    /// Accessible plain-English type noun for screen readers & tooltips.
+    pub const fn type_label(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder",
+            Self::MapScene => "Map scene",
+            Self::Script => "Patina Script",
+            Self::Sprite => "Sprite",
+            Self::Sound => "Sound",
+            Self::Prefab => "Prefab",
+            Self::EditableLibrary => "Project library",
+            Self::InstalledLibrary => "Installed library (read-only)",
+        }
+    }
+}
+
+/// One authored or discovered entry inside the project tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFileEntry {
+    /// Canonical project-relative path (`"Maps/meadowbrook_sample.scene.json"`, `"behaviors/guide.pscript"`).
+    pub rel_path: String,
+    /// Top-level or nested folder path (`"Maps"`, `"Scripts"`, `"Sprites"`, `"Sounds"`, `"Prefabs"`, `"Libraries"`, or `"Scripts/north"`).
+    pub parent_folder: String,
+    /// Display basename (`"meadowbrook_sample.scene.json"`, `"guide.pscript"`).
+    pub display_name: String,
+    /// Semantic item category.
+    pub kind: ProjectItemKind,
+    /// Optional prefab slug for `Ctrl+Enter` / drag placement (`Some("npc.ranger")`, `Some("npc.villager")`).
+    pub placeable_prefab: Option<String>,
+    /// Optional pinned version string for installed read-only libraries (`Some("1.2.0")`).
+    pub library_version: Option<String>,
+    /// True when a scene/script references this path on disk or in manifest, and the file is absent!
+    pub is_missing: bool,
+}
+
+/// Flattened visible row in the `Files` tree used for both rendering and deterministic keyboard navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleTreeRow {
+    /// Unique row key (`"folder:Maps"` or `"file:behaviors/guide.pscript"`).
+    pub key: String,
+    /// Nesting depth (`0` = top folder, `1+` = child folder or file).
+    pub depth: usize,
+    /// Whether this row is a folder (`Some(expanded)`) or a leaf asset (`None`).
+    pub folder_expanded: Option<bool>,
+    /// Folder path when `folder_expanded.is_some()`, or `rel_path` when leaf.
+    pub target_path: String,
+    /// Display label.
+    pub label: String,
+    /// Item category.
+    pub kind: ProjectItemKind,
+    /// True if this file (or any child in this folder) has unsaved edits.
+    pub is_unsaved: bool,
+    /// Error count on this file (or summed inside this folder).
+    pub error_count: usize,
+    /// Warning count on this file (or summed inside this folder).
+    pub warning_count: usize,
+    /// True if missing on disk.
+    pub is_missing: bool,
+    /// Optional placeable prefab ID (`Ctrl+Enter`).
+    pub placeable_prefab: Option<String>,
+    /// Optional read-only library version badge.
+    pub library_version: Option<String>,
+    /// Child item count for folders.
+    pub child_count: usize,
+}
+
+/// Kind of persistent open tab in the Studio Document Tab Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenTabKind {
+    /// Scene map editor tab (`Maps/meadowbrook_sample.scene.json`).
+    MapScene {
+        /// Canonical project-relative path.
+        rel_path: String,
+    },
+    /// `.pscript` behavior editor tab (`behaviors/guide.pscript`).
+    Script {
+        /// Canonical project-relative path.
+        rel_path: String,
+    },
+    /// Read-only or inspector preview tab for Sprite / Sound / Prefab / Library / Missing file.
+    AssetPreview {
+        /// Canonical project-relative path.
+        rel_path: String,
+        /// Asset category.
+        kind: ProjectItemKind,
+        /// True when the referenced asset is missing on disk.
+        is_missing: bool,
+    },
+}
+
+impl OpenTabKind {
+    /// Canonical project-relative path key (ensuring at most ONE tab per asset identity!).
+    pub fn canonical_path(&self) -> &str {
+        match self {
+            Self::MapScene { rel_path }
+            | Self::Script { rel_path }
+            | Self::AssetPreview { rel_path, .. } => rel_path,
+        }
+    }
+}
+
+/// State of the Studio `Files` tree, filter, keyboard cursor, persistent document tabs, and side-by-side split.
+#[derive(Debug, Clone)]
+pub struct ProjectExplorerState {
+    /// Project display title (`"Meadowbrook Starter"` or directory name).
+    pub project_name: String,
+    /// Optional project root directory on desktop (`None` until opened from/saved to disk).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub project_root: Option<PathBuf>,
+    /// Active left rail mode in `Simple` & `Compact` layouts.
+    pub rail_mode: LeftRailMode,
+    /// Known folders in display order (preserves standard folders + user-created subfolders).
+    pub folders: Vec<String>,
+    /// Expanded folder set while unfiltered.
+    pub expanded_folders: BTreeSet<String>,
+    /// Saved `(expanded_folders, selected_row_key)` captured right before typing a non-empty filter!
+    saved_pre_filter_state: Option<(BTreeSet<String>, Option<String>)>,
+    /// Live search filter (`Ctrl+Shift+F`).
+    pub filter_query: String,
+    /// One-shot focus request for the `Files` filter box (`Ctrl+Shift+F` / `Search` rail).
+    pub request_filter_focus: bool,
+    /// One-shot focus request for the `Files` tree keyboard navigation widget.
+    pub request_tree_focus: bool,
+    /// Currently highlighted row key in the `Files` tree (`"folder:Maps"` or `"file:..."`).
+    pub selected_row_key: Option<String>,
+    /// Registered/discovered project entries keyed by `rel_path`.
+    pub entries: BTreeMap<String, ProjectFileEntry>,
+    /// Ordered open document tabs (at most one per `canonical_path()`).
+    pub open_tabs: Vec<OpenTabKind>,
+    /// Index into `open_tabs` of the currently active tab.
+    pub active_tab: usize,
+    /// When `true` and a `.pscript` tab is open alongside the Map, renders Map + `.pscript` side by side!
+    pub split_script_beside_map: bool,
+    /// Pending dirty-tab close prompt (`Some(tab_index)` offers Save / Discard / Cancel).
+    pub pending_close_dirty_tab: Option<usize>,
+    /// Status banner shown when opening a missing asset or read-only library.
+    pub inspector_banner: Option<String>,
+}
+
+impl Default for ProjectExplorerState {
+    fn default() -> Self {
+        Self::new_with_sample()
+    }
+}
+
+impl ProjectExplorerState {
+    /// Creates the default starter project layout (`Maps`, `Scripts`, `Sprites`, `Sounds`, `Prefabs`, `Libraries`).
+    pub fn new_with_sample() -> Self {
+        let folders = vec![
+            "Maps".to_owned(),
+            "Scripts".to_owned(),
+            "Sprites".to_owned(),
+            "Sounds".to_owned(),
+            "Prefabs".to_owned(),
+            "Libraries".to_owned(),
+        ];
+        let expanded_folders: BTreeSet<String> = ["Maps", "Scripts", "Prefabs"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let mut entries = BTreeMap::new();
+        let starter_items = [
+            ProjectFileEntry {
+                rel_path: "scenes/meadowbrook_sample.scene.json".to_owned(),
+                parent_folder: "Maps".to_owned(),
+                display_name: "meadowbrook_sample.scene.json".to_owned(),
+                kind: ProjectItemKind::MapScene,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "behaviors/guide.pscript".to_owned(),
+                parent_folder: "Scripts".to_owned(),
+                display_name: "guide.pscript".to_owned(),
+                kind: ProjectItemKind::Script,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "sprites/rowan_guide.png".to_owned(),
+                parent_folder: "Sprites".to_owned(),
+                display_name: "rowan_guide.png".to_owned(),
+                kind: ProjectItemKind::Sprite,
+                placeable_prefab: Some("npc.ranger".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "sprites/villager.png".to_owned(),
+                parent_folder: "Sprites".to_owned(),
+                display_name: "villager.png".to_owned(),
+                kind: ProjectItemKind::Sprite,
+                placeable_prefab: Some("npc.villager".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "sprites/cottage.png".to_owned(),
+                parent_folder: "Sprites".to_owned(),
+                display_name: "cottage.png".to_owned(),
+                kind: ProjectItemKind::Sprite,
+                placeable_prefab: Some("prop.cottage".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "sounds/meadow_breeze.ogg".to_owned(),
+                parent_folder: "Sounds".to_owned(),
+                display_name: "meadow_breeze.ogg".to_owned(),
+                kind: ProjectItemKind::Sound,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "prefabs/guide_ranger.prefab.json".to_owned(),
+                parent_folder: "Prefabs".to_owned(),
+                display_name: "guide_ranger.prefab.json".to_owned(),
+                kind: ProjectItemKind::Prefab,
+                placeable_prefab: Some("npc.ranger".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "prefabs/town_villager.prefab.json".to_owned(),
+                parent_folder: "Prefabs".to_owned(),
+                display_name: "town_villager.prefab.json".to_owned(),
+                kind: ProjectItemKind::Prefab,
+                placeable_prefab: Some("npc.villager".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "prefabs/oak_tree.prefab.json".to_owned(),
+                parent_folder: "Prefabs".to_owned(),
+                display_name: "oak_tree.prefab.json".to_owned(),
+                kind: ProjectItemKind::Prefab,
+                placeable_prefab: Some("prop.oak_tree".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "libraries/village_dialogue".to_owned(),
+                parent_folder: "Libraries".to_owned(),
+                display_name: "village-behaviors".to_owned(),
+                kind: ProjectItemKind::EditableLibrary,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
+                rel_path: "libraries/patina_dialogue_kit".to_owned(),
+                parent_folder: "Libraries".to_owned(),
+                display_name: "dialogue-kit".to_owned(),
+                kind: ProjectItemKind::InstalledLibrary,
+                placeable_prefab: None,
+                library_version: Some("1.0.0".to_owned()),
+                is_missing: false,
+            },
+        ];
+        for item in starter_items {
+            entries.insert(item.rel_path.clone(), item);
+        }
+
+        let initial_map = "scenes/meadowbrook_sample.scene.json".to_owned();
+        Self {
+            project_name: "Meadowbrook".to_owned(),
+            #[cfg(not(target_arch = "wasm32"))]
+            project_root: None,
+            rail_mode: LeftRailMode::MapTools,
+            folders,
+            expanded_folders,
+            saved_pre_filter_state: None,
+            filter_query: String::new(),
+            request_filter_focus: false,
+            request_tree_focus: false,
+            selected_row_key: Some(format!("file:{initial_map}")),
+            entries,
+            open_tabs: vec![OpenTabKind::MapScene {
+                rel_path: initial_map,
+            }],
+            active_tab: 0,
+            split_script_beside_map: false,
+            pending_close_dirty_tab: None,
+            inspector_banner: None,
+        }
+    }
+
+    /// Updates the filter string (`Ctrl+Shift+F`). Saving pre-filter expansion & selection on transition
+    /// from empty -> non-empty, and restoring both when the filter is cleared (`studio-project-files.md` §1)!
+    pub fn set_filter(&mut self, new_query: String) {
+        let was_empty = self.filter_query.trim().is_empty();
+        let now_empty = new_query.trim().is_empty();
+
+        if was_empty && !now_empty {
+            self.saved_pre_filter_state =
+                Some((self.expanded_folders.clone(), self.selected_row_key.clone()));
+        } else if !was_empty
+            && now_empty
+            && let Some((saved_exp, saved_sel)) = self.saved_pre_filter_state.take()
+        {
+            self.expanded_folders = saved_exp;
+            if saved_sel.is_some() {
+                self.selected_row_key = saved_sel;
+            }
+        }
+        self.filter_query = new_query;
+    }
+
+    /// Ensures a `.pscript` asset is registered in `self.entries` (creating any user subfolder too!).
+    pub fn register_script_entry(&mut self, rel_path: &str, is_missing: bool) {
+        let normalized = rel_path.replace('\\', "/");
+        let basename = normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_owned();
+        let parent_dir = normalized
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("Scripts");
+        let folder = if parent_dir == "behaviors" || parent_dir == "Scripts" {
+            "Scripts".to_owned()
+        } else {
+            let custom = format!("Scripts/{parent_dir}");
+            if !self.folders.contains(&custom) {
+                self.folders.push(custom.clone());
+                self.expanded_folders.insert(custom.clone());
+            }
+            custom
+        };
+
+        self.entries.insert(
+            normalized.clone(),
+            ProjectFileEntry {
+                rel_path: normalized,
+                parent_folder: folder,
+                display_name: basename,
+                kind: ProjectItemKind::Script,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing,
+            },
+        );
+    }
+
+    /// Ensures a `*.scene.json` map asset is registered under `Maps` (replacing the starter placeholder if needed).
+    pub fn register_map_entry(&mut self, rel_path: &str) {
+        let normalized = rel_path.replace('\\', "/");
+        let basename = normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_owned();
+        self.entries.insert(
+            normalized.clone(),
+            ProjectFileEntry {
+                rel_path: normalized.clone(),
+                parent_folder: "Maps".to_owned(),
+                display_name: basename,
+                kind: ProjectItemKind::MapScene,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+        );
+        // Update primary MapScene tab if it was pointing at the default in-memory path.
+        if let Some(OpenTabKind::MapScene { rel_path: existing }) = self.open_tabs.first_mut() {
+            *existing = normalized;
+        }
+    }
+
+    /// Focuses an existing open tab for `rel_path` or appends a new tab, returning `(tab_index, OpenTabKind)`.
+    pub fn open_or_focus_tab(&mut self, tab: OpenTabKind) -> (usize, OpenTabKind) {
+        let target = tab.canonical_path().to_owned();
+        if let Some(idx) = self
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == target)
+        {
+            self.active_tab = idx;
+            return (idx, self.open_tabs[idx].clone());
+        }
+        self.open_tabs.push(tab.clone());
+        let idx = self.open_tabs.len() - 1;
+        self.active_tab = idx;
+        (idx, tab)
+    }
+
+    /// Computes disambiguated tab titles (`guide.pscript`, or `north/gate.pscript` vs `south/gate.pscript`
+    /// when two open tabs share the same basename!).
+    pub fn disambiguated_tab_titles(&self) -> Vec<String> {
+        let mut basename_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tab in &self.open_tabs {
+            let p = tab.canonical_path();
+            let base = p.rsplit('/').next().unwrap_or(p).to_owned();
+            *basename_counts.entry(base).or_insert(0) += 1;
+        }
+        self.open_tabs
+            .iter()
+            .map(|tab| {
+                let p = tab.canonical_path();
+                let base = p.rsplit('/').next().unwrap_or(p);
+                if basename_counts.get(base).copied().unwrap_or(0) > 1 {
+                    // Include immediate parent folder to disambiguate!
+                    let parts: Vec<&str> = p.split('/').collect();
+                    if parts.len() >= 2 {
+                        format!("{}/{base}", parts[parts.len() - 2])
+                    } else {
+                        p.to_owned()
+                    }
+                } else {
+                    base.to_owned()
+                }
+            })
+            .collect()
+    }
+
+    /// Builds the flattened visible tree rows honoring `filter_query`, `expanded_folders`,
+    /// live dirty state, and diagnostic counts.
+    pub fn build_visible_rows(
+        &self,
+        is_path_dirty: impl Fn(&str) -> bool,
+        diagnostics_for_path: impl Fn(&str) -> (usize, usize),
+    ) -> Vec<VisibleTreeRow> {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        let filtering = !q.is_empty();
+        let mut rows = Vec::new();
+
+        for folder in &self.folders {
+            let mut folder_children: Vec<&ProjectFileEntry> = self
+                .entries
+                .values()
+                .filter(|e| &e.parent_folder == folder)
+                .collect();
+            folder_children.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+
+            let matching_children: Vec<&ProjectFileEntry> = if filtering {
+                folder_children
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        e.display_name.to_ascii_lowercase().contains(&q)
+                            || e.rel_path.to_ascii_lowercase().contains(&q)
+                            || folder.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect()
+            } else {
+                folder_children.clone()
+            };
+
+            if filtering && matching_children.is_empty() {
+                continue;
+            }
+
+            let mut folder_unsaved = false;
+            let mut folder_errs = 0usize;
+            let mut folder_warns = 0usize;
+            let mut folder_missing = false;
+            for ch in &folder_children {
+                if is_path_dirty(&ch.rel_path) {
+                    folder_unsaved = true;
+                }
+                let (er, wa) = diagnostics_for_path(&ch.rel_path);
+                folder_errs += er;
+                folder_warns += wa;
+                if ch.is_missing {
+                    folder_missing = true;
+                }
+            }
+
+            let expanded = filtering || self.expanded_folders.contains(folder);
+            let folder_depth = folder.matches('/').count();
+            rows.push(VisibleTreeRow {
+                key: format!("folder:{folder}"),
+                depth: folder_depth,
+                folder_expanded: Some(expanded),
+                target_path: folder.clone(),
+                label: folder.rsplit('/').next().unwrap_or(folder).to_owned(),
+                kind: ProjectItemKind::Folder,
+                is_unsaved: folder_unsaved,
+                error_count: folder_errs,
+                warning_count: folder_warns,
+                is_missing: folder_missing,
+                placeable_prefab: None,
+                library_version: None,
+                child_count: matching_children.len(),
+            });
+
+            if expanded {
+                for ch in matching_children {
+                    let dirty = is_path_dirty(&ch.rel_path);
+                    let (er, wa) = diagnostics_for_path(&ch.rel_path);
+                    rows.push(VisibleTreeRow {
+                        key: format!("file:{}", ch.rel_path),
+                        depth: folder_depth + 1,
+                        folder_expanded: None,
+                        target_path: ch.rel_path.clone(),
+                        label: ch.display_name.clone(),
+                        kind: ch.kind,
+                        is_unsaved: dirty,
+                        error_count: er,
+                        warning_count: wa,
+                        is_missing: ch.is_missing,
+                        placeable_prefab: ch.placeable_prefab.clone(),
+                        library_version: ch.library_version.clone(),
+                        child_count: 0,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// Moves keyboard selection by `delta` (`-1` = Up, `+1` = Down) within `visible_rows`.
+    pub fn move_selection(&mut self, visible_rows: &[VisibleTreeRow], delta: isize) {
+        if visible_rows.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selected_row_key
+            .as_ref()
+            .and_then(|k| visible_rows.iter().position(|r| &r.key == k))
+            .unwrap_or(0);
+        let next_idx =
+            (cur_idx as isize + delta).clamp(0, visible_rows.len() as isize - 1) as usize;
+        self.selected_row_key = Some(visible_rows[next_idx].key.clone());
+    }
+
+    /// Jumps keyboard selection to the first (`Home`) or last (`End`) visible row.
+    pub fn jump_selection_endpoint(&mut self, visible_rows: &[VisibleTreeRow], to_end: bool) {
+        let row = if to_end {
+            visible_rows.last()
+        } else {
+            visible_rows.first()
+        };
+        if let Some(r) = row {
+            self.selected_row_key = Some(r.key.clone());
+        }
+    }
+
+    /// Expands (`expand = true` / `ArrowRight`) or collapses (`expand = false` / `ArrowLeft`) the selected folder
+    /// (or selects the parent folder when pressing `ArrowLeft` on a file row!).
+    pub fn set_selected_expanded(&mut self, visible_rows: &[VisibleTreeRow], expand: bool) {
+        let Some(sel_key) = self.selected_row_key.clone() else {
+            return;
+        };
+        let Some(row) = visible_rows.iter().find(|r| r.key == sel_key) else {
+            return;
+        };
+        if row.folder_expanded.is_some() {
+            if expand {
+                self.expanded_folders.insert(row.target_path.clone());
+            } else {
+                self.expanded_folders.remove(&row.target_path);
+            }
+        } else if !expand && let Some(entry) = self.entries.get(&row.target_path) {
+            self.selected_row_key = Some(format!("folder:{}", entry.parent_folder));
+        }
+    }
+
+    /// Scans a real project directory on disk, preserving user-created folders inside `Maps`, `Scripts`, etc.!
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn scan_project_directory(&mut self, root: &Path, active_scene_rel: &str) {
+        self.project_root = Some(root.to_path_buf());
+        if let Some(name) = root.file_name().and_then(|s| s.to_str())
+            && !name.is_empty()
+        {
+            self.project_name = name.to_owned();
+        }
+        // Reset Map/Script entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
+        self.entries
+            .retain(|_, e| !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script));
+
+        self.register_map_entry(active_scene_rel);
+
+        for sub in ["scenes", "Maps", "behaviors", "Scripts"] {
+            let sub_dir = root.join(sub);
+            if sub_dir.is_dir() {
+                self.scan_subdir_recursive(root, &sub_dir);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn scan_subdir_recursive(&mut self, root: &Path, dir: &Path) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|d| d.path())).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                self.scan_subdir_recursive(root, &path);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.ends_with(".scene.json") {
+                    self.register_map_entry(&rel_str);
+                } else if rel_str.ends_with(".pscript") {
+                    self.register_script_entry(&rel_str, false);
+                }
+            }
+        }
+    }
+}

@@ -390,6 +390,7 @@ pub fn draw_script_document_header(
                     .on_hover_text("Return to the Map viewport (preserves script draft & undo)")
                     .clicked()
                 {
+                    studio.activate_open_tab(0);
                     studio.scripts.surface = WorkspaceSurface::Map;
                 }
 
@@ -670,12 +671,13 @@ pub fn draw_script_document_header(
         });
 }
 
-/// Draws the secondary toolbar, left `Outline | Problems` sidebar, right `Help (F1)` manual,
+/// Draws the secondary toolbar, left `Outline | Problems` (or `Files`) sidebar, right `Help (F1)` manual,
 /// and central `Cards | Text` editor when `studio.scripts.surface == WorkspaceSurface::Script`.
 pub fn draw_script_workspace(
     root_ui: &mut Ui,
     ctx: &egui::Context,
     studio: &mut StudioState,
+    ui_state: &StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
     compact_width: bool,
 ) {
@@ -684,14 +686,45 @@ pub fn draw_script_workspace(
 
     draw_script_secondary_toolbar(root_ui, studio, compact_width);
 
-    if !studio.focus_map_view {
-        draw_script_left_sidebar(root_ui, studio, atlas_tex_id, compact_width);
-        if studio.scripts.help_open && !compact_width {
-            draw_offline_help_panel(root_ui, studio, atlas_tex_id);
-        }
+    let help_visible = studio.scripts.help_visible(compact_width);
+    if !studio.focus_map_view && !(compact_width && help_visible) {
+        draw_script_left_sidebar(root_ui, ctx, studio, ui_state, atlas_tex_id, compact_width);
+    }
+    if help_visible && !studio.focus_map_view {
+        draw_offline_help_panel(root_ui, studio, atlas_tex_id);
     }
 
     draw_script_central_canvas(root_ui, ctx, studio);
+}
+
+fn help_return_focus_id() -> Id {
+    Id::unique("patina_script_help_return_focus")
+}
+
+fn remember_editor_focus(response: &egui::Response) {
+    if response.has_focus() {
+        response
+            .ctx
+            .data_mut(|d| d.insert_temp(help_return_focus_id(), Some(response.id)));
+    }
+}
+
+fn close_help(ctx: &egui::Context, studio: &mut StudioState) {
+    studio.scripts.set_help_open(false);
+    if let Some(id) = ctx
+        .data_mut(|d| d.remove_temp::<Option<Id>>(help_return_focus_id()))
+        .flatten()
+    {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
+pub(crate) fn toggle_help(ctx: &egui::Context, studio: &mut StudioState, compact_width: bool) {
+    if studio.scripts.help_visible(compact_width) {
+        close_help(ctx, studio);
+    } else {
+        studio.scripts.set_help_open(true);
+    }
 }
 
 fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
@@ -701,7 +734,7 @@ fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
     let (f8, ctrl_f, ctrl_dot) = ctx.input(|i| {
         (
             i.key_pressed(Key::F8),
-            i.modifiers.command && i.key_pressed(Key::F),
+            i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::F),
             i.modifiers.command && i.key_pressed(Key::Period),
         )
     });
@@ -719,6 +752,9 @@ fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
         let sp = doc.compile.diagnostics[next].span;
         studio.scripts.selected_diagnostic = Some(next);
         studio.scripts.selected_span = Some(sp);
+        if studio.scripts.view_mode == ScriptViewMode::Text {
+            studio.scripts.reveal_span_in_text = Some(sp);
+        }
     }
     if ctrl_dot {
         studio.apply_selected_script_quick_fix();
@@ -749,7 +785,9 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                     (ScriptLeftTab::Outline, "Outline".to_owned()),
                     (ScriptLeftTab::Problems, format!("Problems  {total_probs}")),
                 ] {
-                    let active = studio.scripts.left_tab == ltab;
+                    let active = studio.files.rail_mode
+                        == crate::project_files::LeftRailMode::MapTools
+                        && studio.scripts.left_tab == ltab;
                     let btn = egui::Button::new(RichText::new(&title).strong().size(12.5).color(
                         if active {
                             p.accent_text
@@ -771,6 +809,7 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                     let r = ui.add(btn);
                     r.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, &title));
                     if r.clicked() {
+                        studio.files.rail_mode = crate::project_files::LeftRailMode::MapTools;
                         studio.scripts.left_tab = ltab;
                     }
                 }
@@ -874,20 +913,20 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let help_btn =
                         egui::Button::new(RichText::new("Help  F1").strong().size(12.5).color(
-                            if studio.scripts.help_open {
+                            if studio.scripts.help_visible(compact_width) {
                                 p.accent_text
                             } else {
                                 p.text_primary
                             },
                         ))
-                        .fill(if studio.scripts.help_open {
+                        .fill(if studio.scripts.help_visible(compact_width) {
                             p.bg_selected
                         } else {
                             p.bg_raised
                         })
                         .stroke(Stroke::new(
                             1.0,
-                            if studio.scripts.help_open {
+                            if studio.scripts.help_visible(compact_width) {
                                 p.accent
                             } else {
                                 p.border_default
@@ -899,12 +938,12 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                         WidgetInfo::selected(
                             Role::Button,
                             true,
-                            studio.scripts.help_open,
+                            studio.scripts.help_visible(compact_width),
                             "Toggle offline Patina Script Help manual (F1)",
                         )
                     });
                     if h_resp.clicked() {
-                        studio.scripts.help_open = !studio.scripts.help_open;
+                        toggle_help(ui.ctx(), studio, compact_width);
                     }
 
                     ui.add_space(6.0);
@@ -937,7 +976,9 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
 
 fn draw_script_left_sidebar(
     root_ui: &mut Ui,
+    ctx: &egui::Context,
     studio: &mut StudioState,
+    ui_state: &StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
     compact_width: bool,
 ) {
@@ -948,17 +989,21 @@ fn draw_script_left_sidebar(
         .stroke(Stroke::new(1.0, p.border_subtle));
 
     Panel::left("patina_script_left_sidebar")
-        .default_size(if compact_width { 215.0 } else { 255.0 })
+        .default_size(if compact_width { 225.0 } else { 268.0 })
         .min_size(195.0)
-        .max_size(340.0)
+        .max_size(360.0)
         .frame(side_frame)
         .show(root_ui, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match studio.scripts.left_tab {
-                    ScriptLeftTab::Outline => draw_script_outline_tab(ui, studio, atlas_tex_id),
-                    ScriptLeftTab::Problems => draw_script_problems_tab(ui, studio),
-                });
+            if studio.files.rail_mode == crate::project_files::LeftRailMode::Files {
+                crate::files_ui::draw_files_panel_contents(ui, ctx, studio, ui_state);
+            } else {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match studio.scripts.left_tab {
+                        ScriptLeftTab::Outline => draw_script_outline_tab(ui, studio, atlas_tex_id),
+                        ScriptLeftTab::Problems => draw_script_problems_tab(ui, studio),
+                    });
+            }
         });
 }
 
@@ -1293,8 +1338,7 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
                     );
                     if resp.clicked() {
                         studio.scripts.selected_diagnostic = Some(idx);
-                        studio.scripts.selected_span = Some(span);
-                        studio.scripts.view_mode = ScriptViewMode::Text;
+                        studio.scripts.reveal_span_in_text_editor(span);
                     }
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1398,7 +1442,7 @@ fn draw_offline_help_panel(
                         WidgetInfo::labeled(Role::Button, true, "Close offline Help panel")
                     });
                     if close_btn.clicked() {
-                        studio.scripts.help_open = false;
+                        close_help(ui.ctx(), studio);
                     }
                 });
             });
@@ -1887,8 +1931,7 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                                 studio.apply_selected_script_quick_fix();
                             }
                             if ui.button("Jump to source in Text").clicked() {
-                                studio.scripts.selected_span = Some(d0.span);
-                                studio.scripts.view_mode = ScriptViewMode::Text;
+                                studio.scripts.reveal_span_in_text_editor(d0.span);
                             }
                         });
                     });
@@ -1940,8 +1983,7 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                         );
                     }
                     PendingCardMutation::JumpToText { span } => {
-                        studio.scripts.selected_span = Some(span);
-                        studio.scripts.view_mode = ScriptViewMode::Text;
+                        studio.scripts.reveal_span_in_text_editor(span);
                     }
                 }
             }
@@ -2083,6 +2125,7 @@ fn draw_single_script_card(
                                 .font(FontId::new(font_px, FontFamily::Proportional))
                                 .desired_width(f32::INFINITY),
                         );
+                        remember_editor_focus(&resp);
                         resp.widget_info(|| {
                             WidgetInfo::labeled(Role::TextInput, true, "Dialogue line text")
                         });
@@ -2147,6 +2190,16 @@ fn draw_single_script_card(
                                     .size(font_px - 1.5)
                                     .color(p.copper),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let edit_btn = ui.small_button("Edit in Text");
+                                edit_btn.widget_info(|| {
+                                    WidgetInfo::labeled(Role::Button, true, "Edit in Text")
+                                });
+                                if edit_btn.clicked() {
+                                    *mutation =
+                                        Some(PendingCardMutation::JumpToText { span: card.span });
+                                }
+                            });
                         }
                     });
                 });
@@ -2204,16 +2257,23 @@ fn draw_single_script_card(
                 .stroke(card_stroke)
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("Action · {target}({args_summary})"))
                                 .monospace()
                                 .size(font_px - 1.5)
                                 .color(p.text_primary),
                         );
-                        if ui.small_button("Open in Text").clicked() {
-                            *mutation = Some(PendingCardMutation::JumpToText { span: card.span });
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let edit_btn = ui.small_button("Edit in Text");
+                            edit_btn.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
+                            });
+                            if edit_btn.clicked() {
+                                *mutation =
+                                    Some(PendingCardMutation::JumpToText { span: card.span });
+                            }
+                        });
                     });
                 });
         }
@@ -2227,14 +2287,26 @@ fn draw_single_script_card(
                 .stroke(card_stroke)
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Timer · after {delay_summary} ticks emit {trigger}"
-                        ))
-                        .monospace()
-                        .size(font_px - 1.5)
-                        .color(p.copper),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Timer · after {delay_summary} ticks emit {trigger}"
+                            ))
+                            .monospace()
+                            .size(font_px - 1.5)
+                            .color(p.copper),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let edit_btn = ui.small_button("Edit in Text");
+                            edit_btn.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
+                            });
+                            if edit_btn.clicked() {
+                                *mutation =
+                                    Some(PendingCardMutation::JumpToText { span: card.span });
+                            }
+                        });
+                    });
                 });
         }
         ScriptCardKind::SourceBacked { summary } => {
@@ -2252,7 +2324,11 @@ fn draw_single_script_card(
                                 .color(p.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Edit in Text").clicked() {
+                            let edit_btn = ui.small_button("Edit in Text");
+                            edit_btn.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
+                            });
+                            if edit_btn.clicked() {
                                 *mutation =
                                     Some(PendingCardMutation::JumpToText { span: card.span });
                             }
@@ -2329,25 +2405,51 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
                         ui.separator();
 
                         let mut edit_buf = doc_snap.source.clone();
-                        let code_resp = ui.add(
-                            TextEdit::multiline(&mut edit_buf)
-                                .id(Id::unique("patina_pscript_text_editor"))
-                                .font(FontId::new(font_px, FontFamily::Monospace))
-                                .code_editor()
-                                .margin(Margin::ZERO)
-                                .frame(Frame::NONE)
-                                .desired_rows(18)
-                                .desired_width(f32::INFINITY)
-                                .lock_focus(true),
-                        );
-                        code_resp.widget_info(|| {
+                        let pending_reveal = studio.scripts.reveal_span_in_text.take();
+                        let mut te_out = TextEdit::multiline(&mut edit_buf)
+                            .id(Id::unique("patina_pscript_text_editor"))
+                            .font(FontId::new(font_px, FontFamily::Monospace))
+                            .code_editor()
+                            .margin(Margin::ZERO)
+                            .frame(Frame::NONE)
+                            .desired_rows(18)
+                            .desired_width(f32::INFINITY)
+                            .lock_focus(true)
+                            .show(ui);
+
+                        if let Some(span) = pending_reveal {
+                            let lo = byte_to_char_index(&edit_buf, span.start);
+                            let hi = byte_to_char_index(&edit_buf, span.end.max(span.start));
+                            let range = egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(lo),
+                                egui::text::CCursor::new(hi),
+                            );
+                            te_out.state.cursor.set_char_range(Some(range));
+                            te_out.state.store(ui.ctx(), te_out.response.id);
+                            te_out.response.request_focus();
+                            let start_rect = te_out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(lo))
+                                .translate(te_out.galley_pos.to_vec2());
+                            let end_rect = te_out
+                                .galley
+                                .pos_from_cursor(egui::text::CCursor::new(hi))
+                                .translate(te_out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(
+                                start_rect.union(end_rect).expand2(vec2(0.0, 28.0)),
+                                Some(Align::Center),
+                            );
+                        }
+
+                        remember_editor_focus(&te_out.response);
+                        te_out.response.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::MultilineTextInput,
                                 true,
                                 format!("Patina Script source editor for {}", doc_snap.asset_path),
                             )
                         });
-                        if code_resp.changed() {
+                        if te_out.response.changed() {
                             studio.update_active_script_source(edit_buf);
                         }
                     });
@@ -2451,4 +2553,13 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
             .color(p.text_tertiary),
         );
     });
+}
+
+/// Converts a UTF-8 byte offset inside `s` to a `char` index for `egui::text::CCursor`.
+pub(crate) fn byte_to_char_index(s: &str, byte_idx: usize) -> usize {
+    let mut valid = byte_idx.min(s.len());
+    while valid > 0 && !s.is_char_boundary(valid) {
+        valid -= 1;
+    }
+    s[..valid].chars().count()
 }

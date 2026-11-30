@@ -493,6 +493,8 @@ pub struct ScriptWorkspaceState {
     pub manual_entries: Vec<ManualEntry>,
     /// Whether the right-hand offline `Help (F1)` drawer is open in the Script Workspace.
     pub help_open: bool,
+    /// Compact layouts keep the outline visible until the author explicitly opens Help.
+    pub(crate) compact_help_open: bool,
     /// Search query in the offline `Help (F1)` manual.
     pub help_query: String,
     /// Currently displayed `ManualEntry::symbol` (`"say"`, `"on interact"`, etc.).
@@ -503,6 +505,8 @@ pub struct ScriptWorkspaceState {
     pub pending_copy_snippet: Option<(String, String)>,
     /// Synchronized span selection across `Cards`, `Text`, `Outline`, and `Problems`.
     pub selected_span: Option<Span>,
+    /// One-shot request to select & scroll `Span` into view inside the `TextEdit::multiline` editor (`#314`).
+    pub reveal_span_in_text: Option<Span>,
     /// Index of the focused diagnostic in the active `ScriptDocument`.
     pub selected_diagnostic: Option<usize>,
     /// Red banner displayed when cold `Play (F5)` is blocked by a compile error.
@@ -550,11 +554,13 @@ impl ScriptWorkspaceState {
             behavior_registry,
             manual_entries,
             help_open: true,
+            compact_help_open: false,
             help_query: String::new(),
             selected_manual_symbol: "say".to_owned(),
             example_preview: None,
             pending_copy_snippet: None,
             selected_span: None,
+            reveal_span_in_text: None,
             selected_diagnostic: None,
             blocked_play_banner: None,
             find_open: false,
@@ -659,9 +665,31 @@ impl ScriptWorkspaceState {
         self.surface = WorkspaceSurface::Script;
     }
 
+    /// Returns whether the offline `Help (F1)` manual should be shown (`compact` layouts default closed).
+    pub fn help_visible(&self, compact: bool) -> bool {
+        if compact {
+            self.compact_help_open
+        } else {
+            self.help_open
+        }
+    }
+
+    /// Sets both wide and compact `Help (F1)` visibility flags.
+    pub fn set_help_open(&mut self, open: bool) {
+        self.help_open = open;
+        self.compact_help_open = open;
+    }
+
+    /// Switches to `ScriptViewMode::Text` and queues selecting + scrolling to `span` (`#314`).
+    pub fn reveal_span_in_text_editor(&mut self, span: Span) {
+        self.selected_span = Some(span);
+        self.reveal_span_in_text = Some(span);
+        self.view_mode = ScriptViewMode::Text;
+    }
+
     /// Opens the offline `F1` Help panel focused on `symbol` (falling back to `"say"` if unknown).
     pub fn open_help_for_symbol(&mut self, symbol: &str) {
-        self.help_open = true;
+        self.set_help_open(true);
         let normalized = symbol.trim();
         if let Some(found) = self
             .manual_entries
@@ -730,13 +758,18 @@ impl ScriptWorkspaceState {
         }
     }
 
-    /// Writes all `.pscript` drafts (including incomplete work with errors!) to disk under `project_root_for_scene(scene_path)`.
+    /// Writes all dirty or scene-referenced `.pscript` drafts (including incomplete work with errors!)
+    /// to disk under `project_root_for_scene(scene_path)`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn save_all_drafts_near(&mut self, scene_path: &Path) -> Result<(), String> {
+    pub fn save_all_drafts_near(
+        &mut self,
+        scene_path: &Path,
+        referenced_assets: &[String],
+    ) -> Result<(), String> {
         let root = Self::project_root_for_scene(scene_path);
         for (rel_path, doc) in &mut self.documents {
-            // Only write dirty scripts or scripts explicitly referenced/created on disk.
-            if !doc.is_dirty() && !root.join(rel_path).exists() {
+            let is_referenced = referenced_assets.iter().any(|r| r == rel_path);
+            if !doc.is_dirty() && !is_referenced && !root.join(rel_path).exists() {
                 continue;
             }
             let full = root.join(rel_path);

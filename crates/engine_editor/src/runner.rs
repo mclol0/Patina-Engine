@@ -25,6 +25,8 @@ use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRen
 pub struct StudioLaunchOptions {
     /// Optional `*.scene.json` file to open on startup.
     pub initial_scene: Option<PathBuf>,
+    /// Optional project root directory to bootstrap/open on startup (`--project <dir>`).
+    pub initial_project: Option<PathBuf>,
     /// Show the Welcome / Start Screen modal on startup.
     pub show_start_screen: bool,
     /// Start in Simple 3-tab mode (default) or opt into Advanced Dock mode (`--advanced`).
@@ -47,8 +49,14 @@ pub struct StudioLaunchOptions {
     pub start_script_text_demo: bool,
     /// Open the Patina Script Broken-Play diagnostic + QuickFix showcase (`--script-broken-play`).
     pub start_script_broken_play_demo: bool,
+    /// Open the Studio `Files` + persistent tabs showcase (`--files-demo`).
+    pub start_files_demo: bool,
+    /// Open the Studio `Files` + side-by-side `Map + Script` showcase (`--files-split-demo`).
+    pub start_files_split_demo: bool,
     /// Run live keyboard navigation + paint + place sequence across early frames (`--keyboard-accept`).
     pub run_keyboard_acceptance: bool,
+    /// Run live cold-start `Files` tree keyboard navigation + `.pscript` edit + Map tab switch + save & reopen (`--files-keyboard-accept`).
+    pub run_files_keyboard_acceptance: bool,
     /// Optional PNG path to capture the rendered native desktop window frame into.
     pub screenshot_path: Option<PathBuf>,
     /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
@@ -60,9 +68,21 @@ pub struct StudioLaunchOptions {
 /// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
 pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     let mut studio = StudioState::new_with_sample();
+    if let Some(ref proj_dir) = options.initial_project {
+        studio
+            .bootstrap_and_open_sample_project(proj_dir)
+            .map_err(|e| {
+                format!(
+                    "Failed to open requested project {}: {e}",
+                    proj_dir.display()
+                )
+            })?;
+    }
     if let Some(ref path) = options.initial_scene
         && let Err(error) = studio.open_scene_from(path)
-        && (options.run_keyboard_acceptance || options.screenshot_path.is_some())
+        && (options.run_keyboard_acceptance
+            || options.run_files_keyboard_acceptance
+            || options.screenshot_path.is_some())
     {
         return Err(format!(
             "Failed to open requested scene {}: {error}",
@@ -78,6 +98,10 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Text);
     } else if options.start_script_broken_play_demo {
         studio.apply_script_broken_play_showcase();
+    } else if options.start_files_demo {
+        studio.apply_files_showcase(false);
+    } else if options.start_files_split_demo {
+        studio.apply_files_showcase(true);
     }
     if options.start_advanced_mode {
         studio.ui_mode = UiMode::Advanced;
@@ -116,6 +140,30 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         None
     };
 
+    let files_keyboard_case = if options.run_files_keyboard_acceptance {
+        let owns_temp = options.initial_project.is_none();
+        let proj_dir = options.initial_project.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("patina_files_kbd_accept_{}", std::process::id()))
+        });
+        if owns_temp {
+            let _ = std::fs::remove_dir_all(&proj_dir);
+        }
+        studio
+            .bootstrap_and_open_sample_project(&proj_dir)
+            .map_err(|e| format!("Failed to bootstrap sample project: {e}"))?;
+        studio.selected_tile_id = 3;
+        studio
+            .paint_tile_at(IVec2::new(-2, 1), None)
+            .map_err(|e| format!("Initial map paint failed: {e}"))?;
+        studio.cursor_tile = IVec2::new(-2, 1);
+        Some(FilesKeyboardCase {
+            project_dir: proj_dir,
+            owns_temp,
+        })
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event()
         .build()
         .map_err(|e| format!("EventLoop init failed: {e}"))?;
@@ -124,6 +172,8 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
 
     let mut app = PatinaStudioDesktopApp {
         keyboard_baseline,
+        files_keyboard_case,
+        last_accesskit_tree: None,
         keyboard_input_step: 0,
         exit_error: None,
         studio,
@@ -142,10 +192,15 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     if let Some(error) = app.exit_error {
         return Err(error);
     }
-    if app.keyboard_baseline.is_some() {
+    if app.keyboard_baseline.is_some() || app.files_keyboard_case.is_some() {
         return Err("Window closed before keyboard acceptance finished".to_owned());
     }
     Ok(())
+}
+
+struct FilesKeyboardCase {
+    project_dir: PathBuf,
+    owns_temp: bool,
 }
 
 struct DesktopGpuState {
@@ -158,12 +213,15 @@ struct DesktopGpuState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     atlas_egui_tex: egui::TextureHandle,
+    icon_egui_tex: egui::TextureHandle,
     viewport_target: ViewportRenderTarget,
     viewport_renderer: WgpuViewportRenderer,
 }
 
 struct PatinaStudioDesktopApp {
     keyboard_baseline: Option<SceneDocument>,
+    files_keyboard_case: Option<FilesKeyboardCase>,
+    last_accesskit_tree: Option<egui::accesskit::TreeUpdate>,
     keyboard_input_step: u32,
     exit_error: Option<String>,
     studio: StudioState,
@@ -283,8 +341,16 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                     );
                     // egui consumes this input even when the surface must retry presentation.
                     self.keyboard_input_step = self.keyboard_input_step.saturating_add(1);
+                } else if self.files_keyboard_case.is_some() {
+                    inject_files_keyboard_acceptance_frame(
+                        self.keyboard_input_step,
+                        &mut raw_input,
+                        self.last_accesskit_tree.as_ref(),
+                    );
+                    self.keyboard_input_step = self.keyboard_input_step.saturating_add(1);
                 }
 
+                self.ui_state.icon_tex_id = Some(gpu.icon_egui_tex.id());
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
                 let atlas_tex_id = gpu.atlas_egui_tex.id();
                 let mut full_output = gpu.egui_ctx.run_ui(raw_input, |root_ui| {
@@ -297,6 +363,9 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                         dt,
                     );
                 });
+                if let Some(ref tree) = full_output.platform_output.accesskit_update {
+                    self.last_accesskit_tree = Some(tree.clone());
+                }
 
                 // Always drain `textures_delta.set` immediately so epaint's Drop assertion is satisfied on every exit path!
                 for (id, deltas) in full_output.textures_delta.set.drain() {
@@ -420,8 +489,32 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                     }
                 }
 
+                if self.rendered_frames >= FILES_KEYBOARD_CHECK_FRAME
+                    && let Some(case) = self.files_keyboard_case.take()
+                {
+                    let res = verify_files_keyboard_acceptance(&case, &self.studio);
+                    if case.owns_temp {
+                        let _ = std::fs::remove_dir_all(&case.project_dir);
+                    }
+                    if let Err(error) = res {
+                        full_output.textures_delta.clear();
+                        self.exit_error = Some(error);
+                        event_loop.exit();
+                        return;
+                    }
+                    if self.options.screenshot_path.is_none()
+                        && !self.options.keep_open_after_screenshot
+                    {
+                        full_output.textures_delta.clear();
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
                 // 7. Optional full-window PNG capture once layout, fit-to-map & optional keyboard sequence settle!
-                let capture_frame = if self.options.run_keyboard_acceptance {
+                let capture_frame = if self.options.run_files_keyboard_acceptance {
+                    FILES_KEYBOARD_CHECK_FRAME
+                } else if self.options.run_keyboard_acceptance {
                     KEYBOARD_CHECK_FRAME
                 } else {
                     6
@@ -513,7 +606,7 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                 }
 
                 self.rendered_frames = self.rendered_frames.saturating_add(1);
-                if self.rendered_frames < 16 || self.studio.pie.is_some() {
+                if self.rendered_frames < 22 || self.studio.pie.is_some() {
                     gpu.window.request_redraw();
                 }
             }
@@ -525,7 +618,7 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gpu) = &self.gpu
-            && (self.rendered_frames < 16 || self.studio.pie.is_some())
+            && (self.rendered_frames < 22 || self.studio.pie.is_some())
         {
             gpu.window.request_redraw();
         }
@@ -533,20 +626,154 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
 }
 
 fn push_key(raw_input: &mut egui::RawInput, key: egui::Key) {
+    push_key_mods(raw_input, key, egui::Modifiers::NONE);
+}
+
+fn push_key_mods(raw_input: &mut egui::RawInput, key: egui::Key, modifiers: egui::Modifiers) {
+    raw_input
+        .events
+        .push(egui::Event::ModifiersChanged(modifiers));
     raw_input.events.push(egui::Event::Key {
         key,
         physical_key: Some(key),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers::NONE,
+        modifiers,
     });
     raw_input.events.push(egui::Event::Key {
         key,
         physical_key: Some(key),
         pressed: false,
         repeat: false,
-        modifiers: egui::Modifiers::NONE,
+        modifiers,
     });
+}
+
+const FILES_KEYBOARD_CHECK_FRAME: u32 = 20;
+
+fn inject_files_keyboard_acceptance_frame(
+    frame: u32,
+    raw_input: &mut egui::RawInput,
+    last_tree: Option<&egui::accesskit::TreeUpdate>,
+) {
+    use egui::{Key, Modifiers};
+    let cmd = Modifiers {
+        command: true,
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    let cmd_shift = Modifiers {
+        command: true,
+        ctrl: true,
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    // Note: `egui 0.37` `Memory::set_focus_lock_filter` requires `had_focus_last_frame(id)` (`memory/mod.rs:909`),
+    // so leave 1 settle frame (`frame 2` & `frame 11`) right after `Ctrl+Shift+E` focuses the tree!
+    match frame {
+        1 | 10 => push_key_mods(raw_input, Key::E, cmd_shift),
+        2 | 11 | 18 => raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(Modifiers::NONE)),
+        3 | 4 => push_key(raw_input, Key::ArrowDown),
+        5 | 12 | 15 => push_key(raw_input, Key::Enter),
+        7 => {
+            if let Some(tree) = last_tree
+                && let Some((node_id, _)) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("Dialogue line text"))
+            {
+                raw_input.events.push(egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Focus,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: *node_id,
+                        data: None,
+                    },
+                ));
+            }
+        }
+        8 => push_key_mods(raw_input, Key::A, cmd),
+        9 => {
+            raw_input
+                .events
+                .push(egui::Event::ModifiersChanged(Modifiers::NONE));
+            raw_input.events.push(egui::Event::Paste(
+                "Safe paths from Files keyboard gate!".into(),
+            ));
+        }
+        13 | 14 => push_key(raw_input, Key::ArrowUp),
+        17 => push_key_mods(raw_input, Key::S, cmd),
+        _ => {}
+    }
+}
+
+fn verify_files_keyboard_acceptance(
+    case: &FilesKeyboardCase,
+    studio: &StudioState,
+) -> Result<(), String> {
+    if studio.scripts.surface != crate::script_workspace::WorkspaceSurface::Map {
+        return Err(format!(
+            "Files keyboard acceptance failed: expected Map surface active, got {:?} (sel={:?}, tabs={:?}, rail={:?})",
+            studio.scripts.surface,
+            studio.files.selected_row_key,
+            studio.files.open_tabs,
+            studio.files.rail_mode
+        ));
+    }
+    if studio.files.open_tabs.len() != 2 {
+        let rows: Vec<String> = studio
+            .build_project_tree_rows()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        return Err(format!(
+            "Files keyboard acceptance failed: expected 2 deduplicated tabs (Map + guide.pscript), got {} (sel={:?}, tabs={:?}, rows={rows:?})",
+            studio.files.open_tabs.len(),
+            studio.files.selected_row_key,
+            studio.files.open_tabs
+        ));
+    }
+    if studio.cursor_tile != IVec2::new(-2, 1) || studio.undo.undo_len() != 1 {
+        return Err(format!(
+            "Files keyboard acceptance failed: Map cursor/undo not preserved (cursor={:?}, undo={})",
+            studio.cursor_tile,
+            studio.undo.undo_len()
+        ));
+    }
+    if studio.has_any_unsaved_changes() {
+        return Err(
+            "Files keyboard acceptance failed: expected Ctrl+S to save all dirty files".into(),
+        );
+    }
+
+    let mut reopened = StudioState::new_with_sample();
+    reopened
+        .open_project_directory(&case.project_dir)
+        .map_err(|e| format!("Reopen project failed: {e}"))?;
+    let reopened_src = reopened
+        .scripts
+        .documents
+        .get("behaviors/guide.pscript")
+        .map(|d| d.source.as_str())
+        .unwrap_or("");
+    if !reopened_src.contains("Safe paths from Files keyboard gate!") {
+        return Err(format!(
+            "Files keyboard acceptance failed: reopened guide.pscript missing persisted greeting:\n{reopened_src}"
+        ));
+    }
+    let ground = reopened
+        .doc
+        .layer("Ground")
+        .ok_or("Reopened scene missing Ground layer")?;
+    if ground.get_tile(IVec2::new(-2, 1)) != 3 {
+        return Err(
+            "Files keyboard acceptance failed: reopened scene missing persisted tile edit".into(),
+        );
+    }
+    Ok(())
 }
 
 const KEYBOARD_PAINT_START: IVec2 = IVec2::new(-3, 1);
@@ -680,6 +907,7 @@ async fn init_desktop_gpu(
 
     let egui_ctx = egui::Context::default();
     egui_ctx.enable_accesskit();
+    crate::theme::install_studio_fonts(&egui_ctx);
     {
         let repaint_win = Arc::clone(&window);
         egui_ctx.set_request_repaint_callback(move |_| {
@@ -712,6 +940,11 @@ async fn init_desktop_gpu(
         atlas.to_egui_color_image(),
         egui::TextureOptions::NEAREST,
     );
+    let icon_egui_tex = egui_ctx.load_texture(
+        "patina_studio_icon_atlas",
+        crate::theme::load_icon_atlas_image(),
+        egui::TextureOptions::LINEAR,
+    );
 
     let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
     let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
@@ -726,6 +959,7 @@ async fn init_desktop_gpu(
         egui_state,
         egui_renderer,
         atlas_egui_tex,
+        icon_egui_tex,
         viewport_target,
         viewport_renderer,
     }

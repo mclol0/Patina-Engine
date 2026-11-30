@@ -4,9 +4,12 @@
 //! and `PATINA_LIGHT` (warm studio stone & verdigris), tuned for WCAG `>= 4.5:1` text contrast,
 //! `>= 3:1` control borders, `15 px` body typography, and `2 px` high-visibility focus rings.
 
+use std::sync::Arc;
+
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Theme,
-    Visuals, style::HandleShape, vec2,
+    Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2,
+    Rect, RichText, Sense, Shadow, Stroke, Style, TextStyle, Theme, Ui, Visuals,
+    style::HandleShape, vec2,
 };
 
 use crate::state::StudioTheme;
@@ -314,5 +317,218 @@ pub fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response, theme: StudioT
             Stroke::new(2.0, palette_for(theme).focus),
             egui::StrokeKind::Outside,
         );
+    }
+}
+
+// ---------------- OFL Fonts (`Inter` + `JetBrains Mono`) & Icon Atlas v2 (`T-25`) ----------------
+
+const INTER_REGULAR_TTF: &[u8] =
+    include_bytes!("../../../docs/studio-design/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] =
+    include_bytes!("../../../docs/studio-design/fonts/Inter-SemiBold.ttf");
+const JETBRAINS_MONO_TTF: &[u8] =
+    include_bytes!("../../../docs/studio-design/fonts/JetBrainsMono-Regular.ttf");
+const ICON_ATLAS_2X_PNG: &[u8] =
+    include_bytes!("../../../docs/studio-design/icons/atlas/icons@2x.png");
+
+/// Named `egui::FontFamily` key for `Inter-SemiBold` (`600` weight titles & section headers).
+pub const INTER_SEMIBOLD_FAMILY: &str = "InterSemiBold";
+
+/// Installs OFL `Inter` (Regular + SemiBold) and `JetBrains Mono` into `ctx` while retaining
+/// `egui`'s built-in symbol fallbacks.
+pub fn install_studio_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Inter-Regular".to_owned(),
+        Arc::new(FontData::from_static(INTER_REGULAR_TTF)),
+    );
+    fonts.font_data.insert(
+        "Inter-SemiBold".to_owned(),
+        Arc::new(FontData::from_static(INTER_SEMIBOLD_TTF)),
+    );
+    fonts.font_data.insert(
+        "JetBrainsMono-Regular".to_owned(),
+        Arc::new(FontData::from_static(JETBRAINS_MONO_TTF)),
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, "Inter-Regular".to_owned());
+    }
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.insert(0, "JetBrainsMono-Regular".to_owned());
+    }
+
+    let mut semibold_chain = vec!["Inter-SemiBold".to_owned(), "Inter-Regular".to_owned()];
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        for f in prop {
+            if !semibold_chain.contains(f) {
+                semibold_chain.push(f.clone());
+            }
+        }
+    }
+    fonts.families.insert(
+        FontFamily::Name(INTER_SEMIBOLD_FAMILY.into()),
+        semibold_chain,
+    );
+
+    ctx.set_fonts(fonts);
+}
+
+/// Formats `text` using `Inter-SemiBold` (`600` weight) at `size` px (`design-system.md` type scale).
+pub fn semibold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(FontId::new(
+        size,
+        FontFamily::Name(INTER_SEMIBOLD_FAMILY.into()),
+    ))
+}
+
+/// Append-only icon indices matching `docs/studio-design/icons/atlas/icons.json` (v2, 16 cols, 48 px pitch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StudioIcon {
+    Select = 0,
+    Move = 1,
+    Brush = 2,
+    Eraser = 3,
+    Fill = 4,
+    Layers = 5,
+    Tiles = 6,
+    Place = 7,
+    Inspector = 8,
+    Play = 9,
+    Stop = 10,
+    Pause = 11,
+    Undo = 12,
+    Redo = 13,
+    Save = 14,
+    Problems = 15,
+    Search = 16,
+    Settings = 17,
+    Folder = 18,
+    File = 19,
+    Image = 20,
+    Sound = 21,
+    Script = 22,
+    Prefab = 23,
+    Grid = 24,
+    Eye = 25,
+    EyeOff = 26,
+    Lock = 27,
+    Plus = 28,
+    Chevron = 29,
+    Help = 30,
+    CommandPalette = 31,
+    ArrowLeft = 32,
+    Book = 33,
+    Bug = 34,
+    Camera = 35,
+    Cards = 36,
+    Character = 37,
+    Check = 38,
+    ChevronRight = 39,
+    Clock = 40,
+    Close = 41,
+    Code = 42,
+    Collision = 43,
+    Console = 44,
+    Copy = 45,
+    Decor = 46,
+    Error = 47,
+    External = 48,
+    FocusView = 49,
+    Ground = 50,
+    History = 51,
+    Info = 52,
+    Keyboard = 53,
+    Lightbulb = 54,
+    Map = 55,
+    Menu = 56,
+    Minus = 57,
+    Moon = 58,
+    More = 59,
+    Pin = 60,
+    Profiler = 61,
+    Sparkle = 62,
+    Success = 63,
+    Sun = 64,
+    Unlock = 65,
+    Warning = 66,
+    ZoomIn = 67,
+    ZoomOut = 68,
+    Link = 69,
+}
+
+impl StudioIcon {
+    /// UV rectangle inside `icons@2x.png` (`768 × 240`, `40×40` icon on `48 px` pitch with `4 px` padding).
+    pub const fn uv_rect(self) -> Rect {
+        let idx = self as u32;
+        let col = idx % 16;
+        let row = idx / 16;
+        let x = (col * 48 + 4) as f32;
+        let y = (row * 48 + 4) as f32;
+        Rect::from_min_max(
+            Pos2::new(x / 768.0, y / 240.0),
+            Pos2::new((x + 40.0) / 768.0, (y + 40.0) / 240.0),
+        )
+    }
+}
+
+/// Decodes `docs/studio-design/icons/atlas/icons@2x.png` (straight-alpha white RGBA) into an `egui::ColorImage`.
+pub fn load_icon_atlas_image() -> ColorImage {
+    let decoder = png::Decoder::new(std::io::Cursor::new(ICON_ATLAS_2X_PNG));
+    let mut reader = decoder
+        .read_info()
+        .expect("Valid embedded icons@2x.png header");
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(768 * 240 * 4)];
+    let info = reader
+        .next_frame(&mut buf)
+        .expect("Valid embedded icons@2x.png pixels");
+    let bytes = &buf[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(bytes),
+        png::ColorType::GrayscaleAlpha => {
+            for px in bytes.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in bytes.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        _ => {
+            rgba.resize((info.width * info.height * 4) as usize, 255);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba)
+}
+
+/// Allocates and paints a tinted `size × size` icon from `icons@2x.png`.
+pub fn draw_studio_icon(
+    ui: &mut Ui,
+    icon_tex: Option<egui::TextureId>,
+    icon: StudioIcon,
+    size: f32,
+    tint: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if let Some(tex_id) = icon_tex {
+        ui.painter().image(tex_id, rect, icon.uv_rect(), tint);
+    }
+}
+
+/// Paints a tinted `StudioIcon` centered inside an existing `rect`.
+pub fn paint_studio_icon_in(
+    ui: &Ui,
+    icon_tex: Option<egui::TextureId>,
+    rect: Rect,
+    icon: StudioIcon,
+    size: f32,
+    tint: Color32,
+) {
+    if let Some(tex_id) = icon_tex {
+        let dst = Rect::from_center_size(rect.center(), vec2(size, size));
+        ui.painter().image(tex_id, dst, icon.uv_rect(), tint);
     }
 }

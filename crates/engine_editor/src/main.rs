@@ -16,6 +16,11 @@ fn main() -> std::process::ExitCode {
                     opts.initial_scene = Some(std::path::PathBuf::from(p));
                 }
             }
+            "--project" => {
+                if let Some(p) = args.next() {
+                    opts.initial_project = Some(std::path::PathBuf::from(p));
+                }
+            }
             "--start-screen" => opts.show_start_screen = true,
             "--simple" => opts.start_simple_mode = true,
             "--advanced" => opts.start_advanced_mode = true,
@@ -50,7 +55,10 @@ fn main() -> std::process::ExitCode {
             "--script-cards" => opts.start_script_cards_demo = true,
             "--script-text" => opts.start_script_text_demo = true,
             "--script-broken-play" => opts.start_script_broken_play_demo = true,
+            "--files-demo" => opts.start_files_demo = true,
+            "--files-split-demo" => opts.start_files_split_demo = true,
             "--keyboard-accept" => opts.run_keyboard_acceptance = true,
+            "--files-keyboard-accept" => opts.run_files_keyboard_acceptance = true,
             "--screenshot" => {
                 if let Some(p) = args.next() {
                     opts.screenshot_path = Some(std::path::PathBuf::from(p));
@@ -71,6 +79,7 @@ fn main() -> std::process::ExitCode {
                      Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
                      Options:\n  \
                        --scene <path.scene.json>   Open a scene file on startup\n  \
+                       --project <dir>             Bootstrap or open a project directory on startup\n  \
                        --start-screen              Open Welcome / Start Screen modal\n  \
                        --simple | --advanced       Choose Simple (default) or Advanced Dock layout\n  \
                        --tab <tiles|place|inspector> Initial contextual tab in Simple Mode\n  \
@@ -78,7 +87,10 @@ fn main() -> std::process::ExitCode {
                        --ui-zoom <factor>          UI zoom factor (e.g. 2.0 for 200% high-DPI)\n  \
                        --iso                       Launch in 2:1 Diamond Isometric view\n  \
                        --demo-e1                   Populate E1 showcase edits on startup\n  \
+                       --files-demo                Open Files explorer + persistent tabs showcase\n  \
+                       --files-split-demo          Open Files + side-by-side Map + Script showcase\n  \
                        --keyboard-accept           Execute keyboard paint + place acceptance flow\n  \
+                       --files-keyboard-accept     Execute Files keyboard open + edit + save + reopen flow\n  \
                        --size <WxH>                Logical window dimensions (e.g. 1920x1080, 1024x640)\n  \
                        --screenshot <output.png>   Capture rendered desktop window PNG\n  \
                        --keep-open                 Stay open after saving --screenshot"

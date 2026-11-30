@@ -106,8 +106,10 @@ pub mod atlas_uvs {
     pub const BOULDER: AtlasUv = AtlasUv::from_px(192, 64, 32, 32);
     /// Stone Waystone (`32×32`).
     pub const WAYSTONE: AtlasUv = AtlasUv::from_px(224, 64, 32, 32);
-    /// Area Portal Pad (`32×32`).
+    /// Area Exit Milepost (`32×32`).
     pub const PORTAL_PAD: AtlasUv = AtlasUv::from_px(256, 64, 32, 32);
+    /// Companion Follower sprite (`34×42`).
+    pub const FOLLOWER_SOUTH: AtlasUv = AtlasUv::from_px(320, 96, 34, 42);
     /// Solid white texel for untextured rects & outlines.
     pub const SOLID_WHITE: AtlasUv = AtlasUv::from_px(492, 76, 8, 8);
 }
@@ -198,6 +200,13 @@ impl StudioAtlasData {
             &mut rgba,
             include_bytes!("../../../docs/studio-design/mockups/assets/cottage128.png"),
             208,
+            96,
+            false,
+        );
+        blit_png(
+            &mut rgba,
+            include_bytes!("../../../docs/studio-design/mockups/assets/follower48_south.png"),
+            320,
             96,
             false,
         );
@@ -403,17 +412,22 @@ fn paint_procedural_tiles_and_props(rgba: &mut [u8]) {
         }
     }
 
-    // Col 8 (256, 64): Portal Pad (32x32)
-    for y in 4..28u32 {
-        for x in 4..28u32 {
-            let dx = x as f32 - 16.0;
-            let dy = y as f32 - 16.0;
-            let r = (dx * dx + dy * dy).sqrt();
-            if (8.0..=11.5).contains(&r) {
-                set_px(256 + x, 64 + y, [61, 190, 163, 235]);
-            } else if r < 8.0 {
-                set_px(256 + x, 64 + y, [28, 96, 84, 175]);
-            }
+    // Col 8 (256, 64): Carved Stone Exit Milepost & Copper Lantern (32x32)
+    for y in 6..30u32 {
+        for x in 10..22u32 {
+            let border = x == 10 || x == 21 || y == 6 || y == 29;
+            let cap = (7..13).contains(&y) && (12..20).contains(&x);
+            let arrow = (16..20).contains(&y) && (13..19).contains(&x);
+            let c = if border {
+                [46, 52, 58, 255]
+            } else if cap {
+                [218, 138, 82, 255]
+            } else if arrow {
+                [246, 214, 146, 255]
+            } else {
+                [134, 144, 154, 255]
+            };
+            set_px(256 + x, 64 + y, c);
         }
     }
 
@@ -1082,6 +1096,12 @@ impl WgpuViewportRenderer {
             for (e, tf) in w.query::<(Entity, &Transform)>().iter() {
                 let pos = tf.position.truncate();
                 let (uv, tint) = if let Ok(sp) = w.get::<&PlayerSpawn>(e) {
+                    drawables.push(DrawableEntity {
+                        scene_id: None,
+                        pos: pos + Vec2::new(ts * 0.95, 2.0),
+                        uv: atlas_uvs::FOLLOWER_SOUTH,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                    });
                     (atlas_uvs::PLAYER_SOUTH, sp.tint)
                 } else if w.get::<&SampleNpc>(e).is_ok() {
                     let is_ranger = w
@@ -1121,6 +1141,12 @@ impl WgpuViewportRenderer {
                 }
                 let pos = extract_xy(&resolved);
                 let (uv, tint) = if let Some(sp) = resolved.get("sample.player_spawn") {
+                    drawables.push(DrawableEntity {
+                        scene_id: None,
+                        pos: pos + Vec2::new(ts * 0.95, 2.0),
+                        uv: atlas_uvs::FOLLOWER_SOUTH,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                    });
                     let t = sp
                         .get("tint")
                         .and_then(Value::as_array)

@@ -23,6 +23,9 @@ use engine_script::{
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
+use crate::project_files::{
+    LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind, VisibleTreeRow,
+};
 use crate::sample::{
     PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
 };
@@ -513,6 +516,8 @@ pub enum CommandAction {
     ToggleSnapToGrid,
     ResetCameraView,
     ShowControlsHelp,
+    FindProjectFile,
+    ToggleProjectFiles,
     DeleteSelectedEntity,
 }
 
@@ -536,6 +541,18 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
         label: "Play / Stop Scene in Viewport",
         category: "Preview",
         shortcut: "F5 / Esc",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::FindProjectFile,
+        label: "Find Project File...",
+        category: "File",
+        shortcut: "Ctrl+Shift+F",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ToggleProjectFiles,
+        label: "Show / Focus Project Files Tree",
+        category: "View",
+        shortcut: "",
     },
     CommandPaletteEntry {
         action: CommandAction::SaveScene,
@@ -784,6 +801,8 @@ pub struct StudioState {
     pub focus_map_view: bool,
     /// Patina Script (`.pscript`) dual-view workspace, compiler, and offline `F1` manual (`T-21`).
     pub scripts: ScriptWorkspaceState,
+    /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
+    pub files: ProjectExplorerState,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
 }
@@ -863,6 +882,7 @@ impl StudioState {
             cursor_tile: IVec2::ZERO,
             focus_map_view: false,
             scripts,
+            files: ProjectExplorerState::new_with_sample(),
             should_exit_app: false,
         };
         studio.refresh_validation();
@@ -1249,7 +1269,7 @@ impl StudioState {
                 (map_size.x + map_size.y) * 0.28,
             ),
         };
-        let usable = viewport_logical_size * 0.94;
+        let usable = viewport_logical_size * 0.96;
         let mut best_idx = 0usize;
         for (idx, &scale) in ZOOM_SCALES.iter().enumerate() {
             if projected_size.x * scale <= usable.x && projected_size.y * scale <= usable.y {
@@ -1656,7 +1676,22 @@ impl StudioState {
             self.log(LogLevel::Error, msg);
             return Err(err);
         }
-        if let Err(script_err) = self.scripts.save_all_drafts_near(path) {
+        let referenced_scripts: Vec<String> = self
+            .doc
+            .entities
+            .values()
+            .filter_map(|rec| {
+                rec.resolve_components(&self.registry, &self.prefabs)
+                    .ok()
+                    .and_then(|res| {
+                        res.get("patina.behavior")
+                            .and_then(|v| v.get("asset"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+            })
+            .collect();
+        if let Err(script_err) = self.scripts.save_all_drafts_near(path, &referenced_scripts) {
             self.last_error_banner = Some(script_err.clone());
             self.log(LogLevel::Error, script_err.clone());
             return Err(SceneSdkError::Io(script_err));
@@ -2274,6 +2309,7 @@ impl StudioState {
             .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(path.clone());
+        self.files.register_script_entry(&path, false);
         self.e1_progress.edited_inspector = true;
         self.refresh_validation();
         self.log(
@@ -2317,9 +2353,13 @@ impl StudioState {
         Ok(())
     }
 
-    /// Opens `asset_path` in the Script Workspace for `entity_id`.
+    /// Opens `asset_path` in the Script Workspace for `entity_id` (and registers/focuses its persistent Document Tab!).
     pub fn open_script_for_entity(&mut self, entity_id: SceneEntityId, asset_path: &str) {
         self.selected_entity = Some(entity_id);
+        self.files.register_script_entry(asset_path, false);
+        self.files.open_or_focus_tab(OpenTabKind::Script {
+            rel_path: asset_path.replace('\\', "/"),
+        });
         self.scripts.open_script(asset_path, Some(entity_id));
     }
 
@@ -2654,8 +2694,319 @@ end
                 self.pending_fit_to_map = true;
             }
             CommandAction::ShowControlsHelp => self.open_modal(StudioModal::ControlsHelp),
+            CommandAction::FindProjectFile => {
+                self.focus_map_view = false;
+                self.files.rail_mode = LeftRailMode::Files;
+                self.files.request_filter_focus = true;
+            }
+            CommandAction::ToggleProjectFiles => {
+                self.focus_map_view = false;
+                self.files.rail_mode = LeftRailMode::Files;
+                self.files.request_tree_focus = true;
+            }
             CommandAction::DeleteSelectedEntity => {
                 let _ = self.delete_selected_entity();
+            }
+        }
+    }
+
+    // ---------------- Project Files & Persistent Document Tabs (`T-35`) ----------------
+
+    /// True if either the active `SceneDocument` or any open `.pscript` buffer has unsaved edits.
+    pub fn has_any_unsaved_changes(&self) -> bool {
+        self.undo.is_dirty() || self.scripts.has_dirty_scripts()
+    }
+
+    /// Checks whether a specific project-relative path has unsaved edits.
+    pub fn is_project_path_dirty(&self, rel_path: &str) -> bool {
+        let norm = rel_path.replace('\\', "/");
+        if norm.ends_with(".scene.json") {
+            let active_map_norm = self
+                .files
+                .open_tabs
+                .iter()
+                .find_map(|t| match t {
+                    OpenTabKind::MapScene { rel_path } => Some(rel_path.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("scenes/meadowbrook_sample.scene.json");
+            return norm == active_map_norm && self.undo.is_dirty();
+        }
+        if let Some(doc) = self.scripts.documents.get(&norm) {
+            return doc.is_dirty();
+        }
+        false
+    }
+
+    /// Returns `(error_count, warning_count)` for `rel_path`.
+    pub fn diagnostics_for_project_path(&self, rel_path: &str) -> (usize, usize) {
+        let norm = rel_path.replace('\\', "/");
+        if norm.ends_with(".scene.json") {
+            let errs = self
+                .problems
+                .iter()
+                .filter(|p| p.severity == ProblemSeverity::Error)
+                .count();
+            let warns = self
+                .problems
+                .iter()
+                .filter(|p| p.severity == ProblemSeverity::Warning)
+                .count();
+            return (errs, warns);
+        }
+        if let Some(doc) = self.scripts.documents.get(&norm) {
+            return (doc.error_count(), 0);
+        }
+        (0, 0)
+    }
+
+    /// Builds the flattened visible `Files` tree rows with live dirty & diagnostic markers.
+    pub fn build_project_tree_rows(&self) -> Vec<VisibleTreeRow> {
+        self.files.build_visible_rows(
+            |path| self.is_project_path_dirty(path),
+            |path| self.diagnostics_for_project_path(path),
+        )
+    }
+
+    /// Opens or focuses `rel_path` in the persistent Document Tab Bar without discarding any draft or undo!
+    pub fn open_project_file(&mut self, rel_path: &str) {
+        let norm = rel_path.replace('\\', "/");
+        if let Some(entry) = self.files.entries.get(&norm).cloned() {
+            if entry.is_missing {
+                let (_, _) = self.files.open_or_focus_tab(OpenTabKind::AssetPreview {
+                    rel_path: norm.clone(),
+                    kind: entry.kind,
+                    is_missing: true,
+                });
+                self.scripts.surface = WorkspaceSurface::Map;
+                return;
+            }
+            match entry.kind {
+                ProjectItemKind::MapScene => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(ref root) = self.files.project_root.clone() {
+                        let candidate = root.join(&norm);
+                        if candidate.exists()
+                            && candidate != self.scene_path
+                            && !self.undo.is_dirty()
+                        {
+                            let _ = self.open_scene_from(&candidate);
+                        }
+                    }
+                    self.files
+                        .open_or_focus_tab(OpenTabKind::MapScene { rel_path: norm });
+                    self.scripts.surface = WorkspaceSurface::Map;
+                    self.restore_focus_after_stop = false;
+                }
+                ProjectItemKind::Script => {
+                    self.files.open_or_focus_tab(OpenTabKind::Script {
+                        rel_path: norm.clone(),
+                    });
+                    if self.files.split_script_beside_map {
+                        self.scripts.open_script(&norm, self.selected_entity);
+                        self.scripts.surface = WorkspaceSurface::Map;
+                    } else {
+                        self.scripts.open_script(&norm, self.selected_entity);
+                    }
+                }
+                other => {
+                    self.files.open_or_focus_tab(OpenTabKind::AssetPreview {
+                        rel_path: norm,
+                        kind: other,
+                        is_missing: false,
+                    });
+                    self.scripts.surface = WorkspaceSurface::Map;
+                }
+            }
+        } else if norm.ends_with(".pscript") {
+            self.files.register_script_entry(&norm, false);
+            self.files.open_or_focus_tab(OpenTabKind::Script {
+                rel_path: norm.clone(),
+            });
+            self.scripts.open_script(&norm, self.selected_entity);
+        }
+    }
+
+    /// Switches to `open_tabs[tab_index]`, restoring either the Map surface (preserving `cursor_tile`,
+    /// camera, selection, and `UndoStack`) or the `.pscript` workspace (preserving draft & script undo)!
+    pub fn activate_open_tab(&mut self, tab_index: usize) {
+        let Some(tab) = self.files.open_tabs.get(tab_index).cloned() else {
+            return;
+        };
+        self.files.active_tab = tab_index;
+        match tab {
+            OpenTabKind::MapScene { .. } => {
+                self.scripts.surface = WorkspaceSurface::Map;
+            }
+            OpenTabKind::Script { rel_path } => {
+                if self.files.split_script_beside_map {
+                    self.scripts.open_script(&rel_path, self.selected_entity);
+                    self.scripts.surface = WorkspaceSurface::Map;
+                } else {
+                    self.scripts.open_script(&rel_path, self.selected_entity);
+                }
+            }
+            OpenTabKind::AssetPreview { .. } => {
+                self.scripts.surface = WorkspaceSurface::Map;
+            }
+        }
+    }
+
+    /// Requests closing `open_tabs[tab_index]`. Prompts `Save / Discard / Cancel` if the document is dirty!
+    pub fn request_close_tab(&mut self, tab_index: usize) {
+        if self.files.open_tabs.len() <= 1 || tab_index >= self.files.open_tabs.len() {
+            return;
+        }
+        let rel = self.files.open_tabs[tab_index].canonical_path().to_owned();
+        if self.is_project_path_dirty(&rel) {
+            self.files.pending_close_dirty_tab = Some(tab_index);
+        } else {
+            self.remove_tab_unchecked(tab_index);
+        }
+    }
+
+    /// Saves the dirty document at `tab_index` and closes its tab if saving succeeds!
+    pub fn confirm_save_and_close_tab(&mut self, tab_index: usize) -> Result<(), SceneSdkError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.save_scene()?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(tab) = self.files.open_tabs.get(tab_index)
+            && let Some(doc) = self.scripts.documents.get_mut(tab.canonical_path())
+        {
+            doc.mark_saved();
+        }
+        self.files.pending_close_dirty_tab = None;
+        self.remove_tab_unchecked(tab_index);
+        Ok(())
+    }
+
+    /// Explicitly discards unsaved edits on `open_tabs[tab_index]` and closes the tab.
+    pub fn force_discard_and_close_tab(&mut self, tab_index: usize) {
+        if let Some(tab) = self.files.open_tabs.get(tab_index).cloned()
+            && let OpenTabKind::Script { rel_path } = tab
+            && let Some(doc) = self.scripts.documents.get_mut(&rel_path)
+        {
+            let saved = doc.saved_source.clone();
+            if !saved.is_empty() {
+                doc.source = saved;
+                doc.saved_rev = Some(doc.draft_rev);
+                let reg = self.scripts.behavior_registry.clone();
+                doc.recompile(&reg);
+            }
+        }
+        self.files.pending_close_dirty_tab = None;
+        self.remove_tab_unchecked(tab_index);
+    }
+
+    fn remove_tab_unchecked(&mut self, tab_index: usize) {
+        if self.files.open_tabs.len() <= 1 || tab_index >= self.files.open_tabs.len() {
+            return;
+        }
+        self.files.open_tabs.remove(tab_index);
+        if self.files.active_tab >= self.files.open_tabs.len() {
+            self.files.active_tab = self.files.open_tabs.len() - 1;
+        }
+        let next = self.files.active_tab;
+        self.activate_open_tab(next);
+    }
+
+    /// Creates a real saved starter project on disk inside `project_dir` containing
+    /// `scenes/meadowbrook.scene.json` (with Rowan referencing `"behaviors/guide.pscript"`)
+    /// AND `behaviors/guide.pscript`, then opens it cleanly from a cold start (`T-35` §Delivery item 1)!
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bootstrap_and_open_sample_project(
+        &mut self,
+        project_dir: &Path,
+    ) -> Result<(), SceneSdkError> {
+        let scenes_dir = project_dir.join("scenes");
+        let behaviors_dir = project_dir.join("behaviors");
+        std::fs::create_dir_all(&scenes_dir).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        std::fs::create_dir_all(&behaviors_dir).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+
+        let scene_file = scenes_dir.join("meadowbrook.scene.json");
+        if !scene_file.exists() {
+            let mut seed = StudioState::new_with_sample();
+            if let Some(rowan_id) = seed.selected_entity {
+                let _ = seed.attach_behavior_template(
+                    rowan_id,
+                    BehaviorTemplateKind::TalkingCharacter,
+                    true,
+                );
+            }
+            seed.save_scene_to(&scene_file)?;
+        }
+        self.open_project_directory(project_dir)
+    }
+
+    /// Opens an existing project directory on disk (`scenes/*.scene.json` + `behaviors/*.pscript`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        let default_scene = project_dir.join("scenes").join("meadowbrook.scene.json");
+        let scene_to_open = if default_scene.exists() {
+            default_scene
+        } else {
+            // Pick first `*.scene.json` under `scenes/` or `Maps/`
+            let mut found = None;
+            for sub in ["scenes", "Maps"] {
+                if let Ok(rd) = std::fs::read_dir(project_dir.join(sub)) {
+                    for ent in rd.flatten() {
+                        if ent.path().to_string_lossy().ends_with(".scene.json") {
+                            found = Some(ent.path());
+                            break;
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.unwrap_or(default_scene)
+        };
+
+        self.open_scene_from(&scene_to_open)?;
+        let rel_scene = scene_to_open
+            .strip_prefix(project_dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| "scenes/meadowbrook.scene.json".to_owned());
+        self.files.scan_project_directory(project_dir, &rel_scene);
+
+        // Surface any `patina.behavior` assets referenced by `self.doc` that are missing on disk!
+        for rec in self.doc.entities.values() {
+            if let Ok(res) = rec.resolve_components(&self.registry, &self.prefabs)
+                && let Some(asset_rel) = res
+                    .get("patina.behavior")
+                    .and_then(|v| v.get("asset"))
+                    .and_then(Value::as_str)
+            {
+                let norm = asset_rel.replace('\\', "/");
+                if !project_dir.join(&norm).exists() {
+                    self.files.register_script_entry(&norm, true);
+                }
+            }
+        }
+
+        self.files.rail_mode = LeftRailMode::Files;
+        self.files.selected_row_key = Some(format!("file:{rel_scene}"));
+        Ok(())
+    }
+
+    /// Configures the `Files` + side-by-side `Map + Script` showcase (`--files-demo` / `--files-split-demo`).
+    pub fn apply_files_showcase(&mut self, side_by_side_split: bool) {
+        if let Some(rowan_id) = self.selected_entity
+            && let Ok(path) = self.attach_behavior_template(
+                rowan_id,
+                BehaviorTemplateKind::TalkingCharacter,
+                true,
+            )
+        {
+            self.files.rail_mode = LeftRailMode::Files;
+            self.files.split_script_beside_map = side_by_side_split;
+            self.open_project_file(&path);
+            if !side_by_side_split {
+                // Keep Map active with both tabs visible so screenshot shows Map + Files tree + tabs!
+                self.activate_open_tab(0);
             }
         }
     }
