@@ -5,7 +5,7 @@
 ## The first playable release
 
 1. A creator signs in, creates a game page and opens a project in Studio. Working drafts are private. The creator edits a character's greeting in Cards or Text, presses Play, then stops the preview.
-2. **Publish** shows the game, proposed version, release notes, tested targets and visibility. The creator uploads a build as an unpublished release, opens its private preview, and selects **Publish unlisted**. The page returns one shareable link.
+2. **Publish** shows the game, proposed version, release notes, tested targets and visibility. Studio uploads typed project content into a private draft. The service binds it to a compatible operator-built player. The creator previews this release, selects **Publish unlisted**, and receives one shareable link.
 3. A second person opens that link in a fresh browser. The page credits the creator, describes the game and offers **Play in browser** when the release supports that browser. A supported installed desktop client offers **Play on desktop**. Each player sees the greeting from the selected release.
 4. The creator makes the game public. It appears in Discover and on the creator's public profile. A second release changes the greeting. A rollback directs new launches to the previous release. Both release records retain their notes and build identities.
 
@@ -44,7 +44,7 @@ Separate game ownership, forum moderation and platform administration. Apply the
 
 | Owner of the data | First implementation seam |
 | --- | --- |
-| Studio and exporter | A generic authored-project exporter that produces an artifact for each supported target and a release manifest. Record build ID, project ID, engine and script versions, entry point, target/architecture, required capabilities, size, digest and pinned packages. Keep account credentials out of project files. |
+| Studio and exporter | A generic authored-project exporter emits validated maps, prefabs, scripts and media. The service selects a tested runtime for each supported target. Record build ID, project ID, engine and script versions, canonical entry scene, target/architecture, required capabilities, size, digest and pinned packages. Keep account credentials out of project files. |
 | Hub service | Own accounts, team roles, pages, immutable releases and the current release pointer. Start with one service, relational data and artifact storage. Upload and validate completely before switching the pointer. Repeating a publish after a dropped response must return the same release. |
 | Web and desktop launchers | Resolve an allowed release through the same service. Select a compatible target and verify the build. A 2D game, hybrid diorama and future full 3D game use this contract. This preserves the [3D Studio roadmap](studio-map-editor.md) and [renderer design](../adr/0002-renderer-structure-pixel-perfect-and-3d-path.md). |
 | Multiplayer host | A release can declare its server protocol and request a session. A session directory returns an endpoint and expiring join ticket for that release. The game's server owns simulation, saves and admission. Add process supervision and compatible-session routing before offering managed multiplayer. |
@@ -61,4 +61,4 @@ Separate game ownership, forum moderation and platform administration. Apply the
 | P3 · Social and hosting | Two friends join the same authorized game session. Reconnect chat, reply in a forum, update a guide, block an account and process a report. A private session stays private even if a friend forwards an invite link. |
 | P4 · Libraries | Publish two library versions, build with the first pinned, upgrade explicitly, and replay the previous published release. Verify deterministic dependency resolution and a useful compatibility error from Studio. |
 
-The first local service and sample can use development accounts and local artifact storage. A public deployment is a separate milestone with a chosen host, domain, identity provider, operational recovery and community moderation ownership. Each release page should advertise only targets that the team has actually run.
+The first local service and sample can use development accounts and local artifact storage. A public deployment is a separate milestone with a chosen host, domain, identity provider, operational recovery and community moderation ownership. Every shared public, unlisted or private preview follows the same execution policy. Only the operator build channel supplies executable web players. Each release page should advertise only targets that the team has actually run. [Public browser entry and release gates](patina-web-entry.md)
