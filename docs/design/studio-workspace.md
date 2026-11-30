@@ -10,6 +10,10 @@ When storage is writable, editing a bundled sample creates a writable project co
 
 ## Edit the map
 
+The project owner approved this Simple map layout as the visual reference on November 30, 2026. The contextual palette sits beside the viewport. The brush, active ground layer and Play command remain visible together. Existing Keepkin artwork provides scene context in this design mockup.
+
+![Patina Studio Simple map workspace, dark theme, with Ground selected](references/simple-map.png)
+
 The document header holds its name, an unsaved indicator, Play/Stop, and Problems with its count. In **Simple**, the always-available actions are **Tiles**, **Place**, **Inspector** and **Play**. Tiles, Place and Inspector select a workspace tool. Play starts a preview and becomes Stop. Standard menus list every action and its actual shortcut. **Advanced** reveals the asset tree, hierarchy, undo history and console. Switching modes preserves the camera, document, selection and active draft.
 
 | When the creator… | Studio responds by… |
