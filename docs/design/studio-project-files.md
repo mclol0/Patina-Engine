@@ -1,0 +1,38 @@
+# Project Files in Patina Studio
+
+A creator opens a village map, follows a guide character to its script, edits its greeting, and returns to the same map cell. **Files** gives that workflow a home alongside the map tools. It also makes the rest of a project visible and editable without asking a beginner to learn a directory layout first.
+
+## The sidebar and documents
+
+- Put a labeled **Files** entry beside **Map** in Simple mode. Files shows the project's folder tree with familiar starting folders such as Maps, Scripts, Sprites, Sounds, Prefabs and Libraries. Preserve user-created folders. A filter finds names and paths; clearing it restores the previous expansion and selection.
+- Each row identifies the item type by name or icon and accessible text. Expose **Unsaved**, **Missing** and the number of problems in text as well as visually. One click selects an item. Enter or double-click opens it in a document tab. A context menu exposes the same actions that a mouse user can perform by dragging.
+- Keep one working document per asset identity across the tree, tabs, Inspector and Problems. Selecting an open asset focuses its existing tab. On return, restore the map camera/selection, text cursor, scroll position, undo history and outstanding changes. A malformed script draft stays in its editor and remains repairable. Show draft and running-preview revisions when they differ.
+- At 1024×640, Files and the contextual map panel share the left side. Changing between them preserves the map. Advanced can dock the tree beside other panels. Give overflowing document tabs a named menu listing their full titles, paths and unsaved state. Disambiguate files with identical names by their parent folders.
+- Arrow keys traverse and expand the visible tree, Home/End move to its endpoints, and typing filters when the filter has focus. Keep the existing Ctrl+P command palette. Add **Find project file** as a command and menu item. Tab reaches the selected document. Escape closes a menu or preview and restores focus to the invoking row.
+
+## What opens when a creator chooses a file
+
+| Asset | Primary editing surface | First meaningful edit |
+| --- | --- | --- |
+| Map or scene | Map workspace with Tiles, Place, Inspector and Play | Paint a cell or place a prefab, save, reopen and play the change. |
+| Patina Script | One script document with Cards, Text, Problems and local F1 help | Change a greeting through Cards, see it in Text and hear or read it in the running scene. |
+| Prefab or character | Inspector for registered components, assets and script parameters | Change a shared default, see its instances update and preserve explicit instance overrides. |
+| Sprite, sheet or animation | Image preview with frame strip, timing, origin and playback | Adjust frame duration or foot pivot and preview the same result on the map. Offer **Open original** for editing pixels in an external art tool. |
+| Sound or music | Play/stop preview, loop points, level and routing properties | Change a loop range and audition it. Keep the imported recording intact when editing playback settings. |
+| Project settings and libraries | Typed settings and package inspector with version, compatible engine, license and source | Change a project setting and undo it. Open a project-owned script for editing. Update a pinned dependency explicitly, or make an editable local copy and show which references use it. |
+
+The same document model feeds both source and graphical views when a format has both. For an unrecognized type, show the filename, containing folder and **Open externally**. Studio can add more editors without changing the meaning of a tab or a project reference.
+
+## Saving, moving and recovering work
+
+**Save** writes the active asset; **Save All** identifies any file that failed and leaves its draft open. Closing a dirty document offers Save, Discard and Cancel. Opening another file is never an implicit discard. An external change to a clean document can reload it; a dirty one offers to compare disk and draft and keep either version or save a copy. Existing crash recovery should identify the affected document.
+
+File actions include New from template, Rename, Move, Duplicate, Move to Trash, Reveal in folder and Copy relative path. Use project-relative locations and stable identities for references when the format supports them. Preflight rename and move against name collisions, case-only changes and referenced assets. Show the dependent maps, scripts, prefabs and open drafts that will change. Apply the operation and reference updates together, or recover the prior state on failure. Duplicating creates a new identity. Trash is recoverable and shows dependents before removal. Reindex external moves without silently pointing an existing reference at an unrelated asset.
+
+## Delivery and acceptance
+
+1. **Files and tabs (T-35).** A real sample project contains a saved map and a referenced `.pscript` file. From a cold start, open both from Files using only the keyboard, edit the greeting, switch to Map and back, then save and reopen. Check one tab per asset, draft/undo retention, tree filters, dirty markers and restoration of map focus. Run in Simple, Advanced and compact layouts.
+2. **Everyday file operations.** Rename a referenced script and reopen its map. Move a folder containing two assets with the same basename in different subfolders. A failed write leaves usable references; Cancel on a dirty document preserves the draft. Verify trash/restore, external edits and opening a missing asset from Problems.
+3. **Editable assets.** Change a prefab default, animation frame time, sound loop and library version in their appropriate editors. Reopen and verify each result in a running project. Test at 200% display scaling, with long filenames and a keyboard-only placement alternative.
+
+Keep the current scene CLI and direct-open workflow available as the project tree arrives. The first implementation uses the existing map editor and the T-21 script document. The additional media editors and multi-file operations are later increments. [Studio workspace](studio-workspace.md) · [Script editor](studio-script-editor.md) · [Map editor](studio-map-editor.md)
