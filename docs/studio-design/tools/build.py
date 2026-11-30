@@ -4,6 +4,7 @@
     python docs/studio-design/tools/build.py prepare    # rebuild mockups/assets from the game art first
     python docs/studio-design/tools/build.py html       # only expand mockups/src/*.html -> mockups/*.html
     python docs/studio-design/tools/build.py render     # only render PNGs (needs Edge or Chrome)
+    python docs/studio-design/tools/build.py atlas      # icon atlases for egui (icons/atlas, see tools/atlas.py)
 
 Templates in mockups/src use three shorthands, expanded at build time so every built page is standalone:
     {i:name}  or {i:name 16}   an inline <svg> that references the icon sprite (icons/*.svg)
@@ -249,6 +250,12 @@ if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     if what == "prepare":
         prepare()
+        sys.exit()
+    if what == "atlas":
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(HERE))
+        import atlas
+        atlas.main()
         sys.exit()
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE))
