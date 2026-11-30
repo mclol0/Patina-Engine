@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
+use std::io::{self, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use engine_core::{Entity, World};
@@ -331,12 +333,8 @@ impl SceneDocument {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
         let text = self.to_json_pretty()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-        }
-        std::fs::write(path, text).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        write_replacement(path, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
         let autosave = autosave_path_for(path);
         if autosave.exists() {
             let _ = std::fs::remove_file(autosave);
@@ -349,12 +347,8 @@ impl SceneDocument {
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
         let text = self.to_json_pretty()?;
-        if let Some(parent) = autosave.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-        }
-        std::fs::write(&autosave, text).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        write_replacement(&autosave, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
         Ok(autosave)
     }
 
@@ -403,6 +397,69 @@ impl SceneDocument {
     }
 }
 
+/// Flush a complete sibling file before replacing a saved scene or its recovery copy.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_replacement(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    // Preserve the scene link, including a link to a new scene that has yet to be written.
+    let mut destination = path.to_owned();
+    for hops in 0..=40 {
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_symlink() => {
+                if hops == 40 {
+                    return Err(io::Error::other("too many symbolic links in scene path"));
+                }
+                destination = destination.with_file_name(fs::read_link(&destination)?);
+            }
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        }
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let old_permissions = match OpenOptions::new().write(true).open(&destination) {
+        Ok(file) => Some(file.metadata()?.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let (temporary, mut file) = loop {
+        let number = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".patina-save-{}-{number}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        if let Some(permissions) = old_permissions {
+            file.set_permissions(permissions)?;
+        }
+        write(&mut file)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, &destination));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 /// Bidirectional map between authoring `SceneEntityId`s and spawned `hecs::Entity` handles.
 #[derive(Debug, Default)]
 pub struct InstantiatedScene {
@@ -418,4 +475,44 @@ pub fn autosave_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".autosave.json");
     PathBuf::from(os)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod disk_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_replacement_preserves_the_last_complete_file() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("patina-scene-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("meadow.scene.json");
+        let autosave = autosave_path_for(&path);
+        for destination in [&path, &autosave] {
+            write_replacement(destination, |f| f.write_all(b"previous complete revision")).unwrap();
+            let error = write_replacement(destination, |f| {
+                f.write_all(b"incomplete revision")?;
+                Err(io::Error::other("simulated interrupted write"))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(
+                fs::read(destination).unwrap(),
+                b"previous complete revision"
+            );
+            write_replacement(destination, |f| f.write_all(b"new complete revision")).unwrap();
+            assert_eq!(fs::read(destination).unwrap(), b"new complete revision");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(autosave).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

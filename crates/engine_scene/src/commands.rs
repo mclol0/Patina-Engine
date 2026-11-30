@@ -480,6 +480,13 @@ impl UndoStack {
         mut command: C,
     ) -> Result<(), SceneSdkError> {
         command.apply(doc, registry, prefabs)?;
+        // A savepoint on the discarded redo branch cannot be reached from this new history.
+        if self
+            .saved_depth
+            .is_some_and(|depth| depth > self.done.len())
+        {
+            self.saved_depth = None;
+        }
         self.redone.clear();
 
         let merged = if let Some(top) = self.done.last_mut() {
@@ -508,7 +515,10 @@ impl UndoStack {
             return Ok(None);
         };
         let label = cmd.label().to_owned();
-        cmd.undo(doc, registry, prefabs)?;
+        if let Err(error) = cmd.undo(doc, registry, prefabs) {
+            self.done.push(cmd);
+            return Err(error);
+        }
         self.redone.push(cmd);
         Ok(Some(label))
     }
@@ -524,7 +534,10 @@ impl UndoStack {
             return Ok(None);
         };
         let label = cmd.label().to_owned();
-        cmd.apply(doc, registry, prefabs)?;
+        if let Err(error) = cmd.apply(doc, registry, prefabs) {
+            self.redone.push(cmd);
+            return Err(error);
+        }
         self.done.push(cmd);
         Ok(Some(label))
     }
@@ -552,5 +565,79 @@ impl UndoStack {
     /// Ordered list of undo history labels (oldest to newest) for the Undo History panel.
     pub fn history_labels(&self) -> Vec<&str> {
         self.done.iter().map(|c| c.label()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_undo_and_redo_preserve_the_command_for_retry() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Layer changes", 32);
+        let mut history = UndoStack::new();
+        let paint = PaintTileCommand::single("Ground", IVec2::ZERO, 7, None);
+        history
+            .execute(&mut doc, &registry, &prefabs, paint)
+            .unwrap();
+
+        // A paint command cannot run while its target layer is unavailable.
+        doc.tile_layers[0].name = "Renamed".into();
+        assert!(history.undo(&mut doc, &registry, &prefabs).is_err());
+        assert_eq!((history.undo_len(), history.redo_len()), (1, 0));
+        assert!(history.is_dirty());
+        assert_eq!(doc.tile_layers[0].get_tile(IVec2::ZERO), 7);
+
+        doc.tile_layers[0].name = "Ground".into();
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        doc.tile_layers[0].name = "Renamed".into();
+        assert!(history.redo(&mut doc, &registry, &prefabs).is_err());
+        assert_eq!((history.undo_len(), history.redo_len()), (0, 1));
+        assert!(!history.is_dirty());
+        assert_eq!(doc.tile_layers[0].get_tile(IVec2::ZERO), 0);
+
+        doc.tile_layers[0].name = "Ground".into();
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc.tile_layers[0].get_tile(IVec2::ZERO), 7);
+        assert!(history.is_dirty());
+    }
+
+    #[test]
+    fn new_edit_after_undo_invalidates_only_a_discarded_savepoint() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Undo branches", 32);
+        let mut history = UndoStack::new();
+        let paint = |layer, tile| PaintTileCommand::single(layer, IVec2::ZERO, tile, None);
+
+        history
+            .execute(&mut doc, &registry, &prefabs, paint("Ground", 1))
+            .unwrap();
+        history.mark_saved();
+        let saved = doc.clone();
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+
+        // A rejected edit leaves the original saved revision reachable by redo.
+        assert!(
+            history
+                .execute(&mut doc, &registry, &prefabs, paint("Missing", 2))
+                .is_err()
+        );
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc, saved);
+        assert!(!history.is_dirty());
+
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, paint("Ground", 2))
+            .unwrap();
+        assert_eq!(history.redo_len(), 0);
+        assert_ne!(doc, saved);
+        assert!(history.is_dirty());
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert!(history.is_dirty());
     }
 }
