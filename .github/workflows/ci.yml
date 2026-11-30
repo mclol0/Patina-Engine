@@ -39,8 +39,11 @@ jobs:
       - name: Clippy (wasm32-unknown-unknown)
         run: cargo clippy --workspace --lib --examples --exclude xtask --exclude engine_steam --target wasm32-unknown-unknown -- -D warnings
 
+      - name: Build Linux desktop binaries and examples
+        run: cargo build --locked --workspace --bins --examples --features debug
+
       - name: Run unit & integration tests
-        run: cargo test --workspace --exclude xtask
+        run: cargo test --locked --workspace --exclude xtask
 
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
         run: |
@@ -55,16 +58,20 @@ jobs:
         with:
           arguments: check licenses bans sources
 
-  windows-build:
-    name: Windows Native Build & Tests
-    runs-on: windows-latest
+  desktop-build:
+    name: Native build and tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Build workspace & examples (Windows)
-        run: cargo build --workspace --examples --features debug
-      - name: Run tests (Windows)
-        run: cargo test --workspace --exclude xtask
+      - name: Build desktop binaries and examples
+        run: cargo build --locked --workspace --bins --examples --features debug
+      - name: Run unit and integration tests
+        run: cargo test --locked --workspace --exclude xtask
