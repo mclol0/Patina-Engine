@@ -269,19 +269,181 @@ mod tests {
             assert!(studio.last_error_banner.is_some());
             studio.cancel_modal();
 
-            // 7. Recovery prompts Save/Discard/Cancel when newer unsaved edits exist (`#195`)!
-            studio.paint_tile_at(IVec2::new(2, 2), None).unwrap();
-            assert!(studio.undo.is_dirty());
-            studio.request_recover_autosave().unwrap();
-            assert_eq!(
-                studio.modal,
-                Some(StudioModal::UnsavedChangesPrompt {
-                    pending: PendingDestructiveAction::RecoverAutosave,
-                })
-            );
-            studio.cancel_modal();
-
             let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod autosave_recovery {
+        use super::*;
+        use engine_scene::SceneDocument;
+        use std::{fs, path::PathBuf};
+
+        struct Case {
+            studio: StudioState,
+            scene: PathBuf,
+            sidecar: PathBuf,
+            original: SceneDocument,
+            working: SceneDocument,
+            recovered: SceneDocument,
+        }
+
+        impl Case {
+            fn new(label: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("patina-recovery-{}-{label}", std::process::id()));
+                fs::create_dir(&dir).unwrap();
+                let scene = dir.join("village.scene.json");
+                let mut studio = StudioState::new_with_sample();
+                studio.save_scene_to(&scene).unwrap();
+                let original = studio.doc.clone();
+                studio.selected_tile_id = 7;
+                studio.paint_tile_at(IVec2::ZERO, None).unwrap();
+                let working = studio.doc.clone();
+                assert_ne!(working, original);
+                let mut recovered = original.clone();
+                recovered.name = "Recovered village".into();
+                let sidecar = recovered.write_autosave(&scene).unwrap();
+                Self {
+                    studio,
+                    scene,
+                    sidecar,
+                    original,
+                    working,
+                    recovered,
+                }
+            }
+
+            fn request(&mut self) {
+                self.studio.request_recover_autosave().unwrap();
+                assert_eq!(
+                    self.studio.modal,
+                    Some(StudioModal::UnsavedChangesPrompt {
+                        pending: PendingDestructiveAction::RecoverAutosave,
+                    })
+                );
+            }
+
+            fn assert_working_history(&mut self) {
+                assert_eq!(self.studio.doc, self.working);
+                assert!(self.studio.undo.is_dirty());
+                assert_eq!(self.studio.undo.undo_len(), 1);
+                self.studio.undo().unwrap();
+                assert_eq!(self.studio.doc, self.original);
+                self.studio.redo().unwrap();
+                assert_eq!(self.studio.doc, self.working);
+            }
+        }
+
+        impl Drop for Case {
+            fn drop(&mut self) {
+                // Each case exclusively owns the temporary directory it successfully created.
+                let _ = fs::remove_dir_all(self.scene.parent().unwrap());
+            }
+        }
+
+        #[test]
+        fn save_then_recover_keeps_working_and_recovery_revisions_on_disk() {
+            let mut case = Case::new("save");
+            case.request();
+            case.studio.tick_autosave(61.0);
+            assert_eq!(
+                SceneDocument::load_from_path(&case.sidecar).unwrap(),
+                case.recovered
+            );
+            case.studio.confirm_save_and_continue().unwrap();
+            assert_eq!(case.studio.doc, case.recovered);
+            assert!(case.studio.undo.is_dirty());
+            assert_eq!(case.studio.undo.undo_len(), 0);
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.working
+            );
+            assert_eq!(
+                SceneDocument::load_from_path(&case.sidecar).unwrap(),
+                case.recovered
+            );
+
+            case.studio.save_scene().unwrap();
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.recovered
+            );
+            assert!(!case.sidecar.exists());
+            assert!(!case.studio.undo.is_dirty());
+        }
+
+        #[test]
+        fn discard_installs_recovery_and_cancel_preserves_working_history() {
+            let mut case = Case::new("cancel-discard");
+            case.request();
+            case.studio.cancel_modal();
+            assert!(case.studio.modal.is_none());
+            case.assert_working_history();
+            assert_eq!(
+                SceneDocument::load_from_path(&case.sidecar).unwrap(),
+                case.recovered
+            );
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.original
+            );
+
+            case.request();
+            case.studio.confirm_discard_and_continue().unwrap();
+            assert_eq!(case.studio.doc, case.recovered);
+            assert!(case.studio.undo.is_dirty());
+            assert_eq!(case.studio.undo.undo_len(), 0);
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.original
+            );
+        }
+
+        #[test]
+        fn invalid_recovery_never_saves_over_the_original() {
+            let mut case = Case::new("invalid");
+            fs::write(&case.sidecar, b"broken JSON").unwrap();
+            let result = case
+                .studio
+                .request_recover_autosave()
+                .and_then(|()| case.studio.confirm_save_and_continue());
+            assert!(result.is_err());
+            case.assert_working_history();
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.original
+            );
+            assert_eq!(fs::read(&case.sidecar).unwrap(), b"broken JSON");
+        }
+
+        #[test]
+        fn failed_working_copy_save_keeps_recovery_and_allows_retry() {
+            let mut case = Case::new("failed-save");
+            let original_path = case.scene.with_extension("backup");
+            fs::rename(&case.scene, &original_path).unwrap();
+            fs::create_dir(&case.scene).unwrap(); // A directory cannot be replaced by a scene file.
+            case.request();
+            assert!(case.studio.confirm_save_and_continue().is_err());
+            case.assert_working_history();
+            assert_eq!(
+                SceneDocument::load_from_path(&case.sidecar).unwrap(),
+                case.recovered
+            );
+            assert_eq!(
+                SceneDocument::load_from_path(&original_path).unwrap(),
+                case.original
+            );
+
+            fs::remove_dir(&case.scene).unwrap();
+            fs::rename(original_path, &case.scene).unwrap();
+            case.studio.confirm_save_and_continue().unwrap();
+            assert_eq!(case.studio.doc, case.recovered);
+            assert!(case.studio.undo.is_dirty());
+            assert_eq!(
+                SceneDocument::load_from_path(&case.scene).unwrap(),
+                case.working
+            );
         }
     }
 

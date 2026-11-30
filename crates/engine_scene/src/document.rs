@@ -332,9 +332,7 @@ impl SceneDocument {
     /// Writes `*.scene.json` to disk and clears any stale `.autosave` recovery sibling (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
-        let text = self.to_json_pretty()?;
-        write_replacement(path, |file| file.write_all(text.as_bytes()))
-            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        self.write_snapshot_to(path)?;
         let autosave = autosave_path_for(path);
         if autosave.exists() {
             let _ = std::fs::remove_file(autosave);
@@ -342,13 +340,19 @@ impl SceneDocument {
         Ok(())
     }
 
+    /// Writes this scene atomically, preserving a separate recovery revision at its sidecar path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_snapshot_to(&self, path: &Path) -> Result<(), SceneSdkError> {
+        let text = self.to_json_pretty()?;
+        write_replacement(path, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| SceneSdkError::Io(e.to_string()))
+    }
+
     /// Writes a crash-recovery sidecar `<scene>.autosave.json` without touching the saved file (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
-        let text = self.to_json_pretty()?;
-        write_replacement(&autosave, |file| file.write_all(text.as_bytes()))
-            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        self.write_snapshot_to(&autosave)?;
         Ok(autosave)
     }
 

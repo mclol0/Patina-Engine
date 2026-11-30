@@ -944,6 +944,19 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
+        if pending == PendingDestructiveAction::RecoverAutosave {
+            let recovered = self.read_recovery()?;
+            // Both revisions must survive a crash between saving this work and adopting recovery.
+            if let Err(err) = self.doc.write_snapshot_to(&self.scene_path) {
+                let msg = format!("Failed to save `{}`: {err}", self.scene_path.display());
+                self.last_error_banner = Some(msg.clone());
+                self.log(LogLevel::Error, msg);
+                return Err(err);
+            }
+            self.e1_progress.saved_scene = true;
+            self.install_recovery(recovered);
+            return Ok(());
+        }
         if let Err(err) = self.save_scene() {
             let msg = format!(
                 "Save failed (`{}`): {err} — current scene and undo history preserved.",
@@ -960,10 +973,12 @@ impl StudioState {
 
     /// Executes `Discard` inside `UnsavedChangesPrompt`, replacing/closing without saving.
     pub fn confirm_discard_and_continue(&mut self) -> Result<(), SceneSdkError> {
-        let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.take() else {
+        let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
-        self.execute_pending_destructive_action(pending)
+        self.execute_pending_destructive_action(pending)?;
+        self.modal = None;
+        Ok(())
     }
 
     fn execute_pending_destructive_action(
@@ -1521,24 +1536,58 @@ impl StudioState {
     /// Recovers the `<scene>.autosave.json` sidecar into `self.doc` as dirty unsaved state.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn recover_autosave(&mut self) -> Result<(), SceneSdkError> {
+        let recovered = self.read_recovery()?;
+        self.install_recovery(recovered);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
         let autosave = engine_scene::document::autosave_path_for(&self.scene_path);
-        let recovered = SceneDocument::load_from_path(&autosave)?;
+        SceneDocument::load_from_path(&autosave).inspect_err(|err| {
+            let message = format!("Failed to recover `{}`: {err}", autosave.display());
+            self.last_error_banner = Some(message.clone());
+            self.log(LogLevel::Error, message);
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_recovery(&mut self, recovered: SceneDocument) {
+        if self.pie.is_some() {
+            self.stop_play();
+        }
         self.doc = recovered;
         self.sync_layer_visibility();
         self.undo = UndoStack::default(); // default has saved_depth = None -> marked dirty!
+        self.selected_entity = self
+            .selected_entity
+            .filter(|id| self.doc.entities.contains_key(id))
+            .or_else(|| self.doc.entities.keys().next().copied());
+        self.autosave_timer_secs = 0.0;
+        self.last_error_banner = None;
         self.modal = None;
         self.refresh_validation();
         self.log(
             LogLevel::Info,
-            format!("Recovered unsaved scene from `{}`.", autosave.display()),
+            format!(
+                "Recovered unsaved changes for `{}`.",
+                self.scene_path.display()
+            ),
         );
-        Ok(())
     }
 
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
-        if !self.undo.is_dirty() || self.pie.is_some() {
+        if !self.undo.is_dirty()
+            || self.pie.is_some()
+            || matches!(
+                self.modal,
+                Some(StudioModal::UnsavedChangesPrompt {
+                    pending: PendingDestructiveAction::RecoverAutosave
+                })
+            )
+        {
             self.autosave_timer_secs = 0.0;
             return;
         }
