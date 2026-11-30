@@ -159,10 +159,11 @@ fn spawn_wgpu_init(
         } else {
             wgpu::Backends::PRIMARY
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        })
+        .await;
         let surface = instance
             .create_surface(window)
             .expect("Failed to create wgpu surface");
