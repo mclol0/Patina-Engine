@@ -1,0 +1,772 @@
+//! Headless-testable Patina Script workspace state (`Cards | Text`, `Outline | Problems`,
+//! reversible `.pscript` buffer undo/redo, `Draft`/`Saved`/`Running` revision tracking,
+//! `SetEntityBehaviorCommand` scene attachment, and offline `F1` manual with disposable `Run example`).
+
+use std::any::Any;
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+
+use engine_scene::{
+    ComponentRegistry, EditorCommand, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
+};
+use engine_script::{
+    BehaviorRegistry, CompileResult, DiagnosticSeverity, EMPTY_SCRIPT_TEMPLATE, EventCardGroup,
+    ExecutionLimits, InteractionIntent, ManualEntry, QuickFix, ScriptDiagnostic, ScriptRuntime,
+    Span, TALKING_CHARACTER_TEMPLATE, TOGGLE_MARKER_TEMPLATE, append_say_card_to_handler,
+    apply_card_bool_toggle, apply_card_say_edit, build_cards_from_ast, compile_package,
+    compile_pscript,
+};
+use serde_json::{Value, json};
+
+/// Active central workspace surface in Patina Studio (`<- Map` vs `Script`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceSurface {
+    /// Scene map canvas (`Tiles | Place | Inspector`).
+    #[default]
+    Map,
+    /// Dual-view `.pscript` behavior workspace (`Cards | Text` + `Outline | Problems` + `Help F1`).
+    Script,
+}
+
+/// Active projection inside the Script Workspace (`docs/design/studio-script-editor.md` §One script, two views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptViewMode {
+    /// Structured event & action cards editing the underlying `.pscript` source spans.
+    #[default]
+    Cards,
+    /// Full `.pscript` code view with line numbers, diagnostics, and inline `QuickFix`.
+    Text,
+}
+
+/// Left sidebar tab inside the Script Workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptLeftTab {
+    /// Attached owner card, parameters, remembered state, events, procedures, and starter snippets.
+    #[default]
+    Outline,
+    /// Script & scene errors/warnings with 1-click span focus.
+    Problems,
+}
+
+/// Built-in starter behavior templates offered by `+ Add behavior` in the Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BehaviorTemplateKind {
+    /// Greets visitors once, then shares a repeat hint (`TALKING_CHARACTER_TEMPLATE`).
+    TalkingCharacter,
+    /// Toggles an interactive sign/beacon on and off (`TOGGLE_MARKER_TEMPLATE`).
+    ToggleMarker,
+    /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
+    EmptyScript,
+}
+
+impl BehaviorTemplateKind {
+    /// Human-friendly picker title.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TalkingCharacter => "Talking character",
+            Self::ToggleMarker => "Toggle a marker",
+            Self::EmptyScript => "Empty script",
+        }
+    }
+
+    /// Short description shown in the `+ Add behavior` menu.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::TalkingCharacter => "Says a welcome line once, then a repeat hint.",
+            Self::ToggleMarker => "Switches a sign or lantern on and off when inspected.",
+            Self::EmptyScript => "Blank object ready for custom state and events.",
+        }
+    }
+
+    /// Default project-relative `.pscript` path for this template.
+    pub const fn default_asset_path(self) -> &'static str {
+        match self {
+            Self::TalkingCharacter => "behaviors/guide.pscript",
+            Self::ToggleMarker => "behaviors/toggle_marker.pscript",
+            Self::EmptyScript => "behaviors/custom_behavior.pscript",
+        }
+    }
+
+    /// Starter `.pscript` source text.
+    pub const fn template_source(self) -> &'static str {
+        match self {
+            Self::TalkingCharacter => TALKING_CHARACTER_TEMPLATE,
+            Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
+            Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
+        }
+    }
+}
+
+/// Reversible `EditorCommand` that attaches, updates, or removes `"patina.behavior"` on a `SceneEntityId`.
+#[derive(Debug, Clone)]
+pub struct SetEntityBehaviorCommand {
+    entity_id: SceneEntityId,
+    new_behavior: Option<Value>,
+    prev_behavior: Option<Value>,
+    has_captured_prev: bool,
+    label_text: String,
+}
+
+impl SetEntityBehaviorCommand {
+    /// Attaches `"patina.behavior"` pointing to `asset_path` on `entity_id`.
+    pub fn attach(entity_id: SceneEntityId, asset_path: impl Into<String>) -> Self {
+        let asset = asset_path.into();
+        Self {
+            entity_id,
+            new_behavior: Some(json!({ "asset": asset })),
+            prev_behavior: None,
+            has_captured_prev: false,
+            label_text: format!("Attach behavior `{asset}` to #{}", entity_id.0),
+        }
+    }
+
+    /// Removes `"patina.behavior"` from `entity_id`.
+    pub fn detach(entity_id: SceneEntityId) -> Self {
+        Self {
+            entity_id,
+            new_behavior: None,
+            prev_behavior: None,
+            has_captured_prev: false,
+            label_text: format!("Remove behavior from #{}", entity_id.0),
+        }
+    }
+}
+
+impl EditorCommand for SetEntityBehaviorCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let rec = doc
+            .entities
+            .get_mut(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        if !self.has_captured_prev {
+            self.prev_behavior = rec.components.get("patina.behavior").cloned();
+            self.has_captured_prev = true;
+        }
+        match &self.new_behavior {
+            Some(val) => {
+                rec.components
+                    .insert("patina.behavior".to_owned(), val.clone());
+            }
+            None => {
+                rec.components.remove("patina.behavior");
+            }
+        }
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let rec = doc
+            .entities
+            .get_mut(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        match &self.prev_behavior {
+            Some(val) => {
+                rec.components
+                    .insert("patina.behavior".to_owned(), val.clone());
+            }
+            None => {
+                rec.components.remove("patina.behavior");
+            }
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Authoring buffer, revision counters, undo history, and live AST/Cards/IR cache for one `.pscript` asset.
+#[derive(Debug, Clone)]
+pub struct ScriptDocument {
+    /// Project-relative path (`"behaviors/guide.pscript"`).
+    pub asset_path: String,
+    /// Current live `.pscript` text shared by both `Cards` and `Text` views.
+    pub source: String,
+    /// Last saved `.pscript` text on disk (`Save` writes incomplete/broken drafts too!).
+    pub saved_source: String,
+    /// Monotonic draft revision counter (`1..`).
+    pub draft_rev: u64,
+    /// `draft_rev` that matches `saved_source` (`None` when unsaved new file).
+    pub saved_rev: Option<u64>,
+    /// Undo snapshots of `source`.
+    undo_stack: Vec<String>,
+    /// Redo snapshots of `source`.
+    redo_stack: Vec<String>,
+    /// Latest parse + static typecheck output.
+    pub compile: CompileResult,
+    /// Latest projected `EventCardGroup`s (`cards_stale = true` if current draft failed to parse).
+    pub cards: Vec<EventCardGroup>,
+    /// True when `source` has parse errors so `cards` reflects the last parsable AST snapshot.
+    pub cards_stale: bool,
+}
+
+impl ScriptDocument {
+    /// Creates a new `ScriptDocument` compiled against `registry`.
+    pub fn new(
+        asset_path: impl Into<String>,
+        initial_source: impl Into<String>,
+        mark_clean: bool,
+        registry: &BehaviorRegistry,
+    ) -> Self {
+        let path = asset_path.into();
+        let src = initial_source.into();
+        let compile = compile_pscript(&path, &src, registry);
+        let (cards, cards_stale) = match &compile.ast {
+            Some(ast) => (build_cards_from_ast(ast, &src), false),
+            None => (Vec::new(), true),
+        };
+        Self {
+            asset_path: path,
+            saved_source: if mark_clean {
+                src.clone()
+            } else {
+                String::new()
+            },
+            source: src,
+            draft_rev: 1,
+            saved_rev: if mark_clean { Some(1) } else { None },
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            compile,
+            cards,
+            cards_stale,
+        }
+    }
+
+    /// True when the current draft differs from the last saved version.
+    pub fn is_dirty(&self) -> bool {
+        self.saved_rev != Some(self.draft_rev) && self.source != self.saved_source
+    }
+
+    /// Number of undo steps available on this `.pscript` buffer.
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of redo steps available on this `.pscript` buffer.
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Count of blocking `Error` diagnostics in the current draft.
+    pub fn error_count(&self) -> usize {
+        self.compile
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count()
+    }
+
+    /// First blocking `Error` diagnostic, if any.
+    pub fn first_error(&self) -> Option<&ScriptDiagnostic> {
+        self.compile
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == DiagnosticSeverity::Error)
+    }
+
+    /// Replaces `self.source` as one undoable edit and re-runs parse/compile/card projection.
+    pub fn set_source(&mut self, new_source: String, registry: &BehaviorRegistry) {
+        if new_source == self.source {
+            return;
+        }
+        self.undo_stack.push(self.source.clone());
+        self.redo_stack.clear();
+        self.source = new_source;
+        self.draft_rev += 1;
+        self.recompile(registry);
+    }
+
+    /// Re-runs `compile_pscript` and updates `cards` / `cards_stale`.
+    pub fn recompile(&mut self, registry: &BehaviorRegistry) {
+        self.compile = compile_pscript(&self.asset_path, &self.source, registry);
+        if let Some(ast) = &self.compile.ast {
+            self.cards = build_cards_from_ast(ast, &self.source);
+            self.cards_stale = !self.compile.diagnostics.is_empty()
+                && self.compile.diagnostics.iter().any(|d| d.code == "PS0001");
+        } else {
+            self.cards_stale = true;
+        }
+    }
+
+    /// Losslessly edits a `Say` card's string literal while preserving comments & formatting.
+    pub fn edit_card_say(
+        &mut self,
+        literal_span: Span,
+        new_unquoted_text: &str,
+        registry: &BehaviorRegistry,
+    ) {
+        let updated = apply_card_say_edit(&self.source, literal_span, new_unquoted_text);
+        self.set_source(updated, registry);
+    }
+
+    /// Losslessly toggles a boolean `set <state> = true|false` card literal.
+    pub fn toggle_card_bool(
+        &mut self,
+        value_span: Span,
+        new_val: bool,
+        registry: &BehaviorRegistry,
+    ) {
+        let updated = apply_card_bool_toggle(&self.source, value_span, new_val);
+        self.set_source(updated, registry);
+    }
+
+    /// Appends a new `say "..." to player` line at the end of a handler block.
+    pub fn append_card_say(
+        &mut self,
+        handler_span: Span,
+        line_text: &str,
+        registry: &BehaviorRegistry,
+    ) {
+        let updated = append_say_card_to_handler(&self.source, handler_span, line_text);
+        self.set_source(updated, registry);
+    }
+
+    /// Applies a `QuickFix` span replacement as one undoable edit.
+    pub fn apply_quick_fix(&mut self, fix: &QuickFix, registry: &BehaviorRegistry) {
+        if fix.replace_span.end <= self.source.len()
+            && fix.replace_span.start <= fix.replace_span.end
+            && self.source.is_char_boundary(fix.replace_span.start)
+            && self.source.is_char_boundary(fix.replace_span.end)
+        {
+            let mut next = self.source.clone();
+            next.replace_range(
+                fix.replace_span.start..fix.replace_span.end,
+                &fix.replacement,
+            );
+            self.set_source(next, registry);
+        }
+    }
+
+    /// Undoes the latest `.pscript` edit.
+    pub fn undo(&mut self, registry: &BehaviorRegistry) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.source.clone());
+        self.source = prev;
+        self.draft_rev += 1;
+        self.recompile(registry);
+        true
+    }
+
+    /// Redoes the latest undone `.pscript` edit.
+    pub fn redo(&mut self, registry: &BehaviorRegistry) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.source.clone());
+        self.source = next;
+        self.draft_rev += 1;
+        self.recompile(registry);
+        true
+    }
+
+    /// Marks the current draft as saved (`Save` works even when `error_count() > 0`!).
+    pub fn mark_saved(&mut self) {
+        self.saved_source = self.source.clone();
+        self.saved_rev = Some(self.draft_rev);
+    }
+}
+
+/// Isolated disposable preview used by `Run example` in the offline `F1` Help manual.
+/// Never touches project files, `SceneDocument`, or `UndoStack`!
+pub struct DisposableManualPreview {
+    /// Symbol whose example is running (`"say"`, `"on interact"`, etc.).
+    pub symbol: String,
+    /// Example `.pscript` snippet executed in isolation.
+    pub example_source: String,
+    /// Sandboxed `ScriptRuntime` with strict caps.
+    runtime: ScriptRuntime,
+    /// Current tick in the throwaway preview.
+    pub tick: u64,
+    /// Next interaction sequence.
+    next_seq: u64,
+    /// Latest speaker name (`"Rowan"`).
+    pub speaker: String,
+    /// Latest dialogue line produced by the disposable example (`None` if no cue emitted yet).
+    pub latest_line: Option<String>,
+    /// Full log of lines shown in this throwaway preview.
+    pub history: Vec<String>,
+}
+
+impl DisposableManualPreview {
+    /// Compiles and runs `entry.example_pscript` once in a sandboxed throwaway `ScriptRuntime`.
+    pub fn start(entry: &ManualEntry, registry: &BehaviorRegistry) -> Result<Self, String> {
+        let compiled = compile_pscript("manual/example.pscript", &entry.example_pscript, registry);
+        let Some(artifact) = compiled.artifact else {
+            let msg = compiled
+                .diagnostics
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "Example failed to compile.".to_owned());
+            return Err(msg);
+        };
+
+        let mut runtime = ScriptRuntime::new().with_limits(ExecutionLimits {
+            max_instructions: 1_000,
+            max_call_depth: 8,
+            max_effects_per_invocation: 16,
+            max_timers_per_instance: 16,
+        });
+        runtime.register_behavior(artifact);
+        runtime.register_session("manual_viewer", 1);
+        runtime.spawn_instance(100, "manual/example.pscript", BTreeMap::new())?;
+
+        let mut preview = Self {
+            symbol: entry.symbol.clone(),
+            example_source: entry.example_pscript.clone(),
+            runtime,
+            tick: 1,
+            next_seq: 1,
+            speaker: "Rowan".to_owned(),
+            latest_line: None,
+            history: Vec::new(),
+        };
+        preview.interact_again();
+        Ok(preview)
+    }
+
+    /// Triggers another `interact(player)` event inside the disposable preview.
+    pub fn interact_again(&mut self) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let out = self.runtime.step_tick(
+            self.tick,
+            &[InteractionIntent {
+                session: "manual_viewer".to_owned(),
+                sequence: seq,
+                target: 100,
+            }],
+            None,
+        );
+        self.tick += 1;
+        for cue in out.dialogue {
+            self.latest_line = Some(cue.text.clone());
+            self.history.push(cue.text);
+        }
+        // Also step 2 follow-up ticks in case the example demonstrates `after 2 ticks emit ...`!
+        for _ in 0..2 {
+            let timer_out = self.runtime.step_tick(self.tick, &[], None);
+            self.tick += 1;
+            for cue in timer_out.dialogue {
+                self.latest_line = Some(cue.text.clone());
+                self.history.push(cue.text);
+            }
+        }
+    }
+}
+
+/// Studio-wide `.pscript` workspace, multi-file package compiler, and offline `F1` manual state.
+pub struct ScriptWorkspaceState {
+    /// Active central surface (`Map` or `Script`).
+    pub surface: WorkspaceSurface,
+    /// `Cards` vs `Text` mode inside `WorkspaceSurface::Script`.
+    pub view_mode: ScriptViewMode,
+    /// `Outline` vs `Problems` left sidebar tab.
+    pub left_tab: ScriptLeftTab,
+    /// Currently open `.pscript` asset path (`Some("behaviors/guide.pscript")`).
+    pub active_script: Option<String>,
+    /// Scene entity whose Inspector opened the current script (`Some(rowan_id)`).
+    pub owner_entity: Option<SceneEntityId>,
+    /// Project `.pscript` documents keyed by normalized relative path.
+    pub documents: BTreeMap<String, ScriptDocument>,
+    /// Frozen game-agnostic `BehaviorRegistry` (`patina.interact`, `patina.show_dialogue`, etc.).
+    pub behavior_registry: BehaviorRegistry,
+    /// Bundled offline `F1` manual pages.
+    pub manual_entries: Vec<ManualEntry>,
+    /// Whether the right-hand offline `Help (F1)` drawer is open in the Script Workspace.
+    pub help_open: bool,
+    /// Search query in the offline `Help (F1)` manual.
+    pub help_query: String,
+    /// Currently displayed `ManualEntry::symbol` (`"say"`, `"on interact"`, etc.).
+    pub selected_manual_symbol: String,
+    /// Active disposable `Run example` preview inside `Help (F1)`.
+    pub example_preview: Option<DisposableManualPreview>,
+    /// Preview/confirmation banner shown when `Copy to project` is clicked (`None` until requested).
+    pub pending_copy_snippet: Option<(String, String)>,
+    /// Synchronized span selection across `Cards`, `Text`, `Outline`, and `Problems`.
+    pub selected_span: Option<Span>,
+    /// Index of the focused diagnostic in the active `ScriptDocument`.
+    pub selected_diagnostic: Option<usize>,
+    /// Red banner displayed when cold `Play (F5)` is blocked by a compile error.
+    pub blocked_play_banner: Option<String>,
+    /// Find & Replace bar visibility in `Text` view (`Ctrl+F`).
+    pub find_open: bool,
+    /// Find search term.
+    pub find_query: String,
+    /// Replace text.
+    pub replace_query: String,
+    /// Adjustable code & card font size (`12.0..=22.0`, default `15.0`).
+    pub font_size_px: f32,
+}
+
+impl Default for ScriptWorkspaceState {
+    fn default() -> Self {
+        Self::new_with_sample()
+    }
+}
+
+impl ScriptWorkspaceState {
+    /// Initializes the Script Workspace with `BehaviorRegistry::with_patina_defaults()`,
+    /// the offline manual, and a clean starter `"behaviors/guide.pscript"` asset.
+    pub fn new_with_sample() -> Self {
+        let mut behavior_registry = BehaviorRegistry::with_patina_defaults();
+        behavior_registry.freeze();
+        let manual_entries = behavior_registry.offline_manual();
+
+        let mut documents = BTreeMap::new();
+        let sample_doc = ScriptDocument::new(
+            "behaviors/guide.pscript",
+            TALKING_CHARACTER_TEMPLATE,
+            true,
+            &behavior_registry,
+        );
+        documents.insert("behaviors/guide.pscript".to_owned(), sample_doc);
+
+        Self {
+            surface: WorkspaceSurface::Map,
+            view_mode: ScriptViewMode::Cards,
+            left_tab: ScriptLeftTab::Outline,
+            active_script: Some("behaviors/guide.pscript".to_owned()),
+            owner_entity: None,
+            documents,
+            behavior_registry,
+            manual_entries,
+            help_open: true,
+            help_query: String::new(),
+            selected_manual_symbol: "say".to_owned(),
+            example_preview: None,
+            pending_copy_snippet: None,
+            selected_span: None,
+            selected_diagnostic: None,
+            blocked_play_banner: None,
+            find_open: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            font_size_px: 15.0,
+        }
+    }
+
+    /// Borrows the currently open `ScriptDocument`.
+    pub fn active_doc(&self) -> Option<&ScriptDocument> {
+        let path = self.active_script.as_deref()?;
+        self.documents.get(path)
+    }
+
+    /// Mutably borrows the currently open `ScriptDocument`.
+    pub fn active_doc_mut(&mut self) -> Option<&mut ScriptDocument> {
+        let path = self.active_script.clone()?;
+        self.documents.get_mut(&path)
+    }
+
+    /// True if any `.pscript` document has unsaved draft changes.
+    pub fn has_dirty_scripts(&self) -> bool {
+        self.documents.values().any(ScriptDocument::is_dirty)
+    }
+
+    /// Re-links all `.pscript` documents together via `compile_package` so `extends` inheritance
+    /// and transitive `artifact_hash` invalidation stay synchronized across files!
+    pub fn recompile_all_package(&mut self) {
+        let sources: BTreeMap<String, String> = self
+            .documents
+            .iter()
+            .map(|(k, d)| (k.clone(), d.source.clone()))
+            .collect();
+        let pkg = compile_package(&sources, &self.behavior_registry);
+        for (path, doc) in &mut self.documents {
+            let single = compile_pscript(path, &doc.source, &self.behavior_registry);
+            let ast = pkg.asts.get(path).cloned().or(single.ast);
+            let artifact = pkg.artifacts.get(path).cloned().or(single.artifact);
+            let diagnostics = if single.diagnostics.is_empty() && artifact.is_none() {
+                pkg.diagnostics.clone()
+            } else {
+                single.diagnostics
+            };
+            if let Some(ref parsed_ast) = ast {
+                doc.cards = build_cards_from_ast(parsed_ast, &doc.source);
+                doc.cards_stale = diagnostics.iter().any(|d| d.code == "PS0001");
+            } else {
+                doc.cards_stale = true;
+            }
+            doc.compile = CompileResult {
+                ast,
+                artifact,
+                diagnostics,
+            };
+        }
+    }
+
+    /// Ensures a `.pscript` document exists for `template` (allocating a fresh path if needed when
+    /// `EmptyScript` or `ToggleMarker` is chosen) and returns its `asset_path`.
+    pub fn ensure_template_script(
+        &mut self,
+        template: BehaviorTemplateKind,
+        preferred_slug: Option<&str>,
+    ) -> String {
+        let base_path = match (template, preferred_slug) {
+            (BehaviorTemplateKind::TalkingCharacter, Some(slug)) if !slug.is_empty() => {
+                format!("behaviors/{slug}.pscript")
+            }
+            _ => template.default_asset_path().to_owned(),
+        };
+
+        if !self.documents.contains_key(&base_path) {
+            let doc = ScriptDocument::new(
+                base_path.clone(),
+                template.template_source(),
+                false,
+                &self.behavior_registry,
+            );
+            self.documents.insert(base_path.clone(), doc);
+            self.recompile_all_package();
+        }
+        base_path
+    }
+
+    /// Opens `asset_path` inside `WorkspaceSurface::Script` beside/in place of the Map.
+    pub fn open_script(&mut self, asset_path: &str, owner: Option<SceneEntityId>) {
+        if !self.documents.contains_key(asset_path) {
+            let doc = ScriptDocument::new(
+                asset_path.to_owned(),
+                TALKING_CHARACTER_TEMPLATE,
+                false,
+                &self.behavior_registry,
+            );
+            self.documents.insert(asset_path.to_owned(), doc);
+            self.recompile_all_package();
+        }
+        self.active_script = Some(asset_path.to_owned());
+        if owner.is_some() {
+            self.owner_entity = owner;
+        }
+        self.surface = WorkspaceSurface::Script;
+    }
+
+    /// Opens the offline `F1` Help panel focused on `symbol` (falling back to `"say"` if unknown).
+    pub fn open_help_for_symbol(&mut self, symbol: &str) {
+        self.help_open = true;
+        let normalized = symbol.trim();
+        if let Some(found) = self
+            .manual_entries
+            .iter()
+            .find(|m| m.symbol.eq_ignore_ascii_case(normalized) || normalized.contains(&m.symbol))
+        {
+            self.selected_manual_symbol = found.symbol.clone();
+        }
+    }
+
+    /// Runs the currently selected `ManualEntry` inside a throwaway `DisposableManualPreview`!
+    pub fn run_selected_manual_example(&mut self) -> Result<(), String> {
+        let Some(entry) = self
+            .manual_entries
+            .iter()
+            .find(|m| m.symbol == self.selected_manual_symbol)
+            .cloned()
+        else {
+            return Err("No manual entry selected.".to_owned());
+        };
+        let preview = DisposableManualPreview::start(&entry, &self.behavior_registry)?;
+        self.example_preview = Some(preview);
+        Ok(())
+    }
+
+    /// Stages a `Copy to project` preview (`destination_path, example_source`) without mutating files until confirmed!
+    pub fn request_copy_manual_example_to_project(&mut self) {
+        if let Some(entry) = self
+            .manual_entries
+            .iter()
+            .find(|m| m.symbol == self.selected_manual_symbol)
+        {
+            let slug: String = entry
+                .symbol
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let dest = format!("behaviors/example_{slug}.pscript");
+            self.pending_copy_snippet = Some((dest, entry.example_pscript.clone()));
+        }
+    }
+
+    /// Confirms importing the staged manual example as a project `.pscript` asset.
+    pub fn confirm_copy_manual_example(&mut self) -> Option<String> {
+        let (dest, src) = self.pending_copy_snippet.take()?;
+        let doc = ScriptDocument::new(dest.clone(), src, false, &self.behavior_registry);
+        self.documents.insert(dest.clone(), doc);
+        self.recompile_all_package();
+        Some(dest)
+    }
+
+    /// Resolves the project root directory beside a `*.scene.json` file (`scenes/foo.scene.json` -> parent of `scenes/` if named `scenes`, else `scene_path.parent()`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn project_root_for_scene(scene_path: &Path) -> PathBuf {
+        let parent = scene_path.parent().unwrap_or_else(|| Path::new("."));
+        if parent.file_name().and_then(|s| s.to_str()) == Some("scenes") {
+            parent.parent().unwrap_or(parent).to_path_buf()
+        } else {
+            parent.to_path_buf()
+        }
+    }
+
+    /// Writes all `.pscript` drafts (including incomplete work with errors!) to disk under `project_root_for_scene(scene_path)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_all_drafts_near(&mut self, scene_path: &Path) -> Result<(), String> {
+        let root = Self::project_root_for_scene(scene_path);
+        for (rel_path, doc) in &mut self.documents {
+            // Only write dirty scripts or scripts explicitly referenced/created on disk.
+            if !doc.is_dirty() && !root.join(rel_path).exists() {
+                continue;
+            }
+            let full = root.join(rel_path);
+            if let Some(dir) = full.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("Failed creating `{}`: {e}", dir.display()))?;
+            }
+            std::fs::write(&full, doc.source.as_bytes())
+                .map_err(|e| format!("Failed saving script `{}`: {e}", full.display()))?;
+            doc.mark_saved();
+        }
+        Ok(())
+    }
+
+    /// Loads any `.pscript` files referenced by `referenced_assets` from `project_root_for_scene(scene_path)`,
+    /// preserving invalid/incomplete drafts intact!
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_referenced_drafts_near<'a>(
+        &mut self,
+        scene_path: &Path,
+        referenced_assets: impl IntoIterator<Item = &'a str>,
+    ) {
+        let root = Self::project_root_for_scene(scene_path);
+        for rel in referenced_assets {
+            let full = root.join(rel);
+            if let Ok(text) = std::fs::read_to_string(&full) {
+                let doc = ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
+                self.documents.insert(rel.to_owned(), doc);
+            }
+        }
+        self.recompile_all_package();
+    }
+}

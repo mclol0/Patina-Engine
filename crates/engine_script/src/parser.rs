@@ -1,0 +1,1331 @@
+//! Hand-written `.pscript` lexer and recursive-descent parser with exact UTF-8 byte `Span`s
+//! (`SCRIPTING_DESIGN.md` §Language v1).
+
+use crate::ast::{
+    BinOp, Expr, ExprKind, FieldDecl, HandlerDecl, MemberDecl, NamedArg, ObjectDecl, ProcDecl,
+    ScriptFile, SignalDecl, Stmt, StmtKind, TypedParam, UnaryOp, VerbDecl,
+};
+use crate::types::{DiagnosticSeverity, ScriptDiagnostic, ScriptType, Span};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Int(i64),
+    Str(String),
+    Newline,
+    LParen,
+    RParen,
+    LAngle,
+    RAngle,
+    Colon,
+    Comma,
+    Dot,
+    At,
+    Assign,
+    Arrow, // ->
+    EqEq,
+    BangEq,
+    LtEq,
+    GtEq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokKind,
+    span: Span,
+}
+
+/// Parses `source` into a `ScriptFile` AST plus any syntax diagnostics (`PS0001`).
+pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>) {
+    let mut diags = Vec::new();
+    let tokens = lex(source, &mut diags);
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        diags,
+    };
+    let file = parser.parse_file();
+    (file, parser.diags)
+}
+
+fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
+    let mut out = Vec::new();
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut col = 1u32;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                if b != b'\r' {
+                    col += 1;
+                }
+            }
+            b'\n' => {
+                let sp = Span {
+                    start: i,
+                    end: i + 1,
+                    line,
+                    col,
+                    end_line: line,
+                    end_col: col + 1,
+                };
+                out.push(Token {
+                    kind: TokKind::Newline,
+                    span: sp,
+                });
+                i += 1;
+                line += 1;
+                col = 1;
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let start = i;
+                let s_line = line;
+                let s_col = col;
+                i += 1;
+                col += 1;
+                let mut val = String::new();
+                let mut closed = false;
+                while i < len {
+                    let ch = source[i..].chars().next().unwrap_or('\0');
+                    if ch == '"' {
+                        i += 1;
+                        col += 1;
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\n' {
+                        break;
+                    }
+                    if ch == '\\' {
+                        i += 1;
+                        col += 1;
+                        if i < len {
+                            let esc = source[i..].chars().next().unwrap_or('\0');
+                            i += esc.len_utf8();
+                            col += 1;
+                            match esc {
+                                '"' => val.push('"'),
+                                '\\' => val.push('\\'),
+                                '/' => val.push('/'),
+                                'n' => val.push('\n'),
+                                'r' => val.push('\r'),
+                                't' => val.push('\t'),
+                                other => val.push(other),
+                            }
+                        }
+                    } else {
+                        val.push(ch);
+                        i += ch.len_utf8();
+                        col += 1;
+                    }
+                }
+                let sp = Span {
+                    start,
+                    end: i,
+                    line: s_line,
+                    col: s_col,
+                    end_line: line,
+                    end_col: col,
+                };
+                if !closed {
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0001".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: "Unterminated string literal".to_owned(),
+                        message: "Add a closing `\"` at the end of this text.".to_owned(),
+                        span: sp,
+                        quick_fix: None,
+                    });
+                }
+                out.push(Token {
+                    kind: TokKind::Str(val),
+                    span: sp,
+                });
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                let s_col = col;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+                let sp = Span {
+                    start,
+                    end: i,
+                    line,
+                    col: s_col,
+                    end_line: line,
+                    end_col: col,
+                };
+                match source[start..i].parse::<i64>() {
+                    Ok(n) => out.push(Token {
+                        kind: TokKind::Int(n),
+                        span: sp,
+                    }),
+                    Err(_) => {
+                        diags.push(ScriptDiagnostic {
+                            code: "PS0001".to_owned(),
+                            severity: DiagnosticSeverity::Error,
+                            title: "Integer literal out of 64-bit range".to_owned(),
+                            message: format!(
+                                "`{}` does not fit in a signed 64-bit `Int`.",
+                                &source[start..i]
+                            ),
+                            span: sp,
+                            quick_fix: None,
+                        });
+                        out.push(Token {
+                            kind: TokKind::Int(0),
+                            span: sp,
+                        });
+                    }
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                let s_col = col;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                    col += 1;
+                }
+                let sp = Span {
+                    start,
+                    end: i,
+                    line,
+                    col: s_col,
+                    end_line: line,
+                    end_col: col,
+                };
+                out.push(Token {
+                    kind: TokKind::Ident(source[start..i].to_owned()),
+                    span: sp,
+                });
+            }
+            _ => {
+                let start = i;
+                let s_col = col;
+                let next = bytes.get(i + 1).copied();
+                let (kind, adv) = match (b, next) {
+                    (b'-', Some(b'>')) => (Some(TokKind::Arrow), 2),
+                    (b'=', Some(b'=')) => (Some(TokKind::EqEq), 2),
+                    (b'!', Some(b'=')) => (Some(TokKind::BangEq), 2),
+                    (b'<', Some(b'=')) => (Some(TokKind::LtEq), 2),
+                    (b'>', Some(b'=')) => (Some(TokKind::GtEq), 2),
+                    (b'(', _) => (Some(TokKind::LParen), 1),
+                    (b')', _) => (Some(TokKind::RParen), 1),
+                    (b'<', _) => (Some(TokKind::LAngle), 1),
+                    (b'>', _) => (Some(TokKind::RAngle), 1),
+                    (b':', _) => (Some(TokKind::Colon), 1),
+                    (b',', _) => (Some(TokKind::Comma), 1),
+                    (b'.', _) => (Some(TokKind::Dot), 1),
+                    (b'@', _) => (Some(TokKind::At), 1),
+                    (b'=', _) => (Some(TokKind::Assign), 1),
+                    (b'+', _) => (Some(TokKind::Plus), 1),
+                    (b'-', _) => (Some(TokKind::Minus), 1),
+                    (b'*', _) => (Some(TokKind::Star), 1),
+                    (b'/', _) => (Some(TokKind::Slash), 1),
+                    (b'%', _) => (Some(TokKind::Percent), 1),
+                    _ => (None, 1),
+                };
+                if let Some(k) = kind {
+                    i += adv;
+                    col += adv as u32;
+                    out.push(Token {
+                        kind: k,
+                        span: Span {
+                            start,
+                            end: i,
+                            line,
+                            col: s_col,
+                            end_line: line,
+                            end_col: col,
+                        },
+                    });
+                } else {
+                    let ch = source[i..].chars().next().unwrap_or('?');
+                    i += ch.len_utf8();
+                    col += 1;
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0001".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Unexpected character `{ch}`"),
+                        message: format!("Patina Script did not expect `{ch}` here."),
+                        span: Span {
+                            start,
+                            end: i,
+                            line,
+                            col: s_col,
+                            end_line: line,
+                            end_col: col,
+                        },
+                        quick_fix: None,
+                    });
+                }
+            }
+        }
+    }
+
+    out.push(Token {
+        kind: TokKind::Eof,
+        span: Span {
+            start: len,
+            end: len,
+            line,
+            col,
+            end_line: line,
+            end_col: col,
+        },
+    });
+    out
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    diags: Vec<ScriptDiagnostic>,
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(&self.peek().kind, TokKind::Ident(s) if s == kw)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> Option<Span> {
+        if self.is_kw(kw) {
+            Some(self.bump().span)
+        } else {
+            None
+        }
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek().kind, TokKind::Newline) {
+            self.bump();
+        }
+    }
+
+    fn expect_line_end(&mut self) {
+        if matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+            self.skip_newlines();
+        } else {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                "Expected end of line",
+                "Start the next statement on a new line.",
+            );
+            while !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                self.bump();
+            }
+            self.skip_newlines();
+        }
+    }
+
+    fn error(&mut self, span: Span, title: impl Into<String>, message: impl Into<String>) {
+        self.diags.push(ScriptDiagnostic {
+            code: "PS0001".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            title: title.into(),
+            message: message.into(),
+            span,
+            quick_fix: None,
+        });
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Option<(String, Span)> {
+        match &self.peek().kind {
+            TokKind::Ident(_) => {
+                let tok = self.bump();
+                if let TokKind::Ident(s) = tok.kind {
+                    Some((s, tok.span))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let sp = self.peek().span;
+                self.error(
+                    sp,
+                    format!("Expected {what}"),
+                    format!("Provide a valid {what} identifier here."),
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_qualified_name(&mut self, what: &str) -> Option<(String, Span)> {
+        let (mut name, mut span) = self.expect_ident(what)?;
+        while matches!(self.peek().kind, TokKind::Dot) {
+            self.bump();
+            let (seg, seg_sp) = self.expect_ident("identifier after `.`")?;
+            name.push('.');
+            name.push_str(&seg);
+            span = span.cover(seg_sp);
+        }
+        Some((name, span))
+    }
+
+    fn parse_file(&mut self) -> Option<ScriptFile> {
+        self.skip_newlines();
+
+        let module_name = if self.eat_kw("module").is_some() {
+            let q = self.parse_qualified_name("module name")?;
+            self.expect_line_end();
+            Some(q)
+        } else {
+            None
+        };
+
+        let mut imports = Vec::new();
+        while self.eat_kw("import").is_some() {
+            if let Some(imp) = self.parse_qualified_name("import path") {
+                imports.push(imp);
+            }
+            self.expect_line_end();
+        }
+
+        let Some(obj_start) = self.eat_kw("object") else {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                "Expected `object` declaration",
+                "Every `.pscript` file begins with `object Name ... end`.",
+            );
+            return None;
+        };
+
+        let (obj_name, name_span) = self.expect_ident("object name")?;
+        let extends = if self.eat_kw("extends").is_some() {
+            Some(self.parse_qualified_name("parent object type")?)
+        } else {
+            None
+        };
+        self.expect_line_end();
+
+        let mut members = Vec::new();
+        while !self.is_kw("end") && !matches!(self.peek().kind, TokKind::Eof) {
+            if let Some(m) = self.parse_member() {
+                members.push(m);
+            } else {
+                // Recover to next line so remaining handlers/declarations still parse cleanly!
+                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                    self.bump();
+                }
+                self.skip_newlines();
+            }
+        }
+
+        let end_sp = if let Some(sp) = self.eat_kw("end") {
+            sp
+        } else {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                format!("Unclosed `object {obj_name}`"),
+                "Add `end` at the bottom of the object definition.",
+            );
+            sp
+        };
+        self.skip_newlines();
+
+        Some(ScriptFile {
+            module_name,
+            imports,
+            object: ObjectDecl {
+                name: obj_name,
+                name_span,
+                extends,
+                members,
+                span: obj_start.cover(end_sp),
+            },
+        })
+    }
+
+    fn parse_optional_id_annotation(&mut self) -> Option<String> {
+        if !matches!(self.peek().kind, TokKind::At) {
+            return None;
+        }
+        self.bump();
+        let (attr, sp) = self.expect_ident("annotation name")?;
+        if attr != "id" {
+            self.error(
+                sp,
+                "Unknown annotation",
+                "Only `@id(\"stable_id\")` is supported in v1.",
+            );
+        }
+        if matches!(self.peek().kind, TokKind::LParen) {
+            self.bump();
+        }
+        let stable = match &self.peek().kind {
+            TokKind::Str(_) => {
+                if let TokKind::Str(s) = self.bump().kind {
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let s = self.peek().span;
+                self.error(
+                    s,
+                    "Expected string in `@id(...)`",
+                    "Write `@id(\"old_field_name\")`.",
+                );
+                None
+            }
+        };
+        if matches!(self.peek().kind, TokKind::RParen) {
+            self.bump();
+        }
+        self.expect_line_end();
+        stable
+    }
+
+    fn parse_member(&mut self) -> Option<MemberDecl> {
+        self.skip_newlines();
+        let stable_id_attr = self.parse_optional_id_annotation();
+        let start_sp = self.peek().span;
+        let is_override = self.eat_kw("override").is_some();
+
+        if self.eat_kw("state").is_some() {
+            let (name, name_span) = self.expect_ident("state field name")?;
+            self.expect_colon()?;
+            let ty = self.parse_type()?;
+            self.expect_assign()?;
+            let default_expr = self.parse_expr()?;
+            let span = start_sp.cover(default_expr.span);
+            self.expect_line_end();
+            Some(MemberDecl::State(FieldDecl {
+                stable_id_attr,
+                is_override,
+                name,
+                name_span,
+                ty,
+                default_expr,
+                span,
+            }))
+        } else if self.eat_kw("param").is_some() {
+            let (name, name_span) = self.expect_ident("parameter name")?;
+            self.expect_colon()?;
+            let ty = self.parse_type()?;
+            self.expect_assign()?;
+            let default_expr = self.parse_expr()?;
+            let span = start_sp.cover(default_expr.span);
+            self.expect_line_end();
+            Some(MemberDecl::Param(FieldDecl {
+                stable_id_attr,
+                is_override,
+                name,
+                name_span,
+                ty,
+                default_expr,
+                span,
+            }))
+        } else if self.eat_kw("signal").is_some() {
+            let (name, name_span) = self.expect_ident("signal name")?;
+            let params = self.parse_typed_params()?;
+            let end_sp = self.tokens[self.pos.saturating_sub(1)].span;
+            self.expect_line_end();
+            Some(MemberDecl::Signal(SignalDecl {
+                stable_id_attr,
+                name,
+                name_span,
+                params,
+                span: start_sp.cover(end_sp),
+            }))
+        } else if self.eat_kw("on").is_some() {
+            let (trigger, trigger_span) = self.parse_qualified_name("trigger name")?;
+            let params = self.parse_untyped_names()?;
+            self.expect_line_end();
+            let body = self.parse_block_until(&["end"]);
+            let end_sp = self.eat_kw("end").unwrap_or(trigger_span);
+            self.expect_line_end();
+            Some(MemberDecl::Handler(HandlerDecl {
+                stable_id_attr,
+                trigger,
+                trigger_span,
+                params,
+                body,
+                span: start_sp.cover(end_sp),
+            }))
+        } else if self.eat_kw("proc").is_some() {
+            let (name, name_span) = self.expect_ident("procedure name")?;
+            let params = self.parse_typed_params()?;
+            let return_type = if matches!(self.peek().kind, TokKind::Arrow) {
+                self.bump();
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect_line_end();
+            let body = self.parse_block_until(&["end"]);
+            let end_sp = self.eat_kw("end").unwrap_or(name_span);
+            self.expect_line_end();
+            Some(MemberDecl::Proc(ProcDecl {
+                is_override,
+                name,
+                name_span,
+                params,
+                return_type,
+                body,
+                span: start_sp.cover(end_sp),
+            }))
+        } else if self.eat_kw("verb").is_some() {
+            let (name, name_span) = self.expect_ident("verb name")?;
+            let params = self.parse_typed_params()?;
+            if self.eat_kw("label").is_none() {
+                let s = self.peek().span;
+                self.error(
+                    s,
+                    "Expected `label` on verb",
+                    "Write `verb talk(player: Entity) label \"Talk\"`.",
+                );
+            }
+            let label = match &self.peek().kind {
+                TokKind::Str(_) => {
+                    if let TokKind::Str(s) = self.bump().kind {
+                        s
+                    } else {
+                        name.clone()
+                    }
+                }
+                _ => name.clone(),
+            };
+            self.expect_line_end();
+            if self.eat_kw("require").is_none() {
+                let s = self.peek().span;
+                self.error(
+                    s,
+                    "Expected `require` predicate in verb",
+                    "Every verb begins with `require <condition>` to validate authority.",
+                );
+            }
+            let require_expr = self.parse_expr()?;
+            self.expect_line_end();
+            let body = self.parse_block_until(&["end"]);
+            let end_sp = self.eat_kw("end").unwrap_or(name_span);
+            self.expect_line_end();
+            Some(MemberDecl::Verb(VerbDecl {
+                is_override,
+                name,
+                name_span,
+                params,
+                label,
+                require_expr,
+                body,
+                span: start_sp.cover(end_sp),
+            }))
+        } else {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                "Unexpected declaration inside `object`",
+                "Expected `state`, `param`, `signal`, `on`, `proc`, `verb`, or `end`.",
+            );
+            None
+        }
+    }
+
+    fn expect_colon(&mut self) -> Option<()> {
+        if matches!(self.peek().kind, TokKind::Colon) {
+            self.bump();
+            Some(())
+        } else {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `:`", "Add `:` before the type name.");
+            None
+        }
+    }
+
+    fn expect_assign(&mut self) -> Option<()> {
+        if matches!(self.peek().kind, TokKind::Assign) {
+            self.bump();
+            Some(())
+        } else {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `=`", "Add `= <value>` here.");
+            None
+        }
+    }
+
+    fn parse_type(&mut self) -> Option<ScriptType> {
+        let (tname, sp) = self.expect_ident("type name")?;
+        match tname.as_str() {
+            "Bool" => Some(ScriptType::Bool),
+            "Int" => Some(ScriptType::Int),
+            "Text" => Some(ScriptType::Text),
+            "Entity" => Some(ScriptType::Entity),
+            "Tile" => Some(ScriptType::Tile),
+            "Asset" => {
+                if matches!(self.peek().kind, TokKind::LAngle) {
+                    self.bump();
+                    let (kind, _) = self.expect_ident("asset kind inside `Asset<...>`")?;
+                    if matches!(self.peek().kind, TokKind::RAngle) {
+                        self.bump();
+                    }
+                    Some(ScriptType::Asset(kind))
+                } else {
+                    Some(ScriptType::Asset("Any".to_owned()))
+                }
+            }
+            other => {
+                self.error(
+                    sp,
+                    format!("Unknown type `{other}`"),
+                    "Supported types are `Bool`, `Int`, `Text`, `Entity`, `Tile`, and `Asset<Kind>`.",
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_typed_params(&mut self) -> Option<Vec<TypedParam>> {
+        if !matches!(self.peek().kind, TokKind::LParen) {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `(`", "Open parameter list with `(`.");
+            return None;
+        }
+        self.bump();
+        let mut out = Vec::new();
+        while !matches!(
+            self.peek().kind,
+            TokKind::RParen | TokKind::Eof | TokKind::Newline
+        ) {
+            let (name, name_span) = self.expect_ident("parameter name")?;
+            self.expect_colon()?;
+            let ty = self.parse_type()?;
+            out.push(TypedParam {
+                name,
+                name_span,
+                ty,
+            });
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek().kind, TokKind::RParen) {
+            self.bump();
+        } else {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `)`", "Close parameter list with `)`.");
+        }
+        Some(out)
+    }
+
+    fn parse_untyped_names(&mut self) -> Option<Vec<(String, Span)>> {
+        if !matches!(self.peek().kind, TokKind::LParen) {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `(`", "Write `on interact(player)`.");
+            return None;
+        }
+        self.bump();
+        let mut out = Vec::new();
+        while !matches!(
+            self.peek().kind,
+            TokKind::RParen | TokKind::Eof | TokKind::Newline
+        ) {
+            let item = self.expect_ident("event parameter")?;
+            if matches!(self.peek().kind, TokKind::Colon) {
+                self.bump();
+                let _ = self.parse_type()?;
+            }
+            out.push(item);
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek().kind, TokKind::RParen) {
+            self.bump();
+        }
+        Some(out)
+    }
+
+    fn parse_block_until(&mut self, terminators: &[&str]) -> Vec<Stmt> {
+        let mut stmts = Vec::new();
+        self.skip_newlines();
+        while !matches!(self.peek().kind, TokKind::Eof) {
+            if terminators.iter().any(|kw| self.is_kw(kw)) {
+                break;
+            }
+            if let Some(st) = self.parse_stmt() {
+                stmts.push(st);
+            } else {
+                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                    self.bump();
+                }
+                self.skip_newlines();
+            }
+        }
+        stmts
+    }
+
+    fn parse_stmt(&mut self) -> Option<Stmt> {
+        let start_sp = self.peek().span;
+
+        if self.eat_kw("let").is_some() {
+            let (name, name_span) = self.expect_ident("local variable name")?;
+            self.expect_assign()?;
+            let value = self.parse_expr()?;
+            let span = start_sp.cover(value.span);
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Let {
+                    name,
+                    name_span,
+                    value,
+                },
+                span,
+            })
+        } else if self.eat_kw("set").is_some() {
+            let (name, name_span) = self.expect_ident("state variable name")?;
+            self.expect_assign()?;
+            let value = self.parse_expr()?;
+            let span = start_sp.cover(value.span);
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Set {
+                    name,
+                    name_span,
+                    value,
+                },
+                span,
+            })
+        } else if self.eat_kw("say").is_some() {
+            let text = self.parse_expr()?;
+            if self.eat_kw("to").is_none() {
+                let sp = self.peek().span;
+                self.error(
+                    sp,
+                    "Expected `to` in `say` statement",
+                    "Write `say \"Hello!\" to player`.",
+                );
+                return None;
+            }
+            let recipient = self.parse_expr()?;
+            let span = start_sp.cover(recipient.span);
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Say { text, recipient },
+                span,
+            })
+        } else if self.eat_kw("do").is_some() {
+            let (target, target_span) = self.parse_qualified_name("action name")?;
+            let (args, close_sp) = self.parse_named_args()?;
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Do {
+                    target,
+                    target_span,
+                    args,
+                },
+                span: start_sp.cover(close_sp),
+            })
+        } else if self.eat_kw("call").is_some() {
+            let (target, target_span) = self.parse_qualified_name("procedure name")?;
+            let (args, close_sp) = self.parse_named_args()?;
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Call {
+                    target,
+                    target_span,
+                    args,
+                },
+                span: start_sp.cover(close_sp),
+            })
+        } else if self.eat_kw("return").is_some() {
+            if matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                self.expect_line_end();
+                Some(Stmt {
+                    kind: StmtKind::Return { value: None },
+                    span: start_sp,
+                })
+            } else {
+                let v = self.parse_expr()?;
+                let sp = start_sp.cover(v.span);
+                self.expect_line_end();
+                Some(Stmt {
+                    kind: StmtKind::Return { value: Some(v) },
+                    span: sp,
+                })
+            }
+        } else if self.eat_kw("after").is_some() {
+            let delay = self.parse_expr()?;
+            if self.eat_kw("ticks").is_none() {
+                let sp = self.peek().span;
+                self.error(
+                    sp,
+                    "Expected `ticks`",
+                    "Write `after 30 ticks emit signal_name()`.",
+                );
+            }
+            if self.eat_kw("emit").is_none() {
+                let sp = self.peek().span;
+                self.error(
+                    sp,
+                    "Expected `emit`",
+                    "Write `after 30 ticks emit signal_name()`.",
+                );
+            }
+            let (trigger, trigger_span) = self.parse_qualified_name("signal or trigger")?;
+            let (args, close_sp) = self.parse_named_args()?;
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::AfterTicksEmit {
+                    delay,
+                    trigger,
+                    trigger_span,
+                    args,
+                },
+                span: start_sp.cover(close_sp),
+            })
+        } else if self.eat_kw("repeat").is_some() {
+            let count = self.parse_expr()?;
+            self.expect_line_end();
+            let body = self.parse_block_until(&["end"]);
+            let end_sp = self.eat_kw("end").unwrap_or(count.span);
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::Repeat { count, body },
+                span: start_sp.cover(end_sp),
+            })
+        } else if self.eat_kw("if").is_some() {
+            let cond = self.parse_expr()?;
+            self.expect_line_end();
+            let then_branch = self.parse_block_until(&["else", "end"]);
+            let else_branch = if self.eat_kw("else").is_some() {
+                self.expect_line_end();
+                self.parse_block_until(&["end"])
+            } else {
+                Vec::new()
+            };
+            let end_sp = self.eat_kw("end").unwrap_or(cond.span);
+            self.expect_line_end();
+            Some(Stmt {
+                kind: StmtKind::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                },
+                span: start_sp.cover(end_sp),
+            })
+        } else {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                "Unexpected statement",
+                "Expected `say`, `if`, `set`, `let`, `do`, `call`, `after`, `repeat`, or `return`.",
+            );
+            None
+        }
+    }
+
+    fn parse_named_args(&mut self) -> Option<(Vec<NamedArg>, Span)> {
+        if !matches!(self.peek().kind, TokKind::LParen) {
+            let sp = self.peek().span;
+            self.error(
+                sp,
+                "Expected `(`",
+                "Call arguments must use `(name: value)`.",
+            );
+            return None;
+        }
+        self.bump();
+        let mut args = Vec::new();
+        while !matches!(
+            self.peek().kind,
+            TokKind::RParen | TokKind::Eof | TokKind::Newline
+        ) {
+            let (name, name_span) = self.expect_ident("argument name")?;
+            self.expect_colon()?;
+            let value = self.parse_expr()?;
+            args.push(NamedArg {
+                name,
+                name_span,
+                value,
+            });
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let close_sp = if matches!(self.peek().kind, TokKind::RParen) {
+            self.bump().span
+        } else {
+            let sp = self.peek().span;
+            self.error(sp, "Expected `)`", "Close argument list with `)`.");
+            sp
+        };
+        Some((args, close_sp))
+    }
+
+    // Precedence: or < and < ==/!= < </<=/ >/>= < +/- < *///% < unary not/- < primary
+    fn parse_expr(&mut self) -> Option<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_kw("or").is_some() {
+            let rhs = self.parse_and()?;
+            let sp = lhs.span.cover(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_equality()?;
+        while self.eat_kw("and").is_some() {
+            let rhs = self.parse_equality()?;
+            let sp = lhs.span.cover(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_equality(&mut self) -> Option<Expr> {
+        let lhs = self.parse_ordered_cmp()?;
+        let op = match self.peek().kind {
+            TokKind::EqEq => Some(BinOp::Eq),
+            TokKind::BangEq => Some(BinOp::Ne),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let op_sp = self.bump().span;
+            let rhs = self.parse_ordered_cmp()?;
+            if matches!(self.peek().kind, TokKind::EqEq | TokKind::BangEq) {
+                self.error(
+                    op_sp,
+                    "Chained comparisons are not allowed",
+                    "Combine comparisons explicitly with `and`.",
+                );
+            }
+            let sp = lhs.span.cover(rhs.span);
+            Ok::<Expr, ()>(Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            })
+            .ok()
+        } else {
+            Some(lhs)
+        }
+    }
+
+    fn parse_ordered_cmp(&mut self) -> Option<Expr> {
+        let lhs = self.parse_additive()?;
+        let op = match self.peek().kind {
+            TokKind::LAngle => Some(BinOp::Lt),
+            TokKind::LtEq => Some(BinOp::Le),
+            TokKind::RAngle => Some(BinOp::Gt),
+            TokKind::GtEq => Some(BinOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let op_sp = self.bump().span;
+            let rhs = self.parse_additive()?;
+            if matches!(
+                self.peek().kind,
+                TokKind::LAngle | TokKind::LtEq | TokKind::RAngle | TokKind::GtEq
+            ) {
+                self.error(
+                    op_sp,
+                    "Chained comparisons are not allowed",
+                    "Write `a < b and b < c` instead of chaining `<`.",
+                );
+            }
+            let sp = lhs.span.cover(rhs.span);
+            Some(Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            })
+        } else {
+            Some(lhs)
+        }
+    }
+
+    fn parse_additive(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek().kind {
+                TokKind::Plus => Some(BinOp::Add),
+                TokKind::Minus => Some(BinOp::Sub),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.bump();
+            let rhs = self.parse_multiplicative()?;
+            let sp = lhs.span.cover(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_multiplicative(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek().kind {
+                TokKind::Star => Some(BinOp::Mul),
+                TokKind::Slash => Some(BinOp::Div),
+                TokKind::Percent => Some(BinOp::Rem),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.bump();
+            let rhs = self.parse_unary()?;
+            let sp = lhs.span.cover(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span: sp,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<Expr> {
+        if let Some(sp) = self.eat_kw("not") {
+            let inner = self.parse_unary()?;
+            let full = sp.cover(inner.span);
+            return Some(Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(inner),
+                },
+                span: full,
+            });
+        }
+        if matches!(self.peek().kind, TokKind::Minus) {
+            let sp = self.bump().span;
+            let inner = self.parse_unary()?;
+            let full = sp.cover(inner.span);
+            return Some(Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(inner),
+                },
+                span: full,
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<Expr> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokKind::Int(n) => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::Int(n),
+                    span: tok.span,
+                })
+            }
+            TokKind::Str(s) => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::Text(s),
+                    span: tok.span,
+                })
+            }
+            TokKind::LParen => {
+                let open = self.bump().span;
+                let inner = self.parse_expr()?;
+                let close = if matches!(self.peek().kind, TokKind::RParen) {
+                    self.bump().span
+                } else {
+                    inner.span
+                };
+                Some(Expr {
+                    kind: inner.kind,
+                    span: open.cover(close),
+                })
+            }
+            TokKind::Ident(ref s) if s == "true" => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::Bool(true),
+                    span: tok.span,
+                })
+            }
+            TokKind::Ident(ref s) if s == "false" => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::Bool(false),
+                    span: tok.span,
+                })
+            }
+            TokKind::Ident(ref s) if s == "self" => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::SelfEntity,
+                    span: tok.span,
+                })
+            }
+            TokKind::Ident(ref s)
+                if s == "asset"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokKind::LParen)
+                    ) =>
+            {
+                let start = self.bump().span;
+                self.bump(); // (
+                let path = match &self.peek().kind {
+                    TokKind::Str(_) => {
+                        if let TokKind::Str(p) = self.bump().kind {
+                            p
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => {
+                        let sp = self.peek().span;
+                        self.error(
+                            sp,
+                            "Expected asset path string",
+                            "Write `asset(\"items/berry.item\")`.",
+                        );
+                        String::new()
+                    }
+                };
+                let end = if matches!(self.peek().kind, TokKind::RParen) {
+                    self.bump().span
+                } else {
+                    start
+                };
+                Some(Expr {
+                    kind: ExprKind::AssetLiteral(path),
+                    span: start.cover(end),
+                })
+            }
+            TokKind::Ident(ref s)
+                if s == "tile"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokKind::LParen)
+                    ) =>
+            {
+                let start = self.bump().span;
+                let (args, end) = self.parse_named_args()?;
+                let mut x = 0i32;
+                let mut y = 0i32;
+                for a in args {
+                    let val = eval_const_i32(&a.value).unwrap_or(0);
+                    match a.name.as_str() {
+                        "x" => x = val,
+                        "y" => y = val,
+                        _ => {}
+                    }
+                }
+                Some(Expr {
+                    kind: ExprKind::TileLiteral { x, y },
+                    span: start.cover(end),
+                })
+            }
+            TokKind::Ident(_) => {
+                let (qname, qspan) = self.parse_qualified_name("expression")?;
+                if matches!(self.peek().kind, TokKind::LParen) {
+                    let (args, end) = self.parse_named_args()?;
+                    Some(Expr {
+                        kind: ExprKind::Call {
+                            target: qname,
+                            target_span: qspan,
+                            args,
+                        },
+                        span: qspan.cover(end),
+                    })
+                } else {
+                    Some(Expr {
+                        kind: ExprKind::Ident(qname),
+                        span: qspan,
+                    })
+                }
+            }
+            _ => {
+                self.error(
+                    tok.span,
+                    "Expected expression",
+                    "Provide a value, variable, string `\"...\"`, or number here.",
+                );
+                None
+            }
+        }
+    }
+}
+
+fn eval_const_i32(expr: &Expr) -> Option<i32> {
+    match &expr.kind {
+        ExprKind::Int(n) => i32::try_from(*n).ok(),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => eval_const_i32(inner).map(|v| -v),
+        _ => None,
+    }
+}

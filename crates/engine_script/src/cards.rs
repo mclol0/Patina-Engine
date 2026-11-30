@@ -1,0 +1,336 @@
+//! Shared **Cards** / **Text** view projection and minimal-span source splicer
+//! (`SCRIPTING_DESIGN.md` §Authoring contract & `docs/design/studio-script-editor.md` §One script, two views).
+//!
+//! Both Cards and Text operate on one `.pscript` UTF-8 string. Editing a card replaces only the
+//! targeted AST expression's `Span`, preserving `# comments`, blank lines, and surrounding formatting.
+
+use crate::ast::{BinOp, Expr, ExprKind, MemberDecl, ScriptFile, Stmt, StmtKind, UnaryOp};
+use crate::types::Span;
+use serde::{Deserialize, Serialize};
+
+/// Built-in starter script for **Add behavior -> Talking character** (`SCRIPTING_DESIGN.md` §The first five minutes).
+pub const TALKING_CHARACTER_TEMPLATE: &str = r#"# Greets visitors once, then shares a helpful hint on repeat visits.
+object Guide
+  state greeted: Bool = false
+
+  on interact(player)
+    if not greeted
+      say "Welcome to Meadowbrook! The old bridge is east of here." to player
+      set greeted = true
+    else
+      say "Take care near the tall grass north of the path!" to player
+    end
+  end
+end
+"#;
+
+/// Built-in starter script for **Add behavior -> Toggle a marker** (`studio-script-editor.md` §From a scene to a running script).
+pub const TOGGLE_MARKER_TEMPLATE: &str = r#"# Switches an interactive sign or beacon on and off when inspected.
+object ToggleMarker
+  state active: Bool = false
+
+  on interact(player)
+    if not active
+      set active = true
+      say "The waystone hums to life." to player
+    else
+      set active = false
+      say "The waystone grows quiet again." to player
+    end
+  end
+end
+"#;
+
+/// Minimal empty `.pscript` template.
+pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
+  on interact(player)
+    say "Hello!" to player
+  end
+end
+"#;
+
+/// Top-level event card group rendered in **Cards** view (`When someone interacts (player)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCardGroup {
+    /// Display title (`"When someone interacts"`).
+    pub title: String,
+    /// Raw trigger name (`"interact"`).
+    pub trigger: String,
+    /// Bound parameter list (`["player"]`).
+    pub params: Vec<String>,
+    /// Full handler span (`on ... end`).
+    pub span: Span,
+    /// Ordered child cards inside this event.
+    pub cards: Vec<ScriptCard>,
+}
+
+/// Visual card node synchronized bidirectionally with `.pscript` source spans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptCard {
+    /// Statement span in `.pscript` (selecting this card highlights `span` in Text view!).
+    pub span: Span,
+    /// Card payload.
+    pub kind: ScriptCardKind,
+}
+
+/// Visual card variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptCardKind {
+    /// Editable `say "..." to <recipient>` card (`literal_span` is `Some` when the line is a direct string literal).
+    Say {
+        /// Current text (unquoted literal or expression preview).
+        text: String,
+        /// Exact span of the `"..."` literal for lossless in-place card editing (`None` when computed expression).
+        literal_span: Option<Span>,
+        /// Recipient expression text (`"player"`).
+        recipient: String,
+    },
+    /// `set <state_name> = <value>` card.
+    SetState {
+        /// State variable name.
+        name: String,
+        /// New value expression summary (`"true"`).
+        value_summary: String,
+        /// Span of the value expression for quick toggling when boolean.
+        value_span: Span,
+        /// Current boolean literal if `true` / `false`.
+        bool_literal: Option<bool>,
+    },
+    /// `if <condition> ... else ... end` card with nested `then_cards` and `else_cards`.
+    If {
+        /// Human-friendly condition summary (e.g. `"not greeted"`).
+        condition: String,
+        /// Condition span.
+        cond_span: Span,
+        /// Cards executed when true.
+        then_cards: Vec<ScriptCard>,
+        /// Cards executed when false (`Otherwise`).
+        else_cards: Vec<ScriptCard>,
+    },
+    /// `do ns.action(...)` or `call proc(...)` card.
+    ActionCall {
+        /// Action or procedure target (`"patina.show_dialogue"`).
+        target: String,
+        /// Formatted named arguments.
+        args_summary: String,
+    },
+    /// `after <delay> ticks emit <trigger>(...)` card.
+    AfterTicks {
+        /// Delay summary.
+        delay_summary: String,
+        /// Emitted signal/trigger.
+        trigger: String,
+    },
+    /// Valid `.pscript` statement without a dedicated form widget; clicking opens its exact span in Text view.
+    SourceBacked {
+        /// Summary snippet.
+        summary: String,
+    },
+}
+
+/// Projects a parsed `ScriptFile` into visual `EventCardGroup`s for **Cards** view.
+pub fn build_cards_from_ast(file: &ScriptFile, source: &str) -> Vec<EventCardGroup> {
+    let mut groups = Vec::new();
+    for member in &file.object.members {
+        if let MemberDecl::Handler(h) = member {
+            let title = if h.trigger == "interact" || h.trigger == "patina.interact" {
+                "When someone interacts".to_owned()
+            } else {
+                format!("When `{}` fires", h.trigger)
+            };
+            groups.push(EventCardGroup {
+                title,
+                trigger: h.trigger.clone(),
+                params: h.params.iter().map(|(n, _)| n.clone()).collect(),
+                span: h.span,
+                cards: h.body.iter().map(|s| stmt_to_card(s, source)).collect(),
+            });
+        }
+    }
+    groups
+}
+
+fn stmt_to_card(stmt: &Stmt, source: &str) -> ScriptCard {
+    let kind = match &stmt.kind {
+        StmtKind::Say { text, recipient } => {
+            let (txt, lit_sp) = match &text.kind {
+                ExprKind::Text(s) => (s.clone(), Some(text.span)),
+                _ => (expr_summary(text, source), None),
+            };
+            ScriptCardKind::Say {
+                text: txt,
+                literal_span: lit_sp,
+                recipient: expr_summary(recipient, source),
+            }
+        }
+        StmtKind::Set { name, value, .. } => {
+            let bool_lit = match value.kind {
+                ExprKind::Bool(b) => Some(b),
+                _ => None,
+            };
+            ScriptCardKind::SetState {
+                name: name.clone(),
+                value_summary: expr_summary(value, source),
+                value_span: value.span,
+                bool_literal: bool_lit,
+            }
+        }
+        StmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => ScriptCardKind::If {
+            condition: expr_summary(cond, source),
+            cond_span: cond.span,
+            then_cards: then_branch
+                .iter()
+                .map(|s| stmt_to_card(s, source))
+                .collect(),
+            else_cards: else_branch
+                .iter()
+                .map(|s| stmt_to_card(s, source))
+                .collect(),
+        },
+        StmtKind::Do { target, args, .. } | StmtKind::Call { target, args, .. } => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| format!("{}: {}", a.name, expr_summary(&a.value, source)))
+                .collect();
+            ScriptCardKind::ActionCall {
+                target: target.clone(),
+                args_summary: parts.join(", "),
+            }
+        }
+        StmtKind::AfterTicksEmit { delay, trigger, .. } => ScriptCardKind::AfterTicks {
+            delay_summary: expr_summary(delay, source),
+            trigger: trigger.clone(),
+        },
+        _ => ScriptCardKind::SourceBacked {
+            summary: slice_span(source, stmt.span).trim().to_owned(),
+        },
+    };
+    ScriptCard {
+        span: stmt.span,
+        kind,
+    }
+}
+
+fn expr_summary(expr: &Expr, source: &str) -> String {
+    match &expr.kind {
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Text(s) => format!("\"{}\"", escape_pscript_string(s)),
+        ExprKind::SelfEntity => "self".to_owned(),
+        ExprKind::Ident(s) => s.clone(),
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => format!("not {}", expr_summary(inner, source)),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => format!("-{}", expr_summary(inner, source)),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let sym = match op {
+                BinOp::Or => "or",
+                BinOp::And => "and",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+            };
+            format!(
+                "{} {sym} {}",
+                expr_summary(lhs, source),
+                expr_summary(rhs, source)
+            )
+        }
+        _ => slice_span(source, expr.span).to_owned(),
+    }
+}
+
+fn slice_span(source: &str, span: Span) -> &str {
+    if span.start <= span.end && span.end <= source.len() {
+        &source[span.start..span.end]
+    } else {
+        ""
+    }
+}
+
+/// Escapes raw UTF-8 text into a `.pscript` string body (without outer quotes).
+pub fn escape_pscript_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Applies a targeted **Say** card text edit directly onto `literal_span` in `source`,
+/// preserving 100% of `# comments`, indentation, and unrelated statements!
+pub fn apply_card_say_edit(source: &str, literal_span: Span, new_unquoted_text: &str) -> String {
+    if literal_span.start > literal_span.end || literal_span.end > source.len() {
+        return source.to_owned();
+    }
+    let quoted = format!("\"{}\"", escape_pscript_string(new_unquoted_text));
+    let mut out = String::with_capacity(source.len() + quoted.len());
+    out.push_str(&source[..literal_span.start]);
+    out.push_str(&quoted);
+    out.push_str(&source[literal_span.end..]);
+    out
+}
+
+/// Applies a targeted boolean toggle (`true` <-> `false`) on a `SetState` card's `value_span`.
+pub fn apply_card_bool_toggle(source: &str, value_span: Span, new_val: bool) -> String {
+    if value_span.start > value_span.end || value_span.end > source.len() {
+        return source.to_owned();
+    }
+    let rep = if new_val { "true" } else { "false" };
+    let mut out = String::with_capacity(source.len() + 5);
+    out.push_str(&source[..value_span.start]);
+    out.push_str(rep);
+    out.push_str(&source[value_span.end..]);
+    out
+}
+
+/// Appends a new `say "..." to player` statement at the end of a handler block (`handler_span`),
+/// preserving comments and indentation.
+pub fn append_say_card_to_handler(source: &str, handler_span: Span, line_text: &str) -> String {
+    if handler_span.end > source.len() || handler_span.end < 3 {
+        return source.to_owned();
+    }
+    // Insert right before the closing `end` of `handler_span`
+    let insert_at = handler_span.end.saturating_sub(3);
+    if &source[insert_at..handler_span.end] != "end" {
+        return source.to_owned();
+    }
+    // Walk back to start of the `end` line so indentation stays clean
+    let mut line_start = insert_at;
+    while line_start > 0 && source.as_bytes()[line_start - 1] == b' ' {
+        line_start -= 1;
+    }
+    let indent = &source[line_start..insert_at];
+    let stmt_line = format!(
+        "{indent}  say \"{}\" to player\n",
+        escape_pscript_string(line_text)
+    );
+    let mut out = String::with_capacity(source.len() + stmt_line.len());
+    out.push_str(&source[..line_start]);
+    out.push_str(&stmt_line);
+    out.push_str(&source[line_start..]);
+    out
+}

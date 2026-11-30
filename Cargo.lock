@@ -1180,6 +1180,7 @@ dependencies = [
  "engine_core",
  "engine_ecs",
  "engine_scene",
+ "engine_script",
  "env_logger",
  "glam",
  "log",
@@ -1267,6 +1268,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "web-time",
+]
+
+[[package]]
+name = "engine_script"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "engine_scene",
+ "glam",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

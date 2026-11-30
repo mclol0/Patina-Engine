@@ -28,6 +28,7 @@ engine_assets = { version = "0.1.0", path = "crates/engine_assets" }
 engine_input = { version = "0.1.0", path = "crates/engine_input" }
 engine_net = { version = "0.1.0", path = "crates/engine_net" }
 engine_scene = { version = "0.1.0", path = "crates/engine_scene" }
+engine_script = { version = "0.1.0", path = "crates/engine_script" }
 engine_editor = { version = "0.1.0", path = "crates/engine_editor" }
 engine_debug = { version = "0.1.0", path = "crates/engine_debug" }
 engine_steam = { version = "0.1.0", path = "crates/engine_steam" }

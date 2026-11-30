@@ -5,10 +5,13 @@
 //! Runtime game binaries NEVER depend on this crate (`EDITOR_DESIGN.md` Sec 4).
 
 pub mod sample;
+pub mod script_workspace;
 pub mod state;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod script_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,6 +22,10 @@ pub mod viewport_gpu;
 pub use sample::{
     PlayerSpawn, STUDIO_TILE_PALETTE, SampleNpc, SampleProp, TilePaletteEntry,
     build_meadowbrook_sample_scene, register_studio_sample_pack,
+};
+pub use script_workspace::{
+    BehaviorTemplateKind, ScriptDocument, ScriptLeftTab, ScriptViewMode, ScriptWorkspaceState,
+    SetEntityBehaviorCommand, WorkspaceSurface,
 };
 pub use state::{
     BottomTab, CommandAction, EditorPlugin, GridProjection, PendingDestructiveAction, SimpleTab,
@@ -511,5 +518,210 @@ mod tests {
         assert_eq!(studio.camera.center_world, pre_cam);
         assert_eq!(studio.selected_entity, pre_sel);
         assert!(studio.restore_focus_after_stop);
+    }
+
+    #[test]
+    fn s1_attach_edit_card_play_interact_twice_stop_and_undo() {
+        let mut studio = StudioState::new_with_sample();
+        let rowan_id = studio.selected_entity.expect("Rowan selected");
+        let original_doc = studio.doc.clone();
+
+        // 1. Attach `Talking character` template to Rowan -> undoable scene attachment!
+        let path = studio
+            .attach_behavior_template(rowan_id, BehaviorTemplateKind::TalkingCharacter, true)
+            .expect("attach TalkingCharacter");
+        assert_eq!(path, "behaviors/guide.pscript");
+        studio.open_script_for_entity(rowan_id, &path);
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Script);
+
+        // 2. Edit the first `Say` card via the Cards projection (preserves `#` comments!).
+        let say_span = studio
+            .scripts
+            .active_doc()
+            .and_then(|d| {
+                d.cards.first().and_then(|g| {
+                    g.cards.iter().find_map(|c| match &c.kind {
+                        engine_script::ScriptCardKind::If { then_cards, .. } => {
+                            then_cards.iter().find_map(|tc| match &tc.kind {
+                                engine_script::ScriptCardKind::Say { literal_span, .. } => {
+                                    *literal_span
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                })
+            })
+            .expect("found Say card literal span");
+
+        studio.edit_active_script_card_say(say_span, "Hello from edited Studio card!");
+        assert!(
+            studio
+                .scripts
+                .active_doc()
+                .unwrap()
+                .source
+                .starts_with("# Greets visitors once")
+        );
+
+        // 3. Play (F5) -> switches to live Map preview -> interact TWICE with Rowan!
+        studio.start_play().expect("valid script starts Play");
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Map);
+
+        let first = studio
+            .interact_with_entity_in_play(rowan_id)
+            .expect("first interaction");
+        assert_eq!(
+            first,
+            (
+                "Rowan".to_owned(),
+                "Hello from edited Studio card!".to_owned()
+            )
+        );
+
+        let second = studio
+            .interact_with_entity_in_play(rowan_id)
+            .expect("second interaction");
+        assert_eq!(
+            second,
+            (
+                "Rowan".to_owned(),
+                "Take care near the tall grass north of the path!".to_owned()
+            )
+        );
+
+        // 4. Stop (Esc) -> discards `greeted == true` runtime state & returns to Script surface!
+        studio.stop_play();
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Script);
+
+        // Starting Play again starts fresh (`greeted == false` -> shows welcome line again!).
+        studio.start_play().unwrap();
+        let fresh_first = studio.interact_with_entity_in_play(rowan_id).unwrap();
+        assert_eq!(fresh_first.1, "Hello from edited Studio card!");
+        studio.stop_play();
+
+        // 5. Undo script edit + Undo scene attachment restores original scene & script!
+        assert!(studio.undo_script());
+        assert!(
+            studio
+                .scripts
+                .active_doc()
+                .unwrap()
+                .source
+                .contains("Welcome to Meadowbrook!")
+        );
+        studio.undo().unwrap();
+        assert_eq!(studio.doc, original_doc);
+    }
+
+    #[test]
+    fn s1_broken_draft_blocks_cold_play_survives_save_reopen_and_quick_fixes() {
+        let mut studio = StudioState::new_with_sample();
+        let rowan_id = studio.selected_entity.expect("Rowan selected");
+        let path = studio
+            .attach_behavior_template(rowan_id, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+        studio.open_script_for_entity(rowan_id, &path);
+
+        // Introduce typo `playr` (`PS0102`) -> cold Play must refuse to start, focus error, and keep draft safe!
+        let broken =
+            studio
+                .scripts
+                .active_doc()
+                .unwrap()
+                .source
+                .replacen("to player", "to playr", 1);
+        studio.update_active_script_source(broken.clone());
+
+        assert!(studio.start_play().is_err());
+        assert!(studio.pie.is_none());
+        assert!(studio.scripts.blocked_play_banner.is_some());
+        assert_eq!(studio.scripts.selected_diagnostic, Some(0));
+        assert_eq!(studio.scripts.active_doc().unwrap().source, broken);
+
+        // Save & Reopen on disk must preserve even an invalid/incomplete `.pscript` draft!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("patina_s1_broken_draft_{}", std::process::id()));
+            let scene_file = dir.join("scenes").join("meadow.scene.json");
+            std::fs::create_dir_all(scene_file.parent().unwrap()).unwrap();
+            studio.save_scene_to(&scene_file).unwrap();
+
+            let mut reopened = StudioState::new_with_sample();
+            reopened.open_scene_from(&scene_file).unwrap();
+            let loaded_doc = reopened
+                .scripts
+                .documents
+                .get("behaviors/guide.pscript")
+                .unwrap();
+            assert_eq!(loaded_doc.source, broken);
+            assert_eq!(loaded_doc.error_count(), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Apply 1-key QuickFix (`playr` -> `player`) -> error clears and Play starts cleanly!
+        assert!(studio.apply_selected_script_quick_fix());
+        assert!(studio.scripts.blocked_play_banner.is_none());
+        assert!(studio.start_play().is_ok());
+        studio.stop_play();
+    }
+
+    #[test]
+    fn s1_live_preview_keeps_running_rev_on_error_and_offline_manual_is_isolated() {
+        let mut studio = StudioState::new_with_sample();
+        let rowan_id = studio.selected_entity.unwrap();
+
+        // 1. Offline F1 manual `Run example` executes in a throwaway sandbox without dirtying project!
+        let doc_before = studio.doc.clone();
+        studio.scripts.selected_manual_symbol = "say".to_owned();
+        studio.scripts.run_selected_manual_example().unwrap();
+        assert_eq!(
+            studio
+                .scripts
+                .example_preview
+                .as_ref()
+                .and_then(|p| p.latest_line.as_deref()),
+            Some("Lovely weather for a walk!")
+        );
+        assert_eq!(studio.doc, doc_before);
+        assert!(!studio.undo.is_dirty());
+        assert!(!studio.scripts.has_dirty_scripts());
+
+        // 2. Start live preview at rev 1, then introduce a broken edit at rev 2 while running:
+        //    running preview keeps rev 1 alive!
+        studio
+            .attach_behavior_template(rowan_id, BehaviorTemplateKind::TalkingCharacter, true)
+            .unwrap();
+        studio.start_play().unwrap();
+        assert_eq!(
+            studio
+                .pie
+                .as_ref()
+                .unwrap()
+                .running_script_revs
+                .get("behaviors/guide.pscript"),
+            Some(&1)
+        );
+
+        studio.update_active_script_source(
+            "object Broken\n  on interact(player)\n    say \"oops\" to nobody\n  end\nend\n"
+                .to_owned(),
+        );
+        assert_eq!(studio.scripts.active_doc().unwrap().draft_rev, 2);
+        assert_eq!(
+            studio
+                .pie
+                .as_ref()
+                .unwrap()
+                .running_script_revs
+                .get("behaviors/guide.pscript"),
+            Some(&1)
+        );
+
+        let cue = studio.interact_with_entity_in_play(rowan_id).unwrap();
+        assert!(cue.1.contains("Welcome to Meadowbrook!"));
+        studio.stop_play();
     }
 }

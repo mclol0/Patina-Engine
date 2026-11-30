@@ -22,6 +22,7 @@ path = "src/main.rs"
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_scene.workspace = true
+engine_script.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

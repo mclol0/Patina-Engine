@@ -41,6 +41,12 @@ pub struct StudioLaunchOptions {
     pub start_isometric: bool,
     /// Pre-populate the E1 creator showcase edits.
     pub apply_demo_e1: bool,
+    /// Open the Patina Script Cards showcase (`--script-cards`).
+    pub start_script_cards_demo: bool,
+    /// Open the Patina Script Text showcase (`--script-text`).
+    pub start_script_text_demo: bool,
+    /// Open the Patina Script Broken-Play diagnostic + QuickFix showcase (`--script-broken-play`).
+    pub start_script_broken_play_demo: bool,
     /// Run live keyboard navigation + paint + place sequence across early frames (`--keyboard-accept`).
     pub run_keyboard_acceptance: bool,
     /// Optional PNG path to capture the rendered native desktop window frame into.
@@ -65,6 +71,13 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     }
     if options.apply_demo_e1 {
         studio.apply_e1_demo_showcase();
+    }
+    if options.start_script_cards_demo {
+        studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Cards);
+    } else if options.start_script_text_demo {
+        studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Text);
+    } else if options.start_script_broken_play_demo {
+        studio.apply_script_broken_play_showcase();
     }
     if options.start_advanced_mode {
         studio.ui_mode = UiMode::Advanced;

@@ -47,6 +47,9 @@ fn main() -> std::process::ExitCode {
             }
             "--iso" => opts.start_isometric = true,
             "--demo-e1" => opts.apply_demo_e1 = true,
+            "--script-cards" => opts.start_script_cards_demo = true,
+            "--script-text" => opts.start_script_text_demo = true,
+            "--script-broken-play" => opts.start_script_broken_play_demo = true,
             "--keyboard-accept" => opts.run_keyboard_acceptance = true,
             "--screenshot" => {
                 if let Some(p) = args.next() {

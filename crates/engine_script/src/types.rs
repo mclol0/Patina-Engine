@@ -1,0 +1,656 @@
+//! Core types, source spans, diagnostics, `BehaviorRegistry`, and offline manual entries
+//! for **Patina Script** (`SCRIPTING_DESIGN.md` & `docs/design/studio-script-editor.md`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// UTF-8 byte range `start..end` and 1-based `(line, col)` source coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Span {
+    /// 0-based start byte offset in `.pscript` source.
+    pub start: usize,
+    /// 0-based exclusive end byte offset in `.pscript` source.
+    pub end: usize,
+    /// 1-based starting line number.
+    pub line: u32,
+    /// 1-based starting column (in Unicode scalar values).
+    pub col: u32,
+    /// 1-based ending line number.
+    pub end_line: u32,
+    /// 1-based ending column.
+    pub end_col: u32,
+}
+
+impl Span {
+    /// Merges `self` and `other` into an enclosing `Span`.
+    pub fn cover(self, other: Self) -> Self {
+        if other.end >= self.end {
+            Self {
+                start: self.start.min(other.start),
+                end: other.end,
+                line: self.line,
+                col: self.col,
+                end_line: other.end_line,
+                end_col: other.end_col,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Static value types in Patina Script v1 (`SCRIPTING_DESIGN.md` §Language v1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScriptType {
+    /// Boolean (`true` / `false`).
+    Bool,
+    /// Signed 64-bit integer.
+    Int,
+    /// UTF-8 text string.
+    Text,
+    /// Event-scoped entity handle (`self`, `player`, etc.).
+    Entity,
+    /// Signed 2D cell coordinate `tile(x: i32, y: i32)`.
+    Tile,
+    /// Registry-typed project asset reference (`Asset<Item>`, `Asset<Key>`, etc.).
+    Asset(String),
+    /// Internal unit type for procedures without a return value.
+    Void,
+}
+
+impl ScriptType {
+    /// Canonical Patina Script type syntax (`Bool`, `Int`, `Text`, `Entity`, `Tile`, `Asset<Kind>`).
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Bool => "Bool".to_owned(),
+            Self::Int => "Int".to_owned(),
+            Self::Text => "Text".to_owned(),
+            Self::Entity => "Entity".to_owned(),
+            Self::Tile => "Tile".to_owned(),
+            Self::Asset(kind) => format!("Asset<{kind}>"),
+            Self::Void => "Void".to_owned(),
+        }
+    }
+
+    /// True when values of this type can be persisted in `state`, `param`, or `after ... ticks` timers.
+    pub fn is_durable(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool | Self::Int | Self::Text | Self::Tile | Self::Asset(_)
+        )
+    }
+}
+
+/// Runtime value in Patina Script (`Bool`, `Int`, `Text`, `Entity`, `Tile`, `Asset`, `Void`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptValue {
+    /// Boolean value.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// UTF-8 string.
+    Text(String),
+    /// Stable runtime/scene entity identifier.
+    Entity(u64),
+    /// Signed 2D cell `[x, y]`.
+    Tile([i32; 2]),
+    /// Durable asset reference `asset("path")`.
+    Asset {
+        /// Asset kind (`"Item"`, `"Key"`, etc.).
+        kind: String,
+        /// Project-relative asset path.
+        path: String,
+    },
+    /// Unit result.
+    Void,
+}
+
+impl ScriptValue {
+    /// Static `ScriptType` of this runtime value.
+    pub fn script_type(&self) -> ScriptType {
+        match self {
+            Self::Bool(_) => ScriptType::Bool,
+            Self::Int(_) => ScriptType::Int,
+            Self::Text(_) => ScriptType::Text,
+            Self::Entity(_) => ScriptType::Entity,
+            Self::Tile(_) => ScriptType::Tile,
+            Self::Asset { kind, .. } => ScriptType::Asset(kind.clone()),
+            Self::Void => ScriptType::Void,
+        }
+    }
+}
+
+/// Severity of a compiler or runtime diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticSeverity {
+    /// Blocks Play & export until fixed (while preserving draft saves).
+    Error,
+    /// Non-blocking authoring hint.
+    Warning,
+}
+
+/// One-click / one-key (`Enter` / `Ctrl+.`) source repair attached to a `ScriptDiagnostic`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFix {
+    /// Human-readable button caption (e.g. `"Change to player"`).
+    pub title: String,
+    /// Replacement text inserted at `replace_span`.
+    pub replacement: String,
+    /// Exact byte span in the `.pscript` source to replace.
+    pub replace_span: Span,
+}
+
+/// Compiler, linker, or runtime diagnostic with stable code, span, plain-English message, and optional `QuickFix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDiagnostic {
+    /// Stable diagnostic code (`"PS0001"`, `"PS0102"`, `"PS0103"`, etc.).
+    pub code: String,
+    /// Error or Warning.
+    pub severity: DiagnosticSeverity,
+    /// Short headline (e.g. `"Unknown name playr"`).
+    pub title: String,
+    /// Beginner-friendly explanation.
+    pub message: String,
+    /// Offending token/statement span.
+    pub span: Span,
+    /// Optional one-click repair (`Did you mean ...?`).
+    pub quick_fix: Option<QuickFix>,
+}
+
+impl ScriptDiagnostic {
+    /// Applies `self.quick_fix` to `source` and returns the repaired `.pscript` string.
+    pub fn apply_quick_fix(&self, source: &str) -> Option<String> {
+        let fix = self.quick_fix.as_ref()?;
+        if fix.replace_span.start <= fix.replace_span.end && fix.replace_span.end <= source.len() {
+            let mut out = String::with_capacity(source.len() + fix.replacement.len());
+            out.push_str(&source[..fix.replace_span.start]);
+            out.push_str(&fix.replacement);
+            out.push_str(&source[fix.replace_span.end..]);
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// Parallel scheduling access footprint declared on `BehaviorRegistry` queries and actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessFootprint {
+    /// Reads/writes only the receiving behavior instance (`self`) and stages recipient cues.
+    InstanceOnly,
+    /// Reads or mutates shared world state; runs on the serial authority lane.
+    SharedWorld,
+}
+
+/// Typed parameter descriptor on a registered trigger, query, or action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamSpec {
+    /// Parameter name (`"player"`, `"text"`, `"to"`, etc.).
+    pub name: String,
+    /// Expected static type.
+    pub ty: ScriptType,
+    /// Optional default constant value.
+    pub default_value: Option<ScriptValue>,
+    /// Short parameter description shown in Inspector & F1 help.
+    pub help: String,
+}
+
+/// Registered trigger descriptor (`patina.interact`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerDescriptor {
+    /// Namespaced ID (`"patina.interact"`).
+    pub id: String,
+    /// Optional short trigger alias (`Some("interact")`).
+    pub alias: Option<String>,
+    /// Ordered parameter list.
+    pub params: Vec<ParamSpec>,
+    /// Studio card label (`"When someone interacts"`).
+    pub label: String,
+    /// Offline manual description.
+    pub help: String,
+    /// Originating plugin/package and version (`"patina.core 0.1"`).
+    pub provider: String,
+    /// Registration site for duplicate-ID diagnostics.
+    pub registered_by: String,
+}
+
+/// Registered pure query descriptor (`inventory.has_key`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryDescriptor {
+    /// Namespaced ID (`"inventory.count"`).
+    pub id: String,
+    /// Named parameters.
+    pub params: Vec<ParamSpec>,
+    /// Query result type.
+    pub return_type: ScriptType,
+    /// Studio card label.
+    pub label: String,
+    /// Offline manual description.
+    pub help: String,
+    /// Originating plugin/package (`"patina.core 0.1"`).
+    pub provider: String,
+    /// Parallel access footprint.
+    pub access: AccessFootprint,
+    /// Registration site.
+    pub registered_by: String,
+}
+
+/// Registered host/domain action descriptor (`patina.show_dialogue`, `game.open_door`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionDescriptor {
+    /// Namespaced ID (`"patina.show_dialogue"`).
+    pub id: String,
+    /// Named parameters.
+    pub params: Vec<ParamSpec>,
+    /// Studio card label (`"Say a line"`).
+    pub label: String,
+    /// Offline manual description.
+    pub help: String,
+    /// Runnable `.pscript` snippet for the offline F1 manual (`Run example` / `Copy to project`).
+    pub example_pscript: String,
+    /// Originating plugin/package (`"patina.core 0.1"`).
+    pub provider: String,
+    /// Parallel access footprint.
+    pub access: AccessFootprint,
+    /// Registration site.
+    pub registered_by: String,
+}
+
+/// Searchable offline F1 documentation topic (`docs/design/studio-script-editor.md` §The manual ships with Studio).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualEntry {
+    /// Symbol / keyword key (`"say"`, `"patina.show_dialogue"`, `"on interact"`, `"if"`, `"state"`, `"param"`).
+    pub symbol: String,
+    /// Category badge (`"Action"`, `"Trigger"`, `"Query"`, `"Keyword"`).
+    pub kind_badge: String,
+    /// Breadcrumb (`"Patina Script > Actions > say"`).
+    pub breadcrumb: String,
+    /// Summary paragraph.
+    pub summary: String,
+    /// Signature box (`say <text> to <player>`).
+    pub signature: String,
+    /// Optional desugared call note (`do patina.show_dialogue(text: greeting, to: player)`).
+    pub equivalent_call: Option<String>,
+    /// Parameter descriptions `(name, type_str, help)`.
+    pub params: Vec<(String, String, String)>,
+    /// Runnable isolated `.pscript` example (`Run example` & `Copy to project`).
+    pub example_pscript: String,
+    /// Provider & version tag (`"patina.core 0.1"`).
+    pub provider: String,
+}
+
+/// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
+#[derive(Debug, Clone, Default)]
+pub struct BehaviorRegistry {
+    triggers: BTreeMap<String, TriggerDescriptor>,
+    trigger_aliases: BTreeMap<String, String>,
+    queries: BTreeMap<String, QueryDescriptor>,
+    actions: BTreeMap<String, ActionDescriptor>,
+    registration_errors: Vec<ScriptDiagnostic>,
+    frozen: bool,
+}
+
+impl BehaviorRegistry {
+    /// Creates an empty unfrozen registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry populated with Patina's game-agnostic core primitives:
+    /// - Trigger `patina.interact(player: Entity)` (alias `interact`)
+    /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`).
+    pub fn with_patina_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register_trigger(TriggerDescriptor {
+            id: "patina.interact".to_owned(),
+            alias: Some("interact".to_owned()),
+            params: vec![ParamSpec {
+                name: "player".to_owned(),
+                ty: ScriptType::Entity,
+                default_value: None,
+                help: "The player entity who initiated the interaction.".to_owned(),
+            }],
+            label: "When someone interacts".to_owned(),
+            help: "Runs on the authority tick when a player interacts with this object.".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+
+        reg.register_action(ActionDescriptor {
+            id: "patina.show_dialogue".to_owned(),
+            params: vec![
+                ParamSpec {
+                    name: "text".to_owned(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: "What to show in the dialogue box, up to 200 characters.".to_owned(),
+                },
+                ParamSpec {
+                    name: "to".to_owned(),
+                    ty: ScriptType::Entity,
+                    default_value: None,
+                    help: "Who sees the line. Usually the player from the event.".to_owned(),
+                },
+            ],
+            label: "Say a line".to_owned(),
+            help: "Shows a line of dialogue to one player. The next line of your script runs straight away.".to_owned(),
+            example_pscript: "object Guide\n  on interact(player)\n    say \"Lovely weather for a walk!\" to player\n  end\nend\n".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            access: AccessFootprint::InstanceOnly,
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+        reg
+    }
+
+    /// Registers a trigger descriptor before `freeze()`. Duplicate IDs record a diagnostic naming both sites.
+    pub fn register_trigger(&mut self, desc: TriggerDescriptor) {
+        if self.frozen {
+            return;
+        }
+        if let Some(prev) = self.triggers.get(&desc.id) {
+            self.registration_errors.push(ScriptDiagnostic {
+                code: "PS0101".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: format!("Duplicate trigger `{}`", desc.id),
+                message: format!(
+                    "Trigger `{}` was registered by `{}` and again by `{}`.",
+                    desc.id, prev.registered_by, desc.registered_by
+                ),
+                span: Span::default(),
+                quick_fix: None,
+            });
+            return;
+        }
+        if let Some(alias) = &desc.alias {
+            self.trigger_aliases.insert(alias.clone(), desc.id.clone());
+        }
+        self.triggers.insert(desc.id.clone(), desc);
+    }
+
+    /// Registers a pure query descriptor before `freeze()`.
+    pub fn register_query(&mut self, desc: QueryDescriptor) {
+        if self.frozen {
+            return;
+        }
+        if let Some(prev) = self.queries.get(&desc.id) {
+            self.registration_errors.push(ScriptDiagnostic {
+                code: "PS0101".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: format!("Duplicate query `{}`", desc.id),
+                message: format!(
+                    "Query `{}` was registered by `{}` and again by `{}`.",
+                    desc.id, prev.registered_by, desc.registered_by
+                ),
+                span: Span::default(),
+                quick_fix: None,
+            });
+            return;
+        }
+        self.queries.insert(desc.id.clone(), desc);
+    }
+
+    /// Registers an action descriptor before `freeze()`.
+    pub fn register_action(&mut self, desc: ActionDescriptor) {
+        if self.frozen {
+            return;
+        }
+        if let Some(prev) = self.actions.get(&desc.id) {
+            self.registration_errors.push(ScriptDiagnostic {
+                code: "PS0101".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: format!("Duplicate action `{}`", desc.id),
+                message: format!(
+                    "Action `{}` was registered by `{}` and again by `{}`.",
+                    desc.id, prev.registered_by, desc.registered_by
+                ),
+                span: Span::default(),
+                quick_fix: None,
+            });
+            return;
+        }
+        self.actions.insert(desc.id.clone(), desc);
+    }
+
+    /// Freezes the registry prior to compilation.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// Whether `freeze()` has been called.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Registration-time duplicate/conflict diagnostics.
+    pub fn registration_diagnostics(&self) -> &[ScriptDiagnostic] {
+        &self.registration_errors
+    }
+
+    /// Resolves a trigger name or built-in alias (`"interact"` -> `"patina.interact"`).
+    pub fn resolve_trigger(&self, name: &str) -> Option<&TriggerDescriptor> {
+        if let Some(t) = self.triggers.get(name) {
+            return Some(t);
+        }
+        let target = self.trigger_aliases.get(name)?;
+        self.triggers.get(target)
+    }
+
+    /// Looks up a registered pure query by qualified ID.
+    pub fn query(&self, id: &str) -> Option<&QueryDescriptor> {
+        self.queries.get(id)
+    }
+
+    /// Looks up a registered action by qualified ID.
+    pub fn action(&self, id: &str) -> Option<&ActionDescriptor> {
+        self.actions.get(id)
+    }
+
+    /// Iterates all registered actions.
+    pub fn actions(&self) -> impl Iterator<Item = &ActionDescriptor> {
+        self.actions.values()
+    }
+
+    /// Iterates all registered queries.
+    pub fn queries(&self) -> impl Iterator<Item = &QueryDescriptor> {
+        self.queries.values()
+    }
+
+    /// Iterates all registered triggers.
+    pub fn triggers(&self) -> impl Iterator<Item = &TriggerDescriptor> {
+        self.triggers.values()
+    }
+
+    /// Deterministic 64-bit schema fingerprint covering all registered triggers, queries, and actions.
+    pub fn schema_hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut feed = |s: &str| {
+            for &b in s.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        for t in self.triggers.values() {
+            feed("T:");
+            feed(&t.id);
+            for p in &t.params {
+                feed(&p.name);
+                feed(&p.ty.display_name());
+            }
+        }
+        for q in self.queries.values() {
+            feed("Q:");
+            feed(&q.id);
+            feed(&q.return_type.display_name());
+            for p in &q.params {
+                feed(&p.name);
+                feed(&p.ty.display_name());
+            }
+        }
+        for a in self.actions.values() {
+            feed("A:");
+            feed(&a.id);
+            for p in &a.params {
+                feed(&p.name);
+                feed(&p.ty.display_name());
+            }
+        }
+        h
+    }
+
+    /// Builds the complete offline searchable manual (`F1` / `Ctrl+F1`) combining language reference & registered APIs.
+    pub fn offline_manual(&self) -> Vec<ManualEntry> {
+        let mut entries = vec![
+            ManualEntry {
+                symbol: "say".to_owned(),
+                kind_badge: "Action".to_owned(),
+                breadcrumb: "Patina Script > Actions > say".to_owned(),
+                summary: "Shows a line of dialogue to one player. The next line of your script runs straight away.".to_owned(),
+                signature: "say <text> to <player>".to_owned(),
+                equivalent_call: Some("do patina.show_dialogue(text: greeting, to: player)".to_owned()),
+                params: vec![
+                    ("text".to_owned(), "Text".to_owned(), "What to show, up to 200 characters.".to_owned()),
+                    ("player".to_owned(), "Entity".to_owned(), "Who sees it. Usually the player from the event.".to_owned()),
+                ],
+                example_pscript: "object Guide\n  on interact(player)\n    say \"Lovely weather for a walk!\" to player\n  end\nend\n".to_owned(),
+                provider: "patina.core 0.1".to_owned(),
+            },
+            ManualEntry {
+                symbol: "on interact".to_owned(),
+                kind_badge: "Trigger".to_owned(),
+                breadcrumb: "Patina Script > Events > on interact".to_owned(),
+                summary: "Runs when a player interacts with this character or object on an authoritative fixed tick.".to_owned(),
+                signature: "on interact(player)\n  ...\nend".to_owned(),
+                equivalent_call: Some("on patina.interact(player)".to_owned()),
+                params: vec![(
+                    "player".to_owned(),
+                    "Entity".to_owned(),
+                    "The player who interacted with `self`.".to_owned(),
+                )],
+                example_pscript: "object Guide\n  state greeted: Bool = false\n\n  on interact(player)\n    if not greeted\n      say \"Welcome to the valley!\" to player\n      set greeted = true\n    else\n      say \"The bridge is east of here.\" to player\n    end\n  end\nend\n".to_owned(),
+                provider: "patina.core 0.1".to_owned(),
+            },
+            ManualEntry {
+                symbol: "state".to_owned(),
+                kind_badge: "Keyword".to_owned(),
+                breadcrumb: "Patina Script > Declarations > state".to_owned(),
+                summary: "Declares a persistent per-instance field saved across checkpoints and sessions.".to_owned(),
+                signature: "state <name>: <Type> = <default>".to_owned(),
+                equivalent_call: None,
+                params: vec![(
+                    "default".to_owned(),
+                    "Bool | Int | Text | Tile | Asset".to_owned(),
+                    "Compile-time constant initial value for each placed instance.".to_owned(),
+                )],
+                example_pscript: "object Guide\n  state greeted: Bool = false\n\n  on interact(player)\n    set greeted = true\n    say \"I will remember you!\" to player\n  end\nend\n".to_owned(),
+                provider: "patina.lang 1.0".to_owned(),
+            },
+            ManualEntry {
+                symbol: "param".to_owned(),
+                kind_badge: "Keyword".to_owned(),
+                breadcrumb: "Patina Script > Declarations > param".to_owned(),
+                summary: "Declares a read-only parameter exposed in Patina Studio's Inspector per placed instance.".to_owned(),
+                signature: "param <name>: <Type> = <default>".to_owned(),
+                equivalent_call: None,
+                params: vec![],
+                example_pscript: "object Guide\n  param greeting: Text = \"Welcome to Meadowbrook!\"\n\n  on interact(player)\n    say greeting to player\n  end\nend\n".to_owned(),
+                provider: "patina.lang 1.0".to_owned(),
+            },
+            ManualEntry {
+                symbol: "if".to_owned(),
+                kind_badge: "Keyword".to_owned(),
+                breadcrumb: "Patina Script > Control Flow > if ... else".to_owned(),
+                summary: "Branches on a `Bool` expression without implicit truthiness.".to_owned(),
+                signature: "if <condition>\n  ...\nelse\n  ...\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![],
+                example_pscript: "object Guide\n  state visited: Bool = false\n  on interact(player)\n    if not visited\n      say \"First visit!\" to player\n      set visited = true\n    else\n      say \"Welcome back!\" to player\n    end\n  end\nend\n".to_owned(),
+                provider: "patina.lang 1.0".to_owned(),
+            },
+        ];
+
+        for act in self.actions.values() {
+            let sig_args: Vec<String> = act
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty.display_name()))
+                .collect();
+            entries.push(ManualEntry {
+                symbol: act.id.clone(),
+                kind_badge: "Action".to_owned(),
+                breadcrumb: format!("Patina Script > Actions > {}", act.id),
+                summary: act.help.clone(),
+                signature: format!("do {}({})", act.id, sig_args.join(", ")),
+                equivalent_call: None,
+                params: act
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty.display_name(), p.help.clone()))
+                    .collect(),
+                example_pscript: act.example_pscript.clone(),
+                provider: act.provider.clone(),
+            });
+        }
+
+        for q in self.queries.values() {
+            let sig_args: Vec<String> = q
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty.display_name()))
+                .collect();
+            entries.push(ManualEntry {
+                symbol: q.id.clone(),
+                kind_badge: "Query".to_owned(),
+                breadcrumb: format!("Patina Script > Queries > {}", q.id),
+                summary: q.help.clone(),
+                signature: format!(
+                    "{}({}) -> {}",
+                    q.id,
+                    sig_args.join(", "),
+                    q.return_type.display_name()
+                ),
+                equivalent_call: None,
+                params: q
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty.display_name(), p.help.clone()))
+                    .collect(),
+                example_pscript: String::new(),
+                provider: q.provider.clone(),
+            });
+        }
+
+        entries
+    }
+}
+
+/// Computes bounded Levenshtein edit distance to suggest `"Did you mean ...?"` fixes.
+pub fn closest_match<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    max_dist: usize,
+) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for cand in candidates {
+        let d = edit_distance(needle, cand);
+        if d > 0 && d <= max_dist && best.as_ref().is_none_or(|(b, _)| d < *b) {
+            best = Some((d, cand.to_owned()));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}

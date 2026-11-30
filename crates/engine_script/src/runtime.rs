@@ -1,0 +1,1452 @@
+//! Deterministic fixed-tick Patina Script runtime, `JobPool` speculative multi-worker executor,
+//! `(session, sequence)` intent deduplicator, checkpoint/restore, `ClientCueInbox`, and
+//! `patina.behavior` scene component registration (`SCRIPTING_DESIGN.md` §§Fixed ticks–Delivery).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicI64, Ordering},
+};
+
+use engine_core::jobs::{
+    AccessFootprint, JobCancelToken, JobPool, StagedBatch, VersionedState,
+    execute_deterministic_handlers,
+};
+use engine_core::{Entity, World};
+use engine_scene::{ComponentDescriptor, FieldKind, FieldSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::ast::{BinOp, UnaryOp};
+use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
+use crate::types::{DiagnosticSeverity, ScriptDiagnostic, ScriptValue, Span};
+
+/// Resource caps enforced per handler invocation (`SCRIPTING_DESIGN.md` §Fixed ticks item 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionLimits {
+    /// Maximum VM instructions/branches per handler invocation (`10_000` sample profile).
+    pub max_instructions: u32,
+    /// Maximum nested `proc` call depth (`32`).
+    pub max_call_depth: u32,
+    /// Maximum staged effects/cues per invocation (`64`).
+    pub max_effects_per_invocation: usize,
+    /// Maximum pending timers per behavior instance (`256`).
+    pub max_timers_per_instance: usize,
+}
+
+impl Default for ExecutionLimits {
+    fn default() -> Self {
+        Self {
+            max_instructions: 10_000,
+            max_call_depth: 32,
+            max_effects_per_invocation: 64,
+            max_timers_per_instance: 256,
+        }
+    }
+}
+
+/// Validated player interaction intent arriving on an authoritative tick (`guide-trace.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionIntent {
+    /// Logical client session name (`"alice"`, `"bea"`, `"local"`, etc.).
+    pub session: String,
+    /// Monotonic client intent sequence number (duplicates `<= accepted` are ignored).
+    pub sequence: u64,
+    /// Stable target instance entity ID.
+    pub target: u64,
+}
+
+/// Recipient-scoped dialogue cue committed by `say <text> to <player>` / `patina.show_dialogue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogueCue {
+    /// Stable monotonic authority delivery ID (used by clients to deduplicate redeliveries).
+    pub delivery_id: u64,
+    /// Simulation tick on which the cue committed.
+    pub tick: u64,
+    /// Speaking instance ID (`self`).
+    pub from: u64,
+    /// Sole recipient player entity ID (`to`).
+    pub to: u64,
+    /// Rendered UTF-8 dialogue line.
+    pub text: String,
+}
+
+/// Generic domain action staged via `do ns.action(...)` (for game plugins beyond `patina.show_dialogue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedDomainCommand {
+    /// Stable delivery ID.
+    pub delivery_id: u64,
+    /// Simulation tick.
+    pub tick: u64,
+    /// Originating behavior instance.
+    pub source_instance: u64,
+    /// Registered action ID (`"game.open_door"`, etc.).
+    pub action_id: String,
+    /// Evaluated named arguments.
+    pub args: BTreeMap<String, ScriptValue>,
+}
+
+/// Pending scheduled timer (`after <delay> ticks emit <signal>(...)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTimer {
+    /// Authoritative tick on which this timer fires.
+    pub due_tick: u64,
+    /// Deterministic tie-breaker sequence allocated when scheduled.
+    pub order: u64,
+    /// Target behavior instance ID.
+    pub target: u64,
+    /// Local signal / trigger ID.
+    pub trigger_id: String,
+    /// Serializable durable arguments.
+    pub args: BTreeMap<String, ScriptValue>,
+}
+
+/// Persistent runtime state for one placed behavior instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceRuntimeState {
+    /// Stable instance ID (`SceneEntityId` or server authority ID).
+    pub instance_id: u64,
+    /// Asset ID (`"behaviors/guide.pscript"`).
+    pub asset_id: String,
+    /// Compiled `artifact_hash` active on this instance.
+    pub compiled_hash: u64,
+    /// Persistent `state` values keyed by `stable_id`.
+    pub state: BTreeMap<String, ScriptValue>,
+    /// Effective read-only `param` values keyed by `stable_id`.
+    pub params: BTreeMap<String, ScriptValue>,
+    /// Seeded deterministic per-instance RNG state.
+    pub rng_state: u64,
+    /// Monotonic version bumped on each committed write (used for speculative read-set validation).
+    pub write_version: u64,
+}
+
+/// Serializable end-of-tick authority + session cursor checkpoint (`SCRIPTING_DESIGN.md` §Saves).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCheckpoint {
+    /// Last completed simulation tick.
+    pub completed_tick: u64,
+    /// Per-instance persistent state.
+    pub instances: BTreeMap<u64, InstanceRuntimeState>,
+    /// Pending scheduled timers.
+    pub timers: Vec<PendingTimer>,
+    /// Host's accepted `(session -> highest_sequence)` input deduplication cursors.
+    pub accepted_session_seq: BTreeMap<String, u64>,
+    /// Next monotonic `delivery_id` for committed effects.
+    pub next_delivery_id: u64,
+    /// Next monotonic timer tie-break order.
+    pub next_timer_order: u64,
+}
+
+/// Ordered effects and diagnostics produced by a single fixed tick.
+#[derive(Debug, Clone, Default)]
+pub struct TickOutcome {
+    /// Simulation tick executed.
+    pub tick: u64,
+    /// Ordered recipient-scoped dialogue cues committed on this tick.
+    pub dialogue: Vec<DialogueCue>,
+    /// Ordered game-plugin domain commands committed on this tick.
+    pub commands: Vec<StagedDomainCommand>,
+    /// Runtime errors (rolled-back invocations) recorded on this tick.
+    pub diagnostics: Vec<ScriptDiagnostic>,
+    /// Number of speculative worker conflicts replayed serially (0 on single worker).
+    pub speculative_replays: usize,
+}
+
+/// Client-side cue deduplicator ensuring redelivered `DialogueCue`s display at most once per player!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientCueInbox {
+    seen_deliveries: BTreeMap<u64, BTreeSet<u64>>,
+    displayed_lines: BTreeMap<u64, Vec<String>>,
+}
+
+impl ClientCueInbox {
+    /// Delivers `cue` to its sole recipient `cue.to`, ignoring duplicate `delivery_id`s.
+    /// Returns `true` if newly displayed, `false` if deduplicated!
+    pub fn receive(&mut self, cue: &DialogueCue) -> bool {
+        let seen = self.seen_deliveries.entry(cue.to).or_default();
+        if !seen.insert(cue.delivery_id) {
+            return false;
+        }
+        self.displayed_lines
+            .entry(cue.to)
+            .or_default()
+            .push(cue.text.clone());
+        true
+    }
+
+    /// Displayed lines in order for `player_entity_id`.
+    pub fn displayed_for(&self, player_entity_id: u64) -> &[String] {
+        self.displayed_lines
+            .get(&player_entity_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// Custom host query callback type (`fn(instance_id, args) -> Result<ScriptValue, String>`).
+pub type HostQueryFn =
+    Arc<dyn Fn(u64, &BTreeMap<String, ScriptValue>) -> Result<ScriptValue, String> + Send + Sync>;
+
+/// Custom host action validator callback (`fn(instance_id, args) -> Result<(), String>`).
+pub type HostActionValidatorFn =
+    Arc<dyn Fn(u64, &BTreeMap<String, ScriptValue>) -> Result<(), String> + Send + Sync>;
+
+/// Authoritative fixed-tick Patina Script runtime (`Standalone`, `Play-In-Editor`, and `Dedicated Server`).
+#[derive(Default)]
+pub struct ScriptRuntime {
+    behaviors: BTreeMap<String, CompiledBehavior>,
+    instances: BTreeMap<u64, InstanceRuntimeState>,
+    session_players: BTreeMap<String, u64>,
+    accepted_session_seq: BTreeMap<String, u64>,
+    timers: Vec<PendingTimer>,
+    limits: ExecutionLimits,
+    next_delivery_id: u64,
+    next_timer_order: u64,
+    last_completed_tick: u64,
+    host_queries: BTreeMap<String, HostQueryFn>,
+    host_action_validators: BTreeMap<String, HostActionValidatorFn>,
+}
+
+impl ScriptRuntime {
+    /// Creates a new deterministic `ScriptRuntime` with default sample profile limits.
+    pub fn new() -> Self {
+        Self {
+            limits: ExecutionLimits::default(),
+            next_delivery_id: 1,
+            next_timer_order: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Overrides resource caps (`ExecutionLimits`).
+    pub fn with_limits(mut self, limits: ExecutionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Registers a compiled `.pscript` behavior artifact.
+    pub fn register_behavior(&mut self, compiled: CompiledBehavior) {
+        self.behaviors.insert(compiled.asset_id.clone(), compiled);
+    }
+
+    /// Registers a pure host query callback (`inventory.has_key`, etc.).
+    pub fn register_query_handler(&mut self, query_id: impl Into<String>, handler: HostQueryFn) {
+        self.host_queries.insert(query_id.into(), handler);
+    }
+
+    /// Registers a host action validator (`game.open_door`, etc.; returning `Err` rolls back the invocation!).
+    pub fn register_action_validator(
+        &mut self,
+        action_id: impl Into<String>,
+        validator: HostActionValidatorFn,
+    ) {
+        self.host_action_validators
+            .insert(action_id.into(), validator);
+    }
+
+    /// Binds a logical client `session` (`"alice"`) to its authoritative player entity ID (`3`).
+    pub fn register_session(&mut self, session: impl Into<String>, player_entity_id: u64) {
+        self.session_players
+            .insert(session.into(), player_entity_id);
+    }
+
+    /// Spawns a behavior instance with optional parameter overrides (`stable_id -> ScriptValue`).
+    pub fn spawn_instance(
+        &mut self,
+        instance_id: u64,
+        asset_id: &str,
+        param_overrides: BTreeMap<String, ScriptValue>,
+    ) -> Result<(), String> {
+        let Some(beh) = self.behaviors.get(asset_id) else {
+            return Err(format!("Behavior `{asset_id}` is not registered."));
+        };
+        let mut state = BTreeMap::new();
+        for sf in beh.states.values() {
+            state.insert(sf.stable_id.clone(), sf.default_value.clone());
+        }
+        for (ov_key, ov_val) in &param_overrides {
+            let Some(pf) = beh
+                .params
+                .values()
+                .find(|p| p.stable_id == *ov_key || p.authored_name == *ov_key)
+            else {
+                return Err(format!(
+                    "Unknown parameter `{ov_key}` on behavior `{asset_id}`."
+                ));
+            };
+            if ov_val.script_type() != pf.ty {
+                return Err(format!(
+                    "Invalid parameter `{ov_key}` on `{asset_id}`: got `{}`, expected `{}`.",
+                    ov_val.script_type().display_name(),
+                    pf.ty.display_name()
+                ));
+            }
+        }
+        let mut params = BTreeMap::new();
+        for pf in beh.params.values() {
+            let val = param_overrides
+                .get(&pf.stable_id)
+                .or_else(|| param_overrides.get(&pf.authored_name))
+                .cloned()
+                .unwrap_or_else(|| pf.default_value.clone());
+            params.insert(pf.stable_id.clone(), val);
+        }
+        self.instances.insert(
+            instance_id,
+            InstanceRuntimeState {
+                instance_id,
+                asset_id: asset_id.to_owned(),
+                compiled_hash: beh.artifact_hash,
+                state,
+                params,
+                rng_state: instance_id.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xBF58476D1CE4E5B9,
+                write_version: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// Despawns `instance_id` and predictably cancels any pending timers targeting it (`SCRIPTING_DESIGN.md` §Saves).
+    pub fn despawn_instance(&mut self, instance_id: u64) {
+        self.instances.remove(&instance_id);
+        self.timers.retain(|t| t.target != instance_id);
+    }
+
+    /// Hot-reloads `new_compiled` at a tick boundary, preserving compatible persistent state & pending timers!
+    /// Returns `Err` without mutating active state if an existing field changed to an incompatible type
+    /// or a pending timer's handler was removed (`SCRIPTING_DESIGN.md` §Saves).
+    pub fn hot_reload_behavior(&mut self, new_compiled: CompiledBehavior) -> Result<(), String> {
+        let asset_id = new_compiled.asset_id.clone();
+
+        // Preflight all live instances & timers BEFORE mutating anything!
+        for inst in self.instances.values().filter(|i| i.asset_id == asset_id) {
+            for (saved_sid, existing_val) in &inst.state {
+                let Some(new_sf) = new_compiled
+                    .states
+                    .values()
+                    .find(|sf| sf.stable_id == *saved_sid)
+                else {
+                    return Err(format!(
+                        "Incompatible hot-reload on `{asset_id}`: saved state field `{saved_sid}` was removed."
+                    ));
+                };
+                if existing_val.script_type() != new_sf.ty {
+                    return Err(format!(
+                        "Incompatible hot-reload on `{asset_id}`: state `{saved_sid}` changed from `{}` to `{}`.",
+                        existing_val.script_type().display_name(),
+                        new_sf.ty.display_name()
+                    ));
+                }
+            }
+            for (saved_pid, existing_pval) in &inst.params {
+                let Some(new_pf) = new_compiled
+                    .params
+                    .values()
+                    .find(|pf| pf.stable_id == *saved_pid)
+                else {
+                    return Err(format!(
+                        "Incompatible hot-reload on `{asset_id}`: persisted parameter `{saved_pid}` was removed."
+                    ));
+                };
+                if existing_pval.script_type() != new_pf.ty {
+                    return Err(format!(
+                        "Incompatible hot-reload on `{asset_id}`: parameter `{saved_pid}` changed from `{}` to `{}`.",
+                        existing_pval.script_type().display_name(),
+                        new_pf.ty.display_name()
+                    ));
+                }
+            }
+        }
+        for timer in &self.timers {
+            if let Some(inst) = self.instances.get(&timer.target)
+                && inst.asset_id == asset_id
+            {
+                let Some(handler) = new_compiled.handlers.get(&timer.trigger_id) else {
+                    return Err(format!(
+                        "Incompatible hot-reload on `{asset_id}`: pending timer handler `{}` was removed.",
+                        timer.trigger_id
+                    ));
+                };
+                for (pname, pty) in &handler.param_names {
+                    let Some(arg_val) = timer.args.get(pname) else {
+                        return Err(format!(
+                            "Incompatible hot-reload on `{asset_id}`: pending timer `{}` missing parameter `{pname}`.",
+                            timer.trigger_id
+                        ));
+                    };
+                    if arg_val.script_type() != *pty {
+                        return Err(format!(
+                            "Incompatible hot-reload on `{asset_id}`: pending timer `{}` parameter `{pname}` changed type.",
+                            timer.trigger_id
+                        ));
+                    }
+                }
+            }
+        }
+
+        for inst in self
+            .instances
+            .values_mut()
+            .filter(|i| i.asset_id == asset_id)
+        {
+            let mut migrated = BTreeMap::new();
+            for new_sf in new_compiled.states.values() {
+                let val = inst
+                    .state
+                    .get(&new_sf.stable_id)
+                    .cloned()
+                    .unwrap_or_else(|| new_sf.default_value.clone());
+                migrated.insert(new_sf.stable_id.clone(), val);
+            }
+            for new_pf in new_compiled.params.values() {
+                inst.params
+                    .entry(new_pf.stable_id.clone())
+                    .or_insert_with(|| new_pf.default_value.clone());
+            }
+            inst.state = migrated;
+            inst.compiled_hash = new_compiled.artifact_hash;
+            inst.write_version += 1;
+        }
+
+        self.behaviors.insert(asset_id, new_compiled);
+        Ok(())
+    }
+
+    /// Reads a persistent `state` field on `instance_id` by `stable_id`.
+    pub fn instance_state(&self, instance_id: u64, stable_id: &str) -> Option<&ScriptValue> {
+        self.instances
+            .get(&instance_id)
+            .and_then(|i| i.state.get(stable_id))
+    }
+
+    /// Iterates all live instances in deterministic ascending ID order.
+    pub fn instances(&self) -> &BTreeMap<u64, InstanceRuntimeState> {
+        &self.instances
+    }
+
+    /// Captures a serializable checkpoint at the end of a committed tick.
+    pub fn checkpoint(&self) -> RuntimeCheckpoint {
+        RuntimeCheckpoint {
+            completed_tick: self.last_completed_tick,
+            instances: self.instances.clone(),
+            timers: self.timers.clone(),
+            accepted_session_seq: self.accepted_session_seq.clone(),
+            next_delivery_id: self.next_delivery_id,
+            next_timer_order: self.next_timer_order,
+        }
+    }
+
+    /// Restores a previously captured `RuntimeCheckpoint`, verifying that every saved instance
+    /// matches a registered `CompiledBehavior` with the **exact same `artifact_hash`**, state schema,
+    /// and pending timer handlers (`SCRIPTING_DESIGN.md` §Saves).
+    ///
+    /// To load a checkpoint across a compatible code change, call [`Self::migrate_checkpoint`].
+    pub fn restore(&mut self, cp: RuntimeCheckpoint) -> Result<(), String> {
+        self.restore_internal(cp, false)
+    }
+
+    /// Restores a `RuntimeCheckpoint` across a compatible behavior revision, preserving saved state
+    /// and timers, filling newly declared state defaults, and updating `compiled_hash` while rejecting
+    /// removed fields, incompatible types, or removed timer handlers without mutating `self`.
+    pub fn migrate_checkpoint(&mut self, cp: RuntimeCheckpoint) -> Result<(), String> {
+        self.restore_internal(cp, true)
+    }
+
+    fn restore_internal(
+        &mut self,
+        mut cp: RuntimeCheckpoint,
+        allow_compatible_hash_change: bool,
+    ) -> Result<(), String> {
+        for (&id, inst) in &cp.instances {
+            if inst.instance_id != id {
+                return Err(format!(
+                    "Corrupted checkpoint: key #{id} does not match instance_id #{}.",
+                    inst.instance_id
+                ));
+            }
+            let Some(beh) = self.behaviors.get(&inst.asset_id) else {
+                return Err(format!(
+                    "Cannot restore instance #{id}: behavior `{}` is not registered.",
+                    inst.asset_id
+                ));
+            };
+            if !allow_compatible_hash_change && inst.compiled_hash != beh.artifact_hash {
+                return Err(format!(
+                    "Artifact hash mismatch restoring `{}` on instance #{id} (saved {:016x} != registered {:016x}); use migrate_checkpoint for compatible revisions.",
+                    inst.asset_id, inst.compiled_hash, beh.artifact_hash
+                ));
+            }
+            for (saved_sid, saved_val) in &inst.state {
+                let Some(sf) = beh.states.values().find(|s| s.stable_id == *saved_sid) else {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}` on #{id}: saved state field `{saved_sid}` does not exist.",
+                        inst.asset_id
+                    ));
+                };
+                if saved_val.script_type() != sf.ty {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}` on #{id}: state `{saved_sid}` has type `{}`, expected `{}`.",
+                        inst.asset_id,
+                        saved_val.script_type().display_name(),
+                        sf.ty.display_name()
+                    ));
+                }
+            }
+            for (saved_pid, saved_pval) in &inst.params {
+                let Some(pf) = beh.params.values().find(|p| p.stable_id == *saved_pid) else {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}` on #{id}: persisted parameter `{saved_pid}` does not exist.",
+                        inst.asset_id
+                    ));
+                };
+                if saved_pval.script_type() != pf.ty {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}` on #{id}: parameter `{saved_pid}` has type `{}`, expected `{}`.",
+                        inst.asset_id,
+                        saved_pval.script_type().display_name(),
+                        pf.ty.display_name()
+                    ));
+                }
+            }
+        }
+
+        for timer in &cp.timers {
+            let Some(inst) = cp.instances.get(&timer.target) else {
+                return Err(format!(
+                    "Cannot restore pending timer `{}` targeting missing instance #{}.",
+                    timer.trigger_id, timer.target
+                ));
+            };
+            let beh = self.behaviors.get(&inst.asset_id).expect("verified above");
+            let Some(handler) = beh.handlers.get(&timer.trigger_id) else {
+                return Err(format!(
+                    "Incompatible checkpoint for `{}`: pending timer handler `{}` is missing.",
+                    inst.asset_id, timer.trigger_id
+                ));
+            };
+            for (pname, pty) in &handler.param_names {
+                let Some(arg_val) = timer.args.get(pname) else {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}`: pending timer `{}` missing parameter `{pname}`.",
+                        inst.asset_id, timer.trigger_id
+                    ));
+                };
+                if arg_val.script_type() != *pty {
+                    return Err(format!(
+                        "Incompatible checkpoint for `{}`: pending timer `{}` parameter `{pname}` type mismatch.",
+                        inst.asset_id, timer.trigger_id
+                    ));
+                }
+            }
+        }
+
+        if allow_compatible_hash_change {
+            for inst in cp.instances.values_mut() {
+                let beh = self.behaviors.get(&inst.asset_id).expect("verified above");
+                let mut migrated = BTreeMap::new();
+                for sf in beh.states.values() {
+                    let val = inst
+                        .state
+                        .get(&sf.stable_id)
+                        .cloned()
+                        .unwrap_or_else(|| sf.default_value.clone());
+                    migrated.insert(sf.stable_id.clone(), val);
+                }
+                for pf in beh.params.values() {
+                    inst.params
+                        .entry(pf.stable_id.clone())
+                        .or_insert_with(|| pf.default_value.clone());
+                }
+                inst.state = migrated;
+                inst.compiled_hash = beh.artifact_hash;
+            }
+        }
+
+        self.last_completed_tick = cp.completed_tick;
+        self.instances = cp.instances;
+        self.timers = cp.timers;
+        self.accepted_session_seq = cp.accepted_session_seq;
+        self.next_delivery_id = cp.next_delivery_id;
+        self.next_timer_order = cp.next_timer_order;
+        Ok(())
+    }
+
+    /// Executes one authoritative fixed simulation `tick` (`pool = None` for single-thread, or `Some(&JobPool)`
+    /// for parallel speculative multi-worker evaluation with canonical serial commit!).
+    pub fn step_tick(
+        &mut self,
+        tick: u64,
+        intents: &[InteractionIntent],
+        pool: Option<&JobPool>,
+    ) -> TickOutcome {
+        let mut outcome = TickOutcome {
+            tick,
+            ..TickOutcome::default()
+        };
+
+        // 1. Drain due timers (`due_tick <= tick`) sorted by `(due_tick, order)`.
+        let mut due_timers = Vec::new();
+        let mut future_timers = Vec::new();
+        for t in self.timers.drain(..) {
+            if t.due_tick <= tick {
+                due_timers.push(t);
+            } else {
+                future_timers.push(t);
+            }
+        }
+        self.timers = future_timers;
+        due_timers.sort_by_key(|t| (t.due_tick, t.order));
+
+        let mut work_queue: Vec<RuntimeWorkItem> = due_timers
+            .into_iter()
+            .filter(|t| self.instances.contains_key(&t.target))
+            .map(RuntimeWorkItem::Timer)
+            .collect();
+
+        // 2. Deduplicate `(session, sequence)` in arrival order (`SCRIPTING_DESIGN.md` lines 184–186)!
+        for intent in intents {
+            let Some(&player_id) = self.session_players.get(&intent.session) else {
+                continue;
+            };
+            let last_seq = self
+                .accepted_session_seq
+                .get(&intent.session)
+                .copied()
+                .unwrap_or(0);
+            if intent.sequence <= last_seq {
+                // Duplicate or replayed intent -> dropped!
+                continue;
+            }
+            self.accepted_session_seq
+                .insert(intent.session.clone(), intent.sequence);
+            if self.instances.contains_key(&intent.target) {
+                work_queue.push(RuntimeWorkItem::Interact {
+                    target: intent.target,
+                    player: player_id,
+                });
+            }
+        }
+
+        if work_queue.is_empty() {
+            self.last_completed_tick = tick;
+            return outcome;
+        }
+
+        #[derive(Clone)]
+        struct StagedInvocation {
+            target: u64,
+            prev_state: Option<(BTreeMap<String, ScriptValue>, u64)>,
+            result: VmResult<EvalSuccess>,
+        }
+
+        // 3. Dispatch through `engine_core::jobs::execute_deterministic_handlers` when a `JobPool`
+        //    is supplied (`1`, `2`, `4`, or `N` workers), evaluating disjoint instances in parallel
+        //    and replaying same-instance conflicts (`guide-trace.json` tick 12!) serially!
+        if let Some(job_pool) = pool {
+            let mut vstate = VersionedState::new();
+            let mut initial_tokens: BTreeMap<(u64, i64), InstanceRuntimeState> = BTreeMap::new();
+            let mut next_tok: i64 = 1;
+            for (&id, inst) in &self.instances {
+                let tok = next_tok;
+                next_tok += 1;
+                vstate.insert(id, tok);
+                initial_tokens.insert((id, tok), inst.clone());
+            }
+
+            let state_store = Arc::new(RwLock::new(initial_tokens));
+            let token_alloc = Arc::new(AtomicI64::new(next_tok));
+            let behaviors_arc = Arc::new(self.behaviors.clone());
+            let queries_arc = Arc::new(self.host_queries.clone());
+            let validators_arc = Arc::new(self.host_action_validators.clone());
+            let limits = self.limits;
+            let cancel = JobCancelToken::new();
+
+            let store_for_eval = Arc::clone(&state_store);
+            let alloc_for_eval = Arc::clone(&token_alloc);
+
+            if let Ok(report) = execute_deterministic_handlers(
+                job_pool,
+                &mut vstate,
+                &work_queue,
+                &cancel,
+                |item: &RuntimeWorkItem| {
+                    let t = item.target_id();
+                    AccessFootprint {
+                        reads: BTreeSet::from([t]),
+                        writes: BTreeSet::from([t]),
+                        serial_only: false,
+                    }
+                },
+                move |_seq_idx, item, current_vstate| {
+                    let target = item.target_id();
+                    let cur_tok = current_vstate.get(target);
+                    let mut snap_map = BTreeMap::new();
+                    let mut prev_state = None;
+                    if let Ok(guard) = store_for_eval.read()
+                        && let Some(inst) = guard.get(&(target, cur_tok))
+                    {
+                        prev_state = Some((inst.state.clone(), inst.rng_state));
+                        snap_map.insert(target, inst.clone());
+                    }
+
+                    let res = evaluate_work_item(
+                        tick,
+                        item,
+                        &snap_map,
+                        &behaviors_arc,
+                        &queries_arc,
+                        &validators_arc,
+                        limits,
+                    );
+                    match res {
+                        Ok(Some(ok)) => {
+                            let new_tok = alloc_for_eval.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut guard) = store_for_eval.write()
+                                && let Some(mut next_inst) = snap_map.remove(&target)
+                            {
+                                next_inst.state = ok.new_state.clone();
+                                next_inst.rng_state = ok.new_rng;
+                                next_inst.write_version += 1;
+                                guard.insert((target, new_tok), next_inst);
+                            }
+                            StagedBatch {
+                                writes: BTreeMap::from([(target, new_tok)]),
+                                effects: vec![StagedInvocation {
+                                    target,
+                                    prev_state,
+                                    result: Ok(ok),
+                                }],
+                            }
+                        }
+                        Ok(None) => StagedBatch {
+                            writes: BTreeMap::new(),
+                            effects: Vec::new(),
+                        },
+                        Err(diag) => StagedBatch {
+                            writes: BTreeMap::new(),
+                            effects: vec![StagedInvocation {
+                                target,
+                                prev_state: None,
+                                result: Err(diag),
+                            }],
+                        },
+                    }
+                },
+            ) {
+                if let Ok(guard) = state_store.read() {
+                    for (&id, inst_mut) in &mut self.instances {
+                        let final_tok = vstate.get(id);
+                        if let Some(updated) = guard.get(&(id, final_tok)) {
+                            *inst_mut = updated.clone();
+                        }
+                    }
+                }
+                outcome.speculative_replays = report.conflict_replays;
+                for (_seq_idx, inv) in report.committed_effects {
+                    self.finalize_committed_invocation(
+                        tick,
+                        inv.target,
+                        inv.prev_state,
+                        inv.result,
+                        &mut outcome,
+                    );
+                }
+            }
+        } else {
+            // Pure single-thread sequential execution
+            for item in &work_queue {
+                let target = item.target_id();
+                let prev_state = self
+                    .instances
+                    .get(&target)
+                    .map(|i| (i.state.clone(), i.rng_state));
+                let res = evaluate_work_item(
+                    tick,
+                    item,
+                    &self.instances,
+                    &self.behaviors,
+                    &self.host_queries,
+                    &self.host_action_validators,
+                    self.limits,
+                );
+                match res {
+                    Ok(Some(ok)) => {
+                        if let Some(inst) = self.instances.get_mut(&target) {
+                            inst.state = ok.new_state.clone();
+                            inst.rng_state = ok.new_rng;
+                            inst.write_version += 1;
+                        }
+                        self.finalize_committed_invocation(
+                            tick,
+                            target,
+                            prev_state,
+                            Ok(ok),
+                            &mut outcome,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(diag) => {
+                        self.finalize_committed_invocation(
+                            tick,
+                            target,
+                            prev_state,
+                            Err(diag),
+                            &mut outcome,
+                        );
+                    }
+                }
+            }
+        }
+
+        self.last_completed_tick = tick;
+        outcome
+    }
+
+    fn finalize_committed_invocation(
+        &mut self,
+        tick: u64,
+        target: u64,
+        prev_state: Option<(BTreeMap<String, ScriptValue>, u64)>,
+        res: VmResult<EvalSuccess>,
+        outcome: &mut TickOutcome,
+    ) {
+        match res {
+            Ok(eval_ok) => {
+                let cues = eval_ok.cues;
+                let commands = eval_ok.commands;
+                let timers = eval_ok.timers;
+                let cur_timers = self.timers.iter().filter(|t| t.target == target).count();
+                if cur_timers + timers.len() > self.limits.max_timers_per_instance {
+                    // Atomic rollback of staged state writes on timer cap overflow!
+                    if let Some((old_state, old_rng)) = prev_state
+                        && let Some(inst) = self.instances.get_mut(&target)
+                    {
+                        inst.state = old_state;
+                        inst.rng_state = old_rng;
+                    }
+                    outcome.diagnostics.push(ScriptDiagnostic {
+                        code: "PS0201".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: "Timer queue limit exceeded".to_owned(),
+                        message: format!(
+                            "Instance #{target} exceeded max_timers_per_instance ({}).",
+                            self.limits.max_timers_per_instance
+                        ),
+                        span: Span::default(),
+                        quick_fix: None,
+                    });
+                    return;
+                }
+                for (from, to, text) in cues {
+                    let id = self.next_delivery_id;
+                    self.next_delivery_id += 1;
+                    outcome.dialogue.push(DialogueCue {
+                        delivery_id: id,
+                        tick,
+                        from,
+                        to,
+                        text,
+                    });
+                }
+                for (action_id, args) in commands {
+                    let id = self.next_delivery_id;
+                    self.next_delivery_id += 1;
+                    outcome.commands.push(StagedDomainCommand {
+                        delivery_id: id,
+                        tick,
+                        source_instance: target,
+                        action_id,
+                        args,
+                    });
+                }
+                for (due_tick, trigger_id, args) in timers {
+                    let ord = self.next_timer_order;
+                    self.next_timer_order += 1;
+                    self.timers.push(PendingTimer {
+                        due_tick,
+                        order: ord,
+                        target,
+                        trigger_id,
+                        args,
+                    });
+                }
+            }
+            Err(diag) => outcome.diagnostics.push(*diag),
+        }
+    }
+}
+
+type VmResult<T> = Result<T, Box<ScriptDiagnostic>>;
+
+// Implement evaluation isolated from `&mut ScriptRuntime` so worker threads can run it safely in parallel!
+fn evaluate_work_item<W>(
+    tick: u64,
+    item: &W,
+    instances: &BTreeMap<u64, InstanceRuntimeState>,
+    behaviors: &BTreeMap<String, CompiledBehavior>,
+    host_queries: &BTreeMap<String, HostQueryFn>,
+    host_validators: &BTreeMap<String, HostActionValidatorFn>,
+    limits: ExecutionLimits,
+) -> VmResult<Option<EvalSuccess>>
+where
+    W: WorkItemView,
+{
+    let target = item.target_id();
+    let Some(inst) = instances.get(&target) else {
+        return Ok(None);
+    };
+    let Some(beh) = behaviors.get(&inst.asset_id) else {
+        return Ok(None);
+    };
+    let trigger_id = item.trigger_id();
+    let Some(handler) = beh.handlers.get(trigger_id) else {
+        return Ok(None);
+    };
+
+    let mut locals = BTreeMap::new();
+    item.bind_locals(&handler.param_names, &mut locals);
+
+    let mut vm = InvocationVm {
+        tick,
+        self_id: target,
+        behavior: beh,
+        staged_state: inst.state.clone(),
+        params: &inst.params,
+        rng_state: inst.rng_state,
+        cues: Vec::new(),
+        commands: Vec::new(),
+        timers: Vec::new(),
+        instructions: 0,
+        call_depth: 0,
+        limits,
+        host_queries,
+        host_validators,
+    };
+
+    let _ = vm.exec_block(&handler.body, &mut locals)?;
+
+    Ok(Some(EvalSuccess {
+        new_state: vm.staged_state,
+        new_rng: vm.rng_state,
+        cues: vm.cues,
+        commands: vm.commands,
+        timers: vm.timers,
+    }))
+}
+
+#[derive(Clone)]
+struct EvalSuccess {
+    new_state: BTreeMap<String, ScriptValue>,
+    new_rng: u64,
+    cues: Vec<(u64, u64, String)>,
+    commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
+    timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
+}
+
+trait WorkItemView {
+    fn target_id(&self) -> u64;
+    fn trigger_id(&self) -> &str;
+    fn bind_locals(
+        &self,
+        expected: &[(String, crate::types::ScriptType)],
+        out: &mut BTreeMap<String, ScriptValue>,
+    );
+}
+
+// Re-structure step_tick's WorkItem to be module-level so WorkItemView implements cleanly!
+#[derive(Clone)]
+enum RuntimeWorkItem {
+    Timer(PendingTimer),
+    Interact { target: u64, player: u64 },
+}
+
+impl WorkItemView for RuntimeWorkItem {
+    fn target_id(&self) -> u64 {
+        match self {
+            Self::Timer(t) => t.target,
+            Self::Interact { target, .. } => *target,
+        }
+    }
+
+    fn trigger_id(&self) -> &str {
+        match self {
+            Self::Timer(t) => &t.trigger_id,
+            Self::Interact { .. } => "patina.interact",
+        }
+    }
+
+    fn bind_locals(
+        &self,
+        expected: &[(String, crate::types::ScriptType)],
+        out: &mut BTreeMap<String, ScriptValue>,
+    ) {
+        match self {
+            Self::Interact { player, .. } => {
+                if let Some((pname, _)) = expected.first() {
+                    out.insert(pname.clone(), ScriptValue::Entity(*player));
+                }
+            }
+            Self::Timer(t) => {
+                for (pname, _) in expected {
+                    if let Some(v) = t.args.get(pname) {
+                        out.insert(pname.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct InvocationVm<'a> {
+    tick: u64,
+    self_id: u64,
+    behavior: &'a CompiledBehavior,
+    staged_state: BTreeMap<String, ScriptValue>,
+    params: &'a BTreeMap<String, ScriptValue>,
+    rng_state: u64,
+    cues: Vec<(u64, u64, String)>,
+    commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
+    timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
+    instructions: u32,
+    call_depth: u32,
+    limits: ExecutionLimits,
+    host_queries: &'a BTreeMap<String, HostQueryFn>,
+    host_validators: &'a BTreeMap<String, HostActionValidatorFn>,
+}
+
+impl<'a> InvocationVm<'a> {
+    fn charge(&mut self, span: Span) -> VmResult<()> {
+        self.instructions = self.instructions.saturating_add(1);
+        if self.instructions > self.limits.max_instructions {
+            return Err(self.rt_err(
+                span,
+                "Instruction budget exceeded",
+                format!(
+                    "Handler on `{}` (instance #{}) exceeded {} instructions at tick {}.",
+                    self.behavior.object_name,
+                    self.self_id,
+                    self.limits.max_instructions,
+                    self.tick
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn rt_err(
+        &self,
+        span: Span,
+        title: impl Into<String>,
+        msg: impl Into<String>,
+    ) -> Box<ScriptDiagnostic> {
+        Box::new(ScriptDiagnostic {
+            code: "PS0201".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            title: title.into(),
+            message: msg.into(),
+            span,
+            quick_fix: None,
+        })
+    }
+
+    fn exec_block(
+        &mut self,
+        stmts: &[IrStmt],
+        locals: &mut BTreeMap<String, ScriptValue>,
+    ) -> VmResult<Option<ScriptValue>> {
+        let saved = locals.clone();
+        let mut ret = None;
+        for s in stmts {
+            self.charge(stmt_span(s))?;
+            if let Some(rv) = self.exec_stmt(s, locals)? {
+                ret = Some(rv);
+                break;
+            }
+        }
+        *locals = saved;
+        Ok(ret)
+    }
+
+    fn exec_stmt(
+        &mut self,
+        stmt: &IrStmt,
+        locals: &mut BTreeMap<String, ScriptValue>,
+    ) -> VmResult<Option<ScriptValue>> {
+        match stmt {
+            IrStmt::Let { name, value, .. } => {
+                let v = self.eval_expr(value, locals)?;
+                locals.insert(name.clone(), v);
+                Ok(None)
+            }
+            IrStmt::SetState {
+                stable_id, value, ..
+            } => {
+                let v = self.eval_expr(value, locals)?;
+                self.staged_state.insert(stable_id.clone(), v);
+                Ok(None)
+            }
+            IrStmt::Action {
+                action_id,
+                args,
+                span,
+                ..
+            } => {
+                if self.cues.len() + self.commands.len() >= self.limits.max_effects_per_invocation {
+                    return Err(self.rt_err(
+                        *span,
+                        "Effect limit exceeded",
+                        format!(
+                            "Invocation staged more than {} effects.",
+                            self.limits.max_effects_per_invocation
+                        ),
+                    ));
+                }
+                let mut eval_map = BTreeMap::new();
+                for (k, ex) in args {
+                    eval_map.insert(k.clone(), self.eval_expr(ex, locals)?);
+                }
+                if let Some(validator) = self.host_validators.get(action_id)
+                    && let Err(reason) = validator(self.self_id, &eval_map)
+                {
+                    return Err(self.rt_err(*span, format!("Action `{action_id}` failed"), reason));
+                }
+                if action_id == "patina.show_dialogue" {
+                    let text = match eval_map.get("text") {
+                        Some(ScriptValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    let to = match eval_map.get("to") {
+                        Some(ScriptValue::Entity(id)) => *id,
+                        _ => 0,
+                    };
+                    self.cues.push((self.self_id, to, text));
+                } else {
+                    self.commands.push((action_id.clone(), eval_map));
+                }
+                Ok(None)
+            }
+            IrStmt::CallProc {
+                proc_key,
+                args,
+                span,
+            } => {
+                let _ = self.call_proc(proc_key, args, *span, locals)?;
+                Ok(None)
+            }
+            IrStmt::Return { value, .. } => match value {
+                Some(ex) => Ok(Some(self.eval_expr(ex, locals)?)),
+                None => Ok(Some(ScriptValue::Void)),
+            },
+            IrStmt::ScheduleTimer {
+                delay,
+                trigger_id,
+                args,
+                span,
+            } => {
+                let d_val = self.eval_expr(delay, locals)?;
+                let ScriptValue::Int(d) = d_val else {
+                    return Err(self.rt_err(*span, "Invalid timer delay", "Expected Int."));
+                };
+                if d < 1 {
+                    return Err(self.rt_err(
+                        *span,
+                        "Timer delay must be >= 1 tick",
+                        format!("`after {d} ticks` is invalid; delay must be at least 1."),
+                    ));
+                }
+                let Some(due) = self.tick.checked_add(d as u64) else {
+                    return Err(self.rt_err(
+                        *span,
+                        "Timer due tick overflow",
+                        "Due tick exceeds u64.",
+                    ));
+                };
+                let mut map = BTreeMap::new();
+                for (k, ex) in args {
+                    map.insert(k.clone(), self.eval_expr(ex, locals)?);
+                }
+                self.timers.push((due, trigger_id.clone(), map));
+                Ok(None)
+            }
+            IrStmt::Repeat { count, body, span } => {
+                let ScriptValue::Int(n) = self.eval_expr(count, locals)? else {
+                    return Err(self.rt_err(*span, "Invalid repeat count", "Expected Int."));
+                };
+                if n < 0 {
+                    return Err(self.rt_err(
+                        *span,
+                        "Negative `repeat` count",
+                        format!("`repeat {n}` failed because count must be >= 0."),
+                    ));
+                }
+                for _ in 0..n {
+                    self.charge(*span)?;
+                    if let Some(rv) = self.exec_block(body, locals)? {
+                        return Ok(Some(rv));
+                    }
+                }
+                Ok(None)
+            }
+            IrStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let ScriptValue::Bool(b) = self.eval_expr(cond, locals)? else {
+                    return Ok(None);
+                };
+                if b {
+                    self.exec_block(then_branch, locals)
+                } else {
+                    self.exec_block(else_branch, locals)
+                }
+            }
+        }
+    }
+
+    fn call_proc(
+        &mut self,
+        proc_key: &str,
+        args: &[(String, IrExpr)],
+        span: Span,
+        caller_locals: &BTreeMap<String, ScriptValue>,
+    ) -> VmResult<ScriptValue> {
+        if self.call_depth >= self.limits.max_call_depth {
+            return Err(self.rt_err(
+                span,
+                "Maximum call depth exceeded",
+                format!(
+                    "Exceeded {} nested procedure calls.",
+                    self.limits.max_call_depth
+                ),
+            ));
+        }
+        let resolved_key = if proc_key.contains("::") {
+            proc_key
+        } else {
+            self.behavior
+                .active_procs
+                .get(proc_key)
+                .map(String::as_str)
+                .unwrap_or(proc_key)
+        };
+        let Some(proc_def) = self.behavior.procs.get(resolved_key) else {
+            return Err(self.rt_err(span, "Missing compiled procedure", proc_key));
+        };
+        let mut callee_locals = BTreeMap::new();
+        for (k, ex) in args {
+            callee_locals.insert(k.clone(), self.eval_expr(ex, caller_locals)?);
+        }
+        self.call_depth += 1;
+        let res = self.exec_block(&proc_def.body, &mut callee_locals);
+        self.call_depth -= 1;
+        Ok(res?.unwrap_or(ScriptValue::Void))
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &IrExpr,
+        locals: &BTreeMap<String, ScriptValue>,
+    ) -> VmResult<ScriptValue> {
+        self.charge(expr.span)?;
+        match &expr.kind {
+            IrExprKind::Const(v) => Ok(v.clone()),
+            IrExprKind::SelfEntity => Ok(ScriptValue::Entity(self.self_id)),
+            IrExprKind::ReadLocal(n) => Ok(locals.get(n).cloned().unwrap_or(ScriptValue::Void)),
+            IrExprKind::ReadParam(id) => {
+                Ok(self.params.get(id).cloned().unwrap_or(ScriptValue::Void))
+            }
+            IrExprKind::ReadState(id) => Ok(self
+                .staged_state
+                .get(id)
+                .cloned()
+                .unwrap_or(ScriptValue::Void)),
+            IrExprKind::Unary { op, expr: inner } => {
+                let v = self.eval_expr(inner, locals)?;
+                match (op, v) {
+                    (UnaryOp::Not, ScriptValue::Bool(b)) => Ok(ScriptValue::Bool(!b)),
+                    (UnaryOp::Neg, ScriptValue::Int(n)) => {
+                        n.checked_neg().map(ScriptValue::Int).ok_or_else(|| {
+                            self.rt_err(
+                                expr.span,
+                                "Integer overflow",
+                                "Negating i64::MIN overflowed.",
+                            )
+                        })
+                    }
+                    _ => Err(self.rt_err(expr.span, "Type error in unary op", "Invalid operand.")),
+                }
+            }
+            IrExprKind::Binary { op, lhs, rhs } => {
+                // Short-circuit `or` and `and` (`SCRIPTING_DESIGN.md` line 120)!
+                if *op == BinOp::Or {
+                    let ScriptValue::Bool(lb) = self.eval_expr(lhs, locals)? else {
+                        return Ok(ScriptValue::Bool(false));
+                    };
+                    if lb {
+                        return Ok(ScriptValue::Bool(true));
+                    }
+                    return self.eval_expr(rhs, locals);
+                }
+                if *op == BinOp::And {
+                    let ScriptValue::Bool(lb) = self.eval_expr(lhs, locals)? else {
+                        return Ok(ScriptValue::Bool(false));
+                    };
+                    if !lb {
+                        return Ok(ScriptValue::Bool(false));
+                    }
+                    return self.eval_expr(rhs, locals);
+                }
+
+                let lv = self.eval_expr(lhs, locals)?;
+                let rv = self.eval_expr(rhs, locals)?;
+                match op {
+                    BinOp::Eq => Ok(ScriptValue::Bool(lv == rv)),
+                    BinOp::Ne => Ok(ScriptValue::Bool(lv != rv)),
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let (ScriptValue::Int(a), ScriptValue::Int(b)) = (lv, rv) else {
+                            return Ok(ScriptValue::Bool(false));
+                        };
+                        let res = match op {
+                            BinOp::Lt => a < b,
+                            BinOp::Le => a <= b,
+                            BinOp::Gt => a > b,
+                            BinOp::Ge => a >= b,
+                            _ => false,
+                        };
+                        Ok(ScriptValue::Bool(res))
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                        let (ScriptValue::Int(a), ScriptValue::Int(b)) = (lv, rv) else {
+                            return Err(self.rt_err(
+                                expr.span,
+                                "Expected Int",
+                                "Non-integer operand.",
+                            ));
+                        };
+                        let checked = match op {
+                            BinOp::Add => a.checked_add(b),
+                            BinOp::Sub => a.checked_sub(b),
+                            BinOp::Mul => a.checked_mul(b),
+                            BinOp::Div => {
+                                if b == 0 {
+                                    return Err(self.rt_err(
+                                        expr.span,
+                                        "Division by zero",
+                                        "Cannot divide by 0 in Patina Script.",
+                                    ));
+                                }
+                                a.checked_div(b)
+                            }
+                            BinOp::Rem => {
+                                if b == 0 {
+                                    return Err(self.rt_err(
+                                        expr.span,
+                                        "Remainder by zero",
+                                        "Cannot compute `% 0` in Patina Script.",
+                                    ));
+                                }
+                                a.checked_rem(b)
+                            }
+                            _ => None,
+                        };
+                        checked.map(ScriptValue::Int).ok_or_else(|| {
+                            self.rt_err(
+                                expr.span,
+                                "Arithmetic overflow",
+                                "Signed 64-bit integer arithmetic overflowed.",
+                            )
+                        })
+                    }
+                    BinOp::Or | BinOp::And => unreachable!(),
+                }
+            }
+            IrExprKind::Query { query_id, args, .. } => {
+                let mut map = BTreeMap::new();
+                for (k, ex) in args {
+                    map.insert(k.clone(), self.eval_expr(ex, locals)?);
+                }
+                if let Some(qfn) = self.host_queries.get(query_id) {
+                    qfn(self.self_id, &map).map_err(|msg| {
+                        self.rt_err(expr.span, format!("Query `{query_id}` failed"), msg)
+                    })
+                } else {
+                    Ok(ScriptValue::Bool(false))
+                }
+            }
+            IrExprKind::PureProc { proc_key, args } => {
+                self.call_proc(proc_key, args, expr.span, locals)
+            }
+        }
+    }
+}
+
+fn stmt_span(s: &IrStmt) -> Span {
+    match s {
+        IrStmt::Let { span, .. }
+        | IrStmt::SetState { span, .. }
+        | IrStmt::Action { span, .. }
+        | IrStmt::CallProc { span, .. }
+        | IrStmt::Return { span, .. }
+        | IrStmt::ScheduleTimer { span, .. }
+        | IrStmt::Repeat { span, .. }
+        | IrStmt::If { span, .. } => *span,
+    }
+}
+
+// ---------------- `patina.behavior` ECS & Scene Component (`SCRIPTING_DESIGN.md` lines 37–47) ----------------
+
+/// ECS component attached to entities carrying a `.pscript` behavior asset (`"patina.behavior"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PatinaBehavior {
+    /// Project-relative `.pscript` asset path (`"behaviors/guide.pscript"`).
+    pub asset: String,
+    /// Optional per-instance parameter overrides (`"greeting" -> "Welcome!"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
+}
+
+fn def_behavior_asset() -> Value {
+    json!("behaviors/guide.pscript")
+}
+
+static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[FieldSpec {
+    name: "asset",
+    label: "Behavior script",
+    tooltip: "Project-relative `.pscript` asset controlling this object's events and dialogue.",
+    category: "Behavior",
+    default_value: def_behavior_asset,
+    step: None,
+    hidden: false,
+    kind: FieldKind::Asset { kind: "pscript" },
+}];
+
+/// Returns the `ComponentDescriptor` for `"patina.behavior"` to register in `engine_scene::ComponentRegistry`.
+pub fn patina_behavior_descriptor() -> ComponentDescriptor {
+    ComponentDescriptor {
+        stable_id: "patina.behavior",
+        display_name: "Patina Script Behavior",
+        category: "Behavior",
+        fields: PATINA_BEHAVIOR_FIELDS,
+        default_json: || json!({ "asset": "behaviors/guide.pscript" }),
+        serialize_entity: |world: &World, entity: Entity| {
+            let c = world.get::<&PatinaBehavior>(entity).ok()?;
+            serde_json::to_value(&*c).ok()
+        },
+        apply_to_entity: |world: &mut World, entity: Entity, val: &Value| {
+            let asset = val
+                .get("asset")
+                .and_then(Value::as_str)
+                .unwrap_or("behaviors/guide.pscript")
+                .to_owned();
+            let params = val
+                .get("params")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let _ = world.insert_one(entity, PatinaBehavior { asset, params });
+            Ok(())
+        },
+    }
+}

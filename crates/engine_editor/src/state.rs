@@ -16,11 +16,19 @@ use engine_scene::{
     PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneSdkError, SceneValidator,
     SetPropertyCommand, UndoStack, ValidationProblem, validate_scene,
 };
+use engine_script::{
+    InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
+    patina_behavior_descriptor,
+};
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
 use crate::sample::{
     PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
+};
+use crate::script_workspace::{
+    BehaviorTemplateKind, ScriptViewMode, ScriptWorkspaceState, SetEntityBehaviorCommand,
+    WorkspaceSurface,
 };
 
 /// Active viewport authoring tool (`EDITOR_DESIGN.md` Sec 2.2–2.4).
@@ -456,10 +464,24 @@ pub struct LivePieRuntime {
     pub saved_tool: StudioTool,
     /// Authoring Simple-mode tab saved at Play start and restored on Stop (`T-28`).
     pub saved_simple_tab: SimpleTab,
+    /// Authoring workspace surface (`Map` vs `Script`) saved at Play start and restored on Stop (`T-21`).
+    pub saved_surface: WorkspaceSurface,
     /// Elapsed preview simulation time in seconds.
     pub elapsed_secs: f32,
     /// Active proximity dialogue or sign caption `(speaker, text)`.
     pub active_interaction: Option<(String, String)>,
+    /// Authoritative fixed-tick Patina Script runtime (`S1`).
+    pub script_runtime: ScriptRuntime,
+    /// Map of `asset_path -> running draft_rev` currently active in `script_runtime`.
+    pub running_script_revs: BTreeMap<String, u64>,
+    /// Monotonic simulation tick counter for `script_runtime`.
+    pub script_tick: u64,
+    /// Accumulated seconds toward the next `20 Hz` (`0.05 s`) fixed script tick.
+    pub fixed_tick_accum: f32,
+    /// Next monotonic interaction sequence number for the `"local"` preview session.
+    pub next_intent_seq: u64,
+    /// Latest dialogue cue `(speaker, text)` emitted by a `.pscript` handler during Play.
+    pub scripted_dialogue: Option<(String, String)>,
     /// Notice set if user clicks authoring tools while Play mode is running.
     pub discarded_edit_notice: Option<String>,
 }
@@ -760,6 +782,8 @@ pub struct StudioState {
     pub cursor_tile: IVec2,
     /// Full-viewport Focus View toggle (`F11`) hiding side/bottom docks temporarily.
     pub focus_map_view: bool,
+    /// Patina Script (`.pscript`) dual-view workspace, compiler, and offline `F1` manual (`T-21`).
+    pub scripts: ScriptWorkspaceState,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
 }
@@ -777,6 +801,7 @@ impl StudioState {
         let mut registry = ComponentRegistry::with_engine_defaults();
         let mut prefabs = PrefabRegistry::new();
         register_studio_sample_pack(&mut registry, &mut prefabs);
+        registry.register(patina_behavior_descriptor());
 
         let doc = build_meadowbrook_sample_scene(&registry, &prefabs);
         let first_npc = doc
@@ -785,6 +810,9 @@ impl StudioState {
             .find(|(_, r)| r.prefab.as_deref() == Some("npc.ranger"))
             .map(|(&id, _)| id)
             .or_else(|| doc.entities.keys().next().copied());
+
+        let mut scripts = ScriptWorkspaceState::new_with_sample();
+        scripts.owner_entity = first_npc;
 
         let mut layer_visibility = BTreeMap::new();
         let mut layer_locked = BTreeMap::new();
@@ -834,6 +862,7 @@ impl StudioState {
             },
             cursor_tile: IVec2::ZERO,
             focus_map_view: false,
+            scripts,
             should_exit_app: false,
         };
         studio.refresh_validation();
@@ -1627,6 +1656,11 @@ impl StudioState {
             self.log(LogLevel::Error, msg);
             return Err(err);
         }
+        if let Err(script_err) = self.scripts.save_all_drafts_near(path) {
+            self.last_error_banner = Some(script_err.clone());
+            self.log(LogLevel::Error, script_err.clone());
+            return Err(SceneSdkError::Io(script_err));
+        }
         self.scene_path = path.to_path_buf();
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
@@ -1657,6 +1691,26 @@ impl StudioState {
             self.stop_play();
         }
         self.doc = loaded;
+        let referenced_scripts: Vec<String> = self
+            .doc
+            .entities
+            .values()
+            .filter_map(|rec| {
+                rec.resolve_components(&self.registry, &self.prefabs)
+                    .ok()
+                    .and_then(|res| {
+                        res.get("patina.behavior")
+                            .and_then(|v| v.get("asset"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+            })
+            .collect();
+        self.scripts
+            .load_referenced_drafts_near(path, referenced_scripts.iter().map(String::as_str));
+        if let Some(first_path) = referenced_scripts.first() {
+            self.scripts.active_script = Some(first_path.clone());
+        }
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
         self.undo = UndoStack::new();
@@ -1767,11 +1821,75 @@ impl StudioState {
 
     // ---------------- Play-In-Editor (F5 / Stop Esc) ----------------
 
-    /// Forks an isolated `PreviewSession` from the current unsaved `self.doc` (`F5` / `▶ Play`).
+    /// Forks an isolated `PreviewSession` from the current unsaved `self.doc` (`F5` / `▶ Play`)
+    /// and validates + starts all attached `.pscript` behaviors on the deterministic fixed-tick `ScriptRuntime`.
     pub fn start_play(&mut self) -> Result<u64, SceneSdkError> {
         if let Some(existing) = &self.pie {
             return Ok(existing.session.fork_duration_us);
         }
+
+        // 1. Validate every `.pscript` asset attached to any entity in `self.doc` before cold-starting Play!
+        self.scripts.recompile_all_package();
+        let mut attached_behaviors: Vec<(SceneEntityId, String, BTreeMap<String, ScriptValue>)> =
+            Vec::new();
+
+        for (&eid, rec) in &self.doc.entities {
+            let resolved = rec.resolve_components(&self.registry, &self.prefabs)?;
+            let Some(beh_val) = resolved.get("patina.behavior") else {
+                continue;
+            };
+            let asset_path = beh_val
+                .get("asset")
+                .and_then(Value::as_str)
+                .unwrap_or("behaviors/guide.pscript")
+                .to_owned();
+
+            let Some(sdoc) = self.scripts.documents.get(&asset_path) else {
+                let msg = format!(
+                    "Play didn't start because `{asset_path}` (attached to #{}) is missing.",
+                    eid.0
+                );
+                self.scripts.blocked_play_banner = Some(msg.clone());
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::ValidationFailed {
+                    component: "patina.behavior".to_owned(),
+                    field: "asset".to_owned(),
+                    reason: msg,
+                });
+            };
+
+            if let Some(first_err) = sdoc.first_error().cloned() {
+                let short_file = asset_path.rsplit('/').next().unwrap_or(&asset_path);
+                let banner = format!(
+                    "Play didn't start because {short_file} line {} has an error ({}). Your draft is safe.",
+                    first_err.span.line, first_err.code
+                );
+                self.scripts.open_script(&asset_path, Some(eid));
+                self.scripts.selected_diagnostic = Some(0);
+                self.scripts.selected_span = Some(first_err.span);
+                self.scripts.blocked_play_banner = Some(banner.clone());
+                self.last_error_banner = Some(banner.clone());
+                self.log(LogLevel::Error, banner.clone());
+                return Err(SceneSdkError::ValidationFailed {
+                    component: "patina.behavior".to_owned(),
+                    field: "asset".to_owned(),
+                    reason: banner,
+                });
+            }
+
+            let mut overrides = BTreeMap::new();
+            if let Some(obj) = beh_val.get("params").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(sv) = json_to_script_value(v) {
+                        overrides.insert(k.clone(), sv);
+                    }
+                }
+            }
+            attached_behaviors.push((eid, asset_path, overrides));
+        }
+
+        self.scripts.blocked_play_banner = None;
+
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
         let fork_us = session.fork_duration_us;
 
@@ -1779,6 +1897,8 @@ impl StudioState {
         let saved_selection = self.selected_entity;
         let saved_tool = self.active_tool;
         let saved_simple_tab = self.simple_tab;
+        let saved_surface = self.scripts.surface;
+        self.scripts.surface = WorkspaceSurface::Map;
 
         // Locate PlayerSpawn entity in preview World, or spawn a temporary preview actor at (0, 0).
         let found_player = session
@@ -1805,6 +1925,26 @@ impl StudioState {
             }
         };
 
+        let player_scene_u64 = session
+            .map
+            .ecs_to_scene
+            .get(&player_entity)
+            .map_or(999_999, |sid| sid.0);
+
+        let mut script_runtime = ScriptRuntime::new();
+        script_runtime.register_session("local", player_scene_u64);
+        let mut running_script_revs = BTreeMap::new();
+
+        for (asset_path, sdoc) in &self.scripts.documents {
+            if let Some(ref art) = sdoc.compile.artifact {
+                script_runtime.register_behavior(art.clone());
+                running_script_revs.insert(asset_path.clone(), sdoc.draft_rev);
+            }
+        }
+        for (eid, asset_path, overrides) in attached_behaviors {
+            let _ = script_runtime.spawn_instance(eid.0, &asset_path, overrides);
+        }
+
         let mut npc_patrols = HashMap::new();
         for (e, tf, _npc) in session
             .world()
@@ -1828,13 +1968,22 @@ impl StudioState {
             saved_selection,
             saved_tool,
             saved_simple_tab,
+            saved_surface,
             elapsed_secs: 0.0,
             active_interaction: None,
+            script_runtime,
+            running_script_revs,
+            script_tick: 1,
+            fixed_tick_accum: 0.0,
+            next_intent_seq: 1,
+            scripted_dialogue: None,
             discarded_edit_notice: None,
         });
         self.log(
             LogLevel::Info,
-            format!("Play-In-Editor started in {fork_us} µs (WASD / Arrows to walk, Esc to Stop)."),
+            format!(
+                "Play-In-Editor started in {fork_us} µs (WASD / Arrows to walk, E / Space to interact, Esc to Stop)."
+            ),
         );
         Ok(fork_us)
     }
@@ -1974,21 +2123,424 @@ impl StudioState {
         let target_view = self.camera.logical_to_view(player_pos, ts);
         self.camera.center_world = self.camera.center_world.lerp(target_view, follow_alpha);
 
-        // 3. Check proximity to NPCs and Signposts for live speech bubble!
-        let mut nearest_msg: Option<(f32, String, String)> = None;
-        for (_, npc_pos, name, greeting) in &npc_updates {
-            let d = npc_pos.distance(player_pos);
-            if d <= ts * 1.65 && nearest_msg.as_ref().is_none_or(|(best, _, _)| d < *best) {
-                nearest_msg = Some((d, name.clone(), greeting.clone()));
+        // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
+        pie.fixed_tick_accum += dt;
+        while pie.fixed_tick_accum >= 0.05 {
+            pie.fixed_tick_accum -= 0.05;
+            let tick = pie.script_tick;
+            pie.script_tick += 1;
+            let pool_opt = pie
+                .session
+                .app
+                .resources
+                .get::<engine_core::jobs::JobPool>();
+            let tick_out = pie.script_runtime.step_tick(tick, &[], pool_opt);
+            for cue in tick_out.dialogue {
+                let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
+                pie.scripted_dialogue = Some((speaker, cue.text));
             }
         }
-        for (sign_pos, label, caption) in &sign_captions {
-            let d = sign_pos.distance(player_pos);
-            if d <= ts * 1.45 && nearest_msg.as_ref().is_none_or(|(best, _, _)| d < *best) {
-                nearest_msg = Some((d, label.clone(), caption.clone()));
+
+        // 4. Check proximity to scripted objects, NPCs, and Signposts for live speech bubble!
+        let mut nearest_scripted: Option<(f32, SceneEntityId, String)> = None;
+        for (e, tf, _beh) in pie
+            .session
+            .world()
+            .query::<(Entity, &Transform, &PatinaBehavior)>()
+            .iter()
+        {
+            if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
+                let d = tf.position.truncate().distance(player_pos);
+                if d <= ts * 1.85 && nearest_scripted.as_ref().is_none_or(|(b, _, _)| d < *b) {
+                    let who = speaker_name_for_scene_id(&pie.session, sid);
+                    nearest_scripted = Some((d, sid, who));
+                }
             }
         }
-        pie.active_interaction = nearest_msg.map(|(_, who, text)| (who, text));
+
+        if let Some(ref dlg) = pie.scripted_dialogue {
+            pie.active_interaction = Some(dlg.clone());
+        } else if let Some((_, _sid, who)) = nearest_scripted {
+            pie.active_interaction = Some((
+                who,
+                "Press E or Space to interact (runs `.pscript` on authority tick)".to_owned(),
+            ));
+        } else {
+            let mut nearest_msg: Option<(f32, String, String)> = None;
+            for (_, npc_pos, name, greeting) in &npc_updates {
+                let d = npc_pos.distance(player_pos);
+                if d <= ts * 1.65 && nearest_msg.as_ref().is_none_or(|(best, _, _)| d < *best) {
+                    nearest_msg = Some((d, name.clone(), greeting.clone()));
+                }
+            }
+            for (sign_pos, label, caption) in &sign_captions {
+                let d = sign_pos.distance(player_pos);
+                if d <= ts * 1.45 && nearest_msg.as_ref().is_none_or(|(best, _, _)| d < *best) {
+                    nearest_msg = Some((d, label.clone(), caption.clone()));
+                }
+            }
+            pie.active_interaction = nearest_msg.map(|(_, who, text)| (who, text));
+        }
+    }
+
+    /// Sends a validated `patina.interact` intent targeting `target_id` into the active Play-In-Editor
+    /// fixed-tick `ScriptRuntime` and returns the emitted `(speaker, dialogue_line)`, if any!
+    pub fn interact_with_entity_in_play(
+        &mut self,
+        target_id: SceneEntityId,
+    ) -> Option<(String, String)> {
+        let pie = self.pie.as_mut()?;
+        let seq = pie.next_intent_seq;
+        pie.next_intent_seq += 1;
+        let tick = pie.script_tick;
+        pie.script_tick += 1;
+
+        let pool_opt = pie
+            .session
+            .app
+            .resources
+            .get::<engine_core::jobs::JobPool>();
+        let out = pie.script_runtime.step_tick(
+            tick,
+            &[InteractionIntent {
+                session: "local".to_owned(),
+                sequence: seq,
+                target: target_id.0,
+            }],
+            pool_opt,
+        );
+        let mut latest = None;
+        for cue in out.dialogue {
+            let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
+            latest = Some((speaker, cue.text));
+        }
+        if let Some(ref pair) = latest {
+            pie.scripted_dialogue = Some(pair.clone());
+            pie.active_interaction = Some(pair.clone());
+        }
+        latest
+    }
+
+    /// Interacts with the closest scripted entity in Play-In-Editor (`E` / `Space` / `Interact` button).
+    pub fn interact_with_nearest_in_play(&mut self) -> Option<(String, String)> {
+        let target_opt = {
+            let pie = self.pie.as_ref()?;
+            let player_pos = pie
+                .session
+                .world()
+                .get::<&Transform>(pie.player_entity)
+                .map(|t| t.position.truncate())
+                .unwrap_or(Vec2::ZERO);
+            let mut best: Option<(SceneEntityId, f32)> = None;
+            for (e, tf, _beh) in pie
+                .session
+                .world()
+                .query::<(Entity, &Transform, &PatinaBehavior)>()
+                .iter()
+            {
+                if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
+                    let d = tf.position.truncate().distance(player_pos);
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((sid, d));
+                    }
+                }
+            }
+            best.map(|(sid, _)| sid)
+        };
+        self.interact_with_entity_in_play(target_opt?)
+    }
+
+    // ---------------- Patina Script Authoring API (`T-21` S1) ----------------
+
+    /// Attaches a starter `.pscript` template (`Talking character`, `Toggle a marker`, or `Empty script`)
+    /// to `entity_id` as an undoable scene command and returns the attached `asset_path`.
+    pub fn attach_behavior_template(
+        &mut self,
+        entity_id: SceneEntityId,
+        template: BehaviorTemplateKind,
+        reuse_default_path: bool,
+    ) -> Result<String, SceneSdkError> {
+        self.guard_not_playing("Attach Behavior")?;
+        let slug_opt = if reuse_default_path {
+            None
+        } else {
+            Some(format!("entity_{}", entity_id.0))
+        };
+        let path = self
+            .scripts
+            .ensure_template_script(template, slug_opt.as_deref());
+        let cmd = SetEntityBehaviorCommand::attach(entity_id, path.clone());
+        self.undo
+            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.scripts.owner_entity = Some(entity_id);
+        self.scripts.active_script = Some(path.clone());
+        self.e1_progress.edited_inspector = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!(
+                "Attached `{path}` ({}) to entity #{}.",
+                template.label(),
+                entity_id.0
+            ),
+        );
+        Ok(path)
+    }
+
+    /// Attaches an existing project `.pscript` asset to `entity_id` while preserving its source.
+    pub fn attach_existing_behavior(
+        &mut self,
+        entity_id: SceneEntityId,
+        asset_path: &str,
+    ) -> Result<(), SceneSdkError> {
+        self.guard_not_playing("Attach Existing Behavior")?;
+        let cmd = SetEntityBehaviorCommand::attach(entity_id, asset_path);
+        self.undo
+            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.scripts.owner_entity = Some(entity_id);
+        self.scripts.active_script = Some(asset_path.to_owned());
+        self.e1_progress.edited_inspector = true;
+        self.refresh_validation();
+        Ok(())
+    }
+
+    /// Removes `"patina.behavior"` from `entity_id` undoably.
+    pub fn detach_behavior_from_entity(
+        &mut self,
+        entity_id: SceneEntityId,
+    ) -> Result<(), SceneSdkError> {
+        self.guard_not_playing("Remove Behavior")?;
+        let cmd = SetEntityBehaviorCommand::detach(entity_id);
+        self.undo
+            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.refresh_validation();
+        Ok(())
+    }
+
+    /// Opens `asset_path` in the Script Workspace for `entity_id`.
+    pub fn open_script_for_entity(&mut self, entity_id: SceneEntityId, asset_path: &str) {
+        self.selected_entity = Some(entity_id);
+        self.scripts.open_script(asset_path, Some(entity_id));
+    }
+
+    /// Updates the active `.pscript` source buffer, re-links the package, clears any resolved
+    /// cold-Play banner, and hot-reloads into `LivePieRuntime` if a preview is currently running
+    /// and the new draft builds compatibly (otherwise keeping the last-known-good revision running!).
+    pub fn update_active_script_source(&mut self, new_source: String) {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return;
+        };
+        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+            doc.set_source(new_source, &reg);
+        }
+        self.scripts.recompile_all_package();
+        self.sync_active_script_after_edit(&active_path);
+    }
+
+    /// Edits a `Say` card's dialogue literal in the active `.pscript` losslessly.
+    pub fn edit_active_script_card_say(&mut self, literal_span: Span, new_text: &str) {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return;
+        };
+        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+            doc.edit_card_say(literal_span, new_text, &reg);
+        }
+        self.scripts.recompile_all_package();
+        self.sync_active_script_after_edit(&active_path);
+    }
+
+    /// Toggles a boolean `set <state> = true|false` card literal in the active `.pscript`.
+    pub fn toggle_active_script_card_bool(&mut self, value_span: Span, new_val: bool) {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return;
+        };
+        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+            doc.toggle_card_bool(value_span, new_val, &reg);
+        }
+        self.scripts.recompile_all_package();
+        self.sync_active_script_after_edit(&active_path);
+    }
+
+    /// Appends a new `Say` card to the end of `handler_span` in the active `.pscript`.
+    pub fn append_active_script_card_say(&mut self, handler_span: Span, line_text: &str) {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return;
+        };
+        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+            doc.append_card_say(handler_span, line_text, &reg);
+        }
+        self.scripts.recompile_all_package();
+        self.sync_active_script_after_edit(&active_path);
+    }
+
+    /// Inserts a starter snippet into the first handler (or before final `end`) of the active `.pscript`.
+    pub fn insert_snippet_into_active_script(&mut self, snippet: &str) {
+        let Some(src) = self.scripts.active_doc().map(|d| d.source.clone()) else {
+            return;
+        };
+        let next = if let Some(idx) = src.rfind("  end") {
+            let mut out = String::with_capacity(src.len() + snippet.len() + 8);
+            out.push_str(&src[..idx]);
+            out.push_str("    ");
+            out.push_str(snippet);
+            out.push('\n');
+            out.push_str(&src[idx..]);
+            out
+        } else {
+            format!("{src}\n{snippet}\n")
+        };
+        self.update_active_script_source(next);
+    }
+
+    /// Applies the `QuickFix` on the currently selected (or first) script diagnostic!
+    pub fn apply_selected_script_quick_fix(&mut self) -> bool {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return false;
+        };
+        let qf_opt = self.scripts.active_doc().and_then(|d| {
+            let idx = self.scripts.selected_diagnostic.unwrap_or(0);
+            d.compile
+                .diagnostics
+                .get(idx)
+                .or_else(|| d.compile.diagnostics.first())
+                .and_then(|diag| diag.quick_fix.clone())
+        });
+        let Some(qf) = qf_opt else {
+            return false;
+        };
+        if let Some(doc) = self.scripts.documents.get_mut(&active_path) {
+            doc.apply_quick_fix(&qf, &reg);
+        }
+        self.scripts.recompile_all_package();
+        self.sync_active_script_after_edit(&active_path);
+        true
+    }
+
+    /// Undoes the latest `.pscript` buffer edit on the active script.
+    pub fn undo_script(&mut self) -> bool {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return false;
+        };
+        let did = self
+            .scripts
+            .documents
+            .get_mut(&active_path)
+            .is_some_and(|d| d.undo(&reg));
+        if did {
+            self.scripts.recompile_all_package();
+            self.sync_active_script_after_edit(&active_path);
+        }
+        did
+    }
+
+    /// Redoes the latest undone `.pscript` buffer edit on the active script.
+    pub fn redo_script(&mut self) -> bool {
+        let reg = self.scripts.behavior_registry.clone();
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return false;
+        };
+        let did = self
+            .scripts
+            .documents
+            .get_mut(&active_path)
+            .is_some_and(|d| d.redo(&reg));
+        if did {
+            self.scripts.recompile_all_package();
+            self.sync_active_script_after_edit(&active_path);
+        }
+        did
+    }
+
+    fn sync_active_script_after_edit(&mut self, active_path: &str) {
+        let Some(doc) = self.scripts.documents.get(active_path) else {
+            return;
+        };
+        if doc.error_count() == 0 {
+            self.scripts.blocked_play_banner = None;
+            self.scripts.selected_diagnostic = None;
+            // Live preview hot-reload at tick boundary when valid & compatible!
+            if let (Some(pie), Some(art)) = (&mut self.pie, doc.compile.artifact.clone())
+                && pie.script_runtime.hot_reload_behavior(art).is_ok()
+            {
+                pie.running_script_revs
+                    .insert(active_path.to_owned(), doc.draft_rev);
+            }
+        } else {
+            self.scripts.selected_diagnostic = Some(0);
+        }
+    }
+
+    /// Prepares the Studio Script Workspace showcase (`--script-cards` / `--script-text`):
+    /// attaches `Talking character` to Rowan, customizes the first `Say` card, opens `view_mode`,
+    /// and runs the offline `F1` manual `say` example preview!
+    pub fn apply_script_showcase(&mut self, view_mode: ScriptViewMode) {
+        if let Some(rowan_id) = self.selected_entity {
+            if let Ok(path) = self.attach_behavior_template(
+                rowan_id,
+                BehaviorTemplateKind::TalkingCharacter,
+                true,
+            ) {
+                self.open_script_for_entity(rowan_id, &path);
+            }
+            if let Some(span) = self.scripts.active_doc().and_then(|d| {
+                d.cards.first().and_then(|g| {
+                    g.cards.iter().find_map(|c| match &c.kind {
+                        ScriptCardKind::If { then_cards, .. } => {
+                            then_cards.iter().find_map(|tc| match &tc.kind {
+                                ScriptCardKind::Say { literal_span, .. } => *literal_span,
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                })
+            }) {
+                self.edit_active_script_card_say(
+                    span,
+                    "Welcome to Meadowbrook! The old stone bridge is east of here.",
+                );
+            }
+        }
+        self.scripts.view_mode = view_mode;
+        self.scripts.help_open = true;
+        self.scripts.selected_manual_symbol = "say".to_owned();
+        let _ = self.scripts.run_selected_manual_example();
+    }
+
+    /// Prepares the Broken Cold-Play showcase (`--script-broken-play`):
+    /// attaches `guide.pscript` to Rowan with `say "..." to playr` (`PS0102`), opens `Text` view,
+    /// runs the offline `F1` manual preview, and triggers `start_play()` so the blocked-Play banner
+    /// and 1-click `Change to player` QuickFix card are displayed!
+    pub fn apply_script_broken_play_showcase(&mut self) {
+        self.apply_script_showcase(ScriptViewMode::Text);
+        let broken_src = r#"# Rowan, the guide in Meadowbrook.
+# Greets every visitor once, then shares directions to the eastern bridge.
+object Guide
+  param greeting: Text = "Welcome to Meadowbrook!"
+  state greeted: Bool = false
+
+  on interact(player)
+    if not greeted
+      say greeting to player
+      set greeted = true
+    else
+      call farewell(player: player)
+    end
+  end
+
+  proc farewell(player: Entity)
+    say "The old bridge is east, past the tall grass." to playr
+  end
+end
+"#;
+        self.update_active_script_source(broken_src.to_owned());
+        let _ = self.start_play();
     }
 
     /// Stops Play-In-Editor (`Esc` / `Stop`), discarding all temporary runtime state and
@@ -2000,6 +2552,7 @@ impl StudioState {
             self.selected_entity = pie.saved_selection;
             self.active_tool = pie.saved_tool;
             self.simple_tab = pie.saved_simple_tab;
+            self.scripts.surface = pie.saved_surface;
             self.restore_focus_after_stop = true;
             pie.session.stop();
             self.e1_progress.played_and_stopped = true;
@@ -2149,4 +2702,26 @@ pub fn extract_xy(resolved: &BTreeMap<String, Value>) -> Vec2 {
             )
         })
         .unwrap_or(Vec2::ZERO)
+}
+
+fn json_to_script_value(val: &Value) -> Option<ScriptValue> {
+    match val {
+        Value::Bool(b) => Some(ScriptValue::Bool(*b)),
+        Value::Number(n) => n.as_i64().map(ScriptValue::Int),
+        Value::String(s) => Some(ScriptValue::Text(s.clone())),
+        _ => None,
+    }
+}
+
+fn speaker_name_for_scene_id(session: &PreviewSession, sid: SceneEntityId) -> String {
+    let Some(&ecs_e) = session.map.scene_to_ecs.get(&sid) else {
+        return format!("Entity #{}", sid.0);
+    };
+    if let Ok(npc) = session.world().get::<&SampleNpc>(ecs_e) {
+        return npc.display_name.clone();
+    }
+    if let Ok(name) = session.world().get::<&Name>(ecs_e) {
+        return name.0.clone();
+    }
+    format!("Entity #{}", sid.0)
 }

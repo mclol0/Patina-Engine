@@ -17,6 +17,7 @@ use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
 use crate::sample::STUDIO_TILE_PALETTE;
+use crate::script_workspace::WorkspaceSurface;
 use crate::state::{
     BottomTab, CommandAction, GridProjection, LogLevel, PendingDestructiveAction, STUDIO_COMMANDS,
     SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode, ZOOM_SCALES, extract_xy,
@@ -120,6 +121,11 @@ pub fn draw_studio_ui(
     if studio.pie.is_some() {
         let move_vec = gather_play_movement_input(&ctx);
         studio.step_play(dt_secs, move_vec);
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(Key::E) || i.key_pressed(Key::Space))
+        {
+            let _ = studio.interact_with_nearest_in_play();
+        }
         ctx.request_repaint();
     } else {
         studio.tick_autosave(dt_secs);
@@ -130,28 +136,40 @@ pub fn draw_studio_ui(
     let tight_toolbar = window_logical_width < 1340.0;
 
     draw_title_menu_bar(root_ui, studio);
-    draw_document_header(root_ui, &ctx, studio, ui_state, compact_width);
-    draw_status_footer(root_ui, studio, ui_state, compact_width);
+    if studio.scripts.surface == WorkspaceSurface::Script {
+        crate::script_ui::draw_script_document_header(
+            root_ui,
+            &ctx,
+            studio,
+            ui_state,
+            compact_width,
+        );
+        draw_status_footer(root_ui, studio, ui_state, compact_width);
+        crate::script_ui::draw_script_workspace(root_ui, &ctx, studio, atlas_tex_id, compact_width);
+    } else {
+        draw_document_header(root_ui, &ctx, studio, ui_state, compact_width);
+        draw_status_footer(root_ui, studio, ui_state, compact_width);
 
-    if !studio.focus_map_view {
-        if studio.ui_mode == UiMode::Advanced {
-            draw_advanced_bottom_dock(root_ui, studio, atlas_tex_id, compact_width);
+        if !studio.focus_map_view {
+            if studio.ui_mode == UiMode::Advanced {
+                draw_advanced_bottom_dock(root_ui, studio, atlas_tex_id, compact_width);
+            }
+            if compact_width || studio.ui_mode == UiMode::Simple {
+                draw_simple_mode_panels(root_ui, studio, ui_state, atlas_tex_id, compact_width);
+            } else {
+                draw_advanced_side_panels(root_ui, studio, ui_state, atlas_tex_id);
+            }
         }
-        if compact_width || studio.ui_mode == UiMode::Simple {
-            draw_simple_mode_panels(root_ui, studio, ui_state, atlas_tex_id, compact_width);
-        } else {
-            draw_advanced_side_panels(root_ui, studio, ui_state, atlas_tex_id);
-        }
+
+        draw_central_workspace(
+            root_ui,
+            &ctx,
+            studio,
+            ui_state,
+            viewport_tex_id,
+            tight_toolbar,
+        );
     }
-
-    draw_central_workspace(
-        root_ui,
-        &ctx,
-        studio,
-        ui_state,
-        viewport_tex_id,
-        tight_toolbar,
-    );
     draw_command_palette(&ctx, studio);
     draw_active_modal(&ctx, studio);
 
@@ -268,7 +286,31 @@ fn handle_global_shortcuts(
         return;
     }
     if f1 {
-        studio.open_modal(StudioModal::ControlsHelp);
+        if studio.scripts.surface == WorkspaceSurface::Script {
+            studio.scripts.help_open = !studio.scripts.help_open;
+        } else {
+            studio.open_modal(StudioModal::ControlsHelp);
+        }
+        return;
+    }
+
+    if studio.scripts.surface == WorkspaceSurface::Script {
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        ctx.input(|i| {
+            if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
+                studio.execute_command_action(CommandAction::SaveSceneAsModal);
+            } else if i.modifiers.command && i.key_pressed(Key::S) {
+                studio.execute_command_action(CommandAction::SaveScene);
+            } else if !wants_kb {
+                if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
+                    let _ = studio.redo_script();
+                } else if i.modifiers.command && i.key_pressed(Key::Z) {
+                    let _ = studio.undo_script();
+                } else if i.modifiers.command && i.key_pressed(Key::Y) {
+                    let _ = studio.redo_script();
+                }
+            }
+        });
         return;
     }
 
@@ -2074,10 +2116,16 @@ fn draw_inspector_panel(
 
     ui.add_space(8.0);
 
+    // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
+    crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
+
     let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
     let mut pending_reset: Option<(String, String)> = None;
 
     for (comp_id, comp_val) in &resolved {
+        if comp_id == "patina.behavior" {
+            continue;
+        }
         let Some(desc) = studio.registry.get(comp_id).copied() else {
             ui.collapsing(format!("Unsupported Component ({comp_id})"), |ui| {
                 ui.monospace(comp_val.to_string());

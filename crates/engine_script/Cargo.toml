@@ -1,0 +1,19 @@
+[package]
+name = "engine_script"
+description = "Patina Script (.pscript) compiler, lossless Cards/Text AST service, BehaviorRegistry, offline manual, and deterministic fixed-tick runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_scene.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
