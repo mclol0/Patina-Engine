@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina Studio — Start</title>
+<!--HEAD-->
+<style>
+  .welcome .doc-icon { background: transparent; box-shadow: none; }
+  .start { flex: 1 1 auto; overflow: hidden; display: flex; gap: 32px; padding: 28px 36px 0; justify-content: center;
+    background: radial-gradient(1200px 500px at 30% -10%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%), var(--bg-canvas); }
+  .col-main { width: 1064px; display: flex; flex-direction: column; }
+  .col-side { width: 420px; display: flex; flex-direction: column; gap: 20px; }
+  .sec-title { font: 650 17px/22px var(--font-ui); margin: 0 0 12px; display: flex; align-items: baseline; gap: 10px; }
+  .sec-title .sub { font: 400 14px/20px var(--font-ui); color: var(--text-tertiary); }
+  .hero { display: flex; border-radius: 14px; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--border-default); box-shadow: var(--shadow-e2); }
+  .hero .art { width: 576px; height: 324px; flex: none; position: relative; }
+  .hero .art img { width: 576px; height: 324px; display: block; }
+  .hero .body { padding: 22px 26px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .hero h2 { font: 650 26px/32px var(--font-ui); letter-spacing: -0.01em; }
+  .hero p { font: 400 15.5px/24px var(--font-ui); color: var(--text-secondary); }
+  .contents { display: flex; flex-wrap: wrap; gap: 8px; }
+  .contents .chip { height: 28px; font-size: 13.5px; }
+  .contents .chip .i { width: 16px; height: 16px; color: var(--accent-text); }
+  .where { font: 400 13px/18px var(--font-ui); color: var(--text-tertiary); display: flex; gap: 6px; align-items: center; }
+  .where .i { width: 15px; height: 15px; }
+  .tpl-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .tpl { border-radius: 12px; overflow: hidden; background: var(--bg-panel); border: 1px solid var(--border-default); }
+  .tpl .art { height: 200px; position: relative; overflow: hidden; background: #a9d86c; }
+  .tpl .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tpl .body { padding: 12px 14px 14px; }
+  .tpl .name { font: 650 16px/22px var(--font-ui); display: flex; align-items: center; gap: 8px; }
+  .tpl .what { font: 400 13.5px/19px var(--font-ui); color: var(--text-tertiary); margin-top: 3px; }
+  .tpl.hover { border-color: var(--border-control); box-shadow: var(--shadow-e2); }
+  .tpl .badge-time { position: absolute; right: 8px; bottom: 8px; }
+  .empty-art { position: absolute; inset: 0; image-rendering: pixelated;
+    background: url(assets/tile_tall_06.png) 0 0 / 64px 64px; }
+  .empty-art::after { content: ""; position: absolute; inset: 0;
+    background-image: linear-gradient(to right, rgba(12,30,20,.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(12,30,20,.22) 1px, transparent 1px);
+    background-size: 64px 64px; }
+  .empty-plus { position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 56px; height: 56px; border-radius: 16px;
+    display: grid; place-items: center; background: rgba(14,18,18,.78); color: #fff; }
+  .learn-row { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px; background: var(--bg-panel); border: 1px solid var(--border-default); }
+  .learn-row .ico { width: 44px; height: 44px; border-radius: 11px; display: grid; place-items: center; background: var(--accent-subtle); color: var(--accent-text); flex: none; }
+  .learn-row .ttl { font: 600 15px/21px var(--font-ui); }
+  .learn-row .meta { font: 400 13px/18px var(--font-ui); color: var(--text-tertiary); }
+  .learn-row .go { margin-left: auto; color: var(--text-tertiary); }
+  .news { border-radius: 14px; padding: 18px 18px 16px; background: linear-gradient(160deg, var(--copper-subtle), var(--bg-panel) 60%); border: 1px solid color-mix(in srgb, var(--copper) 30%, var(--border-default)); }
+  .news .head { display: flex; align-items: center; gap: 8px; font: 650 16px/22px var(--font-ui); margin-bottom: 10px; }
+  .news .head .i { color: var(--copper-text); }
+  .news ul { list-style: none; display: flex; flex-direction: column; gap: 8px; font: 400 14.5px/21px var(--font-ui); color: var(--text-secondary); }
+  .news li { display: flex; gap: 8px; }
+  .news li::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--copper); margin-top: 8px; flex: none; }
+  .proj { display: flex; gap: 12px; align-items: center; padding: 10px; border-radius: 10px; position: relative; }
+  .proj.hover { background: var(--bg-hover); }
+  .proj .pthumb { width: 72px; height: 44px; border-radius: 7px; overflow: hidden; flex: none; box-shadow: 0 0 0 1px rgba(0,0,0,.3); }
+  .proj .pthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .proj .pn { font: 600 15px/20px var(--font-ui); }
+  .proj .pp { font: 400 12.5px/17px var(--font-code); color: var(--text-tertiary); }
+  .proj .pt { font: 400 12.5px/17px var(--font-ui); color: var(--text-tertiary); }
+  .proj.missing .pn { color: var(--text-secondary); }
+  .proj.missing .pthumb { display: grid; place-items: center; background: var(--warning-subtle); color: var(--warning); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent); }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app">
+
+<!--INCLUDE titlebar-->
+
+  <div class="docbar welcome">
+    <div class="doc-id">
+      <div class="doc-icon">{logo 46}</div>
+      <div>
+        <div class="doc-name">Welcome to Patina Studio</div>
+        <div class="crumbs">Make a small world, then play it.</div>
+      </div>
+    </div>
+    <div class="grow"></div>
+    <div class="seg"><span class="on">Simple</span><span>Advanced</span></div>
+    <div class="sep" style="margin:14px 6px"></div>
+    <div class="btn lg">{i:folder 18} Open project…</div>
+    <span class="icon-btn">{i:settings}</span>
+    <span class="icon-btn">{i:help}</span>
+  </div>
+
+  <div class="workspace">
+    <div class="panel left side">
+      <div class="side-tabs">
+        <div class="side-tab active">{i:folder} Projects</div>
+        <div class="side-tab">{i:book} Learn</div>
+      </div>
+      <div class="side-scroll" style="padding:14px 12px">
+        <div class="sblock-head" style="padding:0 6px"><span class="ttl">Recent projects</span><span class="meta" style="font-family:var(--font-ui)">3</span></div>
+        <div class="proj hover">
+          <div class="pthumb"><img src="assets/thumb_sample.png" alt=""></div>
+          <div class="grow">
+            <div class="pn">Meadowbrook</div>
+            <div class="pp ellipsis">Documents\Patina\meadowbrook</div>
+            <div class="pt">Opened 12 minutes ago</div>
+          </div>
+        </div>
+        <div style="margin:2px 10px 8px 94px"><span class="chip info" style="height:24px">{i:history} Recovery copy from 14:02</span></div>
+        <div class="proj">
+          <div class="pthumb"><img src="assets/thumb_battle.png" alt=""></div>
+          <div class="grow">
+            <div class="pn">Ember Trail</div>
+            <div class="pp ellipsis">D:\Games\ember-trail</div>
+            <div class="pt">Opened yesterday</div>
+          </div>
+        </div>
+        <div class="proj missing">
+          <div class="pthumb">{i:warning}</div>
+          <div class="grow">
+            <div class="pn">Cave test</div>
+            <div class="pp ellipsis">E:\old\cave-test</div>
+            <div class="pt c-warn">This folder was moved or deleted</div>
+          </div>
+        </div>
+        <div class="row gap2" style="margin:2px 10px 0 94px">
+          <span class="btn sm">{i:search 16} Locate…</span><span class="btn sm ghost">{i:close 16} Remove</span>
+        </div>
+        <div style="padding:18px 6px 0"><div class="btn dashed" style="width:100%">{i:folder 18} Open another project…</div></div>
+        <div class="hsep" style="margin:20px -12px 16px"></div>
+        <div style="padding:0 6px">
+          <div class="t-label c2">New projects go in</div>
+          <div class="row gap2" style="margin-top:6px"><span class="mono t-small c1 grow ellipsis">Documents\Patina</span><span class="link t-small">Change</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="vtoolbar">
+        <div class="input" style="width:420px;height:36px">{i:search 18}<span class="ph">Search templates and tutorials</span></div>
+        <div class="sep"></div>
+        <div class="seg"><span class="on">All</span><span>Maps</span><span>Battles</span><span>Tutorials</span></div>
+        <div class="grow"></div>
+        <span class="vtool">{i:sun}</span>
+      </div>
+
+      <div class="start">
+        <div class="col-main">
+          <div class="sec-title">Start here <span class="sub">A playable village you can change right away</span></div>
+          <div class="hero">
+            <div class="art"><img src="assets/thumb_sample.png" alt="Meadowbrook sample"></div>
+            <div class="body">
+              <div class="row gap2"><span class="chip accent">{i:play} Sample · playable</span><span class="chip">5 minutes</span></div>
+              <h2>Meadowbrook</h2>
+              <p>A tiny village with a path, a guide called Rowan and a creature friend. Paint some tiles, place a character, then press Play and walk around.</p>
+              <div class="contents">
+                <span class="chip">{i:character} Player and follower</span>
+                <span class="chip">{i:tiles} 3 terrains</span>
+                <span class="chip">{i:script} Talking guide</span>
+              </div>
+              <div class="grow"></div>
+              <div class="row gap3">
+                <span class="btn primary lg focus">{i:play 18} Open sample</span>
+                <span class="btn lg">{i:book 18} Open with the tour</span>
+              </div>
+              <div class="where">{i:info} Opens your own copy in Documents\Patina. The sample stays as it is.</div>
+            </div>
+          </div>
+
+          <div class="sec-title" style="margin-top:30px">New from template <span class="sub">Each one starts small and already plays</span></div>
+          <div class="tpl-row">
+            <div class="tpl hover">
+              <div class="art"><img src="assets/thumb_adventure.png" alt=""></div>
+              <div class="body"><div class="name">Top-down adventure</div><div class="what">Player, camera, cottage and 2 tilesets</div></div>
+            </div>
+            <div class="tpl">
+              <div class="art"><img src="assets/thumb_battle.png" alt=""></div>
+              <div class="body"><div class="name">Creature battle</div><div class="what">Battle scene, 2 creatures and a ready HUD</div></div>
+            </div>
+            <div class="tpl">
+              <div class="art"><div class="empty-art"></div><div class="empty-plus">{i:plus 28}</div></div>
+              <div class="body"><div class="name">Empty map</div><div class="what">Blank 20 × 12 map with starter tiles</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="col-side">
+          <div>
+            <div class="sec-title">Learn in five minutes</div>
+            <div class="col gap2">
+              <div class="learn-row"><span class="ico">{i:brush 22}</span><div><div class="ttl">Paint your first path</div><div class="meta">Tiles · 5 min</div></div><span class="go">{i:chevron-right}</span></div>
+              <div class="learn-row"><span class="ico">{i:script 22}</span><div><div class="ttl">Make a character talk</div><div class="meta">Scripts · 5 min</div></div><span class="go">{i:chevron-right}</span></div>
+              <div class="learn-row"><span class="ico">{i:problems 22}</span><div><div class="ttl">Play, test and fix a problem</div><div class="meta">Play and Problems · 4 min</div></div><span class="go">{i:chevron-right}</span></div>
+            </div>
+          </div>
+          <div class="news">
+            <div class="head">{i:sparkle} What's new in 0.1</div>
+            <ul>
+              <li>Paint, place and inspect in Simple mode, then press Play.</li>
+              <li>Every change can be undone. A recovery copy is kept every minute.</li>
+              <li>Help works offline. Press F1 on anything.</li>
+            </ul>
+            <div style="margin-top:12px"><span class="link t-small">Read the release notes</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hintbar">
+        <b>Start</b><span class="dot">·</span><kbd>Tab</kbd> moves between choices<span class="dot">·</span><kbd>Enter</kbd> opens<span class="dot">·</span><kbd>F1</kbd> help
+      </div>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <span class="sb">{i:success} <span class="strong">Ready</span></span>
+    <span class="sb">Patina Studio 0.1.0</span>
+    <div class="grow"></div>
+    <span class="sb">{i:book} Offline help installed</span>
+    <span class="sb">Dark theme · 100%</span>
+  </div>
+</div>
+</body>
+</html>

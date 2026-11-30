@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Patina Studio — Script editor (Text view, F1 help)</title>
+<!--HEAD-->
+<style>
+  .back-btn { height: 34px; padding: 0 12px 0 8px; display: inline-flex; align-items: center; gap: 6px; border-radius: var(--radius-md);
+    font: 550 14px/20px var(--font-ui); color: var(--text-secondary); border: 1px solid var(--border-default); background: var(--bg-raised); }
+  .doc-icon.script { background: var(--copper-subtle); color: var(--copper-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--copper) 30%, transparent); }
+  .attached { margin: 14px 16px 6px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--bg-raised); border: 1px solid var(--border-default); display: flex; gap: 10px; align-items: center; }
+  .attached .thumb-well { width: 40px; height: 40px; }
+  .rev { display: inline-flex; align-items: center; gap: 6px; }
+  .help-head-search { margin: 12px 20px 0; }
+</style>
+</head>
+<body>
+<!--SPRITE-->
+<div class="app">
+
+<!--INCLUDE titlebar-->
+
+  <div class="docbar">
+    <div class="back-btn">{i:arrow-left 18} Map</div>
+    <div class="doc-id">
+      <div class="doc-icon script">{i:script 24}</div>
+      <div>
+        <div class="doc-name">guide.pscript <span class="chip unsaved">Draft</span></div>
+        <div class="crumbs">Keepkin <span class="slash">/</span> Behaviors <span class="slash">/</span> attached to <span class="c2">Rowan</span> in <span class="c2">Meadowbrook</span></div>
+      </div>
+    </div>
+    <div class="seg lg" style="margin-left:18px"><span>{i:cards 18} Cards</span><span class="on">{i:code 18} Text</span></div>
+    <div class="grow"></div>
+    <div class="seg"><span class="on">Simple</span><span>Advanced</span></div>
+    <div class="sep" style="margin:14px 6px"></div>
+    <div class="problems-btn err">{i:error 18} <span class="lbl">Problems</span> <span class="count e">1</span><span class="count">2</span></div>
+    <div class="btn play lg">{i:play 18} Play <kbd>F5</kbd></div>
+  </div>
+
+  <div class="workspace">
+    <!-- side panel: same structure as the map workspace -->
+    <div class="panel left side">
+      <div class="side-tabs">
+        <div class="side-tab active">{i:layers} Outline</div>
+        <div class="side-tab">{i:problems} Problems <span class="badge">3</span></div>
+      </div>
+      <div class="side-scroll">
+        <div class="attached">
+          <div class="thumb-well pixel" style="width:44px;height:44px;background:#a9d86c url(assets/npc_rowan.png) center -8px / 54px 134px no-repeat"></div>
+          <div class="grow"><div class="t-label c1">Rowan</div><div class="t-small c3">Guide · Meadowbrook</div></div>
+          <span class="link t-small">{i:map 16} Show</span>
+        </div>
+        <div style="padding:0 8px">
+          <div class="group-label">PARAMETERS <span class="what">· set per character</span></div>
+          <div class="outline-row">{i:inspector} greeting <span class="ty">Text</span></div>
+          <div class="outline-row">{i:prefab} gift <span class="ty">Item</span></div>
+          <div class="group-label">STATE <span class="what">· remembered</span></div>
+          <div class="outline-row">{i:save} gave_berry <span class="ty">Bool</span></div>
+          <div class="group-label">EVENTS</div>
+          <div class="outline-row selected">{i:sparkle} on interact(player) <span class="ty">line 8</span></div>
+          <div class="group-label">PROCEDURES</div>
+          <div class="outline-row">{i:code} farewell(player) <span class="dot-err"></span><span class="ty">line 19</span></div>
+        </div>
+        <div class="row gap2" style="padding:14px 16px 0">
+          <div class="btn dashed sm grow">{i:plus 16} Event</div>
+          <div class="btn dashed sm grow">{i:plus 16} State</div>
+          <div class="btn dashed sm grow">{i:plus 16} Procedure</div>
+        </div>
+        <div class="hsep" style="margin:18px 0 0"></div>
+        <div style="padding:14px 16px 0">
+          <div class="sblock-head" style="margin-bottom:10px"><span class="ttl" style="font-size:15px">Starter snippets</span></div>
+          <div class="row gap2" style="flex-wrap:wrap">
+            <span class="snip">{i:plus} say</span><span class="snip">{i:plus} if … else</span>
+            <span class="snip">{i:plus} give an item</span><span class="snip">{i:plus} after … ticks</span>
+          </div>
+          <div class="tiny-hint" style="margin-top:12px">{i:cards} Every snippet is also a card in the Cards view.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- editor column -->
+    <div class="main">
+      <div class="vtoolbar">
+        <span class="vtool">{i:undo}</span>
+        <span class="vtool">{i:redo}</span>
+        <div class="sep"></div>
+        <span class="vtool">{i:search} <span class="lbl" style="color:var(--text-secondary)">Find</span></span>
+        <div class="sep"></div>
+        <span class="chip err" style="height:28px">{i:error} Draft has 1 error</span>
+        <span class="chip" style="height:28px">{i:play} Play uses revision 3, the last good one</span>
+        <div class="grow"></div>
+        <span class="vtool">{i:minus 18}</span>
+        <span class="vtool"><span class="val mono" style="font-size:13px">15 px</span></span>
+        <span class="vtool">{i:plus 18}</span>
+        <div class="sep"></div>
+        <span class="vtool active">{i:book} Help <kbd>F1</kbd></span>
+      </div>
+
+      <div class="editor">
+        <div class="gutter">
+          <div class="ln">1</div>
+          <div class="ln">2</div>
+          <div class="ln">3<svg class="i fold" aria-hidden="true"><use href="#i-chevron"/></svg></div>
+          <div class="ln">4</div>
+          <div class="ln">5</div>
+          <div class="ln">6</div>
+          <div class="ln">7</div>
+          <div class="ln">8<svg class="i fold" aria-hidden="true"><use href="#i-chevron"/></svg></div>
+          <div class="ln">9</div>
+          <div class="ln">10<svg class="i fold" aria-hidden="true"><use href="#i-chevron"/></svg></div>
+          <div class="ln">11</div>
+          <div class="ln cur">12<span class="chg"></span></div>
+          <div class="ln">13</div>
+          <div class="ln">14</div>
+          <div class="ln">15</div>
+          <div class="ln">16</div>
+          <div class="ln">17</div>
+          <div class="ln">18</div>
+          <div class="ln">19<svg class="i fold" aria-hidden="true"><use href="#i-chevron"/></svg></div>
+          <div class="ln"><svg class="i mark c-err" aria-hidden="true"><use href="#i-error"/></svg>20<span class="chg"></span></div>
+          <div class="ln">21</div>
+          <div class="ln">22</div>
+        </div>
+        <div class="code">
+<div class="l"><span class="c"># Rowan, the guide in Meadowbrook.</span></div>
+<div class="l"><span class="c"># Greets every visitor and gives a sunberry to the first one.</span></div>
+<div class="l"><span class="k">object</span> <span class="t">Guide</span></div>
+<div class="l">  <span class="k">param</span> greeting<span class="p">:</span> <span class="t">Text</span> <span class="p">=</span> <span class="s">"Welcome to Meadowbrook!"</span></div>
+<div class="l">  <span class="k">param</span> gift<span class="p">:</span> <span class="t">Item</span> <span class="p">=</span> <span class="f">asset</span><span class="p">(</span><span class="s">"items/sunberry.item"</span><span class="p">)</span></div>
+<div class="l">  <span class="k">state</span> gave_berry<span class="p">:</span> <span class="t">Bool</span> <span class="p">=</span> <span class="n">false</span></div>
+<div class="l"> </div>
+<div class="l">  <span class="k">on</span> <span class="e">interact</span><span class="p">(</span>player<span class="p">)</span></div>
+<div class="l">    <span class="k">say</span> greeting <span class="k">to</span> player</div>
+<div class="l">    <span class="k">if not</span> gave_berry</div>
+<div class="l">      <span class="k">say</span> <span class="s">"Take this, it's good for the road."</span> <span class="k">to</span> player</div>
+<div class="l cur">      <span class="k">do</span> <span class="f">inventory</span><span class="p">.</span><span class="caret"></span></div>
+<div class="l">      <span class="k">set</span> gave_berry <span class="p">=</span> <span class="n">true</span></div>
+<div class="l">    <span class="k">else</span></div>
+<div class="l">      <span class="k">call</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> player<span class="p">)</span></div>
+<div class="l">    <span class="k">end</span></div>
+<div class="l">  <span class="k">end</span></div>
+<div class="l"> </div>
+<div class="l">  <span class="k">proc</span> <span class="f">farewell</span><span class="p">(</span>player<span class="p">:</span> <span class="t">Entity</span><span class="p">)</span></div>
+<div class="l">    <span class="k">say</span> <span class="s">"The old bridge is east, past the tall grass."</span> <span class="k">to</span> <span class="sq">playr</span></div>
+<div class="l">  <span class="k">end</span></div>
+<div class="l"><span class="k">end</span></div>
+        </div>
+
+        <!-- completion popup under the caret on line 12 -->
+        <div class="ac" style="left:150px;top:304px">
+          <div class="list">
+            <div class="item sel"><span class="kind">A</span><span><span class="m">inventory.</span>give</span><span class="sig">action</span></div>
+            <div class="item"><span class="kind q">Q</span><span><span class="m">inventory.</span>has</span><span class="sig">query · Bool</span></div>
+            <div class="item"><span class="kind q">Q</span><span><span class="m">inventory.</span>count</span><span class="sig">query · Int</span></div>
+            <div class="item"><span class="kind">A</span><span><span class="m">inventory.</span>take</span><span class="sig">action</span></div>
+          </div>
+          <div class="doc">
+            <div class="sigline">give(owner: Entity, item: Item, count: Int = 1)</div>
+            Puts items in someone's bag and shows a small “Got 1 Sunberry” note.
+            <div class="foot"><kbd>Enter</kbd> insert <kbd>F1</kbd> more · from keepkin.items 0.1</div>
+          </div>
+        </div>
+
+        <!-- diagnostic hover card on the squiggle (line 20) -->
+        <div class="hovercard" style="left:580px;top:504px">
+          <div class="hc-head"><svg class="i c-err" aria-hidden="true"><use href="#i-error"/></svg> Unknown name <code>playr</code> <span class="code-id">PS0102 · error</span></div>
+          <div class="hc-body">Nothing called <code>playr</code> exists in <code>farewell</code>. Its only input is <code>player</code>.</div>
+          <div class="fix">{i:lightbulb} <span class="grow">Did you mean <code>player</code>?</span> <span class="btn primary sm">Change to player</span></div>
+          <div class="hc-foot"><span class="link">Learn more (F1)</span><span>·</span><span class="link">Show in Problems</span><span class="grow"></span><kbd>Ctrl .</kbd> fix</div>
+        </div>
+      </div>
+
+      <div class="hintbar">
+        <b>Text view</b><span class="dot">·</span><kbd>Ctrl Space</kbd> suggestions<span class="dot">·</span>
+        <kbd>F1</kbd> help for the word at the cursor<span class="dot">·</span>
+        <kbd>F8</kbd> next problem<span class="dot">·</span>
+        <kbd>Ctrl S</kbd> save the draft, even with errors
+      </div>
+    </div>
+
+    <!-- F1 help, offline, beside the document -->
+    <div class="panel right help">
+      <div class="panel-head">
+        <div class="title">{i:book} Help</div>
+        <span class="chip ok" style="height:22px;font-size:12px">{i:check} Offline</span>
+        <span class="icon-btn sm">{i:external 18}</span>
+        <span class="icon-btn sm">{i:close 18}</span>
+      </div>
+      <div class="help-head-search"><div class="input">{i:search 18}<span class="ph">Search the manual</span><kbd style="margin-left:auto">Ctrl F1</kbd></div></div>
+      <div class="help-body">
+        <div class="crumbs">Patina Script <span class="slash">›</span> Actions <span class="slash">›</span> say</div>
+        <h1>say <span class="chip accent" style="font-family:var(--font-ui)">Action</span></h1>
+        <p>Shows a line of dialogue to one player. The next line of your script runs straight away.</p>
+        <div class="sigbox"><span style="color:var(--syntax-keyword)">say</span> <span class="c3">&lt;</span>text<span class="c3">&gt;</span> <span style="color:var(--syntax-keyword)">to</span> <span class="c3">&lt;</span>player<span class="c3">&gt;</span></div>
+        <div class="ptable">
+          <span class="pn">text</span><span class="pt">Text</span><span>What to show, up to 200 characters.</span>
+          <span class="pn">player</span><span class="pt">Entity</span><span>Who sees it. Usually the player from the event.</span>
+        </div>
+        <div class="example">
+          <div class="code">
+<div class="l"><span class="k">on</span> <span class="e">interact</span><span class="p">(</span>player<span class="p">)</span></div>
+<div class="l">  <span class="k">say</span> <span class="s">"Lovely weather for a walk!"</span> <span class="k">to</span> player</div>
+<div class="l"><span class="k">end</span></div>
+          </div>
+          <div class="ex-bar">
+            <span class="btn primary sm">{i:play 16} Run example</span>
+            <span class="btn sm">{i:copy 16} Copy to project</span>
+            <span class="grow"></span><span class="t-small c3">Runs in a throwaway preview</span>
+          </div>
+        </div>
+        <div class="preview-frame" style="width:440px;height:200px">
+          <div class="pv-art" style="width:440px;height:200px;background:url(assets/scene.png) -92px -470px / 1280px 1088px"></div>
+          <div class="pv-tag">{i:play} Example preview</div>
+          <div class="dialogue"><span class="who">Rowan</span>Lovely weather for a walk!</div>
+        </div>
+        <div class="bullets">
+          <div>{i:lightbulb} The box stays open until the player closes it. Your script does not wait for that.</div>
+          <div>{i:info} Same as <code>do patina.show_dialogue(text:, to:)</code></div>
+        </div>
+        <div class="t-small c3">Related: <span class="link">on interact</span> · <span class="link">if … else</span> · <span class="link">do</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="statusbar">
+    <span class="sb"><span style="width:8px;height:8px;border-radius:50%;background:var(--copper)"></span><span class="strong">Draft not saved</span></span>
+    <span class="sb">Play runs revision 3</span>
+    <div class="grow"></div>
+    <span class="sb mono">Ln 12, Col 20</span>
+    <span class="sb">Patina Script 1</span>
+    <span class="sb">2 spaces · UTF-8</span>
+    <span class="sb c-err">{i:error} 1</span>
+    <span class="sb c-warn">{i:warning} 2</span>
+  </div>
+</div>
+</body>
+</html>
