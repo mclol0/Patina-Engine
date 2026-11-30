@@ -26,4 +26,14 @@
 4. Confirm the browser bootstraps exactly the promoted runtime. Compare the actual bytes with a trusted release record, reject a mismatched digest and verify the upload role cannot promote an operator runtime. Test withdrawal, rollback and launch retry.
 5. Have a reviewer independent of the implementation inspect the ingestion path, content interpreter, bridge, deployment headers and account boundaries. Record the exact versions, test date, limitations, and the owner who can suspend publishing and respond to reports.
 
-**Current status.** Known first-party engine examples run in Chrome through WebGPU and WebGL2. The operator packager exercises artifact integrity locally. The public ingestion service, trusted runtime catalog, production origins, bounded public script host and isolation review are pending. Community-authored JavaScript, Wasm modules and native plugins would require a separately designed execution lane and new review.
+## Local rehearsal, 2026-11-30
+
+The trusted `patina-ui-audio` 0.1.0 bundle (SHA-256 `847ee792f3538db029633ccbc64d22d2fc58ef5cd214b4454569f960b42aeee6`) ran on Windows in Chrome 158. A synthetic account page on `localhost` embedded a sandboxed player on `127.0.0.1`. The operator supplied the entry document and integrity-pinned bootstrap, and served the known JS module and Wasm at digest-bound locations. Package-provided HTML was excluded. Each hardware backend passed 14 checks.
+
+| Observed | WebGPU and WebGL2 results |
+| --- | --- |
+| Launch and input | A labeled **Play** button inside the player gave it user activation. Its first click started the audio context with 48 kHz stereo. Subsequent gameplay input changed the rendered frame and selected battle music. GPU auto-start had previously attempted focus before user activation; use the in-frame button and retain the browser restriction. |
+| Account boundary | The synthetic host-only account cookie appeared on a same-site account request and on zero player requests. The browser identified the frame request as cross-site and sent no referrer. Camera, microphone, location and focus without user activation were disabled. |
+| Policy and errors | No final CSP or browser-permission violations, application exceptions or failed network requests. The script policy allowed the operator bootstrap and required Wasm compilation while excluding generic JavaScript evaluation and inline scripts. |
+
+This was an HTTP loopback rehearsal with a known first-party game. Production HTTPS, headers and caching through the deployed CDN, public content ingestion, a trusted runtime catalog, bounded script execution, release withdrawal and independent review remain open. Test additional supported browsers and any cross-origin-isolated multithreaded build separately. Community-authored JavaScript, Wasm modules and native plugins would require a separately designed execution lane and new review.
