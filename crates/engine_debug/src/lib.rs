@@ -173,7 +173,7 @@ impl Plugin for DebugPlugin {
                 && let Some(out) = render_res.get_mut::<RenderStats>()
             {
                 out.draw_calls = frame_stats.draw_calls;
-                out.sprite_count = frame_stats.sprites.drawn as u32;
+                out.sprite_count = frame_stats.sprites.drawn;
             }
         });
 
