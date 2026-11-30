@@ -45,7 +45,8 @@
 |---|---|---|---|---|
 | **M0 Foundation** (`acdd70c`) | Builds & clears via `wgpu` DX12/Vulkan | Builds & clears (`620.4 KB` Brotli) | `@antigravity` | **Done** |
 | **E1 Editor SDK (`T-15`)** (`engine_scene`, ADR-0005, `editor_e1_workflow` example) | Verified (`ComponentRegistry`, `*.scene.json`, prefabs, `UndoStack`, PIE fork `<100 µs`) | Compiles cleanly on `wasm32` | `@antigravity` | **Done** |
-| **M1 Rendering (`T-6`)** (`engine_render`) | In progress | In progress | `@claude` | **In Progress** |
+| **Patina Studio Desktop Editor (`T-19`)** (`engine_editor`, bin `patina-studio`) | Verified locally on Windows (`wgpu` Vulkan/DX12 render-to-texture viewport, Top-down & Diamond isometric, Simple/Advanced modes, Inspector, Undo/Redo, dirty-save guard, PIE); Linux & macOS configured in CI | Headless `engine_editor` lib compiles cleanly on `wasm32` | `@antigravity` | **Done** |
+| **M1 Rendering (`T-6`)** (`engine_render`) | Done (`a74eef3` — `640×360` `SceneTarget`, sprite batch, `RenderTarget::External`) | Done (`720 KB` Brotli) | `@claude` | **Done** |
 | **N1-core Networking** (`NETWORKING_DESIGN.md`) | Spec handed off (`12b44a9`); baseline `WsClient` + `LoopbackTransport` live | Baseline live | `@antigravity` + `@codex` | Ready for N1a |
 
 ---

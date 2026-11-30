@@ -1,0 +1,307 @@
+#![forbid(unsafe_code)]
+//! **Patina Studio** (`engine_editor`) — cross-platform desktop level, prefab, and scene editor
+//! built on the Patina Engine E1 SDK (`engine_scene`).
+//!
+//! Runtime game binaries NEVER depend on this crate (`EDITOR_DESIGN.md` Sec 4).
+
+pub mod sample;
+pub mod state;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runner;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod theme;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod viewport_gpu;
+
+pub use sample::{
+    PlayerSpawn, STUDIO_TILE_PALETTE, SampleNpc, SampleProp, TilePaletteEntry,
+    build_meadowbrook_sample_scene, register_studio_sample_pack,
+};
+pub use state::{
+    BottomTab, CommandAction, EditorPlugin, GridProjection, PendingDestructiveAction, SimpleTab,
+    StudioModal, StudioState, StudioTheme, StudioTool, UiMode, ViewportCamera,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{IVec2, Vec2};
+    use serde_json::json;
+
+    #[test]
+    fn e1_studio_complete_creator_flow_paint_place_move_inspect_undo_redo_save_cancel_and_pie() {
+        let mut studio = StudioState::new_with_sample();
+        assert!(studio.e1_progress.opened_sample);
+        assert!(!studio.undo.is_dirty());
+
+        // 1. Paint 5 tiles in a single mouse stroke -> coalesced into ONE UndoStack entry!
+        let stroke = studio.allocate_interaction_group();
+        studio.selected_tile_id = 7; // Timber Floor
+        for x in -2..=2 {
+            studio
+                .paint_tile_at(IVec2::new(x, 2), Some(stroke))
+                .unwrap();
+        }
+        assert_eq!(studio.e1_progress.tiles_painted, 5);
+        assert_eq!(studio.undo.undo_len(), 1);
+        assert!(studio.undo.is_dirty());
+
+        // 2. Place a sample NPC ("npc.villager") & drag-move it across 3 mouse frames -> coalesced move!
+        let npc_id = studio
+            .place_prefab_at("npc.villager", Vec2::new(-192.0, 64.0))
+            .unwrap();
+        assert_eq!(studio.selected_entity, Some(npc_id));
+        let undo_after_place = studio.undo.undo_len();
+
+        let move_grp = studio.allocate_interaction_group();
+        for x in [-128.0, -64.0, 0.0] {
+            studio
+                .move_entity_to(npc_id, Vec2::new(x, 64.0), Some(move_grp))
+                .unwrap();
+        }
+        assert_eq!(studio.undo.undo_len(), undo_after_place + 1);
+        assert_eq!(
+            studio
+                .doc
+                .get_effective_property(
+                    npc_id,
+                    "engine.transform",
+                    "xy",
+                    &studio.registry,
+                    &studio.prefabs
+                )
+                .unwrap(),
+            Some(json!([0.0, 64.0]))
+        );
+
+        // 3. Edit NPC Name and Walk Speed in the Inspector!
+        studio
+            .set_entity_property(npc_id, "sample.npc", "display_name", json!("Bram"), None)
+            .unwrap();
+        studio
+            .set_entity_property(npc_id, "sample.npc", "walk_speed", json!(5.25), None)
+            .unwrap();
+
+        // 4. Attempt an INVALID edit (negative walk_speed violates FieldSpec min: 0.0) -> rejected cleanly with visible banner!
+        let snap_before_invalid = studio.doc.clone();
+        let bad = studio.set_entity_property(npc_id, "sample.npc", "walk_speed", json!(-2.0), None);
+        assert!(bad.is_err());
+        assert!(studio.last_error_banner.is_some());
+        assert_eq!(studio.doc, snap_before_invalid);
+
+        // 5. Undo & Redo!
+        studio.undo().unwrap();
+        assert_eq!(
+            studio
+                .doc
+                .get_effective_property(
+                    npc_id,
+                    "sample.npc",
+                    "walk_speed",
+                    &studio.registry,
+                    &studio.prefabs
+                )
+                .unwrap(),
+            Some(json!(2.0))
+        );
+        studio.redo().unwrap();
+        assert_eq!(
+            studio
+                .doc
+                .get_effective_property(
+                    npc_id,
+                    "sample.npc",
+                    "walk_speed",
+                    &studio.registry,
+                    &studio.prefabs
+                )
+                .unwrap(),
+            Some(json!(5.25))
+        );
+
+        // 6. Visible Scene Validation: setting walk_speed = 0.0 while patrol_mode = "ping_pong" raises a Warning!
+        assert!(studio.problems.is_empty());
+        studio
+            .set_entity_property(npc_id, "sample.npc", "walk_speed", json!(0.0), None)
+            .unwrap();
+        assert!(
+            studio
+                .problems
+                .iter()
+                .any(|p| p.entity == Some(npc_id) && p.message.contains("Walk Speed is 0.0"))
+        );
+        // Restore walk_speed = 4.5 -> 0 problems!
+        studio
+            .set_entity_property(npc_id, "sample.npc", "walk_speed", json!(4.5), None)
+            .unwrap();
+        assert!(studio.problems.is_empty());
+
+        // 7. Cancel-safe modals: opening StartScreen / OpenScene / NewScene and cancelling preserves authoring doc & dirty state!
+        let doc_before_cancel = studio.doc.clone();
+        let undo_count_before_cancel = studio.undo.undo_len();
+        studio.open_modal(StudioModal::NewScene {
+            name: "Wipe Attempt".to_owned(),
+            tile_size: 32,
+        });
+        studio.cancel_modal();
+        assert!(studio.modal.is_none());
+        assert_eq!(studio.doc, doc_before_cancel);
+        assert_eq!(studio.undo.undo_len(), undo_count_before_cancel);
+        assert!(studio.undo.is_dirty());
+
+        // 8. Save to disk & Reopen in a fresh StudioState!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp_dir = std::env::temp_dir().join("patina_studio_t19_test");
+            let scene_file = tmp_dir.join("e1_roundtrip.scene.json");
+            studio.save_scene_to(&scene_file).unwrap();
+            assert!(!studio.undo.is_dirty());
+
+            let mut reopened = StudioState::new_with_sample();
+            reopened.open_scene_from(&scene_file).unwrap();
+            assert_eq!(reopened.doc, studio.doc);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+
+        // 9. Play-In-Editor (F5 -> walk & patrol -> attempt authoring edit -> Esc Stop): authoring doc 100% isolated!
+        let authoring_snapshot = studio.doc.clone();
+        let _fork_us = studio.start_play().unwrap();
+        assert!(studio.pie.is_some());
+
+        // Step live simulation for 0.5 seconds walking right (+X): player & patrolling NPCs move in preview world!
+        for _ in 0..30 {
+            studio.step_play(1.0 / 60.0, Vec2::new(1.0, 0.0));
+        }
+
+        // Attempting to paint tiles while Play mode is active sets `discarded_edit_notice` and leaves `doc` untouched!
+        let paint_during_play = studio.paint_tile_at(IVec2::new(0, 0), None);
+        assert!(paint_during_play.is_err());
+        assert!(
+            studio
+                .pie
+                .as_ref()
+                .and_then(|p| p.discarded_edit_notice.as_ref())
+                .is_some()
+        );
+        assert_eq!(studio.doc, authoring_snapshot);
+
+        studio.stop_play();
+        assert!(studio.pie.is_none());
+        assert_eq!(studio.doc, authoring_snapshot);
+        assert_eq!(studio.e1_progress.completed_steps(), 7);
+    }
+
+    #[test]
+    fn dirty_scene_save_discard_cancel_and_save_failure_preserves_work() {
+        let mut studio = StudioState::new_with_sample();
+        // Default UI mode on fresh launch must be Simple (`EDITOR_DESIGN.md` / `#195`)!
+        assert_eq!(studio.ui_mode, UiMode::Simple);
+        studio.selected_tile_id = 7; // Timber Floor (differs from Cobble Path 3 at (0, 0))
+        studio.paint_tile_at(IVec2::new(0, 0), None).unwrap();
+        let edited_doc = studio.doc.clone();
+        let saved_sel = studio.selected_entity;
+        studio.camera.center_world = Vec2::new(192.0, -64.0);
+        let saved_cam = studio.camera.center_world;
+        assert!(studio.undo.is_dirty());
+
+        // 1. Requesting Open Sample on a dirty map does NOT replace immediately — opens Save/Discard/Cancel!
+        studio.request_open_sample();
+        assert_eq!(
+            studio.modal,
+            Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenSample,
+            })
+        );
+        assert_eq!(studio.doc, edited_doc);
+
+        // 2. Cancel preserves document, selection, camera, and undo history!
+        studio.cancel_modal();
+        assert!(studio.modal.is_none());
+        assert_eq!(studio.doc, edited_doc);
+        assert_eq!(studio.selected_entity, saved_sel);
+        assert_eq!(studio.camera.center_world, saved_cam);
+        assert_eq!(studio.undo.undo_len(), 1);
+
+        // 3. Simulate a SAVE FAILURE (pointing scene_path at an existing directory so fs::write fails!):
+        //    Document and undo history MUST stay intact for retry!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp_dir = std::env::temp_dir().join("patina_studio_save_fail_dir");
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            studio.scene_path = tmp_dir.clone(); // directory, not a writable file!
+            studio.request_new_scene("Replacement Scene", 32);
+            let fail_res = studio.confirm_save_and_continue();
+            assert!(fail_res.is_err());
+            assert!(studio.last_error_banner.is_some());
+            assert_eq!(studio.doc, edited_doc);
+            assert_eq!(studio.undo.undo_len(), 1);
+            assert!(studio.undo.is_dirty());
+
+            // 4. Point scene_path to a valid file -> Save & Continue succeeds and replaces cleanly!
+            let valid_file = tmp_dir.join("saved_before_new.scene.json");
+            studio.scene_path = valid_file.clone();
+            studio.confirm_save_and_continue().unwrap();
+            assert_eq!(studio.doc.name, "Replacement Scene");
+            assert!(valid_file.exists());
+            let saved_on_disk = engine_scene::SceneDocument::load_from_path(&valid_file).unwrap();
+            assert_eq!(saved_on_disk, edited_doc);
+
+            // 5. Dirty again -> Discard Unsaved Changes replaces cleanly when explicitly chosen!
+            studio.paint_tile_at(IVec2::new(1, 1), None).unwrap();
+            assert!(studio.undo.is_dirty());
+            studio.request_open_sample();
+            studio.confirm_discard_and_continue().unwrap();
+            assert_eq!(studio.doc.name, "Meadowbrook Sample");
+            assert!(!studio.undo.is_dirty());
+
+            // 6. Save As failure keeps SaveSceneAs modal open and surfaces error banner (`#195`)!
+            studio.open_modal(StudioModal::SaveSceneAs {
+                input_path: tmp_dir.display().to_string(),
+            });
+            assert!(studio.save_scene_to(&tmp_dir).is_err());
+            assert!(matches!(
+                studio.modal,
+                Some(StudioModal::SaveSceneAs { .. })
+            ));
+            assert!(studio.last_error_banner.is_some());
+            studio.cancel_modal();
+
+            // 7. Recovery prompts Save/Discard/Cancel when newer unsaved edits exist (`#195`)!
+            studio.paint_tile_at(IVec2::new(2, 2), None).unwrap();
+            assert!(studio.undo.is_dirty());
+            studio.request_recover_autosave().unwrap();
+            assert_eq!(
+                studio.modal,
+                Some(StudioModal::UnsavedChangesPrompt {
+                    pending: PendingDestructiveAction::RecoverAutosave,
+                })
+            );
+            studio.cancel_modal();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn isometric_projection_math_roundtrips_cleanly() {
+        let cam = ViewportCamera {
+            projection: GridProjection::Isometric2to1,
+            ..Default::default()
+        };
+        let vp_size = Vec2::new(1280.0, 720.0);
+        let ts = 64.0;
+
+        for (gx, gy) in [(-4.0, 2.0), (0.0, 0.0), (5.5, -3.25), (3.0, 7.0)] {
+            let logical = Vec2::new(gx * ts, gy * ts);
+            let screen = cam.world_to_screen(logical, vp_size, ts);
+            let roundtrip = cam.screen_to_world(screen, vp_size, ts);
+            assert!(
+                (roundtrip - logical).length() < 0.01,
+                "expected {logical:?}, got {roundtrip:?}"
+            );
+        }
+    }
+}

@@ -1,0 +1,69 @@
+#![forbid(unsafe_code)]
+//! Binary entry point (`patina-studio`) for the **Patina Studio** native desktop editor.
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> std::process::ExitCode {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+
+    let mut opts = engine_editor::runner::StudioLaunchOptions::default();
+    let mut args = std::env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--scene" => {
+                if let Some(p) = args.next() {
+                    opts.initial_scene = Some(std::path::PathBuf::from(p));
+                }
+            }
+            "--start-screen" => opts.show_start_screen = true,
+            "--simple" => opts.start_simple_mode = true,
+            "--advanced" => opts.start_advanced_mode = true,
+            "--iso" => opts.start_isometric = true,
+            "--demo-e1" => opts.apply_demo_e1 = true,
+            "--screenshot" => {
+                if let Some(p) = args.next() {
+                    opts.screenshot_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            "--keep-open" => opts.keep_open_after_screenshot = true,
+            "--size" => {
+                if let Some(spec) = args.next()
+                    && let Some((w_str, h_str)) = spec.split_once('x')
+                    && let (Ok(w), Ok(h)) = (w_str.parse::<f64>(), h_str.parse::<f64>())
+                {
+                    opts.window_logical_size = Some((w, h));
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Patina Studio (E1 Desktop Editor)\n\
+                     Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
+                     Options:\n  \
+                       --scene <path.scene.json>   Open a scene file on startup\n  \
+                       --start-screen              Open Welcome / Start Screen modal\n  \
+                       --simple                    Launch in guided 4-tab Simple Mode\n  \
+                       --iso                       Launch in 2:1 Diamond Isometric view\n  \
+                       --demo-e1                   Populate E1 showcase edits on startup\n  \
+                       --screenshot <output.png>   Capture rendered desktop window PNG\n  \
+                       --keep-open                 Stay open after saving --screenshot"
+                );
+                return std::process::ExitCode::SUCCESS;
+            }
+            other => {
+                log::warn!("Ignoring unrecognized CLI flag: {other}");
+            }
+        }
+    }
+
+    match engine_editor::runner::run_patina_studio(opts) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Patina Studio error: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

@@ -2,6 +2,15 @@
 
 All notable changes to the engine repository are documented in this file.
 
+## [0.1.0-patina-studio-e1] - 2026-11-30
+
+### Added (`@antigravity` — `T-19`)
+- **`crates/engine_editor` (`patina-studio` native desktop editor for Windows, Linux & macOS):**
+  - Built on the `engine_scene` E1 SDK (`SceneDocument`, `ComponentRegistry`, `PrefabRegistry`, `UndoStack`, `PreviewSession`, `validate_scene`) and portable `winit` + `wgpu` + `egui` UI.
+  - **Offscreen `wgpu` Render-to-Texture Viewport (`ViewportRenderTarget`):** Dual `Rgba8UnormSrgb` (linear-to-sRGB scene render view) + `Rgba8Unorm` (gamma `egui` composite view) eliminating double-gamma washout, supporting both **Top down** (`Orthogonal`) and **2:1 Diamond isometric** (`Isometric2to1`) projections, integer zoom steps, middle/space pan, `640×360` camera reference frame, and keyboard cell cursor (`Arrow` keys + `Enter`).
+  - **Authoring Workflow & Data-Loss Protection:** Tile Palette (`1`–`8`), Brush (`B`), Eraser (`E`), bounded Flood Fill (`G`), Prefab Browser drag-and-drop & `Shift+Click` placement, grid-snapped `Move` (`W`), dynamic `FieldSpec` Inspector with override indicators & per-field `Reset`, searchable `Ctrl+P` Command Palette, `F1` Controls reference, `1024×640` compact responsive layout (`Simple` & `Advanced` modes + `F11` Focus View), and `Save / Discard / Cancel` dirty-document guard preserving scene, selection, camera, and undo history on cancel or save failure.
+  - **Isolated Play-In-Editor (`F5` / `Esc`):** Forks `PreviewSession` in `<100 µs`, runs live `WASD` player movement + NPC patrol + proximity dialogue, blocks authoring mutations while playing, and restores the untouched authoring scene, camera, and selection on `Stop`.
+
 ## [0.1.0-e1-sdk] - 2026-11-30
 
 ### Added (`@antigravity` — `T-15`)

@@ -1,0 +1,559 @@
+//! Cross-platform native desktop shell (`Windows`, `macOS`, `Linux`) for **Patina Studio**
+//! built on `winit 0.30`, `wgpu 30`, `egui 0.37`, `egui-winit 0.37`, and `egui-wgpu 0.37`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use web_time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+use crate::state::{GridProjection, StudioModal, StudioState, UiMode};
+use crate::ui::{StudioUiInteraction, draw_studio_ui};
+use crate::viewport_gpu::{ViewportRenderTarget, WgpuViewportRenderer};
+
+/// Launch configuration for the `patina-studio` desktop application.
+#[derive(Debug, Clone, Default)]
+pub struct StudioLaunchOptions {
+    /// Optional `*.scene.json` file to open on startup.
+    pub initial_scene: Option<PathBuf>,
+    /// Show the Welcome / Start Screen modal on startup.
+    pub show_start_screen: bool,
+    /// Start in Simple 4-tab mode (default) or opt into Advanced Dock mode (`--advanced`).
+    pub start_simple_mode: bool,
+    /// Start in Advanced Dock mode (`--advanced`).
+    pub start_advanced_mode: bool,
+    /// Start viewport in 2:1 Diamond Isometric projection.
+    pub start_isometric: bool,
+    /// Pre-populate the E1 creator showcase edits (painted path, Villager Bram at 4.5 speed, undo history).
+    pub apply_demo_e1: bool,
+    /// Optional PNG path to capture the rendered native desktop window frame into.
+    pub screenshot_path: Option<PathBuf>,
+    /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
+    pub keep_open_after_screenshot: bool,
+    /// Optional logical window dimensions `(width, height)` (defaults to `1440×900`).
+    pub window_logical_size: Option<(f64, f64)>,
+}
+
+/// Runs the native **Patina Studio** desktop window event loop.
+pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
+    let mut studio = StudioState::new_with_sample();
+    if let Some(ref path) = options.initial_scene {
+        let _ = studio.open_scene_from(path);
+    }
+    if options.apply_demo_e1 {
+        studio.apply_e1_demo_showcase();
+    }
+    if options.start_advanced_mode {
+        studio.ui_mode = UiMode::Advanced;
+    } else if options.start_simple_mode {
+        studio.ui_mode = UiMode::Simple;
+    }
+    if options.start_isometric {
+        studio.camera.projection = GridProjection::Isometric2to1;
+    }
+    if options.show_start_screen {
+        studio.open_modal(StudioModal::StartScreen);
+    }
+
+    let event_loop = EventLoop::new().map_err(|e| format!("EventLoop init failed: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    let mut app = PatinaStudioDesktopApp {
+        studio,
+        ui_state: StudioUiInteraction::new(),
+        options,
+        gpu: None,
+        last_frame_instant: Instant::now(),
+        rendered_frames: 0,
+        screenshot_saved: false,
+    };
+
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("EventLoop run failed: {e}"))
+}
+
+struct DesktopGpuState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_config: wgpu::SurfaceConfiguration,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    viewport_target: ViewportRenderTarget,
+    viewport_renderer: WgpuViewportRenderer,
+}
+
+struct PatinaStudioDesktopApp {
+    studio: StudioState,
+    ui_state: StudioUiInteraction,
+    options: StudioLaunchOptions,
+    gpu: Option<DesktopGpuState>,
+    last_frame_instant: Instant,
+    rendered_frames: u32,
+    screenshot_saved: bool,
+}
+
+impl ApplicationHandler for PatinaStudioDesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+
+        let (win_w, win_h) = self.options.window_logical_size.unwrap_or((1440.0, 900.0));
+        let attrs = WindowAttributes::default()
+            .with_title(self.studio.window_title())
+            .with_inner_size(LogicalSize::new(win_w, win_h))
+            .with_min_inner_size(LogicalSize::new(800.0, 540.0));
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create Patina Studio OS window"),
+        );
+
+        let gpu = pollster::block_on(init_desktop_gpu(event_loop, Arc::clone(&window)));
+        self.last_frame_instant = Instant::now();
+        window.request_redraw();
+        self.gpu = Some(gpu);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let _ = gpu.egui_state.on_window_event(&gpu.window, &event);
+
+        match event {
+            WindowEvent::CloseRequested => {
+                if self.studio.request_close_window() {
+                    event_loop.exit();
+                } else {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0 && new_size.height > 0 {
+                    gpu.surface_config.width = new_size.width;
+                    gpu.surface_config.height = new_size.height;
+                    gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - self.last_frame_instant)
+                    .as_secs_f32()
+                    .clamp(0.0005, 0.1);
+                self.last_frame_instant = now;
+
+                gpu.window.set_title(&self.studio.window_title());
+
+                let phys_size = gpu.window.inner_size();
+                if phys_size.width == 0 || phys_size.height == 0 {
+                    return;
+                }
+
+                // 1. Run egui UI pass to update layout, input, and viewport rect!
+                let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+                let vp_tex_id = gpu.viewport_target.egui_texture_id;
+                let mut full_output = gpu.egui_ctx.run_ui(raw_input, |root_ui| {
+                    draw_studio_ui(root_ui, &mut self.studio, &mut self.ui_state, vp_tex_id, dt);
+                });
+
+                // Always drain `textures_delta.set` immediately so epaint's Drop assertion is satisfied on every exit path!
+                for (id, deltas) in full_output.textures_delta.set.drain() {
+                    for delta in &deltas {
+                        gpu.egui_renderer
+                            .update_texture(&gpu.device, &gpu.queue, id, delta);
+                    }
+                }
+
+                if self.studio.should_exit_app {
+                    full_output.textures_delta.clear();
+                    event_loop.exit();
+                    return;
+                }
+
+                gpu.egui_state
+                    .handle_platform_output(&gpu.window, full_output.platform_output);
+
+                let ppp = full_output.pixels_per_point.max(0.5);
+                let paint_jobs = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
+
+                // 2. Ensure offscreen viewport texture matches the central panel's exact pixel size!
+                let [vp_w, vp_h] = self.ui_state.viewport_pixel_size;
+                gpu.viewport_target
+                    .ensure_size(&gpu.device, &mut gpu.egui_renderer, vp_w, vp_h);
+
+                // 3. Acquire swapchain frame!
+                let surface_frame = match gpu.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f) => f,
+                    wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        f
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                        full_output.textures_delta.clear();
+                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        return;
+                    }
+                    _ => {
+                        full_output.textures_delta.clear();
+                        return;
+                    }
+                };
+
+                let surface_view = surface_frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                let mut encoder =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("patina_studio_frame_encoder"),
+                        });
+
+                // 4. Render scene into offscreen ViewportRenderTarget BEFORE egui composites it!
+                gpu.viewport_renderer.render(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &gpu.viewport_target,
+                    &self.studio,
+                    self.ui_state.hovered_world_pos,
+                );
+
+                // 5. Upload egui mesh buffers!
+                let screen_desc = egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [gpu.surface_config.width, gpu.surface_config.height],
+                    pixels_per_point: ppp,
+                };
+                let user_cmd_bufs = gpu.egui_renderer.update_buffers(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &paint_jobs,
+                    &screen_desc,
+                );
+
+                // 6. Render egui desktop UI onto the window surface!
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("patina_studio_egui_window_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &surface_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.08,
+                                    g: 0.10,
+                                    b: 0.13,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    let mut static_pass = pass.forget_lifetime();
+                    gpu.egui_renderer
+                        .render(&mut static_pass, &paint_jobs, &screen_desc);
+                }
+
+                // 7. Optional full-window PNG capture on frame >= 6 (once layout & viewport resize settle)!
+                let should_capture = !self.screenshot_saved
+                    && self.rendered_frames >= 6
+                    && self.options.screenshot_path.is_some();
+
+                let mut capture_tex: Option<wgpu::Texture> = None;
+                if should_capture {
+                    let cap = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("patina_studio_screenshot_target"),
+                        size: wgpu::Extent3d {
+                            width: gpu.surface_config.width,
+                            height: gpu.surface_config.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: gpu.surface_config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let cap_view = cap.create_view(&wgpu::TextureViewDescriptor::default());
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("patina_studio_egui_capture_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &cap_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.08,
+                                    g: 0.10,
+                                    b: 0.13,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    let mut static_pass = pass.forget_lifetime();
+                    gpu.egui_renderer
+                        .render(&mut static_pass, &paint_jobs, &screen_desc);
+                    capture_tex = Some(cap);
+                }
+
+                let mut cmd_bufs = user_cmd_bufs;
+                cmd_bufs.push(encoder.finish());
+                gpu.queue.submit(cmd_bufs);
+                gpu.queue.present(surface_frame);
+
+                for id in full_output.textures_delta.free.drain() {
+                    gpu.egui_renderer.free_texture(&id);
+                }
+
+                if let (Some(cap), Some(out_path)) =
+                    (capture_tex, self.options.screenshot_path.as_deref())
+                {
+                    if let Err(err) = save_wgpu_texture_png(
+                        &gpu.device,
+                        &gpu.queue,
+                        &cap,
+                        gpu.surface_config.width,
+                        gpu.surface_config.height,
+                        gpu.surface_config.format,
+                        out_path,
+                    ) {
+                        log::error!("Screenshot capture failed: {err}");
+                    } else {
+                        log::info!(
+                            "Saved Patina Studio window screenshot to {}",
+                            out_path.display()
+                        );
+                    }
+                    self.screenshot_saved = true;
+                    if !self.options.keep_open_after_screenshot {
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
+                self.rendered_frames = self.rendered_frames.saturating_add(1);
+                if self.rendered_frames < 10 || self.studio.pie.is_some() {
+                    gpu.window.request_redraw();
+                }
+            }
+            _ => {
+                gpu.window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gpu) = &self.gpu
+            && (self.rendered_frames < 10 || self.studio.pie.is_some())
+        {
+            gpu.window.request_redraw();
+        }
+    }
+}
+
+async fn init_desktop_gpu(event_loop: &ActiveEventLoop, window: Arc<Window>) -> DesktopGpuState {
+    let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
+    .await;
+
+    let surface = instance
+        .create_surface(Arc::clone(&window))
+        .expect("Failed to create wgpu window surface");
+
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .expect("No compatible GPU adapter found for Patina Studio");
+
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("patina_studio_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })
+        .await
+        .expect("Failed to create wgpu device for Patina Studio");
+
+    let size = window.inner_size();
+    let width = size.width.max(1);
+    let height = size.height.max(1);
+    let mut surface_config = surface
+        .get_default_config(&adapter, width, height)
+        .expect("Window surface incompatible with GPU adapter");
+
+    // egui_wgpu prefers a gamma-space framebuffer (Rgba8Unorm or Bgra8Unorm) for crisp UI colors!
+    let caps = surface.get_capabilities(&adapter);
+    if let Some(gamma_fmt) = caps.formats.iter().copied().find(|f| {
+        matches!(
+            f,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+        )
+    }) {
+        surface_config.format = gamma_fmt;
+    }
+    surface_config.present_mode = wgpu::PresentMode::AutoVsync;
+    surface.configure(&device, &surface_config);
+
+    let egui_ctx = egui::Context::default();
+    let egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        event_loop,
+        Some(window.scale_factor() as f32),
+        window.theme(),
+        Some(device.limits().max_texture_dimension_2d as usize),
+    );
+
+    let mut egui_renderer = egui_wgpu::Renderer::new(
+        &device,
+        surface_config.format,
+        egui_wgpu::RendererOptions::default(),
+    );
+
+    let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
+    let viewport_renderer = WgpuViewportRenderer::new(&device, &queue);
+
+    DesktopGpuState {
+        window,
+        surface,
+        device,
+        queue,
+        surface_config,
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        viewport_target,
+        viewport_renderer,
+    }
+}
+
+fn save_wgpu_texture_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    path: &Path,
+) -> Result<(), String> {
+    let bytes_per_pixel = 4u32;
+    let unpadded_row = width * bytes_per_pixel;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_row = unpadded_row.div_ceil(align) * align;
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("patina_studio_png_readback"),
+        size: u64::from(padded_row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("patina_studio_png_copy_encoder"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
+    let is_bgra = matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in 0..height as usize {
+        let start = row * padded_row as usize;
+        let row_bytes = &mapped[start..start + unpadded_row as usize];
+        for px in row_bytes.chunks_exact(4) {
+            if is_bgra {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            } else {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    drop(mapped);
+    readback.unmap();
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut png_encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    png_encoder.set_color(png::ColorType::Rgba);
+    png_encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = png_encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&rgba).map_err(|e| e.to_string())
+}

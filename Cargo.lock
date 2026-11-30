@@ -882,6 +882,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_editor"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "engine_core",
+ "engine_ecs",
+ "engine_scene",
+ "env_logger",
+ "glam",
+ "log",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "web-time",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "engine_input"
 version = "0.1.0"
 dependencies = [
