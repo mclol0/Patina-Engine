@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod document;
+pub mod ldtk;
 pub mod preview;
 pub mod registry;
 
@@ -16,8 +17,9 @@ pub use commands::{
 };
 pub use document::{
     EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,
-    SceneDocument, SceneEntityId, TILE_CHUNK_SIDE, TileLayerDoc,
+    SceneDocument, SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE, TileLayerDoc,
 };
+pub use ldtk::{LdtkEntityMeta, builtin_ldtk_entity_descriptor};
 pub use preview::{
     BuiltInSceneValidator, PreviewSession, ProblemSeverity, SceneValidator, ValidationProblem,
     validate_scene,

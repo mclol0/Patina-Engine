@@ -92,6 +92,8 @@ pub enum FieldKind {
         /// Expected asset family slug.
         kind: &'static str,
     },
+    /// Structured JSON value (array or key-value object, e.g. imported custom properties or tags).
+    Json,
 }
 
 /// Inspector and validation metadata for one component field.
@@ -220,6 +222,7 @@ impl FieldSpec {
                     fail(format!("unknown variant `{s}` (allowed: {variants:?})"))
                 }
             }
+            FieldKind::Json => Ok(()),
         }
     }
 }
@@ -283,12 +286,14 @@ impl ComponentRegistry {
         }
     }
 
-    /// Creates a `ComponentRegistry` pre-populated with `engine.transform`, `engine.name`, and `engine.visibility`.
+    /// Creates a `ComponentRegistry` pre-populated with `engine.transform`, `engine.name`,
+    /// `engine.visibility`, and `engine.ldtk_entity`.
     pub fn with_engine_defaults() -> Self {
         let mut reg = Self::new();
         reg.register(builtin_name_descriptor());
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
+        reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());
         reg
     }
 

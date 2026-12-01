@@ -36,8 +36,9 @@ pub use script_workspace::{
     SetEntityBehaviorCommand, WorkspaceSurface,
 };
 pub use state::{
-    BottomTab, CommandAction, EditorPlugin, GridProjection, PendingDestructiveAction, SimpleTab,
-    StudioModal, StudioState, StudioTheme, StudioTool, UiMode, ViewportCamera,
+    BottomTab, CommandAction, EditorPlugin, GridProjection, PendingDestructiveAction,
+    RecentProjectEntry, SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode,
+    ViewportCamera,
 };
 
 #[cfg(test)]

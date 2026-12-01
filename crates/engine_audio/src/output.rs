@@ -354,7 +354,7 @@ pub(crate) mod web {
             self.mixer.render(&mut self.interleaved);
             self.left.clear();
             self.right.clear();
-            for frame in self.interleaved.chunks_exact(2) {
+            for frame in self.interleaved.as_chunks::<2>().0 {
                 self.left.push(frame[0]);
                 self.right.push(frame[1]);
             }

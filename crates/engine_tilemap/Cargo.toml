@@ -17,3 +17,6 @@ engine_render.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+engine_scene.workspace = true

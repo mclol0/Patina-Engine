@@ -250,6 +250,26 @@ impl ScriptRuntime {
             .insert(session.into(), player_entity_id);
     }
 
+    /// Queues a deterministic trigger (`"patina.enter_zone"` or any custom `TriggerDescriptor` ID)
+    /// to execute on `target` during `step_tick(due_tick, ...)`.
+    pub fn schedule_trigger(
+        &mut self,
+        due_tick: u64,
+        target: u64,
+        trigger_id: impl Into<String>,
+        args: BTreeMap<String, ScriptValue>,
+    ) {
+        let order = self.next_timer_order;
+        self.next_timer_order += 1;
+        self.timers.push(PendingTimer {
+            due_tick,
+            order,
+            target,
+            trigger_id: trigger_id.into(),
+            args,
+        });
+    }
+
     /// Spawns a behavior instance with optional parameter overrides (`stable_id -> ScriptValue`).
     pub fn spawn_instance(
         &mut self,
@@ -1372,7 +1392,18 @@ impl<'a> InvocationVm<'a> {
                         self.rt_err(expr.span, format!("Query `{query_id}` failed"), msg)
                     })
                 } else {
-                    Ok(ScriptValue::Bool(false))
+                    Ok(match &expr.ty {
+                        crate::types::ScriptType::Bool => ScriptValue::Bool(false),
+                        crate::types::ScriptType::Int => ScriptValue::Int(0),
+                        crate::types::ScriptType::Text => ScriptValue::Text(String::new()),
+                        crate::types::ScriptType::Entity => ScriptValue::Entity(0),
+                        crate::types::ScriptType::Tile => ScriptValue::Tile([0, 0]),
+                        crate::types::ScriptType::Asset(k) => ScriptValue::Asset {
+                            kind: k.clone(),
+                            path: String::new(),
+                        },
+                        crate::types::ScriptType::Void => ScriptValue::Void,
+                    })
                 }
             }
             IrExprKind::PureProc { proc_key, args } => {

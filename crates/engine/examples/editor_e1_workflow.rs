@@ -7,9 +7,9 @@
 use engine::core::{Entity, Transform, World};
 use engine::glam::IVec2;
 use engine::scene_sdk::{
-    validate_scene, ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PaintTileCommand,
+    ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PaintTileCommand,
     PlaceEntityCommand, PrefabDocument, PrefabRegistry, PreviewSession, SceneDocument,
-    SetPropertyCommand, UndoStack,
+    SetPropertyCommand, UndoStack, validate_scene,
 };
 
 #[derive(Debug, Clone)]

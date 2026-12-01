@@ -8,7 +8,9 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 
-use crate::project_files::{LeftRailMode, OpenTabKind, ProjectItemKind, VisibleTreeRow};
+use crate::project_files::{
+    LeftRailMode, OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow,
+};
 use crate::script_workspace::{BehaviorTemplateKind, WorkspaceSurface};
 use crate::state::{StudioModal, StudioState};
 use crate::theme::{
@@ -197,7 +199,7 @@ pub fn draw_files_panel_contents(
     let p = palette_for(studio.theme);
     let icon_tex = ui_state.icon_tex_id;
 
-    // 1. Header (`Files <Project>` + `+` new script + collapse)
+    // 1. Header (`Files <Project>` + `+` new script + `↺` undo file action)
     ui.horizontal(|ui| {
         ui.label(semibold("Files", 13.5).color(p.text_primary));
         ui.label(
@@ -210,17 +212,34 @@ pub fn draw_files_panel_contents(
             new_btn.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, true, "Create new Patina Script in project")
             });
+            paint_focus_ring(ui, &new_btn, studio.theme);
             if new_btn
                 .on_hover_text("Create a new `.pscript` behavior from template")
                 .clicked()
             {
-                let idx = studio.scripts.documents.len() + 1;
+                let mut idx = studio.scripts.documents.len() + 1;
+                while studio
+                    .files
+                    .entries
+                    .contains_key(&format!("behaviors/behavior_{idx}.pscript"))
+                {
+                    idx += 1;
+                }
                 let rel = format!("behaviors/behavior_{idx}.pscript");
-                let doc = engine_editor_new_script_doc(&rel, &studio.scripts.behavior_registry);
-                studio.scripts.documents.insert(rel.clone(), doc);
-                studio.scripts.recompile_all_package();
-                studio.files.register_script_entry(&rel, false);
-                studio.open_project_file(&rel);
+                let _ = studio.create_project_script(&rel);
+            }
+            if !studio.files.file_undo_stack.is_empty() {
+                let undo_f_btn = ui.small_button("↺ Undo");
+                undo_f_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Undo last file explorer action")
+                });
+                paint_focus_ring(ui, &undo_f_btn, studio.theme);
+                if undo_f_btn
+                    .on_hover_text("Undo last Create / Rename / Move / Trash action in Files")
+                    .clicked()
+                {
+                    let _ = studio.undo_file_operation();
+                }
             }
         });
     });
@@ -388,7 +407,130 @@ pub fn draw_files_panel_contents(
             } else {
                 pending_open_path = Some(r.target_path.clone());
             }
+        } else if ctx.input(|i| i.key_pressed(Key::F2))
+            && let Some(sel_k) = studio.files.selected_row_key.clone()
+            && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
+            && r.folder_expanded.is_none()
+            && r.kind != ProjectItemKind::InstalledLibrary
+        {
+            studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
+                old_rel: r.target_path.clone(),
+                new_name: r.label.clone(),
+            });
+        } else if ctx.input(|i| i.key_pressed(Key::Delete))
+            && let Some(sel_k) = studio.files.selected_row_key.clone()
+            && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
+            && r.folder_expanded.is_none()
+            && r.kind != ProjectItemKind::InstalledLibrary
+        {
+            let deps = studio.dependents_of_project_file(&r.target_path);
+            studio.files.pending_file_dialog = Some(PendingFileDialog::ConfirmTrash {
+                rel_path: r.target_path.clone(),
+                dependents: deps,
+            });
         }
+    }
+
+    // Inline Rename / Move / Trash preflight card when active
+    if let Some(dlg) = studio.files.pending_file_dialog.clone() {
+        Frame::NONE
+            .fill(p.bg_raised)
+            .corner_radius(CornerRadius::same(7))
+            .stroke(Stroke::new(1.0, p.accent))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| match dlg {
+                PendingFileDialog::Rename {
+                    old_rel,
+                    mut new_name,
+                } => {
+                    ui.label(semibold("Rename project file", 12.0).color(p.text_primary));
+                    let deps = studio.dependents_of_project_file(&old_rel);
+                    if !deps.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Updates {} reference(s)", deps.len()))
+                                .size(11.0)
+                                .color(p.accent_text),
+                        );
+                    }
+                    let te = ui.add(
+                        TextEdit::singleline(&mut new_name)
+                            .id(Id::unique("patina_files_rename_input"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if te.changed() {
+                        studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
+                            old_rel: old_rel.clone(),
+                            new_name: new_name.clone(),
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let confirm = ui.small_button("Rename").clicked()
+                            || (te.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter)));
+                        if confirm && studio.rename_project_file(&old_rel, &new_name).is_ok() {
+                            studio.files.pending_file_dialog = None;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            studio.files.pending_file_dialog = None;
+                        }
+                    });
+                }
+                PendingFileDialog::Move {
+                    old_rel,
+                    mut target_dir,
+                } => {
+                    ui.label(semibold("Move to folder", 12.0).color(p.text_primary));
+                    let te = ui.add(
+                        TextEdit::singleline(&mut target_dir)
+                            .id(Id::unique("patina_files_move_input"))
+                            .hint_text("e.g. behaviors/north")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if te.changed() {
+                        studio.files.pending_file_dialog = Some(PendingFileDialog::Move {
+                            old_rel: old_rel.clone(),
+                            target_dir: target_dir.clone(),
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let confirm = ui.small_button("Move").clicked()
+                            || (te.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter)));
+                        if confirm && studio.move_project_file(&old_rel, &target_dir).is_ok() {
+                            studio.files.pending_file_dialog = None;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            studio.files.pending_file_dialog = None;
+                        }
+                    });
+                }
+                PendingFileDialog::ConfirmTrash {
+                    rel_path,
+                    dependents,
+                } => {
+                    ui.label(
+                        semibold(format!("Move `{rel_path}` to Trash?"), 12.0).color(p.warning),
+                    );
+                    if !dependents.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Referenced by: {}", dependents.join(", ")))
+                                .size(11.0)
+                                .color(p.error),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(RichText::new("Move to Trash").color(p.error))
+                            .clicked()
+                            && studio.trash_project_file(&rel_path).is_ok()
+                        {
+                            studio.files.pending_file_dialog = None;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            studio.files.pending_file_dialog = None;
+                        }
+                    });
+                }
+            });
+        ui.add_space(4.0);
     }
 
     ScrollArea::vertical()
@@ -684,6 +826,39 @@ fn draw_tree_row(
                 ui.close();
             }
             ui.separator();
+            if row.kind != ProjectItemKind::InstalledLibrary {
+                if ui.button("Rename…  (F2)").clicked() {
+                    studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
+                        old_rel: row.target_path.clone(),
+                        new_name: row.label.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Move to folder…").clicked() {
+                    let cur_dir = row
+                        .target_path
+                        .rsplit_once('/')
+                        .map_or("behaviors", |(d, _)| d)
+                        .to_owned();
+                    studio.files.pending_file_dialog = Some(PendingFileDialog::Move {
+                        old_rel: row.target_path.clone(),
+                        target_dir: cur_dir,
+                    });
+                    ui.close();
+                }
+                if ui
+                    .button(RichText::new("Move to Trash…  (Delete)").color(p.error))
+                    .clicked()
+                {
+                    let deps = studio.dependents_of_project_file(&row.target_path);
+                    studio.files.pending_file_dialog = Some(PendingFileDialog::ConfirmTrash {
+                        rel_path: row.target_path.clone(),
+                        dependents: deps,
+                    });
+                    ui.close();
+                }
+                ui.separator();
+            }
             if ui.button("Copy relative path").clicked() {
                 ui.ctx().copy_text(row.target_path.clone());
                 ui.close();
@@ -1238,7 +1413,7 @@ pub fn draw_asset_preview_tab_canvas(
                             } else if rel_path.contains("tree") {
                                 atlas_uvs::OAK_TREE
                             } else {
-                                atlas_uvs::NPC_ROWAN
+                                atlas_uvs::NPC_GUIDE
                             };
                             ui.painter().image(
                                 atlas_tex_id,

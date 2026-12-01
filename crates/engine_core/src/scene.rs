@@ -116,7 +116,7 @@ impl SceneStack {
 
     /// Applies any queued `Push`, `Pop`, or `Switch` commands in FIFO order.
     pub fn apply_pending(&mut self, world: &mut World, resources: &mut Resources) {
-        let commands: Vec<SceneCommand> = self.pending.drain(..).collect();
+        let commands: Vec<SceneCommand> = std::mem::take(&mut self.pending);
         for cmd in commands {
             match cmd {
                 SceneCommand::Push(mut next) => {

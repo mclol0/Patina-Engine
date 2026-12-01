@@ -62,14 +62,14 @@ fn owner_info(studio: &StudioState) -> (String, String, AtlasUv) {
             .to_owned();
         let prefab = rec.prefab.as_deref().unwrap_or("custom");
         let uv = match prefab {
-            "npc.ranger" => atlas_uvs::NPC_ROWAN,
+            "npc.ranger" => atlas_uvs::NPC_GUIDE,
             "npc.villager" | "player.spawn" => atlas_uvs::PLAYER_SOUTH,
             "prop.cottage" => atlas_uvs::COTTAGE,
             _ => atlas_uvs::OAK_TREE,
         };
         return (name, prefab.to_owned(), uv);
     }
-    ("Rowan".to_owned(), "Guide".to_owned(), atlas_uvs::NPC_ROWAN)
+    ("Rowan".to_owned(), "Guide".to_owned(), atlas_uvs::NPC_GUIDE)
 }
 
 fn script_val_display(v: &ScriptValue) -> String {
@@ -527,6 +527,7 @@ pub fn draw_script_document_header(
                     .min_size(vec2(106.0, 34.0));
                     let prob_resp = ui.add(prob_btn);
                     prob_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &prob_label));
+                    paint_focus_ring(ui, &prob_resp, studio.theme);
                     if prob_resp.clicked() {
                         studio.scripts.left_tab = ScriptLeftTab::Problems;
                     }
@@ -691,7 +692,7 @@ pub fn draw_script_workspace(
         draw_script_left_sidebar(root_ui, ctx, studio, ui_state, atlas_tex_id, compact_width);
     }
     if help_visible && !studio.focus_map_view {
-        draw_offline_help_panel(root_ui, studio, atlas_tex_id);
+        draw_offline_help_panel(root_ui, studio, atlas_tex_id, compact_width);
     }
 
     draw_script_central_canvas(root_ui, ctx, studio);
@@ -699,6 +700,10 @@ pub fn draw_script_workspace(
 
 fn help_return_focus_id() -> Id {
     Id::unique("patina_script_help_return_focus")
+}
+
+pub(crate) fn help_search_input_id() -> Id {
+    Id::unique("patina_script_help_search_input")
 }
 
 fn remember_editor_focus(response: &egui::Response) {
@@ -808,6 +813,7 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                     .corner_radius(CornerRadius::same(6));
                     let r = ui.add(btn);
                     r.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, &title));
+                    paint_focus_ring(ui, &r, studio.theme);
                     if r.clicked() {
                         studio.files.rail_mode = crate::project_files::LeftRailMode::MapTools;
                         studio.scripts.left_tab = ltab;
@@ -824,6 +830,7 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                 u_resp.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, undo_len > 0, "Undo script edit (Ctrl+Z)")
                 });
+                paint_focus_ring(ui, &u_resp, studio.theme);
                 if u_resp.on_hover_text("Undo script edit (Ctrl+Z)").clicked() {
                     let _ = studio.undo_script();
                 }
@@ -835,11 +842,13 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                 r_resp.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, redo_len > 0, "Redo script edit (Ctrl+Y)")
                 });
+                paint_focus_ring(ui, &r_resp, studio.theme);
                 if r_resp.on_hover_text("Redo script edit (Ctrl+Y)").clicked() {
                     let _ = studio.redo_script();
                 }
 
                 let f_resp = ui.selectable_label(studio.scripts.find_open, "Find");
+                paint_focus_ring(ui, &f_resp, studio.theme);
                 if f_resp
                     .on_hover_text("Find & Replace in script (Ctrl+F)")
                     .clicked()
@@ -942,6 +951,7 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
                             "Toggle offline Patina Script Help manual (F1)",
                         )
                     });
+                    paint_focus_ring(ui, &h_resp, studio.theme);
                     if h_resp.clicked() {
                         toggle_help(ui.ctx(), studio, compact_width);
                     }
@@ -1403,6 +1413,7 @@ fn draw_offline_help_panel(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     atlas_tex_id: egui::TextureId,
+    compact_width: bool,
 ) {
     let p = palette_for(studio.theme);
     let help_frame = Frame::NONE
@@ -1411,8 +1422,8 @@ fn draw_offline_help_panel(
         .stroke(Stroke::new(1.0, p.border_subtle));
 
     Panel::right("patina_script_offline_help")
-        .default_size(330.0)
-        .min_size(275.0)
+        .default_size(if compact_width { 288.0 } else { 330.0 })
+        .min_size(if compact_width { 248.0 } else { 275.0 })
         .max_size(440.0)
         .frame(help_frame)
         .show(root_ui, |ui| {
@@ -1441,6 +1452,7 @@ fn draw_offline_help_panel(
                     close_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Close offline Help panel")
                     });
+                    paint_focus_ring(ui, &close_btn, studio.theme);
                     if close_btn.clicked() {
                         close_help(ui.ctx(), studio);
                     }
@@ -1449,15 +1461,17 @@ fn draw_offline_help_panel(
 
             ui.add_space(6.0);
 
-            // Search input
+            // Search input (`Ctrl+F1`)
             let search_resp = ui.add(
                 TextEdit::singleline(&mut studio.scripts.help_query)
-                    .hint_text("Search the manual (say, interact, if, state...)")
+                    .id(help_search_input_id())
+                    .hint_text("Search the manual (Ctrl+F1 · say, interact, if...)")
                     .desired_width(f32::INFINITY),
             );
             search_resp.widget_info(|| {
                 WidgetInfo::labeled(Role::Search, true, "Search the Patina Script manual")
             });
+            paint_focus_ring(ui, &search_resp, studio.theme);
 
             ui.add_space(6.0);
 
@@ -1727,7 +1741,7 @@ fn draw_offline_help_panel(
                                 ui.horizontal(|ui| {
                                     let (spr_rect, _) =
                                         ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-                                    paint_thumb(ui, spr_rect, atlas_tex_id, atlas_uvs::NPC_ROWAN);
+                                    paint_thumb(ui, spr_rect, atlas_tex_id, atlas_uvs::NPC_GUIDE);
                                 });
 
                                 let shown_line = ex
@@ -1793,14 +1807,13 @@ fn draw_script_central_canvas(root_ui: &mut Ui, ctx: &egui::Context, studio: &mu
                     .stroke(Stroke::new(1.5, p.error))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("! Fix 1 problem to play.")
                                     .strong()
                                     .size(13.5)
                                     .color(Color32::from_rgb(255, 210, 210)),
                             );
-                            ui.label(RichText::new(&banner_msg).size(13.0).color(p.text_primary));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("×").clicked() {
                                     studio.scripts.blocked_play_banner = None;
@@ -1815,6 +1828,7 @@ fn draw_script_central_canvas(root_ui: &mut Ui, ctx: &egui::Context, studio: &mu
                                 }
                             });
                         });
+                        ui.label(RichText::new(&banner_msg).size(12.5).color(p.text_primary));
                     });
                 ui.add_space(8.0);
             }
@@ -2379,28 +2393,33 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
                 .inner_margin(Margin::symmetric(10, 10))
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        // Line-numbered gutter with `⊗` markers on diagnostic lines!
+                        // Line-numbered gutter: neutral grey for normal lines, error red ONLY on diagnostic lines!
                         let line_count = doc_snap.source.lines().count().max(1);
-                        let mut gutter_lines = String::new();
+                        let mut gutter_job = egui::text::LayoutJob::default();
+                        let mono_font = FontId::new(font_px, FontFamily::Monospace);
                         for ln in 1..=line_count {
-                            if err_lines.contains(&(ln as u32)) {
-                                gutter_lines.push_str(&format!("⊗ {ln:>2}\n"));
+                            let is_err_line = err_lines.contains(&(ln as u32));
+                            let suffix = if ln < line_count { "\n" } else { "" };
+                            let seg = if is_err_line {
+                                format!("⊗ {ln:>2}{suffix}")
                             } else {
-                                gutter_lines.push_str(&format!("  {ln:>2}\n"));
-                            }
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(gutter_lines.trim_end_matches('\n'))
-                                    .font(FontId::new(font_px, FontFamily::Monospace))
-                                    .color(if err_lines.is_empty() {
-                                        p.text_tertiary
-                                    } else {
+                                format!("  {ln:>2}{suffix}")
+                            };
+                            gutter_job.append(
+                                &seg,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: mono_font.clone(),
+                                    color: if is_err_line {
                                         p.error
-                                    }),
-                            )
-                            .selectable(false),
-                        );
+                                    } else {
+                                        p.text_tertiary
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        ui.add(egui::Label::new(gutter_job).selectable(false));
 
                         ui.separator();
 

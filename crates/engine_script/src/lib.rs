@@ -29,6 +29,6 @@ pub use runtime::{
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, DiagnosticSeverity, ManualEntry,
-    ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic, ScriptType, ScriptValue, Span,
-    TriggerDescriptor, closest_match,
+    ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic, ScriptProjectManifest, ScriptType,
+    ScriptValue, Span, TriggerDescriptor, closest_match,
 };

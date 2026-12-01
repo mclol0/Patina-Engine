@@ -44,6 +44,9 @@ pub use engine_net as net;
 #[cfg(feature = "scene")]
 pub use engine_scene as scene_sdk;
 
+#[cfg(feature = "script")]
+pub use engine_script as script;
+
 #[cfg(feature = "debug")]
 pub use engine_debug as debug;
 

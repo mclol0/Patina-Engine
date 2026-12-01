@@ -123,7 +123,15 @@ pub fn load_indexed_image(server: &mut AssetServer, logical_path: &str) -> Handl
 /// the byte count does not match the size.
 pub fn index_texels(image: &ImageAsset) -> Option<Vec<u8>> {
     let texels = image.width as usize * image.height as usize;
-    (image.rgba8.len() == texels * 4).then(|| image.rgba8.chunks_exact(4).map(|t| t[0]).collect())
+    (image.rgba8.len() == texels * 4).then(|| {
+        image
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|t| t[0])
+            .collect()
+    })
 }
 
 /// CPU reference of the palette shader: the colour of `slot` in `row` (both clamped to the

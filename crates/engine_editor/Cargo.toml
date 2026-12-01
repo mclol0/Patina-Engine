@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 engine_core.workspace = true
 engine_ecs.workspace = true
+engine_net.workspace = true
 engine_scene.workspace = true
 engine_script.workspace = true
 glam.workspace = true

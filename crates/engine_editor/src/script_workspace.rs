@@ -780,15 +780,44 @@ impl ScriptWorkspaceState {
         Some(dest)
     }
 
-    /// Resolves the project root directory beside a `*.scene.json` file (`scenes/foo.scene.json` -> parent of `scenes/` if named `scenes`, else `scene_path.parent()`).
+    /// Resolves the project root directory beside a `*.scene.json` file:
+    /// checks ancestor directories for `patina.project.json`, or strips `scenes` / `Maps` / `maps`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn project_root_for_scene(scene_path: &Path) -> PathBuf {
         let parent = scene_path.parent().unwrap_or_else(|| Path::new("."));
-        if parent.file_name().and_then(|s| s.to_str()) == Some("scenes") {
+        let mut anc = Some(parent);
+        for _ in 0..4 {
+            let Some(dir) = anc else { break };
+            if dir.join("patina.project.json").exists() {
+                return dir.to_path_buf();
+            }
+            anc = dir.parent();
+        }
+        if parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "scenes" | "maps"))
+        {
             parent.parent().unwrap_or(parent).to_path_buf()
         } else {
             parent.to_path_buf()
         }
+    }
+
+    /// Loads `<root>/patina.project.json` if present, updating `self.behavior_registry` & `self.manual_entries`
+    /// and returning the parsed `engine_script::ScriptProjectManifest`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_project_manifest_from(
+        &mut self,
+        root: &Path,
+    ) -> Option<engine_script::ScriptProjectManifest> {
+        let manifest_path = root.join("patina.project.json");
+        let text = std::fs::read_to_string(&manifest_path).ok()?;
+        let (reg, manifest) = BehaviorRegistry::from_project_manifest_json(&text).ok()?;
+        self.manual_entries = reg.offline_manual();
+        self.behavior_registry = reg;
+        self.recompile_all_package();
+        Some(manifest)
     }
 
     /// Writes all dirty or scene-referenced `.pscript` drafts (including incomplete work with errors!)

@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 
 use engine_core::{Entity, Transform};
 use engine_ecs::Name;
+use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::{
-    ComponentRegistry, DeleteEntityCommand, PaintTileCommand, PlaceEntityCommand, PrefabRegistry,
-    PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneSdkError, SceneValidator,
-    SetPropertyCommand, UndoStack, ValidationProblem, validate_scene,
+    ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PaintTileCommand, PlaceEntityCommand,
+    PrefabRegistry, PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind,
+    SceneSdkError, SceneValidator, SetPropertyCommand, UndoStack, ValidationProblem,
+    validate_scene,
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
@@ -24,14 +26,15 @@ use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
 
 use crate::project_files::{
-    LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind, VisibleTreeRow,
+    FileUndoRecord, LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind,
+    VisibleTreeRow,
 };
 use crate::sample::{
     PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
 };
 use crate::script_workspace::{
-    BehaviorTemplateKind, ScriptViewMode, ScriptWorkspaceState, SetEntityBehaviorCommand,
-    WorkspaceSurface,
+    BehaviorTemplateKind, ScriptDocument, ScriptViewMode, ScriptWorkspaceState,
+    SetEntityBehaviorCommand, WorkspaceSurface,
 };
 
 /// Active viewport authoring tool (`EDITOR_DESIGN.md` Sec 2.2–2.4).
@@ -132,21 +135,48 @@ pub enum PendingDestructiveAction {
         /// Path to `*.scene.json`.
         path: String,
     },
+    /// Replace current scene by importing an LDtk level (`*.ldtk`).
+    ImportLdtk {
+        /// Path to `*.ldtk`.
+        path: String,
+        /// Optional level identifier (`None` = first level).
+        level: Option<String>,
+    },
     /// Replace current scene with crash-recovery `.autosave.json`.
     RecoverAutosave,
     /// Close the Patina Studio desktop window.
     CloseWindow,
 }
 
+/// Recent project / scene entry displayed on the Start Screen (`studio-workspace.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentProjectEntry {
+    /// Display title (e.g. `"Meadowbrook"`).
+    pub name: String,
+    /// Relative or absolute project/scene path.
+    pub path: String,
+    /// Human-readable timestamp / status caption.
+    pub opened_label: String,
+    /// Whether this entry's file/folder was moved or deleted (`Locate…` / `Remove`).
+    pub is_missing: bool,
+}
+
 /// Modal dialogs that preserve the in-memory authoring document when cancelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudioModal {
-    /// Welcome / Start Screen (`Open Sample`, `New Blank`, `Open File`, `Cancel`).
+    /// Welcome / Start Screen (`Open Sample`, `New Blank`, `Open File`, `Import LDtk`, `Cancel`).
     StartScreen,
     /// Open an existing `*.scene.json` from disk.
     OpenScene {
         /// Editable file path text.
         input_path: String,
+    },
+    /// Import an existing LDtk (`*.ldtk`) level into a `SceneDocument`.
+    ImportLdtk {
+        /// Editable `.ldtk` file path text.
+        input_path: String,
+        /// Optional level identifier (blank = first level).
+        level_name: String,
     },
     /// Save current scene to a chosen `*.scene.json` path.
     SaveSceneAs {
@@ -322,13 +352,41 @@ impl SceneValidator for StudioSceneValidator {
         }
 
         let mut has_player_spawn = false;
-        let max_bound = (doc.tile_size.max(1) as f32) * 32.0;
+        let (bmin, bmax) = doc
+            .tile_layers
+            .iter()
+            .filter_map(|l| l.painted_tile_bounds())
+            .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+            .unwrap_or((IVec2::new(-32, -32), IVec2::new(32, 32)));
+        let max_extent_tiles = bmin
+            .x
+            .abs()
+            .max(bmin.y.abs())
+            .max(bmax.x.abs() + 2)
+            .max(bmax.y.abs() + 2)
+            .max(32) as f32;
+        let max_bound = (doc.tile_size.max(1) as f32) * max_extent_tiles;
 
         for (&id, rec) in &doc.entities {
             let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
                 continue;
             };
-            if resolved.contains_key("sample.player_spawn") {
+            if resolved.contains_key("sample.player_spawn")
+                || rec.prefab.as_deref().is_some_and(|p| {
+                    p.eq_ignore_ascii_case("player.spawn")
+                        || p.to_ascii_lowercase().contains("player_spawn")
+                })
+                || resolved
+                    .get("engine.ldtk_entity")
+                    .and_then(|v| v.get("identifier"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|ident| ident == "PlayerSpawn" || ident == "Hero")
+                || resolved
+                    .get("engine.name")
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|nm| nm == "PlayerSpawn" || nm == "Player Spawn")
+            {
                 has_player_spawn = true;
             }
 
@@ -485,8 +543,30 @@ pub struct LivePieRuntime {
     pub next_intent_seq: u64,
     /// Latest dialogue cue `(speaker, text)` emitted by a `.pscript` handler during Play.
     pub scripted_dialogue: Option<(String, String)>,
-    /// Notice set if user clicks authoring tools while Play mode is running.
+    /// Notice set if user clicks authoring tools or tweaks temporary Inspector properties while Play mode is running.
     pub discarded_edit_notice: Option<String>,
+    /// Client half of the in-process `LoopbackTransport` PIE channel (`editor-sdk-v1` §3).
+    pub client_transport: LoopbackTransport,
+    /// Server half of the in-process `LoopbackTransport` PIE channel (`editor-sdk-v1` §3).
+    pub server_transport: LoopbackTransport,
+    /// Count of client->server->client frames exchanged over `LoopbackTransport` during this Play session.
+    pub loopback_frames_exchanged: u64,
+    /// Temporary Play-mode Inspector overrides (`entity -> component -> field -> value`), discarded on Stop!
+    pub temp_overrides: BTreeMap<SceneEntityId, BTreeMap<String, Value>>,
+    /// Number of temporary Inspector tweaks applied during Play mode.
+    pub temp_tweak_count: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PieClientPacket {
+    Step { move_xy: [f32; 2], dt: f32 },
+    Interact { target: u64 },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PieServerPacket {
+    PlayerState { xy: [f32; 2] },
+    Dialogue { speaker: String, text: String },
 }
 
 /// Searchable Command Palette action identifier (`Ctrl+P`).
@@ -496,6 +576,7 @@ pub enum CommandAction {
     LoadSampleScene,
     NewBlankScene,
     OpenSceneModal,
+    ImportLdtkModal,
     SaveScene,
     SaveAll,
     SaveSceneAsModal,
@@ -578,6 +659,12 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
         label: "Open Scene File...",
         category: "File",
         shortcut: "Ctrl+O",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ImportLdtkModal,
+        label: "Import LDtk Level (*.ldtk)...",
+        category: "File",
+        shortcut: "Ctrl+Shift+I",
     },
     CommandPaletteEntry {
         action: CommandAction::LoadSampleScene,
@@ -882,6 +969,18 @@ pub struct StudioState {
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
     parked_maps: BTreeMap<String, MapTabState>,
+    /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
+    pub recent_projects: Vec<RecentProjectEntry>,
+    /// Search filter on the Start Screen (`"Search templates and tutorials"`).
+    pub start_search_query: String,
+    /// Category filter on the Start Screen (`"All"`, `"Maps"`, `"Tutorials"`).
+    pub start_category_filter: String,
+    /// Optional inline `Locate…` path editor `(recent_idx, candidate_path)` for moved projects.
+    pub locating_recent_index: Option<(usize, String)>,
+    /// One-shot flag requesting initial keyboard focus on `Open sample` when Start Screen opens.
+    pub start_screen_just_opened: bool,
+    /// Request restoring keyboard focus to the pre-modal control after closing `ControlsHelp` / `StartScreen`.
+    pub restore_focus_after_modal: bool,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
 }
@@ -963,6 +1062,25 @@ impl StudioState {
             scripts,
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
+            recent_projects: vec![
+                RecentProjectEntry {
+                    name: "Meadowbrook".to_owned(),
+                    path: "scenes/meadowbrook_sample.scene.json".to_owned(),
+                    opened_label: "Sample · playable".to_owned(),
+                    is_missing: false,
+                },
+                RecentProjectEntry {
+                    name: "Old Crossing".to_owned(),
+                    path: "scenes/moved_crossing.scene.json".to_owned(),
+                    opened_label: "This file was moved or deleted".to_owned(),
+                    is_missing: true,
+                },
+            ],
+            start_search_query: String::new(),
+            start_category_filter: "All".to_owned(),
+            locating_recent_index: None,
+            start_screen_just_opened: false,
+            restore_focus_after_modal: false,
             should_exit_app: false,
         };
         studio.refresh_validation();
@@ -1005,10 +1123,77 @@ impl StudioState {
         self.console.push(ConsoleEntry { level, text });
     }
 
-    /// Re-evaluates `BuiltInSceneValidator` + all registered `SceneValidator`s against `self.doc`.
+    /// Re-evaluates `BuiltInSceneValidator` + all registered `SceneValidator`s against `self.doc`,
+    /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
         self.problems = validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.validate_external_entity_assets();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_external_entity_assets(&mut self) {
+        let root_opt = self.files.project_root.clone().or_else(|| {
+            self.scene_path
+                .exists()
+                .then(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path))
+        });
+        let Some(root) = root_opt else {
+            return;
+        };
+        if !root.exists() {
+            return;
+        }
+        for (&id, rec) in &self.doc.entities {
+            let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) else {
+                continue;
+            };
+            let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
+                continue;
+            };
+            let ident = ldtk_ent
+                .get("identifier")
+                .and_then(Value::as_str)
+                .unwrap_or("Entity");
+            let fields = ldtk_ent.get("fields");
+            if let Some(prop_stem) = fields
+                .and_then(|f| f.get("sprite"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && crate::viewport_gpu::find_external_png_in_project(&root, prop_stem, false)
+                    .is_none()
+            {
+                self.problems.push(ValidationProblem {
+                    severity: ProblemSeverity::Warning,
+                    message: format!(
+                        "{ident} (#{}) references missing prop sprite `{prop_stem}.png` under `{}`.",
+                        id.0,
+                        root.display()
+                    ),
+                    entity: Some(id),
+                    asset_ref: Some(format!("{prop_stem}.png")),
+                });
+            }
+            if let Some(sheet_stem) = fields
+                .and_then(|f| f.get("sheet"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && crate::viewport_gpu::find_external_png_in_project(&root, sheet_stem, false)
+                    .is_none()
+            {
+                self.problems.push(ValidationProblem {
+                    severity: ProblemSeverity::Warning,
+                    message: format!(
+                        "{ident} (#{}) references missing sprite sheet `{sheet_stem}.png` under `{}`.",
+                        id.0,
+                        root.display()
+                    ),
+                    entity: Some(id),
+                    asset_ref: Some(format!("{sheet_stem}.png")),
+                });
+            }
+        }
     }
 
     /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.
@@ -1020,17 +1205,205 @@ impl StudioState {
 
     /// Opens a modal dialog (can be cancelled safely via `cancel_modal`).
     pub fn open_modal(&mut self, modal: StudioModal) {
+        if matches!(modal, StudioModal::StartScreen) {
+            self.start_screen_just_opened = true;
+            self.locating_recent_index = None;
+        }
         self.modal = Some(modal);
     }
 
     /// Cancels any open modal dialog without modifying `doc`, `undo`, `selected_entity`, or `scene_path`.
     pub fn cancel_modal(&mut self) {
-        if self.modal.take().is_some() {
+        if let Some(prev) = self.modal.take() {
+            if matches!(prev, StudioModal::ControlsHelp | StudioModal::StartScreen) {
+                self.restore_focus_after_modal = true;
+            }
             self.log(
                 LogLevel::Info,
                 "Dialog cancelled — authoring scene preserved.",
             );
         }
+    }
+
+    /// Records or promotes `path` in `recent_projects` (`studio-workspace.md` §1).
+    pub fn record_recent_project(&mut self, name: impl Into<String>, path: impl Into<String>) {
+        let name = name.into();
+        let path = path.into().replace('\\', "/");
+        self.recent_projects
+            .retain(|r| r.path.replace('\\', "/") != path);
+        self.recent_projects.insert(
+            0,
+            RecentProjectEntry {
+                name,
+                path,
+                opened_label: "Opened just now".to_owned(),
+                is_missing: false,
+            },
+        );
+        if self.recent_projects.len() > 8 {
+            self.recent_projects.truncate(8);
+        }
+    }
+
+    /// Removes `recent_projects[index]` (`Remove from recent` action).
+    pub fn remove_recent_project(&mut self, index: usize) {
+        if index < self.recent_projects.len() {
+            self.recent_projects.remove(index);
+            if self
+                .locating_recent_index
+                .as_ref()
+                .is_some_and(|(i, _)| *i == index)
+            {
+                self.locating_recent_index = None;
+            }
+        }
+    }
+
+    /// Relocates a moved `RecentProjectEntry` to `new_path` and opens it if readable (`Locate…`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn locate_recent_project(
+        &mut self,
+        index: usize,
+        new_path: impl Into<String>,
+    ) -> Result<(), SceneSdkError> {
+        let new_path_str = new_path.into().trim().to_owned();
+        let p = Path::new(&new_path_str);
+        if !p.exists() {
+            let msg = format!("Cannot locate `{new_path_str}`: file or folder does not exist.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+        if let Some(entry) = self.recent_projects.get_mut(index) {
+            entry.path = new_path_str.replace('\\', "/");
+            entry.opened_label = "Relocated".to_owned();
+            entry.is_missing = false;
+        }
+        self.locating_recent_index = None;
+        if p.is_dir() {
+            self.open_project_directory(p)
+        } else {
+            self.request_open_scene(new_path_str)
+        }
+    }
+
+    /// Requests importing an LDtk level (`*.ldtk`), prompting `Save / Discard / Cancel` if dirty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_import_ldtk(
+        &mut self,
+        path: impl Into<String>,
+        level: Option<String>,
+    ) -> Result<(), SceneSdkError> {
+        let path_str = path.into();
+        let clean_level = level.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::ImportLdtk {
+                    path: path_str,
+                    level: clean_level,
+                },
+            });
+            Ok(())
+        } else {
+            self.import_ldtk_from(Path::new(path_str.trim()), clean_level.as_deref())
+        }
+    }
+
+    /// Imports an LDtk level JSON string directly into `self.doc` (`wasm32` & headless tests).
+    pub fn import_ldtk_json(
+        &mut self,
+        ldtk_json: &str,
+        level_identifier: Option<&str>,
+    ) -> Result<(), SceneSdkError> {
+        let imported = SceneDocument::from_ldtk_json(ldtk_json, level_identifier)?;
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let title = imported.name.clone();
+        self.doc = imported;
+        self.sync_layer_visibility();
+        self.active_layer = self
+            .doc
+            .tile_layers
+            .first()
+            .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
+        self.undo = UndoStack::default(); // Imported scene starts unsaved until written to `*.scene.json`.
+        self.selected_entity = self.doc.entities.keys().next().copied();
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        self.modal = None;
+        self.last_error_banner = None;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!("Imported LDtk level '{title}' into SceneDocument (v1)."),
+        );
+        Ok(())
+    }
+
+    /// Imports an LDtk (`*.ldtk`) file from disk into `self.doc` without overwriting disk until `Save`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_ldtk_from(
+        &mut self,
+        ldtk_path: &Path,
+        level_identifier: Option<&str>,
+    ) -> Result<(), SceneSdkError> {
+        let imported = match SceneDocument::import_ldtk_from_path(ldtk_path, level_identifier) {
+            Ok(d) => d,
+            Err(err) => {
+                let msg = format!("Failed to import LDtk `{}`: {err}", ldtk_path.display());
+                self.last_error_banner = Some(msg.clone());
+                self.log(LogLevel::Error, msg);
+                return Err(err);
+            }
+        };
+        let slug: String = imported
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let rel = format!("scenes/{slug}.scene.json");
+        let old_path = self.current_map_path();
+        if !self.set_replacement_map_target(&rel) {
+            return Err(SceneSdkError::Io(
+                self.last_error_banner
+                    .clone()
+                    .unwrap_or_else(|| "Target map has unsaved edits".to_owned()),
+            ));
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let title = imported.name.clone();
+        self.doc = imported;
+        self.sync_layer_visibility();
+        self.active_layer = self
+            .doc
+            .tile_layers
+            .first()
+            .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
+        self.undo = UndoStack::default();
+        self.selected_entity = self.doc.entities.keys().next().copied();
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.refresh_validation();
+        self.record_recent_project(title.clone(), self.scene_path.display().to_string());
+        self.log(
+            LogLevel::Info,
+            format!(
+                "Imported LDtk level '{title}' from `{}` (press Ctrl+S to save `*.scene.json`).",
+                ldtk_path.display()
+            ),
+        );
+        Ok(())
     }
 
     /// Requests opening the `"Meadowbrook Sample"` scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
@@ -1143,9 +1516,18 @@ impl StudioState {
             self.modal = None;
             return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
+            self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
+            self.scripts.discard_dirty_drafts();
+            self.modal = None;
+            return Ok(());
+        }
         let replacing = matches!(
             pending,
-            PendingDestructiveAction::NewScene { .. } | PendingDestructiveAction::OpenSample
+            PendingDestructiveAction::NewScene { .. }
+                | PendingDestructiveAction::OpenSample
+                | PendingDestructiveAction::ImportLdtk { .. }
         );
         self.execute_pending_destructive_action(pending)?;
         if replacing {
@@ -1176,6 +1558,17 @@ impl StudioState {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = path;
+                    Ok(())
+                }
+            }
+            PendingDestructiveAction::ImportLdtk { path, level } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.import_ldtk_from(Path::new(path.trim()), level.as_deref())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (path, level);
                     Ok(())
                 }
             }
@@ -1372,14 +1765,72 @@ impl StudioState {
         }
     }
 
-    /// Centers `camera` on the painted map and chooses the largest whole-pixel zoom that fits inside `viewport_logical_size`.
+    /// Clamps a logical world camera target to the painted map bounds for a `640 × 360` game camera frame.
+    pub fn clamp_camera_to_map_bounds(&self, target_logical: Vec2) -> Vec2 {
+        let ts = self.doc.tile_size.max(1) as f32;
+        let (min_c, max_c) = self.painted_map_tile_bounds();
+        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
+        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let half_cam = Vec2::new(320.0, 180.0);
+        let cx = if max_w.x - min_w.x <= half_cam.x * 2.0 {
+            (min_w.x + max_w.x) * 0.5
+        } else {
+            target_logical
+                .x
+                .clamp(min_w.x + half_cam.x, max_w.x - half_cam.x)
+        };
+        let cy = if max_w.y - min_w.y <= half_cam.y * 2.0 {
+            (min_w.y + max_w.y) * 0.5
+        } else {
+            target_logical
+                .y
+                .clamp(min_w.y + half_cam.y, max_w.y - half_cam.y)
+        };
+        Vec2::new(cx, cy)
+    }
+
+    /// Computes the `640 × 360` game camera preview center in logical world pixels:
+    /// centered on `PlayerSpawn` (if present in `self.doc`), clamped to painted map bounds.
+    pub fn clamped_game_camera_center(&self) -> Vec2 {
+        let ts = self.doc.tile_size.max(1) as f32;
+        let (min_c, max_c) = self.painted_map_tile_bounds();
+        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
+        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let fallback_center = (min_w + max_w) * 0.5;
+
+        let mut spawn_foot: Option<Vec2> = None;
+        for rec in self.doc.entities.values() {
+            let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) else {
+                continue;
+            };
+            let pos = extract_xy(&resolved);
+            if resolved
+                .get("engine.ldtk_entity")
+                .and_then(|v| v.get("identifier"))
+                .and_then(Value::as_str)
+                .is_some_and(|ident| ident == "PlayerSpawn" || ident == "Hero")
+            {
+                spawn_foot = Some(pos);
+                break;
+            }
+            if resolved.contains_key("sample.player_spawn")
+                || rec.prefab.as_deref() == Some("player.spawn")
+            {
+                spawn_foot = Some(pos + Vec2::new(ts * 0.5, ts));
+                break;
+            }
+        }
+        self.clamp_camera_to_map_bounds(spawn_foot.unwrap_or(fallback_center))
+    }
+
+    /// Fits `camera` cleanly to the painted map at a crisp whole-pixel zoom (`>= 100%`),
+    /// centering on map bounds when the full map fits or on the clamped `PlayerSpawn` game frame when larger.
     pub fn fit_camera_to_map(&mut self, viewport_logical_size: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
         let (min_c, max_c) = self.painted_map_tile_bounds();
         let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
         let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
-        let logical_center = (min_w + max_w) * 0.5;
-        self.camera.center_world = self.camera.logical_to_view(logical_center, ts);
+        let map_center = (min_w + max_w) * 0.5;
 
         let map_size = (max_w - min_w).max(Vec2::splat(ts * 4.0));
         let projected_size = match self.camera.projection {
@@ -1389,14 +1840,24 @@ impl StudioState {
                 (map_size.x + map_size.y) * 0.28,
             ),
         };
-        let usable = viewport_logical_size * 0.96;
-        let mut best_idx = 0usize;
+        let usable = viewport_logical_size;
+        let mut best_fit_idx: Option<usize> = None;
         for (idx, &scale) in ZOOM_SCALES.iter().enumerate() {
-            if projected_size.x * scale <= usable.x && projected_size.y * scale <= usable.y {
-                best_idx = idx;
+            if scale >= 1.0
+                && projected_size.x * scale <= usable.x
+                && projected_size.y * scale <= usable.y
+            {
+                best_fit_idx = Some(idx);
             }
         }
-        self.camera.zoom_index = best_idx;
+        if let Some(idx) = best_fit_idx {
+            self.camera.zoom_index = idx;
+            self.camera.center_world = self.camera.logical_to_view(map_center, ts);
+        } else {
+            self.camera.zoom_index = 1; // Crisp 100% 1:1 pixel zoom centered on clamped PlayerSpawn!
+            let spawn_cam = self.clamped_game_camera_center();
+            self.camera.center_world = self.camera.logical_to_view(spawn_cam, ts);
+        }
         self.pending_fit_to_map = false;
     }
 
@@ -1649,7 +2110,39 @@ impl StudioState {
         Ok(())
     }
 
+    /// Resolves effective components for `entity_id`, overlaying temporary Play-mode Inspector tweaks
+    /// when `self.pie` is active (without ever mutating `self.doc`).
+    pub fn resolve_effective_components(
+        &self,
+        entity_id: SceneEntityId,
+    ) -> Result<BTreeMap<String, Value>, SceneSdkError> {
+        let rec = self
+            .doc
+            .entity(entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
+        let mut resolved = rec.resolve_components(&self.registry, &self.prefabs)?;
+        if let Some(pie) = &self.pie
+            && let Some(ent_map) = pie.temp_overrides.get(&entity_id)
+        {
+            for (comp_id, patch) in ent_map {
+                let dst = resolved
+                    .entry(comp_id.clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let (Some(d_obj), Some(p_obj)) = (dst.as_object_mut(), patch.as_object()) {
+                    for (k, v) in p_obj {
+                        d_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Edits `(component_id, field_name)` on `entity_id` via `SetPropertyCommand` (`UndoStack` + validation).
+    ///
+    /// When Play-In-Editor (`self.pie`) is active, validated Inspector tweaks are applied **temporarily**
+    /// to the isolated preview `World` (`editor-sdk-v1` §3), showing a `'Play Mode (Temporary)'` notice
+    /// and discarding cleanly on `stop_play()` so `self.doc` and `self.undo` remain 100% untouched!
     pub fn set_entity_property(
         &mut self,
         entity_id: SceneEntityId,
@@ -1658,7 +2151,58 @@ impl StudioState {
         new_value: Value,
         drag_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Edit Property")?;
+        if self.pie.is_some() {
+            if let Err(err) = self
+                .registry
+                .validate_property(component_id, field_name, &new_value)
+            {
+                let msg = err.to_string();
+                self.last_error_banner = Some(msg.clone());
+                self.log(LogLevel::Error, format!("Rejected invalid edit: {msg}"));
+                return Err(err);
+            }
+            let rec = self
+                .doc
+                .entity(entity_id)
+                .ok_or(SceneSdkError::UnknownEntity(entity_id.0))?;
+            let mut merged_comps = rec.resolve_components(&self.registry, &self.prefabs)?;
+            let Some(desc) = self.registry.get(component_id).copied() else {
+                return Err(SceneSdkError::UnknownComponent(component_id.to_owned()));
+            };
+
+            if let Some(pie) = &mut self.pie {
+                let ent_overrides = pie.temp_overrides.entry(entity_id).or_default();
+                let comp_patch = ent_overrides
+                    .entry(component_id.to_owned())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(obj) = comp_patch.as_object_mut() {
+                    obj.insert(field_name.to_owned(), new_value.clone());
+                }
+                for (cid, patch) in ent_overrides.iter() {
+                    let dst = merged_comps
+                        .entry(cid.clone())
+                        .or_insert_with(|| (desc.default_json)());
+                    if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
+                        for (k, v) in p {
+                            d.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(&live_ecs) = pie.session.map.scene_to_ecs.get(&entity_id)
+                    && let Some(comp_json) = merged_comps.get(component_id)
+                {
+                    let _ = (desc.apply_to_entity)(pie.session.world_mut(), live_ecs, comp_json);
+                }
+                pie.temp_tweak_count += 1;
+                pie.discarded_edit_notice = Some(
+                    "Play Mode (Temporary) — Inspector tweaks apply to live preview only and are discarded on Stop."
+                        .to_owned(),
+                );
+            }
+            self.last_error_banner = None;
+            return Ok(());
+        }
+
         let cmd =
             SetPropertyCommand::new(entity_id, component_id, field_name, new_value, drag_group);
         match self
@@ -1923,17 +2467,59 @@ impl StudioState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn load_project_prefabs_under(&mut self, root: &Path) {
+        let Ok(top) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in top.flatten() {
+            let dir = entry.path();
+            if dir.is_dir()
+                && dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("prefabs"))
+            {
+                Self::register_prefab_dir_recursive(&dir, &mut self.prefabs);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_prefab_dir_recursive(dir: &Path, registry: &mut PrefabRegistry) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                Self::register_prefab_dir_recursive(&p, registry);
+            } else if p.to_string_lossy().ends_with(".prefab.json")
+                && let Ok(txt) = std::fs::read_to_string(&p)
+                && let Ok(prefab_doc) = serde_json::from_str::<engine_scene::PrefabDocument>(&txt)
+            {
+                registry.register(prefab_doc);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn install_loaded_scene(&mut self, path: &Path, loaded: SceneDocument) {
         if self.pie.is_some() {
             self.stop_play();
         }
-        self.doc = loaded;
-        let referenced_scripts = self.referenced_scripts(&self.doc);
         let root = self
             .files
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(path));
+        if let Some(manifest) = self.scripts.load_project_manifest_from(&root)
+            && !manifest.name.is_empty()
+        {
+            self.files.project_name = manifest.name;
+        }
+        self.load_project_prefabs_under(&root);
+        self.doc = loaded;
+        let referenced_scripts = self.referenced_scripts(&self.doc);
         self.scripts
             .load_missing_drafts_from(&root, &referenced_scripts);
         for asset in &referenced_scripts {
@@ -1946,6 +2532,7 @@ impl StudioState {
         self.scene_path = path.to_path_buf();
         self.undo = UndoStack::new();
         self.selected_entity = self.doc.entities.keys().next().copied();
+        self.pending_fit_to_map = true;
         self.modal = None;
         self.last_error_banner = None;
         self.refresh_validation();
@@ -2130,18 +2717,48 @@ impl StudioState {
         let saved_surface = self.scripts.surface;
         self.scripts.surface = WorkspaceSurface::Map;
 
-        // Locate PlayerSpawn entity in preview World, or spawn a temporary preview actor at (0, 0).
+        // Locate PlayerSpawn entity in preview World (or imported LDtk PlayerSpawn), or spawn a temporary preview actor at (0, 0).
         let found_player = session
             .world()
             .query::<(Entity, &Transform, &PlayerSpawn)>()
             .iter()
             .next()
-            .map(|(e, tf, _sp)| (e, tf.position.truncate()));
+            .map(|(e, tf, _sp)| (e, tf.position.truncate(), false))
+            .or_else(|| {
+                session
+                    .world()
+                    .query::<(Entity, &Transform, &LdtkEntityMeta)>()
+                    .iter()
+                    .find(|(_, _, m)| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
+                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
+            })
+            .or_else(|| {
+                session
+                    .world()
+                    .query::<(Entity, &Transform, &Name)>()
+                    .iter()
+                    .find(|(_, _, nm)| {
+                        nm.0 == "PlayerSpawn"
+                            || nm.0 == "Player Spawn"
+                            || nm.0.to_ascii_lowercase().contains("player_spawn")
+                    })
+                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
+            });
 
         let ts = self.doc.tile_size.max(1) as f32;
         let player_entity = match found_player {
-            Some((e, pos)) => {
-                self.camera.center_world = self.camera.logical_to_view(pos, ts);
+            Some((e, pos, needs_spawn_comp)) => {
+                let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(e).is_ok();
+                if needs_spawn_comp {
+                    let _ = session.world_mut().insert_one(e, PlayerSpawn::default());
+                }
+                let foot = if is_ldtk_actor {
+                    pos
+                } else {
+                    pos + Vec2::new(ts * 0.5, ts)
+                };
+                let clamped = self.clamp_camera_to_map_bounds(foot);
+                self.camera.center_world = self.camera.logical_to_view(clamped, ts);
                 e
             }
             None => {
@@ -2150,7 +2767,8 @@ impl StudioState {
                     Transform::from_xy(0.0, 0.0),
                     PlayerSpawn::default(),
                 ));
-                self.camera.center_world = Vec2::ZERO;
+                let clamped = self.clamp_camera_to_map_bounds(Vec2::ZERO);
+                self.camera.center_world = self.camera.logical_to_view(clamped, ts);
                 e
             }
         };
@@ -2190,6 +2808,10 @@ impl StudioState {
             );
         }
 
+        let (client_transport, server_transport) = LoopbackTransport::pair(256);
+        let _ = client_transport.poll_events();
+        let _ = server_transport.poll_events();
+
         self.pie = Some(LivePieRuntime {
             session,
             player_entity,
@@ -2208,6 +2830,11 @@ impl StudioState {
             next_intent_seq: 1,
             scripted_dialogue: None,
             discarded_edit_notice: None,
+            client_transport,
+            server_transport,
+            loopback_frames_exchanged: 0,
+            temp_overrides: BTreeMap::new(),
+            temp_tweak_count: 0,
         });
         self.log(
             LogLevel::Info,
@@ -2222,13 +2849,36 @@ impl StudioState {
     /// Never mutates `self.doc`!
     pub fn step_play(&mut self, dt_secs: f32, move_input: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
+        let (min_c, max_c) = self.painted_map_tile_bounds();
+        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
+        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
         // Pre-borrow collision layer immutably from authoring doc (tiles are static in E1).
         let collision_layer = self.doc.layer("Collision");
 
         let Some(pie) = &mut self.pie else {
             return;
         };
-        let dt = dt_secs.clamp(0.0, 0.1);
+        let clamp_dt = dt_secs.clamp(0.0, 0.1);
+        if let Ok(req_bytes) = serde_json::to_vec(&PieClientPacket::Step {
+            move_xy: [move_input.x, move_input.y],
+            dt: clamp_dt,
+        }) {
+            let _ = pie.client_transport.send(req_bytes);
+        }
+        let mut decoded_move = move_input;
+        let mut dt = clamp_dt;
+        for ev in pie.server_transport.poll_events() {
+            if let NetEvent::Binary(bytes) = ev
+                && let Ok(PieClientPacket::Step {
+                    move_xy,
+                    dt: pkt_dt,
+                }) = serde_json::from_slice(&bytes)
+            {
+                decoded_move = Vec2::new(move_xy[0], move_xy[1]);
+                dt = pkt_dt;
+                pie.loopback_frames_exchanged = pie.loopback_frames_exchanged.saturating_add(1);
+            }
+        }
         pie.elapsed_secs += dt;
 
         // Gather solid prop positions inside the preview world.
@@ -2303,12 +2953,17 @@ impl StudioState {
             .get::<&PlayerSpawn>(pie.player_entity)
             .map(|p| p.move_speed)
             .unwrap_or(4.5);
-        let dir = if move_input.length_squared() > 1.0 {
-            move_input.normalize()
+        let dir = if decoded_move.length_squared() > 1.0 {
+            decoded_move.normalize()
         } else {
-            move_input
+            decoded_move
         };
 
+        let is_ldtk_actor = pie
+            .session
+            .world()
+            .get::<&LdtkEntityMeta>(pie.player_entity)
+            .is_ok();
         let mut player_pos = pie
             .session
             .world()
@@ -2317,14 +2972,30 @@ impl StudioState {
             .unwrap_or(Vec2::ZERO);
 
         let is_blocked = |candidate: Vec2| -> bool {
-            let center = candidate + Vec2::splat(ts * 0.5);
+            let center = if is_ldtk_actor {
+                candidate
+            } else {
+                candidate + Vec2::splat(ts * 0.5)
+            };
             if let Some(col) = collision_layer {
                 let tc = IVec2::new(
                     (center.x / ts).floor() as i32,
                     (center.y / ts).floor() as i32,
                 );
-                if col.get_tile(tc) != 0 {
-                    return true;
+                let cell_val = col.get_tile(tc);
+                if cell_val != 0 {
+                    if col.kind == SceneLayerKind::IntGrid {
+                        let is_walkable_grass =
+                            col.int_grid_legend.get(&cell_val).is_some_and(|lbl| {
+                                let lo = lbl.to_ascii_lowercase();
+                                lo.contains("grass") || lo.contains("floor")
+                            }) || (col.int_grid_legend.is_empty() && cell_val == 2);
+                        if !is_walkable_grass {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
                 }
             }
             solid_props
@@ -2348,9 +3019,43 @@ impl StudioState {
             }
         }
 
-        // Smooth camera follow during Play mode (projected into Ortho or Isometric view space)!
+        // Emit authoritative preview state over `LoopbackTransport` and drain on client half (`editor-sdk-v1` §3).
+        if let Ok(resp_bytes) = serde_json::to_vec(&PieServerPacket::PlayerState {
+            xy: [player_pos.x, player_pos.y],
+        }) {
+            let _ = pie.server_transport.send(resp_bytes);
+        }
+        for ev in pie.client_transport.poll_events() {
+            if matches!(ev, NetEvent::Binary(_)) {
+                pie.loopback_frames_exchanged = pie.loopback_frames_exchanged.saturating_add(1);
+            }
+        }
+
+        // Smooth camera follow during Play mode clamped to map bounds (`640 × 360` game frame)!
+        let player_foot = if is_ldtk_actor {
+            player_pos
+        } else {
+            player_pos + Vec2::new(ts * 0.5, ts)
+        };
+        let half_cam = Vec2::new(320.0, 180.0);
+        let clamped_x = if max_w.x - min_w.x <= half_cam.x * 2.0 {
+            (min_w.x + max_w.x) * 0.5
+        } else {
+            player_foot
+                .x
+                .clamp(min_w.x + half_cam.x, max_w.x - half_cam.x)
+        };
+        let clamped_y = if max_w.y - min_w.y <= half_cam.y * 2.0 {
+            (min_w.y + max_w.y) * 0.5
+        } else {
+            player_foot
+                .y
+                .clamp(min_w.y + half_cam.y, max_w.y - half_cam.y)
+        };
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
-        let target_view = self.camera.logical_to_view(player_pos, ts);
+        let target_view = self
+            .camera
+            .logical_to_view(Vec2::new(clamped_x, clamped_y), ts);
         self.camera.center_world = self.camera.center_world.lerp(target_view, follow_alpha);
 
         // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
@@ -2420,6 +3125,19 @@ impl StudioState {
         target_id: SceneEntityId,
     ) -> Option<(String, String)> {
         let pie = self.pie.as_mut()?;
+        if let Ok(req_bytes) = serde_json::to_vec(&PieClientPacket::Interact {
+            target: target_id.0,
+        }) {
+            let _ = pie.client_transport.send(req_bytes);
+        }
+        let mut target_u64 = target_id.0;
+        for ev in pie.server_transport.poll_events() {
+            if let NetEvent::Binary(bytes) = ev
+                && let Ok(PieClientPacket::Interact { target }) = serde_json::from_slice(&bytes)
+            {
+                target_u64 = target;
+            }
+        }
         let seq = pie.next_intent_seq;
         pie.next_intent_seq += 1;
         let tick = pie.script_tick;
@@ -2435,7 +3153,7 @@ impl StudioState {
             &[InteractionIntent {
                 session: "local".to_owned(),
                 sequence: seq,
-                target: target_id.0,
+                target: target_u64,
             }],
             pool_opt,
         );
@@ -2445,6 +3163,17 @@ impl StudioState {
             latest = Some((speaker, cue.text));
         }
         if let Some(ref pair) = latest {
+            if let Ok(resp_bytes) = serde_json::to_vec(&PieServerPacket::Dialogue {
+                speaker: pair.0.clone(),
+                text: pair.1.clone(),
+            }) {
+                let _ = pie.server_transport.send(resp_bytes);
+            }
+            for ev in pie.client_transport.poll_events() {
+                if matches!(ev, NetEvent::Binary(_)) {
+                    pie.loopback_frames_exchanged = pie.loopback_frames_exchanged.saturating_add(1);
+                }
+            }
             pie.scripted_dialogue = Some(pair.clone());
             pie.active_interaction = Some(pair.clone());
         }
@@ -2783,6 +3512,8 @@ end
     /// `self.simple_tab`, and keyboard focus intact (`T-28`).
     pub fn stop_play(&mut self) {
         if let Some(pie) = self.pie.take() {
+            pie.server_transport.close("stop_play");
+            pie.client_transport.close("stop_play");
             self.camera.center_world = pie.saved_camera_center;
             self.selected_entity = pie.saved_selection;
             self.active_tool = pie.saved_tool;
@@ -2814,6 +3545,12 @@ end
                 let default_path = "scenes/meadowbrook_sample.scene.json".to_owned();
                 self.open_modal(StudioModal::OpenScene {
                     input_path: default_path,
+                });
+            }
+            CommandAction::ImportLdtkModal => {
+                self.open_modal(StudioModal::ImportLdtk {
+                    input_path: "crates/engine/examples/overworld.ldtk".to_owned(),
+                    level_name: String::new(),
                 });
             }
             CommandAction::SaveScene => {
@@ -3447,26 +4184,55 @@ end
         self.scripts.surface = WorkspaceSurface::Map;
     }
 
-    /// Opens an existing project directory on disk (`scenes/*.scene.json` + `behaviors/*.pscript`).
+    /// Opens an existing project directory on disk (`Maps/*.scene.json` / `scenes/*.scene.json`,
+    /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        let manifest = std::fs::read_to_string(project_dir.join("patina.project.json"))
+            .ok()
+            .and_then(|txt| {
+                serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
+            });
+
         let default_scene = project_dir.join("scenes").join("meadowbrook.scene.json");
-        let scene_to_open = if default_scene.exists() {
+        let manifest_scene = manifest
+            .as_ref()
+            .and_then(|m| m.default_scene.as_ref())
+            .map(|rel| project_dir.join(rel))
+            .filter(|p| p.exists());
+
+        let scene_to_open = if let Some(ms) = manifest_scene {
+            ms
+        } else if default_scene.exists() {
             default_scene
         } else {
-            // Pick first `*.scene.json` under `scenes/` or `Maps/`
+            // Pick first `*.scene.json` under `Maps/` or `scenes/` (preserving exact on-disk casing!)
             let mut found = None;
-            for sub in ["scenes", "Maps"] {
-                if let Ok(rd) = std::fs::read_dir(project_dir.join(sub)) {
-                    for ent in rd.flatten() {
-                        if ent.path().to_string_lossy().ends_with(".scene.json") {
-                            found = Some(ent.path());
+            if let Ok(top) = std::fs::read_dir(project_dir) {
+                let mut subdirs: Vec<PathBuf> = top
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                                matches!(n.to_ascii_lowercase().as_str(), "maps" | "scenes")
+                            })
+                    })
+                    .collect();
+                subdirs.sort();
+                for sub in subdirs {
+                    if let Ok(rd) = std::fs::read_dir(&sub) {
+                        let mut scenes: Vec<PathBuf> = rd
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.to_string_lossy().ends_with(".scene.json"))
+                            .collect();
+                        scenes.sort();
+                        if let Some(first) = scenes.into_iter().next() {
+                            found = Some(first);
                             break;
                         }
                     }
-                }
-                if found.is_some() {
-                    break;
                 }
             }
             found.unwrap_or(default_scene)
@@ -3492,6 +4258,25 @@ end
         let loaded = SceneDocument::load_from_path(&scene_to_open)?;
         self.clear_project_documents();
         self.files.scan_project_directory(project_dir, &rel_scene);
+        if let Some(ref m) = manifest
+            && !m.name.is_empty()
+        {
+            self.files.project_name = m.name.clone();
+        }
+        let _ = self.scripts.load_project_manifest_from(project_dir);
+        self.load_project_prefabs_under(project_dir);
+
+        // Preload all discovered project `.pscript` files so clicking any file in `Files` opens its real source!
+        let discovered_scripts: Vec<String> = self
+            .files
+            .entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::Script && !e.is_missing)
+            .map(|e| e.rel_path.clone())
+            .collect();
+        self.scripts
+            .load_missing_drafts_from(project_dir, &discovered_scripts);
+
         self.install_loaded_scene(&scene_to_open, loaded);
 
         // Surface any `patina.behavior` assets referenced by `self.doc` that are missing on disk!
@@ -3511,7 +4296,509 @@ end
 
         self.files.rail_mode = LeftRailMode::Files;
         self.files.selected_row_key = Some(format!("file:{rel_scene}"));
+        self.record_recent_project(
+            self.files.project_name.clone(),
+            project_dir.display().to_string(),
+        );
         Ok(())
+    }
+
+    // ---------------- Undoable Project File Explorer Actions (`studio-project-files.md` §3) ----------------
+
+    /// Returns human-readable descriptions of entities in `self.doc` referencing `rel_path`.
+    pub fn dependents_of_project_file(&self, rel_path: &str) -> Vec<String> {
+        let norm = rel_path.replace('\\', "/");
+        let mut deps = Vec::new();
+        for (&eid, rec) in &self.doc.entities {
+            if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs)
+                && resolved
+                    .get("patina.behavior")
+                    .and_then(|v| v.get("asset"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.replace('\\', "/") == norm)
+            {
+                let label = resolved
+                    .get("engine.name")
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Entity");
+                deps.push(format!("{} (#{} in {})", label, eid.0, self.doc.name));
+            }
+        }
+        deps
+    }
+
+    /// Creates a new `.pscript` file inside the project (`behaviors/...`), writing to `project_root`
+    /// when open on disk and recording a reversible `FileUndoRecord::Created` action!
+    pub fn create_project_script(&mut self, rel_path: &str) -> Result<String, SceneSdkError> {
+        let mut norm = rel_path.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return Err(SceneSdkError::Io("File name cannot be empty.".to_owned()));
+        }
+        if !norm.ends_with(".pscript") {
+            norm.push_str(".pscript");
+        }
+        if !norm.contains('/') {
+            norm = format!("behaviors/{norm}");
+        }
+        if self.files.entries.contains_key(&norm) {
+            let msg = format!("A project file already exists at `{norm}`.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+
+        let src = BehaviorTemplateKind::TalkingCharacter.template_source();
+        #[cfg(target_arch = "wasm32")]
+        let wrote_disk = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let wrote_disk = if let Some(ref root) = self.files.project_root {
+            let full = root.join(&norm);
+            if full.exists() {
+                let msg = format!("File `{}` already exists on disk.", full.display());
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            }
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+            }
+            std::fs::write(&full, src).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+            true
+        } else {
+            false
+        };
+
+        let doc = ScriptDocument::new(
+            norm.clone(),
+            src,
+            !wrote_disk,
+            &self.scripts.behavior_registry,
+        );
+        self.scripts.documents.insert(norm.clone(), doc);
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&norm, false);
+        self.open_project_file(&norm);
+        self.files.selected_row_key = Some(format!("file:{norm}"));
+        self.files.file_undo_stack.push(FileUndoRecord::Created {
+            rel_path: norm.clone(),
+            wrote_disk,
+        });
+        self.last_error_banner = None;
+        self.log(LogLevel::Info, format!("Created script `{norm}`."));
+        Ok(norm)
+    }
+
+    /// Renames `old_rel` to `new_basename` within its parent directory, updating open tabs,
+    /// `patina.behavior` entity references, and disk files atomically!
+    pub fn rename_project_file(
+        &mut self,
+        old_rel: &str,
+        new_basename: &str,
+    ) -> Result<String, SceneSdkError> {
+        let old_norm = old_rel.trim().replace('\\', "/");
+        let mut base = new_basename.trim().replace(['\\', '/'], "");
+        if base.is_empty() {
+            return Err(SceneSdkError::Io("New name cannot be empty.".to_owned()));
+        }
+        if old_norm.ends_with(".pscript") && !base.ends_with(".pscript") {
+            base.push_str(".pscript");
+        } else if old_norm.ends_with(".scene.json") && !base.ends_with(".scene.json") {
+            base.push_str(".scene.json");
+        }
+        let new_rel = if let Some((dir, _)) = old_norm.rsplit_once('/') {
+            format!("{dir}/{base}")
+        } else {
+            base
+        };
+        self.rename_or_move_project_file(&old_norm, &new_rel)
+    }
+
+    /// Moves `old_rel` into `target_dir` (`"behaviors/north"`, `"Scripts/quests"`, etc.),
+    /// preserving its basename, updating references & tabs, and recording undo!
+    pub fn move_project_file(
+        &mut self,
+        old_rel: &str,
+        target_dir: &str,
+    ) -> Result<String, SceneSdkError> {
+        let old_norm = old_rel.trim().replace('\\', "/");
+        let dir = target_dir
+            .trim()
+            .trim_matches(['\\', '/'])
+            .replace('\\', "/");
+        if dir.is_empty() {
+            return Err(SceneSdkError::Io(
+                "Destination folder cannot be empty.".to_owned(),
+            ));
+        }
+        let base = old_norm.rsplit('/').next().unwrap_or(&old_norm);
+        let new_rel = format!("{dir}/{base}");
+        self.rename_or_move_project_file(&old_norm, &new_rel)
+    }
+
+    /// Preflights and executes a rename or move from `old_rel` -> `new_rel` with reference updates & undo.
+    pub fn rename_or_move_project_file(
+        &mut self,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<String, SceneSdkError> {
+        let old_norm = old_rel.trim().replace('\\', "/");
+        let new_norm = new_rel.trim().replace('\\', "/");
+        if old_norm == new_norm {
+            return Ok(new_norm);
+        }
+        let Some(old_entry) = self.files.entries.get(&old_norm).cloned() else {
+            let msg = format!("Project file `{old_norm}` not found.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        };
+        if old_entry.kind == ProjectItemKind::InstalledLibrary {
+            let msg = "Installed libraries are pinned and read-only.".to_owned();
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+        let case_only = old_norm.eq_ignore_ascii_case(&new_norm);
+        if !case_only && self.files.entries.contains_key(&new_norm) {
+            let msg = format!("Cannot move/rename to `{new_norm}`: destination already exists.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+
+        let moved_disk = self.apply_relocate_internal(&old_norm, &new_norm, &old_entry, None)?;
+        let updated_entities = moved_disk.1;
+        self.files
+            .file_undo_stack
+            .push(FileUndoRecord::RenamedOrMoved {
+                old_rel: old_norm.clone(),
+                new_rel: new_norm.clone(),
+                updated_entities,
+                moved_disk: moved_disk.0,
+            });
+        self.last_error_banner = None;
+        self.log(
+            LogLevel::Info,
+            format!("Moved/renamed `{old_norm}` -> `{new_norm}`."),
+        );
+        Ok(new_norm)
+    }
+
+    fn apply_relocate_internal(
+        &mut self,
+        old_norm: &str,
+        new_norm: &str,
+        old_entry: &crate::project_files::ProjectFileEntry,
+        restrict_entities: Option<&[u64]>,
+    ) -> Result<(bool, Vec<u64>), SceneSdkError> {
+        #[cfg(target_arch = "wasm32")]
+        let moved_disk = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let moved_disk = if let Some(ref root) = self.files.project_root {
+            let src = root.join(old_norm);
+            let dst = root.join(new_norm);
+            if !old_norm.eq_ignore_ascii_case(new_norm) && dst.exists() {
+                let msg = format!("Destination `{}` already exists on disk.", dst.display());
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            }
+            if src.exists() {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+                }
+                std::fs::rename(&src, &dst).map_err(|e| {
+                    let msg = format!(
+                        "Failed renaming `{}` -> `{}`: {e}",
+                        src.display(),
+                        dst.display()
+                    );
+                    self.last_error_banner = Some(msg.clone());
+                    SceneSdkError::Io(msg)
+                })?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Update explorer entry
+        self.files.entries.remove(old_norm);
+        if old_entry.kind == ProjectItemKind::Script {
+            self.files
+                .register_script_entry(new_norm, old_entry.is_missing);
+        } else if old_entry.kind == ProjectItemKind::MapScene {
+            self.files.register_map_entry(new_norm);
+        } else {
+            let base = new_norm.rsplit('/').next().unwrap_or(new_norm).to_owned();
+            let mut updated = old_entry.clone();
+            updated.rel_path = new_norm.to_owned();
+            updated.display_name = base;
+            self.files.entries.insert(new_norm.to_owned(), updated);
+        }
+
+        // Update script workspace document & active_script
+        if let Some(mut sdoc) = self.scripts.documents.remove(old_norm) {
+            sdoc.asset_path = new_norm.to_owned();
+            self.scripts.documents.insert(new_norm.to_owned(), sdoc);
+            if self.scripts.active_script.as_deref() == Some(old_norm) {
+                self.scripts.active_script = Some(new_norm.to_owned());
+            }
+            self.scripts.recompile_all_package();
+        }
+
+        // Update open tabs
+        for tab in &mut self.files.open_tabs {
+            match tab {
+                OpenTabKind::MapScene { rel_path }
+                | OpenTabKind::Script { rel_path }
+                | OpenTabKind::AssetPreview { rel_path, .. }
+                    if rel_path == old_norm =>
+                {
+                    *rel_path = new_norm.to_owned();
+                }
+                _ => {}
+            }
+        }
+        if self.files.selected_row_key.as_deref() == Some(&format!("file:{old_norm}")) {
+            self.files.selected_row_key = Some(format!("file:{new_norm}"));
+        }
+
+        // Update active map path or parked map if a scene was renamed
+        #[cfg(not(target_arch = "wasm32"))]
+        if old_entry.kind == ProjectItemKind::MapScene {
+            if self.current_map_path() == old_norm {
+                if let Some(ref root) = self.files.project_root {
+                    self.scene_path = root.join(new_norm);
+                } else {
+                    self.scene_path = PathBuf::from(new_norm);
+                }
+            } else if let Some(mut parked) = self.parked_maps.remove(old_norm) {
+                if let Some(ref root) = self.files.project_root {
+                    parked.scene_path = root.join(new_norm);
+                } else {
+                    parked.scene_path = PathBuf::from(new_norm);
+                }
+                self.parked_maps.insert(new_norm.to_owned(), parked);
+            }
+        }
+
+        // Update dependent `patina.behavior.asset` references in `self.doc` (and persist clean map on disk if project_root is set)
+        let mut updated_entities = Vec::new();
+        for (&eid, rec) in &mut self.doc.entities {
+            if let Some(allowed) = restrict_entities
+                && !allowed.contains(&eid.0)
+            {
+                continue;
+            }
+            let matches_old = rec
+                .components
+                .get("patina.behavior")
+                .and_then(|v| v.get("asset"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.replace('\\', "/") == old_norm);
+            if matches_old
+                && let Some(Value::Object(beh_obj)) = rec.components.get_mut("patina.behavior")
+            {
+                beh_obj.insert("asset".to_owned(), Value::String(new_norm.to_owned()));
+                updated_entities.push(eid.0);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !updated_entities.is_empty()
+            && self.files.project_root.is_some()
+            && !self.undo.is_dirty()
+            && self.scene_path.exists()
+        {
+            let _ = self.doc.save_to_path(&self.scene_path);
+        }
+        self.refresh_validation();
+        Ok((moved_disk, updated_entities))
+    }
+
+    /// Moves `rel_path` to recoverable Trash (`studio-project-files.md` §3), preserving undo state!
+    pub fn trash_project_file(&mut self, rel_path: &str) -> Result<(), SceneSdkError> {
+        let norm = rel_path.trim().replace('\\', "/");
+        let Some(entry) = self.files.entries.get(&norm).cloned() else {
+            let msg = format!("Project file `{norm}` not found.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        };
+        if entry.kind == ProjectItemKind::InstalledLibrary {
+            let msg = "Installed libraries are pinned and read-only.".to_owned();
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+        if entry.kind == ProjectItemKind::MapScene && norm == self.current_map_path() {
+            let msg = "Cannot delete the currently active map scene.".to_owned();
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        let disk_bytes: Option<Vec<u8>> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let disk_bytes = if let Some(ref root) = self.files.project_root {
+            let full = root.join(&norm);
+            if full.exists() {
+                let bytes = std::fs::read(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+                std::fs::remove_file(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+                Some(bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let script_source = self.scripts.documents.remove(&norm).map(|d| d.source);
+        if self.scripts.active_script.as_deref() == Some(&norm) {
+            self.scripts.active_script = self.scripts.documents.keys().next().cloned();
+            self.scripts.surface = WorkspaceSurface::Map;
+        }
+        self.scripts.recompile_all_package();
+
+        if let Some(tab_idx) = self
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == norm)
+            && self.files.open_tabs.len() > 1
+        {
+            self.remove_tab_unchecked(tab_idx);
+        }
+
+        let kept_as_missing = !self.dependents_of_project_file(&norm).is_empty();
+        if kept_as_missing {
+            if let Some(ent) = self.files.entries.get_mut(&norm) {
+                ent.is_missing = true;
+            }
+        } else {
+            self.files.entries.remove(&norm);
+        }
+        if self.files.selected_row_key.as_deref() == Some(&format!("file:{norm}"))
+            && !kept_as_missing
+        {
+            self.files.selected_row_key = self
+                .files
+                .entries
+                .keys()
+                .next()
+                .map(|k| format!("file:{k}"));
+        }
+
+        self.files.file_undo_stack.push(FileUndoRecord::Trashed {
+            entry,
+            script_source,
+            disk_bytes,
+            kept_as_missing,
+        });
+        self.last_error_banner = None;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!("Moved `{norm}` to recoverable Trash (use Undo File Action to restore)."),
+        );
+        Ok(())
+    }
+
+    /// Undoes the most recent File Explorer operation (`Created`, `RenamedOrMoved`, or `Trashed`).
+    pub fn undo_file_operation(&mut self) -> Result<Option<String>, SceneSdkError> {
+        let Some(record) = self.files.file_undo_stack.pop() else {
+            return Ok(None);
+        };
+        match record {
+            FileUndoRecord::Created {
+                rel_path,
+                wrote_disk,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if wrote_disk && let Some(ref root) = self.files.project_root {
+                    let full = root.join(&rel_path);
+                    if full.exists() {
+                        let _ = std::fs::remove_file(&full);
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = wrote_disk;
+
+                self.scripts.documents.remove(&rel_path);
+                if self.scripts.active_script.as_deref() == Some(&rel_path) {
+                    self.scripts.active_script = self.scripts.documents.keys().next().cloned();
+                    self.scripts.surface = WorkspaceSurface::Map;
+                }
+                self.scripts.recompile_all_package();
+                if let Some(tab_idx) = self
+                    .files
+                    .open_tabs
+                    .iter()
+                    .position(|t| t.canonical_path() == rel_path)
+                    && self.files.open_tabs.len() > 1
+                {
+                    self.remove_tab_unchecked(tab_idx);
+                }
+                self.files.entries.remove(&rel_path);
+                let summary = format!("Undo create `{rel_path}`");
+                self.log(LogLevel::Info, &summary);
+                Ok(Some(summary))
+            }
+            FileUndoRecord::RenamedOrMoved {
+                old_rel,
+                new_rel,
+                updated_entities,
+                moved_disk: _,
+            } => {
+                let Some(cur_entry) = self.files.entries.get(&new_rel).cloned() else {
+                    return Err(SceneSdkError::Io(format!(
+                        "Cannot undo rename: `{new_rel}` is no longer in project."
+                    )));
+                };
+                self.apply_relocate_internal(
+                    &new_rel,
+                    &old_rel,
+                    &cur_entry,
+                    Some(&updated_entities),
+                )?;
+                let summary = format!("Undo move/rename `{new_rel}` -> `{old_rel}`");
+                self.log(LogLevel::Info, &summary);
+                Ok(Some(summary))
+            }
+            FileUndoRecord::Trashed {
+                mut entry,
+                script_source,
+                disk_bytes,
+                kept_as_missing: _,
+            } => {
+                entry.is_missing = false;
+                let rel = entry.rel_path.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(root), Some(bytes)) = (&self.files.project_root, &disk_bytes) {
+                    let full = root.join(&rel);
+                    if let Some(parent) = full.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+                    }
+                    std::fs::write(&full, bytes).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = disk_bytes;
+
+                if let Some(src) = script_source {
+                    let doc = ScriptDocument::new(
+                        rel.clone(),
+                        src,
+                        false,
+                        &self.scripts.behavior_registry,
+                    );
+                    self.scripts.documents.insert(rel.clone(), doc);
+                    self.scripts.recompile_all_package();
+                }
+                self.files.entries.insert(rel.clone(), entry);
+                self.files.selected_row_key = Some(format!("file:{rel}"));
+                self.refresh_validation();
+                let summary = format!("Restored `{rel}` from Trash");
+                self.log(LogLevel::Info, &summary);
+                Ok(Some(summary))
+            }
+        }
     }
 
     /// Configures the `Files` + side-by-side `Map + Script` showcase (`--files-demo` / `--files-split-demo`).

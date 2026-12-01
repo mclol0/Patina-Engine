@@ -147,6 +147,66 @@ impl OpenTabKind {
     }
 }
 
+/// Pending inline/modal file operation inside the `Files` explorer (`Rename`, `Move`, `Trash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingFileDialog {
+    /// Rename `old_rel` to `new_name` within its current parent directory.
+    Rename {
+        /// Canonical project-relative source path.
+        old_rel: String,
+        /// Editable basename.
+        new_name: String,
+    },
+    /// Move `old_rel` into `target_dir` (`"behaviors/north"`, `"scenes/ caves"`, etc.).
+    Move {
+        /// Canonical project-relative source path.
+        old_rel: String,
+        /// Editable destination directory.
+        target_dir: String,
+    },
+    /// Confirm moving `rel_path` to recoverable project Trash (showing dependent entities).
+    ConfirmTrash {
+        /// Canonical project-relative path.
+        rel_path: String,
+        /// Human-readable dependent entity descriptions.
+        dependents: Vec<String>,
+    },
+}
+
+/// Reversible file-explorer operation record (`Undo` restores disk file, tree entry, tab, and references).
+#[derive(Debug, Clone)]
+pub enum FileUndoRecord {
+    /// Undo creating a new `.pscript` file.
+    Created {
+        /// Canonical project-relative path created.
+        rel_path: String,
+        /// Whether a file was written under `project_root`.
+        wrote_disk: bool,
+    },
+    /// Undo renaming or moving `old_rel` -> `new_rel`.
+    RenamedOrMoved {
+        /// Previous canonical project-relative path.
+        old_rel: String,
+        /// New canonical project-relative path.
+        new_rel: String,
+        /// `SceneEntityId`s whose `patina.behavior.asset` was updated from `old_rel` to `new_rel`.
+        updated_entities: Vec<u64>,
+        /// Whether a file was moved on disk under `project_root`.
+        moved_disk: bool,
+    },
+    /// Undo moving a file to Trash.
+    Trashed {
+        /// Previous `ProjectFileEntry`.
+        entry: ProjectFileEntry,
+        /// Optional in-memory `.pscript` source before trashing.
+        script_source: Option<String>,
+        /// Optional raw bytes read from disk before removal.
+        disk_bytes: Option<Vec<u8>>,
+        /// Whether `entry` remained as `is_missing = true` because entities still referenced it.
+        kept_as_missing: bool,
+    },
+}
+
 /// State of the Studio `Files` tree, filter, keyboard cursor, persistent document tabs, and side-by-side split.
 #[derive(Debug, Clone)]
 pub struct ProjectExplorerState {
@@ -181,6 +241,10 @@ pub struct ProjectExplorerState {
     pub split_script_beside_map: bool,
     /// Pending dirty-tab close prompt (`Some(tab_index)` offers Save / Discard / Cancel).
     pub pending_close_dirty_tab: Option<usize>,
+    /// Pending `Rename`, `Move`, or `Move to Trash` dialog in the `Files` panel.
+    pub pending_file_dialog: Option<PendingFileDialog>,
+    /// Recoverable undo stack for File Explorer operations (`create`, `rename`, `move`, `trash`).
+    pub file_undo_stack: Vec<FileUndoRecord>,
     /// Status banner shown when opening a missing asset or read-only library.
     pub inspector_banner: Option<String>,
 }
@@ -228,9 +292,9 @@ impl ProjectExplorerState {
                 is_missing: false,
             },
             ProjectFileEntry {
-                rel_path: "sprites/rowan_guide.png".to_owned(),
+                rel_path: "sprites/nana_wren.png".to_owned(),
                 parent_folder: "Sprites".to_owned(),
-                display_name: "rowan_guide.png".to_owned(),
+                display_name: "nana_wren.png".to_owned(),
                 kind: ProjectItemKind::Sprite,
                 placeable_prefab: Some("npc.ranger".to_owned()),
                 library_version: None,
@@ -333,6 +397,8 @@ impl ProjectExplorerState {
             active_tab: 0,
             split_script_beside_map: false,
             pending_close_dirty_tab: None,
+            pending_file_dialog: None,
+            file_undo_stack: Vec::new(),
             inspector_banner: None,
         }
     }
@@ -370,10 +436,19 @@ impl ProjectExplorerState {
             .rsplit_once('/')
             .map(|(dir, _)| dir)
             .unwrap_or("Scripts");
-        let folder = if parent_dir == "behaviors" || parent_dir == "Scripts" {
+        let folder = if matches!(
+            parent_dir,
+            "behaviors" | "Behaviors" | "Scripts" | "scripts"
+        ) {
             "Scripts".to_owned()
         } else {
-            let custom = format!("Scripts/{parent_dir}");
+            let trimmed = parent_dir
+                .strip_prefix("behaviors/")
+                .or_else(|| parent_dir.strip_prefix("Behaviors/"))
+                .or_else(|| parent_dir.strip_prefix("Scripts/"))
+                .or_else(|| parent_dir.strip_prefix("scripts/"))
+                .unwrap_or(parent_dir);
+            let custom = format!("Scripts/{trimmed}");
             if !self.folders.contains(&custom) {
                 self.folders.push(custom.clone());
                 self.expanded_folders.insert(custom.clone());
@@ -391,6 +466,28 @@ impl ProjectExplorerState {
                 placeable_prefab: None,
                 library_version: None,
                 is_missing,
+            },
+        );
+    }
+
+    /// Ensures a `*.prefab.json` asset is registered under `Prefabs`.
+    pub fn register_prefab_entry(&mut self, rel_path: &str, prefab_id: Option<String>) {
+        let normalized = rel_path.replace('\\', "/");
+        let basename = normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_owned();
+        self.entries.insert(
+            normalized.clone(),
+            ProjectFileEntry {
+                rel_path: normalized,
+                parent_folder: "Prefabs".to_owned(),
+                display_name: basename,
+                kind: ProjectItemKind::Prefab,
+                placeable_prefab: prefab_id,
+                library_version: None,
+                is_missing: false,
             },
         );
     }
@@ -615,9 +712,23 @@ impl ProjectExplorerState {
         {
             self.project_name = name.to_owned();
         }
-        // Reset Map/Script entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
-        self.entries
-            .retain(|_, e| !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script));
+        let is_external_custom_project =
+            !root.join("scenes").join("meadowbrook.scene.json").exists()
+                && (root.join("Prefabs").is_dir() || root.join("assets").is_dir());
+        if is_external_custom_project {
+            // External project has its own real assets/prefabs: clear sample virtual Sprites/Sounds/Prefabs!
+            self.entries.retain(|_, e| {
+                matches!(
+                    e.kind,
+                    ProjectItemKind::EditableLibrary | ProjectItemKind::InstalledLibrary
+                )
+            });
+        } else {
+            // Reset Map/Script entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
+            self.entries.retain(|_, e| {
+                !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script)
+            });
+        }
 
         self.open_tabs.clear();
         self.pending_close_dirty_tab = None;
@@ -626,9 +737,32 @@ impl ProjectExplorerState {
         });
         self.register_map_entry(active_scene_rel);
 
-        for sub in ["scenes", "Maps", "behaviors", "Scripts"] {
-            let sub_dir = root.join(sub);
-            if sub_dir.is_dir() {
+        // Read actual on-disk top-level directory names so exact casing (`Maps`, `Behaviors`,
+        // `Prefabs`, `scenes`, `behaviors`, `scripts`, `assets`) is preserved on case-insensitive Windows!
+        if let Ok(top_entries) = std::fs::read_dir(root) {
+            let mut dirs: Vec<PathBuf> = top_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                            matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "maps"
+                                    | "scenes"
+                                    | "behaviors"
+                                    | "scripts"
+                                    | "prefabs"
+                                    | "assets"
+                                    | "sprites"
+                                    | "sounds"
+                                    | "audio"
+                            )
+                        })
+                })
+                .collect();
+            dirs.sort();
+            for sub_dir in dirs {
                 self.scan_subdir_recursive(root, &sub_dir);
             }
         }
@@ -643,13 +777,77 @@ impl ProjectExplorerState {
         paths.sort();
         for path in paths {
             if path.is_dir() {
-                self.scan_subdir_recursive(root, &path);
+                let skip_raw = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    let nl = n.to_ascii_lowercase();
+                    nl.starts_with('.')
+                        || matches!(
+                            nl.as_str(),
+                            "art"
+                                | "art-tests"
+                                | "source"
+                                | "mannequin"
+                                | "masks"
+                                | "candidates"
+                                | "rejected"
+                                | "hd"
+                        )
+                });
+                if !skip_raw {
+                    self.scan_subdir_recursive(root, &path);
+                }
             } else if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.ends_with(".scene.json") {
+                let rel_lower = rel_str.to_ascii_lowercase();
+                if rel_lower.ends_with(".scene.json") {
                     self.register_map_entry(&rel_str);
-                } else if rel_str.ends_with(".pscript") {
+                } else if rel_lower.ends_with(".pscript") {
                     self.register_script_entry(&rel_str, false);
+                } else if rel_lower.ends_with(".prefab.json") {
+                    let prefab_name = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                        .and_then(|v| {
+                            v.get("prefab_id")
+                                .or_else(|| v.get("name"))
+                                .and_then(|s| s.as_str())
+                                .map(str::to_owned)
+                        });
+                    self.register_prefab_entry(&rel_str, prefab_name);
+                } else if rel_lower.ends_with(".png")
+                    && (rel_lower.starts_with("sprites/") || rel_lower.contains("/sprites/"))
+                {
+                    let basename = rel_str.rsplit('/').next().unwrap_or(&rel_str).to_owned();
+                    self.entries.insert(
+                        rel_str.clone(),
+                        ProjectFileEntry {
+                            rel_path: rel_str,
+                            parent_folder: "Sprites".to_owned(),
+                            display_name: basename,
+                            kind: ProjectItemKind::Sprite,
+                            placeable_prefab: None,
+                            library_version: None,
+                            is_missing: false,
+                        },
+                    );
+                } else if (rel_lower.ends_with(".ogg") || rel_lower.ends_with(".wav"))
+                    && (rel_lower.starts_with("sounds/")
+                        || rel_lower.starts_with("audio/")
+                        || rel_lower.contains("/sounds/")
+                        || rel_lower.contains("/audio/"))
+                {
+                    let basename = rel_str.rsplit('/').next().unwrap_or(&rel_str).to_owned();
+                    self.entries.insert(
+                        rel_str.clone(),
+                        ProjectFileEntry {
+                            rel_path: rel_str,
+                            parent_folder: "Sounds".to_owned(),
+                            display_name: basename,
+                            kind: ProjectItemKind::Sound,
+                            placeable_prefab: None,
+                            library_version: None,
+                            is_missing: false,
+                        },
+                    );
                 }
             }
         }

@@ -279,6 +279,28 @@ pub struct ManualEntry {
     pub provider: String,
 }
 
+/// Data-driven `patina.project.json` manifest allowing any game repository to declare its
+/// display name, default starting scene, and custom `.pscript` triggers, actions, and queries
+/// so both game binaries (`engine::script`) and `Patina Studio` share the exact same vocabulary!
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptProjectManifest {
+    /// Human-readable project display name (`"Meadowbrook"`, `"River Valley"`, etc.).
+    #[serde(default)]
+    pub name: String,
+    /// Optional default scene path relative to the project root (`"Maps/meadowbrook.scene.json"`).
+    #[serde(default)]
+    pub default_scene: Option<String>,
+    /// Custom project-specific event triggers (`on <alias_or_id>(...)`).
+    #[serde(default)]
+    pub triggers: Vec<TriggerDescriptor>,
+    /// Custom project-specific domain actions (`do <id>(...)`).
+    #[serde(default)]
+    pub actions: Vec<ActionDescriptor>,
+    /// Custom project-specific read-only queries (`<id>(...)`).
+    #[serde(default)]
+    pub queries: Vec<QueryDescriptor>,
+}
+
 /// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
 #[derive(Debug, Clone, Default)]
 pub struct BehaviorRegistry {
@@ -298,6 +320,7 @@ impl BehaviorRegistry {
 
     /// Creates a registry populated with Patina's game-agnostic core primitives:
     /// - Trigger `patina.interact(player: Entity)` (alias `interact`)
+    /// - Trigger `patina.enter_zone(player: Entity)` (alias `enter_zone`)
     /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`).
     pub fn with_patina_defaults() -> Self {
         let mut reg = Self::new();
@@ -312,6 +335,23 @@ impl BehaviorRegistry {
             }],
             label: "When someone interacts".to_owned(),
             help: "Runs on the authority tick when a player interacts with this object.".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+
+        reg.register_trigger(TriggerDescriptor {
+            id: "patina.enter_zone".to_owned(),
+            alias: Some("enter_zone".to_owned()),
+            params: vec![ParamSpec {
+                name: "player".to_owned(),
+                ty: ScriptType::Entity,
+                default_value: None,
+                help: "The player entity who stepped into this region or portal.".to_owned(),
+            }],
+            label: "When someone enters this zone".to_owned(),
+            help:
+                "Runs on the authority tick when a player steps onto this area trigger or portal."
+                    .to_owned(),
             provider: "patina.core 0.1".to_owned(),
             registered_by: "engine_script::with_patina_defaults".to_owned(),
         });
@@ -340,6 +380,30 @@ impl BehaviorRegistry {
             registered_by: "engine_script::with_patina_defaults".to_owned(),
         });
         reg
+    }
+
+    /// Registers every custom trigger, action, and query from a `ScriptProjectManifest` (`patina.project.json`).
+    pub fn apply_project_manifest(&mut self, manifest: &ScriptProjectManifest) {
+        for t in &manifest.triggers {
+            self.register_trigger(t.clone());
+        }
+        for a in &manifest.actions {
+            self.register_action(a.clone());
+        }
+        for q in &manifest.queries {
+            self.register_query(q.clone());
+        }
+    }
+
+    /// Parses a `patina.project.json` string and returns `(BehaviorRegistry, ScriptProjectManifest)`
+    /// seeded with `with_patina_defaults()` plus the manifest's vocabulary.
+    pub fn from_project_manifest_json(
+        manifest_json: &str,
+    ) -> Result<(Self, ScriptProjectManifest), serde_json::Error> {
+        let manifest: ScriptProjectManifest = serde_json::from_str(manifest_json)?;
+        let mut reg = Self::with_patina_defaults();
+        reg.apply_project_manifest(&manifest);
+        Ok((reg, manifest))
     }
 
     /// Registers a trigger descriptor before `freeze()`. Duplicate IDs record a diagnostic naming both sites.

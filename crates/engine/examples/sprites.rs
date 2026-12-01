@@ -369,7 +369,106 @@ fn animate(world: &mut World, res: &mut Resources) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_capture_path() -> Option<String> {
+    let mut capture = std::env::var("SPRITES_CAPTURE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--capture"
+            && let Some(p) = args.next()
+        {
+            capture = Some(p);
+        }
+    }
+    capture
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
+    let row = (size.x * 3).div_ceil(4) * 4;
+    let data = row * size.y;
+    let mut out = Vec::with_capacity(54 + data as usize);
+    out.extend_from_slice(b"BM");
+    for v in [54 + data, 0, 54, 40] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(size.x as i32).to_le_bytes());
+    out.extend_from_slice(&(size.y as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    for v in [0u32, data, 2835, 2835, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for y in (0..size.y).rev() {
+        let start = out.len();
+        for x in 0..size.x {
+            let i = ((y * size.x + x) * 4) as usize;
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i]]);
+        }
+        out.resize(start + row as usize, 0);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_system(
+    path: String,
+    at_frame: u64,
+) -> impl FnMut(&Resources, &Resources, &mut Resources) {
+    use engine::render::{ExternalTarget, Renderer, read_texture_rgba8, wgpu};
+    let mut frame = 0u64;
+    move |render_world, res, render_res| {
+        frame += 1;
+        if frame != at_frame {
+            return;
+        }
+        let Some(renderer) = render_res.get_mut::<Renderer>() else {
+            return;
+        };
+        let size = res
+            .get::<WindowResource>()
+            .map_or(UVec2::new(1280, 720), |w| w.physical_size);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = renderer
+            .gpu()
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("sprites_capture"),
+                size: wgpu::Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let target = ExternalTarget {
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            size,
+            format,
+        };
+        renderer.render_to_external(render_world, res, &target);
+        match read_texture_rgba8(renderer.gpu(), &texture) {
+            Ok(rgba) => match std::fs::write(&path, bmp(size, &rgba)) {
+                Ok(()) => log::info!("sprites: saved {path}"),
+                Err(e) => log::error!("sprites: cannot write {path}: {e}"),
+            },
+            Err(e) => log::error!("sprites: readback failed: {e}"),
+        }
+        std::process::exit(0);
+    }
+}
+
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let capture_path = parse_capture_path();
+
     let mut app = App::new(AppConfig {
         title: "Engine M1 — Sprites".to_owned(),
         viewport: ViewportConfig {
@@ -411,6 +510,11 @@ fn main() {
             );
         }
     });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = capture_path {
+        app.add_render_system(capture_system(path, 30));
+    }
 
     #[cfg(feature = "debug")]
     app.add_plugin(DebugPlugin);

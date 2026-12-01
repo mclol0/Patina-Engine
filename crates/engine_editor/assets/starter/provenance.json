@@ -1,0 +1,168 @@
+{
+  "provider": "PixelLab",
+  "policy": "Zero procedural sample art; zero retired red-cap or red-panda sprites; 100% PixelLab-provenanced starter assets.",
+  "starter_tiles_and_props": {
+    "creek_shore.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-tileset",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "creek32_tile_03.png",
+      "source_sha256": "4a8ef7fb971b7f538ba3b5a9adabd28c91fd3e4a62c55345e6e72ed4fabe6af9",
+      "sha256": "4a8ef7fb971b7f538ba3b5a9adabd28c91fd3e4a62c55345e6e72ed4fabe6af9",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "creek_water.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-tileset",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "creek32_tile_06.png",
+      "source_sha256": "e1a2c3c3f324eb1a5ed238db230e1c366a1ac117acb31561f6e76d395eb094d5",
+      "sha256": "e1a2c3c3f324eb1a5ed238db230e1c366a1ac117acb31561f6e76d395eb094d5",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "wildflowers.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "wildpink_a.png",
+      "source_sha256": "4aff72bfd93052a295042df33561f0bad2213ec35b39322b14b7a93d5cf9d66e",
+      "sha256": "4aff72bfd93052a295042df33561f0bad2213ec35b39322b14b7a93d5cf9d66e",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "signpost.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "signpost.png",
+      "source_sha256": "91d2b5a00f02b19924cba5258d585d2f619480ffd7a2a5eb8a80f7070953f567",
+      "sha256": "91d2b5a00f02b19924cba5258d585d2f619480ffd7a2a5eb8a80f7070953f567",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "boulder.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "pebbles_a.png",
+      "source_sha256": "0c1b7f2f8464f05b5b61c8393d461ca91aa5f23a8860b44f81f187fa7b0a18a1",
+      "sha256": "0c1b7f2f8464f05b5b61c8393d461ca91aa5f23a8860b44f81f187fa7b0a18a1",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "waystone.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "standstone_a.png",
+      "source_sha256": "be2d95b0540d2ebc5b9f95dfd7aab29d71f3d8662eaa408fc322b4bd212fc308",
+      "sha256": "be2d95b0540d2ebc5b9f95dfd7aab29d71f3d8662eaa408fc322b4bd212fc308",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "milepost.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "mailbox.png",
+      "source_sha256": "afc5d33a2127b8068ebcf64b37f06c8546d4feb444e264cdb22574b02fbb5611",
+      "sha256": "afc5d33a2127b8068ebcf64b37f06c8546d4feb444e264cdb22574b02fbb5611",
+      "size": [
+        32,
+        32
+      ]
+    },
+    "timber_planks.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-1-direction-object",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "source_file": "bridge128.png",
+      "crop_rect_xyxy": [
+        48,
+        48,
+        80,
+        80
+      ],
+      "source_sha256": "9d5e132e261ff66c671fb17571130a230bf53d214894a0e8ed854b58cd5f799b",
+      "sha256": "e962df3a2cebd7243f0d74492434a1a4a905c2b8056b065a76d88a7034da0df8",
+      "size": [
+        32,
+        32
+      ]
+    }
+  },
+  "shared_studio_sprites": {
+    "player64_south.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-character-with-4-directions",
+      "generation_log": "2026-11-30-b2w2/generation_log.json",
+      "raw_source_sha256": "c7e84cb6bbf75c40e9881b0bc38dd4500731f63e2e6068e1cf99d3eb74d51362",
+      "cropped_asset_sha256": "97a9cfe66550911abf96ec8a815cb998d7805b8c3710d2eda4d9a1b70210f53f",
+      "size": [
+        31,
+        66
+      ]
+    },
+    "nana_wren.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-character-with-4-directions",
+      "generation_log": "2026-11-30-flavour/generation_log.json",
+      "raw_source_sha256": "ef7745f96377db9ab1d7f2935de8dc11f79ac30f3987a59d091a7494849429b4",
+      "cropped_asset_sha256": "2f438764c1570fc097fcb07ce7fa11eacb094c1b7d98af0b8af0e73b277e0b0a",
+      "size": [
+        27,
+        72
+      ]
+    },
+    "tree64x96.png": {
+      "provider": "PixelLab",
+      "endpoint": "/map-objects",
+      "generation_log": "2026-11-30-b2w2/generation_log.json",
+      "raw_source_sha256": "1e41c65a61226615d888c9c2f1a5f807c7de1bdb6b05a893e93930b00e4d574b",
+      "cropped_asset_sha256": "6ef738a310570e9ed47fe2c62ec15d1d8b9cd564fd02cbd5bfb6423b997c76b2",
+      "size": [
+        54,
+        76
+      ]
+    },
+    "cottage128.png": {
+      "provider": "PixelLab",
+      "endpoint": "/map-objects",
+      "generation_log": "2026-11-30-b2w2/generation_log.json",
+      "raw_source_sha256": "bbf4823c883de8355378fa39d66acdeda7b20a848eeaf61d6675f566f2765070",
+      "cropped_asset_sha256": "7cc7d33e58152be499c815bb74e700a25e7491981c40461fc38da33b677349c8",
+      "size": [
+        97,
+        91
+      ]
+    }
+  },
+  "wang_tilesets": {
+    "tile_path_00..15.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-tileset",
+      "generation_log": "2026-11-30-b2w2/generation_log.json",
+      "lower_base_tile_id": "6d00d648-5929-4f12-a60d-e158b97662a8"
+    },
+    "tile_tall_00..15.png": {
+      "provider": "PixelLab",
+      "endpoint": "/create-tileset",
+      "generation_log": "2026-11-30-b2w2/generation_log.json",
+      "terrain_id": "6d00d648-5929-4f12-a60d-e158b97662a8"
+    }
+  }
+}

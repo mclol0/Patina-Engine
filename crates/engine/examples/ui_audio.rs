@@ -18,7 +18,9 @@
 //! Runs natively and on `wasm32-unknown-unknown`.
 
 use engine::assets::{AssetServer, AudioAsset, AudioFormat, AudioLoopMeta, Handle, ImageAsset};
-use engine::audio::{Audio, AudioPlugin, Fade, SfxParams, StingerParams, encode_wav};
+use engine::audio::{
+    Audio, AudioPlugin, AudioSettings, Fade, SfxParams, StingerParams, encode_wav,
+};
 use engine::glam::UVec2;
 use engine::input::{InputPlugin, InputState, KeyCode};
 use engine::prelude::*;
@@ -1066,7 +1068,38 @@ fn bmp(size: UVec2, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_example_flags() -> (bool, Option<String>) {
+    let mut muted = ["KEEPKIN_MUTE", "PATINA_MUTE"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")));
+    let mut capture = std::env::var("UI_AUDIO_CAPTURE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mute" | "--silent" => muted = true,
+            "--capture" => {
+                if let Some(p) = args.next() {
+                    capture = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if capture.is_some() {
+        muted = true;
+    }
+    (muted, capture)
+}
+
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (muted, capture_path) = parse_example_flags();
+    #[cfg(target_arch = "wasm32")]
+    let muted = false;
+
     let mut app = App::new(AppConfig {
         title: "Patina T-9 — UI, text and audio".to_owned(),
         viewport: ViewportConfig {
@@ -1090,7 +1123,12 @@ fn main() {
         .add_plugin(RenderPlugin::default())
         .add_plugin(TextPlugin)
         .add_plugin(UiPlugin)
-        .add_plugin(AudioPlugin::default());
+        .add_plugin(AudioPlugin {
+            settings: AudioSettings {
+                enabled: !muted,
+                ..AudioSettings::default()
+            },
+        });
 
     app.add_system(Stage::Startup, setup);
     app.add_system(Stage::Update, demo_system());
@@ -1119,7 +1157,7 @@ fn main() {
     });
 
     #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(path) = std::env::var("UI_AUDIO_CAPTURE") {
+    if let Some(path) = capture_path {
         app.add_render_system(capture_system(path, 90));
     }
 

@@ -98,6 +98,38 @@ impl PrefabRegistry {
     }
 }
 
+/// Semantic encoding of a [`TileLayerDoc`]'s cell values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneLayerKind {
+    /// Visual tile layer (`1`-based atlas tile IDs `t + 1`; `0` = unpainted/empty).
+    #[default]
+    Tiles,
+    /// Integer logic grid (`0` = floor/empty; `>= 1` = raw IntGrid value such as Solid/TallGrass/Water).
+    IntGrid,
+    /// Rule-generated visual auto-layer (`1`-based atlas tile IDs `t + 1`; `0` = unpainted/empty).
+    AutoLayer,
+}
+
+impl SceneLayerKind {
+    /// Returns `true` when `self == Self::Tiles` (used to omit default kind in `*.scene.json`).
+    pub const fn is_tiles(&self) -> bool {
+        matches!(self, Self::Tiles)
+    }
+}
+
+const fn default_layer_visible() -> bool {
+    true
+}
+
+const fn is_layer_visible(visible: &bool) -> bool {
+    *visible
+}
+
+const fn is_zero_offset(px_offset: &[i32; 2]) -> bool {
+    px_offset[0] == 0 && px_offset[1] == 0
+}
+
 /// Sparse chunked tile layer inside a `SceneDocument` (`Ground`, `Decor`, `Collision`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TileLayerDoc {
@@ -105,6 +137,30 @@ pub struct TileLayerDoc {
     pub name: String,
     /// 2.5D elevation tier (`0.0` default).
     pub elevation: f32,
+    /// Semantic layer kind (`Tiles` default, `IntGrid`, or `AutoLayer`).
+    #[serde(default, skip_serializing_if = "SceneLayerKind::is_tiles")]
+    pub kind: SceneLayerKind,
+    /// Optional signed world-tile origin `[ox, oy]` when authored/imported from a bounded level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_tile: Option<[i32; 2]>,
+    /// Optional explicit `[width, height]` in cells so trailing `0` floor rows/columns stay intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_cells: Option<[u32; 2]>,
+    /// Optional sub-tile pixel offset remainder `[dx, dy]` (`[0, 0]` default).
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub px_offset: [i32; 2],
+    /// Optional relative path to the tileset PNG (`"../tiles/terrain.png"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tileset_rel_path: Option<String>,
+    /// Optional IntGrid value legend (`value -> identifier`, e.g. `1 -> "Solid"`, `2 -> "TallGrass"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub int_grid_legend: BTreeMap<i32, String>,
+    /// Editor/default visibility flag (`true` default).
+    #[serde(
+        default = "default_layer_visible",
+        skip_serializing_if = "is_layer_visible"
+    )]
+    pub visible: bool,
     /// Sparse `16×16` chunks keyed as `"cx,cy"` for clean JSON map serialization (`0` = empty).
     pub chunks: BTreeMap<String, Vec<i32>>,
 }
@@ -115,8 +171,69 @@ impl TileLayerDoc {
         Self {
             name: name.into(),
             elevation,
+            kind: SceneLayerKind::Tiles,
+            origin_tile: None,
+            size_cells: None,
+            px_offset: [0, 0],
+            tileset_rel_path: None,
+            int_grid_legend: BTreeMap::new(),
+            visible: true,
             chunks: BTreeMap::new(),
         }
+    }
+
+    /// Creates an empty `IntGrid` logic layer (`0` = floor/unpainted, `>= 1` = IntGrid terrain code).
+    pub fn new_int_grid(name: impl Into<String>, elevation: f32) -> Self {
+        let mut layer = Self::new(name, elevation);
+        layer.kind = SceneLayerKind::IntGrid;
+        layer
+    }
+
+    /// Reads the `0`-based atlas tile index on visual (`Tiles` / `AutoLayer`) layers where non-empty cells store `t + 1`.
+    pub fn get_atlas_tile(&self, coord: IVec2) -> Option<u32> {
+        let raw = self.get_tile(coord);
+        (raw > 0).then_some((raw - 1) as u32)
+    }
+
+    /// Computes the inclusive `(min_tile, max_tile)` bounding box across all non-zero painted cells.
+    pub fn painted_tile_bounds(&self) -> Option<(IVec2, IVec2)> {
+        let mut bounds: Option<(IVec2, IVec2)> = None;
+        for (key, cells) in &self.chunks {
+            let Some((cx_s, cy_s)) = key.split_once(',') else {
+                continue;
+            };
+            let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
+                continue;
+            };
+            let base = IVec2::new(cx * TILE_CHUNK_SIDE, cy * TILE_CHUNK_SIDE);
+            for (idx, &val) in cells.iter().enumerate() {
+                if val == 0 {
+                    continue;
+                }
+                let lx = (idx as i32) % TILE_CHUNK_SIDE;
+                let ly = (idx as i32) / TILE_CHUNK_SIDE;
+                let pt = base + IVec2::new(lx, ly);
+                bounds = Some(match bounds {
+                    Some((lo, hi)) => (lo.min(pt), hi.max(pt)),
+                    None => (pt, pt),
+                });
+            }
+        }
+        bounds
+    }
+
+    /// Extracts a dense row-major `width × height` cell slice starting at signed `origin_tile` (`0` for unpainted cells).
+    pub fn extract_dense_grid(&self, origin_tile: IVec2, width: u32, height: u32) -> Vec<i32> {
+        let cap = (width as usize).saturating_mul(height as usize);
+        let mut out = Vec::with_capacity(cap);
+        for dy in 0..height {
+            let y = origin_tile.y.saturating_add(dy as i32);
+            for dx in 0..width {
+                let x = origin_tile.x.saturating_add(dx as i32);
+                out.push(self.get_tile(IVec2::new(x, y)));
+            }
+        }
+        out
     }
 
     /// Reads the tile ID at `coord` (`0` = empty/unpainted).
@@ -235,6 +352,15 @@ pub struct SceneDocument {
     pub tile_size: u32,
     /// Next monotonic `SceneEntityId` allocator so deleted IDs are never silently reused.
     pub next_entity_id: u64,
+    /// Optional signed world-pixel top-left origin `[world_x, world_y]` when imported/bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_px: Option<[i32; 2]>,
+    /// Optional explicit pixel dimensions `[px_wid, px_hei]` when imported/bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_px: Option<[u32; 2]>,
+    /// Optional scene/level custom properties (`"title"`, `"subtitle"`, `"zone"`, `"ldtk_level_iid"`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Value>,
     /// Ordered tile layers (`Ground`, `Decor`, `Collision`).
     pub tile_layers: Vec<TileLayerDoc>,
     /// Placed scene entities in deterministic `SceneEntityId` order.
@@ -249,6 +375,9 @@ impl SceneDocument {
             name: name.into(),
             tile_size: tile_size.max(1),
             next_entity_id: 1,
+            origin_px: None,
+            size_px: None,
+            properties: BTreeMap::new(),
             tile_layers: vec![
                 TileLayerDoc::new("Ground", 0.0),
                 TileLayerDoc::new("Decor", 0.0),
@@ -256,6 +385,36 @@ impl SceneDocument {
             ],
             entities: BTreeMap::new(),
         }
+    }
+
+    /// Extracts `(origin_tile, width, height, row_major_cells)` from `layer_name`, using explicit
+    /// `origin_tile` + `size_cells` bounds when present (or `origin_px` / `size_px`, or painted bounds).
+    pub fn extract_layer_grid(&self, layer_name: &str) -> Option<(IVec2, u32, u32, Vec<i32>)> {
+        let layer = self.layer(layer_name)?;
+        let ts = self.tile_size.max(1) as i32;
+        let (origin, width, height) = match (layer.origin_tile, layer.size_cells) {
+            (Some([ox, oy]), Some([w, h])) if w > 0 && h > 0 => (IVec2::new(ox, oy), w, h),
+            _ => match (self.origin_px, self.size_px) {
+                (Some([px, py]), Some([pw, ph])) if pw > 0 && ph > 0 => (
+                    IVec2::new(px.div_euclid(ts), py.div_euclid(ts)),
+                    pw.div_ceil(self.tile_size.max(1)),
+                    ph.div_ceil(self.tile_size.max(1)),
+                ),
+                _ => {
+                    let (lo, hi) = layer.painted_tile_bounds().or_else(|| {
+                        self.tile_layers
+                            .iter()
+                            .filter_map(TileLayerDoc::painted_tile_bounds)
+                            .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+                    })?;
+                    let w = u32::try_from(i64::from(hi.x) - i64::from(lo.x) + 1).ok()?;
+                    let h = u32::try_from(i64::from(hi.y) - i64::from(lo.y) + 1).ok()?;
+                    (lo, w, h)
+                }
+            },
+        };
+        let cells = layer.extract_dense_grid(origin, width, height);
+        Some((origin, width, height, cells))
     }
 
     /// Allocates a fresh unique `SceneEntityId`.

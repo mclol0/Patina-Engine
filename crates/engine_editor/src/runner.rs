@@ -25,6 +25,8 @@ use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRen
 pub struct StudioLaunchOptions {
     /// Optional `*.scene.json` file to open on startup.
     pub initial_scene: Option<PathBuf>,
+    /// Optional `*.ldtk` file to import on startup (`--import-ldtk <file.ldtk>`).
+    pub initial_ldtk: Option<PathBuf>,
     /// Optional project root directory to bootstrap/open on startup (`--project <dir>`).
     pub initial_project: Option<PathBuf>,
     /// Show the Welcome / Start Screen modal on startup.
@@ -57,8 +59,12 @@ pub struct StudioLaunchOptions {
     pub run_keyboard_acceptance: bool,
     /// Run live cold-start `Files` tree keyboard navigation + `.pscript` edit + Map tab switch + save & reopen (`--files-keyboard-accept`).
     pub run_files_keyboard_acceptance: bool,
+    /// Launch directly into Play-In-Editor (`--play`) after loading the requested scene/project.
+    pub start_in_play_mode: bool,
     /// Optional PNG path to capture the rendered native desktop window frame into.
     pub screenshot_path: Option<PathBuf>,
+    /// Optional PNG path to capture a pure `640 × 360` `1×` game-frame viewport image into (`--screenshot-game-frame`).
+    pub screenshot_game_frame_path: Option<PathBuf>,
     /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
     pub keep_open_after_screenshot: bool,
     /// Optional logical window dimensions `(width, height)` (defaults to `1440×900`).
@@ -69,14 +75,20 @@ pub struct StudioLaunchOptions {
 pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     let mut studio = StudioState::new_with_sample();
     if let Some(ref proj_dir) = options.initial_project {
-        studio
-            .bootstrap_and_open_sample_project(proj_dir)
-            .map_err(|e| {
-                format!(
-                    "Failed to open requested project {}: {e}",
-                    proj_dir.display()
-                )
-            })?;
+        let has_existing_project = proj_dir.join("patina.project.json").exists()
+            || proj_dir.join("Maps").is_dir()
+            || proj_dir.join("scenes").is_dir();
+        let res = if has_existing_project {
+            studio.open_project_directory(proj_dir)
+        } else {
+            studio.bootstrap_and_open_sample_project(proj_dir)
+        };
+        res.map_err(|e| {
+            format!(
+                "Failed to open requested project {}: {e}",
+                proj_dir.display()
+            )
+        })?;
     }
     if let Some(ref path) = options.initial_scene
         && let Err(error) = studio.open_scene_from(path)
@@ -87,6 +99,17 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         return Err(format!(
             "Failed to open requested scene {}: {error}",
             path.display()
+        ));
+    }
+    if let Some(ref ldtk_path) = options.initial_ldtk
+        && let Err(error) = studio.import_ldtk_from(ldtk_path, None)
+        && (options.run_keyboard_acceptance
+            || options.run_files_keyboard_acceptance
+            || options.screenshot_path.is_some())
+    {
+        return Err(format!(
+            "Failed to import requested LDtk file {}: {error}",
+            ldtk_path.display()
         ));
     }
     if options.apply_demo_e1 {
@@ -122,6 +145,10 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     }
     if options.show_start_screen {
         studio.open_modal(StudioModal::StartScreen);
+    } else if options.start_in_play_mode {
+        studio
+            .start_play()
+            .map_err(|e| format!("Failed to start Play-In-Editor: {e}"))?;
     }
 
     let keyboard_baseline = if options.run_keyboard_acceptance {
@@ -519,12 +546,15 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                 } else {
                     6
                 };
-                let should_capture = !self.screenshot_saved
+                let should_capture_window = !self.screenshot_saved
                     && self.rendered_frames >= capture_frame
                     && self.options.screenshot_path.is_some();
+                let should_capture_game_frame = !self.screenshot_saved
+                    && self.rendered_frames >= capture_frame
+                    && self.options.screenshot_game_frame_path.is_some();
 
                 let mut capture_tex: Option<wgpu::Texture> = None;
-                if should_capture {
+                if should_capture_window {
                     let cap = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("patina_studio_screenshot_target"),
                         size: wgpu::Extent3d {
@@ -577,25 +607,53 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                     gpu.egui_renderer.free_texture(&id);
                 }
 
-                if let (Some(cap), Some(out_path)) =
-                    (capture_tex, self.options.screenshot_path.as_deref())
-                {
-                    if let Err(err) = save_wgpu_texture_png(
-                        &gpu.device,
-                        &gpu.queue,
-                        &cap,
-                        gpu.surface_config.width,
-                        gpu.surface_config.height,
-                        gpu.surface_config.format,
-                        out_path,
-                    ) {
-                        self.exit_error = Some(format!("Screenshot capture failed: {err}"));
-                        event_loop.exit();
-                        return;
-                    } else {
+                if should_capture_window || should_capture_game_frame {
+                    if let (Some(cap), Some(out_path)) =
+                        (capture_tex, self.options.screenshot_path.as_deref())
+                    {
+                        if let Err(err) = save_wgpu_texture_png(
+                            &gpu.device,
+                            &gpu.queue,
+                            &cap,
+                            gpu.surface_config.width,
+                            gpu.surface_config.height,
+                            gpu.surface_config.format,
+                            out_path,
+                        ) {
+                            self.exit_error = Some(format!("Screenshot capture failed: {err}"));
+                            event_loop.exit();
+                            return;
+                        }
                         log::info!(
                             "Saved Patina Studio window screenshot to {}",
                             out_path.display()
+                        );
+                    }
+                    if let Some(gf_path) = self.options.screenshot_game_frame_path.as_deref() {
+                        let gf_tex = gpu.viewport_renderer.render_game_frame_to_texture(
+                            &gpu.device,
+                            &gpu.queue,
+                            &self.studio,
+                            640,
+                            360,
+                        );
+                        if let Err(err) = save_wgpu_texture_png(
+                            &gpu.device,
+                            &gpu.queue,
+                            &gf_tex,
+                            640,
+                            360,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            gf_path,
+                        ) {
+                            self.exit_error =
+                                Some(format!("Game-frame screenshot capture failed: {err}"));
+                            event_loop.exit();
+                            return;
+                        }
+                        log::info!(
+                            "Saved Patina Studio 640x360 game-frame parity PNG to {}",
+                            gf_path.display()
                         );
                     }
                     self.screenshot_saved = true;
@@ -1031,7 +1089,7 @@ fn save_wgpu_texture_png(
     for row in 0..height as usize {
         let start = row * padded_row as usize;
         let row_bytes = &mapped[start..start + unpadded_row as usize];
-        for px in row_bytes.chunks_exact(4) {
+        for px in row_bytes.as_chunks::<4>().0 {
             if is_bgra {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
             } else {

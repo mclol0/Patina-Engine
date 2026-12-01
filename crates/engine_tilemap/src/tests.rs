@@ -464,3 +464,82 @@ fn plugin_builds_from_a_source_and_extracts_after_the_renderer() {
         18
     );
 }
+
+#[test]
+fn ldtk_project_and_scene_document_import_preserve_exact_parity() {
+    use engine_scene::{
+        ComponentRegistry, PrefabRegistry, SceneDocument, SceneLayerKind, validate_scene,
+    };
+    use glam::IVec2;
+    use serde_json::json;
+
+    let proj = project();
+    let lvl = proj.level("Level_0").unwrap();
+    let doc = SceneDocument::from_ldtk_json(FIXTURE, Some("Level_0")).unwrap();
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::new();
+
+    assert!(validate_scene(&doc, &registry, &prefabs, &[]).is_empty());
+    assert_eq!(doc.tile_size, 8);
+    assert_eq!(
+        doc.origin_px,
+        Some([lvl.world_position.x, lvl.world_position.y])
+    );
+    assert_eq!(doc.size_px, Some([lvl.size.x, lvl.size.y]));
+    assert_eq!(doc.properties.get("music"), Some(&json!("calm")));
+
+    // 1. IntGrid Collision parity across signed world coordinates (-2..=1, -1..=1).
+    let (origin, w, h, cells) = doc.extract_layer_grid("Collision").unwrap();
+    assert_eq!(origin, IVec2::new(-2, -1));
+    assert_eq!((w, h), (4, 3));
+    let ldtk_col = lvl.layer("Collision").unwrap();
+    assert_eq!(cells, ldtk_col.int_grid);
+    for ly in 0..h as i32 {
+        for lx in 0..w as i32 {
+            let world_cell = origin + IVec2::new(lx, ly);
+            let world_px = ldtk_col.tile_to_world(IVec2::new(lx, ly)) + Vec2::splat(1.0);
+            assert_eq!(
+                doc.layer("Collision").unwrap().get_tile(world_cell),
+                ldtk_col.int_grid_at_world(world_px).unwrap()
+            );
+        }
+    }
+
+    // 2. Sub-tile layer offset preserved on `Tufts` (px_total_offset = (4, 4) -> rem_euclid(8) = [4, 4]).
+    let tufts = doc.layer("Tufts").unwrap();
+    assert_eq!(tufts.kind, SceneLayerKind::Tiles);
+    assert_eq!(tufts.px_offset, [4, 4]);
+
+    // 3. Entity transforms, signed grid cells, and all 10 typed FieldInstances match `LdtkProject`.
+    let ldtk_entities: Vec<_> = proj.entities().map(|(_, e)| e).collect();
+    assert_eq!(doc.entities.len(), ldtk_entities.len());
+    for (rec, ldtk_ent) in doc.entities.values().zip(ldtk_entities.iter()) {
+        assert_eq!(
+            rec.components["engine.transform"]["xy"],
+            json!([ldtk_ent.world.x, ldtk_ent.world.y])
+        );
+        assert_eq!(
+            rec.components["engine.ldtk_entity"]["iid"],
+            json!(ldtk_ent.iid)
+        );
+        assert_eq!(
+            rec.components["engine.ldtk_entity"]["identifier"],
+            json!(ldtk_ent.identifier)
+        );
+    }
+    let hero_fields =
+        &doc.entities.values().next().unwrap().components["engine.ldtk_entity"]["fields"];
+    assert_eq!(hero_fields["name"], json!("hero"));
+    assert_eq!(hero_fields["hp"], json!(3));
+    assert_eq!(hero_fields["speed"], json!(1.5));
+    assert_eq!(hero_fields["brave"], json!(true));
+    assert_eq!(hero_fields["path"], json!([[0, 0], [3, 0], [3, 2]]));
+    assert_eq!(hero_fields["kind"], json!("Fast"));
+    assert_eq!(hero_fields["tint"], json!("#FF0000"));
+    assert_eq!(
+        hero_fields["friend"]["entity_iid"],
+        json!("e2000000-0000-0000-0000-000000000000")
+    );
+    assert_eq!(hero_fields["icon"]["w"], json!(8));
+    assert_eq!(hero_fields["nickname"], serde_json::Value::Null);
+}

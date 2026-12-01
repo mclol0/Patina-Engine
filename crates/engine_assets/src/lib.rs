@@ -208,7 +208,7 @@ impl ImageAsset {
             png::ColorType::Rgba => slice.to_vec(),
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in slice.chunks_exact(3) {
+                for px in slice.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
@@ -222,7 +222,7 @@ impl ImageAsset {
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in slice.chunks_exact(2) {
+                for px in slice.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
@@ -272,7 +272,9 @@ impl IndexedImageAsset {
             match info.palette.as_deref() {
                 Some(plte) => {
                     let trns = info.trns.as_deref().unwrap_or(&[]);
-                    plte.chunks_exact(3)
+                    plte.as_chunks::<3>()
+                        .0
+                        .iter()
                         .enumerate()
                         .map(|(idx, rgb)| {
                             let a = trns.get(idx).copied().unwrap_or(255);

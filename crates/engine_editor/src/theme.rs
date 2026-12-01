@@ -307,14 +307,21 @@ pub fn apply_studio_theme(ctx: &egui::Context, theme: StudioTheme) {
     });
 }
 
-/// Draws the `2 px` offset focus ring (`3 px` expansion) around custom widgets when keyboard-focused.
+/// Draws the `2 px` offset focus ring (`3 px` expansion + `bg_app` contrast gap) around controls when keyboard-focused.
 pub fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response, theme: StudioTheme) {
-    if response.has_focus() {
-        let rect = response.rect.expand(2.5);
+    let focused = response.has_focus() || ui.ctx().memory(|m| m.focused() == Some(response.id));
+    if focused {
+        let p = palette_for(theme);
         ui.painter().rect_stroke(
-            rect,
+            response.rect.expand(1.5),
             CornerRadius::same(8),
-            Stroke::new(2.0, palette_for(theme).focus),
+            Stroke::new(2.0, p.bg_app),
+            egui::StrokeKind::Outside,
+        );
+        ui.painter().rect_stroke(
+            response.rect.expand(3.5),
+            CornerRadius::same(9),
+            Stroke::new(2.0, p.focus),
             egui::StrokeKind::Outside,
         );
     }
@@ -488,12 +495,12 @@ pub fn load_icon_atlas_image() -> ColorImage {
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(bytes),
         png::ColorType::GrayscaleAlpha => {
-            for px in bytes.chunks_exact(2) {
+            for px in bytes.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
         png::ColorType::Rgb => {
-            for px in bytes.chunks_exact(3) {
+            for px in bytes.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }

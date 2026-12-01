@@ -16,6 +16,11 @@ fn main() -> std::process::ExitCode {
                     opts.initial_scene = Some(std::path::PathBuf::from(p));
                 }
             }
+            "--import-ldtk" => {
+                if let Some(p) = args.next() {
+                    opts.initial_ldtk = Some(std::path::PathBuf::from(p));
+                }
+            }
             "--project" => {
                 if let Some(p) = args.next() {
                     opts.initial_project = Some(std::path::PathBuf::from(p));
@@ -59,9 +64,15 @@ fn main() -> std::process::ExitCode {
             "--files-split-demo" => opts.start_files_split_demo = true,
             "--keyboard-accept" => opts.run_keyboard_acceptance = true,
             "--files-keyboard-accept" => opts.run_files_keyboard_acceptance = true,
+            "--play" => opts.start_in_play_mode = true,
             "--screenshot" => {
                 if let Some(p) = args.next() {
                     opts.screenshot_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            "--screenshot-game-frame" => {
+                if let Some(p) = args.next() {
+                    opts.screenshot_game_frame_path = Some(std::path::PathBuf::from(p));
                 }
             }
             "--keep-open" => opts.keep_open_after_screenshot = true,
