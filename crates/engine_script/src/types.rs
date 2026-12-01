@@ -356,6 +356,35 @@ impl BehaviorRegistry {
             registered_by: "engine_script::with_patina_defaults".to_owned(),
         });
 
+        reg.register_trigger(TriggerDescriptor {
+            id: "patina.ui_action".to_owned(),
+            alias: Some("ui_action".to_owned()),
+            params: vec![
+                ParamSpec {
+                    name: "player".to_owned(),
+                    ty: ScriptType::Entity,
+                    default_value: None,
+                    help: "The player entity who invoked the panel action.".to_owned(),
+                },
+                ParamSpec {
+                    name: "verb".to_owned(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: "Action verb (e.g. act, dismiss, close, search, trail, resume).".to_owned(),
+                },
+                ParamSpec {
+                    name: "arg".to_owned(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: "Optional action payload (item ID, search query, or dismiss reason).".to_owned(),
+                },
+            ],
+            label: "When panel action runs".to_owned(),
+            help: "Runs on the authority tick when a player triggers a named UI action on this object.".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+
         reg.register_action(ActionDescriptor {
             id: "patina.show_dialogue".to_owned(),
             params: vec![

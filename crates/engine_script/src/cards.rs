@@ -410,12 +410,13 @@ end
 "#;
 
 /// Reusable "While You Were Away" Reconnect Digest recipe (`T-103` creator template:
-/// fixed 5-section order, byte-for-byte §5 copy, §6 creator knobs, strict ASCII <= 85 chars).
+/// fixed 5-section order, same-board queue lifecycle, byte-for-byte section 5 copy,
+/// section 6 creator knobs, strict ASCII <= 85 chars).
 pub const RECONNECT_DIGEST_TEMPLATE: &str = r#"# Fill-in template (Reconnect Digest - edit section 6 knobs in Inspector):
 # - Fixed order: 1. Needs You, 2. Mentions, 3. Progress, 4. World, 5. Resume.
-# - Needs You: designated responder only, oldest first; survives open and restart;
-#   clears 1 item only on act or dismiss with reason; broadcasts excluded.
-# - Search & trail: exact-ID only; trail view never moves the digest cursor.
+# - Single-board queue: item_101_open and item_102_open persist across open,
+#   close, and checkpoint restart; act and dismiss with reason clear 1 item.
+# - Search & trail: exact-ID only; trail view never moves digest_cursor.
 # - Guardrails: 0 persistent flags, 0 rewards, 0 unlocks; World capped at 5.
 object ReconnectDigest
   param project_name: Text = "Meadowbrook"
@@ -427,31 +428,29 @@ object ReconnectDigest
   param world_source_5: Text = "Square notice board updated."
   param resume_target: Text = "Village Square Bench"
   param accent_color_token: Text = "copper"
-  param mode: Int = 1
-  param designated_items: Int = 2
-  param designated_responder: Bool = false
-  param has_dismiss_reason: Bool = true
-  param search_id: Int = 101
-  param world_extra_overflow: Int = 2
-  state needs_cleared: Int = 0
+  state item_101_open: Bool = true
+  state item_102_open: Bool = true
+  state panel_open: Bool = false
   state digest_cursor: Int = 3
-  state sync_ready: Bool = false
+  state sync_ready: Bool = true
   state resumed_once: Bool = false
 
   on interact(player)
-    if mode == 1
+    set panel_open = true
+    if not sync_ready
+      set sync_ready = true
+      say "Still catching up - showing what we have." to player
+    else
       say "While You Were Away" to player
       say world_greeting to player
       say "1. Needs You" to player
-      if designated_items - needs_cleared < 1
+      if not item_101_open and not item_102_open
         say "Nothing needs you right now." to player
       else
-        if needs_cleared == 0
+        if item_101_open
           say "Needs You #101: Oldest request waiting." to player
-          if designated_items - needs_cleared > 1
-            say "Needs You #102: Second request waiting." to player
-          end
-        else
+        end
+        if item_102_open
           say "Needs You #102: Second request waiting." to player
         end
       end
@@ -467,69 +466,84 @@ object ReconnectDigest
       say world_source_1 to player
       say "5. Resume" to player
       say "Back to where I left off" to player
+    end
+  end
+
+  on ui_action(player, verb, arg)
+    if verb == "close"
+      set panel_open = false
+      say "Digest closed." to player
     else
-      if mode == 2
-        if designated_items - needs_cleared > 0
-          set needs_cleared = needs_cleared + 1
-          say "Acted on 1 Needs You item." to player
+      if verb == "act"
+        if arg == "101" and item_101_open
+          set item_101_open = false
+          say "Acted on Needs You #101." to player
         else
-          say "Nothing needs you right now." to player
+          if arg == "102" and item_102_open
+            set item_102_open = false
+            say "Acted on Needs You #102." to player
+          else
+            if arg == "" and item_101_open
+              set item_101_open = false
+              say "Acted on Needs You #101." to player
+            else
+              if arg == "" and item_102_open
+                set item_102_open = false
+                say "Acted on Needs You #102." to player
+              else
+                say "Nothing needs you right now." to player
+              end
+            end
+          end
         end
       else
-        if mode == 3
-          if not has_dismiss_reason
+        if verb == "dismiss"
+          if arg == ""
             say "Dismiss this? A reason helps the team." to player
           else
-            if designated_items - needs_cleared > 0
-              set needs_cleared = needs_cleared + 1
-              say "Dismissed 1 item with reason." to player
+            if item_101_open
+              set item_101_open = false
+              say "Dismissed Needs You #101 with reason." to player
             else
-              say "Nothing needs you right now." to player
+              if item_102_open
+                set item_102_open = false
+                say "Dismissed Needs You #102 with reason." to player
+              else
+                say "Nothing needs you right now." to player
+              end
             end
           end
         else
-          if mode == 4
-            if designated_responder
-              say "Designated item queued in Needs You." to player
-            else
-              say "Plain broadcast routed to World only." to player
-            end
+          if verb == "broadcast"
+            say "Plain broadcast routed to World only." to player
           else
-            if mode == 5
-              if search_id == 101
+            if verb == "search"
+              if arg == "101"
                 say "Match #101: Oldest request waiting." to player
               else
-                if search_id == 102
+                if arg == "102"
                   say "Match #102: Second request waiting." to player
                 else
                   say "No match for that ID. Check and retry." to player
                 end
               end
             else
-              if mode == 6
+              if verb == "trail"
                 say "Trail #101-1: Timber order posted." to player
                 say "Trail #101-2: Direct reply on thread #101." to player
               else
-                if mode == 7
-                  if not resumed_once
-                    set resumed_once = true
-                    say "Back to where I left off" to player
-                    say resume_target to player
-                  else
-                    say "Already at last safe moment." to player
-                  end
+                if verb == "partial_sync"
+                  set sync_ready = false
+                  say "Still catching up - showing what we have." to player
                 else
-                  if not sync_ready
-                    set sync_ready = true
-                    say "Still catching up - showing what we have." to player
-                  else
-                    say "While You Were Away" to player
-                    say "1. Needs You" to player
-                    say "2. Mentions" to player
-                    say "3. Progress" to player
-                    say "4. World" to player
-                    say "5. Resume" to player
-                    say "Back to where I left off" to player
+                  if verb == "resume"
+                    if not resumed_once
+                      set resumed_once = true
+                      say "Back to where I left off" to player
+                      say resume_target to player
+                    else
+                      say "Already at last safe moment." to player
+                    end
                   end
                 end
               end
@@ -636,6 +650,8 @@ pub fn build_cards_from_ast(file: &ScriptFile, source: &str) -> Vec<EventCardGro
         if let MemberDecl::Handler(h) = member {
             let title = if h.trigger == "interact" || h.trigger == "patina.interact" {
                 "When someone interacts".to_owned()
+            } else if h.trigger == "ui_action" || h.trigger == "patina.ui_action" {
+                "When panel action runs".to_owned()
             } else {
                 format!("When `{}` fires", h.trigger)
             };

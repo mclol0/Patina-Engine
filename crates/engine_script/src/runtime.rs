@@ -56,6 +56,21 @@ pub struct InteractionIntent {
     pub target: u64,
 }
 
+/// Validated player UI panel action intent targeting an in-world behavior instance (`patina.ui_action`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActionIntent {
+    /// Logical client session name (`"local"`, etc.).
+    pub session: String,
+    /// Monotonic client intent sequence number (duplicates `<= accepted` are ignored).
+    pub sequence: u64,
+    /// Stable target instance entity ID.
+    pub target: u64,
+    /// Action verb (`"act"`, `"dismiss"`, `"close"`, `"search"`, `"trail"`, `"resume"`, etc.).
+    pub verb: String,
+    /// Optional action argument (item ID, search query, or dismiss reason).
+    pub arg: String,
+}
+
 /// Recipient-scoped dialogue cue committed by `say <text> to <player>` / `patina.show_dialogue`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogueCue {
@@ -599,6 +614,18 @@ impl ScriptRuntime {
         intents: &[InteractionIntent],
         pool: Option<&JobPool>,
     ) -> TickOutcome {
+        self.step_tick_with_ui_actions(tick, intents, &[], pool)
+    }
+
+    /// Executes one authoritative fixed simulation `tick` with both `patina.interact` intents
+    /// and `patina.ui_action` panel action intents targeting existing instances.
+    pub fn step_tick_with_ui_actions(
+        &mut self,
+        tick: u64,
+        intents: &[InteractionIntent],
+        ui_actions: &[UiActionIntent],
+        pool: Option<&JobPool>,
+    ) -> TickOutcome {
         let mut outcome = TickOutcome {
             tick,
             ..TickOutcome::default()
@@ -643,6 +670,30 @@ impl ScriptRuntime {
                 work_queue.push(RuntimeWorkItem::Interact {
                     target: intent.target,
                     player: player_id,
+                });
+            }
+        }
+
+        for act in ui_actions {
+            let Some(&player_id) = self.session_players.get(&act.session) else {
+                continue;
+            };
+            let last_seq = self
+                .accepted_session_seq
+                .get(&act.session)
+                .copied()
+                .unwrap_or(0);
+            if act.sequence <= last_seq {
+                continue;
+            }
+            self.accepted_session_seq
+                .insert(act.session.clone(), act.sequence);
+            if self.instances.contains_key(&act.target) {
+                work_queue.push(RuntimeWorkItem::UiAction {
+                    target: act.target,
+                    player: player_id,
+                    verb: act.verb.clone(),
+                    arg: act.arg.clone(),
                 });
             }
         }
@@ -977,14 +1028,23 @@ trait WorkItemView {
 #[derive(Clone)]
 enum RuntimeWorkItem {
     Timer(PendingTimer),
-    Interact { target: u64, player: u64 },
+    Interact {
+        target: u64,
+        player: u64,
+    },
+    UiAction {
+        target: u64,
+        player: u64,
+        verb: String,
+        arg: String,
+    },
 }
 
 impl WorkItemView for RuntimeWorkItem {
     fn target_id(&self) -> u64 {
         match self {
             Self::Timer(t) => t.target,
-            Self::Interact { target, .. } => *target,
+            Self::Interact { target, .. } | Self::UiAction { target, .. } => *target,
         }
     }
 
@@ -992,6 +1052,7 @@ impl WorkItemView for RuntimeWorkItem {
         match self {
             Self::Timer(t) => &t.trigger_id,
             Self::Interact { .. } => "patina.interact",
+            Self::UiAction { .. } => "patina.ui_action",
         }
     }
 
@@ -1004,6 +1065,19 @@ impl WorkItemView for RuntimeWorkItem {
             Self::Interact { player, .. } => {
                 if let Some((pname, _)) = expected.first() {
                     out.insert(pname.clone(), ScriptValue::Entity(*player));
+                }
+            }
+            Self::UiAction {
+                player, verb, arg, ..
+            } => {
+                if let Some((p0, _)) = expected.first() {
+                    out.insert(p0.clone(), ScriptValue::Entity(*player));
+                }
+                if let Some((p1, _)) = expected.get(1) {
+                    out.insert(p1.clone(), ScriptValue::Text(verb.clone()));
+                }
+                if let Some((p2, _)) = expected.get(2) {
+                    out.insert(p2.clone(), ScriptValue::Text(arg.clone()));
                 }
             }
             Self::Timer(t) => {

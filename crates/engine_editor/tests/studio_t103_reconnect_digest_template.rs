@@ -1,15 +1,13 @@
 //! End-to-end acceptance suite for `T-103` Patina Studio Reconnect Digest creator template
-//! proving all 10 `T-101` §8 acceptance checks, §5 byte-for-byte copy, §6 creator knobs,
-//! `0` `SourceBacked` (`Raw`) card fallbacks, playable `"Reconnect Digest"` starter scene,
-//! and `"Recipe: Reconnect Digest"` offline `F1` manual entry.
-
-use std::collections::BTreeMap;
+//! proving all 10 `T-101` §8 acceptance checks + `@codex` `#846` same-board playable queue
+//! lifecycle and partially-drained `RuntimeCheckpoint` save/restart on the normal
+//! `"Reconnect Digest"` starter scene (`Digest Board`).
 
 use engine_editor::{BehaviorTemplateKind, PendingDestructiveAction, StudioModal, StudioState};
 use engine_scene::validate_scene;
 use engine_script::{
-    BehaviorRegistry, InteractionIntent, RECONNECT_DIGEST_TEMPLATE, ScriptCard, ScriptCardKind,
-    ScriptRuntime, ScriptValue, build_cards_from_ast, compile_pscript, parse_pscript,
+    BehaviorRegistry, RECONNECT_DIGEST_TEMPLATE, ScriptCard, ScriptCardKind, build_cards_from_ast,
+    compile_pscript, parse_pscript,
 };
 use glam::IVec2;
 
@@ -41,6 +39,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+fn only_texts(cues: &[(String, String)]) -> Vec<&str> {
+    cues.iter().map(|(_, t)| t.as_str()).collect()
 }
 
 #[test]
@@ -102,7 +104,11 @@ fn t103_check_9_exact_section_5_copy_section_6_knobs_strict_ascii_85_and_game_ag
     assert!(parse_diags.is_empty(), "parse diagnostics: {parse_diags:?}");
     let ast = ast_opt.expect("AST present");
     let groups = build_cards_from_ast(&ast, RECONNECT_DIGEST_TEMPLATE);
-    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups.len(),
+        2,
+        "must project both `on interact` and `on ui_action` into Cards view"
+    );
 
     let mut say_lines = Vec::new();
     for g in &groups {
@@ -132,7 +138,7 @@ fn t103_check_9_exact_section_5_copy_section_6_knobs_strict_ascii_85_and_game_ag
     );
     let art = compiled.artifact.expect("compiled ReconnectDigest");
 
-    // §6 Creator knobs exposed as Inspector-editable params
+    // §6 Creator knobs exposed as Inspector-editable params (and 0 synthetic mode-selector params!)
     for knob in [
         "project_name",
         "world_greeting",
@@ -149,401 +155,210 @@ fn t103_check_9_exact_section_5_copy_section_6_knobs_strict_ascii_85_and_game_ag
             "Missing §6 creator knob param `{knob}`"
         );
     }
+    assert_eq!(
+        art.params.len(),
+        9,
+        "ReconnectDigest should expose strictly the 9 §6 creator knobs"
+    );
 }
 
 #[test]
-fn t103_checks_1_to_8_and_10_runtime_ordering_survival_act_dismiss_broadcast_search_trail_sync_resume()
- {
-    let reg = BehaviorRegistry::with_patina_defaults();
-    let art = compile_pscript("reconnect_digest.pscript", RECONNECT_DIGEST_TEMPLATE, &reg)
-        .artifact
-        .expect("compiled ReconnectDigest");
+fn t103_codex_846_same_board_playable_queue_and_partially_drained_restart_plus_checks_1_to_10() {
+    // 1. Open the normal playable `"Reconnect Digest"` starter scene (`Digest Board` selected)
+    let mut studio = StudioState::new_with_sample();
+    studio.open_digest_template_scene();
+    let board_id = studio
+        .selected_entity
+        .expect("Digest Board selected in Reconnect Digest starter scene");
+    studio.start_play().expect("start Play-In-Editor");
 
-    // Check 1 & Check 2: Fixed §2 5-section ordering (Needs You oldest-first, Mentions, Progress,
-    // World newest-first capped at 5, Resume) AND Needs You survives open/close + full restart!
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
-        let mut params = BTreeMap::new();
-        params.insert("mode".to_owned(), ScriptValue::Int(1));
-        params.insert("designated_items".to_owned(), ScriptValue::Int(2));
-        params.insert("world_extra_overflow".to_owned(), ScriptValue::Int(4));
-        rt.spawn_instance(10, "reconnect_digest.pscript", params)
-            .unwrap();
+    // Open `Digest Board` -> Check 1 (fixed 5-section order, World capped at 5) & initial `#101` + `#102`
+    let open_initial = studio.interact_with_entity_in_play_all_lines(board_id);
+    let lines_0 = only_texts(&open_initial);
+    let i_needs = lines_0.iter().position(|&s| s == "1. Needs You").unwrap();
+    let i_ment = lines_0.iter().position(|&s| s == "2. Mentions").unwrap();
+    let i_prog = lines_0.iter().position(|&s| s == "3. Progress").unwrap();
+    let i_world = lines_0.iter().position(|&s| s == "4. World").unwrap();
+    let i_res = lines_0.iter().position(|&s| s == "5. Resume").unwrap();
+    assert!(
+        i_needs < i_ment && i_ment < i_prog && i_prog < i_world && i_world < i_res,
+        "Check 1: Sections must render in exact fixed §2 order: {lines_0:?}"
+    );
+    let i_101 = lines_0
+        .iter()
+        .position(|&s| s == "Needs You #101: Oldest request waiting.")
+        .unwrap();
+    let i_102 = lines_0
+        .iter()
+        .position(|&s| s == "Needs You #102: Second request waiting.")
+        .unwrap();
+    assert!(
+        i_101 < i_102,
+        "Oldest Needs You item (#101) must render first"
+    );
+    assert_eq!(
+        &lines_0[i_world + 1..i_res],
+        &[
+            "Square notice board updated.",
+            "Creek ford stones marked.",
+            "South orchard path swept.",
+            "Mill wheel turning steady.",
+            "East bridge timber repaired.",
+        ]
+    );
+    assert_eq!(lines_0.last().copied(), Some("Back to where I left off"));
 
-        let open_1 = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 10,
-            }],
-            None,
-        );
-        assert!(
-            open_1.commands.is_empty(),
-            "Check 10: 0 flags/rewards/unlocks on view"
-        );
-        let lines: Vec<&str> = open_1.dialogue.iter().map(|d| d.text.as_str()).collect();
-        let i_needs = lines.iter().position(|&s| s == "1. Needs You").unwrap();
-        let i_ment = lines.iter().position(|&s| s == "2. Mentions").unwrap();
-        let i_prog = lines.iter().position(|&s| s == "3. Progress").unwrap();
-        let i_world = lines.iter().position(|&s| s == "4. World").unwrap();
-        let i_res = lines.iter().position(|&s| s == "5. Resume").unwrap();
-        assert!(
-            i_needs < i_ment && i_ment < i_prog && i_prog < i_world && i_world < i_res,
-            "Check 1: Sections must render in exact fixed §2 order: {lines:?}"
-        );
-        // Oldest item (#101) strictly before #102
-        let i_101 = lines
-            .iter()
-            .position(|&s| s == "Needs You #101: Oldest request waiting.")
-            .unwrap();
-        let i_102 = lines
-            .iter()
-            .position(|&s| s == "Needs You #102: Second request waiting.")
-            .unwrap();
-        assert!(i_101 < i_102, "Oldest Needs You item must render first");
-        // World entries between `4. World` and `5. Resume` are newest-first (`source_5` .. `source_1`) and capped at 5
-        let world_slice = &lines[i_world + 1..i_res];
+    // Check 4 on the SAME board: plain broadcast never enters Needs You
+    let bcast = studio.send_ui_action_in_play(board_id, "broadcast", "Mill bell chimed");
+    assert_eq!(
+        only_texts(&bcast),
+        vec!["Plain broadcast routed to World only."]
+    );
+
+    // Check 5 on the SAME board: exact-ID search (#101 hit vs near-miss "10" / bad "999" miss)
+    let hit_101 = studio.send_ui_action_in_play(board_id, "search", "101");
+    assert_eq!(
+        only_texts(&hit_101),
+        vec!["Match #101: Oldest request waiting."]
+    );
+    for bad in ["10", "999"] {
+        let miss = studio.send_ui_action_in_play(board_id, "search", bad);
         assert_eq!(
-            world_slice.len(),
-            5,
-            "World section must be capped at 5 items even when overflow > 0"
-        );
-        assert_eq!(world_slice[0], "Square notice board updated.");
-        assert_eq!(world_slice[4], "East bridge timber repaired.");
-        assert_eq!(lines.last().copied(), Some("Back to where I left off"));
-
-        // Check 2: Survives close/reopen AND full RuntimeCheckpoint JSON restart!
-        let saved_json = serde_json::to_string(&rt.checkpoint()).expect("serialize checkpoint");
-        let restored_ckpt = serde_json::from_str(&saved_json).expect("deserialize checkpoint");
-        let mut restarted_rt = ScriptRuntime::new();
-        restarted_rt.register_behavior(art.clone());
-        restarted_rt.register_session("local", 1);
-        restarted_rt
-            .restore(restored_ckpt)
-            .expect("restore checkpoint after full restart");
-
-        let open_after_restart = restarted_rt.step_tick(
-            2,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 2,
-                target: 10,
-            }],
-            None,
-        );
-        let after_lines: Vec<&str> = open_after_restart
-            .dialogue
-            .iter()
-            .map(|d| d.text.as_str())
-            .collect();
-        assert_eq!(
-            lines, after_lines,
-            "Check 2: Needs You must survive open/close and a full restart unchanged"
+            only_texts(&miss),
+            vec!["No match for that ID. Check and retry."],
+            "Check 5: bad ID `{bad}` must show §5 miss line and nothing else"
         );
     }
 
-    // Check 3: Act and dismiss-with-reason each clear EXACTLY 1 item (and dismiss without reason prompts & clears 0!)
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
+    // Check 6 on the SAME board: trail view opens full thread in order WITHOUT moving `digest_cursor`
+    let ckpt_before_trail: serde_json::Value =
+        serde_json::from_str(&studio.export_play_checkpoint_json().unwrap()).unwrap();
+    let trail = studio.send_ui_action_in_play(board_id, "trail", "101");
+    assert_eq!(
+        only_texts(&trail),
+        vec![
+            "Trail #101-1: Timber order posted.",
+            "Trail #101-2: Direct reply on thread #101.",
+        ]
+    );
+    let ckpt_after_trail: serde_json::Value =
+        serde_json::from_str(&studio.export_play_checkpoint_json().unwrap()).unwrap();
+    assert_eq!(
+        ckpt_before_trail["instances"][board_id.0.to_string()]["state"]["digest_cursor"],
+        ckpt_after_trail["instances"][board_id.0.to_string()]["state"]["digest_cursor"],
+        "Check 6: Trail view must never move digest_cursor"
+    );
 
-        // Act (`mode = 2`) clears 1 item (0 -> 1)
-        let mut act_params = BTreeMap::new();
-        act_params.insert("mode".to_owned(), ScriptValue::Int(2));
-        act_params.insert("designated_items".to_owned(), ScriptValue::Int(2));
-        rt.spawn_instance(10, "reconnect_digest.pscript", act_params)
-            .unwrap();
-        let a1 = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 10,
-            }],
-            None,
-        );
-        assert!(a1.commands.is_empty());
-        assert_eq!(
-            rt.checkpoint().instances[&10].state.get("needs_cleared"),
-            Some(&ScriptValue::Int(1)),
-            "Check 3a: Act must clear exactly 1 item"
-        );
+    // 2. `@codex` `#846` Step 2: Act on `#101` on that SAME `Digest Board` -> close & reopen -> ONLY `#102` remains!
+    let acted = studio.send_ui_action_in_play(board_id, "act", "101");
+    assert_eq!(only_texts(&acted), vec!["Acted on Needs You #101."]);
+    let closed = studio.send_ui_action_in_play(board_id, "close", "");
+    assert_eq!(only_texts(&closed), vec!["Digest closed."]);
 
-        // Dismiss without reason (`mode = 3, has_dismiss_reason = false`) prompts & clears 0!
-        let mut no_reason = BTreeMap::new();
-        no_reason.insert("mode".to_owned(), ScriptValue::Int(3));
-        no_reason.insert("has_dismiss_reason".to_owned(), ScriptValue::Bool(false));
-        rt.spawn_instance(11, "reconnect_digest.pscript", no_reason)
-            .unwrap();
-        let d0 = rt.step_tick(
-            2,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 2,
-                target: 11,
-            }],
-            None,
-        );
-        assert_eq!(
-            d0.dialogue[0].text,
-            "Dismiss this? A reason helps the team."
-        );
-        assert_eq!(
-            rt.checkpoint().instances[&11].state.get("needs_cleared"),
-            Some(&ScriptValue::Int(0)),
-            "Dismiss without reason must clear 0 items"
-        );
+    let reopen_after_act = studio.interact_with_entity_in_play_all_lines(board_id);
+    let lines_after_act = only_texts(&reopen_after_act);
+    assert!(
+        !lines_after_act.contains(&"Needs You #101: Oldest request waiting."),
+        "#101 must be cleared after acting on #101"
+    );
+    assert!(
+        lines_after_act.contains(&"Needs You #102: Second request waiting."),
+        "#102 must remain in Needs You after acting on #101"
+    );
 
-        // Dismiss with reason (`mode = 3, has_dismiss_reason = true`) clears 1 item; 2nd clear empties queue!
-        let mut with_reason = BTreeMap::new();
-        with_reason.insert("mode".to_owned(), ScriptValue::Int(3));
-        with_reason.insert("designated_items".to_owned(), ScriptValue::Int(1));
-        with_reason.insert("has_dismiss_reason".to_owned(), ScriptValue::Bool(true));
-        rt.spawn_instance(12, "reconnect_digest.pscript", with_reason)
-            .unwrap();
-        let _ = rt.step_tick(
-            3,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 3,
-                target: 12,
-            }],
-            None,
-        );
-        assert_eq!(
-            rt.checkpoint().instances[&12].state.get("needs_cleared"),
-            Some(&ScriptValue::Int(1)),
-            "Check 3b: Dismiss with reason must clear exactly 1 item"
-        );
-        let empty_now = rt.step_tick(
-            4,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 4,
-                target: 12,
-            }],
-            None,
-        );
-        assert_eq!(empty_now.dialogue[0].text, "Nothing needs you right now.");
-    }
+    // 3. `@codex` `#846` Step 3: Save & full cold Studio restart with partially-drained 1-item queue -> ONLY `#102` shown!
+    let saved_checkpoint_json = studio
+        .export_play_checkpoint_json()
+        .expect("export partially-drained Play checkpoint");
+    studio.stop_play();
 
-    // Check 4: A plain broadcast (`designated_responder = false`) NEVER enters Needs You
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
-        let mut b_params = BTreeMap::new();
-        b_params.insert("mode".to_owned(), ScriptValue::Int(4));
-        b_params.insert("designated_responder".to_owned(), ScriptValue::Bool(false));
-        rt.spawn_instance(20, "reconnect_digest.pscript", b_params)
-            .unwrap();
-        let before = rt.checkpoint();
-        let b_out = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 20,
-            }],
-            None,
-        );
-        assert_eq!(
-            b_out.dialogue[0].text,
-            "Plain broadcast routed to World only."
-        );
-        assert!(!b_out.dialogue[0].text.contains("Needs You"));
-        assert_eq!(
-            before.instances[&20].state,
-            rt.checkpoint().instances[&20].state
-        );
-    }
+    let mut restarted_studio = StudioState::new_with_sample();
+    restarted_studio.open_digest_template_scene();
+    let restarted_board_id = restarted_studio
+        .selected_entity
+        .expect("Digest Board in cold-restarted StudioState");
+    assert_eq!(board_id, restarted_board_id);
+    restarted_studio
+        .start_play_from_checkpoint_json(&saved_checkpoint_json)
+        .expect("restore partially-drained Play checkpoint after full restart");
 
-    // Check 5: Exact-ID search finds known item (#101); near-miss/bad ID (#10, #999) shows ONLY §5 miss line
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
+    let reopen_after_restart =
+        restarted_studio.interact_with_entity_in_play_all_lines(restarted_board_id);
+    let lines_after_restart = only_texts(&reopen_after_restart);
+    assert!(
+        !lines_after_restart.contains(&"Needs You #101: Oldest request waiting."),
+        "Restart must NOT reseed cleared #101 from defaults"
+    );
+    assert!(
+        lines_after_restart.contains(&"Needs You #102: Second request waiting."),
+        "Check 2 (`#846`): Partially-drained 1-item queue (#102) must survive full save/restart"
+    );
 
-        let mut hit_params = BTreeMap::new();
-        hit_params.insert("mode".to_owned(), ScriptValue::Int(5));
-        hit_params.insert("search_id".to_owned(), ScriptValue::Int(101));
-        rt.spawn_instance(30, "reconnect_digest.pscript", hit_params)
-            .unwrap();
+    // 4. `@codex` `#846` Step 4: Dismiss WITHOUT reason on that SAME board -> rejected & `#102` STILL remains!
+    let reject_dismiss = restarted_studio.send_ui_action_in_play(restarted_board_id, "dismiss", "");
+    assert_eq!(
+        only_texts(&reject_dismiss),
+        vec!["Dismiss this? A reason helps the team."]
+    );
+    let reopen_after_reject =
+        restarted_studio.interact_with_entity_in_play_all_lines(restarted_board_id);
+    assert!(
+        only_texts(&reopen_after_reject).contains(&"Needs You #102: Second request waiting."),
+        "#102 must remain queued when dismiss without reason is rejected"
+    );
 
-        for (inst_id, bad_id) in [(31_u64, 10_i64), (32_u64, 999_i64)] {
-            let mut miss_params = BTreeMap::new();
-            miss_params.insert("mode".to_owned(), ScriptValue::Int(5));
-            miss_params.insert("search_id".to_owned(), ScriptValue::Int(bad_id));
-            rt.spawn_instance(inst_id, "reconnect_digest.pscript", miss_params)
-                .unwrap();
-        }
+    // 5. `@codex` `#846` Step 5: Dismiss `#102` WITH reason on that SAME board -> clears `#102` -> `"Nothing needs you right now."`!
+    let ok_dismiss = restarted_studio.send_ui_action_in_play(
+        restarted_board_id,
+        "dismiss",
+        "Handled with square steward",
+    );
+    assert_eq!(
+        only_texts(&ok_dismiss),
+        vec!["Dismissed Needs You #102 with reason."]
+    );
+    let reopen_empty = restarted_studio.interact_with_entity_in_play_all_lines(restarted_board_id);
+    let empty_lines = only_texts(&reopen_empty);
+    assert!(
+        !empty_lines.contains(&"Needs You #101: Oldest request waiting.")
+            && !empty_lines.contains(&"Needs You #102: Second request waiting."),
+        "Both #101 and #102 must now be cleared"
+    );
+    assert!(
+        empty_lines.contains(&"Nothing needs you right now."),
+        "Empty Needs You queue must show exact §5 empty line"
+    );
 
-        let hit = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 30,
-            }],
-            None,
-        );
-        assert_eq!(hit.dialogue.len(), 1);
-        assert_eq!(hit.dialogue[0].text, "Match #101: Oldest request waiting.");
+    // Check 7 (partial sync -> fills on next open) & Check 8 (Resume once -> `resume_target`) on that SAME board!
+    let psync = restarted_studio.send_ui_action_in_play(restarted_board_id, "partial_sync", "");
+    assert_eq!(
+        only_texts(&psync),
+        vec!["Still catching up - showing what we have."]
+    );
+    let next_open = restarted_studio.interact_with_entity_in_play_all_lines(restarted_board_id);
+    assert_eq!(
+        only_texts(&next_open),
+        vec!["Still catching up - showing what we have."]
+    );
+    let filled_open = restarted_studio.interact_with_entity_in_play_all_lines(restarted_board_id);
+    assert_eq!(
+        only_texts(&filled_open).first().copied(),
+        Some("While You Were Away")
+    );
 
-        for (seq, inst_id) in [(2_u64, 31_u64), (3_u64, 32_u64)] {
-            let miss = rt.step_tick(
-                seq,
-                &[InteractionIntent {
-                    session: "local".to_owned(),
-                    sequence: seq,
-                    target: inst_id,
-                }],
-                None,
-            );
-            assert_eq!(
-                miss.dialogue.len(),
-                1,
-                "Check 5: Bad ID must show the §5 miss line and nothing else"
-            );
-            assert_eq!(
-                miss.dialogue[0].text,
-                "No match for that ID. Check and retry."
-            );
-            assert!(miss.commands.is_empty());
-        }
-    }
+    let res_1 = restarted_studio.send_ui_action_in_play(restarted_board_id, "resume", "");
+    assert_eq!(
+        only_texts(&res_1),
+        vec!["Back to where I left off", "Village Square Bench"]
+    );
+    let res_2 = restarted_studio.send_ui_action_in_play(restarted_board_id, "resume", "");
+    assert_eq!(only_texts(&res_2), vec!["Already at last safe moment."]);
 
-    // Check 6: Trail view opens full thread in order WITHOUT moving `digest_cursor` (or any state/flags)
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
-        let mut t_params = BTreeMap::new();
-        t_params.insert("mode".to_owned(), ScriptValue::Int(6));
-        rt.spawn_instance(40, "reconnect_digest.pscript", t_params)
-            .unwrap();
-
-        let before = rt.checkpoint();
-        let t_out = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 40,
-            }],
-            None,
-        );
-        let trail_lines: Vec<&str> = t_out.dialogue.iter().map(|d| d.text.as_str()).collect();
-        assert_eq!(
-            trail_lines,
-            vec![
-                "Trail #101-1: Timber order posted.",
-                "Trail #101-2: Direct reply on thread #101.",
-            ]
-        );
-        assert!(
-            t_out.commands.is_empty(),
-            "Check 10: 0 flags/rewards on trail view"
-        );
-        assert_eq!(
-            before.instances[&40].state.get("digest_cursor"),
-            rt.checkpoint().instances[&40].state.get("digest_cursor"),
-            "Check 6: Trail view must never move the digest cursor"
-        );
-        assert_eq!(
-            before.instances[&40].state,
-            rt.checkpoint().instances[&40].state
-        );
-    }
-
-    // Check 7: Partial-sync state shows exact line first, then fills on next check
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art.clone());
-        rt.register_session("local", 1);
-        let mut s_params = BTreeMap::new();
-        s_params.insert("mode".to_owned(), ScriptValue::Int(8));
-        rt.spawn_instance(50, "reconnect_digest.pscript", s_params)
-            .unwrap();
-
-        let p1 = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 50,
-            }],
-            None,
-        );
-        assert_eq!(p1.dialogue.len(), 1);
-        assert_eq!(
-            p1.dialogue[0].text,
-            "Still catching up - showing what we have."
-        );
-        assert!(p1.commands.is_empty());
-
-        let p2 = rt.step_tick(
-            2,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 2,
-                target: 50,
-            }],
-            None,
-        );
-        let filled: Vec<&str> = p2.dialogue.iter().map(|d| d.text.as_str()).collect();
-        assert_eq!(filled.first().copied(), Some("While You Were Away"));
-        assert_eq!(filled.last().copied(), Some("Back to where I left off"));
-        assert!(p2.commands.is_empty());
-    }
-
-    // Check 8: Resume returns to `resume_target` (last safe moment), once!
-    {
-        let mut rt = ScriptRuntime::new();
-        rt.register_behavior(art);
-        rt.register_session("local", 1);
-        let mut r_params = BTreeMap::new();
-        r_params.insert("mode".to_owned(), ScriptValue::Int(7));
-        r_params.insert(
-            "resume_target".to_owned(),
-            ScriptValue::Text("Orchard Gate Safe Bench".to_owned()),
-        );
-        rt.spawn_instance(60, "reconnect_digest.pscript", r_params)
-            .unwrap();
-
-        let r1 = rt.step_tick(
-            1,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 1,
-                target: 60,
-            }],
-            None,
-        );
-        let r1_lines: Vec<&str> = r1.dialogue.iter().map(|d| d.text.as_str()).collect();
-        assert_eq!(
-            r1_lines,
-            vec!["Back to where I left off", "Orchard Gate Safe Bench"]
-        );
-        assert!(r1.commands.is_empty());
-
-        let r2 = rt.step_tick(
-            2,
-            &[InteractionIntent {
-                session: "local".to_owned(),
-                sequence: 2,
-                target: 60,
-            }],
-            None,
-        );
-        assert_eq!(r2.dialogue.len(), 1);
-        assert_eq!(r2.dialogue[0].text, "Already at last safe moment.");
-    }
+    restarted_studio.stop_play();
+    assert!(
+        !restarted_studio.undo.is_dirty(),
+        "Check 10: 0 authoring/story mutations"
+    );
 }
 
 #[test]

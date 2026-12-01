@@ -569,8 +569,18 @@ pub struct LivePieRuntime {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum PieClientPacket {
-    Step { move_xy: [f32; 2], dt: f32 },
-    Interact { target: u64 },
+    Step {
+        move_xy: [f32; 2],
+        dt: f32,
+    },
+    Interact {
+        target: u64,
+    },
+    UiAction {
+        target: u64,
+        verb: String,
+        arg: String,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3610,6 +3620,159 @@ impl StudioState {
             pie.active_interaction = Some(pair.clone());
         }
         latest
+    }
+
+    /// Sends a validated `patina.interact` intent targeting `target_id` in Play-In-Editor and returns
+    /// **all** emitted `(speaker, dialogue_line)` cues in authoritative emission order.
+    pub fn interact_with_entity_in_play_all_lines(
+        &mut self,
+        target_id: SceneEntityId,
+    ) -> Vec<(String, String)> {
+        let Some(pie) = self.pie.as_mut() else {
+            return Vec::new();
+        };
+        if let Ok(req_bytes) = serde_json::to_vec(&PieClientPacket::Interact {
+            target: target_id.0,
+        }) {
+            let _ = pie.client_transport.send(req_bytes);
+        }
+        let mut target_u64 = target_id.0;
+        for ev in pie.server_transport.poll_events() {
+            if let NetEvent::Binary(bytes) = ev
+                && let Ok(PieClientPacket::Interact { target }) = serde_json::from_slice(&bytes)
+            {
+                target_u64 = target;
+            }
+        }
+        let seq = pie.next_intent_seq;
+        pie.next_intent_seq += 1;
+        let tick = pie.script_tick;
+        pie.script_tick += 1;
+        let pool_opt = pie
+            .session
+            .app
+            .resources
+            .get::<engine_core::jobs::JobPool>();
+        let out = pie.script_runtime.step_tick(
+            tick,
+            &[InteractionIntent {
+                session: "local".to_owned(),
+                sequence: seq,
+                target: target_u64,
+            }],
+            pool_opt,
+        );
+        let mut lines = Vec::with_capacity(out.dialogue.len());
+        for cue in out.dialogue {
+            let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
+            lines.push((speaker, cue.text));
+        }
+        if let Some(last) = lines.last().cloned() {
+            pie.scripted_dialogue = Some(last.clone());
+            pie.active_interaction = Some(last);
+        }
+        lines
+    }
+
+    /// Dispatches a `patina.ui_action(player, verb, arg)` intent over `LoopbackTransport` targeting
+    /// `target_id` inside the active Play-In-Editor session and returns all emitted dialogue cues.
+    pub fn send_ui_action_in_play(
+        &mut self,
+        target_id: SceneEntityId,
+        verb: &str,
+        arg: &str,
+    ) -> Vec<(String, String)> {
+        let Some(pie) = self.pie.as_mut() else {
+            return Vec::new();
+        };
+        if let Ok(req_bytes) = serde_json::to_vec(&PieClientPacket::UiAction {
+            target: target_id.0,
+            verb: verb.to_owned(),
+            arg: arg.to_owned(),
+        }) {
+            let _ = pie.client_transport.send(req_bytes);
+        }
+        let mut target_u64 = target_id.0;
+        let mut decoded_verb = verb.to_owned();
+        let mut decoded_arg = arg.to_owned();
+        for ev in pie.server_transport.poll_events() {
+            if let NetEvent::Binary(bytes) = ev
+                && let Ok(PieClientPacket::UiAction {
+                    target,
+                    verb: v,
+                    arg: a,
+                }) = serde_json::from_slice(&bytes)
+            {
+                target_u64 = target;
+                decoded_verb = v;
+                decoded_arg = a;
+            }
+        }
+        let seq = pie.next_intent_seq;
+        pie.next_intent_seq += 1;
+        let tick = pie.script_tick;
+        pie.script_tick += 1;
+        let pool_opt = pie
+            .session
+            .app
+            .resources
+            .get::<engine_core::jobs::JobPool>();
+        let out = pie.script_runtime.step_tick_with_ui_actions(
+            tick,
+            &[],
+            &[engine_script::UiActionIntent {
+                session: "local".to_owned(),
+                sequence: seq,
+                target: target_u64,
+                verb: decoded_verb,
+                arg: decoded_arg,
+            }],
+            pool_opt,
+        );
+        let mut lines = Vec::with_capacity(out.dialogue.len());
+        for cue in out.dialogue {
+            let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
+            lines.push((speaker, cue.text));
+        }
+        if let Some(last) = lines.last().cloned() {
+            pie.scripted_dialogue = Some(last.clone());
+            pie.active_interaction = Some(last);
+        }
+        lines
+    }
+
+    /// Exports the active Play-In-Editor `RuntimeCheckpoint` as deterministic JSON (`SCRIPTING_DESIGN.md` §Saves).
+    pub fn export_play_checkpoint_json(&self) -> Result<String, String> {
+        let pie = self
+            .pie
+            .as_ref()
+            .ok_or_else(|| "Play-In-Editor is not active.".to_owned())?;
+        serde_json::to_string_pretty(&pie.script_runtime.checkpoint())
+            .map_err(|e| format!("Failed to serialize Play checkpoint: {e}"))
+    }
+
+    /// Starts Play-In-Editor on the current scene and restores a saved `RuntimeCheckpoint` JSON,
+    /// preserving partially-drained per-instance `state` and session deduplication cursors across a full restart!
+    pub fn start_play_from_checkpoint_json(
+        &mut self,
+        checkpoint_json: &str,
+    ) -> Result<u64, String> {
+        let ckpt: engine_script::RuntimeCheckpoint = serde_json::from_str(checkpoint_json)
+            .map_err(|e| format!("Invalid Play checkpoint JSON: {e}"))?;
+        let fork_us = self.start_play().map_err(|e| e.to_string())?;
+        let pie = self
+            .pie
+            .as_mut()
+            .ok_or_else(|| "Play-In-Editor failed to initialize.".to_owned())?;
+        pie.script_runtime.restore(ckpt.clone())?;
+        pie.script_tick = ckpt.completed_tick.saturating_add(1);
+        pie.next_intent_seq = ckpt
+            .accepted_session_seq
+            .get("local")
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        Ok(fork_us)
     }
 
     /// Interacts with the closest scripted entity in Play-In-Editor (`E` / `Space` / `Interact` button).

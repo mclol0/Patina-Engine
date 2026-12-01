@@ -27,7 +27,7 @@ pub use parser::parse_pscript;
 pub use runtime::{
     ClientCueInbox, DialogueCue, ExecutionLimits, HostActionValidatorFn, HostQueryFn,
     InstanceRuntimeState, InteractionIntent, PatinaBehavior, PendingTimer, RuntimeCheckpoint,
-    ScriptRuntime, StagedDomainCommand, TickOutcome, patina_behavior_descriptor,
+    ScriptRuntime, StagedDomainCommand, TickOutcome, UiActionIntent, patina_behavior_descriptor,
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, DiagnosticSeverity, ManualEntry,
