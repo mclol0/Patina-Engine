@@ -123,6 +123,8 @@ pub enum StudioTheme {
 pub enum PendingDestructiveAction {
     /// Replace current scene with `"Meadowbrook Sample"`.
     OpenSample,
+    /// Replace current scene with `"Trial Courtyard"` (`T-78` gated 3v3 trial template).
+    OpenTrialTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -1417,6 +1419,17 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Trial Courtyard"` gated 3v3 trial creator template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_trial_template(&mut self) {
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenTrialTemplate,
+            });
+        } else {
+            self.open_trial_template_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -1527,12 +1540,13 @@ impl StudioState {
             pending,
             PendingDestructiveAction::NewScene { .. }
                 | PendingDestructiveAction::OpenSample
+                | PendingDestructiveAction::OpenTrialTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
-        self.execute_pending_destructive_action(pending)?;
         if replacing {
             self.scripts.discard_dirty_drafts();
         }
+        self.execute_pending_destructive_action(pending)?;
         self.modal = None;
         Ok(())
     }
@@ -1544,6 +1558,10 @@ impl StudioState {
         match pending {
             PendingDestructiveAction::OpenSample => {
                 self.open_sample_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenTrialTemplate => {
+                self.open_trial_template_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -1652,6 +1670,72 @@ impl StudioState {
         self.e1_progress.opened_sample = true;
         self.refresh_validation();
         self.log(LogLevel::Info, "Loaded 'Meadowbrook Sample' starter scene.");
+    }
+
+    /// Loads the `"Trial Courtyard"` creator template scene (`StewardTrial` + `MilestoneLedger`, `0` diagnostics).
+    pub fn open_trial_template_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/trial_courtyard.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, steward_id, _ledger_id) =
+            crate::sample::build_trial_courtyard_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let steward_script = BehaviorTemplateKind::StewardTrial
+            .default_asset_path()
+            .to_owned();
+        let ledger_script = BehaviorTemplateKind::MilestoneLedger
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&steward_script, BehaviorTemplateKind::StewardTrial),
+            (&ledger_script, BehaviorTemplateKind::MilestoneLedger),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&steward_script, false);
+        self.files.register_script_entry(&ledger_script, false);
+        self.scripts.owner_entity = Some(steward_id);
+        self.scripts.active_script = Some(steward_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(steward_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Trial Courtyard' gated 3v3 trial creator template.",
+        );
+    }
+
+    /// Opens the `"Trial Courtyard"` template directly into `StewardTrial` Cards view (`--trial-cards` showcase).
+    pub fn apply_trial_template_cards_showcase(&mut self) {
+        self.open_trial_template_scene();
+        if let Some(steward_id) = self.selected_entity {
+            self.open_script_for_entity(steward_id, "behaviors/steward_trial.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol = "Recipe: Gated 3v3 Trial".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
     }
 
     /// Replaces `doc` with a clean blank template scene.

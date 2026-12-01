@@ -12,10 +12,10 @@ use engine_scene::{
 };
 use engine_script::{
     BehaviorRegistry, CompileResult, DiagnosticSeverity, EMPTY_SCRIPT_TEMPLATE, EventCardGroup,
-    ExecutionLimits, InteractionIntent, ManualEntry, QuickFix, ScriptDiagnostic, ScriptRuntime,
-    Span, TALKING_CHARACTER_TEMPLATE, TOGGLE_MARKER_TEMPLATE, append_say_card_to_handler,
-    apply_card_bool_toggle, apply_card_say_edit, build_cards_from_ast, compile_package,
-    compile_pscript,
+    ExecutionLimits, InteractionIntent, MILESTONE_LEDGER_TEMPLATE, ManualEntry, QuickFix,
+    STEWARD_TRIAL_TEMPLATE, ScriptDiagnostic, ScriptRuntime, Span, TALKING_CHARACTER_TEMPLATE,
+    TOGGLE_MARKER_TEMPLATE, append_say_card_to_handler, apply_card_bool_toggle,
+    apply_card_say_edit, build_cards_from_ast, compile_package, compile_pscript,
 };
 use serde_json::{Value, json};
 
@@ -54,17 +54,32 @@ pub enum ScriptLeftTab {
 pub enum BehaviorTemplateKind {
     /// Greets visitors once, then shares a repeat hint (`TALKING_CHARACTER_TEMPLATE`).
     TalkingCharacter,
-    /// Toggles an interactive sign/beacon on and off (`TOGGLE_MARKER_TEMPLATE`).
+    /// Gated 3v3 steward trial with 5 guard rules & safe loss retry (`STEWARD_TRIAL_TEMPLATE`).
+    StewardTrial,
+    /// Seen-based 4-zone milestone ledger (`MILESTONE_LEDGER_TEMPLATE`).
+    MilestoneLedger,
+    /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
     EmptyScript,
 }
 
 impl BehaviorTemplateKind {
+    /// Ordered list of all built-in starter behavior templates.
+    pub const ALL: [Self; 5] = [
+        Self::TalkingCharacter,
+        Self::StewardTrial,
+        Self::MilestoneLedger,
+        Self::ToggleMarker,
+        Self::EmptyScript,
+    ];
+
     /// Human-friendly picker title.
     pub const fn label(self) -> &'static str {
         match self {
             Self::TalkingCharacter => "Talking character",
+            Self::StewardTrial => "Gated 3v3 trial",
+            Self::MilestoneLedger => "Milestone ledger",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -74,7 +89,9 @@ impl BehaviorTemplateKind {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::TalkingCharacter => "Says a welcome line once, then a repeat hint.",
-            Self::ToggleMarker => "Switches a sign or lantern on and off when inspected.",
+            Self::StewardTrial => "3v3 challenge gated on chain + free roam, 1x first-win reward.",
+            Self::MilestoneLedger => "Stamps seen zone milestones up to completion.",
+            Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
     }
@@ -83,6 +100,8 @@ impl BehaviorTemplateKind {
     pub const fn default_asset_path(self) -> &'static str {
         match self {
             Self::TalkingCharacter => "behaviors/guide.pscript",
+            Self::StewardTrial => "behaviors/steward_trial.pscript",
+            Self::MilestoneLedger => "behaviors/milestone_ledger.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -92,6 +111,8 @@ impl BehaviorTemplateKind {
     pub const fn template_source(self) -> &'static str {
         match self {
             Self::TalkingCharacter => TALKING_CHARACTER_TEMPLATE,
+            Self::StewardTrial => STEWARD_TRIAL_TEMPLATE,
+            Self::MilestoneLedger => MILESTONE_LEDGER_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }

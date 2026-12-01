@@ -355,6 +355,15 @@ impl ProjectExplorerState {
                 is_missing: false,
             },
             ProjectFileEntry {
+                rel_path: "prefabs/milestone_waystone.prefab.json".to_owned(),
+                parent_folder: "Prefabs".to_owned(),
+                display_name: "milestone_waystone.prefab.json".to_owned(),
+                kind: ProjectItemKind::Prefab,
+                placeable_prefab: Some("prop.waystone".to_owned()),
+                library_version: None,
+                is_missing: false,
+            },
+            ProjectFileEntry {
                 rel_path: "libraries/village_dialogue".to_owned(),
                 parent_folder: "Libraries".to_owned(),
                 display_name: "village-behaviors".to_owned(),

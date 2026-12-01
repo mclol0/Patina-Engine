@@ -630,6 +630,35 @@ impl BehaviorRegistry {
                 example_pscript: "object Guide\n  state visited: Bool = false\n  on interact(player)\n    if not visited\n      say \"First visit!\" to player\n      set visited = true\n    else\n      say \"Welcome back!\" to player\n    end\n  end\nend\n".to_owned(),
                 provider: "patina.lang 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Gated 3v3 Trial".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Gated 3v3 Trial".to_owned(),
+                summary: "Steward-style gated 3v3 trial: gate on chain + free roam (never items/coins), require 3 companions, fix 3 non-scaled slots (excluding 1 rare species), check won flag BEFORE reward grant, and keep losses safe.".to_owned(),
+                signature: "object StewardTrial\n  # 1. Gate chain + free roam\n  # 2. Refuse if party_size < 3\n  # 3. Fixed 3-slot roster (exclude 1 rare)\n  # 4. Check trial_won before reward grant\n  # 5. Safe loss & unlimited retry\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("chain_done".to_owned(), "Bool".to_owned(), "True once the prerequisite quest chain is complete.".to_owned()),
+                    ("free_roam_open".to_owned(), "Bool".to_owned(), "True once local free roam is unlocked.".to_owned()),
+                    ("party_size".to_owned(), "Int".to_owned(), "Active companion count; refuses cleanly below 3.".to_owned()),
+                ],
+                example_pscript: crate::cards::STEWARD_TRIAL_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
+            ManualEntry {
+                symbol: "Recipe: Seen-Based Ledger".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Seen-Based Ledger".to_owned(),
+                summary: "Seen-based zone milestone ledger: records one witnessed entry per zone [1..4] at the ledger station after free roam opens and sets a completion flag without requiring a payout.".to_owned(),
+                signature: "object MilestoneLedger\n  param zones_total: Int = 4\n  state zones_seen: Int = 0\n  state ledger_complete: Bool = false\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("free_roam_open".to_owned(), "Bool".to_owned(), "Requires free roam before stamping zone milestones.".to_owned()),
+                    ("zones_total".to_owned(), "Int".to_owned(), "Number of zone SEEN entries needed to complete the ledger.".to_owned()),
+                ],
+                example_pscript: crate::cards::MILESTONE_LEDGER_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

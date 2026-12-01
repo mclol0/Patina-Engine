@@ -45,6 +45,10 @@ pub struct StudioLaunchOptions {
     pub start_isometric: bool,
     /// Pre-populate the E1 creator showcase edits.
     pub apply_demo_e1: bool,
+    /// Open the gated 3v3 `Trial Courtyard` creator template (`--trial-template`).
+    pub start_trial_template: bool,
+    /// Open the `Trial Courtyard` creator template directly into `StewardTrial` Cards view (`--trial-cards`).
+    pub start_trial_cards_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -67,6 +71,8 @@ pub struct StudioLaunchOptions {
     pub screenshot_game_frame_path: Option<PathBuf>,
     /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
     pub keep_open_after_screenshot: bool,
+    /// Render offscreen via `wgpu` + `egui_wgpu` without creating an X11/Wayland OS window (`--headless` / `PATINA_HEADLESS=1`).
+    pub headless: bool,
     /// Optional logical window dimensions `(width, height)` (defaults to `1440×900`).
     pub window_logical_size: Option<(f64, f64)>,
 }
@@ -112,7 +118,11 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.apply_demo_e1 {
+    if options.start_trial_cards_demo {
+        studio.apply_trial_template_cards_showcase();
+    } else if options.start_trial_template {
+        studio.open_trial_template_scene();
+    } else if options.apply_demo_e1 {
         studio.apply_e1_demo_showcase();
     }
     if options.start_script_cards_demo {
@@ -190,6 +200,13 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
     } else {
         None
     };
+
+    let use_headless = options.headless
+        || std::env::var("PATINA_HEADLESS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if use_headless {
+        return run_headless_patina_studio(studio, keyboard_baseline, files_keyboard_case, options);
+    }
 
     let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event()
         .build()
@@ -1111,4 +1128,260 @@ fn save_wgpu_texture_png(
     png_encoder.set_depth(png::BitDepth::Eight);
     let mut writer = png_encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&rgba).map_err(|e| e.to_string())
+}
+
+fn run_headless_patina_studio(
+    mut studio: StudioState,
+    mut keyboard_baseline: Option<SceneDocument>,
+    mut files_keyboard_case: Option<FilesKeyboardCase>,
+    options: StudioLaunchOptions,
+) -> Result<(), String> {
+    let (log_w, log_h) = options.window_logical_size.unwrap_or((1440.0, 900.0));
+    let zoom = options.ui_zoom_factor.unwrap_or(1.0).clamp(0.75, 3.0);
+    let width = ((log_w as f32) * zoom).round().max(320.0) as u32;
+    let height = ((log_h as f32) * zoom).round().max(240.0) as u32;
+
+    let (device, queue) = pollster::block_on(async {
+        let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+        .await;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .or(instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await)
+            .map_err(|e| format!("No headless wgpu adapter found: {e}"))?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("patina_studio_headless_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            })
+            .await
+            .map_err(|e| format!("Failed to create headless wgpu device: {e}"))
+    })?;
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let egui_ctx = egui::Context::default();
+    egui_ctx.enable_accesskit();
+    crate::theme::install_studio_fonts(&egui_ctx);
+    egui_ctx.set_pixels_per_point(zoom);
+
+    let mut egui_renderer =
+        egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+    let atlas = StudioAtlasData::build();
+    let atlas_egui_tex = egui_ctx.load_texture(
+        "patina_studio_pixel_atlas",
+        atlas.to_egui_color_image(),
+        egui::TextureOptions::NEAREST,
+    );
+    let icon_egui_tex = egui_ctx.load_texture(
+        "patina_studio_icon_atlas",
+        crate::theme::load_icon_atlas_image(),
+        egui::TextureOptions::LINEAR,
+    );
+    let mut viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
+    let mut viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
+
+    let capture_frame = if options.run_files_keyboard_acceptance {
+        FILES_KEYBOARD_CHECK_FRAME
+    } else if options.run_keyboard_acceptance {
+        KEYBOARD_CHECK_FRAME
+    } else {
+        6
+    };
+
+    let mut ui_state = StudioUiInteraction::new();
+    let mut last_accesskit_tree: Option<egui::accesskit::TreeUpdate> = None;
+    let mut keyboard_step = 0u32;
+
+    for frame_idx in 0..=capture_frame {
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width as f32 / zoom, height as f32 / zoom),
+            )),
+            time: Some(f64::from(frame_idx) / 60.0),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(zoom);
+
+        if keyboard_baseline.is_some() {
+            inject_keyboard_acceptance_frame(
+                keyboard_step,
+                &mut raw_input,
+                &mut studio,
+                &mut ui_state,
+            );
+            keyboard_step = keyboard_step.saturating_add(1);
+        } else if files_keyboard_case.is_some() {
+            inject_files_keyboard_acceptance_frame(
+                keyboard_step,
+                &mut raw_input,
+                last_accesskit_tree.as_ref(),
+            );
+            keyboard_step = keyboard_step.saturating_add(1);
+        }
+
+        ui_state.icon_tex_id = Some(icon_egui_tex.id());
+        let vp_tex_id = viewport_target.egui_texture_id;
+        let atlas_tex_id = atlas_egui_tex.id();
+        let mut full_output = egui_ctx.run_ui(raw_input, |root_ui| {
+            draw_studio_ui(
+                root_ui,
+                &mut studio,
+                &mut ui_state,
+                vp_tex_id,
+                atlas_tex_id,
+                1.0 / 60.0,
+            );
+        });
+        if let Some(ref tree) = full_output.platform_output.accesskit_update {
+            last_accesskit_tree = Some(tree.clone());
+        }
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for delta in &deltas {
+                egui_renderer.update_texture(&device, &queue, id, delta);
+            }
+        }
+        let ppp = full_output.pixels_per_point.max(0.5);
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+        let [vp_w, vp_h] = ui_state.viewport_pixel_size;
+        viewport_target.ensure_size(&device, &mut egui_renderer, vp_w, vp_h);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("patina_studio_headless_frame_encoder"),
+        });
+        viewport_renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &viewport_target,
+            &studio,
+            ui_state.hovered_world_pos,
+        );
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: ppp,
+        };
+        let user_cmd_bufs =
+            egui_renderer.update_buffers(&device, &queue, &mut encoder, &paint_jobs, &screen_desc);
+
+        if frame_idx >= KEYBOARD_CHECK_FRAME
+            && let Some(before) = keyboard_baseline.take()
+        {
+            verify_keyboard_acceptance(&before, &studio)?;
+        }
+        if frame_idx >= FILES_KEYBOARD_CHECK_FRAME
+            && let Some(case) = files_keyboard_case.take()
+        {
+            let res = verify_files_keyboard_acceptance(&case, &studio);
+            if case.owns_temp {
+                let _ = std::fs::remove_dir_all(&case.project_dir);
+            }
+            res?;
+        }
+
+        let mut capture_tex: Option<wgpu::Texture> = None;
+        if frame_idx == capture_frame && options.screenshot_path.is_some() {
+            let cap = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("patina_studio_headless_capture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let cap_view = cap.create_view(&wgpu::TextureViewDescriptor::default());
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("patina_studio_headless_egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &cap_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.075,
+                            g: 0.086,
+                            b: 0.090,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut static_pass = pass.forget_lifetime();
+            egui_renderer.render(&mut static_pass, &paint_jobs, &screen_desc);
+            capture_tex = Some(cap);
+        }
+
+        let mut cmd_bufs = user_cmd_bufs;
+        cmd_bufs.push(encoder.finish());
+        queue.submit(cmd_bufs);
+
+        for id in full_output.textures_delta.free.drain() {
+            egui_renderer.free_texture(&id);
+        }
+
+        if let (Some(cap), Some(out_path)) = (capture_tex, options.screenshot_path.as_deref()) {
+            save_wgpu_texture_png(&device, &queue, &cap, width, height, format, out_path)?;
+            log::info!(
+                "Saved headless Patina Studio screenshot to {}",
+                out_path.display()
+            );
+        }
+        if frame_idx == capture_frame
+            && let Some(gf_path) = options.screenshot_game_frame_path.as_deref()
+        {
+            let gf_tex =
+                viewport_renderer.render_game_frame_to_texture(&device, &queue, &studio, 640, 360);
+            save_wgpu_texture_png(
+                &device,
+                &queue,
+                &gf_tex,
+                640,
+                360,
+                wgpu::TextureFormat::Rgba8Unorm,
+                gf_path,
+            )?;
+            log::info!(
+                "Saved headless Patina Studio 640x360 game-frame PNG to {}",
+                gf_path.display()
+            );
+        }
+    }
+
+    Ok(())
 }

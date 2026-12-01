@@ -57,6 +57,8 @@ fn main() -> std::process::ExitCode {
             }
             "--iso" => opts.start_isometric = true,
             "--demo-e1" => opts.apply_demo_e1 = true,
+            "--trial-template" => opts.start_trial_template = true,
+            "--trial-cards" => opts.start_trial_cards_demo = true,
             "--script-cards" => opts.start_script_cards_demo = true,
             "--script-text" => opts.start_script_text_demo = true,
             "--script-broken-play" => opts.start_script_broken_play_demo = true,
@@ -76,6 +78,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
             "--keep-open" => opts.keep_open_after_screenshot = true,
+            "--headless" => opts.headless = true,
             "--size" => {
                 if let Some(spec) = args.next()
                     && let Some((w_str, h_str)) = spec.split_once('x')

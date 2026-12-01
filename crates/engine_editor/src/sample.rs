@@ -526,6 +526,23 @@ pub fn register_studio_sample_pack(registry: &mut ComponentRegistry, prefabs: &m
     );
 
     prefabs.register(
+        PrefabDocument::new("prop.waystone", "Milestone Waystone", "Props")
+            .with_component("engine.name", json!({ "value": "Milestone Ledger" }))
+            .with_component(
+                "engine.transform",
+                json!({ "xy": [0.0, 0.0], "z": 0.5, "rotation_deg": 0.0, "scale_xy": [1.0, 1.0] }),
+            )
+            .with_component(
+                "sample.prop",
+                json!({
+                    "sprite_kind": "waystone",
+                    "solid": true,
+                    "caption": "Ledger stamped: zone witnessed."
+                }),
+            ),
+    );
+
+    prefabs.register(
         PrefabDocument::new("trigger.portal", "Area Portal", "Triggers")
             .with_component("engine.name", json!({ "value": "East Gate" }))
             .with_component(
@@ -626,4 +643,156 @@ pub fn build_meadowbrook_sample_scene(
     let _ = portal.apply(&mut doc, registry, prefabs);
 
     doc
+}
+
+/// Builds the ready-to-play `"Trial Courtyard"` creator template scene (`32 px` grid, `20 x 12` tiles)
+/// pairing a `Trial Steward` NPC (`StewardTrial`) with a `Milestone Ledger` waystone (`MilestoneLedger`),
+/// returning `(scene_doc, steward_entity_id, ledger_entity_id)`.
+pub fn build_trial_courtyard_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Trial Courtyard", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for y in -6..=5 {
+            for x in -10..=9 {
+                let on_courtyard_plaza = (-5..=4).contains(&x) && (-2..=2).contains(&y);
+                let on_approach_road = (-1..=0).contains(&x) && (2..=5).contains(&y);
+                let on_pond = (6..=8).contains(&x) && (-4..=-2).contains(&y);
+                let on_pond_shore = (5..=9).contains(&x) && (-5..=-1).contains(&y);
+                let tile = if on_pond {
+                    5 // Clear Water
+                } else if on_courtyard_plaza {
+                    7 // Timber / Courtyard Planks
+                } else if on_approach_road {
+                    3 // Dirt Path
+                } else if on_pond_shore {
+                    4 // Sandy Shore
+                } else {
+                    1 // Meadow Grass
+                };
+                ground.set_tile(IVec2::new(x, y), tile);
+            }
+        }
+    }
+
+    if let Some(decor) = doc.layer_mut("Decor") {
+        for y in -4..=-2 {
+            for x in -9..=-6 {
+                decor.set_tile(IVec2::new(x, y), 2); // Tall Grass wild band
+            }
+        }
+        for pos in [
+            IVec2::new(-6, 1),
+            IVec2::new(5, 1),
+            IVec2::new(-3, 4),
+            IVec2::new(2, 4),
+        ] {
+            decor.set_tile(pos, 6); // Wildflowers
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for y in -5..=-3 {
+            for x in -2..=0 {
+                col.set_tile(IVec2::new(x, y), 8);
+            }
+        }
+    }
+
+    let mut lodge = PlaceEntityCommand::from_prefab("prop.cottage", [-32.0, -96.0]);
+    let _ = lodge.apply(&mut doc, registry, prefabs);
+    if let Some(lodge_id) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&lodge_id)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Steward Lodge" }),
+        );
+    }
+
+    let mut steward = PlaceEntityCommand::from_prefab("npc.ranger", [-32.0, -32.0]);
+    let _ = steward.apply(&mut doc, registry, prefabs);
+    let steward_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("steward placed");
+    if let Some(rec) = doc.entities.get_mut(&steward_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Trial Steward" }),
+        );
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Trial Steward",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Three of mine, three of yours. Begin?"
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/steward_trial.pscript" }),
+        );
+    }
+
+    let mut ledger = PlaceEntityCommand::from_prefab("prop.waystone", [96.0, -32.0]);
+    let _ = ledger.apply(&mut doc, registry, prefabs);
+    let ledger_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("ledger placed");
+    if let Some(rec) = doc.entities.get_mut(&ledger_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Milestone Ledger" }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/milestone_ledger.pscript" }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-32.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    let mut sign = PlaceEntityCommand::from_prefab("prop.signpost", [-128.0, 32.0]);
+    let _ = sign.apply(&mut doc, registry, prefabs);
+    if let Some(sign_id) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&sign_id)
+    {
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Trial Courtyard - 3v3 fixed roster, 1x first-win reward."
+            }),
+        );
+    }
+
+    for pos in [
+        [-256.0, 96.0],
+        [224.0, 96.0],
+        [-256.0, -160.0],
+        [224.0, -160.0],
+    ] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, steward_id, ledger_id)
 }

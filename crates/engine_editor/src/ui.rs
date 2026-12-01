@@ -4204,6 +4204,7 @@ fn draw_start_screen_surface(
     let mut pending_open_sample = false;
     let mut pending_open_with_tour = false;
     let mut pending_new_adventure = false;
+    let mut pending_new_trial = false;
     let mut pending_new_empty = false;
     let mut pending_import_ldtk = false;
     let mut pending_open_file_modal = false;
@@ -4764,25 +4765,31 @@ fn draw_start_screen_surface(
                                     ui.add_space(4.0);
 
                                     let card_gap = 8.0;
-                                    let card_w = ((center_w - 18.0 - card_gap * 2.0) / 3.0)
-                                        .clamp(130.0, 250.0);
+                                    let card_w = ((center_w - 18.0 - card_gap * 3.0) / 4.0)
+                                        .clamp(148.0, 230.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = card_gap;
+                                        ui.spacing_mut().item_spacing = vec2(card_gap, card_gap);
                                         for (idx, title, subtitle, uv) in [
                                             (
                                                 0usize,
                                                 "Top-down adventure",
-                                                "Player, camera, cottage and starter tiles",
+                                                "Player, cottage & starter tiles",
                                                 atlas_uvs::COTTAGE,
                                             ),
                                             (
                                                 1usize,
-                                                "Empty map",
-                                                "Blank 20 × 12 map with starter tiles",
-                                                atlas_uvs::palette_tile(1),
+                                                "Gated 3v3 trial",
+                                                "Steward, ledger & 5 guard rules",
+                                                atlas_uvs::WAYSTONE,
                                             ),
                                             (
                                                 2usize,
+                                                "Empty map",
+                                                "Blank 20 x 12 starter grid",
+                                                atlas_uvs::palette_tile(1),
+                                            ),
+                                            (
+                                                3usize,
                                                 "Import LDtk level",
                                                 "Import `.ldtk` layers & entities",
                                                 atlas_uvs::palette_tile(4),
@@ -4873,7 +4880,8 @@ fn draw_start_screen_surface(
                                             if triggered {
                                                 match idx {
                                                     0 => pending_new_adventure = true,
-                                                    1 => pending_new_empty = true,
+                                                    1 => pending_new_trial = true,
+                                                    2 => pending_new_empty = true,
                                                     _ => pending_import_ldtk = true,
                                                 }
                                             }
@@ -4889,6 +4897,7 @@ fn draw_start_screen_surface(
                                         studio,
                                         &q,
                                         &mut pending_open_with_tour,
+                                        &mut pending_new_trial,
                                     );
                                 }
                             });
@@ -4902,7 +4911,7 @@ fn draw_start_screen_surface(
                         vec2(right_col_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour);
+                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial);
                         },
                     );
                 }
@@ -4928,6 +4937,8 @@ fn draw_start_screen_surface(
         }
     } else if pending_new_adventure {
         studio.request_open_sample();
+    } else if pending_new_trial {
+        studio.request_open_trial_template();
     } else if pending_new_empty {
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
@@ -4958,14 +4969,20 @@ fn draw_start_learn_cards(
     studio: &mut StudioState,
     q: &str,
     pending_open_with_tour: &mut bool,
+    pending_new_trial: &mut bool,
 ) {
     let p = palette_for(studio.theme);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
     ui.add_space(4.0);
-    for (title, sub) in [
-        ("Paint your first path", "Tiles · 5 min"),
-        ("Make a character talk", "Scripts · 5 min"),
-        ("Play, test and fix a problem", "Play and Problems · 4 min"),
+    for (title, sub, opens_trial) in [
+        ("Paint your first path", "Tiles · 5 min", false),
+        ("Make a character talk", "Scripts · 5 min", false),
+        ("Build a gated 3v3 trial", "Recipes · 5 min", true),
+        (
+            "Play, test and fix a problem",
+            "Play and Problems · 4 min",
+            false,
+        ),
     ] {
         if !q.is_empty()
             && !title.to_ascii_lowercase().contains(q)
@@ -4984,7 +5001,11 @@ fn draw_start_learn_cards(
                 );
                 paint_focus_ring(ui, &r, studio.theme);
                 if r.clicked() {
-                    *pending_open_with_tour = true;
+                    if opens_trial {
+                        *pending_new_trial = true;
+                    } else {
+                        *pending_open_with_tour = true;
+                    }
                 }
                 ui.label(RichText::new(sub).size(11.0).color(p.text_tertiary));
             });
@@ -5019,6 +5040,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
         StudioModal::UnsavedChangesPrompt { ref pending } => {
             let action_desc = match pending {
                 PendingDestructiveAction::OpenSample => "opening Meadowbrook Sample",
+                PendingDestructiveAction::OpenTrialTemplate => "opening Trial Courtyard template",
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",

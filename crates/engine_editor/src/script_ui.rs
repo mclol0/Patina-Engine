@@ -271,11 +271,7 @@ pub fn draw_inspector_behavior_section(
                                 .strong()
                                 .color(p.text_tertiary),
                         );
-                        for tpl in [
-                            BehaviorTemplateKind::TalkingCharacter,
-                            BehaviorTemplateKind::ToggleMarker,
-                            BehaviorTemplateKind::EmptyScript,
-                        ] {
+                        for tpl in BehaviorTemplateKind::ALL {
                             let btn = ui.button(
                                 RichText::new(format!("{}  —  {}", tpl.label(), tpl.summary()))
                                     .size(12.5),

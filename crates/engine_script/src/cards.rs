@@ -42,6 +42,89 @@ object ToggleMarker
 end
 "#;
 
+/// Reusable gated 3v3 trial recipe (`T-78` creator template: 5 guard rules, strict ASCII <= 85 chars).
+pub const STEWARD_TRIAL_TEMPLATE: &str = r#"# Reusable gated 3v3 trial recipe (copy and replace [brackets] for your project):
+# - Steward NPC: [name], at [place], after [chain] + free roam are both set.
+# - Slot 1: [species] Lv [n], signature [technique] - the opener.
+# - Slot 2: [species] Lv [n+1], signature [technique] - pressure.
+# - Slot 3: [species] Lv [n+2], signature [technique] - the anchor (optional 1x cure).
+# - Exclusion rule: keep one rare species OUT of the fixed 3-slot trial roster.
+# - First-win reward: 1x [existing item id] checked AFTER won-flag guard; losses safe.
+object StewardTrial
+  param chain_done: Bool = true
+  param free_roam_open: Bool = true
+  param party_size: Int = 3
+  param accept_offer: Bool = true
+  param simulate_win: Bool = true
+  state offer_shown: Bool = false
+  state trial_won: Bool = false
+
+  proc resolve_trial_outcome(challenger: Entity)
+    if not simulate_win
+      say "Trial lost. Nothing taken. Try again any time." to challenger
+    else
+      if not trial_won
+        set trial_won = true
+        say "Trial won. One Steward Draught, steward-issued." to challenger
+      else
+        say "Practice win. No reward - honour only." to challenger
+      end
+    end
+  end
+
+  on interact(player)
+    if not chain_done or not free_roam_open
+      say "Complete the local chain and open free roam first." to player
+    else
+      if party_size < 3
+        say "A trial takes three. Bring three." to player
+      else
+        if not offer_shown
+          set offer_shown = true
+          say "Three of mine, three of yours. Begin?" to player
+        else
+          set offer_shown = false
+          if not accept_offer
+            say "No hurry. The trial stands when you are ready." to player
+          else
+            call resolve_trial_outcome(challenger: player)
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
+/// Reusable seen-based milestone ledger recipe (`T-78` creator template: strict ASCII <= 85 chars).
+pub const MILESTONE_LEDGER_TEMPLATE: &str = r#"# Reusable seen-based milestone ledger recipe (replace [1..4] and [ledger place]):
+# - Logs one SEEN entry per zone after free roam opens; no payout required by template.
+object MilestoneLedger
+  param free_roam_open: Bool = true
+  param zones_total: Int = 4
+  state zones_seen: Int = 0
+  state ledger_complete: Bool = false
+
+  on interact(player)
+    if not free_roam_open
+      say "Open free roam before stamping zone milestones." to player
+    else
+      if ledger_complete
+        say "Ledger complete: every zone witnessed." to player
+      else
+        set zones_seen = zones_seen + 1
+        if zones_seen >= zones_total
+          set ledger_complete = true
+          say "Ledger complete: every zone witnessed." to player
+        else
+          say "Ledger stamped: zone witnessed." to player
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)
