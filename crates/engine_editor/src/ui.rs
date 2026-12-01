@@ -98,6 +98,46 @@ fn paint_atlas_in_rect(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: A
     );
 }
 
+/// Paints a `16x16` base starter icon (`32x32` atlas cell) at exact `2x` whole-number integer
+/// pixel dimensions (`32.0 x 32.0`, pixel-snapped `min`) inside a Start Screen template header (`T-104` / `#845`).
+fn paint_start_template_icon_2x(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: AtlasUv) {
+    let dst = if uv.px_size == [32, 32] {
+        let min = Pos2::new(
+            (rect.center().x - 16.0).round(),
+            (rect.center().y - 16.0).round(),
+        );
+        Rect::from_min_size(min, vec2(32.0, 32.0))
+    } else {
+        let inner = rect.shrink2(vec2(8.0, 2.0));
+        let aspect = uv.px_size[0].max(1) as f32 / uv.px_size[1].max(1) as f32;
+        let fit = if inner.width() / inner.height().max(1.0) > aspect {
+            vec2(
+                (inner.height() * aspect).round().max(1.0),
+                inner.height().round().max(1.0),
+            )
+        } else {
+            vec2(
+                inner.width().round().max(1.0),
+                (inner.width() / aspect).round().max(1.0),
+            )
+        };
+        let min = Pos2::new(
+            (inner.center().x - fit.x * 0.5).round(),
+            (inner.center().y - fit.y * 0.5).round(),
+        );
+        Rect::from_min_size(min, fit)
+    };
+    ui.painter().image(
+        atlas_tex_id,
+        dst,
+        Rect::from_min_max(
+            Pos2::new(uv.min[0], uv.min[1]),
+            Pos2::new(uv.max[0], uv.max[1]),
+        ),
+        Color32::WHITE,
+    );
+}
+
 /// Draws the entire Patina Studio desktop frame inside `root_ui` (`egui 0.37` root `Ui`).
 pub fn draw_studio_ui(
     root_ui: &mut Ui,
@@ -4842,9 +4882,9 @@ fn draw_start_screen_surface(
                                             let card_h = if compact_height {
                                                 88.0
                                             } else if compact_width {
-                                                112.0
+                                                108.0
                                             } else {
-                                                144.0
+                                                122.0
                                             };
                                             let (crect, _) = ui.allocate_exact_size(
                                                 vec2(card_w, card_h),
@@ -4874,9 +4914,9 @@ fn draw_start_screen_surface(
                                             let art_h = if compact_height {
                                                 38.0
                                             } else if compact_width {
-                                                54.0
+                                                50.0
                                             } else {
-                                                78.0
+                                                56.0
                                             };
                                             let art_r = Rect::from_min_size(
                                                 crect.min + vec2(4.0, 4.0),
@@ -4887,9 +4927,9 @@ fn draw_start_screen_surface(
                                                 CornerRadius::same(6),
                                                 Color32::from_rgb(164, 214, 104),
                                             );
-                                            paint_atlas_in_rect(
+                                            paint_start_template_icon_2x(
                                                 ui,
-                                                art_r.shrink(8.0),
+                                                art_r,
                                                 atlas_tex_id,
                                                 uv,
                                             );
@@ -5469,7 +5509,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
 }
 
 /// Renders the standalone `640x360` `1x` (and HD-scalable) **"While You Were Away" Reconnect Digest**
-/// banner + fixed 5-section panel over the live pixel-art game viewport (`T-101` §7 & §9 banner-fit proof).
+/// banner + unified 5-section card stack over the live pixel-art game viewport (`T-101` §7 & `T-104` `#845`).
 fn draw_reconnect_digest_game_frame_preview(
     root_ui: &mut Ui,
     studio: &mut StudioState,
@@ -5495,11 +5535,11 @@ fn draw_reconnect_digest_game_frame_preview(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            // Subtle dark scrim so pixel-art square remains visible behind the crisp 640x360 banners
+            // Subtle backdrop dim over the pixel-art scene
             ui.painter().rect_filled(
                 full,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(12, 16, 18, 138),
+                Color32::from_rgba_unmultiplied(10, 14, 16, 156),
             );
 
             let pad_x = 14.0;
@@ -5510,7 +5550,7 @@ fn draw_reconnect_digest_game_frame_preview(
             ui.painter().rect_filled(
                 banner_r,
                 CornerRadius::same(6),
-                Color32::from_rgb(22, 27, 30),
+                Color32::from_rgba_unmultiplied(20, 25, 28, 248),
             );
             ui.painter().rect_stroke(
                 banner_r,
@@ -5539,21 +5579,42 @@ fn draw_reconnect_digest_game_frame_preview(
                 p.text_secondary,
             );
 
-            // Fixed 5-section digest panel (`Needs You`, `Mentions`, `Progress`, `World` max 5, `Resume`)
+            // Unified 5-section digest panel (`alpha = 245/255 = 96.1% >= 92%` so sprites never ghost behind text)
             let card_r = Rect::from_min_max(
                 Pos2::new(full.min.x + pad_x, full.min.y + 48.0),
-                Pos2::new(full.max.x - pad_x, full.max.y - 10.0),
+                Pos2::new(full.max.x - pad_x, full.max.y - 12.0),
             );
             ui.painter().rect_filled(
                 card_r,
                 CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(20, 24, 27, 242),
+                Color32::from_rgba_unmultiplied(18, 22, 25, 245),
             );
             ui.painter().rect_stroke(
                 card_r,
                 CornerRadius::same(7),
                 Stroke::new(1.0, p.border_default),
                 StrokeKind::Inside,
+            );
+
+            // Exact-ID search strip at top of panel
+            let search_r = Rect::from_min_max(
+                Pos2::new(card_r.min.x + 10.0, card_r.min.y + 8.0),
+                Pos2::new(card_r.max.x - 10.0, card_r.min.y + 32.0),
+            );
+            ui.painter()
+                .rect_filled(search_r, CornerRadius::same(5), p.bg_raised);
+            ui.painter().rect_stroke(
+                search_r,
+                CornerRadius::same(5),
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                Pos2::new(search_r.min.x + 8.0, search_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Exact ID search: #101  ·  0 flags, 0 rewards, 0 unlocks on view",
+                egui::FontId::proportional(10.5),
+                p.text_tertiary,
             );
 
             let rows: [(&str, &str, Color32); 4] = [
@@ -5579,11 +5640,12 @@ fn draw_reconnect_digest_game_frame_preview(
                 ),
             ];
 
-            let mut y = card_r.min.y + 10.0;
+            let card_gap = 6.0;
+            let mut y = search_r.max.y + card_gap;
             for (sec, detail, badge_col) in rows {
                 let row_r = Rect::from_min_max(
                     Pos2::new(card_r.min.x + 10.0, y),
-                    Pos2::new(card_r.max.x - 10.0, y + 42.0),
+                    Pos2::new(card_r.max.x - 10.0, y + 44.0),
                 );
                 ui.painter()
                     .rect_filled(row_r, CornerRadius::same(5), p.bg_panel);
@@ -5594,46 +5656,54 @@ fn draw_reconnect_digest_game_frame_preview(
                     StrokeKind::Inside,
                 );
                 ui.painter().text(
-                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 13.0),
+                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 14.0),
                     egui::Align2::LEFT_CENTER,
                     sec,
                     egui::FontId::proportional(11.5),
                     badge_col,
                 );
                 ui.painter().text(
-                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 29.0),
+                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 30.0),
                     egui::Align2::LEFT_CENTER,
                     detail,
                     egui::FontId::proportional(10.5),
                     p.text_secondary,
                 );
-                y += 47.0;
+                y += 44.0 + card_gap;
             }
 
-            // Search bar preview + Section 5 Resume button (`"Back to where I left off"`)
-            let search_r = Rect::from_min_max(
-                Pos2::new(card_r.min.x + 10.0, y + 2.0),
-                Pos2::new(card_r.min.x + 318.0, y + 30.0),
+            // Section 5 (`"5. Resume"`) rendered as a unified card matching Sections 1-4,
+            // with the `"Back to where I left off"` button enclosed directly inside it (`#845`)!
+            let sec5_r = Rect::from_min_max(
+                Pos2::new(card_r.min.x + 10.0, y),
+                Pos2::new(card_r.max.x - 10.0, y + 50.0),
             );
             ui.painter()
-                .rect_filled(search_r, CornerRadius::same(5), p.bg_raised);
+                .rect_filled(sec5_r, CornerRadius::same(5), p.bg_panel);
             ui.painter().rect_stroke(
-                search_r,
+                sec5_r,
                 CornerRadius::same(5),
                 Stroke::new(1.0, p.border_subtle),
                 StrokeKind::Inside,
             );
             ui.painter().text(
-                Pos2::new(search_r.min.x + 8.0, search_r.center().y),
+                Pos2::new(sec5_r.min.x + 8.0, sec5_r.min.y + 16.0),
                 egui::Align2::LEFT_CENTER,
-                "Exact ID #101  ·  0 flags / 0 rewards on view",
+                "5. Resume",
+                egui::FontId::proportional(11.5),
+                p.copper_text,
+            );
+            ui.painter().text(
+                Pos2::new(sec5_r.min.x + 8.0, sec5_r.min.y + 34.0),
+                egui::Align2::LEFT_CENTER,
+                "Resume target: Village Square Bench (once)",
                 egui::FontId::proportional(10.5),
-                p.text_tertiary,
+                p.text_secondary,
             );
 
             let resume_r = Rect::from_min_max(
-                Pos2::new(card_r.max.x - 196.0, y + 2.0),
-                Pos2::new(card_r.max.x - 10.0, y + 30.0),
+                Pos2::new(sec5_r.max.x - 196.0, sec5_r.min.y + 9.0),
+                Pos2::new(sec5_r.max.x - 10.0, sec5_r.max.y - 9.0),
             );
             ui.painter()
                 .rect_filled(resume_r, CornerRadius::same(6), p.copper);
@@ -5643,22 +5713,6 @@ fn draw_reconnect_digest_game_frame_preview(
                 "Back to where I left off",
                 egui::FontId::proportional(11.5),
                 Color32::WHITE,
-            );
-
-            let footer_y = card_r.max.y - 14.0;
-            ui.painter().text(
-                Pos2::new(card_r.min.x + 12.0, footer_y),
-                egui::Align2::LEFT_CENTER,
-                "5. Resume target: Village Square Bench (once)",
-                egui::FontId::proportional(10.5),
-                p.text_secondary,
-            );
-            ui.painter().text(
-                Pos2::new(card_r.max.x - 12.0, footer_y),
-                egui::Align2::RIGHT_CENTER,
-                "640x360 1x fit",
-                egui::FontId::proportional(10.0),
-                p.text_tertiary,
             );
         });
 }
