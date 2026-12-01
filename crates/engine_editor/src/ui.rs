@@ -5014,6 +5014,7 @@ fn draw_start_screen_surface(
                         |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("start_right_learn_scroll")
+                                .auto_shrink([false, false])
                                 .max_height(body_h)
                                 .show(ui, |ui| {
                                     draw_start_learn_cards(
@@ -5101,6 +5102,13 @@ fn draw_start_learn_cards(
     pending_new_digest: &mut bool,
 ) {
     let p = palette_for(studio.theme);
+    let col_w = ui.available_width();
+    let learn_frame = Frame::NONE
+        .fill(p.bg_panel)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .inner_margin(Margin::symmetric(10, 3));
+    let learn_inner_w = (col_w - learn_frame.total_margin().sum().x).max(120.0);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
     ui.add_space(2.0);
     for (title, sub, target_kind) in [
@@ -5123,48 +5131,45 @@ fn draw_start_learn_cards(
         {
             continue;
         }
-        Frame::NONE
-            .fill(p.bg_panel)
-            .corner_radius(CornerRadius::same(8))
-            .stroke(Stroke::new(1.0, p.border_subtle))
-            .inner_margin(Margin::symmetric(10, 3))
-            .show(ui, |ui| {
-                let r = ui.add(
-                    egui::Button::new(semibold(title, 11.5).color(p.text_primary)).frame(false),
-                );
-                paint_focus_ring(ui, &r, studio.theme);
-                if r.clicked() {
-                    match target_kind {
-                        1 => *pending_new_trial = true,
-                        2 => *pending_new_approach = true,
-                        3 => *pending_new_supply = true,
-                        4 => *pending_new_roster = true,
-                        5 => *pending_new_digest = true,
-                        _ => *pending_open_with_tour = true,
-                    }
+        learn_frame.show(ui, |ui| {
+            ui.set_width(learn_inner_w);
+            let r =
+                ui.add(egui::Button::new(semibold(title, 11.5).color(p.text_primary)).frame(false));
+            paint_focus_ring(ui, &r, studio.theme);
+            if r.clicked() {
+                match target_kind {
+                    1 => *pending_new_trial = true,
+                    2 => *pending_new_approach = true,
+                    3 => *pending_new_supply = true,
+                    4 => *pending_new_roster = true,
+                    5 => *pending_new_digest = true,
+                    _ => *pending_open_with_tour = true,
                 }
-                ui.label(RichText::new(sub).size(10.0).color(p.text_tertiary));
-            });
+            }
+            ui.label(RichText::new(sub).size(10.0).color(p.text_tertiary));
+        });
         ui.add_space(2.5);
     }
 
     ui.add_space(4.0);
-    Frame::NONE
+    let whats_new_frame = Frame::NONE
         .fill(p.bg_panel)
         .corner_radius(CornerRadius::same(8))
         .stroke(Stroke::new(1.0, p.copper))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.label(semibold("What's new in 0.1", 12.5).color(p.copper_text));
-            ui.add_space(3.0);
-            for bullet in [
-                "• Paint, place and inspect in Simple mode, then press Play.",
-                "• Import LDtk levels directly into `.scene.json`.",
-                "• Help works offline. Press F1 on anything.",
-            ] {
-                ui.label(RichText::new(bullet).size(11.5).color(p.text_secondary));
-            }
-        });
+        .inner_margin(Margin::symmetric(10, 8));
+    let whats_new_inner_w = (col_w - whats_new_frame.total_margin().sum().x).max(120.0);
+    whats_new_frame.show(ui, |ui| {
+        ui.set_width(whats_new_inner_w);
+        ui.label(semibold("What's new in 0.1", 12.5).color(p.copper_text));
+        ui.add_space(3.0);
+        for bullet in [
+            "• Paint, place and inspect in Simple mode, then press Play.",
+            "• Import LDtk levels directly into `.scene.json`.",
+            "• Help works offline. Press F1 on anything.",
+        ] {
+            ui.label(RichText::new(bullet).size(11.5).color(p.text_secondary));
+        }
+    });
 }
 
 fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {

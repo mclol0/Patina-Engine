@@ -306,3 +306,145 @@ fn t104_start_screen_template_icons_are_exact_32x32_2x_integer_and_zero_clipped_
         }
     }
 }
+
+#[test]
+fn t105_start_screen_1440x900_learn_cards_share_uniform_column_width_matching_whats_new() {
+    let mut studio = StudioState::new_with_sample();
+    studio.open_modal(StudioModal::StartScreen);
+
+    let (_atlas_id, rects, texts, _meshes) = run_studio_frame(&mut studio, 1440.0, 900.0);
+
+    let ready_text = texts
+        .iter()
+        .find(|t| t.galley.text().contains("Patina Studio 0.1.0"))
+        .expect("bottom status bar present");
+    let status_bar_top_y = ready_text.pos.y - 6.0;
+
+    let learn_titles = [
+        "Paint your first path",
+        "Make a character talk",
+        "Build a gated 3v3 trial",
+        "Tease a future road",
+        "Price a supply counter",
+        "Swap a party roster",
+        "Build a reconnect digest",
+        "Play, test and fix a problem",
+    ];
+
+    let mut learn_card_rects: Vec<Rect> = Vec::with_capacity(learn_titles.len());
+    for title in learn_titles {
+        let title_shape = texts
+            .iter()
+            .find(|t| t.galley.text() == title && t.pos.x > 1100.0)
+            .unwrap_or_else(|| {
+                panic!("missing right-column learn card title `{title}` at 1440x900")
+            });
+        let probe = title_shape.pos + vec2(4.0, 4.0);
+        let card_rect = rects
+            .iter()
+            .filter(|r| {
+                r.fill.a() > 0
+                    && r.rect.min.x > 1100.0
+                    && r.rect.height() >= 28.0
+                    && r.rect.height() <= 64.0
+                    && r.rect.contains(probe)
+            })
+            .map(|r| r.rect)
+            .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
+            .unwrap_or_else(|| panic!("missing card frame rect enclosing `{title}` at 1440x900"));
+        learn_card_rects.push(card_rect);
+    }
+
+    let whats_new_title = texts
+        .iter()
+        .find(|t| t.galley.text() == "What's new in 0.1" && t.pos.x > 1100.0)
+        .expect("missing `What's new in 0.1` card title at 1440x900");
+    let whats_new_probe = whats_new_title.pos + vec2(4.0, 4.0);
+    let whats_new_rect = rects
+        .iter()
+        .filter(|r| {
+            r.fill.a() > 0
+                && r.rect.min.x > 1100.0
+                && r.rect.height() >= 70.0
+                && r.rect.height() <= 220.0
+                && r.rect.contains(whats_new_probe)
+        })
+        .map(|r| r.rect)
+        .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
+        .expect("missing `What's new in 0.1` frame rect at 1440x900");
+
+    assert!(
+        whats_new_rect.width() >= 240.0,
+        "expected `What's new in 0.1` card to fill 1440x900 right column (>= 240px), got {} ({whats_new_rect:?})",
+        whats_new_rect.width()
+    );
+    assert!(
+        whats_new_rect.max.x <= 1440.0 - 10.0,
+        "`What's new in 0.1` card overflows 1440px right margin: {whats_new_rect:?}"
+    );
+    assert!(
+        whats_new_rect.max.y <= status_bar_top_y,
+        "`What's new in 0.1` card ({whats_new_rect:?}) clips into bottom status bar (top={status_bar_top_y})"
+    );
+
+    let ref_w = learn_card_rects[0].width();
+    for (idx, crect) in learn_card_rects.iter().enumerate() {
+        assert!(
+            (crect.width() - ref_w).abs() <= 0.5,
+            "learn card #{idx} width {} differs from card #0 width {ref_w} ({crect:?})",
+            crect.width()
+        );
+        assert!(
+            (crect.width() - whats_new_rect.width()).abs() <= 0.5
+                && (crect.min.x - whats_new_rect.min.x).abs() <= 0.5
+                && (crect.max.x - whats_new_rect.max.x).abs() <= 0.5,
+            "learn card #{idx} ({crect:?}) must match `What's new in 0.1` x-span ({whats_new_rect:?})"
+        );
+        assert!(
+            crect.max.y <= whats_new_rect.min.y + 0.5 && crect.max.y <= status_bar_top_y,
+            "learn card #{idx} ({crect:?}) overlaps `What's new` or status bar"
+        );
+        if idx > 0 {
+            assert!(
+                crect.min.y >= learn_card_rects[idx - 1].max.y - 0.5,
+                "learn card #{idx} overlaps previous card"
+            );
+        }
+    }
+
+    // Verify 1024x640 compact `Tutorials` filter also renders uniform-width cards with 0 overflow.
+    let mut studio_compact = StudioState::new_with_sample();
+    studio_compact.open_modal(StudioModal::StartScreen);
+    studio_compact.start_category_filter = "Tutorials".to_owned();
+    let (_aid2, rects_compact, texts_compact, _m2) =
+        run_studio_frame(&mut studio_compact, 1024.0, 640.0);
+    let mut compact_widths = Vec::new();
+    for title in ["Paint your first path", "Build a reconnect digest"] {
+        let tshape = texts_compact
+            .iter()
+            .find(|t| t.galley.text() == title)
+            .unwrap_or_else(|| panic!("missing `{title}` in 1024x640 Tutorials view"));
+        let probe = tshape.pos + vec2(4.0, 4.0);
+        let crect = rects_compact
+            .iter()
+            .filter(|r| {
+                r.fill.a() > 0
+                    && r.rect.min.x > 210.0
+                    && r.rect.height() >= 28.0
+                    && r.rect.height() <= 64.0
+                    && r.rect.contains(probe)
+            })
+            .map(|r| r.rect)
+            .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
+            .unwrap_or_else(|| panic!("missing compact learn card frame for `{title}`"));
+        assert!(
+            crect.max.x <= 1024.0 - 10.0,
+            "compact 1024x640 learn card overflows right margin: {crect:?}"
+        );
+        compact_widths.push(crect.width());
+    }
+    assert!(
+        (compact_widths[0] - compact_widths[1]).abs() <= 0.5,
+        "compact 1024x640 learn cards must also share uniform width, got {compact_widths:?}"
+    );
+}
