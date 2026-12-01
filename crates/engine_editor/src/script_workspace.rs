@@ -68,6 +68,8 @@ pub enum BehaviorTemplateKind {
     RestWaystation,
     /// Safe-hub party / roster gate with 8 creator fields & 3 beats (`ROSTER_GATE_TEMPLATE`).
     RosterGate,
+    /// Reusable "While You Were Away" 5-section reconnect digest (`RECONNECT_DIGEST_TEMPLATE`).
+    ReconnectDigest,
     /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
@@ -76,7 +78,7 @@ pub enum BehaviorTemplateKind {
 
 impl BehaviorTemplateKind {
     /// Ordered list of all built-in starter behavior templates.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::TalkingCharacter,
         Self::StewardTrial,
         Self::MilestoneLedger,
@@ -85,6 +87,7 @@ impl BehaviorTemplateKind {
         Self::SupplyCounter,
         Self::RestWaystation,
         Self::RosterGate,
+        Self::ReconnectDigest,
         Self::ToggleMarker,
         Self::EmptyScript,
     ];
@@ -100,6 +103,7 @@ impl BehaviorTemplateKind {
             Self::SupplyCounter => "Supply counter",
             Self::RestWaystation => "Rest waystation",
             Self::RosterGate => "Party / Roster gate",
+            Self::ReconnectDigest => "Reconnect digest",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -116,6 +120,7 @@ impl BehaviorTemplateKind {
             Self::SupplyCounter => "Stock + coin check before spend; all-or-nothing bundle.",
             Self::RestWaystation => "Free rest point with zero coin gate and zero quest flags.",
             Self::RosterGate => "Two-pane squad & page swap gate with read-only inspect.",
+            Self::ReconnectDigest => "Fixed 5-section While You Were Away panel & resume button.",
             Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
@@ -132,6 +137,7 @@ impl BehaviorTemplateKind {
             Self::SupplyCounter => "behaviors/supply_counter.pscript",
             Self::RestWaystation => "behaviors/rest_waystation.pscript",
             Self::RosterGate => "behaviors/roster_gate.pscript",
+            Self::ReconnectDigest => "behaviors/reconnect_digest.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -148,6 +154,7 @@ impl BehaviorTemplateKind {
             Self::SupplyCounter => engine_script::SUPPLY_COUNTER_TEMPLATE,
             Self::RestWaystation => engine_script::REST_WAYSTATION_TEMPLATE,
             Self::RosterGate => engine_script::ROSTER_GATE_TEMPLATE,
+            Self::ReconnectDigest => engine_script::RECONNECT_DIGEST_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }
@@ -497,7 +504,7 @@ impl DisposableManualPreview {
         let mut runtime = ScriptRuntime::new().with_limits(ExecutionLimits {
             max_instructions: 1_000,
             max_call_depth: 8,
-            max_effects_per_invocation: 16,
+            max_effects_per_invocation: 32,
             max_timers_per_instance: 16,
         });
         runtime.register_behavior(artifact);

@@ -1275,3 +1275,145 @@ pub fn build_roster_gate_template_scene(
 
     (doc, gate_id, host_id)
 }
+
+/// Builds the playable `"Reconnect Digest"` creator template scene (`T-103` `ReconnectDigest`
+/// notice board + safe-moment bench & village steward, `0` game-specific terms, `Problems 0`).
+pub fn build_reconnect_digest_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Reconnect Digest", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for gy in -6..=5 {
+            for gx in -10..=9 {
+                let pos = IVec2::new(gx, gy);
+                let in_square = (-5..=5).contains(&gx) && (-2..=3).contains(&gy);
+                let in_east_path = (5..=9).contains(&gx) && (0..=1).contains(&gy);
+                let in_pond = (-8..=-6).contains(&gx) && (-5..=-3).contains(&gy);
+                let tid = if in_pond {
+                    5
+                } else if in_square || in_east_path {
+                    3
+                } else {
+                    1
+                };
+                ground.set_tile(pos, tid);
+            }
+        }
+    }
+
+    if let Some(decor) = doc.layer_mut("Decor") {
+        for pos in [IVec2::new(-6, 2), IVec2::new(6, 3), IVec2::new(4, -4)] {
+            decor.set_tile(pos, 6);
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for gy in -5..=-3 {
+            for gx in -8..=-6 {
+                col.set_tile(IVec2::new(gx, gy), 8);
+            }
+        }
+    }
+
+    let mut hall = PlaceEntityCommand::from_prefab("prop.cottage", [-64.0, -128.0]);
+    let _ = hall.apply(&mut doc, registry, prefabs);
+    if let Some(hid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&hid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Square Hall" }));
+    }
+
+    // Reconnect Digest board owning `behaviors/reconnect_digest.pscript`.
+    let mut board = PlaceEntityCommand::from_prefab("prop.signpost", [-32.0, -32.0]);
+    let _ = board.apply(&mut doc, registry, prefabs);
+    let board_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("digest board placed");
+    if let Some(rec) = doc.entities.get_mut(&board_id) {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Digest Board" }));
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "While You Were Away: Needs You, Mentions, Progress, World, Resume."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/reconnect_digest.pscript" }),
+        );
+    }
+
+    // Last-safe-moment bench (`resume_target`).
+    let mut safe_bench = PlaceEntityCommand::from_prefab("prop.waystone", [96.0, -32.0]);
+    let _ = safe_bench.apply(&mut doc, registry, prefabs);
+    if let Some(bid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&bid)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Village Square Bench" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": ""
+            }),
+        );
+    }
+
+    let mut steward = PlaceEntityCommand::from_prefab("npc.ranger", [160.0, 32.0]);
+    let _ = steward.apply(&mut doc, registry, prefabs);
+    let steward_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("square steward placed");
+    if let Some(rec) = doc.entities.get_mut(&steward_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Square Steward" }),
+        );
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Square Steward",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Check the square board to see what changed while you were away."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/guide.pscript" }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-32.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-256.0, 128.0], [224.0, 128.0], [256.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, board_id, steward_id)
+}

@@ -131,6 +131,8 @@ pub enum PendingDestructiveAction {
     OpenSupplyTemplate,
     /// Replace current scene with `"Roster Gate"` (`T-93` safe-hub party / roster gate template).
     OpenRosterTemplate,
+    /// Replace current scene with `"Reconnect Digest"` (`T-103` While You Were Away digest template).
+    OpenDigestTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -972,6 +974,8 @@ pub struct StudioState {
     pub cursor_tile: IVec2,
     /// Full-viewport Focus View toggle (`F11`) hiding side/bottom docks temporarily.
     pub focus_map_view: bool,
+    /// Standalone `640x360` `1x` Reconnect Digest banner preview (`--digest-banner`).
+    pub digest_banner_preview: bool,
     /// Patina Script (`.pscript`) dual-view workspace, compiler, and offline `F1` manual (`T-21`).
     pub scripts: ScriptWorkspaceState,
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
@@ -1067,6 +1071,7 @@ impl StudioState {
             },
             cursor_tile: IVec2::ZERO,
             focus_map_view: false,
+            digest_banner_preview: false,
             scripts,
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
@@ -1469,6 +1474,17 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Reconnect Digest"` creator template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_digest_template(&mut self) {
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenDigestTemplate,
+            });
+        } else {
+            self.open_digest_template_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -1583,6 +1599,7 @@ impl StudioState {
                 | PendingDestructiveAction::OpenApproachTemplate
                 | PendingDestructiveAction::OpenSupplyTemplate
                 | PendingDestructiveAction::OpenRosterTemplate
+                | PendingDestructiveAction::OpenDigestTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
         if replacing {
@@ -1616,6 +1633,10 @@ impl StudioState {
             }
             PendingDestructiveAction::OpenRosterTemplate => {
                 self.open_roster_template_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenDigestTemplate => {
+                self.open_digest_template_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -1989,6 +2010,80 @@ impl StudioState {
             self.scripts.selected_manual_symbol = "Recipe: Party / Roster Gate".to_owned();
             let _ = self.scripts.run_selected_manual_example();
         }
+    }
+
+    /// Loads the `"Reconnect Digest"` creator template scene (`ReconnectDigest` + `Guide`, `0` diagnostics).
+    pub fn open_digest_template_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/reconnect_digest.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, board_id, _steward_id) =
+            crate::sample::build_reconnect_digest_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let digest_script = BehaviorTemplateKind::ReconnectDigest
+            .default_asset_path()
+            .to_owned();
+        let guide_script = BehaviorTemplateKind::TalkingCharacter
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&digest_script, BehaviorTemplateKind::ReconnectDigest),
+            (&guide_script, BehaviorTemplateKind::TalkingCharacter),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&digest_script, false);
+        self.files.register_script_entry(&guide_script, false);
+        self.scripts.owner_entity = Some(board_id);
+        self.scripts.active_script = Some(digest_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(board_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Reconnect Digest' While You Were Away creator template.",
+        );
+    }
+
+    /// Opens `"Reconnect Digest"` directly into `ReconnectDigest` Cards view + `F1` recipe (`--digest-cards`).
+    pub fn apply_digest_template_cards_showcase(&mut self) {
+        self.open_digest_template_scene();
+        if let Some(board_id) = self.selected_entity {
+            self.open_script_for_entity(board_id, "behaviors/reconnect_digest.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol = "Recipe: Reconnect Digest".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
+    }
+
+    /// Opens `"Reconnect Digest"` in standalone `640x360` `1x` / HD banner-fit preview mode (`--digest-banner`).
+    pub fn apply_digest_banner_preview_showcase(&mut self) {
+        self.open_digest_template_scene();
+        self.selected_entity = None;
+        self.camera.show_grid = false;
+        self.digest_banner_preview = true;
     }
 
     /// Replaces `doc` with a clean blank template scene.

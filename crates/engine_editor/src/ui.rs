@@ -114,6 +114,10 @@ pub fn draw_studio_ui(
     }
 
     studio.camera.pixels_per_point = ctx.pixels_per_point();
+    if studio.digest_banner_preview {
+        draw_reconnect_digest_game_frame_preview(root_ui, studio, ui_state, viewport_tex_id);
+        return;
+    }
 
     let window_logical_width = root_ui.available_width();
     let compact_width = window_logical_width < 1180.0;
@@ -4209,6 +4213,7 @@ fn draw_start_screen_surface(
     let mut pending_new_approach = false;
     let mut pending_new_supply = false;
     let mut pending_new_roster = false;
+    let mut pending_new_digest = false;
     let mut pending_new_empty = false;
     let mut pending_import_ldtk = false;
     let mut pending_open_file_modal = false;
@@ -4811,12 +4816,18 @@ fn draw_start_screen_surface(
                                             ),
                                             (
                                                 5usize,
+                                                "Reconnect digest",
+                                                "While You Were Away & resume",
+                                                atlas_uvs::BOULDER,
+                                            ),
+                                            (
+                                                6usize,
                                                 "Empty map",
                                                 "Blank 20 x 12 starter grid",
                                                 atlas_uvs::palette_tile(1),
                                             ),
                                             (
-                                                6usize,
+                                                7usize,
                                                 "Import LDtk level",
                                                 "Import `.ldtk` layers & entities",
                                                 atlas_uvs::palette_tile(4),
@@ -4926,7 +4937,8 @@ fn draw_start_screen_surface(
                                                     2 => pending_new_approach = true,
                                                     3 => pending_new_supply = true,
                                                     4 => pending_new_roster = true,
-                                                    5 => pending_new_empty = true,
+                                                    5 => pending_new_digest = true,
+                                                    6 => pending_new_empty = true,
                                                     _ => pending_import_ldtk = true,
                                                 }
                                             }
@@ -4946,6 +4958,7 @@ fn draw_start_screen_surface(
                                         &mut pending_new_approach,
                                         &mut pending_new_supply,
                                         &mut pending_new_roster,
+                                        &mut pending_new_digest,
                                     );
                                 }
                             });
@@ -4972,6 +4985,7 @@ fn draw_start_screen_surface(
                                         &mut pending_new_approach,
                                         &mut pending_new_supply,
                                         &mut pending_new_roster,
+                                        &mut pending_new_digest,
                                     );
                                 });
                         },
@@ -5007,6 +5021,8 @@ fn draw_start_screen_surface(
         studio.request_open_supply_template();
     } else if pending_new_roster {
         studio.request_open_roster_template();
+    } else if pending_new_digest {
+        studio.request_open_digest_template();
     } else if pending_new_empty {
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
@@ -5042,10 +5058,11 @@ fn draw_start_learn_cards(
     pending_new_approach: &mut bool,
     pending_new_supply: &mut bool,
     pending_new_roster: &mut bool,
+    pending_new_digest: &mut bool,
 ) {
     let p = palette_for(studio.theme);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
-    ui.add_space(3.0);
+    ui.add_space(2.0);
     for (title, sub, target_kind) in [
         ("Paint your first path", "Tiles · 5 min", 0u8),
         ("Make a character talk", "Scripts · 5 min", 0u8),
@@ -5053,6 +5070,7 @@ fn draw_start_learn_cards(
         ("Tease a future road", "Recipes · 4 min", 2u8),
         ("Price a supply counter", "Recipes · 4 min", 3u8),
         ("Swap a party roster", "Recipes · 4 min", 4u8),
+        ("Build a reconnect digest", "Recipes · 4 min", 5u8),
         (
             "Play, test and fix a problem",
             "Play and Problems · 4 min",
@@ -5069,10 +5087,10 @@ fn draw_start_learn_cards(
             .fill(p.bg_panel)
             .corner_radius(CornerRadius::same(8))
             .stroke(Stroke::new(1.0, p.border_subtle))
-            .inner_margin(Margin::symmetric(10, 4))
+            .inner_margin(Margin::symmetric(10, 3))
             .show(ui, |ui| {
                 let r = ui.add(
-                    egui::Button::new(semibold(title, 12.0).color(p.text_primary)).frame(false),
+                    egui::Button::new(semibold(title, 11.5).color(p.text_primary)).frame(false),
                 );
                 paint_focus_ring(ui, &r, studio.theme);
                 if r.clicked() {
@@ -5081,12 +5099,13 @@ fn draw_start_learn_cards(
                         2 => *pending_new_approach = true,
                         3 => *pending_new_supply = true,
                         4 => *pending_new_roster = true,
+                        5 => *pending_new_digest = true,
                         _ => *pending_open_with_tour = true,
                     }
                 }
-                ui.label(RichText::new(sub).size(10.5).color(p.text_tertiary));
+                ui.label(RichText::new(sub).size(10.0).color(p.text_tertiary));
             });
-        ui.add_space(3.0);
+        ui.add_space(2.5);
     }
 
     ui.add_space(4.0);
@@ -5123,6 +5142,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                     "opening Supply Waystation template"
                 }
                 PendingDestructiveAction::OpenRosterTemplate => "opening Roster Gate template",
+                PendingDestructiveAction::OpenDigestTemplate => "opening Reconnect Digest template",
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",
@@ -5446,4 +5466,199 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                 });
         }
     }
+}
+
+/// Renders the standalone `640x360` `1x` (and HD-scalable) **"While You Were Away" Reconnect Digest**
+/// banner + fixed 5-section panel over the live pixel-art game viewport (`T-101` §7 & §9 banner-fit proof).
+fn draw_reconnect_digest_game_frame_preview(
+    root_ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    viewport_tex_id: egui::TextureId,
+) {
+    let p = palette_for(studio.theme);
+    let rect = root_ui.available_rect_before_wrap();
+    let ppp = root_ui.ctx().pixels_per_point().max(1.0);
+    ui_state.viewport_pixel_size = [
+        ((rect.width() * ppp).round() as u32).max(64),
+        ((rect.height() * ppp).round() as u32).max(64),
+    ];
+    studio.camera.center_world = glam::Vec2::ZERO;
+
+    egui::CentralPanel::default()
+        .frame(Frame::NONE.fill(p.bg_app))
+        .show(root_ui, |ui| {
+            let full = ui.available_rect_before_wrap();
+            ui.painter().image(
+                viewport_tex_id,
+                full,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            // Subtle dark scrim so pixel-art square remains visible behind the crisp 640x360 banners
+            ui.painter().rect_filled(
+                full,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(12, 16, 18, 138),
+            );
+
+            let pad_x = 14.0;
+            let banner_r = Rect::from_min_max(
+                Pos2::new(full.min.x + pad_x, full.min.y + 10.0),
+                Pos2::new(full.max.x - pad_x, full.min.y + 42.0),
+            );
+            ui.painter().rect_filled(
+                banner_r,
+                CornerRadius::same(6),
+                Color32::from_rgb(22, 27, 30),
+            );
+            ui.painter().rect_stroke(
+                banner_r,
+                CornerRadius::same(6),
+                Stroke::new(1.0, p.copper),
+                StrokeKind::Inside,
+            );
+            let stripe_r = Rect::from_min_max(
+                banner_r.min,
+                Pos2::new(banner_r.min.x + 5.0, banner_r.max.y),
+            );
+            ui.painter()
+                .rect_filled(stripe_r, CornerRadius::same(6), p.copper);
+            ui.painter().text(
+                Pos2::new(banner_r.min.x + 13.0, banner_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "While You Were Away",
+                egui::FontId::proportional(13.5),
+                p.text_primary,
+            );
+            ui.painter().text(
+                Pos2::new(banner_r.min.x + 168.0, banner_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Meadowbrook  |  Welcome back to the village square.",
+                egui::FontId::proportional(11.0),
+                p.text_secondary,
+            );
+
+            // Fixed 5-section digest panel (`Needs You`, `Mentions`, `Progress`, `World` max 5, `Resume`)
+            let card_r = Rect::from_min_max(
+                Pos2::new(full.min.x + pad_x, full.min.y + 48.0),
+                Pos2::new(full.max.x - pad_x, full.max.y - 10.0),
+            );
+            ui.painter().rect_filled(
+                card_r,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(20, 24, 27, 242),
+            );
+            ui.painter().rect_stroke(
+                card_r,
+                CornerRadius::same(7),
+                Stroke::new(1.0, p.border_default),
+                StrokeKind::Inside,
+            );
+
+            let rows: [(&str, &str, Color32); 4] = [
+                (
+                    "1. Needs You",
+                    "#101 Oldest request waiting  ·  #102 Second request waiting",
+                    p.copper_text,
+                ),
+                (
+                    "2. Mentions",
+                    "Direct reply on thread #101 (Trail opens without moving cursor)",
+                    p.accent_text,
+                ),
+                (
+                    "3. Progress",
+                    "Bridge repair delivery finished.",
+                    p.text_primary,
+                ),
+                (
+                    "4. World (5/5)",
+                    "Notice board · Creek ford · South orchard · Mill wheel · East bridge",
+                    p.text_secondary,
+                ),
+            ];
+
+            let mut y = card_r.min.y + 10.0;
+            for (sec, detail, badge_col) in rows {
+                let row_r = Rect::from_min_max(
+                    Pos2::new(card_r.min.x + 10.0, y),
+                    Pos2::new(card_r.max.x - 10.0, y + 42.0),
+                );
+                ui.painter()
+                    .rect_filled(row_r, CornerRadius::same(5), p.bg_panel);
+                ui.painter().rect_stroke(
+                    row_r,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, p.border_subtle),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 13.0),
+                    egui::Align2::LEFT_CENTER,
+                    sec,
+                    egui::FontId::proportional(11.5),
+                    badge_col,
+                );
+                ui.painter().text(
+                    Pos2::new(row_r.min.x + 8.0, row_r.min.y + 29.0),
+                    egui::Align2::LEFT_CENTER,
+                    detail,
+                    egui::FontId::proportional(10.5),
+                    p.text_secondary,
+                );
+                y += 47.0;
+            }
+
+            // Search bar preview + Section 5 Resume button (`"Back to where I left off"`)
+            let search_r = Rect::from_min_max(
+                Pos2::new(card_r.min.x + 10.0, y + 2.0),
+                Pos2::new(card_r.min.x + 318.0, y + 30.0),
+            );
+            ui.painter()
+                .rect_filled(search_r, CornerRadius::same(5), p.bg_raised);
+            ui.painter().rect_stroke(
+                search_r,
+                CornerRadius::same(5),
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                Pos2::new(search_r.min.x + 8.0, search_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Exact ID #101  ·  0 flags / 0 rewards on view",
+                egui::FontId::proportional(10.5),
+                p.text_tertiary,
+            );
+
+            let resume_r = Rect::from_min_max(
+                Pos2::new(card_r.max.x - 196.0, y + 2.0),
+                Pos2::new(card_r.max.x - 10.0, y + 30.0),
+            );
+            ui.painter()
+                .rect_filled(resume_r, CornerRadius::same(6), p.copper);
+            ui.painter().text(
+                resume_r.center(),
+                egui::Align2::CENTER_CENTER,
+                "Back to where I left off",
+                egui::FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+
+            let footer_y = card_r.max.y - 14.0;
+            ui.painter().text(
+                Pos2::new(card_r.min.x + 12.0, footer_y),
+                egui::Align2::LEFT_CENTER,
+                "5. Resume target: Village Square Bench (once)",
+                egui::FontId::proportional(10.5),
+                p.text_secondary,
+            );
+            ui.painter().text(
+                Pos2::new(card_r.max.x - 12.0, footer_y),
+                egui::Align2::RIGHT_CENTER,
+                "640x360 1x fit",
+                egui::FontId::proportional(10.0),
+                p.text_tertiary,
+            );
+        });
 }

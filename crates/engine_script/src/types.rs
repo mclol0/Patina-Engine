@@ -732,6 +732,22 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::ROSTER_GATE_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Reconnect Digest".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Reconnect Digest".to_owned(),
+                summary: "Drop-in 'While You Were Away' reconnect digest with fixed 5-section order (1. Needs You oldest-first designated-responder only, 2. Mentions, 3. Progress, 4. World newest-first capped at 5, 5. Resume 'Back to where I left off'), exact-ID search, cursor-safe trail view, partial-sync fallback, and 0 flags or rewards on view.".to_owned(),
+                signature: "object ReconnectDigest\n  # Fixed order: 1. Needs You  2. Mentions  3. Progress\n  #   4. World (max 5)  5. Resume: Back to where I left off\n  # Knobs: project_name, world_greeting, world_source_1..5,\n  #   resume_target, accent_color_token\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("project_name".to_owned(), "Text".to_owned(), "Project name shown in the reconnect banner.".to_owned()),
+                    ("world_greeting".to_owned(), "Text".to_owned(), "One-line world greeting below While You Were Away.".to_owned()),
+                    ("resume_target".to_owned(), "Text".to_owned(), "Last safe moment returned to once by Resume.".to_owned()),
+                    ("accent_color_token".to_owned(), "Text".to_owned(), "Theme accent token (layout and section order stay fixed).".to_owned()),
+                ],
+                example_pscript: crate::cards::RECONNECT_DIGEST_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

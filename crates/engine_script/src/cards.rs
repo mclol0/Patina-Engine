@@ -409,6 +409,139 @@ object RosterGate
 end
 "#;
 
+/// Reusable "While You Were Away" Reconnect Digest recipe (`T-103` creator template:
+/// fixed 5-section order, byte-for-byte §5 copy, §6 creator knobs, strict ASCII <= 85 chars).
+pub const RECONNECT_DIGEST_TEMPLATE: &str = r#"# Fill-in template (Reconnect Digest - edit section 6 knobs in Inspector):
+# - Fixed order: 1. Needs You, 2. Mentions, 3. Progress, 4. World, 5. Resume.
+# - Needs You: designated responder only, oldest first; survives open and restart;
+#   clears 1 item only on act or dismiss with reason; broadcasts excluded.
+# - Search & trail: exact-ID only; trail view never moves the digest cursor.
+# - Guardrails: 0 persistent flags, 0 rewards, 0 unlocks; World capped at 5.
+object ReconnectDigest
+  param project_name: Text = "Meadowbrook"
+  param world_greeting: Text = "Welcome back to the village square."
+  param world_source_1: Text = "East bridge timber repaired."
+  param world_source_2: Text = "Mill wheel turning steady."
+  param world_source_3: Text = "South orchard path swept."
+  param world_source_4: Text = "Creek ford stones marked."
+  param world_source_5: Text = "Square notice board updated."
+  param resume_target: Text = "Village Square Bench"
+  param accent_color_token: Text = "copper"
+  param mode: Int = 1
+  param designated_items: Int = 2
+  param designated_responder: Bool = false
+  param has_dismiss_reason: Bool = true
+  param search_id: Int = 101
+  param world_extra_overflow: Int = 2
+  state needs_cleared: Int = 0
+  state digest_cursor: Int = 3
+  state sync_ready: Bool = false
+  state resumed_once: Bool = false
+
+  on interact(player)
+    if mode == 1
+      say "While You Were Away" to player
+      say world_greeting to player
+      say "1. Needs You" to player
+      if designated_items - needs_cleared < 1
+        say "Nothing needs you right now." to player
+      else
+        if needs_cleared == 0
+          say "Needs You #101: Oldest request waiting." to player
+          if designated_items - needs_cleared > 1
+            say "Needs You #102: Second request waiting." to player
+          end
+        else
+          say "Needs You #102: Second request waiting." to player
+        end
+      end
+      say "2. Mentions" to player
+      say "Mentions: Direct reply on thread #101." to player
+      say "3. Progress" to player
+      say "Progress: Bridge repair delivery finished." to player
+      say "4. World" to player
+      say world_source_5 to player
+      say world_source_4 to player
+      say world_source_3 to player
+      say world_source_2 to player
+      say world_source_1 to player
+      say "5. Resume" to player
+      say "Back to where I left off" to player
+    else
+      if mode == 2
+        if designated_items - needs_cleared > 0
+          set needs_cleared = needs_cleared + 1
+          say "Acted on 1 Needs You item." to player
+        else
+          say "Nothing needs you right now." to player
+        end
+      else
+        if mode == 3
+          if not has_dismiss_reason
+            say "Dismiss this? A reason helps the team." to player
+          else
+            if designated_items - needs_cleared > 0
+              set needs_cleared = needs_cleared + 1
+              say "Dismissed 1 item with reason." to player
+            else
+              say "Nothing needs you right now." to player
+            end
+          end
+        else
+          if mode == 4
+            if designated_responder
+              say "Designated item queued in Needs You." to player
+            else
+              say "Plain broadcast routed to World only." to player
+            end
+          else
+            if mode == 5
+              if search_id == 101
+                say "Match #101: Oldest request waiting." to player
+              else
+                if search_id == 102
+                  say "Match #102: Second request waiting." to player
+                else
+                  say "No match for that ID. Check and retry." to player
+                end
+              end
+            else
+              if mode == 6
+                say "Trail #101-1: Timber order posted." to player
+                say "Trail #101-2: Direct reply on thread #101." to player
+              else
+                if mode == 7
+                  if not resumed_once
+                    set resumed_once = true
+                    say "Back to where I left off" to player
+                    say resume_target to player
+                  else
+                    say "Already at last safe moment." to player
+                  end
+                else
+                  if not sync_ready
+                    set sync_ready = true
+                    say "Still catching up - showing what we have." to player
+                  else
+                    say "While You Were Away" to player
+                    say "1. Needs You" to player
+                    say "2. Mentions" to player
+                    say "3. Progress" to player
+                    say "4. World" to player
+                    say "5. Resume" to player
+                    say "Back to where I left off" to player
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)

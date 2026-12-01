@@ -61,6 +61,12 @@ pub struct StudioLaunchOptions {
     pub start_roster_template: bool,
     /// Open the `Roster Gate` creator template directly into `RosterGate` Cards view (`--roster-cards`).
     pub start_roster_cards_demo: bool,
+    /// Open the `Reconnect Digest` creator template (`--digest-template`).
+    pub start_digest_template: bool,
+    /// Open the `Reconnect Digest` creator template directly into `ReconnectDigest` Cards view (`--digest-cards`).
+    pub start_digest_cards_demo: bool,
+    /// Render the standalone `640x360` `1x` / HD `While You Were Away` banner-fit preview (`--digest-banner`).
+    pub start_digest_banner_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -130,7 +136,13 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.start_roster_cards_demo {
+    if options.start_digest_banner_demo {
+        studio.apply_digest_banner_preview_showcase();
+    } else if options.start_digest_cards_demo {
+        studio.apply_digest_template_cards_showcase();
+    } else if options.start_digest_template {
+        studio.open_digest_template_scene();
+    } else if options.start_roster_cards_demo {
         studio.apply_roster_template_cards_showcase();
     } else if options.start_roster_template {
         studio.open_roster_template_scene();
