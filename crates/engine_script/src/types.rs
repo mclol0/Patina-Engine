@@ -659,6 +659,34 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::MILESTONE_LEDGER_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Approach Road Tease".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Approach Road Tease".to_owned(),
+                summary: "Tease-and-return approach road: gate on a seen flag (never items/coins), give Ledger-complete priority so lines never stack, emit one tease per talk, exclude one unrevealed species, and grant zero rewards or flags.".to_owned(),
+                signature: "object ApproachAnchor\n  # 1. Gate on seen_gate first\n  # 2. Ledger-complete priority (never stack)\n  # 3. One tease line per talk; exclude 1 rare\n  # 4. Walk back reuses rest point; 0 rewards\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("seen_gate".to_owned(), "Bool".to_owned(), "True once the prerequisite epilogue/seen flag is set.".to_owned()),
+                    ("ledger_complete".to_owned(), "Bool".to_owned(), "When true, takes priority over tease lines.".to_owned()),
+                    ("approach_walked".to_owned(), "Bool".to_owned(), "True on return after walking the approach road.".to_owned()),
+                ],
+                example_pscript: crate::cards::APPROACH_ANCHOR_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
+            ManualEntry {
+                symbol: "Recipe: 3-Line Signpost Cycle".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > 3-Line Signpost Cycle".to_owned(),
+                summary: "Turn-back signpost cycle: rotates three lines in order (way back, single rest point, unopened area beyond) and loops cleanly without granting flags, items, or portals.".to_owned(),
+                signature: "object ApproachSignpost\n  # Click 1: way back   Click 2: single rest point\n  # Click 3: [future area]: beyond, unopened.\n  state click_step: Int = 0\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("seen_gate".to_owned(), "Bool".to_owned(), "Shows full 3-line approach cycle once seen_gate is set.".to_owned()),
+                ],
+                example_pscript: crate::cards::APPROACH_SIGNPOST_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

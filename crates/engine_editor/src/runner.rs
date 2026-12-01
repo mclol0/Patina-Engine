@@ -49,6 +49,10 @@ pub struct StudioLaunchOptions {
     pub start_trial_template: bool,
     /// Open the `Trial Courtyard` creator template directly into `StewardTrial` Cards view (`--trial-cards`).
     pub start_trial_cards_demo: bool,
+    /// Open the `Approach Road` creator template (`--approach-template`).
+    pub start_approach_template: bool,
+    /// Open the `Approach Road` creator template directly into `ApproachAnchor` Cards view (`--approach-cards`).
+    pub start_approach_cards_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -118,7 +122,11 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.start_trial_cards_demo {
+    if options.start_approach_cards_demo {
+        studio.apply_approach_template_cards_showcase();
+    } else if options.start_approach_template {
+        studio.open_approach_template_scene();
+    } else if options.start_trial_cards_demo {
         studio.apply_trial_template_cards_showcase();
     } else if options.start_trial_template {
         studio.open_trial_template_scene();

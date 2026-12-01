@@ -4198,6 +4198,7 @@ fn draw_start_screen_surface(
     let content = root_ui.available_rect_before_wrap();
     let modal_w = content.width().max(640.0);
     let modal_h = content.height().max(480.0);
+    let compact_height = modal_h < 700.0;
     let show_right_learn_col = modal_w >= 1180.0 && !compact_width;
     let recent_col_w = if compact_width { 204.0 } else { 236.0 };
 
@@ -4205,6 +4206,7 @@ fn draw_start_screen_surface(
     let mut pending_open_with_tour = false;
     let mut pending_new_adventure = false;
     let mut pending_new_trial = false;
+    let mut pending_new_approach = false;
     let mut pending_new_empty = false;
     let mut pending_import_ldtk = false;
     let mut pending_open_file_modal = false;
@@ -4218,7 +4220,7 @@ fn draw_start_screen_surface(
         .frame(
             Frame::NONE
                 .fill(p.bg_app)
-                .inner_margin(Margin::symmetric(18, 12)),
+                .inner_margin(Margin::symmetric(18, if compact_height { 8 } else { 12 })),
         )
         .show(root_ui, |ui| {
             // 1. Top Welcome Header Bar
@@ -4358,7 +4360,7 @@ fn draw_start_screen_surface(
 
             ui.separator();
 
-            let body_h = (modal_h - 122.0).max(320.0);
+            let body_h = (modal_h - if compact_height { 102.0 } else { 122.0 }).max(320.0);
             let q = studio.start_search_query.trim().to_ascii_lowercase();
             let cat = if studio.start_category_filter.is_empty() {
                 "All".to_owned()
@@ -4588,12 +4590,12 @@ fn draw_start_screen_surface(
                                         .fill(p.bg_panel)
                                         .corner_radius(CornerRadius::same(10))
                                         .stroke(Stroke::new(1.0, p.border_default))
-                                        .inner_margin(Margin::same(12))
+                                        .inner_margin(Margin::same(if compact_height { 8 } else { 12 }))
                                         .show(ui, |ui| {
                                             let preview_w =
-                                                if compact_width { 220.0 } else { 300.0 };
+                                                if compact_height { 196.0 } else if compact_width { 220.0 } else { 300.0 };
                                             let preview_h =
-                                                if compact_width { 148.0 } else { 188.0 };
+                                                if compact_height { 114.0 } else if compact_width { 134.0 } else { 184.0 };
                                             ui.horizontal_top(|ui| {
                                                 let (hero_rect, _) = ui.allocate_exact_size(
                                                     vec2(preview_w, preview_h),
@@ -4620,19 +4622,22 @@ fn draw_start_screen_surface(
                                                                 .color(p.text_tertiary),
                                                         );
                                                     });
-                                                    ui.add_space(2.0);
+                                                    ui.add_space(if compact_height { 1.0 } else { 2.0 });
                                                     ui.label(
-                                                        semibold("Meadowbrook", 19.0)
-                                                            .color(p.text_primary),
+                                                        semibold(
+                                                            "Meadowbrook",
+                                                            if compact_height { 16.5 } else { 19.0 },
+                                                        )
+                                                        .color(p.text_primary),
                                                     );
                                                     ui.label(
                                                         RichText::new(
                                                             "A cozy village with a path, a guide called Rowan, and starter prefabs. Paint tiles, place a character, then press Play and walk around.",
                                                         )
-                                                        .size(12.5)
+                                                        .size(if compact_height { 11.5 } else { 12.5 })
                                                         .color(p.text_secondary),
                                                     );
-                                                    ui.add_space(6.0);
+                                                    ui.add_space(if compact_height { 3.0 } else { 6.0 });
                                                     ui.horizontal_wrapped(|ui| {
                                                         for pill in [
                                                             "Player & camera",
@@ -4662,7 +4667,7 @@ fn draw_start_screen_surface(
                                                                 });
                                                         }
                                                     });
-                                                    ui.add_space(8.0);
+                                                    ui.add_space(if compact_height { 4.0 } else { 8.0 });
                                                     ui.horizontal_wrapped(|ui| {
                                                         let open_sample_id = Id::unique(
                                                             "patina_start_open_sample_btn",
@@ -4675,9 +4680,11 @@ fn draw_start_screen_surface(
                                                         }
                                                         let btn_w =
                                                             if compact_width { 132.0 } else { 148.0 };
+                                                        let btn_h =
+                                                            if compact_height { 28.0 } else { 34.0 };
                                                         let (btn_rect, _) = ui
                                                             .allocate_exact_size(
-                                                                vec2(btn_w, 34.0),
+                                                                vec2(btn_w, btn_h),
                                                                 Sense::hover(),
                                                             );
                                                         let open_resp = ui.interact(
@@ -4724,7 +4731,7 @@ fn draw_start_screen_surface(
                                                         }
 
                                                         let tour_btn = ui.add_sized(
-                                                            [136.0, 34.0],
+                                                            [136.0, btn_h],
                                                             egui::Button::new("Open with the tour"),
                                                         );
                                                         tour_btn.widget_info(|| {
@@ -4746,7 +4753,7 @@ fn draw_start_screen_surface(
                                                 });
                                             });
                                         });
-                                    ui.add_space(10.0);
+                                    ui.add_space(if compact_height { 5.0 } else { 10.0 });
                                 }
 
                                 // ---- New from template cards ----
@@ -4764,9 +4771,9 @@ fn draw_start_screen_surface(
                                     });
                                     ui.add_space(4.0);
 
-                                    let card_gap = 8.0;
-                                    let card_w = ((center_w - 18.0 - card_gap * 3.0) / 4.0)
-                                        .clamp(148.0, 230.0);
+                                    let card_gap = if compact_height { 6.0 } else { 8.0 };
+                                    let card_w = ((center_w - 18.0 - card_gap * 2.0) / 3.0)
+                                        .clamp(176.0, 265.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(card_gap, card_gap);
                                         for (idx, title, subtitle, uv) in [
@@ -4784,12 +4791,18 @@ fn draw_start_screen_surface(
                                             ),
                                             (
                                                 2usize,
+                                                "Approach road",
+                                                "Seen gate, 3-line sign & return loop",
+                                                atlas_uvs::SIGNPOST,
+                                            ),
+                                            (
+                                                3usize,
                                                 "Empty map",
                                                 "Blank 20 x 12 starter grid",
                                                 atlas_uvs::palette_tile(1),
                                             ),
                                             (
-                                                3usize,
+                                                4usize,
                                                 "Import LDtk level",
                                                 "Import `.ldtk` layers & entities",
                                                 atlas_uvs::palette_tile(4),
@@ -4801,8 +4814,15 @@ fn draw_start_screen_surface(
                                             {
                                                 continue;
                                             }
+                                            let card_h = if compact_height {
+                                                88.0
+                                            } else if compact_width {
+                                                112.0
+                                            } else {
+                                                144.0
+                                            };
                                             let (crect, _) = ui.allocate_exact_size(
-                                                vec2(card_w, if compact_width { 132.0 } else { 156.0 }),
+                                                vec2(card_w, card_h),
                                                 Sense::hover(),
                                             );
                                             let c_resp = ui.interact(
@@ -4826,7 +4846,13 @@ fn draw_start_screen_surface(
                                                     p.bg_panel
                                                 },
                                             );
-                                            let art_h = if compact_width { 66.0 } else { 86.0 };
+                                            let art_h = if compact_height {
+                                                38.0
+                                            } else if compact_width {
+                                                54.0
+                                            } else {
+                                                78.0
+                                            };
                                             let art_r = Rect::from_min_size(
                                                 crect.min + vec2(4.0, 4.0),
                                                 vec2(crect.width() - 8.0, art_h),
@@ -4842,19 +4868,21 @@ fn draw_start_screen_surface(
                                                 atlas_tex_id,
                                                 uv,
                                             );
+                                            let title_y = if compact_height { 11.0 } else { 12.0 };
+                                            let sub_y = if compact_height { 28.0 } else { 32.0 };
                                             ui.painter().text(
-                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + 12.0),
+                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + title_y),
                                                 egui::Align2::LEFT_CENTER,
                                                 title,
-                                                egui::FontId::proportional(13.0),
+                                                egui::FontId::proportional(if compact_height { 12.5 } else { 13.0 }),
                                                 p.text_primary,
                                             );
                                             let sub_clip = Rect::from_min_max(
-                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + 22.0),
-                                                crect.max - vec2(6.0, 4.0),
+                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + 19.0),
+                                                crect.max - vec2(6.0, 3.0),
                                             );
                                             ui.painter().with_clip_rect(sub_clip).text(
-                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + 32.0),
+                                                Pos2::new(crect.min.x + 8.0, art_r.max.y + sub_y),
                                                 egui::Align2::LEFT_CENTER,
                                                 subtitle,
                                                 egui::FontId::proportional(11.0),
@@ -4881,7 +4909,8 @@ fn draw_start_screen_surface(
                                                 match idx {
                                                     0 => pending_new_adventure = true,
                                                     1 => pending_new_trial = true,
-                                                    2 => pending_new_empty = true,
+                                                    2 => pending_new_approach = true,
+                                                    3 => pending_new_empty = true,
                                                     _ => pending_import_ldtk = true,
                                                 }
                                             }
@@ -4898,6 +4927,7 @@ fn draw_start_screen_surface(
                                         &q,
                                         &mut pending_open_with_tour,
                                         &mut pending_new_trial,
+                                        &mut pending_new_approach,
                                     );
                                 }
                             });
@@ -4911,7 +4941,7 @@ fn draw_start_screen_surface(
                         vec2(right_col_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial);
+                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial, &mut pending_new_approach);
                         },
                     );
                 }
@@ -4939,6 +4969,8 @@ fn draw_start_screen_surface(
         studio.request_open_sample();
     } else if pending_new_trial {
         studio.request_open_trial_template();
+    } else if pending_new_approach {
+        studio.request_open_approach_template();
     } else if pending_new_empty {
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
@@ -4970,18 +5002,20 @@ fn draw_start_learn_cards(
     q: &str,
     pending_open_with_tour: &mut bool,
     pending_new_trial: &mut bool,
+    pending_new_approach: &mut bool,
 ) {
     let p = palette_for(studio.theme);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
     ui.add_space(4.0);
-    for (title, sub, opens_trial) in [
-        ("Paint your first path", "Tiles · 5 min", false),
-        ("Make a character talk", "Scripts · 5 min", false),
-        ("Build a gated 3v3 trial", "Recipes · 5 min", true),
+    for (title, sub, target_kind) in [
+        ("Paint your first path", "Tiles · 5 min", 0u8),
+        ("Make a character talk", "Scripts · 5 min", 0u8),
+        ("Build a gated 3v3 trial", "Recipes · 5 min", 1u8),
+        ("Tease a future road", "Recipes · 4 min", 2u8),
         (
             "Play, test and fix a problem",
             "Play and Problems · 4 min",
-            false,
+            0u8,
         ),
     ] {
         if !q.is_empty()
@@ -5001,10 +5035,10 @@ fn draw_start_learn_cards(
                 );
                 paint_focus_ring(ui, &r, studio.theme);
                 if r.clicked() {
-                    if opens_trial {
-                        *pending_new_trial = true;
-                    } else {
-                        *pending_open_with_tour = true;
+                    match target_kind {
+                        1 => *pending_new_trial = true,
+                        2 => *pending_new_approach = true,
+                        _ => *pending_open_with_tour = true,
                     }
                 }
                 ui.label(RichText::new(sub).size(11.0).color(p.text_tertiary));
@@ -5041,6 +5075,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
             let action_desc = match pending {
                 PendingDestructiveAction::OpenSample => "opening Meadowbrook Sample",
                 PendingDestructiveAction::OpenTrialTemplate => "opening Trial Courtyard template",
+                PendingDestructiveAction::OpenApproachTemplate => "opening Approach Road template",
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",

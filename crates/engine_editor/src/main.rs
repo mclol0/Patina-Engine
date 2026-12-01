@@ -59,6 +59,8 @@ fn main() -> std::process::ExitCode {
             "--demo-e1" => opts.apply_demo_e1 = true,
             "--trial-template" => opts.start_trial_template = true,
             "--trial-cards" => opts.start_trial_cards_demo = true,
+            "--approach-template" => opts.start_approach_template = true,
+            "--approach-cards" => opts.start_approach_cards_demo = true,
             "--script-cards" => opts.start_script_cards_demo = true,
             "--script-text" => opts.start_script_text_demo = true,
             "--script-broken-play" => opts.start_script_broken_play_demo = true,

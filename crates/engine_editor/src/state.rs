@@ -125,6 +125,8 @@ pub enum PendingDestructiveAction {
     OpenSample,
     /// Replace current scene with `"Trial Courtyard"` (`T-78` gated 3v3 trial template).
     OpenTrialTemplate,
+    /// Replace current scene with `"Approach Road"` (`T-83` tease-and-return road template).
+    OpenApproachTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -1430,6 +1432,17 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Approach Road"` tease-and-return creator template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_approach_template(&mut self) {
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenApproachTemplate,
+            });
+        } else {
+            self.open_approach_template_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -1541,6 +1554,7 @@ impl StudioState {
             PendingDestructiveAction::NewScene { .. }
                 | PendingDestructiveAction::OpenSample
                 | PendingDestructiveAction::OpenTrialTemplate
+                | PendingDestructiveAction::OpenApproachTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
         if replacing {
@@ -1562,6 +1576,10 @@ impl StudioState {
             }
             PendingDestructiveAction::OpenTrialTemplate => {
                 self.open_trial_template_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenApproachTemplate => {
+                self.open_approach_template_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -1734,6 +1752,72 @@ impl StudioState {
             self.open_script_for_entity(steward_id, "behaviors/steward_trial.pscript");
             self.scripts.view_mode = ScriptViewMode::Cards;
             self.scripts.selected_manual_symbol = "Recipe: Gated 3v3 Trial".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
+    }
+
+    /// Loads the `"Approach Road"` creator template scene (`ApproachAnchor` + `ApproachSignpost`, `0` diagnostics).
+    pub fn open_approach_template_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/approach_road.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, anchor_id, _sign_id) =
+            crate::sample::build_approach_road_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let anchor_script = BehaviorTemplateKind::ApproachAnchor
+            .default_asset_path()
+            .to_owned();
+        let sign_script = BehaviorTemplateKind::ApproachSignpost
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&anchor_script, BehaviorTemplateKind::ApproachAnchor),
+            (&sign_script, BehaviorTemplateKind::ApproachSignpost),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&anchor_script, false);
+        self.files.register_script_entry(&sign_script, false);
+        self.scripts.owner_entity = Some(anchor_id);
+        self.scripts.active_script = Some(anchor_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(anchor_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Approach Road' tease-and-return creator template.",
+        );
+    }
+
+    /// Opens the `"Approach Road"` template directly into `ApproachAnchor` Cards view + `F1` recipe (`--approach-cards`).
+    pub fn apply_approach_template_cards_showcase(&mut self) {
+        self.open_approach_template_scene();
+        if let Some(anchor_id) = self.selected_entity {
+            self.open_script_for_entity(anchor_id, "behaviors/approach_anchor.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol = "Recipe: Approach Road Tease".to_owned();
             let _ = self.scripts.run_selected_manual_example();
         }
     }

@@ -796,3 +796,181 @@ pub fn build_trial_courtyard_template_scene(
 
     (doc, steward_id, ledger_id)
 }
+
+/// Builds the ready-to-play `"Approach Road"` creator template scene (`32 px` grid, `20 x 12` tiles)
+/// demonstrating `start -> mid landmark -> turn-back` with one trailhead rest NPC, an `ApproachAnchor`
+/// steward, and a 3-click `ApproachSignpost` at the closed cliff steps (`0` diagnostics).
+pub fn build_approach_road_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Approach Road", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for y in -6..=5 {
+            for x in -10..=9 {
+                let on_west_trail = (-9..=-2).contains(&x) && (1..=2).contains(&y);
+                let on_mid_climb = (-3..=3).contains(&x) && (-1..=1).contains(&y);
+                let on_rim_ledge = (2..=6).contains(&x) && (-2..=-1).contains(&y);
+                let on_unopened_steps = (7..=9).contains(&x) && (-3..=0).contains(&y);
+                let on_creek = (-4..=2).contains(&x) && (-5..=-4).contains(&y);
+                let tile = if on_creek {
+                    5 // Clear Water
+                } else if on_unopened_steps {
+                    7 // Worn Timber / Stone Treads (blocked by Collision at rim)
+                } else if on_west_trail || on_mid_climb || on_rim_ledge {
+                    3 // Dirt Path
+                } else {
+                    1 // Meadow Grass
+                };
+                ground.set_tile(IVec2::new(x, y), tile);
+            }
+        }
+    }
+
+    if let Some(decor) = doc.layer_mut("Decor") {
+        for pos in [
+            IVec2::new(-7, 0),
+            IVec2::new(-1, 3),
+            IVec2::new(4, 1),
+            IVec2::new(1, -3),
+        ] {
+            decor.set_tile(pos, 6); // Wildflowers
+        }
+    }
+
+    // Close the steps beyond x = 7 so the turn-back rim opens nothing!
+    if let Some(col) = doc.layer_mut("Collision") {
+        for y in -4..=1 {
+            col.set_tile(IVec2::new(7, y), 8);
+        }
+        for y in -3..=-1 {
+            for x in -8..=-6 {
+                col.set_tile(IVec2::new(x, y), 8);
+            }
+        }
+    }
+
+    let mut waystation = PlaceEntityCommand::from_prefab("prop.cottage", [-224.0, -64.0]);
+    let _ = waystation.apply(&mut doc, registry, prefabs);
+    if let Some(wid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&wid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Waystation" }));
+    }
+
+    // Single rest point on the return road (§3 rule: one known rest point, no camp on the rim).
+    let mut rest_npc = PlaceEntityCommand::from_prefab("npc.villager", [-224.0, 32.0]);
+    let _ = rest_npc.apply(&mut doc, registry, prefabs);
+    if let Some(rid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&rid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Rest Keeper" }));
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Rest Keeper",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Rest at the waystation, then walk the ridge road again."
+            }),
+        );
+    }
+
+    // Anchor NPC owning the seen-gated approach tease (`behaviors/approach_anchor.pscript`).
+    let mut anchor = PlaceEntityCommand::from_prefab("npc.ranger", [-32.0, -32.0]);
+    let _ = anchor.apply(&mut doc, registry, prefabs);
+    let anchor_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("anchor placed");
+    if let Some(rec) = doc.entities.get_mut(&anchor_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Approach Steward" }),
+        );
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Approach Steward",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "The ridge path is open walking, and no farther yet."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/approach_anchor.pscript" }),
+        );
+    }
+
+    // Mid-landmark stone marker along the climb.
+    let mut mid_stone = PlaceEntityCommand::from_prefab("prop.waystone", [96.0, -32.0]);
+    let _ = mid_stone.apply(&mut doc, registry, prefabs);
+    if let Some(mid_id) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&mid_id)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Ridge Milestone" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": ""
+            }),
+        );
+    }
+
+    // Turn-back signpost at the foot of the closed steps (`behaviors/approach_signpost.pscript`).
+    let mut sign = PlaceEntityCommand::from_prefab("prop.signpost", [192.0, -32.0]);
+    let _ = sign.apply(&mut doc, registry, prefabs);
+    let sign_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("sign placed");
+    if let Some(rec) = doc.entities.get_mut(&sign_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Turn-Back Signpost" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Upper ridge: beyond, unopened."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/approach_signpost.pscript" }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-128.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-288.0, 128.0], [160.0, 96.0], [224.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, anchor_id, sign_id)
+}

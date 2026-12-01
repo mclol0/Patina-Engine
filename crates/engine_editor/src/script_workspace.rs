@@ -58,6 +58,10 @@ pub enum BehaviorTemplateKind {
     StewardTrial,
     /// Seen-based 4-zone milestone ledger (`MILESTONE_LEDGER_TEMPLATE`).
     MilestoneLedger,
+    /// Seen-gated approach road tease with Ledger-complete priority (`APPROACH_ANCHOR_TEMPLATE`).
+    ApproachAnchor,
+    /// 3-click looping turn-back signpost (`APPROACH_SIGNPOST_TEMPLATE`).
+    ApproachSignpost,
     /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
@@ -66,10 +70,12 @@ pub enum BehaviorTemplateKind {
 
 impl BehaviorTemplateKind {
     /// Ordered list of all built-in starter behavior templates.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::TalkingCharacter,
         Self::StewardTrial,
         Self::MilestoneLedger,
+        Self::ApproachAnchor,
+        Self::ApproachSignpost,
         Self::ToggleMarker,
         Self::EmptyScript,
     ];
@@ -80,6 +86,8 @@ impl BehaviorTemplateKind {
             Self::TalkingCharacter => "Talking character",
             Self::StewardTrial => "Gated 3v3 trial",
             Self::MilestoneLedger => "Milestone ledger",
+            Self::ApproachAnchor => "Approach anchor",
+            Self::ApproachSignpost => "Approach signpost",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -91,6 +99,8 @@ impl BehaviorTemplateKind {
             Self::TalkingCharacter => "Says a welcome line once, then a repeat hint.",
             Self::StewardTrial => "3v3 challenge gated on chain + free roam, 1x first-win reward.",
             Self::MilestoneLedger => "Stamps seen zone milestones up to completion.",
+            Self::ApproachAnchor => "Seen-gated road tease with Ledger priority & 0 grants.",
+            Self::ApproachSignpost => "3-line signpost cycle (back, rest, unopened rim).",
             Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
@@ -102,6 +112,8 @@ impl BehaviorTemplateKind {
             Self::TalkingCharacter => "behaviors/guide.pscript",
             Self::StewardTrial => "behaviors/steward_trial.pscript",
             Self::MilestoneLedger => "behaviors/milestone_ledger.pscript",
+            Self::ApproachAnchor => "behaviors/approach_anchor.pscript",
+            Self::ApproachSignpost => "behaviors/approach_signpost.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -113,6 +125,8 @@ impl BehaviorTemplateKind {
             Self::TalkingCharacter => TALKING_CHARACTER_TEMPLATE,
             Self::StewardTrial => STEWARD_TRIAL_TEMPLATE,
             Self::MilestoneLedger => MILESTONE_LEDGER_TEMPLATE,
+            Self::ApproachAnchor => engine_script::APPROACH_ANCHOR_TEMPLATE,
+            Self::ApproachSignpost => engine_script::APPROACH_SIGNPOST_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }

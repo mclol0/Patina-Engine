@@ -125,6 +125,75 @@ object MilestoneLedger
 end
 "#;
 
+/// Reusable tease-and-return approach road anchor recipe (`T-83` creator template: strict ASCII <= 85 chars).
+pub const APPROACH_ANCHOR_TEMPLATE: &str = r#"# Fill-in template (copy and replace [brackets]):
+# - Anchor NPC: [name], at [home place], owns the tease.
+# - Rest NPC: [name], at [rest place], the only rest point.
+# - Approach: [start] to [mid landmark] to [turn-back].
+# - Turn-back sign: "[future area]: beyond, unopened."
+# - Signpost cycle: 3 lines - back, rest, unopened notice.
+# - Seen gate: tease and flavour fire only after [seen flag] (never item/coin).
+# - Exclusion rule: keep one unrevealed species OUT of every line, sign, banner.
+# - Return rule: walk back reuses rest point; 0 rewards, flags, or stamps.
+object ApproachAnchor
+  param seen_gate: Bool = true
+  param ledger_complete: Bool = false
+  param approach_walked: Bool = false
+  state talk_turn: Int = 0
+
+  on interact(player)
+    if not seen_gate
+      say "Finish the local chapter before walking the ridge road." to player
+    else
+      if ledger_complete
+        say "All field notes logged. The upper road keeps its quiet." to player
+      else
+        if approach_walked
+          say "Ridge road walked and back safe. Rest at the waystation." to player
+        else
+          if talk_turn == 0
+            set talk_turn = 1
+            say "The ridge path is open walking, and no farther yet." to player
+          else
+            set talk_turn = 0
+            say "Walk to the milestone, read the sign, and turn back." to player
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
+/// Reusable 3-line approach signpost cycle recipe (`T-83` creator template: strict ASCII <= 85 chars).
+pub const APPROACH_SIGNPOST_TEMPLATE: &str = r#"# Reusable 3-line approach signpost cycle (replace [places] and [future area]):
+# - Signpost cycle: 3 lines - back, rest, unopened notice, then loop to 1.
+# - Turn-back sign shape: "[future area]: beyond, unopened." (0 rewards/flags).
+object ApproachSignpost
+  param seen_gate: Bool = true
+  state click_step: Int = 0
+
+  on interact(player)
+    if not seen_gate
+      say "Trail notice: stay on the marked road until ready." to player
+    else
+      if click_step == 0
+        set click_step = 1
+        say "Trailhead: village behind, ridge ahead." to player
+      else
+        if click_step == 1
+          set click_step = 2
+          say "Ridge road: rest at the waystation before any climb." to player
+        else
+          set click_step = 0
+          say "Upper ridge: beyond, unopened." to player
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)
