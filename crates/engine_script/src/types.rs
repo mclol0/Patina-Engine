@@ -716,6 +716,22 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::REST_WAYSTATION_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Party / Roster Gate".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Party / Roster Gate".to_owned(),
+                summary: "Safe-hub roster fixture (ledger, bunk board, or locker wall) with 8 Inspector fields (gate_name, party_name, storage_name, page_name, party_limit, open_key, inspect_key, lead_rule_line) and 3 beats: 1. two-pane open, 2. atomic swap with 0-side-effect full-party and last-unit guards (storage never heals; no release action; overflow to first page with room), and 3. read-only inspect (status row only when present).".to_owned(),
+                signature: "object RosterGate\n  # 8 fields: gate_name, party_name, storage_name, page_name,\n  #   party_limit, open_key, inspect_key, lead_rule_line\n  # Beat 1: open  Beat 2: atomic swap  Beat 3: inspect\n  # Storage never heals; 0 encounters; 0 story flags\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("gate_name".to_owned(), "Text".to_owned(), "Title shown on Beat 1 open (e.g. Roster Ledger).".to_owned()),
+                    ("party_limit".to_owned(), "Int".to_owned(), "Max active party units before withdraw refuses or recruit overflows.".to_owned()),
+                    ("beat_mode".to_owned(), "Int".to_owned(), "1 = first/repeat open, 2 = atomic swap/guards, 3 = read-only inspect.".to_owned()),
+                    ("lead_rule_line".to_owned(), "Text".to_owned(), "Refusal line when a spent unit is asked to take the lead.".to_owned()),
+                ],
+                example_pscript: crate::cards::ROSTER_GATE_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

@@ -129,6 +129,8 @@ pub enum PendingDestructiveAction {
     OpenApproachTemplate,
     /// Replace current scene with `"Supply Waystation"` (`T-88` coin-checked counter + free rest template).
     OpenSupplyTemplate,
+    /// Replace current scene with `"Roster Gate"` (`T-93` safe-hub party / roster gate template).
+    OpenRosterTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -1456,6 +1458,17 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Roster Gate"` creator template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_roster_template(&mut self) {
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenRosterTemplate,
+            });
+        } else {
+            self.open_roster_template_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -1569,6 +1582,7 @@ impl StudioState {
                 | PendingDestructiveAction::OpenTrialTemplate
                 | PendingDestructiveAction::OpenApproachTemplate
                 | PendingDestructiveAction::OpenSupplyTemplate
+                | PendingDestructiveAction::OpenRosterTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
         if replacing {
@@ -1598,6 +1612,10 @@ impl StudioState {
             }
             PendingDestructiveAction::OpenSupplyTemplate => {
                 self.open_supply_template_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenRosterTemplate => {
+                self.open_roster_template_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -1903,6 +1921,72 @@ impl StudioState {
             self.scripts.view_mode = ScriptViewMode::Cards;
             self.scripts.selected_manual_symbol =
                 "Recipe: Supply Counter (Coin-Checked)".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
+    }
+
+    /// Loads the `"Roster Gate"` creator template scene (`RosterGate` + `RestWaystation`, `0` diagnostics).
+    pub fn open_roster_template_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/roster_gate.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, gate_id, _host_id) =
+            crate::sample::build_roster_gate_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let gate_script = BehaviorTemplateKind::RosterGate
+            .default_asset_path()
+            .to_owned();
+        let host_script = BehaviorTemplateKind::RestWaystation
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&gate_script, BehaviorTemplateKind::RosterGate),
+            (&host_script, BehaviorTemplateKind::RestWaystation),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&gate_script, false);
+        self.files.register_script_entry(&host_script, false);
+        self.scripts.owner_entity = Some(gate_id);
+        self.scripts.active_script = Some(gate_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(gate_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Roster Gate' safe-hub party & reserve pages creator template.",
+        );
+    }
+
+    /// Opens `"Roster Gate"` directly into `RosterGate` Cards view + `F1` recipe (`--roster-cards`).
+    pub fn apply_roster_template_cards_showcase(&mut self) {
+        self.open_roster_template_scene();
+        if let Some(gate_id) = self.selected_entity {
+            self.open_script_for_entity(gate_id, "behaviors/roster_gate.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol = "Recipe: Party / Roster Gate".to_owned();
             let _ = self.scripts.run_selected_manual_example();
         }
     }

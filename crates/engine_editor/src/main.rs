@@ -63,6 +63,8 @@ fn main() -> std::process::ExitCode {
             "--approach-cards" => opts.start_approach_cards_demo = true,
             "--supply-template" => opts.start_supply_template = true,
             "--supply-cards" => opts.start_supply_cards_demo = true,
+            "--roster-template" => opts.start_roster_template = true,
+            "--roster-cards" => opts.start_roster_cards_demo = true,
             "--script-cards" => opts.start_script_cards_demo = true,
             "--script-text" => opts.start_script_text_demo = true,
             "--script-broken-play" => opts.start_script_broken_play_demo = true,

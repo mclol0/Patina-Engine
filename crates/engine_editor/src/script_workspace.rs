@@ -66,6 +66,8 @@ pub enum BehaviorTemplateKind {
     SupplyCounter,
     /// Free, ungated rest waystation (`REST_WAYSTATION_TEMPLATE`).
     RestWaystation,
+    /// Safe-hub party / roster gate with 8 creator fields & 3 beats (`ROSTER_GATE_TEMPLATE`).
+    RosterGate,
     /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
@@ -74,7 +76,7 @@ pub enum BehaviorTemplateKind {
 
 impl BehaviorTemplateKind {
     /// Ordered list of all built-in starter behavior templates.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::TalkingCharacter,
         Self::StewardTrial,
         Self::MilestoneLedger,
@@ -82,6 +84,7 @@ impl BehaviorTemplateKind {
         Self::ApproachSignpost,
         Self::SupplyCounter,
         Self::RestWaystation,
+        Self::RosterGate,
         Self::ToggleMarker,
         Self::EmptyScript,
     ];
@@ -96,6 +99,7 @@ impl BehaviorTemplateKind {
             Self::ApproachSignpost => "Approach signpost",
             Self::SupplyCounter => "Supply counter",
             Self::RestWaystation => "Rest waystation",
+            Self::RosterGate => "Party / Roster gate",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -111,6 +115,7 @@ impl BehaviorTemplateKind {
             Self::ApproachSignpost => "3-line signpost cycle (back, rest, unopened notice).",
             Self::SupplyCounter => "Stock + coin check before spend; all-or-nothing bundle.",
             Self::RestWaystation => "Free rest point with zero coin gate and zero quest flags.",
+            Self::RosterGate => "Two-pane squad & page swap gate with read-only inspect.",
             Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
@@ -126,6 +131,7 @@ impl BehaviorTemplateKind {
             Self::ApproachSignpost => "behaviors/approach_signpost.pscript",
             Self::SupplyCounter => "behaviors/supply_counter.pscript",
             Self::RestWaystation => "behaviors/rest_waystation.pscript",
+            Self::RosterGate => "behaviors/roster_gate.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -141,6 +147,7 @@ impl BehaviorTemplateKind {
             Self::ApproachSignpost => engine_script::APPROACH_SIGNPOST_TEMPLATE,
             Self::SupplyCounter => engine_script::SUPPLY_COUNTER_TEMPLATE,
             Self::RestWaystation => engine_script::REST_WAYSTATION_TEMPLATE,
+            Self::RosterGate => engine_script::ROSTER_GATE_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }

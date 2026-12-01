@@ -4208,6 +4208,7 @@ fn draw_start_screen_surface(
     let mut pending_new_trial = false;
     let mut pending_new_approach = false;
     let mut pending_new_supply = false;
+    let mut pending_new_roster = false;
     let mut pending_new_empty = false;
     let mut pending_import_ldtk = false;
     let mut pending_open_file_modal = false;
@@ -4773,8 +4774,8 @@ fn draw_start_screen_surface(
                                     ui.add_space(4.0);
 
                                     let card_gap = if compact_height { 6.0 } else { 8.0 };
-                                    let card_w = ((center_w - 18.0 - card_gap * 2.0) / 3.0)
-                                        .clamp(176.0, 265.0);
+                                    let card_w = ((center_w - 18.0 - card_gap * 3.0) / 4.0)
+                                        .clamp(158.0, 215.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = vec2(card_gap, card_gap);
                                         for (idx, title, subtitle, uv) in [
@@ -4793,23 +4794,29 @@ fn draw_start_screen_surface(
                                             (
                                                 2usize,
                                                 "Approach road",
-                                                "Seen gate, 3-line sign & return loop",
+                                                "Seen gate & 3-line signpost",
                                                 atlas_uvs::SIGNPOST,
                                             ),
                                             (
                                                 3usize,
                                                 "Supply counter",
-                                                "Coin-checked shop & free waystation",
+                                                "Coin-checked shop & free rest",
                                                 atlas_uvs::NPC_GUIDE,
                                             ),
                                             (
                                                 4usize,
+                                                "Party / Roster gate",
+                                                "Squad swap, pages & inspect",
+                                                atlas_uvs::PORTAL_PAD,
+                                            ),
+                                            (
+                                                5usize,
                                                 "Empty map",
                                                 "Blank 20 x 12 starter grid",
                                                 atlas_uvs::palette_tile(1),
                                             ),
                                             (
-                                                5usize,
+                                                6usize,
                                                 "Import LDtk level",
                                                 "Import `.ldtk` layers & entities",
                                                 atlas_uvs::palette_tile(4),
@@ -4918,7 +4925,8 @@ fn draw_start_screen_surface(
                                                     1 => pending_new_trial = true,
                                                     2 => pending_new_approach = true,
                                                     3 => pending_new_supply = true,
-                                                    4 => pending_new_empty = true,
+                                                    4 => pending_new_roster = true,
+                                                    5 => pending_new_empty = true,
                                                     _ => pending_import_ldtk = true,
                                                 }
                                             }
@@ -4937,6 +4945,7 @@ fn draw_start_screen_surface(
                                         &mut pending_new_trial,
                                         &mut pending_new_approach,
                                         &mut pending_new_supply,
+                                        &mut pending_new_roster,
                                     );
                                 }
                             });
@@ -4950,7 +4959,21 @@ fn draw_start_screen_surface(
                         vec2(right_col_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial, &mut pending_new_approach, &mut pending_new_supply);
+                            egui::ScrollArea::vertical()
+                                .id_salt("start_right_learn_scroll")
+                                .max_height(body_h)
+                                .show(ui, |ui| {
+                                    draw_start_learn_cards(
+                                        ui,
+                                        studio,
+                                        &q,
+                                        &mut pending_open_with_tour,
+                                        &mut pending_new_trial,
+                                        &mut pending_new_approach,
+                                        &mut pending_new_supply,
+                                        &mut pending_new_roster,
+                                    );
+                                });
                         },
                     );
                 }
@@ -4982,6 +5005,8 @@ fn draw_start_screen_surface(
         studio.request_open_approach_template();
     } else if pending_new_supply {
         studio.request_open_supply_template();
+    } else if pending_new_roster {
+        studio.request_open_roster_template();
     } else if pending_new_empty {
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
@@ -5007,6 +5032,7 @@ fn draw_start_screen_surface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_start_learn_cards(
     ui: &mut Ui,
     studio: &mut StudioState,
@@ -5015,16 +5041,18 @@ fn draw_start_learn_cards(
     pending_new_trial: &mut bool,
     pending_new_approach: &mut bool,
     pending_new_supply: &mut bool,
+    pending_new_roster: &mut bool,
 ) {
     let p = palette_for(studio.theme);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
-    ui.add_space(4.0);
+    ui.add_space(3.0);
     for (title, sub, target_kind) in [
         ("Paint your first path", "Tiles · 5 min", 0u8),
         ("Make a character talk", "Scripts · 5 min", 0u8),
         ("Build a gated 3v3 trial", "Recipes · 5 min", 1u8),
         ("Tease a future road", "Recipes · 4 min", 2u8),
         ("Price a supply counter", "Recipes · 4 min", 3u8),
+        ("Swap a party roster", "Recipes · 4 min", 4u8),
         (
             "Play, test and fix a problem",
             "Play and Problems · 4 min",
@@ -5041,10 +5069,10 @@ fn draw_start_learn_cards(
             .fill(p.bg_panel)
             .corner_radius(CornerRadius::same(8))
             .stroke(Stroke::new(1.0, p.border_subtle))
-            .inner_margin(Margin::symmetric(10, 5))
+            .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 let r = ui.add(
-                    egui::Button::new(semibold(title, 12.5).color(p.text_primary)).frame(false),
+                    egui::Button::new(semibold(title, 12.0).color(p.text_primary)).frame(false),
                 );
                 paint_focus_ring(ui, &r, studio.theme);
                 if r.clicked() {
@@ -5052,12 +5080,13 @@ fn draw_start_learn_cards(
                         1 => *pending_new_trial = true,
                         2 => *pending_new_approach = true,
                         3 => *pending_new_supply = true,
+                        4 => *pending_new_roster = true,
                         _ => *pending_open_with_tour = true,
                     }
                 }
-                ui.label(RichText::new(sub).size(11.0).color(p.text_tertiary));
+                ui.label(RichText::new(sub).size(10.5).color(p.text_tertiary));
             });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
     }
 
     ui.add_space(4.0);
@@ -5093,6 +5122,7 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                 PendingDestructiveAction::OpenSupplyTemplate => {
                     "opening Supply Waystation template"
                 }
+                PendingDestructiveAction::OpenRosterTemplate => "opening Roster Gate template",
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",

@@ -278,6 +278,137 @@ object RestWaystation
 end
 "#;
 
+/// Reusable Party / Roster Gate recipe (`T-93` creator template: 8 creator fields, 3 beats,
+/// strict ASCII <= 85 chars, 0 Raw fallback, 0 game-specific terms).
+pub const ROSTER_GATE_TEMPLATE: &str = r#"# Fill-in template (Party / Roster Gate - edit defaults in Inspector):
+# - Cast: one stationary host or fixture (ledger or bunk board) in a hub room.
+# - Creator fields: gate_name, party_name, storage_name, page_name,
+#   party_limit, open_key, inspect_key, lead_rule_line.
+# - Beat 1 (first open): title, subtitle, two panes (party, pages), close hint.
+# - Beat 2 (swap): one confirm, atomic 1-way or 2-way; full-party and last-unit
+#   refusals are 0-side-effect and teach the limit in one line.
+# - Beat 3 (inspect): name + level, health n/max, status only when present,
+#   one known skill line, one origin line. Read-only always.
+# - Rules: storage never heals (healing lives at the host service); no release
+#   action; recruitment overflow goes to first page with room in one line;
+#   opening never starts an encounter and never sets a story flag.
+object RosterGate
+  param gate_name: Text = "Roster Ledger"
+  param party_name: Text = "Active Squad"
+  param storage_name: Text = "Reserve Bunks"
+  param page_name: Text = "Page"
+  param party_limit: Int = 6
+  param open_key: Text = "R"
+  param inspect_key: Text = "E"
+  param lead_rule_line: Text = "Too spent to lead. Rest at the host first."
+  param beat_mode: Int = 1
+  param swap_action: Int = 1
+  param active_count: Int = 3
+  param reserve_count: Int = 2
+  param unit_spent: Bool = false
+  param promote_lead: Bool = false
+  param has_status: Bool = false
+  param skill_unlocked: Bool = true
+  param inspect_slot: Int = 1
+  state opened_once: Bool = false
+  state moved_to_storage: Int = 0
+  state moved_to_party: Int = 0
+  state swaps_completed: Int = 0
+  state overflow_paged: Int = 0
+  state lead_swapped: Bool = false
+
+  on interact(player)
+    if beat_mode == 1
+      if not opened_once
+        set opened_once = true
+        say gate_name to player
+        say "Reserve pages hold who rests. Active squad walks." to player
+        say "Left pane: active squad. Right pane: reserve pages." to player
+        say "Press open key or Esc to close. Nothing moves." to player
+      else
+        say "Gate open. Active squad left, reserve pages right." to player
+        if reserve_count + moved_to_storage - moved_to_party + overflow_paged < 1
+          say "This reserve page is empty. Room to wait." to player
+        end
+      end
+    else
+      if beat_mode == 2
+        if swap_action == 1
+          if active_count - moved_to_storage + moved_to_party < 2
+            say "Your last unit stays with you: one must walk beside you." to player
+          else
+            set moved_to_storage = moved_to_storage + 1
+            if unit_spent
+              say "Unit stored on page 1, still spent. Heal at the host." to player
+            else
+              say "Confirmed: unit moved to reserve page 1." to player
+            end
+          end
+        else
+          if swap_action == 2
+            if active_count - moved_to_storage + moved_to_party == party_limit
+              say "Squad is at the party limit. Store one unit first." to player
+            else
+              if promote_lead and unit_spent
+                say lead_rule_line to player
+              else
+                set moved_to_party = moved_to_party + 1
+                if unit_spent
+                  say "Unit joins squad spent. Rest at the host first." to player
+                else
+                  if promote_lead
+                    set lead_swapped = true
+                    say "Confirmed: unit joins and takes the lead." to player
+                  else
+                    say "Confirmed: unit joins the active squad." to player
+                  end
+                end
+              end
+            end
+          else
+            if swap_action == 3
+              if promote_lead and unit_spent
+                say lead_rule_line to player
+              else
+                set swaps_completed = swaps_completed + 1
+                say "Confirmed: swapped one unit each way." to player
+              end
+            else
+              set overflow_paged = overflow_paged + 1
+              say "Squad full: recruit sent to first page with room." to player
+            end
+          end
+        end
+      else
+        say "Scout - Lv 5" to player
+        if unit_spent
+          say "Health 0/24" to player
+        else
+          say "Health 24/24" to player
+        end
+        if has_status
+          say "Status: Tired" to player
+        end
+        if skill_unlocked
+          say "Known skill: Quick Step." to player
+        else
+          say "No new skill unlocked yet." to player
+        end
+        if inspect_slot == 1
+          say "Origin: leads the squad on foot." to player
+        else
+          if inspect_slot == 2
+            say "Origin: walks in the active squad." to player
+          else
+            say "Origin: rests on reserve page 1." to player
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)

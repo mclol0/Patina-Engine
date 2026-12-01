@@ -1135,3 +1135,143 @@ pub fn build_supply_waystation_template_scene(
 
     (doc, clerk_id, keeper_id)
 }
+
+/// Builds the playable `"Roster Gate"` safe-hub creator template scene (`T-93` `RosterGate`
+/// ledger fixture + `RestWaystation` host service, `0` game-specific terms, `Problems 0`).
+pub fn build_roster_gate_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Roster Gate", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for gy in -6..=5 {
+            for gx in -10..=9 {
+                let pos = IVec2::new(gx, gy);
+                let in_courtyard = (-6..=6).contains(&gx) && (-3..=3).contains(&gy);
+                let in_south_walk = (-1..=1).contains(&gx) && (3..=5).contains(&gy);
+                let in_fountain = (-8..=-6).contains(&gx) && (-5..=-4).contains(&gy);
+                let tid = if in_fountain {
+                    5
+                } else if in_courtyard || in_south_walk {
+                    3
+                } else {
+                    1
+                };
+                ground.set_tile(pos, tid);
+            }
+        }
+    }
+
+    if let Some(decor) = doc.layer_mut("Decor") {
+        for pos in [IVec2::new(-7, 2), IVec2::new(7, 2), IVec2::new(5, -4)] {
+            decor.set_tile(pos, 6);
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for gy in -5..=-4 {
+            for gx in -8..=-6 {
+                col.set_tile(IVec2::new(gx, gy), 8);
+            }
+        }
+    }
+
+    let mut hall = PlaceEntityCommand::from_prefab("prop.cottage", [0.0, -128.0]);
+    let _ = hall.apply(&mut doc, registry, prefabs);
+    if let Some(hid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&hid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Depot Lodge" }));
+    }
+
+    // Stationary roster gate fixture (`behaviors/roster_gate.pscript`).
+    let mut gate_fixture = PlaceEntityCommand::from_prefab("prop.waystone", [-64.0, -32.0]);
+    let _ = gate_fixture.apply(&mut doc, registry, prefabs);
+    let gate_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("roster gate placed");
+    if let Some(rec) = doc.entities.get_mut(&gate_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Roster Ledger" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": "Roster Ledger: active squad left, reserve pages right."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/roster_gate.pscript" }),
+        );
+    }
+
+    // Separate host rest service beside the gate (§4 rule: storage never heals; host service heals).
+    let mut host = PlaceEntityCommand::from_prefab("npc.ranger", [96.0, -32.0]);
+    let _ = host.apply(&mut doc, registry, prefabs);
+    let host_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("bunk host placed");
+    if let Some(rec) = doc.entities.get_mut(&host_id) {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Bunk Host" }));
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Bunk Host",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Rest here at the host desk; the ledger beside me holds reserves."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/rest_waystation.pscript" }),
+        );
+    }
+
+    let mut notice = PlaceEntityCommand::from_prefab("prop.signpost", [-160.0, 32.0]);
+    let _ = notice.apply(&mut doc, registry, prefabs);
+    if let Some(nid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&nid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Hub Notice" }));
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Safe hub: swap squad units at the ledger; rest at the host."
+            }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [0.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-256.0, 128.0], [224.0, 128.0], [256.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, gate_id, host_id)
+}

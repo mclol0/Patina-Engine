@@ -57,6 +57,10 @@ pub struct StudioLaunchOptions {
     pub start_supply_template: bool,
     /// Open the `Supply Waystation` creator template directly into `SupplyCounter` Cards view (`--supply-cards`).
     pub start_supply_cards_demo: bool,
+    /// Open the `Roster Gate` creator template (`--roster-template`).
+    pub start_roster_template: bool,
+    /// Open the `Roster Gate` creator template directly into `RosterGate` Cards view (`--roster-cards`).
+    pub start_roster_cards_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -126,7 +130,11 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.start_supply_cards_demo {
+    if options.start_roster_cards_demo {
+        studio.apply_roster_template_cards_showcase();
+    } else if options.start_roster_template {
+        studio.open_roster_template_scene();
+    } else if options.start_supply_cards_demo {
         studio.apply_supply_template_cards_showcase();
     } else if options.start_supply_template {
         studio.open_supply_template_scene();

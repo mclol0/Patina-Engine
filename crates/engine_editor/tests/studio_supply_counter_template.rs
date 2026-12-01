@@ -440,7 +440,8 @@ fn supply_waystation_scene_loads_cleanly_guards_dirty_edits_plays_and_exposes_ex
         scene_issues.is_empty(),
         "Supply Waystation must validate with 0 scene issues: {scene_issues:?}"
     );
-    assert_eq!(BehaviorTemplateKind::ALL.len(), 9);
+    assert!(BehaviorTemplateKind::ALL.contains(&BehaviorTemplateKind::SupplyCounter));
+    assert!(BehaviorTemplateKind::ALL.contains(&BehaviorTemplateKind::RestWaystation));
 
     // Verify exact §5 F1 offline recipe titles, boundary instructions, and ligature safety
     let manual = studio.scripts.behavior_registry.offline_manual();
