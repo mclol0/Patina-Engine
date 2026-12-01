@@ -687,6 +687,35 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::APPROACH_SIGNPOST_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Supply Counter (Coin-Checked)".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Supply Counter (Coin-Checked)".to_owned(),
+                summary: "Copy the SupplyCounter template, fill [brackets], set solo_price and bundle_price as params, map host [balance] and [grant action], press F5 Play, and test at balance = price - 1, price, and price + 1. Only the last two may spend; balance < price changes 0 coins, 0 goods, and 0 flags.".to_owned(),
+                signature: "object SupplyCounter\n  # 1. Stock first (stock 0 refuses, 0 spent)\n  # 2. Coin check (balance < price changes nothing)\n  # 3. Spend + grant together (bundle all-or-nothing)\n  # Boundary check: price - 1, price, price + 1\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("solo_price".to_owned(), "Int".to_owned(), "Price for one solo good; re-price in Inspector.".to_owned()),
+                    ("bundle_price".to_owned(), "Int".to_owned(), "Single bundle price below the sum of solo prices.".to_owned()),
+                    ("buyer_balance".to_owned(), "Int".to_owned(), "Host [balance] preview value (test price - 1, price, price + 1).".to_owned()),
+                    ("stock_count".to_owned(), "Int".to_owned(), "Available stock checked before any coin check.".to_owned()),
+                ],
+                example_pscript: crate::cards::SUPPLY_COUNTER_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
+            ManualEntry {
+                symbol: "Recipe: Rest Waystation (No-Cost Rest)".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Rest Waystation (No-Cost Rest)".to_owned(),
+                summary: "Copy the RestWaystation template, fill [brackets], map the host [rest action], press F5 Play, then test rest, rest again, and decline. Rest costs nothing, gates on nothing, and quest state reads identical after all three.".to_owned(),
+                signature: "object RestWaystation\n  # Free rest: no coin gate, no item gate, 0 quest flags\n  # Test: rest, rest again, and decline_rest = true\n  state rested_here: Bool = false\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("decline_rest".to_owned(), "Bool".to_owned(), "When true, declines rest and changes nothing at all.".to_owned()),
+                ],
+                example_pscript: crate::cards::REST_WAYSTATION_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

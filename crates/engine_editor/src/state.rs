@@ -127,6 +127,8 @@ pub enum PendingDestructiveAction {
     OpenTrialTemplate,
     /// Replace current scene with `"Approach Road"` (`T-83` tease-and-return road template).
     OpenApproachTemplate,
+    /// Replace current scene with `"Supply Waystation"` (`T-88` coin-checked counter + free rest template).
+    OpenSupplyTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -1443,6 +1445,17 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Supply Waystation"` creator template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_supply_template(&mut self) {
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenSupplyTemplate,
+            });
+        } else {
+            self.open_supply_template_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -1555,6 +1568,7 @@ impl StudioState {
                 | PendingDestructiveAction::OpenSample
                 | PendingDestructiveAction::OpenTrialTemplate
                 | PendingDestructiveAction::OpenApproachTemplate
+                | PendingDestructiveAction::OpenSupplyTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
         if replacing {
@@ -1580,6 +1594,10 @@ impl StudioState {
             }
             PendingDestructiveAction::OpenApproachTemplate => {
                 self.open_approach_template_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenSupplyTemplate => {
+                self.open_supply_template_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -1818,6 +1836,73 @@ impl StudioState {
             self.open_script_for_entity(anchor_id, "behaviors/approach_anchor.pscript");
             self.scripts.view_mode = ScriptViewMode::Cards;
             self.scripts.selected_manual_symbol = "Recipe: Approach Road Tease".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
+    }
+
+    /// Loads the `"Supply Waystation"` creator template scene (`SupplyCounter` + `RestWaystation`, `0` diagnostics).
+    pub fn open_supply_template_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/supply_waystation.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, clerk_id, _keeper_id) =
+            crate::sample::build_supply_waystation_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let clerk_script = BehaviorTemplateKind::SupplyCounter
+            .default_asset_path()
+            .to_owned();
+        let keeper_script = BehaviorTemplateKind::RestWaystation
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&clerk_script, BehaviorTemplateKind::SupplyCounter),
+            (&keeper_script, BehaviorTemplateKind::RestWaystation),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&clerk_script, false);
+        self.files.register_script_entry(&keeper_script, false);
+        self.scripts.owner_entity = Some(clerk_id);
+        self.scripts.active_script = Some(clerk_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(clerk_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Supply Waystation' coin-checked counter & rest creator template.",
+        );
+    }
+
+    /// Opens `"Supply Waystation"` directly into `SupplyCounter` Cards view + `F1` recipe (`--supply-cards`).
+    pub fn apply_supply_template_cards_showcase(&mut self) {
+        self.open_supply_template_scene();
+        if let Some(clerk_id) = self.selected_entity {
+            self.open_script_for_entity(clerk_id, "behaviors/supply_counter.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol =
+                "Recipe: Supply Counter (Coin-Checked)".to_owned();
             let _ = self.scripts.run_selected_manual_example();
         }
     }

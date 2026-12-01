@@ -974,3 +974,164 @@ pub fn build_approach_road_template_scene(
 
     (doc, anchor_id, sign_id)
 }
+
+/// Builds the playable `"Supply Waystation"` creator template scene (`T-88` coin-checked
+/// `SupplyCounter` + no-cost `RestWaystation`, `0` Keepkin/canon names, `Problems 0`).
+pub fn build_supply_waystation_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Supply Waystation", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for gy in -6..=5 {
+            for gx in -10..=9 {
+                let pos = IVec2::new(gx, gy);
+                let is_pond = (-8..=-5).contains(&gx) && (-5..=-3).contains(&gy);
+                let is_road = ((-2..=1).contains(&gy) && (-9..=8).contains(&gx))
+                    || ((-2..=2).contains(&gx) && (1..=4).contains(&gy));
+                let tid = if is_pond {
+                    5
+                } else if is_road {
+                    3
+                } else {
+                    1
+                };
+                ground.set_tile(pos, tid);
+            }
+        }
+    }
+
+    if let Some(decor) = doc.layer_mut("Decor") {
+        for pos in [IVec2::new(-6, 3), IVec2::new(5, 3)] {
+            decor.set_tile(pos, 6);
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for gy in -5..=-3 {
+            for gx in -8..=-5 {
+                col.set_tile(IVec2::new(gx, gy), 8);
+            }
+        }
+    }
+
+    let mut stall = PlaceEntityCommand::from_prefab("prop.cottage", [-64.0, -96.0]);
+    let _ = stall.apply(&mut doc, registry, prefabs);
+    if let Some(sid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&sid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Supply Stall" }));
+    }
+
+    let mut clerk = PlaceEntityCommand::from_prefab("npc.ranger", [-64.0, -32.0]);
+    let _ = clerk.apply(&mut doc, registry, prefabs);
+    let clerk_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("clerk placed");
+    if let Some(rec) = doc.entities.get_mut(&clerk_id) {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Supply Clerk" }));
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Supply Clerk",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Counter open. Solo or bundle, coin checked first."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/supply_counter.pscript" }),
+        );
+    }
+
+    let mut bench = PlaceEntityCommand::from_prefab("prop.waystone", [160.0, -96.0]);
+    let _ = bench.apply(&mut doc, registry, prefabs);
+    if let Some(bid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&bid)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Waystation Bench" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": ""
+            }),
+        );
+    }
+
+    let mut keeper = PlaceEntityCommand::from_prefab("npc.villager", [96.0, -32.0]);
+    let _ = keeper.apply(&mut doc, registry, prefabs);
+    let keeper_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("keeper placed");
+    if let Some(rec) = doc.entities.get_mut(&keeper_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Waystation Keeper" }),
+        );
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Waystation Keeper",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Rest here. No coin, no tally, just rest."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/rest_waystation.pscript" }),
+        );
+    }
+
+    let mut sign = PlaceEntityCommand::from_prefab("prop.signpost", [-160.0, 32.0]);
+    let _ = sign.apply(&mut doc, registry, prefabs);
+    if let Some(sign_id) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&sign_id)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Counter Notice" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Supply Counter: coin checked first; free rest beside."
+            }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-16.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-256.0, 128.0], [224.0, 128.0], [256.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, clerk_id, keeper_id)
+}

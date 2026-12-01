@@ -62,6 +62,10 @@ pub enum BehaviorTemplateKind {
     ApproachAnchor,
     /// 3-click looping turn-back signpost (`APPROACH_SIGNPOST_TEMPLATE`).
     ApproachSignpost,
+    /// Coin-checked solo/bundle supply counter (`SUPPLY_COUNTER_TEMPLATE`).
+    SupplyCounter,
+    /// Free, ungated rest waystation (`REST_WAYSTATION_TEMPLATE`).
+    RestWaystation,
     /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
@@ -70,12 +74,14 @@ pub enum BehaviorTemplateKind {
 
 impl BehaviorTemplateKind {
     /// Ordered list of all built-in starter behavior templates.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::TalkingCharacter,
         Self::StewardTrial,
         Self::MilestoneLedger,
         Self::ApproachAnchor,
         Self::ApproachSignpost,
+        Self::SupplyCounter,
+        Self::RestWaystation,
         Self::ToggleMarker,
         Self::EmptyScript,
     ];
@@ -88,6 +94,8 @@ impl BehaviorTemplateKind {
             Self::MilestoneLedger => "Milestone ledger",
             Self::ApproachAnchor => "Approach anchor",
             Self::ApproachSignpost => "Approach signpost",
+            Self::SupplyCounter => "Supply counter",
+            Self::RestWaystation => "Rest waystation",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -100,7 +108,9 @@ impl BehaviorTemplateKind {
             Self::StewardTrial => "3v3 challenge gated on chain + free roam, 1x first-win reward.",
             Self::MilestoneLedger => "Stamps seen zone milestones up to completion.",
             Self::ApproachAnchor => "Seen-gated road tease with Ledger priority & 0 grants.",
-            Self::ApproachSignpost => "3-line signpost cycle (back, rest, unopened rim).",
+            Self::ApproachSignpost => "3-line signpost cycle (back, rest, unopened notice).",
+            Self::SupplyCounter => "Stock + coin check before spend; all-or-nothing bundle.",
+            Self::RestWaystation => "Free rest point with zero coin gate and zero quest flags.",
             Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
@@ -114,6 +124,8 @@ impl BehaviorTemplateKind {
             Self::MilestoneLedger => "behaviors/milestone_ledger.pscript",
             Self::ApproachAnchor => "behaviors/approach_anchor.pscript",
             Self::ApproachSignpost => "behaviors/approach_signpost.pscript",
+            Self::SupplyCounter => "behaviors/supply_counter.pscript",
+            Self::RestWaystation => "behaviors/rest_waystation.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -127,6 +139,8 @@ impl BehaviorTemplateKind {
             Self::MilestoneLedger => MILESTONE_LEDGER_TEMPLATE,
             Self::ApproachAnchor => engine_script::APPROACH_ANCHOR_TEMPLATE,
             Self::ApproachSignpost => engine_script::APPROACH_SIGNPOST_TEMPLATE,
+            Self::SupplyCounter => engine_script::SUPPLY_COUNTER_TEMPLATE,
+            Self::RestWaystation => engine_script::REST_WAYSTATION_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }

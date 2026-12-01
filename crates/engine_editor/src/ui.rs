@@ -4207,6 +4207,7 @@ fn draw_start_screen_surface(
     let mut pending_new_adventure = false;
     let mut pending_new_trial = false;
     let mut pending_new_approach = false;
+    let mut pending_new_supply = false;
     let mut pending_new_empty = false;
     let mut pending_import_ldtk = false;
     let mut pending_open_file_modal = false;
@@ -4797,12 +4798,18 @@ fn draw_start_screen_surface(
                                             ),
                                             (
                                                 3usize,
+                                                "Supply counter",
+                                                "Coin-checked shop & free waystation",
+                                                atlas_uvs::NPC_GUIDE,
+                                            ),
+                                            (
+                                                4usize,
                                                 "Empty map",
                                                 "Blank 20 x 12 starter grid",
                                                 atlas_uvs::palette_tile(1),
                                             ),
                                             (
-                                                4usize,
+                                                5usize,
                                                 "Import LDtk level",
                                                 "Import `.ldtk` layers & entities",
                                                 atlas_uvs::palette_tile(4),
@@ -4910,7 +4917,8 @@ fn draw_start_screen_surface(
                                                     0 => pending_new_adventure = true,
                                                     1 => pending_new_trial = true,
                                                     2 => pending_new_approach = true,
-                                                    3 => pending_new_empty = true,
+                                                    3 => pending_new_supply = true,
+                                                    4 => pending_new_empty = true,
                                                     _ => pending_import_ldtk = true,
                                                 }
                                             }
@@ -4928,6 +4936,7 @@ fn draw_start_screen_surface(
                                         &mut pending_open_with_tour,
                                         &mut pending_new_trial,
                                         &mut pending_new_approach,
+                                        &mut pending_new_supply,
                                     );
                                 }
                             });
@@ -4941,7 +4950,7 @@ fn draw_start_screen_surface(
                         vec2(right_col_w, body_h),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial, &mut pending_new_approach);
+                            draw_start_learn_cards(ui, studio, &q, &mut pending_open_with_tour, &mut pending_new_trial, &mut pending_new_approach, &mut pending_new_supply);
                         },
                     );
                 }
@@ -4971,6 +4980,8 @@ fn draw_start_screen_surface(
         studio.request_open_trial_template();
     } else if pending_new_approach {
         studio.request_open_approach_template();
+    } else if pending_new_supply {
+        studio.request_open_supply_template();
     } else if pending_new_empty {
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
@@ -5003,6 +5014,7 @@ fn draw_start_learn_cards(
     pending_open_with_tour: &mut bool,
     pending_new_trial: &mut bool,
     pending_new_approach: &mut bool,
+    pending_new_supply: &mut bool,
 ) {
     let p = palette_for(studio.theme);
     ui.label(semibold("Learn in five minutes", 14.0).color(p.text_primary));
@@ -5012,6 +5024,7 @@ fn draw_start_learn_cards(
         ("Make a character talk", "Scripts · 5 min", 0u8),
         ("Build a gated 3v3 trial", "Recipes · 5 min", 1u8),
         ("Tease a future road", "Recipes · 4 min", 2u8),
+        ("Price a supply counter", "Recipes · 4 min", 3u8),
         (
             "Play, test and fix a problem",
             "Play and Problems · 4 min",
@@ -5028,7 +5041,7 @@ fn draw_start_learn_cards(
             .fill(p.bg_panel)
             .corner_radius(CornerRadius::same(8))
             .stroke(Stroke::new(1.0, p.border_subtle))
-            .inner_margin(Margin::symmetric(10, 7))
+            .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 let r = ui.add(
                     egui::Button::new(semibold(title, 12.5).color(p.text_primary)).frame(false),
@@ -5038,12 +5051,13 @@ fn draw_start_learn_cards(
                     match target_kind {
                         1 => *pending_new_trial = true,
                         2 => *pending_new_approach = true,
+                        3 => *pending_new_supply = true,
                         _ => *pending_open_with_tour = true,
                     }
                 }
                 ui.label(RichText::new(sub).size(11.0).color(p.text_tertiary));
             });
-        ui.add_space(5.0);
+        ui.add_space(4.0);
     }
 
     ui.add_space(4.0);
@@ -5076,6 +5090,9 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                 PendingDestructiveAction::OpenSample => "opening Meadowbrook Sample",
                 PendingDestructiveAction::OpenTrialTemplate => "opening Trial Courtyard template",
                 PendingDestructiveAction::OpenApproachTemplate => "opening Approach Road template",
+                PendingDestructiveAction::OpenSupplyTemplate => {
+                    "opening Supply Waystation template"
+                }
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",

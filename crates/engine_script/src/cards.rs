@@ -194,6 +194,90 @@ object ApproachSignpost
 end
 "#;
 
+/// Reusable coin-checked supply counter recipe (`T-88` creator template: strict ASCII <= 85 chars).
+pub const SUPPLY_COUNTER_TEMPLATE: &str = r#"# Fill-in template (copy and replace [brackets]):
+# - Counter NPC: [name], at [place], sells [goods].
+# - Currency state: [balance], Int owned by host game HUD (never invented here).
+# - Solo good: [good], price [n], 1 x [good] granted by host [grant action].
+# - Bundle: [bundle], [good] x [a] plus [good 2] x [b], price [bundle price]
+#   below solo sum. One check, one spend, all contents or nothing.
+# - Sold-out rule: if [stock] is 0, refuse before coin check; spend and grant 0.
+# - Guard order: 1. stock first, 2. coin check, 3. spend and grant together.
+object SupplyCounter
+  param solo_price: Int = 40
+  param bundle_price: Int = 90
+  param bundle_doses: Int = 3
+  param stock_count: Int = 2
+  param buyer_balance: Int = 40
+  param choose_bundle: Bool = false
+  param browse_only: Bool = false
+  state greeted: Bool = false
+  state coins_spent: Int = 0
+  state doses_granted: Int = 0
+  state stock_sold: Int = 0
+
+  on interact(player)
+    if browse_only
+      if not greeted
+        say "Counter open. Solo or bundle, coin checked first." to player
+        set greeted = true
+      else
+        say "Back again? Coin checked before any spend." to player
+      end
+    else
+      if stock_count < 1 or stock_sold == stock_count
+        say "Out of stock. Nothing spent today." to player
+      else
+        if choose_bundle
+          if buyer_balance - coins_spent < bundle_price
+            say "Coin short. Nothing spent, nothing sold." to player
+          else
+            set coins_spent = coins_spent + bundle_price
+            set doses_granted = doses_granted + bundle_doses
+            set stock_sold = stock_sold + 1
+            say "Bundle sold. Coin tallied, all in one go." to player
+          end
+        else
+          if buyer_balance - coins_spent < solo_price
+            say "Coin short. Nothing spent, nothing sold." to player
+          else
+            set coins_spent = coins_spent + solo_price
+            set doses_granted = doses_granted + 1
+            set stock_sold = stock_sold + 1
+            say "Sold. One pack item, coin tallied true." to player
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
+/// Reusable no-cost rest waystation recipe (`T-88` creator template: strict ASCII <= 85 chars).
+pub const REST_WAYSTATION_TEMPLATE: &str = r#"# Fill-in template (copy and replace [brackets]):
+# - Keeper NPC: [name], at [place], the only keeper.
+# - Rest action: [rest action], host game full-rest action (called once per rest).
+# - Cost: none. Never coin-gated, item-gated, or flag-gated; 0 quest flags set.
+# - Local state: rested_here (Bool talk state only, never a quest flag).
+object RestWaystation
+  param decline_rest: Bool = false
+  state rested_here: Bool = false
+
+  on interact(player)
+    if decline_rest
+      say "No rest taken. The bench keeps your place." to player
+    else
+      if not rested_here
+        say "Rest here. No coin, no tally, just rest." to player
+        set rested_here = true
+      else
+        say "Rested and ready. The road is yours again." to player
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)

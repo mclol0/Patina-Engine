@@ -53,6 +53,10 @@ pub struct StudioLaunchOptions {
     pub start_approach_template: bool,
     /// Open the `Approach Road` creator template directly into `ApproachAnchor` Cards view (`--approach-cards`).
     pub start_approach_cards_demo: bool,
+    /// Open the `Supply Waystation` creator template (`--supply-template`).
+    pub start_supply_template: bool,
+    /// Open the `Supply Waystation` creator template directly into `SupplyCounter` Cards view (`--supply-cards`).
+    pub start_supply_cards_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -122,7 +126,11 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.start_approach_cards_demo {
+    if options.start_supply_cards_demo {
+        studio.apply_supply_template_cards_showcase();
+    } else if options.start_supply_template {
+        studio.open_supply_template_scene();
+    } else if options.start_approach_cards_demo {
         studio.apply_approach_template_cards_showcase();
     } else if options.start_approach_template {
         studio.open_approach_template_scene();
