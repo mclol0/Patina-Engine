@@ -1417,3 +1417,135 @@ pub fn build_reconnect_digest_template_scene(
 
     (doc, board_id, steward_id)
 }
+
+/// Builds the game-agnostic `"Errand / Notice Board"` in-builder recipe scene (`T-111`):
+/// `Notice Board` (`behaviors/errand_notice_board.pscript`), `Creek Marker`, and `Square Carpenter`.
+pub fn build_errand_notice_board_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Errand Notice Board", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for gy in -6..=5 {
+            for gx in -10..=9 {
+                let pos = IVec2::new(gx, gy);
+                let in_square = (-5..=5).contains(&gx) && (-2..=3).contains(&gy);
+                let in_bridge_path = (5..=9).contains(&gx) && (0..=1).contains(&gy);
+                let in_creek = (-8..=-6).contains(&gx) && (-5..=-3).contains(&gy);
+                let tid = if in_creek {
+                    5
+                } else if in_square || in_bridge_path {
+                    3
+                } else {
+                    1
+                };
+                ground.set_tile(pos, tid);
+            }
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for gy in -5..=-3 {
+            for gx in -8..=-6 {
+                col.set_tile(IVec2::new(gx, gy), 8);
+            }
+        }
+    }
+
+    let mut hall = PlaceEntityCommand::from_prefab("prop.cottage", [-64.0, -128.0]);
+    let _ = hall.apply(&mut doc, registry, prefabs);
+    if let Some(hid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&hid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Village Hall" }));
+    }
+
+    let mut board = PlaceEntityCommand::from_prefab("prop.signpost", [-32.0, -32.0]);
+    let _ = board.apply(&mut doc, registry, prefabs);
+    let board_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("notice board placed");
+    if let Some(rec) = doc.entities.get_mut(&board_id) {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Notice Board" }));
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Village Notice Board: Offered, Accepted, Ready, Done."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/errand_notice_board.pscript" }),
+        );
+    }
+
+    let mut marker = PlaceEntityCommand::from_prefab("prop.waystone", [96.0, -32.0]);
+    let _ = marker.apply(&mut doc, registry, prefabs);
+    if let Some(mid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&mid)
+    {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Creek Marker" }));
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": "Creek bridge timber marker."
+            }),
+        );
+    }
+
+    let mut carpenter = PlaceEntityCommand::from_prefab("npc.ranger", [160.0, 32.0]);
+    let _ = carpenter.apply(&mut doc, registry, prefabs);
+    let carpenter_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("square carpenter placed");
+    if let Some(rec) = doc.entities.get_mut(&carpenter_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Square Carpenter" }),
+        );
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Square Carpenter",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Check the notice board for today's bridge timber count."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/guide.pscript" }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-32.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-256.0, 128.0], [224.0, 128.0], [256.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, board_id, carpenter_id)
+}

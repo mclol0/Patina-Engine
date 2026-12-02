@@ -777,6 +777,22 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::RECONNECT_DIGEST_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Errand / Notice Board".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Errand / Notice Board".to_owned(),
+                summary: "Reusable Errand / Notice Board recipe: board object, offer/accept/return states, and read-only log line out. Reading the board or log sets 0 flags, grants 0 rewards, and starts 0 timers; accepting an errand is the only board action that sets a flag, and the done flag is checked first so repeat turn-ins grant nothing.".to_owned(),
+                signature: "object ErrandNoticeBoard\n  # Shape: board object, offer/accept/return states, log line out\n  # Read-only on interact and read_log: 0 flags, 0 rewards\n  # Done flag checked first: 1x completion, 0 repeat rewards\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("board_title".to_owned(), "Text".to_owned(), "Header shown when inspecting the notice board.".to_owned()),
+                    ("errand_title".to_owned(), "Text".to_owned(), "Short title for the posted errand.".to_owned()),
+                    ("log_active_line".to_owned(), "Text".to_owned(), "Read-only ACTIVE log line once accepted.".to_owned()),
+                    ("log_done_line".to_owned(), "Text".to_owned(), "Read-only DONE log line after turn-in.".to_owned()),
+                ],
+                example_pscript: crate::cards::ERRAND_NOTICE_BOARD_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

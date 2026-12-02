@@ -556,6 +556,130 @@ object ReconnectDigest
 end
 "#;
 
+/// Reusable game-agnostic "Errand / Notice Board" recipe (`T-111` starter recipe:
+/// board object, offer/accept/return states, read-only log line out, done flag
+/// checked first for 1x completion, strict ASCII <= 85 chars).
+pub const ERRAND_NOTICE_BOARD_TEMPLATE: &str = r#"# Fill-in recipe (Errand / Notice Board - edit Inspector knobs):
+# - Shape: board object, offer/accept/return states, log line out.
+# - Reading the board or log sets 0 flags, 0 rewards, and 0 timers.
+# - Accepting an errand is the only board action that sets a flag.
+# - Done flag is checked first on every action; repeat turn-in is a no-op.
+object ErrandNoticeBoard
+  param board_title: Text = "Village Notice Board"
+  param board_subtitle: Text = "Small jobs posted by neighbours."
+  param empty_line: Text = "Nothing pinned today. The square is quiet."
+  param all_done_line: Text = "All caught up. The board thanks you."
+  param errand_title: Text = "Timber Count"
+  param offer_line: Text = "OFFERED: Count three bridge timbers and report."
+  param accepted_line: Text = "ACCEPTED: Check the creek bridge, then return."
+  param ready_line: Text = "READY: Timbers counted. Return to turn in."
+  param turn_in_line: Text = "Timber count logged. One-time reward granted."
+  param repeat_done_line: Text = "Already completed. Nothing owed on repeat."
+  param log_empty_line: Text = "No entries yet. Board work will fill this."
+  param log_active_line: Text = "ACTIVE  Timber Count - check creek timbers."
+  param log_done_line: Text = "DONE    Timber Count - three timbers logged."
+  param has_offer: Bool = true
+  state errand_accepted: Bool = false
+  state errand_ready: Bool = false
+  state errand_done: Bool = false
+  state reward_claimed: Bool = false
+
+  on interact(player)
+    say board_title to player
+    say board_subtitle to player
+    if errand_done
+      say all_done_line to player
+      say log_done_line to player
+    else
+      if not has_offer
+        say empty_line to player
+      else
+        if errand_ready
+          say ready_line to player
+          say log_active_line to player
+        else
+          if errand_accepted
+            say accepted_line to player
+            say log_active_line to player
+          else
+            say offer_line to player
+            say log_empty_line to player
+          end
+        end
+      end
+    end
+  end
+
+  on ui_action(player, verb, arg)
+    if verb == "read_log"
+      if errand_done
+        say log_done_line to player
+      else
+        if errand_accepted
+          say log_active_line to player
+        else
+          say log_empty_line to player
+        end
+      end
+    else
+      if verb == "accept"
+        if errand_done
+          say repeat_done_line to player
+        else
+          if not has_offer
+            say empty_line to player
+          else
+            if errand_accepted
+              say accepted_line to player
+            else
+              set errand_accepted = true
+              say accepted_line to player
+              say log_active_line to player
+            end
+          end
+        end
+      else
+        if verb == "field_step"
+          if errand_done
+            say repeat_done_line to player
+          else
+            if errand_accepted and not errand_ready
+              set errand_ready = true
+              say ready_line to player
+            else
+              if errand_ready
+                say ready_line to player
+              else
+                say offer_line to player
+              end
+            end
+          end
+        else
+          if verb == "turn_in"
+            if errand_done
+              say repeat_done_line to player
+            else
+              if errand_accepted and errand_ready
+                set errand_done = true
+                set reward_claimed = true
+                say turn_in_line to player
+                say log_done_line to player
+              else
+                if errand_accepted
+                  say accepted_line to player
+                else
+                  say offer_line to player
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)
