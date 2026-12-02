@@ -70,6 +70,8 @@ fn main() -> std::process::ExitCode {
             "--digest-banner" => opts.start_digest_banner_demo = true,
             "--errand-template" => opts.start_errand_template = true,
             "--errand-cards" => opts.start_errand_cards_demo = true,
+            "--practice-trial-template" => opts.start_practice_trial_template = true,
+            "--practice-trial-cards" => opts.start_practice_trial_cards_demo = true,
             "--script-cards" => opts.start_script_cards_demo = true,
             "--script-text" => opts.start_script_text_demo = true,
             "--script-broken-play" => opts.start_script_broken_play_demo = true,

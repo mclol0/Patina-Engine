@@ -72,6 +72,8 @@ pub enum BehaviorTemplateKind {
     ReconnectDigest,
     /// Reusable game-agnostic "Errand / Notice Board" recipe (`ERRAND_NOTICE_BOARD_TEMPLATE`).
     ErrandNoticeBoard,
+    /// Reusable game-agnostic "Practice Trial / Tactical Challenge" recipe (`PRACTICE_TRIAL_TEMPLATE`).
+    PracticeTrial,
     /// Toggles an interactive sign/waystone on and off (`TOGGLE_MARKER_TEMPLATE`).
     ToggleMarker,
     /// Minimal valid `object` skeleton (`EMPTY_SCRIPT_TEMPLATE`).
@@ -80,7 +82,7 @@ pub enum BehaviorTemplateKind {
 
 impl BehaviorTemplateKind {
     /// Ordered list of all built-in starter behavior templates.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::TalkingCharacter,
         Self::StewardTrial,
         Self::MilestoneLedger,
@@ -91,6 +93,7 @@ impl BehaviorTemplateKind {
         Self::RosterGate,
         Self::ReconnectDigest,
         Self::ErrandNoticeBoard,
+        Self::PracticeTrial,
         Self::ToggleMarker,
         Self::EmptyScript,
     ];
@@ -108,6 +111,7 @@ impl BehaviorTemplateKind {
             Self::RosterGate => "Party / Roster gate",
             Self::ReconnectDigest => "Reconnect digest",
             Self::ErrandNoticeBoard => "Errand / Notice Board",
+            Self::PracticeTrial => "Practice Trial / Tactical Challenge",
             Self::ToggleMarker => "Toggle a marker",
             Self::EmptyScript => "Empty script",
         }
@@ -128,6 +132,9 @@ impl BehaviorTemplateKind {
             Self::ErrandNoticeBoard => {
                 "Board object with offer, accept, return states & read-only log line."
             }
+            Self::PracticeTrial => {
+                "Prep check, staged practice bouts, safe exit & read-only log line."
+            }
             Self::ToggleMarker => "Switches a sign or waystone on and off when inspected.",
             Self::EmptyScript => "Blank object ready for custom state and events.",
         }
@@ -146,6 +153,7 @@ impl BehaviorTemplateKind {
             Self::RosterGate => "behaviors/roster_gate.pscript",
             Self::ReconnectDigest => "behaviors/reconnect_digest.pscript",
             Self::ErrandNoticeBoard => "behaviors/errand_notice_board.pscript",
+            Self::PracticeTrial => "behaviors/practice_trial.pscript",
             Self::ToggleMarker => "behaviors/toggle_marker.pscript",
             Self::EmptyScript => "behaviors/custom_behavior.pscript",
         }
@@ -164,6 +172,7 @@ impl BehaviorTemplateKind {
             Self::RosterGate => engine_script::ROSTER_GATE_TEMPLATE,
             Self::ReconnectDigest => engine_script::RECONNECT_DIGEST_TEMPLATE,
             Self::ErrandNoticeBoard => engine_script::ERRAND_NOTICE_BOARD_TEMPLATE,
+            Self::PracticeTrial => engine_script::PRACTICE_TRIAL_TEMPLATE,
             Self::ToggleMarker => TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => EMPTY_SCRIPT_TEMPLATE,
         }

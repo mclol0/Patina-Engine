@@ -793,6 +793,22 @@ impl BehaviorRegistry {
                 example_pscript: crate::cards::ERRAND_NOTICE_BOARD_TEMPLATE.to_owned(),
                 provider: "patina.recipes 1.0".to_owned(),
             },
+            ManualEntry {
+                symbol: "Recipe: Practice Trial".to_owned(),
+                kind_badge: "Recipe".to_owned(),
+                breadcrumb: "Patina Script > Recipes > Practice Trial / Tactical Challenge".to_owned(),
+                summary: "Reusable Practice Trial / Tactical Challenge recipe: prep check, two staged practice bouts, safe win or loss exit with full entry restore and zero wager or penalty, daily-once clear bonus without permanent lockout, and read-only log line out. Reading the ring or log sets 0 flags, grants 0 rewards, and blocks 0 quests.".to_owned(),
+                signature: "object PracticeTrial\n  # Shape: prep check, staged bouts, safe exit, log line out\n  # Safety: 0 wager, 0 penalty, entry health restored win or lose\n  # Daily clear: 1x bonus per cycle, repeatable practice anytime\nend".to_owned(),
+                equivalent_call: None,
+                params: vec![
+                    ("trial_title".to_owned(), "Text".to_owned(), "Header shown when inspecting the practice ring.".to_owned()),
+                    ("prep_ready".to_owned(), "Bool".to_owned(), "Whether active squad and pack prep check passed.".to_owned()),
+                    ("bout_1_line".to_owned(), "Text".to_owned(), "Prompt shown when Bout 1 of 2 begins.".to_owned()),
+                    ("log_clear_line".to_owned(), "Text".to_owned(), "Read-only log line recorded after clearing both bouts.".to_owned()),
+                ],
+                example_pscript: crate::cards::PRACTICE_TRIAL_TEMPLATE.to_owned(),
+                provider: "patina.recipes 1.0".to_owned(),
+            },
         ];
 
         for act in self.actions.values() {

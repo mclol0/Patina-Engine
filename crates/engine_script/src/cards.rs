@@ -680,6 +680,121 @@ object ErrandNoticeBoard
 end
 "#;
 
+/// Reusable game-agnostic "Practice Trial / Tactical Challenge" recipe (`T-115`:
+/// prep check, two staged bouts, safe exit with full restore and 0 wager/penalty,
+/// daily-once bonus without permanent lockout, read-only log line out, ASCII <= 85).
+pub const PRACTICE_TRIAL_TEMPLATE: &str = r#"# Fill-in recipe (Practice Trial / Tactical Challenge - edit knobs):
+# - Shape: prep check, staged bouts, safe exit, and log line out.
+# - Reading the ring or log sets 0 flags, 0 rewards, and 0 timers.
+# - Safety: 0 wager, 0 penalty, squad restored on win, loss, or exit.
+# - Anti-farm: 1x bonus per cycle; repeat clears stay open at 0 payout.
+object PracticeTrial
+  param trial_title: Text = "Village Practice Ring"
+  param trial_subtitle: Text = "Two staged bouts. Zero wager, safe exit."
+  param prep_line: Text = "Prep first: ready squad and pack first."
+  param invite_line: Text = "Practice costs nothing but focus. Begin?"
+  param bout_1_line: Text = "BOUT 1 of 2: Opening stance engaged."
+  param bout_2_line: Text = "BOUT 2 of 2: Final bout engaged."
+  param clear_line: Text = "Trial cleared! Restored and bonus logged."
+  param repeat_line: Text = "Repeat clear! Restored, 0 extra payout."
+  param safe_exit_line: Text = "Safe exit: 0 penalty, squad restored."
+  param log_empty_line: Text = "No trial logged yet. Practice anytime."
+  param log_clear_line: Text = "LOGGED  Practice Trial - two bouts cleared."
+  param prep_ready: Bool = true
+  state bout_stage: Int = 0
+  state daily_clear: Bool = false
+  state bonus_claimed: Bool = false
+
+  on interact(player)
+    say trial_title to player
+    say trial_subtitle to player
+    if not prep_ready
+      say prep_line to player
+    else
+      if bout_stage == 1
+        say bout_1_line to player
+      else
+        if bout_stage == 2
+          say bout_2_line to player
+        else
+          say invite_line to player
+          if daily_clear
+            say log_clear_line to player
+          else
+            say log_empty_line to player
+          end
+        end
+      end
+    end
+  end
+
+  on ui_action(player, verb, arg)
+    if verb == "read_log"
+      if daily_clear
+        say log_clear_line to player
+      else
+        say log_empty_line to player
+      end
+    else
+      if verb == "start"
+        if not prep_ready
+          say prep_line to player
+        else
+          if bout_stage == 0
+            set bout_stage = 1
+            say bout_1_line to player
+          else
+            if bout_stage == 1
+              say bout_1_line to player
+            else
+              say bout_2_line to player
+            end
+          end
+        end
+      else
+        if verb == "advance_bout"
+          if bout_stage == 1
+            set bout_stage = 2
+            say bout_2_line to player
+          else
+            if bout_stage == 2
+              set bout_stage = 0
+              if not daily_clear
+                set daily_clear = true
+                set bonus_claimed = true
+                say clear_line to player
+                say log_clear_line to player
+              else
+                say repeat_line to player
+                say log_clear_line to player
+              end
+            else
+              if not prep_ready
+                say prep_line to player
+              else
+                say invite_line to player
+              end
+            end
+          end
+        else
+          if verb == "safe_exit"
+            set bout_stage = 0
+            say safe_exit_line to player
+          else
+            if verb == "new_day"
+              set bout_stage = 0
+              set daily_clear = false
+              set bonus_claimed = false
+              say invite_line to player
+            end
+          end
+        end
+      end
+    end
+  end
+end
+"#;
+
 /// Minimal empty `.pscript` template.
 pub const EMPTY_SCRIPT_TEMPLATE: &str = r#"object CustomBehavior
   on interact(player)

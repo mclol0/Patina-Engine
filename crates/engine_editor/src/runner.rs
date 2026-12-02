@@ -71,6 +71,10 @@ pub struct StudioLaunchOptions {
     pub start_errand_template: bool,
     /// Open the in-builder `Errand / Notice Board` recipe directly into Cards + `F1` view (`--errand-cards`).
     pub start_errand_cards_demo: bool,
+    /// Open the in-builder `Practice Trial / Tactical Challenge` recipe scene (`--practice-trial-template`).
+    pub start_practice_trial_template: bool,
+    /// Open the in-builder `Practice Trial / Tactical Challenge` recipe directly into Cards + `F1` view (`--practice-trial-cards`).
+    pub start_practice_trial_cards_demo: bool,
     /// Open the Patina Script Cards showcase (`--script-cards`).
     pub start_script_cards_demo: bool,
     /// Open the Patina Script Text showcase (`--script-text`).
@@ -140,7 +144,11 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             ldtk_path.display()
         ));
     }
-    if options.start_errand_cards_demo {
+    if options.start_practice_trial_cards_demo {
+        studio.apply_practice_trial_cards_showcase();
+    } else if options.start_practice_trial_template {
+        studio.open_practice_trial_scene();
+    } else if options.start_errand_cards_demo {
         studio.apply_errand_recipe_cards_showcase();
     } else if options.start_errand_template {
         studio.open_errand_notice_board_scene();

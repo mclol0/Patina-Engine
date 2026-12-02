@@ -2162,6 +2162,72 @@ impl StudioState {
         }
     }
 
+    /// Loads the game-agnostic `"Practice Trial / Tactical Challenge"` in-builder recipe scene (`0` diagnostics).
+    pub fn open_practice_trial_scene(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let old_path = self.current_map_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.set_replacement_map_target("scenes/practice_trial.scene.json") {
+            return;
+        }
+        if self.pie.is_some() {
+            self.stop_play();
+        }
+        let (doc, ring_id, _coach_id) =
+            crate::sample::build_practice_trial_template_scene(&self.registry, &self.prefabs);
+        self.doc = doc;
+        let trial_script = BehaviorTemplateKind::PracticeTrial
+            .default_asset_path()
+            .to_owned();
+        let guide_script = BehaviorTemplateKind::TalkingCharacter
+            .default_asset_path()
+            .to_owned();
+        for (path, tpl) in [
+            (&trial_script, BehaviorTemplateKind::PracticeTrial),
+            (&guide_script, BehaviorTemplateKind::TalkingCharacter),
+        ] {
+            let sdoc = ScriptDocument::new(
+                path.clone(),
+                tpl.template_source(),
+                true,
+                &self.scripts.behavior_registry,
+            );
+            self.scripts.documents.insert(path.clone(), sdoc);
+        }
+        self.scripts.recompile_all_package();
+        self.files.register_script_entry(&trial_script, false);
+        self.files.register_script_entry(&guide_script, false);
+        self.scripts.owner_entity = Some(ring_id);
+        self.scripts.active_script = Some(trial_script);
+        self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+        self.sync_layer_visibility();
+        self.undo = UndoStack::new();
+        self.selected_entity = Some(ring_id);
+        self.camera.center_world = Vec2::ZERO;
+        self.pending_fit_to_map = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retarget_map_tab(&old_path);
+        self.modal = None;
+        self.last_error_banner = None;
+        self.e1_progress.opened_sample = true;
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            "Loaded 'Practice Trial / Tactical Challenge' starter recipe scene.",
+        );
+    }
+
+    /// Opens `"Practice Trial / Tactical Challenge"` directly into `PracticeTrial` Cards view + `F1` recipe (`--practice-trial-cards`).
+    pub fn apply_practice_trial_cards_showcase(&mut self) {
+        self.open_practice_trial_scene();
+        if let Some(ring_id) = self.selected_entity {
+            self.open_script_for_entity(ring_id, "behaviors/practice_trial.pscript");
+            self.scripts.view_mode = ScriptViewMode::Cards;
+            self.scripts.selected_manual_symbol = "Recipe: Practice Trial".to_owned();
+            let _ = self.scripts.run_selected_manual_example();
+        }
+    }
+
     /// Replaces `doc` with a clean blank template scene.
     pub fn new_blank_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();

@@ -1549,3 +1549,139 @@ pub fn build_errand_notice_board_template_scene(
 
     (doc, board_id, carpenter_id)
 }
+
+/// Builds the game-agnostic `"Practice Trial / Tactical Challenge"` in-builder recipe scene (`T-115`):
+/// `Practice Ring Post` (`behaviors/practice_trial.pscript`), `Ring Boundary Stone`, and `Ring Coach`.
+pub fn build_practice_trial_template_scene(
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> (
+    SceneDocument,
+    engine_scene::SceneEntityId,
+    engine_scene::SceneEntityId,
+) {
+    use engine_scene::{EditorCommand, PlaceEntityCommand};
+
+    let mut doc = SceneDocument::new_template("Practice Trial", 32);
+
+    if let Some(ground) = doc.layer_mut("Ground") {
+        for gy in -6..=5 {
+            for gx in -10..=9 {
+                let pos = IVec2::new(gx, gy);
+                let in_ring = (-5..=5).contains(&gx) && (-2..=3).contains(&gy);
+                let in_east_walk = (5..=9).contains(&gx) && (0..=1).contains(&gy);
+                let in_pond = (-8..=-6).contains(&gx) && (-5..=-3).contains(&gy);
+                let tid = if in_pond {
+                    5
+                } else if in_ring || in_east_walk {
+                    3
+                } else {
+                    1
+                };
+                ground.set_tile(pos, tid);
+            }
+        }
+    }
+
+    if let Some(col) = doc.layer_mut("Collision") {
+        for gy in -5..=-3 {
+            for gx in -8..=-6 {
+                col.set_tile(IVec2::new(gx, gy), 8);
+            }
+        }
+    }
+
+    let mut hall = PlaceEntityCommand::from_prefab("prop.cottage", [-64.0, -128.0]);
+    let _ = hall.apply(&mut doc, registry, prefabs);
+    if let Some(hid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&hid)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Training Pavilion" }),
+        );
+    }
+
+    let mut ring_post = PlaceEntityCommand::from_prefab("prop.signpost", [-32.0, -32.0]);
+    let _ = ring_post.apply(&mut doc, registry, prefabs);
+    let ring_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("practice ring post placed");
+    if let Some(rec) = doc.entities.get_mut(&ring_id) {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Practice Ring Post" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "signpost",
+                "solid": true,
+                "caption": "Village Practice Ring: prep check, two bouts, safe exit."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/practice_trial.pscript" }),
+        );
+    }
+
+    let mut marker = PlaceEntityCommand::from_prefab("prop.waystone", [96.0, -32.0]);
+    let _ = marker.apply(&mut doc, registry, prefabs);
+    if let Some(mid) = doc.entities.keys().next_back().copied()
+        && let Some(rec) = doc.entities.get_mut(&mid)
+    {
+        rec.components.insert(
+            "engine.name".to_owned(),
+            json!({ "value": "Ring Boundary Stone" }),
+        );
+        rec.components.insert(
+            "sample.prop".to_owned(),
+            json!({
+                "sprite_kind": "waystone",
+                "solid": true,
+                "caption": "Practice ring boundary marker."
+            }),
+        );
+    }
+
+    let mut coach = PlaceEntityCommand::from_prefab("npc.ranger", [160.0, 32.0]);
+    let _ = coach.apply(&mut doc, registry, prefabs);
+    let coach_id = doc
+        .entities
+        .keys()
+        .next_back()
+        .copied()
+        .expect("ring coach placed");
+    if let Some(rec) = doc.entities.get_mut(&coach_id) {
+        rec.components
+            .insert("engine.name".to_owned(), json!({ "value": "Ring Coach" }));
+        rec.components.insert(
+            "sample.npc".to_owned(),
+            json!({
+                "display_name": "Ring Coach",
+                "walk_speed": 0.0,
+                "patrol_mode": "idle",
+                "patrol_span_tiles": 1,
+                "greeting": "Check the ring post when your squad and pack are ready."
+            }),
+        );
+        rec.components.insert(
+            "patina.behavior".to_owned(),
+            json!({ "asset": "behaviors/guide.pscript" }),
+        );
+    }
+
+    let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [-32.0, 64.0]);
+    let _ = spawn.apply(&mut doc, registry, prefabs);
+
+    for pos in [[-256.0, 128.0], [224.0, 128.0], [256.0, -160.0]] {
+        let mut tree = PlaceEntityCommand::from_prefab("prop.oak_tree", pos);
+        let _ = tree.apply(&mut doc, registry, prefabs);
+    }
+
+    (doc, ring_id, coach_id)
+}
