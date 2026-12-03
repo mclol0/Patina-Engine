@@ -68,6 +68,7 @@ pub(crate) struct GpuTexture {
 pub struct SpriteBatcher {
     pipeline: wgpu::RenderPipeline,
     palette_pipeline: wgpu::RenderPipeline,
+    camera_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     palette_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -85,6 +86,7 @@ pub struct SpriteBatcher {
     order: Vec<u32>,
     instances: Vec<SpriteInstance>,
     batches: Vec<SpriteBatch>,
+    split_batch: usize,
 }
 
 const INITIAL_INSTANCE_CAPACITY: usize = 1024;
@@ -178,6 +180,7 @@ impl SpriteBatcher {
         Self {
             pipeline,
             palette_pipeline,
+            camera_layout,
             texture_layout,
             palette_layout,
             sampler,
@@ -195,6 +198,7 @@ impl SpriteBatcher {
             order: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
+            split_batch: 0,
         }
     }
 
@@ -244,6 +248,19 @@ impl SpriteBatcher {
         sprites: &[ExtractedSprite],
         assets: &AssetServer,
     ) -> SpritePrepareStats {
+        self.prepare_split(gpu, view, sprites, assets, None)
+    }
+
+    /// Like [`Self::prepare`], and never merges a batch across the first drawn sprite whose layer
+    /// is `>= split_layer`.
+    pub fn prepare_split(
+        &mut self,
+        gpu: &GpuContext,
+        view: &SceneView,
+        sprites: &[ExtractedSprite],
+        assets: &AssetServer,
+        split_layer: Option<i16>,
+    ) -> SpritePrepareStats {
         let mut stats = SpritePrepareStats {
             submitted: sprites.len() as u32,
             ..SpritePrepareStats::default()
@@ -259,6 +276,7 @@ impl SpriteBatcher {
         let (view_min, view_max) = view.world_bounds();
         self.instances.clear();
         self.batches.clear();
+        let mut split = None;
         let order = std::mem::take(&mut self.order);
         for &index in &order {
             let sprite = &sprites[index as usize];
@@ -283,18 +301,18 @@ impl SpriteBatcher {
             }
             let slot = self.instances.len() as u32;
             self.instances.push(instance);
-            match self.batches.last_mut() {
-                Some(batch) if batch.image == image_id && batch.palette == palette_id => {
-                    batch.instances.end = slot + 1;
-                }
-                _ => self.batches.push(SpriteBatch {
-                    image: image_id,
-                    palette: palette_id,
-                    instances: slot..slot + 1,
-                }),
-            }
+            append_batched(
+                &mut self.batches,
+                &mut split,
+                split_layer,
+                sprite.sort_key.layer(),
+                image_id,
+                palette_id,
+                slot,
+            );
         }
         self.order = order;
+        self.split_batch = split.unwrap_or(self.batches.len());
 
         if self.instances.len() > self.instance_capacity {
             self.instance_capacity = self.instances.len().next_power_of_two();
@@ -315,18 +333,18 @@ impl SpriteBatcher {
     /// Records the prepared batches into `pass` (whose targets must be a [`SceneTarget`]).
     /// Returns the number of draw calls.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
-        if self.batches.is_empty() {
-            return 0;
-        }
+        self.draw_batches(pass, 0..self.batches.len())
+    }
+
+    /// Records `range` of the prepared batches (clamped). The first batch always rebinds the
+    /// pipeline and camera group 0, so this is safe right after a foreign draw (the shadow resolve).
+    pub fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<usize>) -> u32 {
+        let len = self.batches.len();
         let stride = std::mem::size_of::<SpriteInstance>() as u64;
         let mut draws = 0;
         let mut bound_pipeline = None;
-        for batch in &self.batches {
-            let bind_group = match batch.palette {
-                None => self.images.get(&batch.image).map(|i| &i.bind_group),
-                Some(palette) => self.palette_bind_groups.get(&(batch.image, palette)),
-            };
-            let Some(bind_group) = bind_group else {
+        for batch in &self.batches[range.start.min(len)..range.end.min(len)] {
+            let Some(bind_group) = self.bind_group(batch.image, batch.palette) else {
                 continue;
             };
             let indexed = batch.palette.is_some();
@@ -347,6 +365,46 @@ impl SpriteBatcher {
             draws += 1;
         }
         draws
+    }
+
+    /// First batch whose layer is at or above the split layer passed to [`Self::prepare_split`].
+    pub fn split_batch(&self) -> usize {
+        self.split_batch.min(self.batches.len())
+    }
+
+    pub(crate) fn camera_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.camera_layout
+    }
+
+    pub(crate) fn texture_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.texture_layout
+    }
+
+    pub(crate) fn palette_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.palette_layout
+    }
+
+    pub(crate) fn camera_bind_group(&self) -> &wgpu::BindGroup {
+        &self.camera_bind_group
+    }
+
+    pub(crate) fn bind_group(&self, image: u64, palette: Option<u64>) -> Option<&wgpu::BindGroup> {
+        match palette {
+            None => self.images.get(&image).map(|i| &i.bind_group),
+            Some(p) => self.palette_bind_groups.get(&(image, p)),
+        }
+    }
+
+    /// Uploaded size; present for every submitted sprite even when culled (ensure precedes cull).
+    pub(crate) fn resident_size(&self, image: u64, palette: Option<u64>) -> Option<UVec2> {
+        match palette {
+            None => self.images.get(&image).map(|i| i.size),
+            Some(p) => self
+                .palette_bind_groups
+                .contains_key(&(image, p))
+                .then(|| self.index_images.get(&image).map(|t| t.size))
+                .flatten(),
+        }
     }
 
     /// Returns the image size, uploading it first if needed; `None` while not loaded/invalid.
@@ -619,7 +677,32 @@ fn sort_draw_order(sprites: &[ExtractedSprite], order: &mut Vec<u32>) {
     });
 }
 
-fn overlaps(a_min: Vec2, a_max: Vec2, b_min: Vec2, b_max: Vec2) -> bool {
+/// Extends the last batch with `slot` when it shares the binding, unless `slot` is the first
+/// instance at or above `split_layer`; that one opens a new batch whose index goes to `split`.
+fn append_batched(
+    batches: &mut Vec<SpriteBatch>,
+    split: &mut Option<usize>,
+    split_layer: Option<i16>,
+    layer: i16,
+    image: u64,
+    palette: Option<u64>,
+    slot: u32,
+) {
+    let opens = split.is_none() && split_layer.is_some_and(|l| layer >= l);
+    if opens {
+        *split = Some(batches.len());
+    }
+    match batches.last_mut() {
+        Some(b) if !opens && b.image == image && b.palette == palette => b.instances.end = slot + 1,
+        _ => batches.push(SpriteBatch {
+            image,
+            palette,
+            instances: slot..slot + 1,
+        }),
+    }
+}
+
+pub(crate) fn overlaps(a_min: Vec2, a_max: Vec2, b_min: Vec2, b_max: Vec2) -> bool {
     a_min.x < b_max.x && a_max.x > b_min.x && a_min.y < b_max.y && a_max.y > b_min.y
 }
 
@@ -692,5 +775,66 @@ mod tests {
         sort_draw_order(&sprites, &mut order);
         // Plain first; both indexed sprites are adjacent (one batch, rows differ per instance).
         assert_eq!(order, vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn append_batched_without_split_matches_old_merging() {
+        let mut batches = Vec::new();
+        let mut split = None;
+        for (slot, (layer, img, pal)) in [
+            (-10, 1u64, None),
+            (-10, 1, None),
+            (0, 1, None),
+            (0, 1, Some(9)),
+            (0, 1, Some(9)),
+            (10, 2, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            append_batched(&mut batches, &mut split, None, layer, img, pal, slot as u32);
+        }
+        assert_eq!(split, None);
+        assert_eq!(
+            batches,
+            vec![
+                SpriteBatch {
+                    image: 1,
+                    palette: None,
+                    instances: 0..3,
+                },
+                SpriteBatch {
+                    image: 1,
+                    palette: Some(9),
+                    instances: 3..5,
+                },
+                SpriteBatch {
+                    image: 2,
+                    palette: None,
+                    instances: 5..6,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn append_batched_never_merges_across_the_split() {
+        let mut batches = Vec::new();
+        let mut split = None;
+        append_batched(&mut batches, &mut split, Some(0), -10, 1, None, 0);
+        append_batched(&mut batches, &mut split, Some(0), -5, 1, None, 1);
+        append_batched(&mut batches, &mut split, Some(0), 0, 1, None, 2);
+        append_batched(&mut batches, &mut split, Some(0), 10, 1, None, 3);
+        assert_eq!(split, Some(1));
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].instances, 0..2);
+        assert_eq!(batches[1].instances, 2..4);
+
+        let mut below_only = Vec::new();
+        let mut split_none = None;
+        append_batched(&mut below_only, &mut split_none, Some(0), -10, 1, None, 0);
+        append_batched(&mut below_only, &mut split_none, Some(0), -1, 1, None, 1);
+        assert_eq!(split_none, None);
+        assert_eq!(below_only.len(), 1);
     }
 }

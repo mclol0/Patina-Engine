@@ -23,7 +23,7 @@ pub enum PhaseResolution {
 pub enum RenderPhase {
     /// Phase 2 3D meshes sharing the scene's camera and `Depth24Plus` buffer (reserved).
     Opaque3d,
-    /// Sprites (and later tiles, parallax, particles) into the `SceneTarget`.
+    /// Sprites and tiles into the `SceneTarget`; casters' shadows are resolved between receiver and caster batches.
     World2d,
     /// Low-resolution colour grade and palette effects (reserved).
     LightingAndGrade,

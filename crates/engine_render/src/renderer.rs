@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use engine_assets::{AssetEvent, AssetServer, ImageAsset, PaletteAsset};
-use engine_core::{Color, EventReader, Resources, ViewportConfig};
+use engine_core::{Color, EventReader, RenderLayer, Resources, ViewportConfig};
 use engine_platform::{WindowLifecycleEvent, WindowResource};
 use glam::{IVec2, UVec2};
 
@@ -18,6 +18,7 @@ use crate::look_passes::{LookFrame, LookPasses};
 use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
 use crate::phases::{RenderPhase, UiTarget};
 use crate::scene_target::SceneTarget;
+use crate::shadow::ShadowPass;
 use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
 use crate::ui_pass::{ExtractedUi, UiCompositeUniform, UiLayer};
 
@@ -70,13 +71,12 @@ pub struct RenderFrameStats {
 
 /// Records the `World2d` phase: clears `scene` (colour to `clear`, raw sRGB; depth to `1.0`)
 /// and draws the prepared sprite batches. Returns the number of draw calls.
-pub fn encode_world_2d_pass(
-    encoder: &mut wgpu::CommandEncoder,
+fn begin_world_2d_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
     scene: &SceneTarget,
-    sprites: &SpriteBatcher,
     clear: Color,
-) -> u32 {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("world_2d_pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: scene.color_view(),
@@ -104,8 +104,34 @@ pub fn encode_world_2d_pass(
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
-    });
+    })
+}
+
+pub fn encode_world_2d_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+    sprites: &SpriteBatcher,
+    clear: Color,
+) -> u32 {
+    let mut pass = begin_world_2d_pass(encoder, scene, clear);
     sprites.draw(&mut pass)
+}
+
+/// Like [`encode_world_2d_pass`], but records `between` after the receiver batches
+/// (`..sprites.split_batch()`) and before the rest, in the same pass. `between` must use
+/// `SceneTarget::COLOR_FORMAT` and a non-testing, non-writing `SceneTarget::DEPTH_FORMAT` state.
+pub fn encode_world_2d_pass_split(
+    encoder: &mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+    sprites: &SpriteBatcher,
+    clear: Color,
+    between: impl FnOnce(&mut wgpu::RenderPass<'_>) -> u32,
+) -> u32 {
+    let mut pass = begin_world_2d_pass(encoder, scene, clear);
+    let split = sprites.split_batch();
+    let mut draws = sprites.draw_batches(&mut pass, 0..split);
+    draws += between(&mut pass);
+    draws + sprites.draw_batches(&mut pass, split..usize::MAX)
 }
 
 /// GPU state for the whole pipeline, stored in `RenderResources`.
@@ -192,6 +218,11 @@ impl Renderer {
     /// What the look did last frame.
     pub fn look_stats(&self) -> LookFrameStats {
         self.look.stats
+    }
+
+    /// The R8 shadow mask of the last frame that drew shadows (tests).
+    pub fn shadow_mask(&self) -> Option<&wgpu::Texture> {
+        self.look.shadow.as_ref().and_then(ShadowPass::mask_texture)
     }
 
     /// The sprite batcher (instances and batches of the last frame).
@@ -383,7 +414,14 @@ impl Renderer {
         let lights = render_world
             .get::<ExtractedLights>()
             .map_or(&[][..], |l| l.lights.as_slice());
-        let sprite_stats = self.sprites.prepare(&self.gpu, &view, sprites, assets);
+        let shadow_split = (active.shadows && !casters.is_empty()).then(|| {
+            look.map_or(RenderLayer::ACTORS.0, |l| {
+                l.settings.shadows.receivers_below.0
+            })
+        });
+        let sprite_stats =
+            self.sprites
+                .prepare_split(&self.gpu, &view, sprites, assets, shadow_split);
         let use_post = self.look.prepare(
             &self.gpu,
             &LookFrame {
@@ -427,12 +465,24 @@ impl Renderer {
         for phase in RenderPhase::ORDERED {
             match phase {
                 RenderPhase::World2d => {
-                    draw_calls += encode_world_2d_pass(
-                        &mut encoder,
-                        &self.scene,
-                        &self.sprites,
-                        viewport.clear_color,
-                    );
+                    let clear = viewport.clear_color;
+                    draw_calls += match self.look.shadow.as_ref().filter(|s| s.has_work()) {
+                        Some(shadow) => {
+                            let mask = shadow.encode_mask(&mut encoder, &self.sprites);
+                            self.look.stats.shadow_draws = mask + 1;
+                            self.look.stats.extra_passes += 1;
+                            mask + encode_world_2d_pass_split(
+                                &mut encoder,
+                                &self.scene,
+                                &self.sprites,
+                                clear,
+                                |pass| shadow.encode_resolve(pass),
+                            )
+                        }
+                        None => {
+                            encode_world_2d_pass(&mut encoder, &self.scene, &self.sprites, clear)
+                        }
+                    };
                 }
                 RenderPhase::CompositeUpscale => {
                     self.composites[ci].encode(&mut encoder, output);

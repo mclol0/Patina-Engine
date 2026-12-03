@@ -12,6 +12,7 @@ use crate::look::{
 };
 use crate::math::SceneView;
 use crate::scene_target::SceneTarget;
+use crate::shadow::{ShadowFrame, ShadowPass};
 use crate::sprite_batch::SpriteBatcher;
 
 /// Everything the look needs from `Renderer::draw`, built once per frame.
@@ -32,6 +33,7 @@ pub(crate) struct LookFrame<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct LookPasses {
     pub(crate) stats: LookFrameStats,
+    pub(crate) shadow: Option<ShadowPass>,
 }
 
 impl LookPasses {
@@ -48,15 +50,45 @@ impl LookPasses {
             active: f.active,
             ..LookFrameStats::default()
         };
-        let _ = (gpu, batcher, scene);
+        match f.look {
+            Some(look) if f.active.shadows && !f.casters.is_empty() => {
+                let pass = self
+                    .shadow
+                    .get_or_insert_with(|| ShadowPass::new(gpu, batcher));
+                let s = pass.prepare(
+                    gpu,
+                    &ShadowFrame {
+                        view: f.view,
+                        scene_size: scene.size(),
+                        settings: &look.settings.shadows,
+                        casters: f.casters,
+                        sprites: f.sprites,
+                        batcher,
+                        assets: f.assets,
+                    },
+                );
+                self.stats.shadow_casters = s.casters;
+                self.stats.shadow_quads = s.quads;
+                self.stats.shadow_culled = s.culled;
+            }
+            _ => {
+                if let Some(pass) = self.shadow.as_mut() {
+                    pass.clear();
+                }
+            }
+        }
         false
     }
 
     pub(crate) fn invalidate_image(&mut self, image: u64) {
-        let _ = image;
+        if let Some(s) = self.shadow.as_mut() {
+            s.invalidate_image(image);
+        }
     }
 
     pub(crate) fn invalidate_palette(&mut self, palette: u64) {
-        let _ = palette;
+        if let Some(s) = self.shadow.as_mut() {
+            s.invalidate_palette(palette);
+        }
     }
 }

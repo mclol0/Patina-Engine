@@ -97,3 +97,29 @@ fn fullscreen_shader_is_valid_and_webgl2_translatable() {
         &[(naga::ShaderStage::Vertex, "vs_fullscreen")],
     );
 }
+
+#[test]
+fn shadow_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "SHADOW_WGSL",
+        crate::shadow::SHADOW_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_shadow"),
+            (naga::ShaderStage::Fragment, "fs_shadow_palette"),
+            (naga::ShaderStage::Fragment, "fs_shadow_contact"),
+        ],
+    );
+}
+
+#[test]
+fn shadow_resolve_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "SHADOW_RESOLVE_WGSL",
+        crate::shadow::SHADOW_RESOLVE_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_fullscreen"),
+            (naga::ShaderStage::Fragment, "fs_shadow_resolve"),
+        ],
+    );
+}

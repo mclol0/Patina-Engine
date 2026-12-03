@@ -12,7 +12,8 @@
 //!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
 //!      ([`SpriteInstance`]) grouped by texture, and draws them into the low-resolution
 //!      [`SceneTarget`] (`(W+2)×(H+2)` `Rgba8Unorm` + `Depth24Plus`) with the camera snapped to
-//!      whole texels ([`SceneView`]).
+//!      whole texels ([`SceneView`]), optionally preceded by an R8 shadow-mask pass and split by
+//!      the shadow resolve (see [`ShadowCaster`]).
 //!    - `CompositeUpscale` blits the scene to the output ([`RenderTarget`]: the window surface
 //!      or an [`ExternalTarget`] texture such as an editor viewport) at an integer scale
 //!      ([`ViewportLayout`]), shifted by `-round(frac * scale)` physical pixels for smooth
@@ -47,7 +48,7 @@
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
 //! no compute, no base-instance draws), and every texture is `Rgba8Unorm` (or `R8Unorm` for
-//! palette indices) with nearest sampling.
+//! palette indices and the `R8Unorm` shadow mask) with nearest sampling.
 
 mod components;
 mod composite;
@@ -63,6 +64,7 @@ mod phases;
 mod readback;
 mod renderer;
 mod scene_target;
+mod shadow;
 // `wgpu` only enables naga's GLSL writer where its GL backend is built (Windows/Linux).
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod shader_validation;
@@ -94,11 +96,16 @@ pub use palette::{
 };
 pub use phases::{PhaseResolution, RenderPhase, UiTarget};
 #[cfg(not(target_arch = "wasm32"))]
-pub use readback::read_texture_rgba8;
+pub use readback::{read_texture_r8, read_texture_rgba8};
 pub use renderer::{
-    ExternalTarget, RenderFrameStats, RenderTarget, Renderer, encode_world_2d_pass, render_system,
+    ExternalTarget, RenderFrameStats, RenderTarget, Renderer, encode_world_2d_pass,
+    encode_world_2d_pass_split, render_system,
 };
 pub use scene_target::SceneTarget;
+pub use shadow::{
+    CasterShadow, OpaqueBounds, SHADOW_MASK_FORMAT, ShadowResolveUniform, caster_shadow,
+    opaque_bounds, pillow_ellipse_rows, shadow_mask_cpu, shadow_resolve_cpu,
+};
 pub use sprite_batch::{SpriteBatch, SpriteBatcher, SpritePrepareStats};
 pub use ui_pass::{ExtractedUi, UiCompositeUniform, UiQuad, ui_source_pixel};
 

@@ -24,7 +24,10 @@ use std::sync::Arc;
 
 use engine::glam::{UVec2, Vec2};
 use engine::prelude::*;
-use engine::render::{Camera2d, RenderFrameStats, RenderPlugin, Sprite, SpritePalette};
+use engine::render::{
+    Camera2d, LookSettings, RenderFrameStats, RenderPlugin, ShadowCaster, ShadowSettings, Sprite,
+    SpritePalette,
+};
 use engine::sprite::{
     AnimationEventKind, AnimationPlayer, AnimationSet, AnimationTiming, ClipFallbackTable,
     SpriteAnimationEvent, SpriteAnimationPlugin,
@@ -617,6 +620,7 @@ fn setup(world: &mut World, res: &mut Resources) {
             PreviousTransform(transform),
             RenderLayer::ACTORS,
             YSort::default(),
+            ShadowCaster::new(0.32).with_contact_width(16.0),
             walker,
         ));
         if row == 0 {
@@ -629,6 +633,13 @@ fn setup(world: &mut World, res: &mut Resources) {
         .map_or(Vec2::new(704.0, 416.0), |l| l.size.as_vec2());
     res.insert(MapBounds(map_size));
     res.insert(Footsteps::default());
+    res.insert(LookSettings {
+        shadows: ShadowSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     world.spawn((Camera2d::new(corners[0]),));
 }
 

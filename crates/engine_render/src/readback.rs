@@ -12,9 +12,25 @@ pub fn read_texture_rgba8(gpu: &GpuContext, texture: &wgpu::Texture) -> Result<V
     if format.block_copy_size(None) != Some(4) {
         return Err(format!("unsupported readback format {format:?}"));
     }
+    read_texture_bytes(gpu, texture, 4)
+}
+
+/// Copies an `R8Unorm` texture (the shadow mask) to the CPU, one byte per texel, tight rows.
+pub fn read_texture_r8(gpu: &GpuContext, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
+    if texture.format() != wgpu::TextureFormat::R8Unorm {
+        return Err(format!("not R8Unorm: {:?}", texture.format()));
+    }
+    read_texture_bytes(gpu, texture, 1)
+}
+
+fn read_texture_bytes(
+    gpu: &GpuContext,
+    texture: &wgpu::Texture,
+    bytes_per_texel: u32,
+) -> Result<Vec<u8>, String> {
     let width = texture.width();
     let height = texture.height();
-    let unpadded = width * 4;
+    let unpadded = width * bytes_per_texel;
     let padded =
         unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
