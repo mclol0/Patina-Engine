@@ -24,8 +24,9 @@
 //!    - `Ui` draws the [`ExtractedUi`] quads (written by a UI crate such as `engine_ui`) into
 //!      their own integer-scaled canvas ([`UiTarget`], UI pixels, painter's order) and
 //!      composites it crisp-nearest over the output with premultiplied alpha.
-//!    - The native-resolution post stack (`PostLights` … `PostFog`) and `DebugOverlay` phases
-//!      are reserved, ordered, empty slots.
+//!    - When active, the native-resolution post stack (`PostLights`, `PostBloom`, and fused
+//!      `PostFog` resolve via [`PostTarget`]) runs between `CompositeUpscale` and `Ui`;
+//!      `PostContactShadows`, `PostDepthOfField`, and `DebugOverlay` remain reserved.
 //!
 //! # Coordinate conventions
 //!
@@ -50,21 +51,25 @@
 //! # WebGL2 safety
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
-//! no compute, no base-instance draws), and every texture is `Rgba8Unorm` (or `R8Unorm` for
-//! palette indices and the `R8Unorm` shadow mask) with nearest sampling; LUT strips are
-//! `Rgba8Unorm` data read with `textureLoad`, at most 2025 px wide.
+//! no compute, no base-instance draws), and every texture is `Rgba8Unorm` (`R8Unorm` for palette
+//! indices and the shadow mask); a linear sampler is used only for the bloom chain, and LUT
+//! strips are `Rgba8Unorm` data read with `textureLoad`, at most 2025 px wide.
 
+mod bloom;
 mod components;
 mod composite;
 mod extract;
+mod fog;
 mod gpu;
 mod grade;
 mod instance;
+mod lights;
 mod look;
 mod look_passes;
 mod math;
 pub mod palette;
 mod phases;
+mod post;
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 mod renderer;
@@ -77,6 +82,10 @@ mod sprite_batch;
 mod sway;
 mod ui_pass;
 
+pub use bloom::{
+    BloomUniform, bloom_anchor, bloom_blur_cpu, bloom_bright_cpu, bloom_level_sizes,
+    bloom_sample_cpu,
+};
 pub use components::{
     Camera2d, PointLight2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway,
 };
@@ -85,12 +94,14 @@ pub use extract::{
     ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, ExtractedViewBounds,
     extract_sprites,
 };
+pub use fog::{fog_density_cpu, fog_noise_value};
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
 pub use grade::{
     GRADE_LUT_DEFAULT_SIZE, GRADE_LUT_MAX_SIZE, grade_apply, grade_lut_from_fn, grade_lut_identity,
     grade_lut_lookup, grade_lut_node, grade_lut_size, meadow_day_rgb,
 };
 pub use instance::{SpriteInstance, pack_sprite_instance, pack_sprite_instance_for_zoom};
+pub use lights::{LightInstance, light_band};
 pub use look::{
     ActiveLook, BloomSettings, ExtractedLight, ExtractedLights, ExtractedLook,
     ExtractedShadowCaster, ExtractedShadowCasters, FogSettings, FrameGlobals, GradeSettings,
@@ -105,6 +116,11 @@ pub use palette::{
     IndexedPng, decode_indexed_png, index_texels, load_indexed_image, palette_lookup,
 };
 pub use phases::{PhaseResolution, RenderPhase, UiTarget};
+pub use post::{
+    FOG_FLAT, FOG_NOISE, FOG_OFF, PostResolveUniform, PostTarget, PostViewUniform,
+    post_logical_px_from_edge, post_pixel_to_texel, post_scene_texel, post_texel_to_pixel,
+    post_texel_to_world, post_visible_rect, post_world_to_texel, vignette_alpha,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use readback::{read_texture_r8, read_texture_rgba8};
 pub use renderer::{

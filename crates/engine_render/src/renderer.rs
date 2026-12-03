@@ -17,6 +17,7 @@ use crate::look::{
 use crate::look_passes::{LookFrame, LookPasses};
 use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
 use crate::phases::{RenderPhase, UiTarget};
+use crate::post::PostTarget;
 use crate::scene_target::SceneTarget;
 use crate::shadow::ShadowPass;
 use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
@@ -223,6 +224,16 @@ impl Renderer {
     /// The R8 shadow mask of the last frame that drew shadows (tests).
     pub fn shadow_mask(&self) -> Option<&wgpu::Texture> {
         self.look.shadow.as_ref().and_then(ShadowPass::mask_texture)
+    }
+
+    /// The native-resolution intermediate, once allocated (tests).
+    pub fn post_target(&self) -> Option<&PostTarget> {
+        self.look.post.target()
+    }
+
+    #[doc(hidden)]
+    pub fn bloom_level0(&self) -> Option<&wgpu::Texture> {
+        self.look.post.bloom_level0()
     }
 
     /// The sprite batcher (instances and batches of the last frame).
@@ -439,19 +450,35 @@ impl Renderer {
             &self.sprites,
             &self.scene,
         );
-        debug_assert!(!use_post);
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
-        let ci = self.composite_index(output_format);
-        let uniform =
-            CompositeUniform::new(&plan.layout, shift, plan.srgb_output, viewport.clear_color)
-                .with_sub_texel_frac(view.snap.frac);
+        // Into the PostTarget the composite writes raw bytes and the raw bar colour (ADR-0006).
+        let composite_plan = if use_post {
+            OutputPlan {
+                srgb_output: false,
+                ..plan
+            }
+        } else {
+            plan
+        };
+        let ci = self.composite_index(if use_post {
+            PostTarget::FORMAT
+        } else {
+            output_format
+        });
+        let uniform = CompositeUniform::new(
+            &composite_plan.layout,
+            shift,
+            composite_plan.srgb_output,
+            viewport.clear_color,
+        )
+        .with_sub_texel_frac(view.snap.frac);
         self.composites[ci].prepare(
             &self.gpu.device,
             &self.gpu.queue,
             &self.scene,
             &uniform,
-            plan.clear_color(viewport.clear_color),
+            composite_plan.clear_color(viewport.clear_color),
         );
 
         let mut encoder = self
@@ -488,8 +515,26 @@ impl Renderer {
                     draw_calls += self.look.encode_grade(&mut encoder, &self.scene);
                 }
                 RenderPhase::CompositeUpscale => {
-                    self.composites[ci].encode(&mut encoder, output);
+                    let target = if use_post {
+                        self.look.post.target_view().unwrap_or(output)
+                    } else {
+                        output
+                    };
+                    self.composites[ci].encode(&mut encoder, target);
                     draw_calls += 1;
+                }
+                RenderPhase::PostLights if use_post => {
+                    draw_calls += self.look.post.encode_lights(&mut encoder);
+                }
+                RenderPhase::PostBloom if use_post => {
+                    draw_calls += self.look.post.encode_bloom(&mut encoder);
+                }
+                RenderPhase::PostFog if use_post => {
+                    // Bloom add + fog + vignette + the sRGB rule, fused into the resolve (D9).
+                    draw_calls +=
+                        self.look
+                            .post
+                            .encode_resolve(&mut encoder, output, output_format);
                 }
                 RenderPhase::Ui => {
                     let ui = render_world.get::<ExtractedUi>();

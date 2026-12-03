@@ -135,3 +135,41 @@ fn grade_shader_is_valid_and_webgl2_translatable() {
         ],
     );
 }
+
+#[test]
+fn post_lights_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "LIGHTS_WGSL",
+        crate::lights::LIGHTS_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_light"),
+            (naga::ShaderStage::Fragment, "fs_light"),
+        ],
+    );
+}
+
+#[test]
+fn post_bloom_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "BLOOM_WGSL",
+        crate::bloom::BLOOM_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_fullscreen"),
+            (naga::ShaderStage::Fragment, "fs_bloom_bright"),
+            (naga::ShaderStage::Fragment, "fs_bloom_down"),
+            (naga::ShaderStage::Fragment, "fs_bloom_up"),
+        ],
+    );
+}
+
+#[test]
+fn post_resolve_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "POST_RESOLVE_WGSL",
+        crate::post::POST_RESOLVE_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_fullscreen"),
+            (naga::ShaderStage::Fragment, "fs_post_resolve"),
+        ],
+    );
+}

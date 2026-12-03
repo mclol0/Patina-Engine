@@ -1,0 +1,1029 @@
+//! Native-resolution post stack (ADR-0006): `PostTarget`, the `PostView` uniform, and fused `PostResolve`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytemuck::{Pod, Zeroable};
+use engine_assets::AssetServer;
+use glam::{IVec2, UVec2, Vec2};
+
+use crate::bloom::BloomChain;
+use crate::fog::FogState;
+use crate::gpu::GpuContext;
+use crate::lights::{LightInstance, LightsPass, light_instances};
+use crate::look::{ActiveLook, ExtractedLight, ExtractedLook, FrameGlobals};
+use crate::math::{SceneView, ViewportLayout};
+use crate::sprite_batch::{GpuTexture, upload_texture};
+
+pub(crate) const POST_RESOLVE_WGSL: &str = concat!(
+    include_str!("shaders/fullscreen.wgsl"),
+    "\n",
+    include_str!("shaders/post_common.wgsl"),
+    "\n",
+    include_str!("shaders/post_resolve.wgsl")
+);
+
+pub const FOG_OFF: u32 = 0;
+pub const FOG_FLAT: u32 = 1;
+pub const FOG_NOISE: u32 = 2;
+
+/// Process-wide, so bind-group caches keyed on `(post, bloom, noise)` generations never collide
+/// (`SceneTarget` generations restart at `0` per instance).
+pub(crate) static LOOK_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_generation() -> u64 {
+    LOOK_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Native-resolution intermediate: raw sRGB bytes, exactly the output size, no margin.
+#[derive(Debug)]
+pub struct PostTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: UVec2,
+    generation: u64,
+}
+
+impl PostTarget {
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    pub fn new(device: &wgpu::Device, size: UVec2) -> Self {
+        let size = size.max(UVec2::ONE);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post_target"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture,
+            view,
+            size,
+            generation: next_generation(),
+        }
+    }
+
+    pub fn ensure_size(&mut self, device: &wgpu::Device, size: UVec2) -> bool {
+        if size.max(UVec2::ONE) == self.size {
+            return false;
+        }
+        *self = Self::new(device, size);
+        true
+    }
+
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    pub fn size(&self) -> UVec2 {
+        self.size
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// `struct PostView` in `post_common.wgsl` (96 bytes, `std140`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PostViewUniform {
+    pub surface_size: [f32; 2],   // 0
+    pub px_per_logical: [f32; 2], // 8   dst_size / logical_size
+    pub dst_origin: [i32; 2],     // 16
+    pub dst_size: [i32; 2],       // 24
+    pub shift: [i32; 2],          // 32  same value CompositeUniform gets
+    pub texel_upscale: i32,       // 40  layout.texel_upscale() or 0 (fractional)
+    pub zoom: f32,                // 44  camera.zoom * scene_density (SceneView::zoom)
+    pub scene_origin: [f32; 2],   // 48  SceneView::target_origin_texels
+    pub sub_texel_frac: [f32; 2], // 56  view.snap.frac
+    pub scene_size: [f32; 2],     // 64  layout.scene_size()
+    pub _pad: [f32; 2],           // 72
+    pub globals: [f32; 4],        // 80  FrameGlobals::to_vec4
+}
+
+impl PostViewUniform {
+    pub fn new(
+        layout: &ViewportLayout,
+        view: &SceneView,
+        shift: IVec2,
+        globals: &FrameGlobals,
+    ) -> Self {
+        Self {
+            surface_size: layout.surface_size.as_vec2().to_array(),
+            px_per_logical: (layout.dst_size.as_vec2()
+                / layout.logical_size.max(UVec2::ONE).as_vec2())
+            .to_array(),
+            dst_origin: layout.dst_origin.to_array(),
+            dst_size: layout.dst_size.as_ivec2().to_array(),
+            shift: shift.to_array(),
+            texel_upscale: layout.texel_upscale().unwrap_or(0) as i32,
+            zoom: view.zoom as f32,
+            scene_origin: view.target_origin_texels().as_vec2().to_array(),
+            sub_texel_frac: view.snap.frac.clamp(Vec2::ZERO, Vec2::ONE).to_array(),
+            scene_size: layout.scene_size().as_vec2().to_array(),
+            _pad: [0.0; 2],
+            globals: globals.to_vec4().to_array(),
+        }
+    }
+
+    fn raw_scale(&self) -> Vec2 {
+        (IVec2::from(self.dst_size).as_vec2() / Vec2::from(self.scene_size)).max(Vec2::splat(1e-4))
+    }
+}
+
+#[doc(hidden)]
+pub fn post_pixel_to_texel(u: &PostViewUniform, x: Vec2) -> Vec2 {
+    let d = x - IVec2::from(u.dst_origin).as_vec2();
+    if u.texel_upscale > 0 {
+        (d + IVec2::from(u.shift).as_vec2()) / u.texel_upscale as f32 + Vec2::ONE
+    } else {
+        d / u.raw_scale() + Vec2::from(u.sub_texel_frac) + Vec2::ONE
+    }
+}
+
+#[doc(hidden)]
+pub fn post_scene_texel(u: &PostViewUniform, p: IVec2) -> Vec2 {
+    post_pixel_to_texel(u, p.as_vec2() + 0.5)
+}
+
+#[doc(hidden)]
+pub fn post_texel_to_pixel(u: &PostViewUniform, t: Vec2) -> Vec2 {
+    let o = IVec2::from(u.dst_origin).as_vec2();
+    if u.texel_upscale > 0 {
+        (t - Vec2::ONE) * u.texel_upscale as f32 - IVec2::from(u.shift).as_vec2() + o
+    } else {
+        (t - Vec2::ONE - Vec2::from(u.sub_texel_frac)) * u.raw_scale() + o
+    }
+}
+
+#[doc(hidden)]
+pub fn post_texel_to_world(u: &PostViewUniform, t: Vec2) -> Vec2 {
+    (Vec2::from(u.scene_origin) + t) / u.zoom
+}
+
+#[doc(hidden)]
+pub fn post_world_to_texel(u: &PostViewUniform, w: Vec2) -> Vec2 {
+    w * u.zoom - Vec2::from(u.scene_origin)
+}
+
+/// `[min, max)` of `aperture ∩ output`.
+#[doc(hidden)]
+pub fn post_visible_rect(u: &PostViewUniform) -> (IVec2, IVec2) {
+    let o = IVec2::from(u.dst_origin);
+    (
+        o.max(IVec2::ZERO),
+        (o + IVec2::from(u.dst_size)).min(Vec2::from(u.surface_size).as_ivec2()),
+    )
+}
+
+#[doc(hidden)]
+pub fn post_logical_px_from_edge(u: &PostViewUniform, p: IVec2) -> Option<f32> {
+    let (lo, hi) = post_visible_rect(u);
+    if p.cmplt(lo).any() || p.cmpge(hi).any() {
+        return None;
+    }
+    let l = ((p - lo).min(hi - IVec2::ONE - p).as_vec2() / Vec2::from(u.px_per_logical)).floor();
+    Some(l.x.min(l.y))
+}
+
+#[doc(hidden)]
+pub fn vignette_alpha(edge_opacity: f32, width: f32, logical_px_from_edge: f32) -> f32 {
+    edge_opacity * (1.0 - logical_px_from_edge / width.max(1.0)).max(0.0)
+}
+
+/// `ResolveParams` in `post_resolve.wgsl` (112 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct PostResolveUniform {
+    pub flags: [u32; 4],                  // 0
+    pub bloom_l0: [f32; 4],               // 16
+    pub bloom_params: [f32; 4],           // 32
+    pub fog_color_opacity: [f32; 4],      // 48
+    pub fog_params: [f32; 4],             // 64
+    pub vignette_color_opacity: [f32; 4], // 80
+    pub vignette_params: [f32; 4],        // 96
+}
+
+pub(crate) fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    layouts: &[Option<&wgpu::BindGroupLayout>],
+    fragment: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &'static str,
+    target_view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    pipeline: &wgpu::RenderPipeline,
+    bind_groups: &[&wgpu::BindGroup],
+    scissor: Option<[u32; 4]>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    for (i, bg) in bind_groups.iter().enumerate() {
+        pass.set_bind_group(i as u32, *bg, &[]);
+    }
+    if let Some([x, y, w, h]) = scissor {
+        pass.set_scissor_rect(x, y, w, h);
+    }
+    pass.draw(0..3, 0..1);
+}
+
+pub(crate) struct PostFrame<'a> {
+    pub layout: &'a ViewportLayout,
+    pub srgb_output: bool,
+    pub output_format: wgpu::TextureFormat,
+    pub view: &'a SceneView,
+    pub shift: IVec2,
+    pub scene_target_size: UVec2,
+    pub look: &'a ExtractedLook,
+    pub active: &'a ActiveLook,
+    pub lights: &'a [ExtractedLight],
+    pub assets: &'a AssetServer,
+}
+
+/// What the last `prepare` decided (read by `LookPasses` for `LookFrameStats`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PostFrameState {
+    pub in_use: bool,
+    pub lights: u32,
+    pub bloom_levels: u32,
+    pub scissor: [u32; 4],
+    pub passes: u32,
+}
+
+#[derive(Debug)]
+struct PostCore {
+    target: PostTarget,
+    post_view_buffer: wgpu::Buffer,
+    post_view_bgl: wgpu::BindGroupLayout,
+    post_view_bg: wgpu::BindGroup,
+    resolve_shader: wgpu::ShaderModule,
+    resolve_bgl: wgpu::BindGroupLayout,
+    resolve_buffer: wgpu::Buffer,
+    resolve_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    resolve_bg: Option<((u64, u64, u64), wgpu::BindGroup)>,
+    linear: wgpu::Sampler,
+    dummy: GpuTexture,
+}
+
+impl PostCore {
+    fn new(gpu: &GpuContext, initial_size: UVec2) -> Self {
+        let device = &gpu.device;
+        let target = PostTarget::new(device, initial_size);
+        let post_view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post_view_uniform"),
+            size: std::mem::size_of::<PostViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post_view_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(96),
+                },
+                count: None,
+            }],
+        });
+        let post_view_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post_view_bg"),
+            layout: &post_view_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: post_view_buffer.as_entire_binding(),
+            }],
+        });
+        let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post_resolve_shader"),
+            source: wgpu::ShaderSource::Wgsl(POST_RESOLVE_WGSL.into()),
+        });
+        let resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post_resolve_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(96),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(112),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let resolve_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post_resolve_uniform"),
+            size: std::mem::size_of::<PostResolveUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bloom_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let dummy = upload_texture(
+            gpu,
+            "post_dummy_1x1",
+            UVec2::ONE,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &[0, 0, 0, 255],
+        )
+        .expect("1x1 dummy texture must fit");
+        Self {
+            target,
+            post_view_buffer,
+            post_view_bgl,
+            post_view_bg,
+            resolve_shader,
+            resolve_bgl,
+            resolve_buffer,
+            resolve_pipelines: Vec::new(),
+            resolve_bg: None,
+            linear,
+            dummy,
+        }
+    }
+
+    fn ensure_resolve_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.resolve_pipelines.iter().any(|(f, _)| *f == format) {
+            return;
+        }
+        let pipe = fullscreen_pipeline(
+            device,
+            "post_resolve_pipeline",
+            &self.resolve_shader,
+            &[Some(&self.resolve_bgl)],
+            "fs_post_resolve",
+            format,
+            None,
+        );
+        self.resolve_pipelines.push((format, pipe));
+    }
+
+    fn resolve_pipeline(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+        self.resolve_pipelines
+            .iter()
+            .find(|(f, _)| *f == format)
+            .map(|(_, p)| p)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PostStack {
+    core: Option<PostCore>,
+    lights: Option<LightsPass>,
+    bloom: Option<BloomChain>,
+    fog: FogState,
+    light_scratch: Vec<LightInstance>,
+    frame: PostFrameState,
+    warned_oversize: bool,
+}
+
+impl PostStack {
+    pub(crate) fn prepare(&mut self, gpu: &GpuContext, f: &PostFrame<'_>) -> bool {
+        let s = &f.look.settings;
+        let density = f.layout.scene_density.max(1);
+
+        let n_lights = if f.active.lights {
+            light_instances(
+                f.lights,
+                s.lights.intensity,
+                f.view,
+                &mut self.light_scratch,
+            );
+            self.light_scratch.len() as u32
+        } else {
+            self.light_scratch.clear();
+            0
+        };
+        let (bloom, fog, vignette) = (f.active.bloom, f.active.fog, f.active.vignette);
+        let wanted = n_lights > 0 || bloom || fog || vignette || f.active.force_post_target;
+
+        let u_view = PostViewUniform::new(f.layout, f.view, f.shift, &f.look.globals);
+        let (vis_lo, vis_hi) = post_visible_rect(&u_view);
+        let empty_vis = vis_lo.x >= vis_hi.x || vis_lo.y >= vis_hi.y;
+        let oversize = f.layout.surface_size.max_element() > gpu.max_texture_dimension();
+        if oversize && !self.warned_oversize {
+            log::warn!(
+                "engine_render: surface {}x{} exceeds max texture dimension {}; post stack skipped",
+                f.layout.surface_size.x,
+                f.layout.surface_size.y,
+                gpu.max_texture_dimension()
+            );
+            self.warned_oversize = true;
+        }
+        if !wanted || empty_vis || oversize {
+            self.frame = PostFrameState::default();
+            return false;
+        }
+
+        let core = self
+            .core
+            .get_or_insert_with(|| PostCore::new(gpu, f.layout.surface_size));
+        core.target.ensure_size(&gpu.device, f.layout.surface_size);
+        gpu.queue
+            .write_buffer(&core.post_view_buffer, 0, bytemuck::bytes_of(&u_view));
+
+        if n_lights > 0 {
+            self.lights
+                .get_or_insert_with(|| LightsPass::new(gpu, &core.post_view_bgl))
+                .upload(gpu, &self.light_scratch);
+        }
+
+        let (l0, anchor, bloom_levels) = if bloom {
+            self.bloom
+                .get_or_insert_with(|| BloomChain::new(gpu))
+                .prepare(
+                    gpu,
+                    &s.bloom,
+                    f.scene_target_size,
+                    density,
+                    f.view.target_origin_texels(),
+                    &core.target,
+                    &core.post_view_buffer,
+                    &core.linear,
+                )
+        } else {
+            (UVec2::ZERO, IVec2::ZERO, 0)
+        };
+
+        let has_noise = fog && self.fog.noise_view(gpu, &s.fog, f.assets).is_some();
+        let noise_size = self.fog.noise_size().unwrap_or(UVec2::ONE);
+        self.fog.advance(
+            &s.fog,
+            noise_size,
+            f.look.globals.delta,
+            f.look.reduced_motion,
+        );
+
+        let (fc, vc) = (s.fog.color, s.vignette.color);
+        let off = self.fog.snapped_offset(f.view.zoom);
+        let u_res = PostResolveUniform {
+            flags: [
+                u32::from(f.srgb_output),
+                u32::from(bloom),
+                if !fog {
+                    FOG_OFF
+                } else if has_noise {
+                    FOG_NOISE
+                } else {
+                    FOG_FLAT
+                },
+                u32::from(vignette),
+            ],
+            bloom_l0: [l0.x as f32, l0.y as f32, anchor.x as f32, anchor.y as f32],
+            bloom_params: [density as f32, s.bloom.intensity, 0.0, 0.0],
+            fog_color_opacity: [fc.r, fc.g, fc.b, s.fog.opacity.clamp(0.0, 1.0)],
+            fog_params: [
+                off.x,
+                off.y,
+                s.fog.noise_world_px.max(1.0 / f.view.zoom.max(1) as f32),
+                0.0,
+            ],
+            vignette_color_opacity: [vc.r, vc.g, vc.b, s.vignette.edge_opacity.clamp(0.0, 1.0)],
+            vignette_params: [s.vignette.width.max(1.0), 0.0, 0.0, 0.0],
+        };
+        gpu.queue
+            .write_buffer(&core.resolve_buffer, 0, bytemuck::bytes_of(&u_res));
+
+        core.ensure_resolve_pipeline(&gpu.device, f.output_format);
+        let bloom_gen = if bloom {
+            self.bloom.as_ref().map_or(0, BloomChain::generation)
+        } else {
+            0
+        };
+        let noise_gen = if has_noise {
+            self.fog.noise_generation()
+        } else {
+            0
+        };
+        let bg_key = (core.target.generation(), bloom_gen, noise_gen);
+        if core.resolve_bg.as_ref().is_none_or(|(k, _)| *k != bg_key) {
+            let bloom_view = if bloom {
+                self.bloom
+                    .as_ref()
+                    .and_then(BloomChain::level0_view)
+                    .unwrap_or(&core.dummy.view)
+            } else {
+                &core.dummy.view
+            };
+            let fog_view = if has_noise {
+                self.fog.cached_view().unwrap_or(&core.dummy.view)
+            } else {
+                &core.dummy.view
+            };
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post_resolve_bg"),
+                layout: &core.resolve_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: core.post_view_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: core.resolve_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(core.target.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(bloom_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(fog_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&core.linear),
+                    },
+                ],
+            });
+            core.resolve_bg = Some((bg_key, bg));
+        }
+
+        let scissor = [
+            vis_lo.x as u32,
+            vis_lo.y as u32,
+            (vis_hi.x - vis_lo.x) as u32,
+            (vis_hi.y - vis_lo.y) as u32,
+        ];
+        let passes = u32::from(n_lights > 0) + if bloom { 2 * bloom_levels - 1 } else { 0 } + 1;
+        self.frame = PostFrameState {
+            in_use: true,
+            lights: n_lights,
+            bloom_levels,
+            scissor,
+            passes,
+        };
+        true
+    }
+
+    pub(crate) fn encode_lights(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+        if self.frame.lights == 0 {
+            return 0;
+        }
+        let (Some(core), Some(lights)) = (&self.core, &self.lights) else {
+            return 0;
+        };
+        lights.encode(
+            encoder,
+            core.target.view(),
+            &core.post_view_bg,
+            self.frame.scissor,
+        )
+    }
+
+    pub(crate) fn encode_bloom(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+        if self.frame.bloom_levels == 0 {
+            return 0;
+        }
+        let Some(bloom) = &self.bloom else {
+            return 0;
+        };
+        bloom.encode(encoder)
+    }
+
+    pub(crate) fn encode_resolve(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) -> u32 {
+        if !self.frame.in_use {
+            return 0;
+        }
+        let Some(core) = &self.core else {
+            return 0;
+        };
+        let (Some(pipe), Some((_, bg))) = (core.resolve_pipeline(format), &core.resolve_bg) else {
+            return 0;
+        };
+        fullscreen_pass(
+            encoder,
+            "post_resolve_pass",
+            output,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            pipe,
+            &[bg],
+            None,
+        );
+        1
+    }
+
+    pub(crate) fn frame(&self) -> &PostFrameState {
+        &self.frame
+    }
+
+    pub(crate) fn target(&self) -> Option<&PostTarget> {
+        self.core.as_ref().map(|c| &c.target)
+    }
+
+    pub(crate) fn target_view(&self) -> Option<&wgpu::TextureView> {
+        self.core.as_ref().map(|c| c.target.view())
+    }
+
+    pub(crate) fn bloom_level0(&self) -> Option<&wgpu::Texture> {
+        self.bloom.as_ref().and_then(BloomChain::level0_texture)
+    }
+
+    pub(crate) fn invalidate_image(&mut self, id: u64) {
+        self.fog.invalidate_image(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_core::{ScalingMode, ViewportConfig};
+
+    use super::*;
+    use crate::math::{composite_sharp_bilinear_sample, composite_source_texel, sub_pixel_shift};
+
+    #[test]
+    fn post_view_uniform_matches_wgsl_layout() {
+        assert_eq!(std::mem::size_of::<PostViewUniform>(), 96);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, surface_size), 0);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, px_per_logical), 8);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, dst_origin), 16);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, dst_size), 24);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, shift), 32);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, texel_upscale), 40);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, zoom), 44);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, scene_origin), 48);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, sub_texel_frac), 56);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, scene_size), 64);
+        assert_eq!(std::mem::offset_of!(PostViewUniform, globals), 80);
+    }
+
+    #[test]
+    fn post_resolve_uniform_matches_wgsl_layout() {
+        assert_eq!(std::mem::size_of::<PostResolveUniform>(), 112);
+        assert_eq!(std::mem::offset_of!(PostResolveUniform, flags), 0);
+        assert_eq!(std::mem::offset_of!(PostResolveUniform, bloom_l0), 16);
+        assert_eq!(std::mem::offset_of!(PostResolveUniform, bloom_params), 32);
+        assert_eq!(
+            std::mem::offset_of!(PostResolveUniform, fog_color_opacity),
+            48
+        );
+        assert_eq!(std::mem::offset_of!(PostResolveUniform, fog_params), 64);
+        assert_eq!(
+            std::mem::offset_of!(PostResolveUniform, vignette_color_opacity),
+            80
+        );
+        assert_eq!(
+            std::mem::offset_of!(PostResolveUniform, vignette_params),
+            96
+        );
+    }
+
+    fn sweep_coords(limit: i32) -> Vec<i32> {
+        let mut xs: Vec<i32> = (0..24.min(limit))
+            .chain((limit - 24).max(0)..limit)
+            .chain((0..limit).step_by(7))
+            .collect();
+        xs.sort_unstable();
+        xs.dedup();
+        xs
+    }
+
+    #[test]
+    fn post_scene_texel_floors_to_the_composite_texel() {
+        let int_cases = [
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Letterbox,
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(1930, 1090),
+                Vec2::new(320.5, 180.25),
+            ),
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Letterbox,
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(1930, 1090),
+                Vec2::new(320.0, 180.0),
+            ),
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Expand,
+                    min_view_size: Some(UVec2::new(568, 320)),
+                    max_view_size: Some(UVec2::new(880, 400)),
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(1930, 1090),
+                Vec2::new(320.5, 180.25),
+            ),
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Letterbox,
+                    scene_density: 2,
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(3840, 2160),
+                Vec2::new(320.25, 180.5),
+            ),
+        ];
+
+        for (cfg, surf, cam) in int_cases {
+            let layout = ViewportLayout::compute(&cfg, surf);
+            let density = layout.scene_density.max(1);
+            let view = SceneView::new(cam, density, layout.scene_size());
+            let shift = layout
+                .texel_upscale()
+                .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts));
+            let u = PostViewUniform::new(&layout, &view, shift, &FrameGlobals::default());
+            for y in sweep_coords(surf.y as i32) {
+                for x in sweep_coords(surf.x as i32) {
+                    let p = IVec2::new(x, y);
+                    let edge = post_logical_px_from_edge(&u, p);
+                    let comp = composite_source_texel(&layout, shift, p);
+                    assert_eq!(edge.is_some(), comp.is_some(), "bar mismatch at {p:?}");
+                    if edge.is_some() {
+                        assert_eq!(
+                            Some(post_scene_texel(&u, p).floor().as_ivec2()),
+                            comp,
+                            "texel mismatch at {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Fractional 960x540: matches nearest tap of `composite_sharp_bilinear_sample`.
+        let frac_cfg = ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            ..ViewportConfig::default()
+        };
+        let surf = UVec2::new(960, 540);
+        let layout = ViewportLayout::compute(&frac_cfg, surf);
+        assert!(layout.is_fractional_upscale());
+        let view = SceneView::new(Vec2::new(320.25, 180.5), 1, layout.scene_size());
+        let u = PostViewUniform::new(&layout, &view, IVec2::ZERO, &FrameGlobals::default());
+        let max_t = layout.scene_target_size().as_ivec2() - IVec2::ONE;
+        for y in sweep_coords(surf.y as i32) {
+            for x in sweep_coords(surf.x as i32) {
+                let p = IVec2::new(x, y);
+                let (t0, t1, f_sharp) =
+                    composite_sharp_bilinear_sample(&layout, view.snap.frac, p).unwrap();
+                let nearest = IVec2::new(
+                    if f_sharp.x < 0.5 { t0.x } else { t1.x },
+                    if f_sharp.y < 0.5 { t0.y } else { t1.y },
+                );
+                let got = post_scene_texel(&u, p)
+                    .floor()
+                    .as_ivec2()
+                    .clamp(IVec2::ONE, max_t);
+                assert_eq!(got, nearest, "fractional 960x540 at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn post_texel_pixel_round_trip() {
+        for (cfg, surf) in [
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Letterbox,
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(1930, 1090),
+            ),
+            (
+                ViewportConfig {
+                    internal_size: UVec2::new(640, 360),
+                    scaling_mode: ScalingMode::Expand,
+                    sharp_upscale_below_scale: Some(2),
+                    ..ViewportConfig::default()
+                },
+                UVec2::new(960, 540),
+            ),
+        ] {
+            let layout = ViewportLayout::compute(&cfg, surf);
+            let view = SceneView::new(Vec2::new(320.5, 180.25), 1, layout.scene_size());
+            let shift = layout
+                .texel_upscale()
+                .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts));
+            let u = PostViewUniform::new(&layout, &view, shift, &FrameGlobals::default());
+            for i in 0..40 {
+                let x = Vec2::new(20.0 + i as f32 * 13.7, 15.0 + i as f32 * 9.3);
+                let rt = post_texel_to_pixel(&u, post_pixel_to_texel(&u, x));
+                assert!((rt - x).length() < 1e-3, "rt={rt:?} vs {x:?}");
+                let w = Vec2::new(-50.0 + i as f32 * 7.1, 12.0 + i as f32 * 5.9);
+                let rw = post_texel_to_world(&u, post_world_to_texel(&u, w));
+                assert!((rw - w).length() < 1e-3, "rw={rw:?} vs {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_rect_and_logical_edge_distance() {
+        let cfg = ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Letterbox,
+            ..ViewportConfig::default()
+        };
+        let layout = ViewportLayout::compute(&cfg, UVec2::new(1930, 1090));
+        let view = SceneView::new(Vec2::new(320.0, 180.0), 1, layout.scene_size());
+        let u = PostViewUniform::new(&layout, &view, IVec2::ZERO, &FrameGlobals::default());
+        assert_eq!(
+            post_visible_rect(&u),
+            (IVec2::new(5, 5), IVec2::new(1925, 1085))
+        );
+        assert_eq!(post_logical_px_from_edge(&u, IVec2::new(5, 500)), Some(0.0));
+        assert_eq!(post_logical_px_from_edge(&u, IVec2::new(7, 500)), Some(0.0));
+        assert_eq!(post_logical_px_from_edge(&u, IVec2::new(8, 500)), Some(1.0));
+        assert_eq!(post_logical_px_from_edge(&u, IVec2::new(4, 500)), None);
+
+        let exp_cfg = ViewportConfig {
+            scaling_mode: ScalingMode::Expand,
+            ..cfg.clone()
+        };
+        let exp_layout = ViewportLayout::compute(&exp_cfg, UVec2::new(1930, 1090));
+        let exp_view = SceneView::new(Vec2::new(320.0, 180.0), 1, exp_layout.scene_size());
+        let exp_u = PostViewUniform::new(
+            &exp_layout,
+            &exp_view,
+            IVec2::ZERO,
+            &FrameGlobals::default(),
+        );
+        assert_eq!(
+            post_logical_px_from_edge(&exp_u, IVec2::new(0, 0)),
+            Some(0.0)
+        );
+
+        let frac_cfg = ViewportConfig {
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            ..cfg
+        };
+        let frac_layout = ViewportLayout::compute(&frac_cfg, UVec2::new(960, 540));
+        let frac_view = SceneView::new(Vec2::new(320.0, 180.0), 1, frac_layout.scene_size());
+        let frac_u = PostViewUniform::new(
+            &frac_layout,
+            &frac_view,
+            IVec2::ZERO,
+            &FrameGlobals::default(),
+        );
+        assert_eq!(
+            post_logical_px_from_edge(&frac_u, IVec2::new(2, 270)),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn vignette_matches_reference_ring() {
+        for i in 0..=60 {
+            let actual = vignette_alpha(42.0 / 255.0, 40.0, i as f32);
+            let ref_ring = if i >= 40 {
+                0.0
+            } else {
+                let outer = (70.0 * (1.0 - i as f32 / 40.0)).floor();
+                (outer * 0.6).floor() / 255.0
+            };
+            assert!(
+                (actual - ref_ring).abs() <= 1.5 / 255.0,
+                "i={i}: actual={actual}, ref={ref_ring}"
+            );
+        }
+    }
+}

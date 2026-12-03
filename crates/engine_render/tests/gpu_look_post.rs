@@ -1,0 +1,1089 @@
+//! GPU readback suite for the native-resolution post stack (`T-135` M5: `PostTarget`, `PostLights`,
+//! `PostBloom`, fused `PostFog` resolve, and `Ui` ordering).
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use engine_assets::{AssetEvent, AssetServer, Handle, ImageAsset};
+use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};
+use engine_render::{
+    BloomSettings, ExternalTarget, ExtractedCamera, ExtractedLight, ExtractedLights, ExtractedLook,
+    ExtractedSprite, ExtractedSprites, ExtractedUi, ExtractedView, FogSettings, FrameGlobals,
+    GpuContext, LightSettings, LookQuality, LookSettings, OutputPlan, PostViewUniform,
+    RenderFrameStats, RenderSettings, RenderTarget, Renderer, SceneView, SpriteRect, SpriteSortKey,
+    UiQuad, VignetteSettings, bloom_anchor, bloom_blur_cpu, bloom_bright_cpu, bloom_level_sizes,
+    bloom_sample_cpu, fog_density_cpu, fog_noise_value, light_band, post_logical_px_from_edge,
+    post_scene_texel, post_texel_to_pixel, post_texel_to_world, post_visible_rect,
+    read_texture_rgba8, sub_pixel_shift, vignette_alpha,
+};
+use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
+
+type Rgba = [u8; 4];
+
+const CLEAR: Rgba = [10, 20, 30, 255];
+const R: Rgba = [255, 0, 0, 255];
+const G: Rgba = [0, 255, 0, 255];
+const B: Rgba = [0, 0, 255, 255];
+const W: Rgba = [255, 255, 255, 255];
+const T: Rgba = [0, 0, 0, 0];
+const Y: Rgba = [255, 255, 0, 255];
+const MAGENTA: Rgba = [255, 0, 255, 255];
+const CYAN: Rgba = [0, 255, 255, 255];
+const ORANGE: Rgba = [255, 128, 0, 255];
+
+const LOGICAL_HD: UVec2 = UVec2::new(640, 360);
+const CAMERA_HD: Vec2 = Vec2::new(320.5, 180.25);
+
+const TINY_LOGICAL: UVec2 = UVec2::new(64, 36);
+const TINY_OUT: UVec2 = UVec2::new(200, 120); // x3 -> 192x108 at (4, 6) with bars
+
+const FORMATS: [wgpu::TextureFormat; 4] = [
+    wgpu::TextureFormat::Rgba8Unorm,
+    wgpu::TextureFormat::Bgra8Unorm,
+    wgpu::TextureFormat::Rgba8UnormSrgb,
+    wgpu::TextureFormat::Bgra8UnormSrgb,
+];
+
+fn gpu() -> GpuContext {
+    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
+        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
+    let info = gpu.adapter.get_info();
+    eprintln!("gpu_look_post on {:?}: {}", info.backend, info.name);
+    gpu
+}
+
+fn image(width: u32, height: u32, texels: &[Rgba]) -> ImageAsset {
+    ImageAsset {
+        width,
+        height,
+        rgba8: texels.iter().flatten().copied().collect(),
+    }
+}
+
+fn sprite(
+    image: &Handle<ImageAsset>,
+    x: f32,
+    y: f32,
+    layer: RenderLayer,
+    id: u64,
+) -> ExtractedSprite {
+    ExtractedSprite {
+        image: image.clone(),
+        source_rect: None,
+        flip_x: false,
+        flip_y: false,
+        tint: Color::WHITE,
+        pivot: Vec2::ZERO,
+        palette: None,
+        translation: Vec3::new(x, y, 0.0),
+        linear: Mat2::IDENTITY,
+        sort_key: SpriteSortKey::new(layer, None, y),
+        stable_id: id,
+    }
+}
+
+fn viewport_hd() -> ViewportConfig {
+    ViewportConfig {
+        internal_size: LOGICAL_HD,
+        scaling_mode: ScalingMode::Letterbox,
+        clear_color: Color::from_rgba8(CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3]),
+        ..ViewportConfig::default()
+    }
+}
+
+fn tiny_viewport() -> ViewportConfig {
+    ViewportConfig {
+        internal_size: TINY_LOGICAL,
+        scaling_mode: ScalingMode::Letterbox,
+        clear_color: Color::from_rgba8(CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3]),
+        ..ViewportConfig::default()
+    }
+}
+
+fn scene(assets: &mut AssetServer) -> (Vec<ExtractedSprite>, HashMap<(u32, u32), Rgba>) {
+    let atlas = assets.insert(image(3, 2, &[R, G, B, W, T, Y]));
+    let white = assets.insert(image(2, 2, &[W; 4]));
+    let magenta = assets.insert(image(2, 2, &[MAGENTA; 4]));
+    let cyan = assets.insert(image(2, 2, &[CYAN; 4]));
+    let green = assets.insert(image(1, 1, &[G]));
+
+    let whole = sprite(&atlas, 1.0, 1.0, RenderLayer::ACTORS, 1);
+    let mut flipped = sprite(&atlas, 9.0, 1.0, RenderLayer::ACTORS, 2);
+    flipped.source_rect = Some(SpriteRect::new(1, 0, 2, 2));
+    flipped.flip_x = true;
+    let mut orange = sprite(&white, 1.0, 5.0, RenderLayer::ACTORS, 3);
+    orange.tint = Color::from_rgba8(255, 128, 0, 255);
+    let magenta_behind = sprite(&magenta, 2.0, 4.0, RenderLayer::ACTORS, 4);
+    let cyan_overhead = sprite(&cyan, 8.0, 5.0, RenderLayer::OVERHEAD, 5);
+    let magenta_low_layer = sprite(&magenta, 9.0, 6.0, RenderLayer::ACTORS, 6);
+    let in_margin = sprite(&green, -1.0, 0.0, RenderLayer::ACTORS, 7);
+    let off_screen = sprite(&green, 1000.0, 1000.0, RenderLayer::ACTORS, 8);
+
+    let sprites = vec![
+        orange,
+        magenta_behind,
+        cyan_overhead,
+        magenta_low_layer,
+        flipped,
+        whole,
+        in_margin,
+        off_screen,
+    ];
+
+    let mut expected = HashMap::new();
+    let mut put = |x: u32, y: u32, c: Rgba| {
+        expected.insert((x, y), c);
+    };
+    put(2, 2, R);
+    put(3, 2, G);
+    put(4, 2, B);
+    put(2, 3, W);
+    put(4, 3, Y);
+    put(8, 2, B);
+    put(9, 2, G);
+    put(8, 3, Y);
+    for (x, y) in [(3, 5), (4, 5), (4, 6)] {
+        put(x, y, MAGENTA);
+    }
+    for (x, y) in [(2, 6), (3, 6), (2, 7), (3, 7)] {
+        put(x, y, ORANGE);
+    }
+    for (x, y) in [(10, 7), (11, 7), (10, 8), (11, 8)] {
+        put(x, y, MAGENTA);
+    }
+    for (x, y) in [(9, 6), (10, 6), (9, 7), (10, 7)] {
+        put(x, y, CYAN);
+    }
+    put(0, 1, G);
+    (sprites, expected)
+}
+
+fn output_texture(gpu: &GpuContext, size: UVec2, format: wgpu::TextureFormat) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test_post_output"),
+        size: wgpu::Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+fn pixel(data: &[u8], width: u32, x: u32, y: u32) -> Rgba {
+    let i = ((y * width + x) * 4) as usize;
+    [data[i], data[i + 1], data[i + 2], data[i + 3]]
+}
+
+fn assert_same(actual: &[u8], expected: &[u8], width: u32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (i, (a, e)) in actual.chunks(4).zip(expected.chunks(4)).enumerate() {
+        let (x, y) = (i as u32 % width, i as u32 / width);
+        assert_eq!(a, e, "{label}: pixel ({x}, {y})");
+    }
+}
+
+fn render_to(
+    renderer: &mut Renderer,
+    rw: &Resources,
+    res: &Resources,
+    size: UVec2,
+    format: wgpu::TextureFormat,
+) -> (RenderFrameStats, Vec<u8>) {
+    let tex = output_texture(renderer.gpu(), size, format);
+    let target = RenderTarget::External(ExternalTarget {
+        view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        size,
+        format,
+    });
+    let stats = renderer.render_frame(rw, res, &target);
+    let out = read_texture_rgba8(renderer.gpu(), &tex).expect("output readback");
+    (stats, out)
+}
+
+fn post_view_for(vp: &ViewportConfig, out_size: UVec2, cam: Vec2, max_dim: u32) -> PostViewUniform {
+    let plan = OutputPlan::new(vp, out_size, wgpu::TextureFormat::Rgba8Unorm, max_dim);
+    let density = plan.layout.scene_density.max(1);
+    let view = SceneView::new(cam, density, plan.layout.scene_size());
+    let shift = plan
+        .layout
+        .texel_upscale()
+        .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts));
+    PostViewUniform::new(&plan.layout, &view, shift, &FrameGlobals::default())
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn look_off_records_todays_frame() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let mut assets = AssetServer::new("");
+    let ground = assets.insert(ImageAsset::solid(70, 42, [60, 120, 80, 255]));
+    let mut res = Resources::new();
+    res.insert(assets);
+    let mut rw = Resources::new();
+    rw.insert(ExtractedSprites {
+        sprites: vec![sprite(&ground, -2.0, -2.0, RenderLayer::GROUND, 1)],
+    });
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: Vec2::new(32.0, 18.0),
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let (base_stats, base_out) = render_to(
+        &mut renderer,
+        &rw,
+        &res,
+        TINY_OUT,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert!(renderer.post_target().is_none());
+    assert!(!renderer.look_stats().post_target_used);
+
+    // Low + vignette (Medium-tier effect) must still not allocate or use PostTarget.
+    rw.insert(ExtractedLook {
+        settings: LookSettings {
+            quality: LookQuality::Low,
+            vignette: VignetteSettings {
+                enabled: true,
+                color: Color::from_rgba8(16, 22, 34, 255),
+                edge_opacity: 42.0 / 255.0,
+                width: 40.0,
+            },
+            ..LookSettings::default()
+        },
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    });
+    let (low_stats, low_out) = render_to(
+        &mut renderer,
+        &rw,
+        &res,
+        TINY_OUT,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert!(renderer.post_target().is_none());
+    assert!(!renderer.look_stats().post_target_used);
+    assert_eq!(low_stats.draw_calls, base_stats.draw_calls);
+    assert_same(&low_out, &base_out, TINY_OUT.x, "Low + vignette");
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn post_target_identity_matches_direct_composite() {
+    let gpu = gpu();
+    let vp = viewport_hd();
+    let mut assets = AssetServer::new("");
+    let (sprites, _) = scene(&mut assets);
+    let mut res = Resources::new();
+    res.insert(assets);
+    let mut rw = Resources::new();
+    rw.insert(ExtractedSprites { sprites });
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: CAMERA_HD,
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let out_size = UVec2::new(1930, 1090);
+
+    // 1. Integer Letterbox at 1930x1090 across all 4 formats: byte-exact!
+    for format in FORMATS {
+        rw.remove::<ExtractedLook>();
+        let (_, direct) = render_to(&mut renderer, &rw, &res, out_size, format);
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Off,
+                debug_force_post_target: true,
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+        let (_, forced) = render_to(&mut renderer, &rw, &res, out_size, format);
+        assert!(renderer.look_stats().post_target_used);
+        assert_same(
+            &forced,
+            &direct,
+            out_size.x,
+            &format!("integer PostTarget identity {format:?}"),
+        );
+    }
+
+    // 2. Capped Expand at 960x540 (fractional 1.5x): byte-exact on Unorm, <= 1 LSB on *Srgb.
+    let frac_vp = ViewportConfig {
+        internal_size: LOGICAL_HD,
+        scaling_mode: ScalingMode::Expand,
+        min_view_size: Some(UVec2::new(568, 320)),
+        max_view_size: Some(UVec2::new(880, 400)),
+        sharp_upscale_below_scale: Some(2),
+        clear_color: Color::from_rgba8(CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3]),
+        ..ViewportConfig::default()
+    };
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: CAMERA_HD,
+            zoom: 1,
+        },
+        viewport: frac_vp,
+    });
+    let small = UVec2::new(960, 540);
+    for format in FORMATS {
+        rw.remove::<ExtractedLook>();
+        let (_, direct) = render_to(&mut renderer, &rw, &res, small, format);
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Off,
+                debug_force_post_target: true,
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+        let (_, forced) = render_to(&mut renderer, &rw, &res, small, format);
+        let srgb = matches!(
+            format,
+            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        if !srgb {
+            assert_same(
+                &forced,
+                &direct,
+                small.x,
+                &format!("fractional Unorm {format:?}"),
+            );
+        } else {
+            for (i, (&a, &b)) in forced.iter().zip(&direct).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "fractional Srgb {format:?} byte {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn post_lights_bands_follow_art_texels() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let mut assets = AssetServer::new("");
+    let grey = assets.insert(ImageAsset::solid(70, 42, [64, 64, 64, 255]));
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let max_dim = renderer.gpu().max_texture_dimension();
+
+    for cam in [Vec2::new(32.0, 18.0), Vec2::new(32.5, 18.25)] {
+        let mut rw = Resources::new();
+        rw.insert(ExtractedSprites {
+            sprites: vec![sprite(&grey, -2.0, -2.0, RenderLayer::GROUND, 1)],
+        });
+        rw.insert(ExtractedView {
+            camera: ExtractedCamera {
+                position: cam,
+                zoom: 1,
+            },
+            viewport: vp.clone(),
+        });
+        rw.insert(ExtractedLights {
+            lights: vec![ExtractedLight {
+                position: Vec2::new(20.5, 18.5), // snaps to (21, 19)
+                color: [200.0 / 255.0, 100.0 / 255.0, 0.0, 1.0],
+                radius: 12.0,
+                bands: 4,
+            }],
+        });
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Medium,
+                lights: LightSettings {
+                    enabled: true,
+                    intensity: 1.0,
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+
+        let (_, out) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let post_bytes = read_texture_rgba8(
+            renderer.gpu(),
+            renderer.post_target().expect("post target").texture(),
+        )
+        .unwrap();
+        assert_same(&out, &post_bytes, TINY_OUT.x, "lights only resolve==post");
+
+        let u = post_view_for(&vp, TINY_OUT, cam, max_dim);
+        let mut by_texel: HashMap<IVec2, Rgba> = HashMap::new();
+        let mut lit_values: Vec<Rgba> = Vec::new();
+        let snapped_center = Vec2::new(21.0, 19.0);
+
+        for y in 0..TINY_OUT.y as i32 {
+            for x in 0..TINY_OUT.x as i32 {
+                let p = IVec2::new(x, y);
+                let got = pixel(&post_bytes, TINY_OUT.x, x as u32, y as u32);
+                if post_logical_px_from_edge(&u, p).is_none() {
+                    assert_eq!(got, CLEAR, "bar pixel {p:?}");
+                    continue;
+                }
+                let t = post_scene_texel(&u, p).floor().as_ivec2();
+                if let Some(&prev) = by_texel.get(&t) {
+                    assert_eq!(got, prev, "art block {t:?} not uniform at {p:?}");
+                } else {
+                    by_texel.insert(t, got);
+                }
+
+                let w = post_texel_to_world(&u, t.as_vec2() + Vec2::splat(0.5));
+                let dist = w.distance(snapped_center);
+                let band = light_band(dist, 12.0, 4);
+                let want = [
+                    (64 + (200.0 * band).round() as u32).min(255) as u8,
+                    (64 + (100.0 * band).round() as u32).min(255) as u8,
+                    64,
+                    255,
+                ];
+                if dist > 13.0 {
+                    assert_eq!(got, [64, 64, 64, 255], "beyond r+1 at {p:?}");
+                } else {
+                    for k in 0..3 {
+                        assert!(
+                            got[k].abs_diff(want[k]) <= 1,
+                            "cam={cam:?} {p:?} ch {k}: got {got:?}, want {want:?}"
+                        );
+                    }
+                    if band > 0.0 && !lit_values.contains(&got) {
+                        lit_values.push(got);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            lit_values.len(),
+            4,
+            "expected 4 distinct lit values: {lit_values:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn post_bloom_matches_cpu_mirror() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let cam = Vec2::new(32.0, 18.0);
+    let mut assets = AssetServer::new("");
+    let black = assets.insert(ImageAsset::solid(70, 42, [0, 0, 0, 255]));
+    let white = assets.insert(ImageAsset::solid(6, 6, [255, 255, 255, 255]));
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut rw = Resources::new();
+    rw.insert(ExtractedSprites {
+        sprites: vec![
+            sprite(&black, -2.0, -2.0, RenderLayer::GROUND, 1),
+            sprite(&white, 29.0, 15.0, RenderLayer::ACTORS, 2),
+        ],
+    });
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: cam,
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+    rw.insert(ExtractedLook {
+        settings: LookSettings {
+            quality: LookQuality::High,
+            bloom: BloomSettings {
+                enabled: true,
+                threshold: 0.5,
+                intensity: 0.35,
+                levels: 3,
+                ..BloomSettings::default()
+            },
+            ..LookSettings::default()
+        },
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let max_dim = renderer.gpu().max_texture_dimension();
+    let (_, out) = render_to(
+        &mut renderer,
+        &rw,
+        &res,
+        TINY_OUT,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    assert!(renderer.bloom_level0().is_some());
+    let post_bytes =
+        read_texture_rgba8(renderer.gpu(), renderer.post_target().unwrap().texture()).unwrap();
+
+    let u = post_view_for(&vp, TINY_OUT, cam, max_dim);
+    let (vis_lo, vis_hi) = post_visible_rect(&u);
+    let scene_sz = renderer.scene_target().size();
+    let sizes = bloom_level_sizes(scene_sz, 1, 3);
+    let view = SceneView::new(cam, 1, TINY_LOGICAL);
+    let anchor = bloom_anchor(view.target_origin_texels(), 1, 3);
+    let l0 = bloom_bright_cpu(sizes[0], 1, anchor, 0.5, |t| {
+        let p = post_texel_to_pixel(&u, t.as_vec2() + Vec2::splat(0.5))
+            .floor()
+            .as_ivec2();
+        if p.cmplt(vis_lo).any() || p.cmpge(vis_hi).any() {
+            return None;
+        }
+        let px = pixel(&post_bytes, TINY_OUT.x, p.x as u32, p.y as u32);
+        Some([
+            f32::from(px[0]) / 255.0,
+            f32::from(px[1]) / 255.0,
+            f32::from(px[2]) / 255.0,
+        ])
+    });
+    let glow = bloom_blur_cpu(&l0, &sizes, 2.0, 0.5625, true);
+
+    for y in 0..TINY_OUT.y as i32 {
+        for x in 0..TINY_OUT.x as i32 {
+            let p = IVec2::new(x, y);
+            let got = pixel(&out, TINY_OUT.x, x as u32, y as u32);
+            if post_logical_px_from_edge(&u, p).is_none() {
+                assert_eq!(got, CLEAR, "bar pixel {p:?}");
+                continue;
+            }
+            let base = pixel(&post_bytes, TINY_OUT.x, x as u32, y as u32);
+            let s = post_scene_texel(&u, p);
+            let l = s + anchor.as_vec2();
+            let g = bloom_sample_cpu(&glow, sizes[0], l);
+            for k in 0..3 {
+                let want = ((f32::from(base[k]) / 255.0 + g[k] * 0.35).clamp(0.0, 1.0) * 255.0)
+                    .round() as u8;
+                assert!(
+                    got[k].abs_diff(want) <= 2,
+                    "bloom {p:?} ch {k}: got {got:?}, want {want}"
+                );
+                let added = got[k].saturating_sub(base[k]);
+                assert!(added <= 90, "added glow {added} > 90 at {p:?}");
+            }
+
+            // Logical distance from the 6x6 white block at world (29..35, 15..21):
+            let w = post_texel_to_world(&u, s.floor());
+            let dx = (29.0 - w.x).max(0.0).max(w.x - 35.0);
+            let dy = (15.0 - w.y).max(0.0).max(w.y - 21.0);
+            if dx > 19.0 || dy > 19.0 {
+                assert_eq!(
+                    got,
+                    [0, 0, 0, 255],
+                    "glow leaked beyond 19 logical px at {p:?} (w={w:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn post_bloom_is_anchored_to_world_texels() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let mut assets = AssetServer::new("");
+    let black = assets.insert(ImageAsset::solid(120, 80, [0, 0, 0, 255]));
+    let white = assets.insert(ImageAsset::solid(6, 6, [255, 255, 255, 255]));
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let render_cam = |renderer: &mut Renderer, cam: Vec2| -> Vec<u8> {
+        let mut rw = Resources::new();
+        rw.insert(ExtractedSprites {
+            sprites: vec![
+                sprite(&black, -20.0, -20.0, RenderLayer::GROUND, 1),
+                sprite(&white, 29.0, 15.0, RenderLayer::ACTORS, 2),
+            ],
+        });
+        rw.insert(ExtractedView {
+            camera: ExtractedCamera {
+                position: cam,
+                zoom: 1,
+            },
+            viewport: vp.clone(),
+        });
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::High,
+                bloom: BloomSettings {
+                    enabled: true,
+                    threshold: 0.5,
+                    intensity: 0.35,
+                    levels: 3,
+                    ..BloomSettings::default()
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+        render_to(
+            renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .1
+    };
+
+    let base_cam = Vec2::new(32.0, 18.0);
+    let base_out = render_cam(&mut renderer, base_cam);
+
+    // Whole-texel camera moves of (1, 0), (3, 0), (4, 1) shift the glow on screen by -3 * delta_cam!
+    for delta in [IVec2::new(1, 0), IVec2::new(3, 0), IVec2::new(4, 1)] {
+        let moved_out = render_cam(&mut renderer, base_cam + delta.as_vec2());
+        for wy in 8..28i32 {
+            for wx in 20..44i32 {
+                for sub_y in 0..3 {
+                    for sub_x in 0..3 {
+                        let p0 = IVec2::new(4 + wx * 3 + sub_x, 6 + wy * 3 + sub_y);
+                        let pm = p0 - delta * 3;
+                        let a = pixel(&base_out, TINY_OUT.x, p0.x as u32, p0.y as u32);
+                        let b = pixel(&moved_out, TINY_OUT.x, pm.x as u32, pm.y as u32);
+                        assert!(
+                            a[0].abs_diff(b[0]) <= 1,
+                            "delta={delta:?} world=({wx},{wy}) sub=({sub_x},{sub_y}): {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Sub-texel camera move (32.5, 18.25) -> shift = (2, 1) at x3: shifts output glow by -shift!
+    let sub_out = render_cam(&mut renderer, Vec2::new(32.5, 18.25));
+    let shift = IVec2::new(2, 1);
+    for y in 20..95i32 {
+        for x in 30..165i32 {
+            let a = pixel(&base_out, TINY_OUT.x, x as u32, y as u32);
+            let b = pixel(
+                &sub_out,
+                TINY_OUT.x,
+                (x - shift.x) as u32,
+                (y - shift.y) as u32,
+            );
+            assert!(
+                a[0].abs_diff(b[0]) <= 1,
+                "sub-texel shift at ({x},{y}): {a:?} vs {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn post_fog_and_vignette_match_mirror() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let cam = Vec2::new(32.0, 18.0);
+    let mut assets = AssetServer::new("");
+    let white = assets.insert(ImageAsset::solid(70, 42, [255, 255, 255, 255]));
+    let noise_img = fog_noise_value(16, 4, 11);
+    let noise_h = assets.insert(noise_img.clone());
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let max_dim = renderer.gpu().max_texture_dimension();
+    let u = post_view_for(&vp, TINY_OUT, cam, max_dim);
+
+    let base_rw = || {
+        let mut rw = Resources::new();
+        rw.insert(ExtractedSprites {
+            sprites: vec![sprite(&white, -2.0, -2.0, RenderLayer::GROUND, 1)],
+        });
+        rw.insert(ExtractedView {
+            camera: ExtractedCamera {
+                position: cam,
+                zoom: 1,
+            },
+            viewport: vp.clone(),
+        });
+        rw
+    };
+
+    // 1. Vignette only:
+    {
+        let mut rw = base_rw();
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Medium,
+                vignette: VignetteSettings {
+                    enabled: true,
+                    color: Color::from_rgba8(16, 22, 34, 255),
+                    edge_opacity: 42.0 / 255.0,
+                    width: 40.0,
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+        let (_, out) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        // White edge pixel at (4, 60) -> ~(216, 217, 219):
+        let edge_px = pixel(&out, TINY_OUT.x, 4, 60);
+        for (got, want) in edge_px[..3].iter().zip([216u8, 217, 219]) {
+            assert!(got.abs_diff(want) <= 1, "edge_px={edge_px:?}");
+        }
+        let vc = [16.0 / 255.0, 22.0 / 255.0, 34.0 / 255.0];
+        for y in 0..TINY_OUT.y as i32 {
+            for x in 0..TINY_OUT.x as i32 {
+                let p = IVec2::new(x, y);
+                let got = pixel(&out, TINY_OUT.x, x as u32, y as u32);
+                let Some(edge) = post_logical_px_from_edge(&u, p) else {
+                    assert_eq!(got, CLEAR);
+                    continue;
+                };
+                let av = vignette_alpha(42.0 / 255.0, 40.0, edge);
+                for k in 0..3 {
+                    let want = ((1.0 * (1.0 - av) + vc[k] * av) * 255.0).round() as u8;
+                    assert!(
+                        got[k].abs_diff(want) <= 1,
+                        "vignette {p:?}: {got:?} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Flat fog (0.25, (200, 210, 230)):
+    {
+        let mut rw = base_rw();
+        rw.insert(ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Medium,
+                fog: FogSettings {
+                    enabled: true,
+                    color: Color::from_rgba8(200, 210, 230, 255),
+                    opacity: 0.25,
+                    noise: None,
+                    ..FogSettings::default()
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        });
+        let (_, out) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let want_rgb = [200u8, 210, 230]
+            .map(|c| ((1.0 * 0.75 + (f32::from(c) / 255.0) * 0.25) * 255.0).round() as u8);
+        for y in 0..TINY_OUT.y as i32 {
+            for x in 0..TINY_OUT.x as i32 {
+                let p = IVec2::new(x, y);
+                let got = pixel(&out, TINY_OUT.x, x as u32, y as u32);
+                if post_logical_px_from_edge(&u, p).is_none() {
+                    assert_eq!(got, CLEAR);
+                } else {
+                    for k in 0..3 {
+                        assert!(got[k].abs_diff(want_rgb[k]) <= 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Noise fog + constant per art block + reduced_motion freeze + Modified re-upload:
+    {
+        let mut rw = base_rw();
+        let fog_look = |reduced_motion: bool, delta: f32| ExtractedLook {
+            settings: LookSettings {
+                quality: LookQuality::Medium,
+                fog: FogSettings {
+                    enabled: true,
+                    color: Color::from_rgba8(180, 200, 220, 255),
+                    opacity: 0.4,
+                    noise: Some(noise_h.clone()),
+                    drift: Vec2::new(8.0, 4.0),
+                    noise_world_px: 4.0,
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals {
+                delta,
+                ..FrameGlobals::default()
+            },
+            reduced_motion,
+        };
+        rw.insert(fog_look(false, 0.0));
+        let (_, out0) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let fc = [180.0 / 255.0, 200.0 / 255.0, 220.0 / 255.0];
+        let mut by_texel: HashMap<IVec2, Rgba> = HashMap::new();
+        for y in 0..TINY_OUT.y as i32 {
+            for x in 0..TINY_OUT.x as i32 {
+                let p = IVec2::new(x, y);
+                let got = pixel(&out0, TINY_OUT.x, x as u32, y as u32);
+                if post_logical_px_from_edge(&u, p).is_none() {
+                    assert_eq!(got, CLEAR);
+                    continue;
+                }
+                let t = post_scene_texel(&u, p).floor().as_ivec2();
+                if let Some(&prev) = by_texel.get(&t) {
+                    assert_eq!(got, prev, "noise fog block {t:?} not uniform");
+                } else {
+                    by_texel.insert(t, got);
+                }
+                let w = post_texel_to_world(&u, t.as_vec2() + Vec2::splat(0.5));
+                let af = 0.4 * fog_density_cpu(&noise_img, w, 4.0);
+                for k in 0..3 {
+                    let want = ((1.0 * (1.0 - af) + fc[k] * af) * 255.0).round() as u8;
+                    assert!(
+                        got[k].abs_diff(want) <= 1,
+                        "noise fog {p:?}: {got:?} vs {want}"
+                    );
+                }
+            }
+        }
+
+        // Reduced motion frames with non-zero delta stay byte-identical:
+        rw.insert(fog_look(true, 0.5));
+        let (_, rm1) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_, rm2) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        assert_same(&rm1, &out0, TINY_OUT.x, "reduced_motion frame 1");
+        assert_same(&rm2, &rm1, TINY_OUT.x, "reduced_motion frame 2");
+
+        // Re-uploading the noise asset via AssetEvent::Modified updates the rendered fog:
+        if let Some(img) = res.get_mut::<AssetServer>().unwrap().get_mut(&noise_h) {
+            img.rgba8.fill(0);
+        }
+        res.events_mut::<AssetEvent<ImageAsset>>()
+            .send(AssetEvent::Modified(noise_h.clone()));
+        let (_, zero_fog) = render_to(
+            &mut renderer,
+            &rw,
+            &res,
+            TINY_OUT,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        assert_eq!(pixel(&zero_fog, TINY_OUT.x, 50, 50), [255, 255, 255, 255]);
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn ui_is_composited_after_the_post_stack() {
+    let gpu = gpu();
+    let vp = tiny_viewport();
+    let mut assets = AssetServer::new("");
+    let ground = assets.insert(ImageAsset::solid(70, 42, [80, 120, 90, 255]));
+    let ui_color: Rgba = [250, 40, 120, 255];
+    let ui_img = assets.insert(ImageAsset::solid(4, 4, ui_color));
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut rw = Resources::new();
+    rw.insert(ExtractedSprites {
+        sprites: vec![sprite(&ground, -2.0, -2.0, RenderLayer::GROUND, 1)],
+    });
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: Vec2::new(32.0, 18.0),
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+    rw.insert(ExtractedLook {
+        settings: LookSettings {
+            quality: LookQuality::High,
+            fog: FogSettings {
+                enabled: true,
+                color: Color::from_rgba8(20, 30, 50, 255),
+                opacity: 0.6,
+                ..FogSettings::default()
+            },
+            vignette: VignetteSettings {
+                enabled: true,
+                color: Color::BLACK,
+                edge_opacity: 0.8,
+                width: 40.0,
+            },
+            ..LookSettings::default()
+        },
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    });
+    rw.insert(ExtractedUi {
+        scale: Some(3),
+        quads: vec![UiQuad::new(
+            ui_img,
+            SpriteRect::new(0, 0, 4, 4),
+            IVec2::new(2, 2),
+        )],
+    });
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    let (_, out) = render_to(
+        &mut renderer,
+        &rw,
+        &res,
+        TINY_OUT,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    // UI quad at UI px (2..6, 2..6) at scale 3 covers physical pixels (6..18, 6..18).
+    for y in 6..18 {
+        for x in 6..18 {
+            assert_eq!(
+                pixel(&out, TINY_OUT.x, x, y),
+                ui_color,
+                "UI pixel ({x}, {y}) must bypass post stack"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn post_stack_cost() {
+    let gpu = gpu();
+    let vp = viewport_hd();
+    let mut assets = AssetServer::new("");
+    let ground = assets.insert(ImageAsset::solid(650, 370, [90, 140, 80, 255]));
+    let noise = assets.insert(fog_noise_value(64, 8, 1));
+    let mut res = Resources::new();
+    res.insert(assets);
+
+    let mut renderer = Renderer::new(gpu, None, &vp);
+    for out_size in [UVec2::new(3840, 2160), UVec2::new(1280, 800)] {
+        let tex = output_texture(
+            renderer.gpu(),
+            out_size,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let target = RenderTarget::External(ExternalTarget {
+            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            size: out_size,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        });
+        for quality in [LookQuality::Off, LookQuality::Medium, LookQuality::High] {
+            let mut rw = Resources::new();
+            rw.insert(ExtractedSprites {
+                sprites: vec![sprite(&ground, -2.0, -2.0, RenderLayer::GROUND, 1)],
+            });
+            rw.insert(ExtractedView {
+                camera: ExtractedCamera {
+                    position: CAMERA_HD,
+                    zoom: 1,
+                },
+                viewport: vp.clone(),
+            });
+            rw.insert(ExtractedLights {
+                lights: vec![ExtractedLight {
+                    position: Vec2::new(320.0, 180.0),
+                    color: [1.0, 0.8, 0.5, 1.0],
+                    radius: 96.0,
+                    bands: 4,
+                }],
+            });
+            rw.insert(ExtractedLook {
+                settings: LookSettings {
+                    quality,
+                    lights: LightSettings {
+                        enabled: true,
+                        intensity: 0.8,
+                    },
+                    bloom: BloomSettings {
+                        enabled: true,
+                        threshold: 0.5,
+                        intensity: 0.35,
+                        levels: 3,
+                        ..BloomSettings::default()
+                    },
+                    fog: FogSettings {
+                        enabled: true,
+                        opacity: 0.2,
+                        noise: Some(noise.clone()),
+                        ..FogSettings::default()
+                    },
+                    vignette: VignetteSettings {
+                        enabled: true,
+                        color: Color::from_rgba8(16, 22, 34, 255),
+                        edge_opacity: 42.0 / 255.0,
+                        width: 40.0,
+                    },
+                    ..LookSettings::default()
+                },
+                globals: FrameGlobals::default(),
+                reduced_motion: false,
+            });
+
+            // Warm up:
+            renderer.render_frame(&rw, &res, &target);
+            let _ = renderer
+                .gpu()
+                .device
+                .poll(wgpu::PollType::wait_indefinitely());
+
+            let t0 = Instant::now();
+            for _ in 0..120 {
+                renderer.render_frame(&rw, &res, &target);
+                let _ = renderer
+                    .gpu()
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 120.0;
+            eprintln!(
+                "post_stack_cost {}x{} {:?}: {:.3} ms/frame",
+                out_size.x, out_size.y, quality, ms
+            );
+        }
+    }
+}

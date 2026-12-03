@@ -12,12 +12,12 @@ use crate::look::{
     ActiveLook, ExtractedLight, ExtractedLook, ExtractedShadowCaster, LookFrameStats,
 };
 use crate::math::SceneView;
+use crate::post::{PostFrame, PostStack};
 use crate::scene_target::SceneTarget;
 use crate::shadow::{ShadowFrame, ShadowPass};
 use crate::sprite_batch::SpriteBatcher;
 
 /// Everything the look needs from `Renderer::draw`, built once per frame.
-#[allow(dead_code)]
 pub(crate) struct LookFrame<'a> {
     pub plan: &'a OutputPlan,
     pub output_format: wgpu::TextureFormat,
@@ -37,11 +37,12 @@ pub(crate) struct LookPasses {
     pub(crate) shadow: Option<ShadowPass>,
     pub(crate) grade: Option<GradePass>,
     grade_ready: bool,
+    pub(crate) post: PostStack,
 }
 
 impl LookPasses {
     /// Uploads every uniform, instance and LUT before the encoder is created. Returns whether the
-    /// native post stack runs (CompositeUpscale then targets the PostTarget).
+    /// native post stack runs (`CompositeUpscale` then targets the `PostTarget`).
     pub(crate) fn prepare(
         &mut self,
         gpu: &GpuContext,
@@ -89,7 +90,32 @@ impl LookPasses {
             self.stats.graded = self.grade_ready;
             self.stats.extra_passes += u32::from(self.grade_ready);
         }
-        false
+        let use_post = match f.look {
+            Some(look) if f.active.needs_post_target() => self.post.prepare(
+                gpu,
+                &PostFrame {
+                    layout: &f.plan.layout,
+                    srgb_output: f.plan.srgb_output,
+                    output_format: f.output_format,
+                    view: f.view,
+                    shift: f.shift,
+                    scene_target_size: scene.size(),
+                    look,
+                    active: &f.active,
+                    lights: f.lights,
+                    assets: f.assets,
+                },
+            ),
+            _ => false,
+        };
+        if use_post {
+            let p = self.post.frame();
+            self.stats.post_target_used = true;
+            self.stats.lights_drawn = p.lights;
+            self.stats.bloom_levels = p.bloom_levels;
+            self.stats.extra_passes += p.passes;
+        }
+        use_post
     }
 
     /// Records copy(scene -> scratch) + `grade_pass`. Returns draw calls.
@@ -111,6 +137,7 @@ impl LookPasses {
         if let Some(g) = self.grade.as_mut() {
             g.invalidate_image(image);
         }
+        self.post.invalidate_image(image);
     }
 
     pub(crate) fn invalidate_palette(&mut self, palette: u64) {

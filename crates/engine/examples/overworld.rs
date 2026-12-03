@@ -25,9 +25,9 @@ use std::sync::Arc;
 use engine::glam::{UVec2, Vec2};
 use engine::prelude::*;
 use engine::render::{
-    Camera2d, GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats, RenderPlugin,
-    ShadowCaster, ShadowSettings, Sprite, SpritePalette, WindSettings, grade_lut_from_fn,
-    meadow_day_rgb,
+    BloomSettings, Camera2d, GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats,
+    RenderPlugin, ShadowCaster, ShadowSettings, Sprite, SpritePalette, VignetteSettings,
+    WindSettings, grade_lut_from_fn, meadow_day_rgb,
 };
 use engine::sprite::{
     AnimationEventKind, AnimationPlayer, AnimationSet, AnimationTiming, ClipFallbackTable,
@@ -650,6 +650,18 @@ fn setup(world: &mut World, res: &mut Resources) {
         wind: WindSettings {
             enabled: true,
             ..Default::default()
+        },
+        bloom: BloomSettings {
+            enabled: true,
+            threshold: 227.5 / 255.0,
+            intensity: 0.35,
+            ..Default::default()
+        },
+        vignette: VignetteSettings {
+            enabled: true,
+            color: Color::from_rgba8(16, 22, 34, 255),
+            edge_opacity: 42.0 / 255.0,
+            width: 40.0,
         },
         ..Default::default()
     });
