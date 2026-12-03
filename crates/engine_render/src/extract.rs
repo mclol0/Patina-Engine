@@ -1,6 +1,6 @@
 //! `Stage::Extract`: copies visible sprites and the active camera into the `RenderWorld`.
 
-use engine_assets::{Handle, ImageAsset};
+use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
     Color, Entity, GlobalTransform, InheritedVisibility, PreviousTransform, RenderLayer, Resources,
     Time, Transform, ViewportConfig, Visibility, World, YSort,
@@ -10,9 +10,10 @@ use engine_platform::WindowResource;
 use glam::{Mat2, Mat4, UVec2, Vec2, Vec3};
 
 use crate::DEFAULT_INTERNAL_SIZE;
-use crate::components::{Camera2d, ShadowCaster, Sprite, SpritePalette, SpriteRect};
+use crate::components::{Camera2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway};
 use crate::look::{ActiveLook, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters};
 use crate::math::{SceneView, SpriteSortKey, ViewportLayout};
+use crate::sway::{SwayClock, sway_sprite};
 
 /// A sprite snapshot ready for sorting and instancing.
 #[derive(Debug, Clone)]
@@ -161,6 +162,19 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
                 ..ViewportConfig::default()
             }),
     };
+    let sway_clock = render_world.get::<ExtractedLook>().and_then(|look| {
+        ActiveLook::resolve(look, None).sway.then(|| SwayClock {
+            time: look.globals.time,
+            frequency: look.settings.wind.frequency,
+            spatial_frequency: look.settings.wind.spatial_frequency,
+            texel_zoom: view
+                .camera
+                .zoom
+                .max(1)
+                .saturating_mul(view.viewport.scene_density.max(1)) as f32,
+        })
+    });
+    let assets = res.get::<AssetServer>();
     let window_size = res.get::<WindowResource>().map(|w| w.physical_size);
     render_world.insert(view.world_bounds(window_size));
     render_world.insert(view);
@@ -189,6 +203,7 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         Option<&RenderLayer>,
         Option<&YSort>,
         Option<&ShadowCaster>,
+        Option<&SpriteSway>,
     )>();
     for (
         entity,
@@ -202,6 +217,7 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         layer,
         ysort,
         caster,
+        sway,
     ) in query.iter()
     {
         if vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0) {
@@ -210,7 +226,11 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         let world_matrix = interpolated_world_matrix(transform, previous, global, parent, alpha);
         let world_y = world_matrix.w_axis.y;
         let key = SpriteSortKey::new(layer.copied().unwrap_or_default(), ysort, world_y);
-        let extracted = ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get());
+        let mut extracted =
+            ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get());
+        if let (Some(clock), Some(sway)) = (&sway_clock, sway) {
+            sway_sprite(&mut extracted, sway.amplitude, clock, assets);
+        }
         out.sprites.push(extracted);
         if want_casters && let Some(caster) = caster {
             casters.casters.push(ExtractedShadowCaster {
@@ -466,5 +486,95 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn extract_shears_swaying_sprites_only_when_wind_is_active() {
+        use crate::look::{FrameGlobals, LookQuality, LookSettings, WindSettings};
+
+        let mut world = World::new();
+        let mut server = AssetServer::new("");
+        let image = server.insert(ImageAsset::solid(4, 8, [255; 4]));
+
+        let e_sway = world.spawn((
+            Sprite::new(image.clone()).with_pivot(Vec2::new(2.0, 8.0)),
+            Transform::from_xy(10.0, 20.0),
+            SpriteSway::new(1.0),
+        ));
+        let e_still = world.spawn((
+            Sprite::new(image).with_pivot(Vec2::new(2.0, 8.0)),
+            Transform::from_xy(30.0, 20.0),
+        ));
+
+        let mut res = Resources::new();
+        res.insert(server);
+        let mut render_world = Resources::new();
+
+        let make_look = |quality: LookQuality, enabled: bool, reduced_motion: bool| ExtractedLook {
+            settings: LookSettings {
+                quality,
+                wind: WindSettings {
+                    enabled,
+                    frequency: 1.0,
+                    spatial_frequency: 0.0,
+                },
+                ..LookSettings::default()
+            },
+            globals: FrameGlobals {
+                time: std::f32::consts::FRAC_PI_2,
+                ..FrameGlobals::default()
+            },
+            reduced_motion,
+        };
+
+        // 1. No look -> IDENTITY
+        extract_sprites(&world, &res, &mut render_world);
+        for s in &render_world.get::<ExtractedSprites>().unwrap().sprites {
+            assert_eq!(s.linear, Mat2::IDENTITY);
+        }
+
+        // 2. Disabled, Off, or reduced_motion -> IDENTITY
+        for look in [
+            make_look(LookQuality::High, false, false),
+            make_look(LookQuality::Off, true, false),
+            make_look(LookQuality::High, true, true),
+        ] {
+            render_world.insert(look);
+            extract_sprites(&world, &res, &mut render_world);
+            for s in &render_world.get::<ExtractedSprites>().unwrap().sprites {
+                assert_eq!(s.linear, Mat2::IDENTITY);
+            }
+        }
+
+        // 3. Low + wind enabled + amp 1 -> swaying y_axis.x == -0.125, still == IDENTITY
+        render_world.insert(make_look(LookQuality::Low, true, false));
+        extract_sprites(&world, &res, &mut render_world);
+        {
+            let sprites = &render_world.get::<ExtractedSprites>().unwrap().sprites;
+            let swayed = sprites
+                .iter()
+                .find(|s| s.stable_id == e_sway.to_bits().get())
+                .unwrap();
+            let still = sprites
+                .iter()
+                .find(|s| s.stable_id == e_still.to_bits().get())
+                .unwrap();
+            assert_eq!(swayed.linear.y_axis.x, -0.125);
+            assert_eq!(still.linear, Mat2::IDENTITY);
+        }
+
+        // 4. scene_density 2 with amp 0.5 -> dx = 0.5, s = -0.5 / 8.0 == -0.0625
+        world.get::<&mut SpriteSway>(e_sway).unwrap().amplitude = 0.5;
+        res.insert(ViewportConfig {
+            scene_density: 2,
+            ..ViewportConfig::default()
+        });
+        extract_sprites(&world, &res, &mut render_world);
+        let sprites = &render_world.get::<ExtractedSprites>().unwrap().sprites;
+        let swayed = sprites
+            .iter()
+            .find(|s| s.stable_id == e_sway.to_bits().get())
+            .unwrap();
+        assert_eq!(swayed.linear.y_axis.x, -0.0625);
     }
 }

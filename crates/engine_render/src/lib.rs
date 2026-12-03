@@ -6,7 +6,8 @@
 //! 1. **Extract**:
 //!    - [`extract_look`] copies [`LookSettings`] (if present) and visible [`PointLight2d`]s first.
 //!    - [`extract_sprites`] copies visible [`Sprite`] entities (plus [`ShadowCaster`] indices when
-//!      shadows are active) and the active [`Camera2d`] into the `RenderWorld` as
+//!      shadows are active; sprites with [`SpriteSway`] are sheared by whole texels while
+//!      [`LookSettings::wind`] is active) and the active [`Camera2d`] into the `RenderWorld` as
 //!      [`ExtractedSprites`] and [`ExtractedView`].
 //! 2. **Render** ([`render_system`]): the [`Renderer`] walks [`RenderPhase::ORDERED`]:
 //!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
@@ -73,6 +74,7 @@ mod shadow;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod shader_validation;
 mod sprite_batch;
+mod sway;
 mod ui_pass;
 
 pub use components::{
@@ -115,6 +117,7 @@ pub use shadow::{
     opaque_bounds, pillow_ellipse_rows, shadow_mask_cpu, shadow_resolve_cpu,
 };
 pub use sprite_batch::{SpriteBatch, SpriteBatcher, SpritePrepareStats};
+pub use sway::{SwayClock, apply_sway_shear, strip_sway_shear, sway_offset, sway_row_shift_texels};
 pub use ui_pass::{ExtractedUi, UiCompositeUniform, UiQuad, ui_source_pixel};
 
 /// Re-exported so downstream crates can name GPU types without a direct `wgpu` dependency.

@@ -21,7 +21,7 @@
 | **#8** (Aseprite trimmed frames `trimmed`/`spriteSourceSize`/`sourceSize`) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
 | **#9** (Clip fallback table with flip flags) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
 | **#10** (Tick-based & distance-driven animation) | **Accepted** | M1/M2 (`engine_sprite` `@claude`) | Uses `SimTick` / pixel distance accumulator. |
-| **#11** (Full R8 indexed palette remap, per-slot alpha/emissive/cycling, row cross-fade) | **Accepted** | M1/M4 (`engine_render` `@claude`) | WebGL2-safe texture lookup (no storage buffers). |
+| **#11** (Full R8 indexed palette remap, per-slot alpha/emissive/cycling, row cross-fade) | **Partial** | M1/M4 (`engine_render` + `engine_tilemap`) | WebGL2-safe texture lookup (no storage buffers); partial: tile-layer row cycling landed with #25 (`TilePaletteCycle`). |
 | **#12** (Grade extras: emissive skip, per-layer strength, shadow-lift, timed cross-fades) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled in `engine_render`. |
 | **#13** (Sonar-style IntGrid 1 px edge-outline overlay) | **Accepted** | M4 (`engine_render` / `engine_tilemap` `@claude`) | Scheduled post-Slice-1. |
 | **#14** (LDtk dual-grid pixel offsets, customData tile animation, position-hashed phase) | **Accepted** | M2 (`engine_tilemap` `@claude`) | Scheduled in `T-7`. |

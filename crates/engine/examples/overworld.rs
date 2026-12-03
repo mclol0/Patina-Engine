@@ -26,7 +26,8 @@ use engine::glam::{UVec2, Vec2};
 use engine::prelude::*;
 use engine::render::{
     Camera2d, GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats, RenderPlugin,
-    ShadowCaster, ShadowSettings, Sprite, SpritePalette, grade_lut_from_fn, meadow_day_rgb,
+    ShadowCaster, ShadowSettings, Sprite, SpritePalette, WindSettings, grade_lut_from_fn,
+    meadow_day_rgb,
 };
 use engine::sprite::{
     AnimationEventKind, AnimationPlayer, AnimationSet, AnimationTiming, ClipFallbackTable,
@@ -644,6 +645,10 @@ fn setup(world: &mut World, res: &mut Resources) {
         grade: GradeSettings {
             enabled: grade_lut.is_some(),
             lut: grade_lut,
+            ..Default::default()
+        },
+        wind: WindSettings {
+            enabled: true,
             ..Default::default()
         },
         ..Default::default()

@@ -22,14 +22,14 @@ pub mod anim;
 mod project;
 mod render;
 
-pub use anim::{TileAnimation, TileAnimationSchema, tile_phase_hash};
+pub use anim::{TileAnimation, TileAnimationSchema, tile_phase_hash, whole_ticks_per_frame};
 pub use project::{
     EntityInstance, FieldInstance, FieldValue, IntGridValueDef, Layer, LayerDef, LayerKind,
     LdtkError, LdtkProject, LdtkWorld, Level, TileInstance, Tileset, TilesetRect,
 };
 pub use render::{
-    TileChunk, TileExtractParams, TileLayerSettings, TileSortMode, Tilemap, TilemapConfig,
-    TilemapLayer,
+    TileChunk, TileExtractParams, TileLayerSettings, TilePaletteCycle, TileSortMode, Tilemap,
+    TilemapConfig, TilemapLayer,
 };
 
 use std::sync::Arc;
@@ -37,9 +37,9 @@ use std::sync::Arc;
 use engine_assets::{AssetEvent, AssetServer, Handle, TilemapAsset};
 use engine_core::{
     App, Entity, EventReader, InheritedVisibility, Plugin, Resources, Stage, Time, Transform,
-    Visibility, World,
+    ViewportConfig, Visibility, World,
 };
-use engine_render::{ExtractedSprites, ExtractedViewBounds};
+use engine_render::{ActiveLook, ExtractedLook, ExtractedSprites, ExtractedViewBounds};
 use glam::Vec2;
 
 /// World pixels added around the view before chunk culling (covers external render targets a
@@ -180,6 +180,7 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
     let (tick, fixed_hz) = res.get::<Time>().map_or((0, 60.0), |t| {
         (t.fixed_tick_count(), fixed_hz(t.fixed_delta_secs()))
     });
+    let animate_palettes = palette_cycles_enabled(res, render_world);
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     let before = out.sprites.len();
     let mut chunks = 0;
@@ -200,11 +201,24 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
             tick,
             fixed_hz,
             id_salt: u64::from(entity.id()),
+            animate_palettes,
         };
         chunks += tilemap.extract_into(&mut out.sprites, &params);
     }
     let tiles = out.sprites.len() - before;
     render_world.insert(TilemapExtractStats { chunks, tiles });
+}
+
+/// Whether tile palette rows cycle this frame. Uses `ActiveLook::palette_cycle` (off at
+/// `LookQuality::Off` and under reduced motion) when an `ExtractedLook` exists, otherwise the
+/// engine's accessibility switch `ViewportConfig::reduced_motion`.
+pub fn palette_cycles_enabled(res: &Resources, render_world: &Resources) -> bool {
+    match render_world.get::<ExtractedLook>() {
+        Some(look) => ActiveLook::resolve(look, None).palette_cycle,
+        None => !res
+            .get::<ViewportConfig>()
+            .is_some_and(|v| v.reduced_motion),
+    }
 }
 
 /// Fixed step rate from the fixed delta, rounded to 1/1000 Hz (`60` when unknown).

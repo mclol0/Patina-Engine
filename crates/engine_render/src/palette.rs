@@ -17,6 +17,7 @@
 //!
 //! # Not implemented yet (rest of #11)
 //!
+//! Tile layers cycle whole rows on fixed ticks with `engine_tilemap::TilePaletteCycle`.
 //! Palette cycling of slot ranges, timed cross-fades between two rows, per-slot flags from a
 //! sidecar JSON (emissive, cycle), the flash / silhouette / fade / desaturate shader
 //! parameters, and the RGB reference-row match mode of ADR-0003 are not part of this subset.

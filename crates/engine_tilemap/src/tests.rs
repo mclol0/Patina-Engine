@@ -543,3 +543,146 @@ fn ldtk_project_and_scene_document_import_preserve_exact_parity() {
     assert_eq!(hero_fields["icon"]["w"], json!(8));
     assert_eq!(hero_fields["nickname"], serde_json::Value::Null);
 }
+
+#[test]
+fn palette_cycle_steps_rows_on_whole_fixed_ticks() {
+    use engine_assets::PaletteAsset;
+    use engine_render::SpritePalette;
+
+    let mut server = AssetServer::new("");
+    let strip = server.insert(PaletteAsset {
+        colors_per_row: 1,
+        row_count: 6,
+        rgba8: vec![255; 6 * 4],
+    });
+    let mut hidden = TileLayerSettings::ground();
+    hidden.visible = false;
+    let config = TilemapConfig::default()
+        .with_layer(
+            "Ground",
+            TileLayerSettings::ground()
+                .with_palette(SpritePalette::new(strip, 5))
+                .with_palette_cycle(TilePaletteCycle::new(1, 4, 7.5)),
+        )
+        .with_layer("Collision", hidden.clone())
+        .with_layer("Tufts", hidden);
+    let (map, _) = tilemap(config);
+
+    for (tick, exp_row) in [
+        (0u64, 1u32),
+        (7, 1),
+        (8, 2),
+        (23, 3),
+        (24, 4),
+        (31, 4),
+        (32, 1),
+        (32_009, 2),
+    ] {
+        let mut out = Vec::new();
+        map.extract_into(
+            &mut out,
+            &TileExtractParams {
+                tick,
+                fixed_hz: 60.0,
+                ..TileExtractParams::default()
+            },
+        );
+        // Level_0 Ground (12) + Level_1 Ground (2) == 14 tiles
+        assert_eq!(out.len(), 14);
+        for spr in &out {
+            assert_eq!(spr.palette.as_ref().unwrap().row, exp_row, "tick {tick}");
+        }
+    }
+
+    let mut frozen = Vec::new();
+    map.extract_into(
+        &mut frozen,
+        &TileExtractParams {
+            tick: 24,
+            fixed_hz: 60.0,
+            animate_palettes: false,
+            ..TileExtractParams::default()
+        },
+    );
+    assert_eq!(frozen.len(), 14);
+    for spr in &frozen {
+        assert_eq!(spr.palette.as_ref().unwrap().row, 1);
+    }
+}
+
+#[test]
+fn palette_cycle_needs_a_palette() {
+    let config = TilemapConfig::default().with_layer(
+        "Ground",
+        TileLayerSettings::ground().with_palette_cycle(TilePaletteCycle::new(1, 4, 7.5)),
+    );
+    let (map, _) = tilemap(config);
+    let mut out = Vec::new();
+    map.extract_into(
+        &mut out,
+        &TileExtractParams {
+            tick: 16,
+            ..TileExtractParams::default()
+        },
+    );
+    assert!(out.iter().all(|s| s.palette.is_none()));
+}
+
+#[test]
+fn palette_cycle_shares_the_animated_tile_tick_rule() {
+    assert_eq!(whole_ticks_per_frame(7.5, 60.0), 8);
+    for fps in [1.0f32, 6.0, 7.0, 7.5, 8.0, 10.0, 59.0] {
+        let anim = TileAnimation {
+            frames: vec![0, 1, 2, 3],
+            fps,
+            sync: true,
+        };
+        let cycle = TilePaletteCycle::new(0, 4, fps);
+        for hz in [30.0f32, 50.0, 60.0] {
+            assert_eq!(anim.ticks_per_frame(hz), whole_ticks_per_frame(fps, hz));
+            for tick in [0u64, 1, 7, 8, 15, 16, 37, 120] {
+                assert_eq!(
+                    cycle.row_at(tick, hz) as usize,
+                    anim.frame_at(tick, hz, 0),
+                    "fps={fps}, hz={hz}, tick={tick}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_cycles_follow_the_active_look() {
+    use engine_render::{FrameGlobals, LookQuality, LookSettings};
+
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    assert!(palette_cycles_enabled(&res, &rw));
+
+    res.insert(ViewportConfig {
+        reduced_motion: true,
+        ..ViewportConfig::default()
+    });
+    assert!(!palette_cycles_enabled(&res, &rw));
+
+    res.remove::<ViewportConfig>();
+    rw.insert(ExtractedLook {
+        settings: LookSettings::default(),
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    });
+    assert!(palette_cycles_enabled(&res, &rw));
+
+    rw.get_mut::<ExtractedLook>().unwrap().reduced_motion = true;
+    assert!(!palette_cycles_enabled(&res, &rw));
+
+    rw.insert(ExtractedLook {
+        settings: LookSettings {
+            quality: LookQuality::Off,
+            ..LookSettings::default()
+        },
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    });
+    assert!(!palette_cycles_enabled(&res, &rw));
+}

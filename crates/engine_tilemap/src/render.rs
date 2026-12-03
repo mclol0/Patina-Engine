@@ -11,7 +11,7 @@ use engine_render::{
 };
 use glam::{IVec2, Mat2, Vec2, Vec3};
 
-use crate::anim::{TileAnimation, TileAnimationSchema, tile_phase_hash};
+use crate::anim::{TileAnimation, TileAnimationSchema, tile_phase_hash, whole_ticks_per_frame};
 use crate::project::{LayerKind, LdtkProject};
 
 /// How a tile layer sorts against sprites (and other tile layers) inside its render layer.
@@ -27,6 +27,40 @@ pub enum TileSortMode {
         /// lower tile's edge, for example).
         offset_y: f32,
     },
+}
+
+/// Cycles the palette row of every tile of a layer on whole fixed ticks (e.g. a water
+/// shimmer). Rows `first_row .. first_row + row_count` of the layer's palette strip show in
+/// turn, all tiles in phase. The row is per instance, so every row shares one batch: no texture
+/// re-upload, no shader change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TilePaletteCycle {
+    /// First row shown (and the row held while cycling is frozen).
+    pub first_row: u32,
+    /// Rows in the cycle.
+    pub row_count: u32,
+    /// Rows per second.
+    pub fps: f32,
+}
+
+impl TilePaletteCycle {
+    pub const fn new(first_row: u32, row_count: u32, fps: f32) -> Self {
+        Self {
+            first_row,
+            row_count,
+            fps,
+        }
+    }
+
+    /// Row at fixed tick `tick`; `first_row` for `fps <= 0`, non-finite `fps` or < 2 rows.
+    pub fn row_at(&self, tick: u64, fixed_hz: f32) -> u32 {
+        if !(self.fps.is_finite() && self.fps > 0.0) || self.row_count < 2 {
+            return self.first_row;
+        }
+        let per_row = u64::from(whole_ticks_per_frame(self.fps, fixed_hz));
+        self.first_row
+            .saturating_add(((tick / per_row) % u64::from(self.row_count)) as u32)
+    }
 }
 
 /// Render settings of one tile layer.
@@ -48,6 +82,8 @@ pub struct TileLayerSettings {
     /// Indexed palette remap for every tile of the layer (the tileset image is then an index
     /// image), the same path as sprites (ENGINE_REQUESTS #11).
     pub palette: Option<SpritePalette>,
+    /// Cycles `palette`'s row on whole fixed ticks; replaces `palette.row`. Ignored without `palette`.
+    pub palette_cycle: Option<TilePaletteCycle>,
 }
 
 impl Default for TileLayerSettings {
@@ -67,6 +103,7 @@ impl TileLayerSettings {
             visible: true,
             tint: Color::WHITE,
             palette: None,
+            palette_cycle: None,
         }
     }
 
@@ -107,6 +144,13 @@ impl TileLayerSettings {
     #[must_use]
     pub fn with_palette(mut self, palette: SpritePalette) -> Self {
         self.palette = Some(palette);
+        self
+    }
+
+    /// Builder: sets the fixed-tick palette row cycle.
+    #[must_use]
+    pub fn with_palette_cycle(mut self, cycle: TilePaletteCycle) -> Self {
+        self.palette_cycle = Some(cycle);
         self
     }
 
@@ -263,6 +307,8 @@ pub struct TileExtractParams {
     pub fixed_hz: f32,
     /// Mixed into the tiles' stable ids so several tilemaps never tie.
     pub id_salt: u64,
+    /// Palette cycles advance; `false` holds `first_row`.
+    pub animate_palettes: bool,
 }
 
 impl Default for TileExtractParams {
@@ -273,6 +319,7 @@ impl Default for TileExtractParams {
             tick: 0,
             fixed_hz: 60.0,
             id_salt: 0,
+            animate_palettes: true,
         }
     }
 }
@@ -480,6 +527,17 @@ impl Tilemap {
             };
             let settings = &layer.settings;
             let tint = settings.tint.to_array();
+            let palette = match (&settings.palette, settings.palette_cycle) {
+                (Some(p), Some(cycle)) => Some(SpritePalette::new(
+                    p.palette.clone(),
+                    if params.animate_palettes {
+                        cycle.row_at(params.tick, params.fixed_hz)
+                    } else {
+                        cycle.first_row
+                    },
+                )),
+                (p, _) => p.clone(),
+            };
             for chunk in &layer.chunks {
                 let (min, max) = (chunk.min + params.offset, chunk.max + params.offset);
                 if params.bounds.is_some_and(|b| !b.overlaps(min, max)) {
@@ -523,7 +581,7 @@ impl Tilemap {
                         flip_y: tile.flip_y,
                         tint: Color::rgba(tint[0], tint[1], tint[2], tint[3] * tile.alpha),
                         pivot,
-                        palette: settings.palette.clone(),
+                        palette: palette.clone(),
                         translation: Vec3::new(
                             position.x + logical_half.x,
                             position.y + logical_half.y,
