@@ -15,9 +15,9 @@ pub enum PhaseResolution {
     Ui,
 }
 
-/// Render phases in execution order. `World2d`, `CompositeUpscale` and `Ui` are implemented;
-/// every other phase is a reserved, named, empty slot so later features slot in without API
-/// breaks (the enum is `#[non_exhaustive]`).
+/// Render phases in execution order. `World2d`, `LightingAndGrade`, `CompositeUpscale` and `Ui`
+/// are implemented; every other phase is a reserved, named, empty slot so later features slot in
+/// without API breaks (the enum is `#[non_exhaustive]`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RenderPhase {
@@ -25,7 +25,7 @@ pub enum RenderPhase {
     Opaque3d,
     /// Sprites and tiles into the `SceneTarget`; casters' shadows are resolved between receiver and caster batches.
     World2d,
-    /// Low-resolution colour grade and palette effects (reserved).
+    /// Low-resolution 3D-LUT colour grade of the `SceneTarget` (`LookSettings::grade`).
     LightingAndGrade,
     /// Low-resolution screen transitions (reserved).
     Transition,
@@ -111,7 +111,10 @@ impl RenderPhase {
 
     /// Whether the phase records GPU work in this version.
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::World2d | Self::CompositeUpscale | Self::Ui)
+        matches!(
+            self,
+            Self::World2d | Self::LightingAndGrade | Self::CompositeUpscale | Self::Ui
+        )
     }
 }
 
@@ -186,5 +189,15 @@ mod tests {
             (3, UVec2::new(643, 363))
         );
         assert!(RenderPhase::Ui.is_implemented());
+    }
+
+    #[test]
+    fn lighting_and_grade_is_internal_and_implemented() {
+        assert_eq!(
+            RenderPhase::LightingAndGrade.resolution(),
+            PhaseResolution::Internal
+        );
+        assert!(RenderPhase::LightingAndGrade.is_implemented());
+        assert_eq!(RenderPhase::LightingAndGrade.name(), "lighting_and_grade");
     }
 }

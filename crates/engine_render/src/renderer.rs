@@ -65,7 +65,7 @@ pub struct RenderFrameStats {
     pub sprites: SpritePrepareStats,
     /// UI quad counters of the `Ui` phase ([`ExtractedUi`]).
     pub ui: SpritePrepareStats,
-    /// Draw calls recorded (sprite batches + composite + UI batches and composite).
+    /// Draw calls recorded (sprite batches + shadow mask/resolve + grade + composite + post passes + UI batches and composite).
     pub draw_calls: u32,
 }
 
@@ -483,6 +483,9 @@ impl Renderer {
                             encode_world_2d_pass(&mut encoder, &self.scene, &self.sprites, clear)
                         }
                     };
+                }
+                RenderPhase::LightingAndGrade => {
+                    draw_calls += self.look.encode_grade(&mut encoder, &self.scene);
                 }
                 RenderPhase::CompositeUpscale => {
                     self.composites[ci].encode(&mut encoder, output);

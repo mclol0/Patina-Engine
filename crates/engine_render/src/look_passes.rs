@@ -7,6 +7,7 @@ use glam::IVec2;
 use crate::composite::OutputPlan;
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
+use crate::grade::GradePass;
 use crate::look::{
     ActiveLook, ExtractedLight, ExtractedLook, ExtractedShadowCaster, LookFrameStats,
 };
@@ -34,6 +35,8 @@ pub(crate) struct LookFrame<'a> {
 pub(crate) struct LookPasses {
     pub(crate) stats: LookFrameStats,
     pub(crate) shadow: Option<ShadowPass>,
+    pub(crate) grade: Option<GradePass>,
+    grade_ready: bool,
 }
 
 impl LookPasses {
@@ -77,12 +80,36 @@ impl LookPasses {
                 }
             }
         }
+        self.grade_ready = false;
+        if f.active.grade
+            && let Some(look) = f.look
+        {
+            let pass = self.grade.get_or_insert_with(|| GradePass::new(gpu));
+            self.grade_ready = pass.prepare(gpu, scene, &look.settings.grade, f.assets);
+            self.stats.graded = self.grade_ready;
+            self.stats.extra_passes += u32::from(self.grade_ready);
+        }
         false
+    }
+
+    /// Records copy(scene -> scratch) + `grade_pass`. Returns draw calls.
+    pub(crate) fn encode_grade(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &SceneTarget,
+    ) -> u32 {
+        match (&self.grade, self.grade_ready) {
+            (Some(grade), true) => grade.encode(encoder, scene),
+            _ => 0,
+        }
     }
 
     pub(crate) fn invalidate_image(&mut self, image: u64) {
         if let Some(s) = self.shadow.as_mut() {
             s.invalidate_image(image);
+        }
+        if let Some(g) = self.grade.as_mut() {
+            g.invalidate_image(image);
         }
     }
 

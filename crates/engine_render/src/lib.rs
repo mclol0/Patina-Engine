@@ -14,6 +14,8 @@
 //!      [`SceneTarget`] (`(W+2)×(H+2)` `Rgba8Unorm` + `Depth24Plus`) with the camera snapped to
 //!      whole texels ([`SceneView`]), optionally preceded by an R8 shadow-mask pass and split by
 //!      the shadow resolve (see [`ShadowCaster`]).
+//!    - `LightingAndGrade` copies the scene to a scratch texture and redraws it through a 3D LUT
+//!      ([`LookSettings::grade`]); bars and UI are not graded.
 //!    - `CompositeUpscale` blits the scene to the output ([`RenderTarget`]: the window surface
 //!      or an [`ExternalTarget`] texture such as an editor viewport) at an integer scale
 //!      ([`ViewportLayout`]), shifted by `-round(frac * scale)` physical pixels for smooth
@@ -48,12 +50,14 @@
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
 //! no compute, no base-instance draws), and every texture is `Rgba8Unorm` (or `R8Unorm` for
-//! palette indices and the `R8Unorm` shadow mask) with nearest sampling.
+//! palette indices and the `R8Unorm` shadow mask) with nearest sampling; LUT strips are
+//! `Rgba8Unorm` data read with `textureLoad`, at most 2025 px wide.
 
 mod components;
 mod composite;
 mod extract;
 mod gpu;
+mod grade;
 mod instance;
 mod look;
 mod look_passes;
@@ -80,6 +84,10 @@ pub use extract::{
     extract_sprites,
 };
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
+pub use grade::{
+    GRADE_LUT_DEFAULT_SIZE, GRADE_LUT_MAX_SIZE, grade_apply, grade_lut_from_fn, grade_lut_identity,
+    grade_lut_lookup, grade_lut_node, grade_lut_size, meadow_day_rgb,
+};
 pub use instance::{SpriteInstance, pack_sprite_instance, pack_sprite_instance_for_zoom};
 pub use look::{
     ActiveLook, BloomSettings, ExtractedLight, ExtractedLights, ExtractedLook,

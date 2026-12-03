@@ -25,8 +25,8 @@ use std::sync::Arc;
 use engine::glam::{UVec2, Vec2};
 use engine::prelude::*;
 use engine::render::{
-    Camera2d, LookSettings, RenderFrameStats, RenderPlugin, ShadowCaster, ShadowSettings, Sprite,
-    SpritePalette,
+    Camera2d, GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats, RenderPlugin,
+    ShadowCaster, ShadowSettings, Sprite, SpritePalette, grade_lut_from_fn, meadow_day_rgb,
 };
 use engine::sprite::{
     AnimationEventKind, AnimationPlayer, AnimationSet, AnimationTiming, ClipFallbackTable,
@@ -633,9 +633,17 @@ fn setup(world: &mut World, res: &mut Resources) {
         .map_or(Vec2::new(704.0, 416.0), |l| l.size.as_vec2());
     res.insert(MapBounds(map_size));
     res.insert(Footsteps::default());
+    let grade_lut = res
+        .get_mut::<AssetServer>()
+        .map(|a| a.insert(grade_lut_from_fn(GRADE_LUT_DEFAULT_SIZE, meadow_day_rgb)));
     res.insert(LookSettings {
         shadows: ShadowSettings {
             enabled: true,
+            ..Default::default()
+        },
+        grade: GradeSettings {
+            enabled: grade_lut.is_some(),
+            lut: grade_lut,
             ..Default::default()
         },
         ..Default::default()

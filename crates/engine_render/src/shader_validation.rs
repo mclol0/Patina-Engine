@@ -123,3 +123,15 @@ fn shadow_resolve_shader_is_valid_and_webgl2_translatable() {
         ],
     );
 }
+
+#[test]
+fn grade_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "GRADE_WGSL",
+        crate::grade::GRADE_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_fullscreen"),
+            (naga::ShaderStage::Fragment, "fs_grade"),
+        ],
+    );
+}
