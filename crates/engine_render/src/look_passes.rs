@@ -64,6 +64,7 @@ impl LookPasses {
                     &ShadowFrame {
                         view: f.view,
                         scene_size: scene.size(),
+                        scene_density: f.plan.layout.scene_density.max(1),
                         settings: &look.settings.shadows,
                         casters: f.casters,
                         sprites: f.sprites,

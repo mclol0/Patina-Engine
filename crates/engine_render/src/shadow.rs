@@ -238,35 +238,42 @@ pub fn caster_shadow(
     out
 }
 
-/// Mirror of `shadow_mask_pass`: texel centres inside each parallelogram; nearest RGBA alpha
-/// `> tint[0]` for silhouettes (`Some(image)`), always covered for contact rows (`None`).
+/// Mirror of `shadow_mask_pass`: art-texel centres (`div_euclid(wt, density)`) inside each
+/// parallelogram; nearest RGBA alpha `> tint[0]` for silhouettes (`Some(image)`), always covered
+/// for contact rows (`None`).
 #[doc(hidden)]
 pub fn shadow_mask_cpu(
     view: &SceneView,
+    density: u32,
     quads: &[(SpriteInstance, Option<&ImageAsset>)],
 ) -> Vec<u8> {
     let size = view.target_size();
     let mut mask = vec![0u8; (size.x * size.y) as usize];
-    let origin = view.target_origin_texels().as_vec2();
+    let target_origin = view.target_origin_texels();
+    let origin = target_origin.as_vec2();
+    let d = density.max(1) as i32;
+    let art_zoom = (view.zoom / density.max(1)).max(1) as f32;
     let z = view.zoom as f32;
+    let pad_texels = if d > 1 { z / art_zoom } else { 0.0 };
     for (q, image) in quads {
-        let o = Vec2::from(q.origin) * z - origin;
-        let (ax, ay) = (Vec2::from(q.axis_x) * z, Vec2::from(q.axis_y) * z);
-        let inv = Mat2::from_cols(ax, ay).inverse();
+        let o_w = Vec2::from(q.origin);
+        let (ax_w, ay_w) = (Vec2::from(q.axis_x), Vec2::from(q.axis_y));
+        let inv_w = Mat2::from_cols(ax_w, ay_w).inverse();
+        let o = o_w * z - origin;
+        let (ax, ay) = (ax_w * z, ay_w * z);
         let c = [o, o + ax, o + ay, o + ax + ay];
-        let lo = c
-            .iter()
-            .fold(Vec2::MAX, |m, p| m.min(*p))
+        let lo = (c.iter().fold(Vec2::MAX, |m, p| m.min(*p)) - Vec2::splat(pad_texels))
             .floor()
             .max(Vec2::ZERO);
-        let hi = c
-            .iter()
-            .fold(Vec2::MIN, |m, p| m.max(*p))
+        let hi = (c.iter().fold(Vec2::MIN, |m, p| m.max(*p)) + Vec2::splat(pad_texels))
             .ceil()
             .min(size.as_vec2());
         for y in lo.y as u32..hi.y as u32 {
             for x in lo.x as u32..hi.x as u32 {
-                let uv = inv * (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - o);
+                let wt = target_origin + glam::IVec2::new(x as i32, y as i32);
+                let art = glam::IVec2::new(wt.x.div_euclid(d), wt.y.div_euclid(d));
+                let w_center = (art.as_vec2() + Vec2::splat(0.5)) / art_zoom;
+                let uv = inv_w * (w_center - o_w);
                 if uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0 {
                     continue;
                 }
@@ -314,9 +321,18 @@ struct BoundsKey {
     cutoff: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct ShadowGridUniform {
+    target_origin: [i32; 2],
+    density: i32,
+    art_zoom: f32,
+}
+
 pub(crate) struct ShadowFrame<'a> {
     pub view: &'a SceneView,
     pub scene_size: UVec2,
+    pub scene_density: u32,
     pub settings: &'a ShadowSettings,
     pub casters: &'a [ExtractedShadowCaster],
     pub sprites: &'a [ExtractedSprite],
@@ -337,6 +353,8 @@ pub(crate) struct ShadowPass {
     silhouette: wgpu::RenderPipeline,
     silhouette_palette: wgpu::RenderPipeline,
     contact: wgpu::RenderPipeline,
+    grid_uniform: wgpu::Buffer,
+    grid_bind_group: wgpu::BindGroup,
     resolve: wgpu::RenderPipeline,
     resolve_layout: wgpu::BindGroupLayout,
     resolve_uniform: wgpu::Buffer,
@@ -358,13 +376,42 @@ impl ShadowPass {
             label: Some("shadow_mask_shader"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
         });
+        let grid_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_grid_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            }],
+        });
+        let grid_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_grid_uniform"),
+            size: std::mem::size_of::<ShadowGridUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let grid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_grid_bg"),
+            layout: &grid_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: grid_uniform.as_entire_binding(),
+            }],
+        });
         let silhouette = mask_pipeline(
             device,
             &mask_shader,
             &[
                 Some(batcher.camera_layout()),
                 Some(batcher.texture_layout()),
+                Some(&grid_layout),
             ],
+            "vs_shadow",
             "fs_shadow",
             "shadow_silhouette_pipeline",
         );
@@ -374,7 +421,9 @@ impl ShadowPass {
             &[
                 Some(batcher.camera_layout()),
                 Some(batcher.palette_layout()),
+                Some(&grid_layout),
             ],
+            "vs_shadow",
             "fs_shadow_palette",
             "shadow_silhouette_palette_pipeline",
         );
@@ -382,6 +431,7 @@ impl ShadowPass {
             device,
             &mask_shader,
             &[Some(batcher.camera_layout())],
+            "vs_main",
             "fs_shadow_contact",
             "shadow_contact_pipeline",
         );
@@ -469,6 +519,8 @@ impl ShadowPass {
             silhouette,
             silhouette_palette,
             contact,
+            grid_uniform,
+            grid_bind_group,
             resolve,
             resolve_layout,
             resolve_uniform,
@@ -521,6 +573,16 @@ impl ShadowPass {
             self.mask = Some((size, tex, view));
             self.resolve_bind_group = Some(bg);
         }
+
+        let density = f.scene_density.max(1);
+        let art_zoom = (f.view.zoom / density).max(1);
+        let grid_u = ShadowGridUniform {
+            target_origin: f.view.target_origin_texels().to_array(),
+            density: density as i32,
+            art_zoom: art_zoom as f32,
+        };
+        gpu.queue
+            .write_buffer(&self.grid_uniform, 0, bytemuck::bytes_of(&grid_u));
 
         let u = ShadowResolveUniform::new(f.settings);
         gpu.queue
@@ -579,21 +641,19 @@ impl ShadowPass {
                 continue;
             };
 
-            let cs = caster_shadow(
-                sprite,
-                image_size,
-                bounds,
-                &c.caster,
-                f.settings,
-                f.view.zoom,
-            );
+            let cs = caster_shadow(sprite, image_size, bounds, &c.caster, f.settings, art_zoom);
             if cs.silhouette.is_none() && cs.contact.is_empty() {
                 continue;
             }
             stats.casters += 1;
             if let Some(sil) = cs.silhouette {
+                let pad = if density > 1 {
+                    Vec2::splat(1.0 / art_zoom as f32)
+                } else {
+                    Vec2::ZERO
+                };
                 let (min, max) = sil.world_aabb();
-                if overlaps(min, max, view_min, view_max) {
+                if overlaps(min - pad, max + pad, view_min, view_max) {
                     self.silhouettes.push(((palette_id, image_id), sil));
                 } else {
                     stats.culled += 1;
@@ -705,6 +765,7 @@ impl ShadowPass {
                     &self.silhouette
                 });
                 pass.set_bind_group(0, batcher.camera_bind_group(), &[]);
+                pass.set_bind_group(2, &self.grid_bind_group, &[]);
                 bound_indexed = Some(indexed);
             }
             let start = u64::from(batch.instances.start) * stride;
@@ -741,6 +802,7 @@ fn mask_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layouts: &[Option<&wgpu::BindGroupLayout>],
+    vertex_entry: &str,
     fragment_entry: &str,
     label: &str,
 ) -> wgpu::RenderPipeline {
@@ -759,7 +821,7 @@ fn mask_pipeline(
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[Some(SpriteInstance::layout())],
         },
@@ -991,7 +1053,7 @@ mod tests {
         assert!(cs.silhouette.is_none());
         let quads: Vec<_> = cs.contact.iter().map(|&q| (q, None)).collect();
         let view = SceneView::new(Vec2::new(40.0, 30.0), 1, UVec2::new(80, 60));
-        let mask = shadow_mask_cpu(&view, &quads);
+        let mask = shadow_mask_cpu(&view, 1, &quads);
         let size = view.target_size();
         let ox = (cs.contact[0].origin[0] as i32 - view.target_origin_texels().x) as u32;
         let oy = (cs.contact[0].origin[1] as i32 - view.target_origin_texels().y) as u32;
@@ -1137,7 +1199,7 @@ mod tests {
                 );
                 let sil = cs.silhouette.unwrap();
                 let view = SceneView::new(Vec2::new(40.0, 40.0), 1, UVec2::new(80, 80));
-                let mask = shadow_mask_cpu(&view, &[(sil, Some(&img))]);
+                let mask = shadow_mask_cpu(&view, 1, &[(sil, Some(&img))]);
                 let tsize = view.target_size();
                 let ox = (sil.origin[0] as i32 - view.target_origin_texels().x) as u32;
                 let oy = (sil.origin[1] as i32 - view.target_origin_texels().y) as u32;
@@ -1408,5 +1470,62 @@ mod tests {
         let sil = cs.silhouette.unwrap();
         // drop = 5 -> origin.y = 50 - 3 + 5 = 52; origin.x = 25 + round(0.9 * 5) = 25 + 5 = 30.
         assert_eq!(sil.origin, [30.0, 52.0]);
+    }
+
+    #[test]
+    fn hd_scaled_caster_at_art_zoom_1_snaps_to_whole_art_texels() {
+        let h_img = dummy_handle();
+        let s = ShadowSettings::default();
+        let b = OpaqueBounds {
+            min: UVec2::new(4, 4),
+            max: UVec2::new(30, 46),
+        };
+        let mut spr = make_sprite(h_img, Vec2::new(16.0, 46.0), Vec2::new(14.35, 24.6), false);
+        spr.linear = Mat2::from_diagonal(Vec2::splat(0.5));
+        let cs = caster_shadow(&spr, UVec2::new(34, 50), b, &ShadowCaster::new(0.35), &s, 1);
+        let sil = cs.silhouette.unwrap();
+        assert_eq!(sil.origin[0].fract(), 0.0);
+        assert_eq!(sil.origin[1].fract(), 0.0);
+        assert_eq!(sil.axis_x, [13.0, 0.0]);
+        assert_eq!(sil.axis_y[1], 7.0);
+        assert_eq!(cs.contact.len(), 10);
+        assert_eq!(cs.contact[0].axis_y[1], 1.0);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn vs_shadow_is_valid_and_webgl2_translatable() {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(SHADOW_WGSL).expect("parse SHADOW_WGSL");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("validate SHADOW_WGSL");
+        let options = naga::back::glsl::Options {
+            version: naga::back::glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..naga::back::glsl::Options::default()
+        };
+        let pipeline = naga::back::glsl::PipelineOptions {
+            shader_stage: naga::ShaderStage::Vertex,
+            entry_point: "vs_shadow".to_owned(),
+            multiview: None,
+        };
+        let mut glsl = String::new();
+        naga::back::glsl::Writer::new(
+            &mut glsl,
+            &module,
+            &info,
+            &options,
+            &pipeline,
+            naga::proc::BoundsCheckPolicies::default(),
+        )
+        .and_then(|mut w| w.write())
+        .expect("vs_shadow WebGL2 GLSL");
+        assert!(glsl.starts_with("#version 300 es"));
     }
 }

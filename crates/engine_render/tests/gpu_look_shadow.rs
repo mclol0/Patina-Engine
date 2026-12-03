@@ -183,37 +183,40 @@ fn build_fixture(include_actors: bool, scale: f32) -> Fixture {
     }
 }
 
-fn cpu_expected_mask(fix: &Fixture, s: &ShadowSettings, density: u32) -> Vec<u8> {
-    let view = SceneView::new(CAMERA, density, LOGICAL * density);
-    let bounds = opaque_bounds(
-        &fix.tree_asset,
-        SpriteRect::new(0, 0, fix.tree_asset.width, fix.tree_asset.height),
-        0.0,
-        |t| t[3],
-    )
-    .unwrap();
-    assert_eq!(bounds.min, UVec2::new(2, 2));
-    assert_eq!(bounds.max, UVec2::new(15, 23));
-
+fn cpu_expected_mask_at(fix: &Fixture, s: &ShadowSettings, density: u32, cam: Vec2) -> Vec<u8> {
+    let view = SceneView::new(cam, density, LOGICAL * density);
+    let art_zoom = (view.zoom / density.max(1)).max(1);
     let mut quads = Vec::new();
     for c in &fix.casters {
         let spr = &fix.sprites[c.sprite as usize];
+        let img = fix.assets.get(&spr.image).expect("caster image");
+        let bounds = opaque_bounds(
+            img,
+            SpriteRect::new(0, 0, img.width, img.height),
+            c.caster.alpha_cutoff,
+            |t| t[3],
+        )
+        .unwrap();
         let cs = caster_shadow(
             spr,
-            UVec2::new(fix.tree_asset.width, fix.tree_asset.height),
+            UVec2::new(img.width, img.height),
             bounds,
             &c.caster,
             s,
-            view.zoom,
+            art_zoom,
         );
         if let Some(sil) = cs.silhouette {
-            quads.push((sil, Some(&fix.tree_asset)));
+            quads.push((sil, Some(img)));
         }
         for q in cs.contact {
             quads.push((q, None));
         }
     }
-    shadow_mask_cpu(&view, &quads)
+    shadow_mask_cpu(&view, density, &quads)
+}
+
+fn cpu_expected_mask(fix: &Fixture, s: &ShadowSettings, density: u32) -> Vec<u8> {
+    cpu_expected_mask_at(fix, s, density, CAMERA)
 }
 
 fn render_fixture(
@@ -496,11 +499,30 @@ fn shadows_off_is_byte_identical_to_no_look() {
     }
 }
 
+/// 34x50 2x-HD version of `tree_image` (bounds `(4, 4)..(30, 46)`, drawn at `scale = 0.5` -> 13x21 art px).
+fn hd_tree_image() -> ImageAsset {
+    let base = tree_image();
+    let (w, h) = (base.width * 2, base.height * 2);
+    let mut rgba8 = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let si = (((y / 2) * base.width + (x / 2)) * 4) as usize;
+            let di = ((y * w + x) * 4) as usize;
+            rgba8[di..di + 4].copy_from_slice(&base.rgba8[si..si + 4]);
+        }
+    }
+    ImageAsset {
+        width: w,
+        height: h,
+        rgba8,
+    }
+}
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn shadow_mask_matches_cpu_mirror_at_scene_density_2() {
     let gpu = gpu();
-    let fix = build_fixture(true, 0.5);
+    let fix = build_fixture(true, 1.0);
     let expected = cpu_expected_mask(&fix, &shadow_settings(), 2);
     let mut renderer = Renderer::new(gpu, None, &viewport(2));
     let _ = render_fixture(
@@ -519,6 +541,228 @@ fn shadow_mask_matches_cpu_mirror_at_scene_density_2() {
         );
     } else {
         assert_eq!(renderer.gpu().backend(), wgpu::Backend::Gl);
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn shadow_mask_and_resolved_ground_are_uniform_art_blocks_at_density_2_and_3() {
+    for density in [2u32, 3] {
+        let mut renderer = Renderer::new(gpu(), None, &viewport(density));
+        for cam in [CAMERA, Vec2::new(32.4, 18.7)] {
+            let build_fractional = |include_actors: bool| -> Fixture {
+                let mut assets = AssetServer::new("");
+                let ground_img = assets.insert(ImageAsset::solid(80, 50, [100, 150, 60, 255]));
+                let decal_img = assets.insert(ImageAsset::solid(4, 4, [255, 0, 255, 255]));
+                let tree_asset = tree_image();
+                let tree_1x = assets.insert(tree_asset.clone());
+                let tree_2x = assets.insert(hd_tree_image());
+
+                let mut sprites = vec![
+                    ExtractedSprite {
+                        image: ground_img,
+                        source_rect: None,
+                        flip_x: false,
+                        flip_y: false,
+                        tint: Color::WHITE,
+                        pivot: Vec2::ZERO,
+                        palette: None,
+                        translation: Vec3::new(-8.0, -8.0, 0.0),
+                        linear: Mat2::IDENTITY,
+                        sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 0.0, 0),
+                        stable_id: 1,
+                    },
+                    ExtractedSprite {
+                        image: decal_img,
+                        source_rect: None,
+                        flip_x: false,
+                        flip_y: false,
+                        tint: Color::WHITE,
+                        pivot: Vec2::ZERO,
+                        palette: None,
+                        translation: Vec3::new(8.0, 20.0, 0.0),
+                        linear: Mat2::IDENTITY,
+                        sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 1.0, 1),
+                        stable_id: 2,
+                    },
+                ];
+                let mut casters = Vec::new();
+                if include_actors {
+                    let specs = [
+                        (
+                            tree_1x.clone(),
+                            Vec2::new(8.0, 23.0),
+                            1.0f32,
+                            Vec2::new(14.35, 24.6),
+                            false,
+                            10u64,
+                        ),
+                        (
+                            tree_2x.clone(),
+                            Vec2::new(16.0, 46.0),
+                            0.5f32,
+                            Vec2::new(26.7, 25.2),
+                            false,
+                            11u64,
+                        ),
+                        (
+                            tree_2x,
+                            Vec2::new(16.0, 46.0),
+                            0.5f32,
+                            Vec2::new(45.15, 22.85),
+                            true,
+                            12u64,
+                        ),
+                    ];
+                    for (img, pivot, scale, pos, flip_x, sid) in specs {
+                        let idx = sprites.len() as u32;
+                        sprites.push(ExtractedSprite {
+                            image: img,
+                            source_rect: None,
+                            flip_x,
+                            flip_y: false,
+                            tint: Color::WHITE,
+                            pivot,
+                            palette: None,
+                            translation: Vec3::new(pos.x, pos.y, 0.0),
+                            linear: Mat2::from_diagonal(Vec2::splat(scale)),
+                            sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, pos.y),
+                            stable_id: sid,
+                        });
+                        casters.push(ExtractedShadowCaster {
+                            sprite: idx,
+                            caster: ShadowCaster::new(0.35),
+                        });
+                    }
+                }
+                Fixture {
+                    assets,
+                    tree_asset,
+                    sprites,
+                    casters,
+                }
+            };
+
+            let render_at_cam =
+                |renderer: &mut Renderer, fix: Fixture, look: Option<ExtractedLook>| {
+                    let mut res = Resources::new();
+                    res.insert(fix.assets);
+                    let mut rw = Resources::new();
+                    rw.insert(ExtractedSprites {
+                        sprites: fix.sprites,
+                    });
+                    rw.insert(ExtractedShadowCasters {
+                        casters: fix.casters,
+                    });
+                    rw.insert(ExtractedView {
+                        camera: ExtractedCamera {
+                            position: cam,
+                            zoom: 1,
+                        },
+                        viewport: viewport(density),
+                    });
+                    if let Some(l) = look {
+                        rw.insert(l);
+                    }
+                    let out_size = LOGICAL * density;
+                    let out_tex =
+                        output_texture(renderer.gpu(), out_size, wgpu::TextureFormat::Rgba8Unorm);
+                    let target = RenderTarget::External(ExternalTarget {
+                        view: out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                        size: out_size,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                    });
+                    renderer.render_frame(&rw, &res, &target);
+                    read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture())
+                        .expect("scene readback")
+                };
+
+            let s0 = render_at_cam(&mut renderer, build_fractional(true), None);
+            let g = render_at_cam(&mut renderer, build_fractional(false), None);
+            let fix_on = build_fractional(true);
+            let expected_mask = cpu_expected_mask_at(&fix_on, &shadow_settings(), density, cam);
+            let s1 = render_at_cam(&mut renderer, fix_on, Some(enabled_look()));
+
+            let size = renderer.scene_target().size();
+            let view = SceneView::new(cam, density, LOGICAL * density);
+            let target_origin = view.target_origin_texels();
+            let d = density as i32;
+
+            if let Ok(actual_mask) =
+                read_texture_r8(renderer.gpu(), renderer.shadow_mask().unwrap())
+            {
+                assert_eq!(
+                    actual_mask, expected_mask,
+                    "density={density} cam={cam:?} R8 mask must match CPU mirror"
+                );
+                // Every D x D art block inside the R8 shadow mask must have 0 within-block differences!
+                let mut mask_blocks: std::collections::HashMap<(i32, i32), u8> =
+                    std::collections::HashMap::new();
+                for y in 0..size.y as i32 {
+                    for x in 0..size.x as i32 {
+                        let wt = target_origin + glam::IVec2::new(x, y);
+                        let art = (wt.x.div_euclid(d), wt.y.div_euclid(d));
+                        let m = actual_mask[(y as u32 * size.x + x as u32) as usize];
+                        if let Some(&prev) = mask_blocks.get(&art) {
+                            assert_eq!(
+                                m, prev,
+                                "density={density} cam={cam:?} non-uniform mask block {art:?}"
+                            );
+                        } else {
+                            mask_blocks.insert(art, m);
+                        }
+                    }
+                }
+            }
+
+            // Every pure-receiver D x D art block (where no sub-texel in the block was covered by an actor)
+            // must be 100% uniform in the resolved SceneTarget (`0` within-block differences)!
+            let mut actor_touched: std::collections::HashSet<(i32, i32)> =
+                std::collections::HashSet::new();
+            for y in 0..size.y as i32 {
+                for x in 0..size.x as i32 {
+                    let i = ((y as u32 * size.x + x as u32) * 4) as usize;
+                    if s0[i..i + 4] != g[i..i + 4] {
+                        let wt = target_origin + glam::IVec2::new(x, y);
+                        actor_touched.insert((wt.x.div_euclid(d), wt.y.div_euclid(d)));
+                    }
+                }
+            }
+
+            let mut ground_blocks: std::collections::HashMap<(i32, i32), ([u8; 4], usize)> =
+                std::collections::HashMap::new();
+            let mut shadowed_blocks = 0usize;
+            for y in 0..size.y as i32 {
+                for x in 0..size.x as i32 {
+                    let wt = target_origin + glam::IVec2::new(x, y);
+                    let art = (wt.x.div_euclid(d), wt.y.div_euclid(d));
+                    if actor_touched.contains(&art) {
+                        continue;
+                    }
+                    let idx = (y as u32 * size.x + x as u32) as usize;
+                    let p1 = [
+                        s1[idx * 4],
+                        s1[idx * 4 + 1],
+                        s1[idx * 4 + 2],
+                        s1[idx * 4 + 3],
+                    ];
+                    let pg = [g[idx * 4], g[idx * 4 + 1], g[idx * 4 + 2], g[idx * 4 + 3]];
+                    let entry = ground_blocks.entry(art).or_insert((p1, 0));
+                    assert_eq!(
+                        p1, entry.0,
+                        "density={density} cam={cam:?} non-uniform resolved ground block {art:?} at ({x},{y})"
+                    );
+                    entry.1 += 1;
+                    if p1 != pg && entry.1 == (density * density) as usize {
+                        shadowed_blocks += 1;
+                    }
+                }
+            }
+            assert!(
+                shadowed_blocks >= 40,
+                "density={density} cam={cam:?}: expected >=40 uniform shadowed D x D blocks, got {shadowed_blocks}"
+            );
+        }
     }
 }
 
