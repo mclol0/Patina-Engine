@@ -35,7 +35,7 @@
 | **#22** (Web memory: streaming OGG decode, SFX cap, browser image decode, wasm peak heap telemetry, R8 index textures) | **Accepted** | M3/M5 (`engine_audio` `@claude`, `engine_assets` + `engine_debug` `@antigravity`) | Streaming OGG + heap peak telemetry planned. |
 | **#23** (Input prompt device family detection + Steam Deck KBM prompt lock) | **Accepted** | M3 (`engine_input` + `engine_steam` `@antigravity`) | `SteamRuntime::is_steam_deck` + `ActiveInputDevice` live; controller family & prompt lock rule scheduled. |
 | **#24** (Web fullscreen feature detection + PWA `manifest.webmanifest`) | **Accepted** | M5 (`engine_platform` + `xtask` `@antigravity`) | User-gesture hook live; manifest emission & Safari fallback scheduled. |
-| **#25** (4K HD-2D update: `1280×720` base frame, `64 px` tiles, native-res 2.5D post-FX stack) | **Accepted** | M1+ (`engine_render` `@claude`, `SceneDocument` default `tile_size = 64` `@antigravity`) | Adopted (`art-2p5d-4k`). |
+| **#25** (Art-scale `640×360` + `32 px` tiles + native-res look/post stack) | **In progress (look v1: ADR-0006)** | M1–M5 (`engine_render` `@antigravity`) | In progress (look v1: ADR-0006). |
 
 ---
 

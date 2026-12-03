@@ -63,7 +63,10 @@ impl SpriteInstance {
 }
 
 /// Clamps `rect` (or the whole image) to the image bounds; `None` when empty.
-fn resolve_source_rect(rect: Option<SpriteRect>, image_size: UVec2) -> Option<SpriteRect> {
+pub(crate) fn resolve_source_rect(
+    rect: Option<SpriteRect>,
+    image_size: UVec2,
+) -> Option<SpriteRect> {
     let full = SpriteRect::new(0, 0, image_size.x, image_size.y);
     let r = rect.unwrap_or(full);
     let x0 = r.x.min(image_size.x);

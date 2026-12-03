@@ -11,6 +11,10 @@ use crate::DEFAULT_INTERNAL_SIZE;
 use crate::composite::{CompositePass, CompositeUniform, OutputPlan};
 use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView};
 use crate::gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState};
+use crate::look::{
+    ActiveLook, ExtractedLights, ExtractedLook, ExtractedShadowCasters, LookFrameStats,
+};
+use crate::look_passes::{LookFrame, LookPasses};
 use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
 use crate::phases::{RenderPhase, UiTarget};
 use crate::scene_target::SceneTarget;
@@ -110,6 +114,7 @@ pub struct Renderer {
     surface: Option<SurfaceState>,
     scene: SceneTarget,
     sprites: SpriteBatcher,
+    look: LookPasses,
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
     ui_layer: Option<UiLayer>,
@@ -157,6 +162,7 @@ impl Renderer {
             surface,
             scene,
             sprites,
+            look: LookPasses::default(),
             composites: Vec::new(),
             ui_target: None,
             ui_layer: None,
@@ -181,6 +187,11 @@ impl Renderer {
     /// The low-resolution scene target.
     pub fn scene_target(&self) -> &SceneTarget {
         &self.scene
+    }
+
+    /// What the look did last frame.
+    pub fn look_stats(&self) -> LookFrameStats {
+        self.look.stats
     }
 
     /// The sprite batcher (instances and batches of the last frame).
@@ -211,10 +222,20 @@ impl Renderer {
             for event in self.image_reader.read(events) {
                 match event {
                     AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
-                        invalidate_image(&mut self.sprites, &mut self.ui_layer, handle.id().raw());
+                        invalidate_image(
+                            &mut self.sprites,
+                            &mut self.ui_layer,
+                            &mut self.look,
+                            handle.id().raw(),
+                        );
                     }
                     AssetEvent::Unloaded(id) => {
-                        invalidate_image(&mut self.sprites, &mut self.ui_layer, id.raw());
+                        invalidate_image(
+                            &mut self.sprites,
+                            &mut self.ui_layer,
+                            &mut self.look,
+                            id.raw(),
+                        );
                     }
                     AssetEvent::Failed { .. } => {}
                 }
@@ -225,8 +246,12 @@ impl Renderer {
                 match event {
                     AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
                         self.sprites.invalidate_palette(handle.id().raw());
+                        self.look.invalidate_palette(handle.id().raw());
                     }
-                    AssetEvent::Unloaded(id) => self.sprites.invalidate_palette(id.raw()),
+                    AssetEvent::Unloaded(id) => {
+                        self.sprites.invalidate_palette(id.raw());
+                        self.look.invalidate_palette(id.raw());
+                    }
                     AssetEvent::Failed { .. } => {}
                 }
             }
@@ -348,7 +373,36 @@ impl Renderer {
             .get::<ExtractedSprites>()
             .map_or(&[][..], |s| s.sprites.as_slice());
         let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
+        let look = render_world.get::<ExtractedLook>();
+        let active = look.map_or_else(ActiveLook::default, |l| {
+            ActiveLook::resolve(l, Some(self.gpu.backend()))
+        });
+        let casters = render_world
+            .get::<ExtractedShadowCasters>()
+            .map_or(&[][..], |c| c.casters.as_slice());
+        let lights = render_world
+            .get::<ExtractedLights>()
+            .map_or(&[][..], |l| l.lights.as_slice());
         let sprite_stats = self.sprites.prepare(&self.gpu, &view, sprites, assets);
+        let use_post = self.look.prepare(
+            &self.gpu,
+            &LookFrame {
+                plan: &plan,
+                output_format,
+                view: &view,
+                shift,
+                look,
+                active,
+                casters,
+                lights,
+                sprites,
+                assets,
+            },
+            &self.sprites,
+            &self.scene,
+        );
+        debug_assert!(!use_post);
+        // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
         let ci = self.composite_index(output_format);
         let uniform =
@@ -425,11 +479,17 @@ impl Renderer {
     }
 }
 
-fn invalidate_image(sprites: &mut SpriteBatcher, ui: &mut Option<UiLayer>, image: u64) {
+fn invalidate_image(
+    sprites: &mut SpriteBatcher,
+    ui: &mut Option<UiLayer>,
+    look: &mut LookPasses,
+    image: u64,
+) {
     sprites.invalidate_image(image);
     if let Some(ui) = ui.as_mut() {
         ui.invalidate_image(image);
     }
+    look.invalidate_image(image);
 }
 
 type InitResult = Result<(GpuContext, Option<SurfaceState>), RenderInitError>;
@@ -528,5 +588,7 @@ pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut
         return;
     };
     let stats = renderer.render_frame(render_world, res, &target);
+    let look_stats = renderer.look_stats();
     render_res.insert(stats);
+    render_res.insert(look_stats);
 }

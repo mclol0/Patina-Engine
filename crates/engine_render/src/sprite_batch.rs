@@ -47,10 +47,11 @@ struct GpuImage {
 }
 
 #[derive(Debug)]
-struct GpuTexture {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    size: UVec2,
+#[allow(dead_code)]
+pub(crate) struct GpuTexture {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) size: UVec2,
 }
 
 /// Uploads sprite images, sorts and packs sprites, and draws them as instanced quads.
@@ -488,7 +489,7 @@ impl SpriteBatcher {
 
 /// Creates a sampled 2D texture of `format` (`Rgba8Unorm` or `R8Unorm`) and uploads `texels`.
 /// `None` (with a warning) for empty, oversized or mis-sized data.
-fn upload_texture(
+pub(crate) fn upload_texture(
     gpu: &GpuContext,
     label: &str,
     size: UVec2,
@@ -622,7 +623,7 @@ fn overlaps(a_min: Vec2, a_max: Vec2, b_min: Vec2, b_max: Vec2) -> bool {
     a_min.x < b_max.x && a_max.x > b_min.x && a_min.y < b_max.y && a_max.y > b_min.y
 }
 
-fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+pub(crate) fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sprite_instances"),
         size: (capacity.max(1) * std::mem::size_of::<SpriteInstance>()) as u64,

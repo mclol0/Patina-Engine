@@ -10,7 +10,8 @@ use engine_platform::WindowResource;
 use glam::{Mat2, Mat4, UVec2, Vec2, Vec3};
 
 use crate::DEFAULT_INTERNAL_SIZE;
-use crate::components::{Camera2d, Sprite, SpritePalette, SpriteRect};
+use crate::components::{Camera2d, ShadowCaster, Sprite, SpritePalette, SpriteRect};
+use crate::look::{ActiveLook, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters};
 use crate::math::{SceneView, SpriteSortKey, ViewportLayout};
 
 /// A sprite snapshot ready for sorting and instancing.
@@ -164,6 +165,15 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     render_world.insert(view.world_bounds(window_size));
     render_world.insert(view);
 
+    // `extract_look` ran first (registered before this system). Zero work while shadows are off.
+    let want_casters = render_world
+        .get::<ExtractedLook>()
+        .is_some_and(|look| ActiveLook::resolve(look, None).shadows);
+    let mut casters = render_world
+        .remove::<ExtractedShadowCasters>()
+        .unwrap_or_default();
+    casters.casters.clear();
+
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     out.sprites.clear();
 
@@ -178,39 +188,64 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         Option<&InheritedVisibility>,
         Option<&RenderLayer>,
         Option<&YSort>,
+        Option<&ShadowCaster>,
     )>();
-    for (entity, sprite, transform, previous, global, parent, vis, inherited, layer, ysort) in
-        query.iter()
+    for (
+        entity,
+        sprite,
+        transform,
+        previous,
+        global,
+        parent,
+        vis,
+        inherited,
+        layer,
+        ysort,
+        caster,
+    ) in query.iter()
     {
         if vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0) {
             continue;
         }
-        let interpolated = match (transform, previous) {
-            (Some(t), Some(p)) => Some(Transform::interpolate(&p.0, t, alpha)),
-            (Some(t), None) => Some(*t),
-            _ => None,
-        };
-        let world_matrix = match (parent, global, interpolated) {
-            (Some(_), Some(g), local) => {
-                let mut m = g.0;
-                if let (Some(local), Some(t)) = (local, transform) {
-                    let delta = local.position - t.position;
-                    m.w_axis += delta.extend(0.0);
-                }
-                m
-            }
-            (_, _, Some(local)) => local.compute_matrix(),
-            (_, Some(g), None) => g.0,
-            (_, None, None) => Mat4::IDENTITY,
-        };
+        let world_matrix = interpolated_world_matrix(transform, previous, global, parent, alpha);
         let world_y = world_matrix.w_axis.y;
         let key = SpriteSortKey::new(layer.copied().unwrap_or_default(), ysort, world_y);
-        out.sprites.push(ExtractedSprite::new(
-            sprite,
-            &world_matrix,
-            key,
-            entity.to_bits().get(),
-        ));
+        let extracted = ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get());
+        out.sprites.push(extracted);
+        if want_casters && let Some(caster) = caster {
+            casters.casters.push(ExtractedShadowCaster {
+                sprite: (out.sprites.len() - 1) as u32, // stays valid: ExtractedSprites is append-only
+                caster: *caster,
+            });
+        }
+    }
+    render_world.insert(casters);
+}
+
+pub(crate) fn interpolated_world_matrix(
+    transform: Option<&Transform>,
+    previous: Option<&PreviousTransform>,
+    global: Option<&GlobalTransform>,
+    parent: Option<&Parent>,
+    alpha: f32,
+) -> Mat4 {
+    let interpolated = match (transform, previous) {
+        (Some(t), Some(p)) => Some(Transform::interpolate(&p.0, t, alpha)),
+        (Some(t), None) => Some(*t),
+        _ => None,
+    };
+    match (parent, global, interpolated) {
+        (Some(_), Some(g), local) => {
+            let mut m = g.0;
+            if let (Some(local), Some(t)) = (local, transform) {
+                let delta = local.position - t.position;
+                m.w_axis += delta.extend(0.0);
+            }
+            m
+        }
+        (_, _, Some(local)) => local.compute_matrix(),
+        (_, Some(g), None) => g.0,
+        (_, None, None) => Mat4::IDENTITY,
     }
 }
 
@@ -279,6 +314,157 @@ mod tests {
                 .sprites
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn extract_look_only_with_settings() {
+        let world = World::new();
+        let mut res = Resources::new();
+        let mut render_world = Resources::new();
+
+        crate::look::extract_look(&world, &res, &mut render_world);
+        assert!(render_world.get::<ExtractedLook>().is_none());
+        assert!(
+            render_world
+                .get::<crate::look::ExtractedLights>()
+                .unwrap()
+                .lights
+                .is_empty()
+        );
+
+        res.insert(crate::look::LookSettings::default());
+        crate::look::extract_look(&world, &res, &mut render_world);
+        assert!(render_world.get::<ExtractedLook>().is_some());
+
+        res.remove::<crate::look::LookSettings>();
+        crate::look::extract_look(&world, &res, &mut render_world);
+        assert!(render_world.get::<ExtractedLook>().is_none());
+    }
+
+    #[test]
+    fn extract_look_collects_visible_lights_at_medium_and_above() {
+        use crate::components::PointLight2d;
+        use crate::look::{ExtractedLights, LookQuality, LookSettings, extract_look};
+
+        let mut world = World::new();
+        world.spawn((
+            PointLight2d::new(Color::rgb(1.0, 0.5, 0.25), 48.0)
+                .with_intensity(0.5)
+                .with_bands(4),
+            Transform::from_xy(40.0, 60.0),
+            PreviousTransform(Transform::from_xy(10.0, 20.0)),
+        ));
+        // Hidden light -> skipped
+        world.spawn((
+            PointLight2d::new(Color::WHITE, 32.0),
+            Transform::from_xy(1.0, 2.0),
+            Visibility { visible: false },
+        ));
+        // Inherited hidden -> skipped
+        world.spawn((
+            PointLight2d::new(Color::WHITE, 32.0),
+            Transform::from_xy(3.0, 4.0),
+            InheritedVisibility(false),
+        ));
+        // Zero radius & zero intensity -> skipped
+        world.spawn((
+            PointLight2d::new(Color::WHITE, 0.0),
+            Transform::from_xy(5.0, 6.0),
+        ));
+        world.spawn((
+            PointLight2d::new(Color::WHITE, 24.0).with_intensity(0.0),
+            Transform::from_xy(7.0, 8.0),
+        ));
+
+        let mut res = Resources::new();
+        let mut settings = LookSettings {
+            quality: LookQuality::Medium,
+            ..LookSettings::default()
+        };
+        settings.lights.enabled = true;
+        res.insert(settings);
+
+        let mut render_world = Resources::new();
+        extract_look(&world, &res, &mut render_world);
+
+        let lights = &render_world.get::<ExtractedLights>().unwrap().lights;
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].position, Vec2::new(40.0, 60.0));
+        assert_eq!(lights[0].color, [0.5, 0.25, 0.125, 1.0]);
+        assert_eq!(lights[0].radius, 48.0);
+        assert_eq!(lights[0].bands, 4);
+
+        // Low quality extracts no lights.
+        res.get_mut::<LookSettings>().unwrap().quality = LookQuality::Low;
+        extract_look(&world, &res, &mut render_world);
+        assert!(
+            render_world
+                .get::<ExtractedLights>()
+                .unwrap()
+                .lights
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extracts_shadow_casters_with_sprite_indices_only_when_enabled() {
+        use crate::look::{LookSettings, extract_look};
+
+        let mut world = World::new();
+        let mut server = AssetServer::new("assets");
+        let image = server.insert(ImageAsset::solid(4, 4, [255, 255, 255, 255]));
+
+        world.spawn((Sprite::new(image.clone()), Transform::from_xy(12.0, 34.0)));
+        world.spawn((
+            Sprite::new(image),
+            Transform::from_xy(56.0, 78.0),
+            ShadowCaster::new(0.5),
+        ));
+        // ShadowCaster without Sprite -> ignored
+        world.spawn((Transform::from_xy(90.0, 100.0), ShadowCaster::new(0.8)));
+
+        let mut res = Resources::new();
+        let mut render_world = Resources::new();
+
+        // No LookSettings -> 0 casters.
+        extract_look(&world, &res, &mut render_world);
+        extract_sprites(&world, &res, &mut render_world);
+        assert!(
+            render_world
+                .get::<ExtractedShadowCasters>()
+                .unwrap()
+                .casters
+                .is_empty()
+        );
+
+        // Shadows enabled -> 1 caster pointing at the right sprite translation.
+        let mut settings = LookSettings::default();
+        settings.shadows.enabled = true;
+        res.insert(settings);
+        extract_look(&world, &res, &mut render_world);
+        extract_sprites(&world, &res, &mut render_world);
+
+        let casters = &render_world
+            .get::<ExtractedShadowCasters>()
+            .unwrap()
+            .casters;
+        assert_eq!(casters.len(), 1);
+        let sprites = &render_world.get::<ExtractedSprites>().unwrap().sprites;
+        let idx = casters[0].sprite as usize;
+        assert_eq!(sprites[idx].translation.truncate(), Vec2::new(56.0, 78.0));
+        assert_eq!(casters[0].caster, ShadowCaster::new(0.5));
+
+        // Re-extracting replaces the list cleanly.
+        extract_look(&world, &res, &mut render_world);
+        extract_sprites(&world, &res, &mut render_world);
+        assert_eq!(
+            render_world
+                .get::<ExtractedShadowCasters>()
+                .unwrap()
+                .casters
+                .len(),
+            1
         );
     }
 }

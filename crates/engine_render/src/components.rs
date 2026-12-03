@@ -189,3 +189,107 @@ impl Sprite {
         self
     }
 }
+
+/// Casts a World2d shadow while `LookSettings::shadows` is active. Presence of the component
+/// enables it. The silhouette is the current frame cropped to its opaque texels, flipped at the
+/// foot line (the pivot row), `length` of its height, sheared by `ShadowSettings::shear_x`. A
+/// contact ellipse sits at the foot. Both write one R8 mask with `Max`, so overlaps never darken
+/// twice. Shadows land only on draws whose `RenderLayer` is below
+/// `ShadowSettings::receivers_below`, never on sprites. Tiles never cast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowCaster {
+    /// Shadow rows = max(2, floor(opaque rows above the pivot * length)). `0` = contact only.
+    pub length: f32,
+    /// Draw the contact ellipse.
+    pub contact: bool,
+    /// Ellipse width before `ShadowSettings::contact_pad_x`, centred on the pivot. `None` = the
+    /// current frame's opaque width and left edge ("bbox width + pad"). Set it on animated
+    /// casters, or the ellipse follows each frame's width.
+    pub contact_width: Option<f32>,
+    /// Ellipse height; `None` = `ShadowSettings::contact_height`. Any height keeps the default
+    /// ellipse's centre.
+    pub contact_height: Option<f32>,
+    /// A texel is in the silhouette when its own alpha (palette alpha for indexed sprites) is
+    /// `> alpha_cutoff` (`0.0` = any non-zero alpha). The sprite tint does not change the
+    /// silhouette; a caster with `tint.a <= 0` casts nothing.
+    pub alpha_cutoff: f32,
+}
+
+impl ShadowCaster {
+    pub const fn new(length: f32) -> Self {
+        Self {
+            length,
+            contact: true,
+            contact_width: None,
+            contact_height: None,
+            alpha_cutoff: 0.0,
+        }
+    }
+    pub const fn contact_only() -> Self {
+        Self::new(0.0)
+    }
+    #[must_use]
+    pub const fn without_contact(mut self) -> Self {
+        self.contact = false;
+        self
+    }
+    #[must_use]
+    pub const fn with_contact_width(mut self, w: f32) -> Self {
+        self.contact_width = Some(w);
+        self
+    }
+    #[must_use]
+    pub const fn with_contact_height(mut self, h: f32) -> Self {
+        self.contact_height = Some(h);
+        self
+    }
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, a: f32) -> Self {
+        self.alpha_cutoff = a;
+        self
+    }
+}
+
+/// Wind sway for upright foliage. While `LookSettings::wind` is active the sprite is sheared so
+/// its top row moves `round(amplitude * sin(..))` whole texels and its pivot row stays put.
+/// Needs `pivot.y > 0`, no `flip_y`, and an upright, unrotated transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteSway {
+    /// Peak horizontal displacement of the top row, world pixels.
+    pub amplitude: f32,
+}
+impl SpriteSway {
+    pub const fn new(amplitude: f32) -> Self {
+        Self { amplitude }
+    }
+}
+
+/// 2D point light drawn additively at native resolution by `PostLights`, quantised to `bands`
+/// radial steps evaluated per art texel. The entity's world position is the centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLight2d {
+    pub color: Color,
+    pub intensity: f32,
+    pub radius: f32,
+    pub bands: u32,
+}
+impl PointLight2d {
+    pub fn new(color: Color, radius: f32) -> Self {
+        Self {
+            color,
+            intensity: 1.0,
+            radius,
+            bands: 4,
+        }
+    }
+    #[must_use]
+    pub fn with_intensity(mut self, i: f32) -> Self {
+        self.intensity = i;
+        self
+    }
+    #[must_use]
+    pub fn with_bands(mut self, b: u32) -> Self {
+        self.bands = b.max(1);
+        self
+    }
+}

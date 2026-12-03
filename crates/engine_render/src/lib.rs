@@ -3,8 +3,11 @@
 //!
 //! # Frame structure
 //!
-//! 1. **Extract** ([`extract_sprites`]): visible [`Sprite`] entities and the active [`Camera2d`]
-//!    are copied into the `RenderWorld` as [`ExtractedSprites`] and [`ExtractedView`].
+//! 1. **Extract**:
+//!    - [`extract_look`] copies [`LookSettings`] (if present) and visible [`PointLight2d`]s first.
+//!    - [`extract_sprites`] copies visible [`Sprite`] entities (plus [`ShadowCaster`] indices when
+//!      shadows are active) and the active [`Camera2d`] into the `RenderWorld` as
+//!      [`ExtractedSprites`] and [`ExtractedView`].
 //! 2. **Render** ([`render_system`]): the [`Renderer`] walks [`RenderPhase::ORDERED`]:
 //!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
 //!      ([`SpriteInstance`]) grouped by texture, and draws them into the low-resolution
@@ -33,6 +36,13 @@
 //! up in a palette strip, with the palette row per instance (see the [`palette`] module docs
 //! and [`decode_indexed_png`] for PNG-8 files kept as raw indices).
 //!
+//! # Look stack
+//!
+//! Optional 2.5D look effects (cast shadows, 3D-LUT colour grading, foliage sway, palette cycling,
+//! native-resolution point lights, dual-filter bloom, fog, and vignette) are configured at runtime
+//! via [`LookSettings`] and [`ActiveLook`] (ADR-0006). With no [`LookSettings`] resource or
+//! [`LookQuality::Off`], zero extra GPU allocations or render passes occur.
+//!
 //! # WebGL2 safety
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
@@ -44,6 +54,8 @@ mod composite;
 mod extract;
 mod gpu;
 mod instance;
+mod look;
+mod look_passes;
 mod math;
 pub mod palette;
 mod phases;
@@ -57,7 +69,9 @@ mod shader_validation;
 mod sprite_batch;
 mod ui_pass;
 
-pub use components::{Camera2d, Sprite, SpritePalette, SpriteRect};
+pub use components::{
+    Camera2d, PointLight2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway,
+};
 pub use composite::{CompositePass, CompositeUniform, OutputPlan};
 pub use extract::{
     ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, ExtractedViewBounds,
@@ -65,6 +79,12 @@ pub use extract::{
 };
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
 pub use instance::{SpriteInstance, pack_sprite_instance, pack_sprite_instance_for_zoom};
+pub use look::{
+    ActiveLook, BloomSettings, ExtractedLight, ExtractedLights, ExtractedLook,
+    ExtractedShadowCaster, ExtractedShadowCasters, FogSettings, FrameGlobals, GradeSettings,
+    LightSettings, LookFrameStats, LookQuality, LookSettings, ShadowSettings, VignetteSettings,
+    WindSettings, extract_look,
+};
 pub use math::{
     CameraSnap, DEPTH_RANGE, SceneView, SpriteSortKey, ViewportLayout,
     composite_sharp_bilinear_sample, composite_source_texel, ordered_f32_bits, sub_pixel_shift,
@@ -109,6 +129,7 @@ impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
         app.insert_render_resource(self.settings.clone());
         app.insert_render_resource(RenderFrameStats::default());
+        app.add_extract_system(extract_look);
         app.add_extract_system(extract_sprites);
         app.add_render_system(render_system);
     }

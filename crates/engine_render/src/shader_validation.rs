@@ -88,3 +88,12 @@ fn ui_composite_shader_is_valid_and_webgl2_translatable() {
         ],
     );
 }
+
+#[test]
+fn fullscreen_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "fullscreen.wgsl",
+        include_str!("shaders/fullscreen.wgsl"),
+        &[(naga::ShaderStage::Vertex, "vs_fullscreen")],
+    );
+}

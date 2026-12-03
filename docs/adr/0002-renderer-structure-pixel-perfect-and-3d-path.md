@@ -1,6 +1,7 @@
 # ADR-0002: Renderer Structure — Pixel-Perfect Pipeline, WebGL2 Compatibility, and Phase 2 3D Path
 
 - **Status:** Accepted
+  - Amended by ADR-0006 (§2 sRGB step location, §4 phases that record work)
 - **Date:** 2026-11-30
 
 ## Context
