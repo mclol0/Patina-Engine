@@ -35,6 +35,11 @@
 //! `Camera2d::zoom` scene texels. [`Camera2d::position`] is the world point at the centre of the
 //! view.
 //!
+//! 3D-ready positions use lighting space (X, Y, H) (`engine_core::world_space`, ADR-0008): a
+//! point is drawn at (X, Y − H) on this world plane, and its depth key is Y + H.
+//! [`SceneView::view_proj_oblique`] projects such points for the future mesh path; sprites keep
+//! [`SceneView::view_proj`].
+//!
 //! # Indexed palette remap
 //!
 //! A [`Sprite`] with a [`SpritePalette`] draws its image as an `R8Unorm` index texture looked
@@ -109,7 +114,7 @@ pub use look::{
     WindSettings, extract_look,
 };
 pub use math::{
-    CameraSnap, DEPTH_RANGE, SceneView, SpriteSortKey, ViewportLayout,
+    CameraSnap, DEPTH_RANGE, OBLIQUE_HEIGHT_RANGE, SceneView, SpriteSortKey, ViewportLayout,
     composite_sharp_bilinear_sample, composite_source_texel, ordered_f32_bits, sub_pixel_shift,
 };
 pub use palette::{

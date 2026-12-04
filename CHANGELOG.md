@@ -2,6 +2,23 @@
 
 All notable changes to the engine repository are documented in this file.
 
+## [Unreleased]
+
+### Added (`@claude` — `T-137` P0 foundations)
+- **World-space contract (`engine_core::world_space`, ADR-0008):** lighting space (X, Y, H) with `to_plane` / `from_plane` / `ground_under` / `depth_key`, light directions (`light_direction`, `from_shadow_screen_angle`, `light_azimuth_deg`, `light_elevation_deg`), and ground shadows (`shadow_offset_per_height`, `shadow_ground_point`). Pure, GPU-free maths usable by server code.
+- **`engine_core::world_clock`:** deterministic, wall-clock-free `WorldClock` (`i64` day + `f64` seconds-of-day, day length, time scale, pause, calendar), `WorldTime`, server authority through `WorldClockState` + `sync_state` / `sync_to` (slew within `ClockSyncSettings`, snap on first sync, large errors or a stopped clock; `ClockSyncOutcome`), and generic `SeasonPosition`.
+- **`engine_core::environment`:** shared read-only `Environment` resource (`ClockSnapshot` + `WeatherState` with `PrecipitationKind`, clear and calm by default; `revision` and `weather_revision` counters), opt-in `EnvironmentPlugin` with `ClockTick::Frame` / `ClockTick::Fixed`, and `advance_environment`.
+- **`Time::delta()` and `Time::fixed_delta()`:** exact `Duration` accessors next to the existing `f32` ones.
+- **`engine_render`:** `SceneView::view_proj_oblique`, `SceneView::oblique_depth` and `OBLIQUE_HEIGHT_RANGE` for the future (X, Y, H) mesh path (unused until T-137 P8; sprites keep `view_proj`).
+- **Facade:** `ClockTick`, `Environment`, `EnvironmentPlugin`, `WorldClock` and `WorldTime` in `engine::prelude`; everything else via `engine::core`.
+
+### Changed (docs)
+- `ARCHITECTURE.md` now marks particles (T-137 P4), camera follow/shake/zoom curves (T-137 P1), parallax layers and screen transitions as planned, describes the built post stack and the 3D-LUT grade accurately, moves the `Events<T>` swap to `Last`, and documents the world-space contract, `WorldClock` and `Environment`.
+- `ARCHITECTURE.md` crate map matches the workspace: the dependency graph is redrawn from the `Cargo.toml` files, `engine_window` is corrected to `engine_platform`, `engine_scene`, `engine_script` and `engine_editor` are added, and the facade feature list is complete. Claims of things that are not built are removed or marked: streamed audio decoding, an `AssetBundle` type, atlas loading, generational handles, and the `engine_debug` `egui` overlay and gizmo drawing. Input device names now match `ActiveInputDevice`.
+- ADR-0008 added; ADR-0002 status notes the ADR-0008 amendment.
+
+No rendering output changes; no existing API changed.
+
 ## [0.1.0-multithreaded-jobs] - 2026-11-30
 
 ### Added (`@antigravity` — `T-23`, `#155`, `#209`)

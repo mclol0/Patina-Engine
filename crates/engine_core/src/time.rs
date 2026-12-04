@@ -93,6 +93,19 @@ impl Time {
         self.fixed_step.as_secs_f32()
     }
 
+    /// Variable frame delta as an exact `Duration` (zero while paused; clamped like
+    /// [`delta_secs`](Self::delta_secs)).
+    #[inline]
+    pub fn delta(&self) -> Duration {
+        self.delta
+    }
+
+    /// Fixed simulation step as an exact `Duration`.
+    #[inline]
+    pub fn fixed_delta(&self) -> Duration {
+        self.fixed_step
+    }
+
     /// Interpolation factor `[0.0, 1.0)` between the previous and current fixed steps.
     #[inline]
     pub fn fixed_alpha(&self) -> f32 {
@@ -167,6 +180,22 @@ mod tests {
         assert!(!time.consume_fixed_step());
         assert_eq!(time.fixed_tick_count(), 1);
         assert!(time.fixed_alpha() > 0.45 && time.fixed_alpha() < 0.55);
+    }
+
+    #[test]
+    fn delta_and_fixed_delta_expose_exact_durations() {
+        let mut time = Time::new(60.0);
+        assert_eq!(time.delta(), Duration::ZERO);
+        time.advance_by(Duration::from_millis(25));
+        assert_eq!(time.delta(), Duration::from_millis(25));
+        assert_eq!(time.fixed_delta(), Duration::from_secs_f64(1.0 / 60.0));
+        // Clamped like `delta_secs`.
+        time.advance_by(Duration::from_secs(5));
+        assert_eq!(time.delta(), Duration::from_millis(250));
+        time.set_paused(true);
+        time.advance_by(Duration::from_millis(40));
+        assert_eq!(time.delta(), Duration::ZERO);
+        assert_eq!(time.fixed_delta(), Duration::from_secs_f64(1.0 / 60.0));
     }
 
     #[test]

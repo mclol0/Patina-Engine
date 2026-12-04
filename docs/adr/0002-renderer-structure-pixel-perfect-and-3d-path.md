@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
   - Amended by ADR-0006 (§2 sRGB step location, §4 phases that record work)
+  - Amended by ADR-0008 (§4: the 2.5D mesh path's camera is `SceneView::view_proj_oblique` over the (X, Y, H) world-space contract; a perspective camera stays possible later)
 - **Date:** 2026-11-30
 
 ## Context

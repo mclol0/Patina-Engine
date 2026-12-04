@@ -113,7 +113,8 @@ pub struct ViewportConfig {
     pub ui_scale: Option<u32>,
     /// Background clear / letterbox bar colour.
     pub clear_color: Color,
-    /// Global accessibility switch suppressing camera shake and rapid white screen flashes.
+    /// Global accessibility switch: freezes look motion (sway, palette cycling, fog drift) and UI
+    /// pulsing. Camera shake and screen flashes (planned, T-137 P1 / P3) must honour it too.
     pub reduced_motion: bool,
     /// Optional minimum logical view `(W_min, H_min)` used to choose integer scale `s` in
     /// `Expand` mode (`s = min(phys_w / W_min, phys_h / H_min)`). When `None`, `internal_size`

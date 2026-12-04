@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! Core application building blocks: plugins, resources, double-buffered events,
-//! fixed/variable timestep `Time`, `SceneStack`, 3D-ready `Transform`, render-facing
-//! viewport/layer primitives, logging, and cross-platform local key-value storage.
+//! fixed/variable timestep `Time`, `SceneStack`, 3D-ready `Transform`, the (X, Y, H)
+//! world-space contract (`world_space`), a deterministic `WorldClock`, the shared `Environment`
+//! resource, render-facing viewport/layer primitives, logging, and cross-platform local
+//! key-value storage.
 
 pub mod app;
 pub mod color;
+pub mod environment;
 pub mod events;
 pub mod jobs;
 pub mod logging;
@@ -14,9 +17,15 @@ pub mod scene;
 pub mod storage;
 pub mod time;
 pub mod transform;
+pub mod world_clock;
+pub mod world_space;
 
 pub use app::{App, AppConfig, ExtractSystem, Plugin, RenderSystem, RunnerFn, SimSystem, Stage};
 pub use color::Color;
+pub use environment::{
+    ClockSnapshot, ClockTick, Environment, EnvironmentPlugin, PrecipitationKind, WeatherState,
+    advance_environment,
+};
 pub use events::{
     EventReader, EventSeq, EventSeqGenerator, Events, SeqDeduper, SequencedEvent, SimTick,
 };
@@ -37,3 +46,6 @@ pub use storage::{LocalStorage, StorageError};
 pub use time::Time;
 pub use transform::{GlobalTransform, PreviousTransform, Transform};
 pub use web_time;
+pub use world_clock::{
+    ClockSyncOutcome, ClockSyncSettings, SeasonPosition, WorldClock, WorldClockState, WorldTime,
+};

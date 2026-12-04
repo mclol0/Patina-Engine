@@ -56,12 +56,12 @@ pub use engine_steam as steam;
 /// Commonly used types re-exported for ergonomic app setup.
 pub mod prelude {
     pub use crate::core::{
-        App, AppConfig, Color, ComputedViewport, Entity, EventReader, EventSeq, EventSeqGenerator,
-        Events, GlobalTransform, InheritedVisibility, JobCancelToken, JobError, JobHandle, JobPool,
-        LocalStorage, MainThreadQueue, Plugin, PreviousTransform, RenderLayer, Resources,
-        ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent, SimTick, Stage, Time,
-        Transform, ViewportConfig, Visibility, WasmThreadingCapability, WorkerBackendKind, World,
-        YSort,
+        App, AppConfig, ClockTick, Color, ComputedViewport, Entity, Environment, EnvironmentPlugin,
+        EventReader, EventSeq, EventSeqGenerator, Events, GlobalTransform, InheritedVisibility,
+        JobCancelToken, JobError, JobHandle, JobPool, LocalStorage, MainThreadQueue, Plugin,
+        PreviousTransform, RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper,
+        SequencedEvent, SimTick, Stage, Time, Transform, ViewportConfig, Visibility,
+        WasmThreadingCapability, WorkerBackendKind, World, WorldClock, WorldTime, YSort,
     };
     pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
 

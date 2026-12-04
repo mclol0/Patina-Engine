@@ -9,6 +9,14 @@ use glam::{IVec2, Mat4, UVec2, Vec2, Vec4};
 /// volume and reserves the depth attachment for the Phase 2 3D path.
 pub const DEPTH_RANGE: f32 = 65_536.0;
 
+/// Heights (world px) for which [`SceneView::view_proj_oblique`] keeps the depth of every
+/// visible point inside `[0, 1]`: `H ∈ [−OBLIQUE_HEIGHT_RANGE, OBLIQUE_HEIGHT_RANGE]`.
+///
+/// It equals the planned light-map height cap (16-bit heights at 1/16 px = 4096 px; lighting
+/// ADR-0007, planned). The normalised span is about `view height + 4 × 4096` px, so a
+/// `Depth24Plus` step is about 0.001 px; a `Depth16` attachment would need this re-tuned.
+pub const OBLIQUE_HEIGHT_RANGE: f32 = 4096.0;
+
 /// Where the scene lands on the surface for one frame (integer scale, ADR-0002 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportLayout {
@@ -267,6 +275,52 @@ impl SceneView {
             Vec4::new(tx as f32, ty as f32, 0.5, 1.0),
         )
     }
+
+    /// Oblique 2.5D projection for lighting-space points `(X, Y, H)` (`engine_core::world_space`,
+    /// ADR-0008), reserved for the 3D mesh path:
+    /// - clip x as [`view_proj`](Self::view_proj);
+    /// - clip y from the plane y `Y − H` (a point is drawn at `(X, Y − H)`);
+    /// - depth [`oblique_depth`](Self::oblique_depth)`(Y + H)`: every point whose plane y lies in
+    ///   [`world_bounds`](Self::world_bounds) with `|H| <= OBLIQUE_HEIGHT_RANGE` gets a depth in
+    ///   `[0, 1]`, and a larger `Y + H` (nearer the viewer) gives a smaller depth, like
+    ///   `view_proj`'s larger `z`.
+    ///
+    /// Orthographic (`w = 1`). At `H = 0`, clip x, y and w equal `view_proj`'s for `(X, Y, any z)`;
+    /// only the depth differs. Sprites keep `view_proj`.
+    pub fn view_proj_oblique(&self) -> Mat4 {
+        // Starting from `view_proj` keeps the x, y and w terms bit-identical.
+        let mut m = self.view_proj();
+        let (near, span) = self.oblique_depth_params();
+        let dz = (-1.0 / span) as f32;
+        // Y feeds the depth; H moves clip y by `-sy` per px (up the screen) and feeds the depth.
+        m.y_axis.z = dz;
+        m.z_axis = Vec4::new(0.0, -m.y_axis.y, dz, 0.0);
+        m.w_axis.z = (near / span) as f32;
+        m
+    }
+
+    /// Depth that [`view_proj_oblique`](Self::view_proj_oblique) assigns to a point with depth
+    /// key `Y + H` (`engine_core::world_space::depth_key`), evaluated in `f64`. Sprites that
+    /// write their own depth against oblique meshes use this exact mapping.
+    ///
+    /// The key `bottom + 2R` maps to `0` and `top − 2R` to `1`, where `top`/`bottom` are the
+    /// plane y bounds of [`world_bounds`](Self::world_bounds) and `R = OBLIQUE_HEIGHT_RANGE`.
+    pub fn oblique_depth(&self, depth_key: f32) -> f32 {
+        let (near, span) = self.oblique_depth_params();
+        ((near - f64::from(depth_key)) / span) as f32
+    }
+
+    /// `(near, span)`: the depth key mapped to depth 0 and the key range mapped onto `[0, 1]`.
+    fn oblique_depth_params(&self) -> (f64, f64) {
+        let z = f64::from(self.zoom);
+        let origin_y = f64::from(self.target_origin_texels().y);
+        let top = origin_y / z;
+        let bottom = (origin_y + f64::from(self.target_size().y)) / z;
+        let reach = 2.0 * f64::from(OBLIQUE_HEIGHT_RANGE);
+        let near = bottom + reach;
+        let span = (bottom - top) + 2.0 * reach;
+        (near, span)
+    }
 }
 
 /// Maps an `f32` to a `u32` whose unsigned order matches the float's numeric order
@@ -332,6 +386,8 @@ impl SpriteSortKey {
 mod tests {
     use super::*;
     use engine_core::ScalingMode;
+    use engine_core::world_space;
+    use glam::Vec3;
 
     /// Art frame from ENGINE_REQUESTS #25: 640x360 with 32 px tiles.
     const ART: UVec2 = UVec2::new(640, 360);
@@ -477,6 +533,237 @@ mod tests {
         assert!(near.z.abs() < 1e-6 && (far.z - 1.0).abs() < 1e-6);
         let (min, max) = v.world_bounds();
         assert_eq!((min, max), (origin, origin + Vec2::new(10.0, 8.0)));
+    }
+
+    /// Views for the oblique tests: zoom 1, 2 and 3, fractional cameras, odd sizes, all within
+    /// a few thousand px of the origin (see `oblique_far_from_origin_stays_sub_texel`).
+    fn oblique_views() -> [SceneView; 4] {
+        [
+            SceneView::new(Vec2::new(4.0, 3.0), 1, UVec2::new(8, 6)),
+            SceneView::new(Vec2::new(100.25, 50.5), 1, ART),
+            SceneView::new(Vec2::new(-37.4, 812.6), 3, UVec2::new(880, 400)),
+            SceneView::new(Vec2::new(1_500.0, -2_250.75), 2, UVec2::new(641, 361)),
+        ]
+    }
+
+    fn far_view() -> SceneView {
+        SceneView::new(Vec2::new(98_765.5, -70_123.25), 1, ART)
+    }
+
+    /// Plane-y extent of the view plus `4 × OBLIQUE_HEIGHT_RANGE`: the key range mapped onto
+    /// depth `[0, 1]`, used to express depth tolerances in world px.
+    fn oblique_span(v: &SceneView) -> f32 {
+        let (min, max) = v.world_bounds();
+        (max.y - min.y) + 4.0 * OBLIQUE_HEIGHT_RANGE
+    }
+
+    #[test]
+    fn oblique_matches_view_proj_at_ground_level() {
+        for v in oblique_views().into_iter().chain([far_view()]) {
+            let flat = v.view_proj();
+            let ob = v.view_proj_oblique();
+            assert_eq!(ob.x_axis, flat.x_axis);
+            assert_eq!(
+                (ob.y_axis.x, ob.y_axis.y, ob.y_axis.w),
+                (flat.y_axis.x, flat.y_axis.y, flat.y_axis.w)
+            );
+            assert_eq!(
+                (ob.w_axis.x, ob.w_axis.y, ob.w_axis.w),
+                (flat.w_axis.x, flat.w_axis.y, flat.w_axis.w)
+            );
+            let dz = ob.y_axis.z;
+            assert!(dz < 0.0);
+            assert_eq!(ob.z_axis, Vec4::new(0.0, -flat.y_axis.y, dz, 0.0));
+
+            let (min, max) = v.world_bounds();
+            for fx in [0.0f32, 0.25, 0.5, 1.0] {
+                for fy in [0.0f32, 0.3, 0.75, 1.0] {
+                    let p = min + (max - min) * Vec2::new(fx, fy) + Vec2::new(0.3, -0.7);
+                    let a = ob * Vec4::new(p.x, p.y, 0.0, 1.0);
+                    for z in [0.0, 123.0, -DEPTH_RANGE] {
+                        let b = flat * Vec4::new(p.x, p.y, z, 1.0);
+                        assert_eq!((a.x, a.y, a.w), (b.x, b.y, b.w), "{v:?} {p:?} z {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_clip_y_uses_plane_y_minus_h() {
+        let heights = [
+            -OBLIQUE_HEIGHT_RANGE,
+            -200.0,
+            -1.5,
+            0.0,
+            0.5,
+            16.0,
+            270.0,
+            OBLIQUE_HEIGHT_RANGE,
+        ];
+        for v in oblique_views() {
+            let flat = v.view_proj();
+            let ob = v.view_proj_oblique();
+            let sy = flat.y_axis.y.abs();
+            let (min, max) = v.world_bounds();
+            let x = min.x + 0.4 * (max.x - min.x);
+            for fy in [0.0f32, 0.3, 0.5, 1.0] {
+                let plane_y = min.y + fy * (max.y - min.y);
+                for h in heights {
+                    let p = world_space::from_plane(Vec2::new(x, plane_y), h);
+                    let a = ob * p.extend(1.0);
+                    let b = flat * Vec4::new(x, plane_y, 0.0, 1.0);
+                    // Compared in world px: clip y moves by |sy| per px.
+                    assert!(
+                        (a.y - b.y).abs() / sy < 1.0 / 64.0,
+                        "{v:?} plane y {plane_y} h {h}: {} vs {}",
+                        a.y,
+                        b.y
+                    );
+                    assert_eq!(a.x, b.x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_depth_decreases_monotonically_with_depth_key() {
+        for v in oblique_views() {
+            let ob = v.view_proj_oblique();
+            let (min, max) = v.world_bounds();
+            let x = 0.5 * (min.x + max.x);
+            let depth_at = |y: f32, h: f32| (ob * Vec4::new(x, y, h, 1.0)).z;
+            // Moving toward the viewer along Y at a fixed height ...
+            for h in [-300.0f32, 0.0, 64.0] {
+                let mut last = f32::INFINITY;
+                for i in 0..=40 {
+                    let y = min.y + h + (max.y - min.y) * i as f32 / 40.0;
+                    let d = depth_at(y, h);
+                    assert!(d < last, "{v:?} y {y} h {h}");
+                    last = d;
+                }
+            }
+            // ... or rising at a fixed ground Y lowers the depth.
+            for y in [min.y, 0.5 * (min.y + max.y), max.y] {
+                let mut last = f32::INFINITY;
+                for i in -20..=20 {
+                    let h = i as f32 * 5.0;
+                    let d = depth_at(y, h);
+                    assert!(d < last, "{v:?} y {y} h {h}");
+                    last = d;
+                }
+            }
+            // Equal Y + H gives equal depth (within 1/64 px).
+            let span = oblique_span(&v);
+            let mid = 0.5 * (min.y + max.y);
+            let reference = depth_at(mid, 0.0);
+            for h in [-1_000.0f32, -16.0, 7.5, 300.0, 2_048.0] {
+                let d = depth_at(mid - h, h);
+                assert!((d - reference).abs() * span < 1.0 / 64.0, "{v:?} h {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_depth_inside_unit_range_over_documented_heights() {
+        let r = OBLIQUE_HEIGHT_RANGE;
+        for v in oblique_views().into_iter().chain([far_view()]) {
+            let ob = v.view_proj_oblique();
+            let (min, max) = v.world_bounds();
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for i in 0..=16 {
+                let plane_y = min.y + (max.y - min.y) * i as f32 / 16.0;
+                for j in 0..=16 {
+                    let h = -r + 2.0 * r * j as f32 / 16.0;
+                    let p = world_space::from_plane(Vec2::new(min.x, plane_y), h);
+                    let d = (ob * p.extend(1.0)).z;
+                    assert!((-1e-5..=1.0 + 1e-5).contains(&d), "{v:?} {p:?}: {d}");
+                    lo = lo.min(d);
+                    hi = hi.max(d);
+                }
+            }
+            // The extremes are used: the nearest key at depth 0, the farthest at depth 1.
+            assert!(
+                lo.abs() < 1e-5 && (hi - 1.0).abs() < 1e-5,
+                "{v:?}: {lo} {hi}"
+            );
+            assert!(v.oblique_depth(max.y + 2.0 * r).abs() < 1e-6);
+            assert!((v.oblique_depth(min.y - 2.0 * r) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn oblique_depth_fn_matches_matrix_depth() {
+        for v in oblique_views() {
+            let ob = v.view_proj_oblique();
+            let span = oblique_span(&v);
+            let (min, max) = v.world_bounds();
+            for fy in [0.0f32, 0.5, 1.0] {
+                for h in [
+                    -OBLIQUE_HEIGHT_RANGE,
+                    -33.0,
+                    0.0,
+                    12.5,
+                    OBLIQUE_HEIGHT_RANGE,
+                ] {
+                    let p =
+                        world_space::from_plane(Vec2::new(max.x, min.y + fy * (max.y - min.y)), h);
+                    let from_matrix = (ob * p.extend(1.0)).z;
+                    let from_fn = v.oblique_depth(world_space::depth_key(p));
+                    assert!(
+                        (from_matrix - from_fn).abs() * span < 1.0 / 64.0,
+                        "{v:?} {p:?}: {from_matrix} vs {from_fn}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_is_orthographic() {
+        for v in oblique_views().into_iter().chain([far_view()]) {
+            let ob = v.view_proj_oblique();
+            for p in [
+                Vec3::ZERO,
+                Vec3::new(-50.0, 300.0, 64.0),
+                Vec3::new(1e4, -2e4, -4096.0),
+            ] {
+                assert_eq!((ob * p.extend(1.0)).w, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_far_from_origin_stays_sub_texel() {
+        // Clip values are differences of large terms here, so f32 rounding is larger than near
+        // the origin; it must still stay well inside one world px.
+        let v = far_view();
+        let flat = v.view_proj();
+        let ob = v.view_proj_oblique();
+        let sy = flat.y_axis.y.abs();
+        let span = oblique_span(&v);
+        let (min, max) = v.world_bounds();
+        let x = 0.5 * (min.x + max.x);
+        let mid = 0.5 * (min.y + max.y);
+        let reference = (ob * Vec4::new(x, mid, 0.0, 1.0)).z;
+        for h in [
+            -OBLIQUE_HEIGHT_RANGE,
+            -100.0,
+            0.0,
+            33.0,
+            OBLIQUE_HEIGHT_RANGE,
+        ] {
+            let p = world_space::from_plane(Vec2::new(x, mid), h);
+            let a = ob * p.extend(1.0);
+            let b = flat * Vec4::new(x, mid, 0.0, 1.0);
+            assert!((a.y - b.y).abs() / sy < 1.0 / 16.0, "h {h}");
+            let d = v.oblique_depth(world_space::depth_key(p));
+            assert!((a.z - d).abs() * span < 1.0 / 16.0, "h {h}");
+            // Same key, same depth.
+            let same_key = (ob * Vec4::new(x, mid - h, h, 1.0)).z;
+            assert!((same_key - reference).abs() * span < 1.0 / 16.0, "h {h}");
+        }
     }
 
     #[test]
