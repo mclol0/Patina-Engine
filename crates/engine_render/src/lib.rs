@@ -44,6 +44,16 @@
 //! [`SceneView::view_proj_oblique`] projects such points for the future mesh path; sprites keep
 //! [`SceneView::view_proj`].
 //!
+//! # Camera rig
+//!
+//! The opt-in [`CameraRigPlugin`] steps an `engine_camera::CameraRig` held in a
+//! [`CameraRigComponent`] on the [`Camera2d`] entity as the last `FixedPostUpdate` system and
+//! writes its pose into `Camera2d.position` in `PostUpdate` (ADR-0009). [`CameraFollow`] marks
+//! targets and [`CameraCommandQueue`] carries commands. The plugin adds no extract or render
+//! system, so without a rig every frame is unchanged. [`ViewportLayout::zoom_scales`] and
+//! [`ViewportLayout::zoomed`] hold the integer zoom-step maths; the zoom render path is
+//! planned (T-137 P1b-1).
+//!
 //! # Indexed palette remap
 //!
 //! A [`Sprite`] with a [`SpritePalette`] draws its image as an `R8Unorm` index texture looked
@@ -71,6 +81,7 @@
 //! strips are `Rgba8Unorm` data read with `textureLoad`, at most 2025 px wide.
 
 mod bloom;
+mod camera_rig;
 mod components;
 mod composite;
 mod extract;
@@ -101,6 +112,11 @@ mod ui_pass;
 pub use bloom::{
     BloomUniform, bloom_anchor, bloom_blur_cpu, bloom_bright_cpu, bloom_level_sizes,
     bloom_sample_cpu,
+};
+pub use camera_rig::{
+    CameraCommandQueue, CameraFollow, CameraRigComponent, CameraRigDiagnostics, CameraRigPlugin,
+    CameraRigView, CameraZoom, camera_rig_apply, camera_rig_step, camera_view_info,
+    camera_view_info_for_mode,
 };
 pub use components::{
     Camera2d, PointLight2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway,

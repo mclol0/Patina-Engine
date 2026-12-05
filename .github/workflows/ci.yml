@@ -75,3 +75,77 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
       - name: Run unit and integration tests
         run: cargo test --locked --workspace --exclude xtask
+
+  gpu-tests:
+    # T-137 P1a-0: the GPU readback suites, which are `#[ignore]`d unless `ENGINE_GPU_TESTS=1`
+    # (build.rs sets `cfg(engine_gpu_tests)`), on Mesa's software drivers: lavapipe for Vulkan and
+    # llvmpipe for GL. This covers the engine_render readback and look goldens, the lighting and
+    # (from P1a-1) camera Off pins, the gpu_ui and gpu_text suites, and the engine_tilemap
+    # chunked-batching and palette-cycle readbacks (gpu_chunk, gpu_palette_cycle).
+    name: GPU readback tests on Mesa (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: vulkan
+          - backend: gl
+            # No display on the runner: EGL's surfaceless platform with software GL.
+            egl_platform: surfaceless
+            gl_software: "1"
+    env:
+      ENGINE_GPU_TESTS: "1"
+      WGPU_BACKEND: ${{ matrix.backend }}
+      EGL_PLATFORM: ${{ matrix.egl_platform }}
+      LIBGL_ALWAYS_SOFTWARE: ${{ matrix.gl_software }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa software drivers (lavapipe Vulkan, llvmpipe EGL/GL) and build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 \
+            pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+          # Point the Vulkan loader at lavapipe whatever the ICD file is called on this image.
+          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          test -n "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-${{ matrix.backend }}
+
+      - name: GPU suites (readback, look goldens, lighting and camera Off pins, UI, text, tilemap)
+        run: cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap -- --test-threads=2
+
+  wasi-camera:
+    # T-137 P1a: `engine_camera` (glam, serde and libm only) on wasm32-wasip1 under wasmtime. Its
+    # tests compare the spring coefficients, scenario traces and replays with the same checked-in
+    # fixtures the native jobs use, so a pass here means native == wasm. `--lib --tests` skips
+    # doctests: wasip1 has no filesystem and aborts on panic.
+    name: engine_camera on wasm32-wasip1 (wasmtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasip1
+
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - name: Clippy (engine_camera, wasm32-wasip1)
+        run: cargo clippy --locked -p engine_camera --all-targets --target wasm32-wasip1 -- -D warnings
+
+      - name: engine_camera tests under wasmtime (coefficients, traces and replays vs the native fixtures)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: cargo test --locked -p engine_camera --target wasm32-wasip1 --lib --tests

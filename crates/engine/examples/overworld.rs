@@ -19,15 +19,22 @@
 //! their feet cover their legs, blades behind them do not.
 //!
 //! Runs natively and on `wasm32-unknown-unknown` (WebGPU, falling back to WebGL2).
+//!
+//! With `--camera-rig` (or `OVERWORLD_CAMERA_RIG=1`, native only) the hand-written camera follow
+//! is replaced by the engine camera rig (ADR-0009): an interpolated Lock on the leader with exact
+//! map bounds. The leader then stays exactly still on screen and the world scrolls in whole
+//! texels. Without the flag the example renders exactly as before.
 
 use std::sync::Arc;
 
+use engine::camera::{BoundsTransition, CameraCommand, CameraRigConfig, StampedCommand};
 use engine::glam::{UVec2, Vec2};
 use engine::prelude::*;
 use engine::render::{
-    BloomSettings, Camera2d, GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats,
-    RenderPlugin, ShadowCaster, ShadowSettings, Sprite, SpritePalette, VignetteSettings,
-    WindSettings, grade_lut_from_fn, meadow_day_rgb,
+    BloomSettings, Camera2d, CameraFollow, CameraRigComponent, CameraRigPlugin, CameraZoom,
+    GRADE_LUT_DEFAULT_SIZE, GradeSettings, LookSettings, RenderFrameStats, RenderPlugin,
+    ShadowCaster, ShadowSettings, Sprite, SpritePalette, VignetteSettings, WindSettings,
+    grade_lut_from_fn, meadow_day_rgb,
 };
 use engine::sprite::{
     AnimationEventKind, AnimationPlayer, AnimationSet, AnimationTiming, ClipFallbackTable,
@@ -520,6 +527,23 @@ struct Footsteps {
 /// Map size in pixels, for the camera clamp.
 struct MapBounds(Vec2);
 
+/// Whether the engine camera rig drives the camera (`--camera-rig`).
+struct UseCameraRig(bool);
+
+/// `--camera-rig` on the command line or `OVERWORLD_CAMERA_RIG` = `1`/`true` (native only).
+fn camera_rig_requested() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::args().skip(1).any(|a| a == "--camera-rig")
+            || std::env::var("OVERWORLD_CAMERA_RIG")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 fn clip_for(heading: Vec2) -> &'static str {
     if heading.x.abs() >= heading.y.abs() {
         if heading.x >= 0.0 {
@@ -536,6 +560,7 @@ fn clip_for(heading: Vec2) -> &'static str {
 }
 
 fn setup(world: &mut World, res: &mut Resources) {
+    let use_rig = res.get::<UseCameraRig>().is_some_and(|u| u.0);
     let project = match LdtkProject::from_json(LDTK, "") {
         Ok(p) => Arc::new(p),
         Err(e) => {
@@ -626,6 +651,9 @@ fn setup(world: &mut World, res: &mut Resources) {
         ));
         if row == 0 {
             let _ = world.insert_one(entity, Leader);
+            if use_rig {
+                let _ = world.insert_one(entity, CameraFollow::default());
+            }
         }
     }
 
@@ -665,7 +693,19 @@ fn setup(world: &mut World, res: &mut Resources) {
         },
         ..Default::default()
     });
-    world.spawn((Camera2d::new(corners[0]),));
+    if use_rig {
+        let mut rig = CameraRigComponent::new(CameraRigConfig::interpolated_lock());
+        rig.0.command(StampedCommand::now(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, map_size)),
+            transition: BoundsTransition::Cut,
+        }));
+        rig.0.command(StampedCommand::now(CameraCommand::Cut {
+            focus: corners[0].extend(0.0),
+        }));
+        world.spawn((Camera2d::new(corners[0]), rig, CameraZoom::default()));
+    } else {
+        world.spawn((Camera2d::new(corners[0]),));
+    }
 }
 
 /// `FixedUpdate`: moves the walkers along the loop and picks the clip for their heading.
@@ -682,26 +722,30 @@ fn walk(world: &mut World, res: &mut Resources) {
     }
 }
 
-/// `Update`: the camera follows the leader's interpolated position, clamped to the map.
+/// `Update`: the camera follows the leader's interpolated position, clamped to the map (unless
+/// the camera rig drives it), and footsteps are counted.
 fn follow_camera(world: &mut World, res: &mut Resources) {
     let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
     let Some(MapBounds(map)) = res.get::<MapBounds>() else {
         return;
     };
-    let mut target = None;
-    for (_, t, prev) in world
-        .query::<(&Leader, &Transform, &PreviousTransform)>()
-        .iter()
-    {
-        target = Some(Transform::interpolate(&prev.0, t, alpha).xy());
-    }
-    let Some(target) = target else {
-        return;
-    };
-    let half = INTERNAL.as_vec2() * 0.5;
-    let clamped = target.clamp(half, (*map - half).max(half));
-    for camera in world.query_mut::<&mut Camera2d>() {
-        camera.position = clamped;
+    let map = *map;
+    if !res.get::<UseCameraRig>().is_some_and(|u| u.0) {
+        let mut target = None;
+        for (_, t, prev) in world
+            .query::<(&Leader, &Transform, &PreviousTransform)>()
+            .iter()
+        {
+            target = Some(Transform::interpolate(&prev.0, t, alpha).xy());
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let half = INTERNAL.as_vec2() * 0.5;
+        let clamped = target.clamp(half, (map - half).max(half));
+        for camera in world.query_mut::<&mut Camera2d>() {
+            camera.position = clamped;
+        }
     }
 
     if let Some(mut steps) = res.remove::<Footsteps>() {
@@ -838,6 +882,8 @@ fn main() {
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(TilemapPlugin);
 
+    let use_rig = camera_rig_requested();
+    app.insert_resource(UseCameraRig(use_rig));
     app.add_system(Stage::Startup, setup);
     app.add_system(Stage::FixedUpdate, walk);
     app.add_system(Stage::Update, follow_camera);
@@ -881,6 +927,12 @@ fn main() {
 
     #[cfg(feature = "debug")]
     app.add_plugin(DebugPlugin);
+
+    if use_rig {
+        // Added last: its FixedPostUpdate step must run after every system that moves the leader.
+        app.add_plugin(CameraRigPlugin);
+        log::info!("overworld: engine camera rig (interpolated Lock, exact bounds)");
+    }
 
     app.run();
 }

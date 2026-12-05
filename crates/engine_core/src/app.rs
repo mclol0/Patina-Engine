@@ -29,7 +29,8 @@ pub enum Stage {
     FixedUpdate,
     /// Deterministic post-step hook inside each fixed tick (`CM21` replication & script commit).
     FixedPostUpdate,
-    /// Variable-rate frame update (animations, camera follow, UI focus/layout).
+    /// Variable-rate frame update (animations, UI focus/layout, game-side camera writes; the
+    /// engine camera rig steps in `FixedPostUpdate`, ADR-0009).
     Update,
     /// Transform hierarchy propagation (`Transform -> GlobalTransform`).
     PostUpdate,

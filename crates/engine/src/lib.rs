@@ -23,6 +23,11 @@ pub use engine_input as input;
 #[cfg(feature = "render")]
 pub use engine_render as render;
 
+/// Deterministic camera rig (ADR-0009): `engine::camera::CameraRig` and its types. The ECS
+/// adapter (`CameraRigPlugin`, `CameraFollow`, `CameraZoom`, ...) is in `engine::render`.
+#[cfg(feature = "camera")]
+pub use engine_camera as camera;
+
 #[cfg(feature = "sprites")]
 pub use engine_sprite as sprite;
 
@@ -68,7 +73,7 @@ pub mod prelude {
     #[cfg(feature = "platform")]
     pub use crate::platform::{
         FirstUserGestureEvent, PlatformPlugin, ScreenOrientationState, UserGestureUnlock,
-        WindowConfig, WindowLifecycleEvent, WindowMode, WindowResource,
+        WindowConfig, WindowLifecycleEvent, WindowMode, WindowResource, prefers_reduced_motion,
         register_gesture_unlock_callback,
     };
 

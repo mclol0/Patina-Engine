@@ -112,6 +112,64 @@ impl ViewportLayout {
     pub fn scene_target_size(&self) -> UVec2 {
         self.scene_size() + UVec2::splat(2)
     }
+
+    /// The allowed zoomed composite scales `S'` (ascending): multiples of the render density
+    /// `D` with `S < S' <= S · max_ratio`, so every zoomed frame keeps the exact texel upscale
+    /// `S'/D` (camera ADR-0009, C2 A). Empty on the fractional small-window fallback.
+    pub fn zoom_scales(&self, max_ratio: f32) -> impl Iterator<Item = u32> + use<> {
+        if self.is_fractional_upscale() {
+            engine_camera::ZoomScales::empty()
+        } else {
+            engine_camera::allowed_zoom_scales(self.scale, self.scene_density, max_ratio)
+        }
+    }
+
+    /// The layout after `steps` integer composite-scale steps: `S' = D · (S/D + steps)`, the
+    /// logical view shrinks to `ceil(aperture / S')` and is centred and cropped in the same
+    /// aperture (as `IntegerCrop` does). Every scene texel becomes an `(S'/D)²` block.
+    ///
+    /// Identity for 0 steps, a fractional layout, or overflow: `S'` beyond `u32`, or a zoomed
+    /// aperture size or origin beyond `i32` (surface pixel coordinates are `i32`). The
+    /// `max_ratio` bound lives in [`zoom_scales`](Self::zoom_scales); `zoomed` itself accepts
+    /// any step count. (`engine_camera::ViewInfo::zoomed` has no surface coordinates and only
+    /// treats `u32` overflow as identity; the two agree for every `S'` up to `i32::MAX`.)
+    #[must_use]
+    pub fn zoomed(&self, steps: u32) -> Self {
+        if steps == 0 || self.is_fractional_upscale() {
+            return *self;
+        }
+        let d = self.scene_density.max(1);
+        let Some(s2) = engine_camera::zoomed_scale(self.scale, d, steps) else {
+            return *self;
+        };
+        // On the integer path the aperture is `logical_size * scale`.
+        let aperture = self.dst_size;
+        let logical = UVec2::new(aperture.x.div_ceil(s2), aperture.y.div_ceil(s2)).max(UVec2::ONE);
+        // `logical * S'` in `i32` (a `u32` product always fits in `u64`).
+        let size = |l: u32| i32::try_from(u64::from(l) * u64::from(s2)).ok();
+        // i32 truncation toward zero, as `compute_viewport` centres its aperture (the same
+        // value as the `i32` expression whenever it does not overflow).
+        let origin = |o: i32, a: u32, z: i32| {
+            i32::try_from(i64::from(o) + (i64::from(a) - i64::from(z)) / 2).ok()
+        };
+        let (Some(w), Some(h)) = (size(logical.x), size(logical.y)) else {
+            return *self;
+        };
+        let (Some(ox), Some(oy)) = (
+            origin(self.dst_origin.x, aperture.x, w),
+            origin(self.dst_origin.y, aperture.y, h),
+        ) else {
+            return *self;
+        };
+        Self {
+            surface_size: self.surface_size,
+            logical_size: logical,
+            scale: s2,
+            scene_density: self.scene_density,
+            dst_origin: IVec2::new(ox, oy),
+            dst_size: UVec2::new(w.unsigned_abs(), h.unsigned_abs()),
+        }
+    }
 }
 
 /// Split of a texel-space camera position into a whole-texel origin and a sub-texel remainder.
@@ -876,6 +934,159 @@ mod tests {
         assert!(actor_a < actor_b);
         assert_eq!(actor_b_bias.z_bias(), 1);
         assert_eq!(overhead.layer(), RenderLayer::OVERHEAD.0);
+    }
+
+    /// Generic Expand config of the zoom tests: 640×360, min 568×320, max 880×400, sharp
+    /// bilinear below scale 2, at render density `density`.
+    fn zoom_config(density: u32) -> ViewportConfig {
+        ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            scene_density: density,
+            ..ViewportConfig::default()
+        }
+    }
+
+    /// (surface, S, allowed S' at D 1, allowed S' at D 2, zoomed logical per allowed S').
+    type ZoomRow = (
+        (u32, u32),
+        u32,
+        &'static [u32],
+        &'static [u32],
+        &'static [(u32, (u32, u32))],
+    );
+
+    const ZOOM_TABLE: [ZoomRow; 6] = [
+        ((1280, 720), 2, &[3], &[], &[(3, (427, 240))]),
+        ((1280, 800), 2, &[3], &[], &[(3, (427, 267))]),
+        ((1600, 900), 2, &[3], &[], &[(3, (534, 267))]),
+        ((1920, 1080), 3, &[4], &[4], &[(4, (480, 270))]),
+        (
+            (2560, 1440),
+            4,
+            &[5, 6],
+            &[6],
+            &[(5, (512, 288)), (6, (427, 240))],
+        ),
+        (
+            (3840, 2160),
+            6,
+            &[7, 8, 9],
+            &[8],
+            &[(7, (549, 309)), (8, (480, 270)), (9, (427, 240))],
+        ),
+    ];
+
+    #[test]
+    fn zoom_layout_integer_blocks() {
+        for ((w, h), s, d1, d2, logicals) in ZOOM_TABLE {
+            for (density, allowed) in [(1u32, d1), (2, d2)] {
+                let l = ViewportLayout::compute(&zoom_config(density), UVec2::new(w, h));
+                assert_eq!(l.scale, s, "{w}x{h}");
+                let scales: Vec<u32> = l.zoom_scales(1.6).collect();
+                assert_eq!(scales, allowed, "{w}x{h} D {density}");
+                for (k, s2) in scales.iter().enumerate() {
+                    let z = l.zoomed(k as u32 + 1);
+                    assert_eq!(z.scale, *s2);
+                    let ts = s2 / density;
+                    assert_eq!(z.texel_upscale(), Some(ts), "{w}x{h} D {density} S' {s2}");
+                    let want = logicals.iter().find(|(x, _)| x == s2).expect("row").1;
+                    assert_eq!(
+                        z.logical_size,
+                        UVec2::new(want.0, want.1),
+                        "{w}x{h} S' {s2}"
+                    );
+                    assert_eq!(z.dst_size, z.logical_size * s2);
+                    assert_eq!(z.surface_size, l.surface_size);
+                    // Every pixel of the unzoomed aperture samples the texel of its (S'/D)²
+                    // block (the zoomed aperture covers it; the scissor is P1b-1).
+                    let ts = ts as i32;
+                    let lo = l.dst_origin.max(IVec2::ZERO);
+                    let hi =
+                        (l.dst_origin + l.dst_size.as_ivec2()).min(IVec2::new(w as i32, h as i32));
+                    for py in (lo.y..hi.y).step_by(37) {
+                        for px in (lo.x..hi.x).step_by(41) {
+                            let p = IVec2::new(px, py);
+                            let d = p - z.dst_origin;
+                            let got = composite_source_texel(&z, IVec2::ZERO, p);
+                            assert_eq!(got, Some(d / ts + IVec2::ONE), "{w}x{h} S' {s2} {p}");
+                            // The whole block maps to the same texel.
+                            let corner = z.dst_origin + (d / ts) * ts;
+                            for o in [IVec2::ZERO, IVec2::new(ts - 1, 0), IVec2::splat(ts - 1)] {
+                                assert_eq!(
+                                    composite_source_texel(&z, IVec2::ZERO, corner + o),
+                                    got
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // At D 2, 720p, Deck and 900p have no step at all.
+        for (w, h) in [(1280, 720), (1280, 800), (1600, 900)] {
+            let l = ViewportLayout::compute(&zoom_config(2), UVec2::new(w, h));
+            assert_eq!(l.zoom_scales(1.6).count(), 0, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn zoomed_zero_is_identity() {
+        for ((w, h), ..) in ZOOM_TABLE {
+            for density in [1, 2] {
+                let l = ViewportLayout::compute(&zoom_config(density), UVec2::new(w, h));
+                assert_eq!(l.zoomed(0), l);
+            }
+        }
+    }
+
+    #[test]
+    fn zoomed_overflow_is_identity() {
+        // 720p at D 1: scale 2, aperture 1280x720 at the origin.
+        let l = ViewportLayout::compute(&zoom_config(1), UVec2::new(1280, 720));
+        assert_eq!((l.scale, l.dst_origin), (2, IVec2::ZERO));
+        // S' = 2^31 (beyond i32) and S' = u32::MAX (fits u32, its aperture does not fit i32):
+        // the identity, with no overflow panic in debug builds.
+        assert_eq!(l.zoomed((1 << 31) - 2), l);
+        assert_eq!(l.zoomed(u32::MAX - 2), l);
+        // S' beyond u32.
+        assert_eq!(l.zoomed(u32::MAX), l);
+        // The largest S' whose aperture fits i32 still zooms: one logical px, centred.
+        let z = l.zoomed(i32::MAX as u32 - 2);
+        assert_eq!(z.scale, i32::MAX as u32);
+        assert_eq!(z.logical_size, UVec2::ONE);
+        assert_eq!(z.dst_size, UVec2::splat(i32::MAX as u32));
+        assert_eq!(
+            z.dst_origin,
+            IVec2::new((1280 - i32::MAX) / 2, (720 - i32::MAX) / 2)
+        );
+        // An origin pushed beyond i32 by the centring is overflow too.
+        let far = ViewportLayout {
+            dst_origin: IVec2::splat(i32::MIN + 1),
+            ..l
+        };
+        assert_eq!(far.zoomed(i32::MAX as u32 - 2), far);
+        // Ordinary steps are unchanged by the overflow guard (also pinned by the zoom table).
+        let z = l.zoomed(1);
+        assert_eq!((z.scale, z.logical_size), (3, UVec2::new(427, 240)));
+        assert_eq!(z.dst_origin, IVec2::new((1280 - 1281) / 2, 0));
+    }
+
+    #[test]
+    fn zoom_skipped_on_fractional_layout() {
+        for (w, h) in [(960, 540), (1024, 600)] {
+            for density in [1, 2] {
+                let l = ViewportLayout::compute(&zoom_config(density), UVec2::new(w, h));
+                assert!(l.is_fractional_upscale(), "{w}x{h}");
+                assert_eq!(l.zoom_scales(1.6).count(), 0);
+                for k in 1..=3 {
+                    assert_eq!(l.zoomed(k), l);
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,50 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Added (`@claude` — `T-137` P1a camera feel v1)
+- **ADR-0009 (camera rig):** crate split, stage order, timing, follow, lookahead, shake, bounds, quantization and rest snap, shots and cuts, integer zoom steps, interpolation, determinism, accessibility, Off byte-identity, performance budget.
+- **New crate `engine_camera`** (depends on `glam`, `serde` and `libm` only; `#![forbid(unsafe_code)]`; tested on `wasm32-wasip1`):
+  - `CameraRig` (`new`, `command`, `step`, `sample`, `pose`, `previous_pose`, `snapshot`, `stats`, `enable_trace`, `set_config`, `view`, `active_shot`, `has_focus`), `RigStats`, `RigSnapshot`;
+  - configuration: `CameraRigConfig` (`hard_lock`, `interpolated_lock`, `sanitized`), `FocusMode`, `FollowConfig` / `FollowMode` (Lock, exact critically damped Spring), `LookaheadConfig` (`disabled`) with `Engage` and `StopPolicy`, `ShakeConfig`, `BoundsConfig` / `BoundsExtents` (Exact, Symmetric), `QuantizeConfig` / `MovingQuantize` (SubPixel, SceneTexel, WholePx), `ZoomConfig` (`disabled`);
+  - input: `RigInput`, `RigInputRecord`, `CameraTarget`, `ViewInfo` (`zoomed`, `half_extents`), `CameraMotionPrefs` (`from_reduced_motion`, `FULL`, `REDUCED`), `ShakeLevel`;
+  - commands: `StampedCommand` (`at_tick`), `CameraCommand` (`Cut`, `PushShot`, `ReleaseShot`, `Kick`, `Rumble`, `RumbleFloor`, `Zoom`, `ZoomReset`, `SetBounds`, `SetView`, `Configure`), `Shot` / `ShotId` / `ShotFocus` / `ShotMove` / `EaseCurve` / `ShotHold` / `ShotReduced`, `KickPreset` / `KickEvent`, `RumblePreset` / `RumbleEvent`, `ZoomRequest` / `ZoomStop` / `ZoomMode`, `BoundsTransition`;
+  - output: `CameraPose` (`focus`, `look_at` in (X, Y, H), `center`, `shake`, `zoom_steps`, `lead`, `shot`; `position`, `prefetch_point`);
+  - zoom maths: `allowed_zoom_scales`, `ZoomScales`, `zoom_step_count`, `zoomed_scale`, `resolve_zoom`, `ZoomResolution`;
+  - traces and replays: `CameraTrace` (`patina-camera-trace v1` text, `parse`), `TraceRecord`, `ReplayHeader`, `ReplayEvent`, `ReplayLog`, `RecordedRig`, `replay`;
+  - `num`: the deterministic helpers (`grid_round`, `packer_snap`, `spring_step`, `spring_decay`, `hash32`, ...) and the capacity constants.
+- **`engine_render` camera adapter:** `CameraRigPlugin` (step in `FixedPostUpdate`, apply in `PostUpdate`; no extract or render system), `CameraRigComponent`, `CameraFollow`, `CameraZoom`, `CameraCommandQueue`, `CameraRigView`, `CameraRigDiagnostics`, `camera_view_info`, `camera_view_info_for_mode`, `impl From<&ViewportLayout> for ViewInfo`, `camera_rig_step`, `camera_rig_apply`.
+- **`ViewportLayout::zoom_scales` / `ViewportLayout::zoomed`:** integer composite-scale zoom steps with an exact texel upscale (maths only; the zoom render path is planned, T-137 P1b-1).
+- **`engine_platform::prefers_reduced_motion`** (browser `prefers-reduced-motion`; `None` on native; never applied automatically), also in `engine::prelude`.
+- **Facade:** `engine::camera` and the `camera` feature (default; implied by `render`).
+- **`overworld` example:** opt-in `--camera-rig` (or `OVERWORLD_CAMERA_RIG=1`): an interpolated Lock rig with exact map bounds. Without it the example is unchanged.
+- **CI (P1a-0 and P1a-1):**
+  - a `gpu-tests` job on Mesa software drivers (lavapipe Vulkan and llvmpipe GL, `ENGINE_GPU_TESTS=1`) that runs the `engine_render`, `engine_ui`, `engine_text` and `engine_tilemap` GPU suites, so the readback goldens, the lighting and camera Off pins, the UI/text goldens and the tilemap chunked-batching and palette-cycle readbacks run on every push;
+  - a `wasi-camera` job (`wasm32-wasip1` under wasmtime): clippy and the `engine_camera` tests, which compare spring coefficients, scenario traces and replays with the same checked-in fixtures as the native jobs.
+- Tests: follow, lookahead, shake, bounds (10 000-walk property test), quantization, shots, zoom, (X, Y, H) pose, determinism (`coefficients_bit_equal_native_wasm`, `traces_match_fixtures`, serde round trip, small generic fixtures, no platform maths), replay and budget suites in `engine_camera`; the zoom layout tests in `engine_render::math`; the adapter suite `tests/camera_rig.rs` (Off data pin, frame-rate independence, zero-step frames, ordering and late movers, the Lock + interpolate target-phase snap at α 0.5 and negative coordinates, the spring jitter bound, cuts, views, preferences, the zoom mask); the GPU pins `camera_rig_absent_is_byte_identical_readback` and `camera_rig_hard_lock_frame_equals_manual_camera` (Vulkan and GL); a facade smoke test. Fixtures are generic numbers only (`crates/engine_camera/tests/fixtures`, about 300 KB), plus `replay/recorded_grid_session_01` (about 300 KB): a downstream game's recorded scripted session (per-tick inputs and every command: cuts, bounds, views, configuration switches, shots, kicks and a rumble), replayed natively and on `wasm32-wasip1` against its recorded trace; the fixture size guard covers it (640 KB in all).
+- `engine_camera` review fixes (no fixture changes):
+  - shot cuts (a `Cut` move, `ShotReduced::Cut` without sweeps, a spring with an invalid ω, a non-finite move, a revealed shot) and a `SetBounds { Cut }` that changes the rect reset the interpolation history, so `sample` never pans across them;
+  - `sample` keeps the rest snap of a centre that did not move and clamps a moving one to the current bounds limits (no frame outside the level after a bounds cut or a resize);
+  - once a rig has stepped, due queued `SetBounds`, `PushShot` and `ReleaseShot` apply before a later due immediate command, and a re-evaluation shows where a shot move by cut lands (a cut: no sample pans to it); before the first step queued commands wait for it and its real preferences (a reduced-motion `Drop` shot is never shown), and an immediate `SetBounds { Cut }` removes the earlier queued `SetBounds` it replaces;
+  - a shot's zoom follows the shown top shot (released on replace, cover and removal, re-applied on reveal);
+  - the soft band is limited to half the travel (monotonic on narrow levels); the lookahead snap never exceeds `max_slew`;
+  - poses and samples stay finite on grid overflow, the shake quantum is sanitized to [1/256, 64], a deserialized rig sanitizes its configuration, a cut to an unframeable focus is ignored;
+  - `RecordedRig` records non-finite values in a canonical finite form, so such sessions round-trip through JSON lines (finite recordings are byte-identical);
+  - kick sequence indices stay in `u64` (native == `wasm32` after huge tick jumps); `zoom_step_count` (and `ZoomScales::count` / `size_hint`) is arithmetic.
+- `engine_render` adapter review fixes (no fixture changes; Off and the no-rig path unchanged):
+  - a queued `Configure` gets the app's fixed step (`step_secs = Time::fixed_delta_secs()`), so a no-op reconfigure at 30, 64 or 120 Hz no longer runs one step at 1/60 s;
+  - a rig that has never stepped and has received no `Cut` starts where its camera is (a `Cut` to `Camera2d.position` minus the follow offset, before queued commands; new `CameraRig::has_focus`), instead of showing the origin and panning back; the docs ask for a `Cut` on spawn;
+  - rigs and `CameraFollow` targets are ordered by `Entity::id()`, then `to_bits()`, as documented (a respawn in the same slot keeps the primary role);
+  - `CameraCommandQueue` keeps commands while no rig exists (the newest 64; older ones dropped and counted in `commands_without_rig`), so commands sent before a deferred rig spawn reach it; still no component is written;
+  - the late-move diagnostic skips a frame whose `PostUpdate` hands a due `Cut` to the commanded rig (a teleport with its cut);
+  - under `ScalingMode::IntegerCrop` the adapter frames only the visible part of the scene (`camera_view_info_for_mode`: `min(logical, ceil(surface / S) + 1)` per axis), so the bounds clamp no longer keeps the cropped margin inside the level; `Letterbox` and `Expand` are bit-identical;
+  - `ViewportLayout::zoomed` returns the identity when the zoomed aperture or origin would overflow `i32` (no debug panic, no wrapped scale);
+  - tests: `queued_configure_runs_at_the_fixed_rate` (30 Hz), `rig_without_cut_starts_at_its_camera`, `seed_yields_to_cuts`, `entity_order_ignores_generations` (despawn and respawn), `teleport_with_a_cut_is_not_a_late_move`, `commands_wait_for_a_deferred_rig`, `queue_without_rig_keeps_the_newest_commands`, `integer_crop_view_contains_the_visible_scene`, `integer_crop_bounds_frame_the_map_edges`, `layout_view_uses_the_scaling_mode`, `zoomed_overflow_is_identity`.
+
+### Changed (docs, `T-137` P1a)
+- `Stage::Update` docs no longer claim engine camera follow there; `ARCHITECTURE.md` lists `engine_camera`, the adapter, the `camera` feature, the rig's place in the frame and ADR-0009.
+
+No rendering output changes without a rig. `Camera2d`, `ExtractedCamera`, `ExtractedView` and `CompositeUniform` are unchanged. New workspace crate `engine_camera`; `libm` (already locked at 0.2.16) becomes a direct dependency; no new external crate.
+
 ### Added (`@claude` — `T-136` lighting v1, milestone L1: plumbing with zero pixel change)
 - **ADR-0007 (lighting v1):** light model, proxy shadows, lit `World2d`, light-driven day/night, the CPU-mirror chain of trust and the milestone plan. ADR-0006 (§3, §8) and ADR-0002 (§4) are amended by it; ADR-0008 now links it.
 - **`engine_render::lighting`** (also re-exported at the crate root):

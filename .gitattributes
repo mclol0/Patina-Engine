@@ -1,2 +1,4 @@
 # Lighting mirror fixtures are compared byte for byte: never convert their line endings.
 crates/engine_render/tests/fixtures/** -text
+# Camera rig fixtures are compared as text on every OS and on wasm32-wasip1: keep LF.
+crates/engine_camera/tests/fixtures/** -text

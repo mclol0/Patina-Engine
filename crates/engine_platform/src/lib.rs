@@ -2,7 +2,9 @@
 //! Cross-platform `winit` window lifecycle, desktop fullscreen/borderless/Steam Deck presets,
 //! web `<canvas>` auto-attachment, `visibilitychange` tab-hidden pause, raw input forwarding,
 //! and synchronous browser user-gesture unlock hooks (`engine-seams-v1` seams `(d)` & `(f)`).
+//! The [`prefers_reduced_motion`] query reports the OS or browser reduced-motion request.
 
+mod accessibility;
 pub mod gesture;
 
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
 
+pub use accessibility::prefers_reduced_motion;
 pub use gesture::{FirstUserGestureEvent, UserGestureUnlock, register_gesture_unlock_callback};
 /// Re-exported raw `winit` window type so `engine_render` and examples don't need a separate direct `winit` import just to name `Arc<WinitWindow>`.
 pub use winit::window::Window as WinitWindow;

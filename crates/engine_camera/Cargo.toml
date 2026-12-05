@@ -1,0 +1,18 @@
+[package]
+name = "engine_camera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GPU-free, ECS-free deterministic camera rig (ADR-0009)"
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+libm.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

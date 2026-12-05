@@ -1072,6 +1072,7 @@ version = "0.1.0"
 dependencies = [
  "engine_assets",
  "engine_audio",
+ "engine_camera",
  "engine_core",
  "engine_debug",
  "engine_ecs",
@@ -1127,6 +1128,16 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "engine_camera"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "libm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1247,6 +1258,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine_assets",
+ "engine_camera",
  "engine_core",
  "engine_ecs",
  "engine_platform",
