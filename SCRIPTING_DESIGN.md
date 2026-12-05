@@ -134,6 +134,7 @@ Use a game-agnostic `BehaviorRegistry`. A descriptor supplies a stable, namespac
 | Trigger | `patina.interact(player: Entity)` | The host delivers a validated event to a particular instance. |
 | Query | `inventory.has_key(owner: Entity, key: Asset<Key>) → Bool` | Reads the current invocation view. No side effects. |
 | Action | `patina.show_dialogue(text: Text, to: Entity)` | Validates arguments and stages a recipient-scoped cue. |
+| Action | `patina.camera_shake(to: Entity, preset: Text)` | Stages a recipient-scoped camera cue (presentation only). Preset names are game data. The host's per-recipient rate limit drops extra cues at commit without rolling anything back. |
 | Game action | `game.open_door(door: Entity)` | Stages a typed domain command. The game supplies its validation and effect. |
 
 Studio generates cards, autocomplete, pickers and diagnostics from these descriptors. A Rust project registers additional triggers, queries and actions through its normal plugin setup. The script runner receives a narrow context with staged state, queries and commands. Scripts cannot access arbitrary Rust objects. Expensive host actions must meter their work or enqueue bounded game jobs. An asset loader supplies project-bundled sources on web and desktop.

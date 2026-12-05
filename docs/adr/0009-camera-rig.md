@@ -143,5 +143,5 @@ Due immediate commands (`Cut`, `SetBounds { Cut }`, `SetView`) do not wait for s
 ## Deferred
 
 - **P1b-1:** the zoom render path (zoom extract with insert/remove, layout override, composite and post-resolve scissor, logical-px post scaling, scene-size resource cache, zoom goldens) and sub-pixel goldens at several `frac` values.
-- **P1b-2 / P1b-3:** game-side zoom holds; scripted camera cues as script actions with a per-recipient rate limit.
+- **P1b-2:** game-side zoom holds. (The scripted camera cues once listed here landed in P1b-3 as the `engine_script` built-in action `patina.camera_shake` with a host-set per-recipient `CueRateLimit`; see the CHANGELOG.)
 - **Later:** movement-mode leads in games (they depend on game server features), a per-sprite camera-phase packer mode, the editor's play mode on `CameraRig::step`, the oblique mesh fixture, the browser WebGL2 capture, and a perspective eye (it needs its own ADR).

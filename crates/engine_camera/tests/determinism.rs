@@ -571,10 +571,12 @@ fn camera_fixtures_are_small_generic() {
         + RECORDED_TRACE.len()
         + traces.iter().map(|t| t.len()).sum::<usize>();
     // About 300 KB of engine-generated fixtures plus one recorded downstream stream of at most
-    // about 300 KB.
+    // about 350 KB.
     assert!(total <= 640 * 1024, "fixtures are {total} bytes");
+    // 352 KiB (was 330 KiB): the downstream recording grew with a scripted hit beat (T-137 P1b
+    // erratum E1). Test data only; the 640 KiB total above is unchanged.
     assert!(
-        RECORDED_JSONL.len() + RECORDED_TRACE.len() <= 330 * 1024,
+        RECORDED_JSONL.len() + RECORDED_TRACE.len() <= 352 * 1024,
         "the recorded stream is {} bytes",
         RECORDED_JSONL.len() + RECORDED_TRACE.len()
     );

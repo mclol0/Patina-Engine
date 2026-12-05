@@ -6,7 +6,7 @@
 
 use crate::ast::{BinOp, Expr, ExprKind, MemberDecl, ScriptFile, Stmt, StmtKind, UnaryOp};
 use crate::parser::{literal_token_span, parse_pscript};
-use crate::types::Span;
+use crate::types::{BehaviorRegistry, Span};
 use serde::{Deserialize, Serialize};
 
 /// Built-in starter script for **Add behavior -> Talking character** (`SCRIPTING_DESIGN.md` §The first five minutes).
@@ -867,6 +867,11 @@ pub enum ScriptCardKind {
         target: String,
         /// Formatted named arguments.
         args_summary: String,
+        /// `true` for `do target(...)` (an action), `false` for `call target(...)` (a
+        /// procedure). Recorded when the card is built, so the card keeps it while the Cards
+        /// view is stale.
+        #[serde(default)]
+        is_do: bool,
     },
     /// `after <delay> ticks emit <trigger>(...)` card.
     AfterTicks {
@@ -959,6 +964,7 @@ fn stmt_to_card(stmt: &Stmt, source: &str) -> ScriptCard {
             ScriptCardKind::ActionCall {
                 target: target.clone(),
                 args_summary: parts.join(", "),
+                is_do: matches!(stmt.kind, StmtKind::Do { .. }),
             }
         }
         StmtKind::AfterTicksEmit { delay, trigger, .. } => ScriptCardKind::AfterTicks {
@@ -1014,6 +1020,32 @@ fn expr_summary(expr: &Expr, source: &str) -> String {
         }
         _ => slice_span(source, expr.span).to_owned(),
     }
+}
+
+/// Caption of a [`ScriptCardKind::ActionCall`] card in Studio's Cards view, or `None` for any
+/// other card.
+///
+/// A `do` of an action registered in `registry` shows the action's Studio label
+/// ([`crate::ActionDescriptor::label`]) and its arguments, for example
+/// `Shake the camera · to: player, preset: "tremor"`. A procedure `call` (procs and actions have
+/// separate namespaces), or an action the registry does not know, keeps the generic
+/// `Action · target(args)`. The caption comes from the card alone (its `is_do` is recorded when
+/// the cards are built), so a stale card, shown while the draft does not parse, keeps it. The
+/// card stays display-only: this changes its text, not what it can edit.
+pub fn action_card_caption(registry: &BehaviorRegistry, card: &ScriptCard) -> Option<String> {
+    let ScriptCardKind::ActionCall {
+        target,
+        args_summary,
+        is_do,
+    } = &card.kind
+    else {
+        return None;
+    };
+    Some(match registry.action(target) {
+        Some(action) if *is_do && args_summary.is_empty() => action.label.clone(),
+        Some(action) if *is_do => format!("{} · {args_summary}", action.label),
+        _ => format!("Action · {target}({args_summary})"),
+    })
 }
 
 fn slice_span(source: &str, span: Span) -> &str {

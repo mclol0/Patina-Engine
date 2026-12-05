@@ -13,6 +13,7 @@ use engine_scene::{ProblemSeverity, SceneEntityId};
 use engine_script::ast::MemberDecl;
 use engine_script::{
     DiagnosticSeverity, EventCardGroup, ScriptCard, ScriptCardKind, ScriptValue, Span,
+    action_card_caption,
 };
 use serde_json::{Value, json};
 
@@ -2260,7 +2261,13 @@ fn draw_single_script_card(
         ScriptCardKind::ActionCall {
             target,
             args_summary,
+            ..
         } => {
+            // A `do` of a registered action shows its Studio label ("Shake the camera · to: ...");
+            // the caption comes from the card alone, so a stale card keeps it. Display-only: the
+            // card still offers just "Edit in Text".
+            let caption = action_card_caption(&studio.scripts.behavior_registry, card)
+                .unwrap_or_else(|| format!("Action · {target}({args_summary})"));
             Frame::NONE
                 .fill(p.bg_raised)
                 .corner_radius(CornerRadius::same(8))
@@ -2269,7 +2276,7 @@ fn draw_single_script_card(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Action · {target}({args_summary})"))
+                            RichText::new(caption)
                                 .monospace()
                                 .size(font_px - 1.5)
                                 .color(p.text_primary),

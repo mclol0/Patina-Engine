@@ -193,3 +193,114 @@ end
     assert!(updated.contains("say \"Replaced cleanly!\" to player"));
     assert!(!updated.contains("call helper(who: player)"));
 }
+
+#[test]
+fn camera_shake_card_shows_its_label_and_its_manual_example_runs() {
+    let mut ui = HelpUi::new(1440.0, ScriptViewMode::Cards);
+    let src = r#"object Guide
+  on interact(player)
+    do patina.camera_shake(to: player, preset: "tremor")
+    say "Hold on!" to player
+  end
+end
+"#;
+    ui.state.update_active_script_source(src.to_owned());
+    let tree = ui.frame(vec![]);
+    let caption = "Shake the camera · to: player, preset: \"tremor\"";
+    assert!(
+        tree.nodes.iter().any(|(_, n)| n.value() == Some(caption)),
+        "the action card shows the registered label"
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value().is_some_and(|v| v.starts_with("Action · "))),
+        "a registered action no longer shows the generic caption"
+    );
+
+    // Display-only: the card's one control is Edit in Text, which selects the statement.
+    let edit = by_label(&tree, "Edit in Text").expect("Edit in Text on the action card");
+    ui.action(edit, Action::Click);
+    assert_eq!(ui.state.scripts.view_mode, ScriptViewMode::Text);
+    let editor_id = Id::unique("patina_pscript_text_editor");
+    let te_state = TextEditState::load(&ui.ctx, editor_id).expect("TextEditState stored");
+    let [lo, hi] = te_state
+        .cursor
+        .char_range()
+        .expect("selection")
+        .sorted_cursors();
+    let (lo, hi): (usize, usize) = (lo.index.into(), hi.index.into());
+    let selected: String = src.chars().skip(lo).take(hi - lo).collect();
+    assert_eq!(
+        selected,
+        "do patina.camera_shake(to: player, preset: \"tremor\")"
+    );
+    assert_eq!(ui.state.scripts.active_doc().unwrap().source, src);
+
+    // The F1 manual lists the action, and its example runs in the disposable preview.
+    ui.state.scripts.open_help_for_symbol("patina.camera_shake");
+    assert_eq!(
+        ui.state.scripts.selected_manual_symbol,
+        "patina.camera_shake"
+    );
+    ui.state
+        .scripts
+        .run_selected_manual_example()
+        .expect("the example runs");
+    assert_eq!(
+        ui.state
+            .scripts
+            .example_preview
+            .as_ref()
+            .unwrap()
+            .latest_line
+            .as_deref(),
+        Some("The old bell booms and the ground shudders.")
+    );
+    assert_eq!(ui.state.scripts.active_doc().unwrap().source, src);
+}
+
+/// While the draft does not parse, the Cards view keeps the last good cards (stale). The camera
+/// card keeps its label: the card records `do` versus `call` when it is built.
+#[test]
+fn stale_camera_shake_card_keeps_its_label() {
+    let mut ui = HelpUi::new(1440.0, ScriptViewMode::Cards);
+    let src = r#"object Guide
+  on interact(player)
+    do patina.camera_shake(to: player, preset: "tremor")
+    say "Hold on!" to player
+  end
+end
+"#;
+    let caption = "Shake the camera · to: player, preset: \"tremor\"";
+    let shows = |tree: &TreeUpdate, pred: &dyn Fn(&str) -> bool| {
+        tree.nodes.iter().any(|(_, n)| n.value().is_some_and(pred))
+    };
+    ui.state.update_active_script_source(src.to_owned());
+    ui.frame(vec![]);
+    let tree = ui.frame(vec![]);
+    assert!(!ui.state.scripts.active_doc().unwrap().cards_stale);
+    assert!(shows(&tree, &|v| v == caption));
+
+    ui.state.update_active_script_source(format!("oops\n{src}"));
+    ui.frame(vec![]);
+    let tree = ui.frame(vec![]);
+    let doc = ui.state.scripts.active_doc().unwrap();
+    assert!(
+        doc.cards_stale && doc.compile.ast.is_none(),
+        "the draft does not parse"
+    );
+    assert!(
+        shows(&tree, &|v| v.contains("Cards region stale")),
+        "the stale banner shows"
+    );
+    assert!(
+        shows(&tree, &|v| v == caption),
+        "a stale card keeps its label"
+    );
+    assert!(
+        !shows(&tree, &|v| v.starts_with("Action · ")),
+        "no fallback to the generic caption"
+    );
+}

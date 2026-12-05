@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use engine_core::jobs::JobPool;
 use engine_script::{
-    AccessFootprint, ActionDescriptor, BehaviorRegistry, ClientCueInbox, ExecutionLimits,
-    InteractionIntent, ParamSpec, ScriptCardKind, ScriptRuntime, ScriptType, ScriptValue,
-    TALKING_CHARACTER_TEMPLATE, apply_card_say_edit, build_cards_from_ast, compile_package,
-    compile_pscript,
+    AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION, CameraCueDropReason,
+    ClientCueInbox, CompiledBehavior, CueLimiterState, CueRateLimit, DialogueCue, DroppedCameraCue,
+    ExecutionLimits, InteractionIntent, ParamSpec, RuntimeCheckpoint, ScriptCameraCue,
+    ScriptCameraKind, ScriptCardKind, ScriptRuntime, ScriptType, ScriptValue, StagedDomainCommand,
+    TALKING_CHARACTER_TEMPLATE, TickOutcome, action_card_caption, apply_card_say_edit,
+    build_cards_from_ast, compile_package, compile_pscript,
 };
 use serde::Deserialize;
 
@@ -771,4 +773,649 @@ end
     rt_param_mig.register_behavior(p_txt_art);
     assert!(rt_param_mig.migrate_checkpoint(cp_param_int).is_err());
     assert!(rt_param_mig.instances().is_empty());
+}
+
+// ---------------- Camera cues (`patina.camera_shake`) and the host's `CueRateLimit` ----------------
+
+const QUAKE_SRC: &str = r#"object Quake
+  state rumbles: Int = 0
+
+  on interact(player)
+    set rumbles = rumbles + 1
+    do patina.camera_shake(to: player, preset: "tremor")
+    say "The ground shudders." to player
+  end
+end
+"#;
+
+const QUAKE_ASSET: &str = "behaviors/quake.pscript";
+
+fn quake_artifact() -> CompiledBehavior {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let compiled = compile_pscript(QUAKE_ASSET, QUAKE_SRC, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    compiled.artifact.expect("compiled Quake")
+}
+
+/// A runtime with `limit`, sessions `alice` (player 3) and `bea` (player 4), and one Quake per
+/// instance ID.
+fn quake_runtime(limit: CueRateLimit, instances: &[u64]) -> ScriptRuntime {
+    let mut rt = ScriptRuntime::new().with_cue_rate_limit(limit);
+    rt.register_behavior(quake_artifact());
+    rt.register_session("alice", 3);
+    rt.register_session("bea", 4);
+    for &id in instances {
+        rt.spawn_instance(id, QUAKE_ASSET, BTreeMap::new())
+            .expect("spawn Quake");
+    }
+    rt
+}
+
+fn tap(session: &str, sequence: u64, target: u64) -> InteractionIntent {
+    InteractionIntent {
+        session: session.to_owned(),
+        sequence,
+        target,
+    }
+}
+
+fn shake(preset: &str) -> ScriptCameraKind {
+    ScriptCameraKind::Shake {
+        preset: preset.to_owned(),
+    }
+}
+
+/// `(from, to)` of each delivered camera cue.
+fn delivered(out: &TickOutcome) -> Vec<(u64, u64)> {
+    out.camera.iter().map(|c| (c.from, c.to)).collect()
+}
+
+/// `(from, to, reason)` of each dropped camera cue.
+fn dropped(out: &TickOutcome) -> Vec<(u64, u64, CameraCueDropReason)> {
+    out.camera_dropped
+        .iter()
+        .map(|d| (d.from, d.to, d.reason))
+        .collect()
+}
+
+/// Everything a tick commits, for comparing runs.
+type CommittedTick = (
+    u64,
+    Vec<DialogueCue>,
+    Vec<StagedDomainCommand>,
+    Vec<ScriptCameraCue>,
+    Vec<DroppedCameraCue>,
+);
+
+fn committed(out: &TickOutcome) -> CommittedTick {
+    (
+        out.tick,
+        out.dialogue.clone(),
+        out.commands.clone(),
+        out.camera.clone(),
+        out.camera_dropped.clone(),
+    )
+}
+
+/// One scripted tick: (tick, intents, delivered (from, to), dropped (from, to, reason)).
+type CameraStep = (
+    u64,
+    Vec<InteractionIntent>,
+    Vec<(u64, u64)>,
+    Vec<(u64, u64, CameraCueDropReason)>,
+);
+
+/// The game-style limit: 3 cues per recipient in any 60 ticks, and a 180-tick cooldown per
+/// (instance, recipient).
+const GAME_LIMIT: CueRateLimit = CueRateLimit {
+    per_window: 3,
+    window_ticks: 60,
+    same_source_cooldown_ticks: 180,
+};
+
+#[test]
+fn camera_cues_match_across_workers_survive_checkpoint_and_dedupe_on_redelivery() {
+    use CameraCueDropReason::{RecipientWindow, SameSourceCooldown};
+    let instances = [7, 8, 9, 10];
+    let script: Vec<CameraStep> = vec![
+        (
+            10,
+            vec![tap("alice", 1, 7), tap("bea", 1, 7)],
+            vec![(7, 3), (7, 4)],
+            vec![],
+        ),
+        (
+            11,
+            vec![tap("alice", 2, 8), tap("alice", 3, 9)],
+            vec![(8, 3), (9, 3)],
+            vec![],
+        ),
+        // Alice's 4th cue inside 60 ticks is dropped; Bea's repeat on Guide 8 in the same tick
+        // (a speculative conflict replay with 2+ workers) hits the cooldown.
+        (
+            12,
+            vec![tap("alice", 4, 10), tap("bea", 2, 8), tap("bea", 3, 8)],
+            vec![(8, 4)],
+            vec![(10, 3, RecipientWindow), (8, 4, SameSourceCooldown)],
+        ),
+        (
+            13,
+            vec![tap("alice", 5, 7)],
+            vec![],
+            vec![(7, 3, SameSourceCooldown)],
+        ),
+        (71, vec![tap("alice", 6, 10)], vec![(10, 3)], vec![]),
+        (72, vec![tap("bea", 4, 9)], vec![(9, 4)], vec![]),
+        (
+            189,
+            vec![tap("alice", 7, 8)],
+            vec![],
+            vec![(8, 3, SameSourceCooldown)],
+        ),
+        (190, vec![tap("alice", 8, 7)], vec![(7, 3)], vec![]),
+    ];
+    let checkpoint_after = 12;
+    let redeliver_at = [12, 71];
+
+    let mut reference: Option<Vec<CommittedTick>> = None;
+    for workers in [None, Some(1), Some(2), Some(4)] {
+        let pool = workers.map(|w| JobPool::with_workers(w, 64));
+        let mut rt = quake_runtime(GAME_LIMIT, &instances);
+        let mut inbox = ClientCueInbox::default();
+        let mut played: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut run = Vec::new();
+        let mut checkpoint_json = None;
+        for (tick, intents, want_delivered, want_dropped) in &script {
+            let out = rt.step_tick(*tick, intents, pool.as_ref());
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            assert!(
+                out.commands.is_empty(),
+                "camera cues are never domain commands"
+            );
+            assert_eq!(
+                &delivered(&out),
+                want_delivered,
+                "tick {tick} ({workers:?})"
+            );
+            assert_eq!(&dropped(&out), want_dropped, "tick {tick} ({workers:?})");
+            // Nothing is rolled back: every interaction speaks its line.
+            assert_eq!(out.dialogue.len(), intents.len());
+            for cue in &out.camera {
+                assert_eq!(cue.tick, *tick);
+                assert_eq!(cue.kind, shake("tremor"));
+            }
+            if *tick == 12 && workers.unwrap_or(0) >= 2 {
+                assert!(out.speculative_replays >= 1, "{workers:?}");
+            }
+
+            for cue in &out.dialogue {
+                assert!(inbox.receive(cue));
+            }
+            for cue in &out.camera {
+                assert!(inbox.receive_id(cue.to, cue.delivery_id));
+                *played.entry(cue.to).or_default() += 1;
+            }
+            if redeliver_at.contains(tick) {
+                for cue in &out.camera {
+                    assert!(
+                        !inbox.receive_id(cue.to, cue.delivery_id),
+                        "redelivered camera cue {} must be ignored",
+                        cue.delivery_id
+                    );
+                }
+                for cue in &out.dialogue {
+                    assert!(!inbox.receive(cue));
+                }
+            }
+            if *tick == checkpoint_after {
+                checkpoint_json = Some(serde_json::to_string(&rt.checkpoint()).unwrap());
+            }
+            run.push(committed(&out));
+        }
+        // Each recipient's client plays every delivered cue once.
+        assert_eq!(played, BTreeMap::from([(3, 5), (4, 3)]), "{workers:?}");
+
+        // Delivery IDs: one shared counter for dialogue and camera, strictly increasing within a
+        // tick and unique overall; a dropped cue takes none.
+        let mut ids: Vec<u64> = run
+            .iter()
+            .flat_map(|(_, d, _, c, _)| {
+                d.iter()
+                    .map(|x| x.delivery_id)
+                    .chain(c.iter().map(|x| x.delivery_id))
+            })
+            .collect();
+        ids.sort_unstable();
+        let total = ids.len() as u64;
+        assert_eq!(ids, (1..=total).collect::<Vec<u64>>(), "{workers:?}");
+        assert_eq!(rt.checkpoint().next_delivery_id, total + 1);
+
+        match &reference {
+            None => reference = Some(run.clone()),
+            Some(r) => assert_eq!(&run, r, "outcomes differ with {workers:?} workers"),
+        }
+
+        // Restore from the tick-12 checkpoint (it carries the limiter state) and replay the rest.
+        let cp_json = checkpoint_json.expect("checkpoint at tick 12");
+        let cp: RuntimeCheckpoint = serde_json::from_str(&cp_json).unwrap();
+        assert!(
+            !cp.cue_limiter.recent.is_empty() && !cp.cue_limiter.last_from_source.is_empty(),
+            "the checkpoint carries the camera cue limiter"
+        );
+        let mut restored = quake_runtime(GAME_LIMIT, &[]);
+        restored.restore(cp).expect("restore");
+        let mut replayed = Vec::new();
+        for (tick, intents, _, _) in script.iter().filter(|s| s.0 > checkpoint_after) {
+            replayed.push(committed(&restored.step_tick(
+                *tick,
+                intents,
+                pool.as_ref(),
+            )));
+        }
+        let tail: Vec<CommittedTick> = run
+            .iter()
+            .filter(|t| t.0 > checkpoint_after)
+            .cloned()
+            .collect();
+        assert_eq!(replayed, tail, "restored run differs ({workers:?})");
+        assert_eq!(restored.instances(), rt.instances());
+        assert_eq!(restored.checkpoint(), rt.checkpoint());
+
+        // A checkpoint saved before the limiter existed still loads (serde default) and starts
+        // with an empty limiter, so tick 13's cooldown drop is delivered instead.
+        let mut old_json: serde_json::Value = serde_json::from_str(&cp_json).unwrap();
+        old_json.as_object_mut().unwrap().remove("cue_limiter");
+        let old_cp: RuntimeCheckpoint = serde_json::from_value(old_json).unwrap();
+        assert_eq!(old_cp.cue_limiter, CueLimiterState::default());
+        let mut from_old = quake_runtime(GAME_LIMIT, &[]);
+        from_old
+            .restore(old_cp)
+            .expect("restore an older checkpoint");
+        let out13 = from_old.step_tick(13, &script[3].1, pool.as_ref());
+        assert_eq!(delivered(&out13), vec![(7, 3)]);
+        assert!(out13.camera_dropped.is_empty());
+    }
+}
+
+#[test]
+fn camera_cue_window_drops_the_fourth_cue_for_one_recipient_only() {
+    assert_eq!(
+        CueRateLimit::default(),
+        CueRateLimit {
+            per_window: 3,
+            window_ticks: 60,
+            same_source_cooldown_ticks: 0,
+        },
+        "engine default: 3 per 60 ticks, no cooldown"
+    );
+    let mut rt = quake_runtime(CueRateLimit::default(), &[7]);
+    for tick in 1..=3 {
+        let out = rt.step_tick(tick, &[tap("alice", tick, 7)], None);
+        assert_eq!(delivered(&out), vec![(7, 3)], "tick {tick}");
+    }
+    // Tick 4: Alice's 4th cue in 60 ticks is dropped and counted; Bea's is delivered.
+    let out = rt.step_tick(4, &[tap("alice", 4, 7), tap("bea", 1, 7)], None);
+    assert_eq!(delivered(&out), vec![(7, 4)]);
+    assert_eq!(
+        out.camera_dropped,
+        vec![DroppedCameraCue {
+            tick: 4,
+            from: 7,
+            to: 3,
+            kind: shake("tremor"),
+            reason: CameraCueDropReason::RecipientWindow,
+        }]
+    );
+    assert!(out.diagnostics.is_empty(), "a drop is not a diagnostic");
+    assert_eq!(out.dialogue.len(), 2, "the dropped cue rolled nothing back");
+    assert_eq!(rt.instance_state(7, "rumbles"), Some(&ScriptValue::Int(5)));
+    // Delivery IDs stay dense: dialogue then camera per invocation, none for the drop.
+    let ids: Vec<u64> = out
+        .dialogue
+        .iter()
+        .map(|d| d.delivery_id)
+        .chain(out.camera.iter().map(|c| c.delivery_id))
+        .collect();
+    assert_eq!(ids, vec![7, 8, 9], "alice line 7, bea line 8, bea shake 9");
+
+    // The window slides: ticks 1-3 still fill [1, 60]; tick 61 sees only ticks 2 and 3.
+    let out = rt.step_tick(60, &[tap("alice", 5, 7)], None);
+    assert_eq!(
+        dropped(&out),
+        vec![(7, 3, CameraCueDropReason::RecipientWindow)]
+    );
+    let out = rt.step_tick(61, &[tap("alice", 6, 7)], None);
+    assert_eq!(delivered(&out), vec![(7, 3)]);
+    assert!(out.camera_dropped.is_empty());
+
+    // One invocation staging 4 shakes for one recipient: 3 delivered, the 4th dropped.
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let burst_src = r#"object Burst
+  on interact(player)
+    repeat 4
+      do patina.camera_shake(to: player, preset: "tremor")
+    end
+  end
+end
+"#;
+    let burst = compile_pscript("behaviors/burst.pscript", burst_src, &registry)
+        .artifact
+        .expect("compiled Burst");
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(burst);
+    rt.register_session("bea", 4);
+    rt.spawn_instance(30, "behaviors/burst.pscript", BTreeMap::new())
+        .unwrap();
+    let out = rt.step_tick(1, &[tap("bea", 1, 30)], None);
+    assert_eq!(delivered(&out), vec![(30, 4); 3]);
+    assert_eq!(
+        dropped(&out),
+        vec![(30, 4, CameraCueDropReason::RecipientWindow)]
+    );
+}
+
+#[test]
+fn camera_cue_cooldown_drops_the_same_instance_but_not_another() {
+    let mut rt = quake_runtime(GAME_LIMIT, &[7, 8, 9]);
+    let out = rt.step_tick(1, &[tap("alice", 1, 7)], None);
+    assert_eq!(delivered(&out), vec![(7, 3)]);
+
+    // Inside the 180-tick cooldown: Quake 7 -> Alice is dropped; Quake 8 -> Alice and
+    // Quake 7 -> Bea are not.
+    let out = rt.step_tick(
+        2,
+        &[tap("alice", 2, 7), tap("alice", 3, 8), tap("bea", 1, 7)],
+        None,
+    );
+    assert_eq!(delivered(&out), vec![(8, 3), (7, 4)]);
+    assert_eq!(
+        out.camera_dropped,
+        vec![DroppedCameraCue {
+            tick: 2,
+            from: 7,
+            to: 3,
+            kind: shake("tremor"),
+            reason: CameraCueDropReason::SameSourceCooldown,
+        }]
+    );
+    assert!(out.diagnostics.is_empty());
+    assert_eq!(rt.instance_state(7, "rumbles"), Some(&ScriptValue::Int(3)));
+
+    // The cooldown ends 180 ticks after the delivered cue (tick 1): tick 180 drops, 181 delivers.
+    let out = rt.step_tick(180, &[tap("alice", 4, 7)], None);
+    assert_eq!(
+        dropped(&out),
+        vec![(7, 3, CameraCueDropReason::SameSourceCooldown)]
+    );
+    let out = rt.step_tick(181, &[tap("alice", 5, 7)], None);
+    assert_eq!(delivered(&out), vec![(7, 3)]);
+
+    // Only delivered cues count toward the window: Quake 7's cues at 182 and 183 hit the
+    // cooldown, so at 184 Alice has 1 cue in the last 60 ticks and Quakes 8 and 9 both reach her.
+    for (tick, seq) in [(182, 6), (183, 7)] {
+        let out = rt.step_tick(tick, &[tap("alice", seq, 7)], None);
+        assert_eq!(
+            dropped(&out),
+            vec![(7, 3, CameraCueDropReason::SameSourceCooldown)],
+            "tick {tick}"
+        );
+    }
+    let out = rt.step_tick(184, &[tap("alice", 8, 8), tap("alice", 9, 9)], None);
+    assert_eq!(delivered(&out), vec![(8, 3), (9, 3)]);
+    assert!(out.camera_dropped.is_empty(), "{:?}", out.camera_dropped);
+
+    // The limiter stays bounded: it keeps a delivery only while it can still drop a cue. The
+    // last cues went out at 184, so the cooldowns still run at 363 and nothing is left at 364.
+    rt.step_tick(363, &[], None);
+    assert_ne!(rt.checkpoint().cue_limiter, CueLimiterState::default());
+    rt.step_tick(364, &[], None);
+    assert_eq!(rt.checkpoint().cue_limiter, CueLimiterState::default());
+}
+
+/// A rolled-back invocation commits no camera cue. When the timer cap (PS0201) rolls an
+/// invocation back, its cue is neither delivered nor dropped, takes no delivery ID and is not
+/// charged to the limiter.
+#[test]
+fn camera_cue_of_a_rolled_back_invocation_is_neither_delivered_nor_charged() {
+    let src = r#"object Bell
+  state rings: Int = 0
+  signal toll(times: Int)
+
+  on interact(player)
+    set rings = rings + 1
+    do patina.camera_shake(to: player, preset: "tremor")
+    say "Bong." to player
+    after 100 ticks emit toll(times: 1)
+  end
+
+  on toll(times: Int)
+    set rings = rings + 0
+  end
+end
+"#;
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let compiled = compile_pscript("behaviors/bell.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    // The engine default limit has no cooldown, so only the rollback can stop the second cue.
+    let mut rt = ScriptRuntime::new()
+        .with_limits(ExecutionLimits {
+            max_timers_per_instance: 1,
+            ..ExecutionLimits::default()
+        })
+        .with_cue_rate_limit(CueRateLimit::default());
+    rt.register_behavior(compiled.artifact.expect("compiled Bell"));
+    rt.register_session("alice", 3);
+    rt.spawn_instance(7, "behaviors/bell.pscript", BTreeMap::new())
+        .unwrap();
+    let out = rt.step_tick(1, &[tap("alice", 1, 7)], None);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(delivered(&out), vec![(7, 3)]);
+    let before = rt.checkpoint();
+
+    // Tick 50: the first toll is still pending, so the second exceeds the cap of 1 timer.
+    let out = rt.step_tick(50, &[tap("alice", 2, 7)], None);
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["PS0201"]);
+    assert!(out.camera.is_empty(), "{:?}", out.camera);
+    assert!(out.camera_dropped.is_empty(), "{:?}", out.camera_dropped);
+    assert!(out.dialogue.is_empty() && out.commands.is_empty());
+    assert_eq!(rt.instance_state(7, "rings"), Some(&ScriptValue::Int(1)));
+    let after = rt.checkpoint();
+    assert_eq!(after.cue_limiter, before.cue_limiter, "nothing charged");
+    assert_eq!(after.next_delivery_id, before.next_delivery_id);
+    assert_eq!(after.timers, before.timers);
+}
+
+#[test]
+fn camera_shake_is_a_built_in_presentation_cue_within_the_effect_cap() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    assert!(registry.registration_diagnostics().is_empty());
+    let action = registry.action(CAMERA_SHAKE_ACTION).expect("built in");
+    assert_eq!(action.id, "patina.camera_shake");
+    assert_eq!(action.label, "Shake the camera");
+    assert_eq!(action.access, AccessFootprint::InstanceOnly);
+    let params: Vec<(&str, ScriptType)> = action
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.ty.clone()))
+        .collect();
+    assert_eq!(
+        params,
+        vec![("to", ScriptType::Entity), ("preset", ScriptType::Text)]
+    );
+    assert!(action.help.contains("camera profile") && action.help.contains("no named presets"));
+
+    // The F1 manual lists it with a runnable example using the generic preset "tremor".
+    let manual = registry.offline_manual();
+    let entry = manual
+        .iter()
+        .find(|m| m.symbol == CAMERA_SHAKE_ACTION)
+        .expect("manual entry");
+    assert_eq!(entry.kind_badge, "Action");
+    assert_eq!(
+        entry.signature,
+        "do patina.camera_shake(to: Entity, preset: Text)"
+    );
+    assert!(
+        entry
+            .example_pscript
+            .contains("do patina.camera_shake(to: player, preset: \"tremor\")")
+    );
+    let example = compile_pscript("manual/example.pscript", &entry.example_pscript, &registry)
+        .artifact
+        .expect("the manual example compiles");
+    let mut rt = ScriptRuntime::new();
+    rt.register_behavior(example);
+    rt.register_session("local", 1);
+    rt.spawn_instance(100, "manual/example.pscript", BTreeMap::new())
+        .unwrap();
+    let out = rt.step_tick(1, &[tap("local", 1, 100)], None);
+    assert_eq!(out.camera.len(), 1);
+    assert_eq!(out.camera[0].kind, shake("tremor"));
+    assert_eq!((out.camera[0].from, out.camera[0].to), (100, 1));
+    assert_eq!(out.dialogue.len(), 1);
+    assert!(out.commands.is_empty());
+
+    // The cue never changes simulation state: the same script without it ends identically.
+    let quiet_src = QUAKE_SRC.replace(
+        "    do patina.camera_shake(to: player, preset: \"tremor\")\n",
+        "",
+    );
+    assert_ne!(quiet_src, QUAKE_SRC);
+    let quiet = compile_pscript(QUAKE_ASSET, &quiet_src, &registry)
+        .artifact
+        .unwrap();
+    let mut loud_rt = quake_runtime(CueRateLimit::default(), &[7]);
+    let mut quiet_rt = ScriptRuntime::new();
+    quiet_rt.register_behavior(quiet);
+    quiet_rt.register_session("alice", 3);
+    quiet_rt
+        .spawn_instance(7, QUAKE_ASSET, BTreeMap::new())
+        .unwrap();
+    for tick in 1..=5 {
+        let a = loud_rt.step_tick(tick, &[tap("alice", tick, 7)], None);
+        let b = quiet_rt.step_tick(tick, &[tap("alice", tick, 7)], None);
+        let lines = |o: &TickOutcome| {
+            o.dialogue
+                .iter()
+                .map(|d| d.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&a), lines(&b));
+    }
+    let state = |rt: &ScriptRuntime| {
+        rt.instances()
+            .values()
+            .map(|i| (i.state.clone(), i.rng_state))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(state(&loud_rt), state(&quiet_rt));
+
+    // Camera cues count toward the per-invocation effect cap (64 by default) with dialogue.
+    let unlimited = CueRateLimit {
+        per_window: 0,
+        window_ticks: 0,
+        same_source_cooldown_ticks: 0,
+    };
+    for (shakes, ok) in [(32, true), (33, false)] {
+        let src = format!(
+            "object Crowd\n  state runs: Int = 0\n\n  on interact(player)\n    set runs = runs + 1\n    repeat 32\n      say \"Hey!\" to player\n    end\n    repeat {shakes}\n      do patina.camera_shake(to: player, preset: \"tremor\")\n    end\n  end\nend\n"
+        );
+        let art = compile_pscript("behaviors/crowd.pscript", &src, &registry)
+            .artifact
+            .expect("compiled Crowd");
+        let mut rt = ScriptRuntime::new().with_cue_rate_limit(unlimited);
+        rt.register_behavior(art);
+        rt.register_session("local", 1);
+        rt.spawn_instance(40, "behaviors/crowd.pscript", BTreeMap::new())
+            .unwrap();
+        let out = rt.step_tick(1, &[tap("local", 1, 40)], None);
+        if ok {
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            assert_eq!((out.dialogue.len(), out.camera.len()), (32, 32));
+            assert_eq!(rt.instance_state(40, "runs"), Some(&ScriptValue::Int(1)));
+        } else {
+            assert_eq!(out.diagnostics.len(), 1);
+            assert_eq!(out.diagnostics[0].title, "Effect limit exceeded");
+            assert!(out.dialogue.is_empty() && out.camera.is_empty());
+            assert!(out.camera_dropped.is_empty(), "a rollback is not a drop");
+            assert_eq!(rt.instance_state(40, "runs"), Some(&ScriptValue::Int(0)));
+        }
+    }
+}
+
+#[test]
+fn action_cards_show_the_registered_label_and_stay_display_only() {
+    let mut registry = BehaviorRegistry::with_patina_defaults();
+    registry.register_action(ActionDescriptor {
+        id: "chime".to_owned(),
+        label: "Ring the chime".to_owned(),
+        help: "Rings a chime.".to_owned(),
+        params: vec![ParamSpec {
+            name: "who".to_owned(),
+            ty: ScriptType::Entity,
+            default_value: None,
+            help: "Who hears it.".to_owned(),
+        }],
+        example_pscript: String::new(),
+        provider: "test.chime 0.1".to_owned(),
+        access: AccessFootprint::InstanceOnly,
+        registered_by: "guide_conformance".to_owned(),
+    });
+    // Actions and procs have separate namespaces: `call chime` is the proc, `do chime` the action.
+    let src = r#"object Bell
+  proc chime(who: Entity)
+    say "Ding." to who
+  end
+
+  on interact(player)
+    do patina.camera_shake(to: player, preset: "tremor")
+    call chime(who: player)
+    do chime(who: player)
+  end
+end
+"#;
+    let compiled = compile_pscript("behaviors/bell.pscript", src, &registry);
+    assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+    let groups = build_cards_from_ast(compiled.ast.as_ref().unwrap(), src);
+    let cards = &groups[0].cards;
+    let captions: Vec<Option<String>> = cards
+        .iter()
+        .map(|c| action_card_caption(&registry, c))
+        .collect();
+    assert_eq!(
+        captions,
+        vec![
+            Some("Shake the camera · to: player, preset: \"tremor\"".to_owned()),
+            Some("Action · chime(who: player)".to_owned()),
+            Some("Ring the chime · who: player".to_owned()),
+        ]
+    );
+    // An unregistered action keeps the generic caption; a non-action card has none.
+    let bare = BehaviorRegistry::new();
+    assert_eq!(
+        action_card_caption(&bare, &cards[0]).as_deref(),
+        Some("Action · patina.camera_shake(to: player, preset: \"tremor\")")
+    );
+    let say_src = TALKING_CHARACTER_TEMPLATE;
+    let say_ast = compile_pscript("behaviors/rowan.pscript", say_src, &registry)
+        .ast
+        .unwrap();
+    let say_groups = build_cards_from_ast(&say_ast, say_src);
+    assert!(
+        say_groups[0]
+            .cards
+            .iter()
+            .all(|c| action_card_caption(&registry, c).is_none())
+    );
+    // The camera card is a plain ActionCall: the card editor has no camera mutation. Each card
+    // records `do` versus `call` when it is built.
+    assert!(matches!(
+        &cards[0].kind,
+        ScriptCardKind::ActionCall { target, is_do: true, .. } if target == CAMERA_SHAKE_ACTION
+    ));
+    assert!(matches!(
+        &cards[1].kind,
+        ScriptCardKind::ActionCall { is_do: false, .. }
+    ));
 }

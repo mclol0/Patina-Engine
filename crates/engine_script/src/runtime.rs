@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::ast::{BinOp, UnaryOp};
 use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
-use crate::types::{DiagnosticSeverity, ScriptDiagnostic, ScriptValue, Span};
+use crate::types::{CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, ScriptValue, Span};
 
 /// Resource caps enforced per handler invocation (`SCRIPTING_DESIGN.md` §Fixed ticks item 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,107 @@ impl Default for ExecutionLimits {
             max_effects_per_invocation: 64,
             max_timers_per_instance: 256,
         }
+    }
+}
+
+/// Per-recipient limits on script camera cues (`patina.camera_shake`), set by the host through
+/// [`ScriptRuntime::with_cue_rate_limit`].
+///
+/// Unlike [`ExecutionLimits`], which caps one handler invocation, these limits span invocations
+/// and ticks. The runtime enforces them at the serial commit, in canonical commit order, so the
+/// result is the same for every worker count. A cue over a limit is dropped and reported in
+/// [`TickOutcome::camera_dropped`]: it takes no delivery ID and never rolls back the invocation
+/// that staged it. Only delivered cues count toward the limits. The host sets both windows in
+/// ticks, because the runtime knows ticks, not seconds. The limiter state is saved in
+/// [`RuntimeCheckpoint::cue_limiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CueRateLimit {
+    /// Most camera cues one recipient receives in any `window_ticks` consecutive ticks
+    /// (`0` delivers none while the window is on).
+    pub per_window: u32,
+    /// Length of the sliding per-recipient window in ticks (`0` turns the window limit off).
+    pub window_ticks: u64,
+    /// Ticks after a delivered cue during which another cue from the same behavior instance to
+    /// the same recipient is dropped (`0` turns the cooldown off).
+    pub same_source_cooldown_ticks: u64,
+}
+
+impl Default for CueRateLimit {
+    /// Engine default: at most 3 camera cues per recipient in any 60 ticks, no same-source
+    /// cooldown.
+    fn default() -> Self {
+        Self {
+            per_window: 3,
+            window_ticks: 60,
+            same_source_cooldown_ticks: 0,
+        }
+    }
+}
+
+/// [`CueRateLimit`] bookkeeping, saved in [`RuntimeCheckpoint::cue_limiter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CueLimiterState {
+    /// Recipient -> ticks of the camera cues delivered to it inside the current window, oldest
+    /// first.
+    #[serde(default)]
+    pub recent: BTreeMap<u64, Vec<u64>>,
+    /// Recipient -> source instance -> tick of the last camera cue delivered from that instance
+    /// while its cooldown runs.
+    #[serde(default)]
+    pub last_from_source: BTreeMap<u64, BTreeMap<u64, u64>>,
+}
+
+impl CueLimiterState {
+    /// Forgets deliveries that no longer affect any cue at `tick` or later.
+    fn prune(&mut self, tick: u64, limit: &CueRateLimit) {
+        self.recent.retain(|_, ticks| {
+            ticks
+                .retain(|&t| limit.window_ticks > 0 && t.saturating_add(limit.window_ticks) > tick);
+            !ticks.is_empty()
+        });
+        self.last_from_source.retain(|_, by_source| {
+            by_source.retain(|_, &mut t| {
+                limit.same_source_cooldown_ticks > 0
+                    && t.saturating_add(limit.same_source_cooldown_ticks) > tick
+            });
+            !by_source.is_empty()
+        });
+    }
+
+    /// Admits a cue from `from` to `to` at `tick` and records it, or names the limit that drops
+    /// it. The cooldown is checked before the window.
+    fn admit(
+        &mut self,
+        tick: u64,
+        from: u64,
+        to: u64,
+        limit: &CueRateLimit,
+    ) -> Result<(), CameraCueDropReason> {
+        if limit.same_source_cooldown_ticks > 0
+            && let Some(&last) = self.last_from_source.get(&to).and_then(|m| m.get(&from))
+            && tick < last.saturating_add(limit.same_source_cooldown_ticks)
+        {
+            return Err(CameraCueDropReason::SameSourceCooldown);
+        }
+        if limit.window_ticks > 0 {
+            let in_window = self.recent.get(&to).map_or(0, |ticks| {
+                ticks
+                    .iter()
+                    .filter(|&&t| t.saturating_add(limit.window_ticks) > tick)
+                    .count()
+            });
+            if in_window >= limit.per_window as usize {
+                return Err(CameraCueDropReason::RecipientWindow);
+            }
+            self.recent.entry(to).or_default().push(tick);
+        }
+        if limit.same_source_cooldown_ticks > 0 {
+            self.last_from_source
+                .entry(to)
+                .or_default()
+                .insert(from, tick);
+        }
+        Ok(())
     }
 }
 
@@ -84,6 +185,60 @@ pub struct DialogueCue {
     pub to: u64,
     /// Rendered UTF-8 dialogue line.
     pub text: String,
+}
+
+/// What a script camera cue asks the recipient's camera to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptCameraKind {
+    /// `patina.camera_shake`: play the named shake preset of the game's camera profile.
+    Shake {
+        /// Preset name. Game data: the engine ships no named presets and never checks it.
+        preset: String,
+    },
+}
+
+/// Recipient-scoped camera cue committed by `do patina.camera_shake(to: ..., preset: ...)`.
+///
+/// Presentation only: it never changes simulation state. The host's [`CueRateLimit`] applies at
+/// commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptCameraCue {
+    /// Stable monotonic authority delivery ID, from the same counter as dialogue cues and domain
+    /// commands (clients deduplicate with [`ClientCueInbox::receive_id`]).
+    pub delivery_id: u64,
+    /// Simulation tick on which the cue committed.
+    pub tick: u64,
+    /// Staging behavior instance ID (`self`).
+    pub from: u64,
+    /// Sole recipient player entity ID (`to`).
+    pub to: u64,
+    /// What the camera does.
+    pub kind: ScriptCameraKind,
+}
+
+/// The [`CueRateLimit`] rule that dropped a camera cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraCueDropReason {
+    /// The recipient already received `per_window` cues in the last `window_ticks` ticks.
+    RecipientWindow,
+    /// The same instance's last cue to this recipient is inside `same_source_cooldown_ticks`.
+    SameSourceCooldown,
+}
+
+/// A staged camera cue that the host's [`CueRateLimit`] dropped at commit. It has no delivery
+/// ID, and the invocation that staged it still committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedCameraCue {
+    /// Simulation tick on which the cue was dropped.
+    pub tick: u64,
+    /// Staging behavior instance ID (`self`).
+    pub from: u64,
+    /// Intended recipient player entity ID.
+    pub to: u64,
+    /// What the camera would have done.
+    pub kind: ScriptCameraKind,
+    /// Which limit dropped it.
+    pub reason: CameraCueDropReason,
 }
 
 /// Generic domain action staged via `do ns.action(...)` (for game plugins beyond `patina.show_dialogue`).
@@ -150,6 +305,10 @@ pub struct RuntimeCheckpoint {
     pub next_delivery_id: u64,
     /// Next monotonic timer tie-break order.
     pub next_timer_order: u64,
+    /// Camera cue rate-limiter bookkeeping ([`CueRateLimit`]); empty when loading a checkpoint
+    /// saved before it existed.
+    #[serde(default)]
+    pub cue_limiter: CueLimiterState,
 }
 
 /// Ordered effects and diagnostics produced by a single fixed tick.
@@ -161,6 +320,11 @@ pub struct TickOutcome {
     pub dialogue: Vec<DialogueCue>,
     /// Ordered game-plugin domain commands committed on this tick.
     pub commands: Vec<StagedDomainCommand>,
+    /// Ordered recipient-scoped camera cues (`patina.camera_shake`) committed on this tick.
+    pub camera: Vec<ScriptCameraCue>,
+    /// Camera cues dropped at commit on this tick by the host's [`CueRateLimit`], in commit
+    /// order. Not diagnostics: nothing was rolled back.
+    pub camera_dropped: Vec<DroppedCameraCue>,
     /// Runtime errors (rolled-back invocations) recorded on this tick.
     pub diagnostics: Vec<ScriptDiagnostic>,
     /// Number of speculative worker conflicts replayed serially (0 on single worker).
@@ -178,8 +342,7 @@ impl ClientCueInbox {
     /// Delivers `cue` to its sole recipient `cue.to`, ignoring duplicate `delivery_id`s.
     /// Returns `true` if newly displayed, `false` if deduplicated!
     pub fn receive(&mut self, cue: &DialogueCue) -> bool {
-        let seen = self.seen_deliveries.entry(cue.to).or_default();
-        if !seen.insert(cue.delivery_id) {
+        if !self.receive_id(cue.to, cue.delivery_id) {
             return false;
         }
         self.displayed_lines
@@ -187,6 +350,16 @@ impl ClientCueInbox {
             .or_default()
             .push(cue.text.clone());
         true
+    }
+
+    /// Records that recipient `to` received the cue with `delivery_id`, for any cue kind (a
+    /// [`ScriptCameraCue`], say). Returns `true` the first time and `false` for a redelivery.
+    /// Delivery IDs come from one authority counter, so cues of different kinds never collide.
+    pub fn receive_id(&mut self, to: u64, delivery_id: u64) -> bool {
+        self.seen_deliveries
+            .entry(to)
+            .or_default()
+            .insert(delivery_id)
     }
 
     /// Displayed lines in order for `player_entity_id`.
@@ -220,6 +393,8 @@ pub struct ScriptRuntime {
     last_completed_tick: u64,
     host_queries: BTreeMap<String, HostQueryFn>,
     host_action_validators: BTreeMap<String, HostActionValidatorFn>,
+    cue_rate_limit: CueRateLimit,
+    cue_limiter: CueLimiterState,
 }
 
 impl ScriptRuntime {
@@ -236,6 +411,13 @@ impl ScriptRuntime {
     /// Overrides resource caps (`ExecutionLimits`).
     pub fn with_limits(mut self, limits: ExecutionLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Overrides the per-recipient camera cue limits ([`CueRateLimit`]; the default is 3 cues
+    /// per recipient in any 60 ticks with no same-source cooldown).
+    pub fn with_cue_rate_limit(mut self, limit: CueRateLimit) -> Self {
+        self.cue_rate_limit = limit;
         self
     }
 
@@ -468,6 +650,7 @@ impl ScriptRuntime {
             accepted_session_seq: self.accepted_session_seq.clone(),
             next_delivery_id: self.next_delivery_id,
             next_timer_order: self.next_timer_order,
+            cue_limiter: self.cue_limiter.clone(),
         }
     }
 
@@ -603,6 +786,7 @@ impl ScriptRuntime {
         self.accepted_session_seq = cp.accepted_session_seq;
         self.next_delivery_id = cp.next_delivery_id;
         self.next_timer_order = cp.next_timer_order;
+        self.cue_limiter = cp.cue_limiter;
         Ok(())
     }
 
@@ -630,6 +814,7 @@ impl ScriptRuntime {
             tick,
             ..TickOutcome::default()
         };
+        self.cue_limiter.prune(tick, &self.cue_rate_limit);
 
         // 1. Drain due timers (`due_tick <= tick`) sorted by `(due_tick, order)`.
         let mut due_timers = Vec::new();
@@ -885,6 +1070,7 @@ impl ScriptRuntime {
             Ok(eval_ok) => {
                 let cues = eval_ok.cues;
                 let commands = eval_ok.commands;
+                let camera = eval_ok.camera;
                 let timers = eval_ok.timers;
                 let cur_timers = self.timers.iter().filter(|t| t.target == target).count();
                 if cur_timers + timers.len() > self.limits.max_timers_per_instance {
@@ -929,6 +1115,34 @@ impl ScriptRuntime {
                         action_id,
                         args,
                     });
+                }
+                // Camera cues pass the host's per-recipient limits here, at the serial commit in
+                // canonical order, so every worker count drops the same cues. A dropped cue takes
+                // no delivery ID and rolls nothing back.
+                for (to, kind) in camera {
+                    match self
+                        .cue_limiter
+                        .admit(tick, target, to, &self.cue_rate_limit)
+                    {
+                        Ok(()) => {
+                            let id = self.next_delivery_id;
+                            self.next_delivery_id += 1;
+                            outcome.camera.push(ScriptCameraCue {
+                                delivery_id: id,
+                                tick,
+                                from: target,
+                                to,
+                                kind,
+                            });
+                        }
+                        Err(reason) => outcome.camera_dropped.push(DroppedCameraCue {
+                            tick,
+                            from: target,
+                            to,
+                            kind,
+                            reason,
+                        }),
+                    }
                 }
                 for (due_tick, trigger_id, args) in timers {
                     let ord = self.next_timer_order;
@@ -986,6 +1200,7 @@ where
         rng_state: inst.rng_state,
         cues: Vec::new(),
         commands: Vec::new(),
+        camera: Vec::new(),
         timers: Vec::new(),
         instructions: 0,
         call_depth: 0,
@@ -1001,6 +1216,7 @@ where
         new_rng: vm.rng_state,
         cues: vm.cues,
         commands: vm.commands,
+        camera: vm.camera,
         timers: vm.timers,
     }))
 }
@@ -1011,6 +1227,8 @@ struct EvalSuccess {
     new_rng: u64,
     cues: Vec<(u64, u64, String)>,
     commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
+    /// `(to, kind)` camera cues staged by `self`.
+    camera: Vec<(u64, ScriptCameraKind)>,
     timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
 }
 
@@ -1100,6 +1318,7 @@ struct InvocationVm<'a> {
     rng_state: u64,
     cues: Vec<(u64, u64, String)>,
     commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
+    camera: Vec<(u64, ScriptCameraKind)>,
     timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
     instructions: u32,
     call_depth: u32,
@@ -1185,7 +1404,9 @@ impl<'a> InvocationVm<'a> {
                 span,
                 ..
             } => {
-                if self.cues.len() + self.commands.len() >= self.limits.max_effects_per_invocation {
+                if self.cues.len() + self.commands.len() + self.camera.len()
+                    >= self.limits.max_effects_per_invocation
+                {
                     return Err(self.rt_err(
                         *span,
                         "Effect limit exceeded",
@@ -1214,6 +1435,18 @@ impl<'a> InvocationVm<'a> {
                         _ => 0,
                     };
                     self.cues.push((self.self_id, to, text));
+                } else if action_id == CAMERA_SHAKE_ACTION {
+                    // A presentation cue, not a domain command: staged apart and limited per
+                    // recipient at commit (`CueRateLimit`).
+                    let to = match eval_map.get("to") {
+                        Some(ScriptValue::Entity(id)) => *id,
+                        _ => 0,
+                    };
+                    let preset = match eval_map.get("preset") {
+                        Some(ScriptValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    self.camera.push((to, ScriptCameraKind::Shake { preset }));
                 } else {
                     self.commands.push((action_id.clone(), eval_map));
                 }

@@ -301,6 +301,13 @@ pub struct ScriptProjectManifest {
     pub queries: Vec<QueryDescriptor>,
 }
 
+/// ID of the built-in camera cue action `patina.camera_shake(to: Entity, preset: Text)`.
+///
+/// The runtime stages it as a recipient-scoped [`crate::runtime::ScriptCameraCue`] in
+/// [`crate::runtime::TickOutcome::camera`], never as a domain command, and the host's
+/// [`crate::runtime::CueRateLimit`] applies to it. Preset names are game data.
+pub const CAMERA_SHAKE_ACTION: &str = "patina.camera_shake";
+
 /// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
 #[derive(Debug, Clone, Default)]
 pub struct BehaviorRegistry {
@@ -321,7 +328,9 @@ impl BehaviorRegistry {
     /// Creates a registry populated with Patina's game-agnostic core primitives:
     /// - Trigger `patina.interact(player: Entity)` (alias `interact`)
     /// - Trigger `patina.enter_zone(player: Entity)` (alias `enter_zone`)
-    /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`).
+    /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`)
+    /// - Action `patina.camera_shake(to: Entity, preset: Text)`: a recipient-scoped camera cue
+    ///   ([`CAMERA_SHAKE_ACTION`]). Preset names are game data; the engine ships none.
     pub fn with_patina_defaults() -> Self {
         let mut reg = Self::new();
         reg.register_trigger(TriggerDescriptor {
@@ -404,6 +413,30 @@ impl BehaviorRegistry {
             label: "Say a line".to_owned(),
             help: "Shows a line of dialogue to one player. The next line of your script runs straight away.".to_owned(),
             example_pscript: "object Guide\n  on interact(player)\n    say \"Lovely weather for a walk!\" to player\n  end\nend\n".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            access: AccessFootprint::InstanceOnly,
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+
+        reg.register_action(ActionDescriptor {
+            id: CAMERA_SHAKE_ACTION.to_owned(),
+            params: vec![
+                ParamSpec {
+                    name: "to".to_owned(),
+                    ty: ScriptType::Entity,
+                    default_value: None,
+                    help: "Whose camera shakes. Usually the player from the event.".to_owned(),
+                },
+                ParamSpec {
+                    name: "preset".to_owned(),
+                    ty: ScriptType::Text,
+                    default_value: None,
+                    help: "Name of a shake preset in the game's camera profile, such as \"tremor\". The engine ships no named presets.".to_owned(),
+                },
+            ],
+            label: "Shake the camera".to_owned(),
+            help: "Shakes one player's camera with a named preset. Preset names are game data from the game's camera profile: the engine ships no named presets, and a name the game does not know does nothing. The shake is presentation only and never changes the game. The game limits how often one player's camera can shake and skips extra shakes. The next line of your script runs straight away.".to_owned(),
+            example_pscript: "object Bell\n  on interact(player)\n    do patina.camera_shake(to: player, preset: \"tremor\")\n    say \"The old bell booms and the ground shudders.\" to player\n  end\nend\n".to_owned(),
             provider: "patina.core 0.1".to_owned(),
             access: AccessFootprint::InstanceOnly,
             registered_by: "engine_script::with_patina_defaults".to_owned(),
