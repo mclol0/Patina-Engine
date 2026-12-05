@@ -44,7 +44,7 @@ engine_editor (Patina Studio; not in the facade) ──► engine_script, engine
 | `engine_assets` | Reference-counted typed `Handle<T>` (an `AssetId<T>` plus a shared reference guard), async `AssetServer`, `AssetManifest` with cache-busting filenames and per-area bundle lists (`AssetManifest::bundle_paths`), file-timestamp hot-reload; `AtlasAsset` holds raw atlas descriptor bytes only (no atlas loader yet) | Yes (`fetch`) | Yes (filesystem + hot-reload) |
 | `engine_platform` | `winit` window lifecycle (`PlatformPlugin`, `WindowConfig`, `WindowResource`), `WindowMode` fullscreen/borderless/windowed, vsync preference, DPI scale factor, Steam Deck `1280×800` preset (`WindowConfig::steam_deck`), web `<canvas>` attachment and resize, `visibilitychange` tab-hidden pause, orientation, `RawInputEvent` forwarding, synchronous WebAudio user-gesture unlock | Yes | Yes |
 | `engine_input` | Keyboard, mouse, gamepad (`gilrs` / Web Gamepad API), touch, `ActionMap` with runtime rebinding, last-used device detection (`ActiveInputDevice`, read through `InputState::active_device`), virtual D-pad & touch action buttons | Yes | Yes |
-| `engine_render` | `wgpu` renderer (WebGPU + mandatory WebGL2 fallback; DX12/Vulkan/Metal), low-res `SceneTarget` with `(W+2)×(H+2)` sub-pixel margin, `Letterbox`/`Expand`/`IntegerCrop` integer scaling, `SpriteBatcher`, atlas frames via `Sprite::source_rect` (`SpriteRect`), Y-sort + `elevation` + `z`, `SpritePalette` indexed remap, the ADR-0006 look stack (cast shadows, 3D-LUT grade, sway, native-resolution `PointLight2d` lights, bloom, fog, vignette), `Camera2d` (integer zoom) + `CameraSnap` whole-texel snap (follow, lookahead, shake and zoom curves *planned, T-137 P1*), `SceneView::view_proj_oblique` for the (X, Y, H) mesh path (unused until T-137 P8); particles *(planned, T-137 P4)*; `ParallaxLayer`s and `ScreenTransition`s *(planned)* | Yes | Yes |
+| `engine_render` | `wgpu` renderer (WebGPU + mandatory WebGL2 fallback; DX12/Vulkan/Metal), low-res `SceneTarget` with `(W+2)×(H+2)` sub-pixel margin, `Letterbox`/`Expand`/`IntegerCrop` integer scaling, `SpriteBatcher`, atlas frames via `Sprite::source_rect` (`SpriteRect`), Y-sort + `elevation` + `z`, `SpritePalette` indexed remap, the ADR-0006 look stack (cast shadows, 3D-LUT grade, sway, native-resolution `PointLight2d` lights, bloom, fog, vignette), ADR-0007 lighting v1 data (`LightingSettings` (off by default), lights, `LightProxy`, `extract_lighting`; passes *planned, T-136 L3-L10*), `Camera2d` (integer zoom) + `CameraSnap` whole-texel snap (follow, lookahead, shake and zoom curves *planned, T-137 P1*), `SceneView::view_proj_oblique` for the (X, Y, H) mesh path (unused until T-137 P8); particles *(planned, T-137 P4)*; `ParallaxLayer`s and `ScreenTransition`s *(planned)* | Yes | Yes |
 | `engine_sprite` | Aseprite JSON (Hash & Array) + fixed-grid sheet loader, named tags/clips, loop/ping-pong/reverse playback, frame events | Yes | Yes |
 | `engine_tilemap` | LDtk JSON loader (worlds, levels, tile/auto layers, `IntGrid` collision/terrain, entities + typed fields), animated tiles, chunked GPU batching, O(1) spatial queries, hot-reload | Yes | Yes |
 | `engine_text` | AngelCode BMFont (`.fnt` + PNG) & fixed-grid bitmap fonts, kerning, word-wrap, alignment, inline colour spans, `Typewriter` reveal with per-character blip callbacks | Yes | Yes |
@@ -69,7 +69,7 @@ Each tick executes deterministic stages so simulation, UI, and rendering remain 
 2. **Fixed Simulation Loop (`FixedPreUpdate`, `FixedUpdate`, `FixedPostUpdate`):** Accumulate frame delta (clamped to prevent spiral-of-death) and step the fixed stages + top active `Scene` fixed hooks at a configurable fixed rate (default `60 Hz`). Computes `Time::fixed_alpha()` in `[0.0, 1.0)` for smooth visual interpolation.
 3. **Variable Update (`Update` & `PostUpdate`):** Step animations, typewriter text, UI focus/layout, game camera updates (engine follow/shake/pan *planned, T-137 P1*), and transform hierarchy (`Transform` -> `GlobalTransform`). Particle emitters are *planned* (T-137 P4).
 4. **Modular Render Pipeline (`Extract`, then `Render`):** walks `RenderPhase::ORDERED`:
-   - **Phase 1 — `Opaque3d`** *(reserved slot for Phase 2 3D meshes sharing the `Depth24Plus` attachment; their camera is `SceneView::view_proj_oblique`, ADR-0008)*.
+   - **Phase 1 — `Opaque3d`** *(reserved: lighting v1 light-space prepasses (occlusion maps) are planned here; meshes will be drawn inside `World2d` after the ground batches (ADR-0007) with the `SceneView::view_proj_oblique` camera (ADR-0008))*.
    - **Phase 2 — `World2d`:** Visible tilemap chunks and Y-sorted + elevation-ordered sprites (with optional indexed palette remap and the cast-shadow resolve, ADR-0006) into the `(W+2)×(H+2)` `Rgba8Unorm` low-res `SceneTarget` at integer-snapped camera coordinates (parallax layers *planned*; particles *planned, T-137 P4*).
    - **Phase 3 — `LightingAndGrade`:** Low-resolution 3D-LUT colour grade with time-of-day cross-fades (ADR-0006). Point lights are drawn later, additively, at native resolution (`PostLights`).
    - **Phase 4 — `Transition`** *(reserved)*: screen-space pixel transitions (fade, wipe, mosaic, flash).
@@ -90,6 +90,15 @@ Each tick executes deterministic stages so simulation, UI, and rendering remain 
 
 ---
 
+## Lighting v1 (ADR-0007)
+
+- **Model** (design; the passes are planned, T-136 L3-L10): directional lights (`DirectionalLight`), a hemispherical `SkyLight`, unshadowed point (`PointLight2d` + `LightHeight`) and spot (`SpotLight`) lights, contact occlusion, and emissive texels (`SpriteEmissive`), lit relative to a `LightReference` rig so the reference rig reproduces the painted art byte for byte.
+- **Shadows** (design, planned; today's shadows are still the ADR-0006 silhouettes) come from `LightProxy` parts (box, gable, cylinder, ellipsoid, capsule, silhouette slab) standing on each sprite's foot, rendered into one occlusion map per shadowed light; receivers reconstruct their height from the proxy and test the map.
+- **Gating:** `LookSettings::lighting` (disabled by default) resolves to `ActiveLook::lighting` (`Off`, `ProxyMask` on Low, `Lit` on Medium/High, capped by `gl_quality_cap` and `mode_cap`). `extract_lighting` runs between `extract_look` and `extract_sprites`; `extract_sprites` fills `ExtractedLitSprites`. With lighting off nothing is queried or allocated.
+- **Status:** milestone L1 (data, gating, extract, counters, and the float32 CPU mirror, bit-exact against the reference on generic fixtures) is built and changes no pixel; the passes are planned (T-136 L3-L10). Decisions are mirrored on the CPU (`engine_render::lighting::cpu`) and checked reference → mirror → GPU.
+
+---
+
 ## Architecture Decision Records (ADRs)
 
 - [ADR-0001: World Model — `hecs` ECS, Typed Resources, and Scene Stack](docs/adr/0001-world-model-ecs-and-scene-stack.md)
@@ -98,4 +107,5 @@ Each tick executes deterministic stages so simulation, UI, and rendering remain 
 - [ADR-0004: Retained Pixel-Art UI System](docs/adr/0004-retained-pixel-art-ui.md)
 - [ADR-0005: Reflection, Versioned Scene Documents, and E1 Editor SDK](docs/adr/0005-reflection-scene-document-and-editor-sdk.md)
 - [ADR-0006: Overworld Look Stack — Cast Shadows, 3D-LUT Grade, Sway, and Fused Native Post](docs/adr/0006-look-stack.md)
+- [ADR-0007: Lighting v1 — Light Model, Proxy Shadows, Lit World2d, and a Light-Driven Day/Night Rig](docs/adr/0007-lighting-v1.md)
 - [ADR-0008: World-Space Contract, World Clock, and Environment](docs/adr/0008-world-space-clock-environment.md)

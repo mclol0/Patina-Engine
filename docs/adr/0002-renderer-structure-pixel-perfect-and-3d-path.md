@@ -3,6 +3,7 @@
 - **Status:** Accepted
   - Amended by ADR-0006 (§2 sRGB step location, §4 phases that record work)
   - Amended by ADR-0008 (§4: the 2.5D mesh path's camera is `SceneView::view_proj_oblique` over the (X, Y, H) world-space contract; a perspective camera stays possible later)
+  - Amended by ADR-0007 (§4: `Opaque3d` records only light-space prepasses; meshes are drawn inside `World2d` after the ground batches with depth test and write; proxy sprites write their depth with `SceneView::oblique_depth`; `RenderPhase::ORDERED` is unchanged)
 - **Date:** 2026-11-30
 
 ## Context

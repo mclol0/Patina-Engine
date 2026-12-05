@@ -11,6 +11,7 @@ use crate::DEFAULT_INTERNAL_SIZE;
 use crate::composite::{CompositePass, CompositeUniform, OutputPlan};
 use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView};
 use crate::gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState};
+use crate::lighting::LightingFrameStats;
 use crate::look::{
     ActiveLook, ExtractedLights, ExtractedLook, ExtractedShadowCasters, LookFrameStats,
 };
@@ -425,6 +426,7 @@ impl Renderer {
         let lights = render_world
             .get::<ExtractedLights>()
             .map_or(&[][..], |l| l.lights.as_slice());
+        let lighting = LightingFrameStats::from_extracted(render_world.get(), render_world.get());
         let shadow_split = (active.shadows && !casters.is_empty()).then(|| {
             look.map_or(RenderLayer::ACTORS.0, |l| {
                 l.settings.shadows.receivers_below.0
@@ -446,6 +448,7 @@ impl Renderer {
                 lights,
                 sprites,
                 assets,
+                lighting,
             },
             &self.sprites,
             &self.scene,
@@ -555,8 +558,9 @@ impl Renderer {
                             layer.encode(&self.gpu, &mut encoder, output, output_format, &uniform);
                     }
                 }
-                // Reserved phases: Opaque3d, LightingAndGrade, Transition, the native-resolution
-                // post stack (PostLights .. PostFog) and DebugOverlay record nothing yet.
+                // Reserved phases record nothing yet: Opaque3d (light-space prepasses, planned;
+                // ADR-0007 §8), Transition, PostContactShadows, PostDepthOfField and DebugOverlay.
+                // The post phases also record nothing here without a post target.
                 _ => {}
             }
         }

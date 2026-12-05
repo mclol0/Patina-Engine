@@ -11,6 +11,10 @@ use glam::{Mat2, Mat4, UVec2, Vec2, Vec3};
 
 use crate::DEFAULT_INTERNAL_SIZE;
 use crate::components::{Camera2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway};
+use crate::lighting::{
+    ExtractedLitSprites, LightGroup, LightProxy, LightingTier, LitSurface, SpriteEmissive,
+    extract_tier,
+};
 use crate::look::{ActiveLook, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters};
 use crate::math::{SceneView, SpriteSortKey, ViewportLayout};
 use crate::sway::{SwayClock, sway_sprite};
@@ -143,7 +147,8 @@ impl ExtractedViewBounds {
 }
 
 /// Extract system: writes [`ExtractedSprites`], [`ExtractedView`] and [`ExtractedViewBounds`]
-/// into the `RenderWorld`.
+/// into the `RenderWorld`, plus [`ExtractedLitSprites`] while the lighting tier is not `Off`
+/// (register it after `extract_look` and `extract_lighting`).
 ///
 /// A sprite is skipped when its `Visibility` is hidden or its `InheritedVisibility` is false.
 /// Root entities use their `Transform`, interpolated with `PreviousTransform` and
@@ -187,6 +192,15 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         .remove::<ExtractedShadowCasters>()
         .unwrap_or_default();
     casters.casters.clear();
+    // Lighting data only while the lighting tier is not `Off`; otherwise nothing is allocated.
+    let mut lit = render_world.remove::<ExtractedLitSprites>();
+    if extract_tier(render_world) == LightingTier::Off {
+        lit = None;
+    } else {
+        let l = lit.get_or_insert_with(ExtractedLitSprites::default);
+        l.sprites.clear();
+        l.invalid_proxies = 0;
+    }
 
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     out.sprites.clear();
@@ -204,6 +218,12 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         Option<&YSort>,
         Option<&ShadowCaster>,
         Option<&SpriteSway>,
+        (
+            Option<&LightProxy>,
+            Option<&LitSurface>,
+            Option<&SpriteEmissive>,
+            Option<&LightGroup>,
+        ),
     )>();
     for (
         entity,
@@ -218,6 +238,7 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         ysort,
         caster,
         sway,
+        lighting,
     ) in query.iter()
     {
         if vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0) {
@@ -238,8 +259,14 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
                 caster: *caster,
             });
         }
+        if let Some(lit) = lit.as_mut() {
+            lit.push_components((out.sprites.len() - 1) as u32, lighting);
+        }
     }
     render_world.insert(casters);
+    if let Some(lit) = lit {
+        render_world.insert(lit);
+    }
 }
 
 pub(crate) fn interpolated_world_matrix(

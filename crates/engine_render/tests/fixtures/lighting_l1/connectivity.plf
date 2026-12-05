@@ -1,0 +1,72 @@
+# plf 1 -- lighting CPU-mirror fixture (connectivity); numeric only, generic names, synthetic art
+# reference: lighting_ref.py sha256 48b3bdceeaf0f9e4a14e5762518cb7a0d3ed0db7e233b132a047ad65e818cbc5
+# reference: lighting_proxies.py sha256 7b56af0b3fd54ce5c4eb87f6d8c8495fd0f58cb501621304c56745e2ef98f5d7
+# proxies: proxies_reference.json r2 sha256 504294fb126295cf3e8ab587dee81598312d039a568da65e01b16140dd572c69
+# calibration sha256 efa796108a8dc393b946086bb8f0cd147d454029015ff72eb29a8c21c33dd760
+# exporter sha256 667b43a1b262353ad571442695865103d425f4859390d7372ed773122440a37c
+# numpy 2.5.3 python 3.12.10 pillow 12.3.0
+# LR.connectivity_case on the synthetic-art fixtures (feet at the origin), every rig, both tiers
+conn tree_round rig_ref proxymask grid -100 -211 185 84 a 1 1 0 0 1 b 14.39 14.0 0.39 1 c 0 13642 1
++ d 0 0 13644 1 fc 838 fp 12288 s 182886c108770bd6 snc 6d0820e65bccdc11 pass 1
+conn tree_round rig_ref lit grid -100 -211 185 84 a 1 1 0 0 1 b 14.39 14.0 0.39 1 c 0 13642 1
++ d 0 0 13644 1 fc 838 fp 12288 s 182886c108770bd6 snc 6d0820e65bccdc11 pass 1
+conn tree_round rig_s25 proxymask grid -100 -211 218 119 a 1 1 0 0 1 b 25.63 25.0 0.63 1 c 0 15788 1
++ d 0 0 15790 1 fc 838 fp 12288 s daac53169f50e669 snc c7336e1c0d03cf65 pass 1
+conn tree_round rig_s25 lit grid -100 -211 218 119 a 1 1 0 0 1 b 25.63 25.0 0.63 1 c 0 15788 1
++ d 0 0 15790 1 fc 838 fp 12288 s daac53169f50e669 snc c7336e1c0d03cf65 pass 1
+conn tree_round rig_s05 proxymask grid -100 -211 230 73 a 1 1 0 0 1 b 5.09 5.0 0.09 1 c 0 14762 1
++ d 0 0 14771 1 fc 838 fp 12288 s ccd479e93688290d snc f555898c2ca100b2 pass 1
+conn tree_round rig_s05 lit grid -100 -211 230 73 a 1 1 0 0 1 b 5.09 5.0 0.09 1 c 0 14762 1
++ d 0 0 14771 1 fc 838 fp 12288 s ccd479e93688290d snc f555898c2ca100b2 pass 1
+conn tree_round rig_m30 proxymask grid -100 -211 212 130 a 1 1 0 0 1 b 30.68 30.0 0.68 1 c 0 16117 1
++ d 0 0 16121 1 fc 838 fp 12288 s 9bfe6be0d4208d64 snc 109bcbd339f1ec9e pass 1
+conn tree_round rig_m30 lit grid -100 -211 212 130 a 1 1 0 0 1 b 30.68 30.0 0.68 1 c 0 16117 1
++ d 0 0 16121 1 fc 838 fp 12288 s 9bfe6be0d4208d64 snc 109bcbd339f1ec9e pass 1
+conn tree_drape rig_ref proxymask grid -100 -177 155 46 a 1 1 0 0 1 b 14.59 14.0 0.59 1 c 0 8987 1
++ d 0 0 8987 1 fc 1500 fp 8336 s 4a482ce31d7b4fb8 snc 4a482ce31d7b4fb8 pass 1
+conn tree_drape rig_ref lit grid -100 -177 155 46 a 1 1 0 0 1 b 14.59 14.0 0.59 1 c 0 8987 1
++ d 0 0 8987 1 fc 1500 fp 8336 s 4a482ce31d7b4fb8 snc 4a482ce31d7b4fb8 pass 1
+conn tree_drape rig_s25 proxymask grid -100 -177 178 70 a 1 1 0 0 1 b 26.17 25.0 1.17 1 c 0 10094 1
++ d 0 0 10094 1 fc 1500 fp 8336 s cd28064525b5993d snc cd28064525b5993d pass 1
+conn tree_drape rig_s25 lit grid -100 -177 178 70 a 1 1 0 0 1 b 26.17 25.0 1.17 1 c 0 10094 1
++ d 0 0 10094 1 fc 1500 fp 8336 s cd28064525b5993d snc cd28064525b5993d pass 1
+conn tree_drape rig_s05 proxymask grid -100 -177 186 39 a 1 1 0 0 1 b 5.33 5.0 0.33 1 c 0 9527 1
++ d 0 0 9532 1 fc 1500 fp 8336 s 87794ef4cd2bcd1b snc 40c508813c5576ae pass 1
+conn tree_drape rig_s05 lit grid -100 -177 186 39 a 1 1 0 0 1 b 5.33 5.0 0.33 1 c 0 9527 1
++ d 0 0 9532 1 fc 1500 fp 8336 s 87794ef4cd2bcd1b snc 40c508813c5576ae pass 1
+conn tree_drape rig_m30 proxymask grid -100 -177 174 77 a 1 1 0 0 1 b 31.52 30.0 1.52 1 c 0 10425 1
++ d 0 0 10426 1 fc 1500 fp 8336 s 8900e6c35201590a snc d49a1b0c9bc2fc1a pass 1
+conn tree_drape rig_m30 lit grid -100 -177 174 77 a 1 1 0 0 1 b 31.52 30.0 1.52 1 c 0 10425 1
++ d 0 0 10426 1 fc 1500 fp 8336 s 8900e6c35201590a snc d49a1b0c9bc2fc1a pass 1
+conn gable_house rig_ref proxymask grid -148 -234 195 30 a 1 1 0 0 1 b 11.54 14.0 -2.46 1 c 0 21880 1
++ d 0 0 21880 1 fc 16340 fp 17412 s 55a5e99ab455b8d0 snc 55a5e99ab455b8d0 pass 1
+conn gable_house rig_ref lit grid -148 -234 195 30 a 1 1 0 0 1 b 11.54 14.0 -2.46 1 c 0 21880 1
++ d 0 0 21880 1 fc 16340 fp 17412 s 55a5e99ab455b8d0 snc 55a5e99ab455b8d0 pass 1
+conn gable_house rig_s25 proxymask grid -148 -234 222 50 a 1 1 0 0 1 b 25.19 25.0 0.19 1 c 0 27525 1
++ d 0 0 27525 1 fc 16340 fp 17412 s 43a1ff5a56acb671 snc 43a1ff5a56acb671 pass 1
+conn gable_house rig_s25 lit grid -148 -234 222 50 a 1 1 0 0 1 b 25.19 25.0 0.19 1 c 0 27525 1
++ d 0 0 27525 1 fc 16340 fp 17412 s 43a1ff5a56acb671 snc 43a1ff5a56acb671 pass 1
+conn gable_house rig_s05 proxymask grid -148 -234 232 30 a 1 1 0 0 1 b 4.28 5.0 -0.72 1 c 0 22394 1
++ d 0 0 22394 1 fc 16340 fp 17412 s d185163c8dfbcf51 snc d185163c8dfbcf51 pass 1
+conn gable_house rig_s05 lit grid -148 -234 232 30 a 1 1 0 0 1 b 4.28 5.0 -0.72 1 c 0 22394 1
++ d 0 0 22394 1 fc 16340 fp 17412 s d185163c8dfbcf51 snc d185163c8dfbcf51 pass 1
+conn gable_house rig_m30 proxymask grid -148 -234 217 58 a 1 1 0 0 1 b 30.4 30.0 0.4 1 c 0 28779 1
++ d 0 0 28779 1 fc 16340 fp 17412 s d3612c11a95123c3 snc d3612c11a95123c3 pass 1
+conn gable_house rig_m30 lit grid -148 -234 217 58 a 1 1 0 0 1 b 30.4 30.0 0.4 1 c 0 28779 1
++ d 0 0 28779 1 fc 16340 fp 17412 s d3612c11a95123c3 snc d3612c11a95123c3 pass 1
+conn figure rig_ref proxymask grid -31 -70 59 21 a 1 1 0 0 1 b 13.3 14.0 -0.7 1 c 0 974 1
++ d 0 0 979 1 fc 382 fp 594 s ff3c845eb1bbe4b6 snc ab20a27dd5fc175c pass 1
+conn figure rig_ref lit grid -31 -70 59 21 a 1 1 0 0 1 b 13.3 14.0 -0.7 1 c 0 974 1
++ d 0 0 979 1 fc 382 fp 594 s ff3c845eb1bbe4b6 snc ab20a27dd5fc175c pass 1
+conn figure rig_s25 proxymask grid -31 -70 68 30 a 1 1 0 0 1 b 24.37 25.0 -0.63 1 c 0 1219 1
++ d 0 0 1223 1 fc 382 fp 594 s 2442e076c2a56145 snc 30625b8d17739eab pass 1
+conn figure rig_s25 lit grid -31 -70 68 30 a 1 1 0 0 1 b 24.37 25.0 -0.63 1 c 0 1219 1
++ d 0 0 1223 1 fc 382 fp 594 s 2442e076c2a56145 snc 30625b8d17739eab pass 1
+conn figure rig_s05 proxymask grid -31 -70 72 18 a 1 1 0 0 1 b 4.39 5.0 -0.61 1 c 0 1162 1
++ d 0 0 1168 1 fc 382 fp 594 s aa371c7226e83700 snc 077a2ebee85f3176 pass 1
+conn figure rig_s05 lit grid -31 -70 72 18 a 1 1 0 0 1 b 4.39 5.0 -0.61 1 c 0 1162 1
++ d 0 0 1168 1 fc 382 fp 594 s aa371c7226e83700 snc 077a2ebee85f3176 pass 1
+conn figure rig_m30 proxymask grid -31 -70 67 33 a 1 1 0 0 1 b 29.25 30.0 -0.75 1 c 0 1270 1
++ d 0 0 1271 1 fc 382 fp 594 s 97215462c0cd79b4 snc d5b566aa21641940 pass 1
+conn figure rig_m30 lit grid -31 -70 67 33 a 1 1 0 0 1 b 29.25 30.0 -0.75 1 c 0 1270 1
++ d 0 0 1271 1 fc 382 fp 594 s 97215462c0cd79b4 snc d5b566aa21641940 pass 1

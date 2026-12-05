@@ -1,0 +1,98 @@
+# plf 1 -- lighting CPU-mirror fixture (shapes); numeric only, generic names, synthetic art
+# reference: lighting_ref.py sha256 48b3bdceeaf0f9e4a14e5762518cb7a0d3ed0db7e233b132a047ad65e818cbc5
+# reference: lighting_proxies.py sha256 7b56af0b3fd54ce5c4eb87f6d8c8495fd0f58cb501621304c56745e2ef98f5d7
+# proxies: proxies_reference.json r2 sha256 504294fb126295cf3e8ab587dee81598312d039a568da65e01b16140dd572c69
+# calibration sha256 efa796108a8dc393b946086bb8f0cd147d454029015ff72eb29a8c21c33dd760
+# exporter sha256 667b43a1b262353ad571442695865103d425f4859390d7372ed773122440a37c
+# numpy 2.5.3 python 3.12.10 pillow 12.3.0
+# part_interval / part_cover_t on quarter-px ray lattices; hash = sum over rays of element_hash slots (hit, t0, t1, n1.x, n1.y, n1.z, cover ok, cover t0)
+shape box gable_house 1
+rays box cam d 0 1 1 lattice -176 16 -80 5 24 z 0 hits 323 cover 323 hash 4638c5d6cd346d90
+rays box plan d 0 0 1 lattice -176 16 -80 5 24 z 0 hits 190 cover 190 hash 96b5deb19a76dd8a
+rays box horiz d 1 0 0 lattice -176 16 -80 5 24 z -4 20 44 hits 240 cover 210 hash 28f1718e71fe4762
+rays box down d f:3e800000 f:bf000000 -1 lattice -176 16 -80 5 24 z 56 hits 252 cover 252 hash 9aa8a2a3dbdafd6e
+rays box par_y d 0 1 0 lattice -176 16 -80 5 24 z -4 20 44 hits 456 cover 323 hash 95d9d6f7a52c1b4f
+rays box light_ref d f:bf0f694d f:be0f069d 1 lattice -176 16 -80 5 24 z 0 hits 217 cover 217 hash b23e738dc99d07a2
+rays box light_s25 d f:bf42aefc f:beb59099 1 lattice -176 16 -80 5 24 z 0 hits 236 cover 236 hash 893329e716fadf49
+rays box light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -176 16 -80 5 24 z 0 hits 210 cover 210 hash 11631910bd511f2a
+rays box light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -176 16 -80 5 24 z 0 hits 253 cover 253 hash 67e74b23ffe13d0c
+shape gable_y gable_house 0
+rays gable_y cam d 0 1 1 lattice -456 40 -372 16 24 z 0 hits 462 cover 462 hash 051498a9ef27298a
+rays gable_y plan d 0 0 1 lattice -456 40 -372 16 24 z 0 hits 418 cover 418 hash 3cb9c8a1efcea6c6
+rays gable_y horiz d 1 0 0 lattice -456 40 -372 16 24 z -4 266 536 hits 456 cover 437 hash 487bb1ac3f762b87
+rays gable_y down d f:3e800000 f:bf000000 -1 lattice -456 40 -372 16 24 z 548 hits 360 cover 360 hash 837ae8ffa08ba8cc
+rays gable_y par_y d 0 1 0 lattice -456 40 -372 16 24 z -4 266 536 hits 528 cover 462 hash 88212d79d6894bf0
+rays gable_y light_ref d f:bf0f694d f:be0f069d 1 lattice -456 40 -372 16 24 z 0 hits 494 cover 494 hash 47569ceacc0b4af8
+rays gable_y light_s25 d f:bf42aefc f:beb59099 1 lattice -456 40 -372 16 24 z 0 hits 498 cover 498 hash 3142dbbe9bcc6a13
+rays gable_y light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -456 40 -372 16 24 z 0 hits 465 cover 465 hash 6ed72f04e313a9a3
+rays gable_y light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -456 40 -372 16 24 z 0 hits 499 cover 499 hash d9b3e807b319b049
+shape gable_x shed_x 0
+rays gable_x cam d 0 1 1 lattice -128 12 -156 7 24 z 0 hits 304 cover 304 hash 2d93079966181430
+rays gable_x plan d 0 0 1 lattice -128 12 -156 7 24 z 0 hits 224 cover 224 hash 7efc05322b47eb19
+rays gable_x horiz d 1 0 0 lattice -128 12 -156 7 24 z -4 68 140 hits 336 cover 266 hash 7439ffba0a8876fa
+rays gable_x down d f:3e800000 f:bf000000 -1 lattice -128 12 -156 7 24 z 152 hits 251 cover 251 hash 04f6473985fc4f92
+rays gable_x par_y d 0 1 0 lattice -128 12 -156 7 24 z -4 68 140 hits 384 cover 304 hash ee1d11e07915b8f9
+rays gable_x light_ref d f:bf0f694d f:be0f069d 1 lattice -128 12 -156 7 24 z 0 hits 306 cover 306 hash 51a28960035a8897
+rays gable_x light_s25 d f:bf42aefc f:beb59099 1 lattice -128 12 -156 7 24 z 0 hits 356 cover 356 hash 0b4e3a1f7ee43adb
+rays gable_x light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -128 12 -156 7 24 z 0 hits 308 cover 308 hash dee8c9e0509859e4
+rays gable_x light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -128 12 -156 7 24 z 0 hits 374 cover 374 hash 3734d7355f25cf8c
+shape cylinder tree_drape 2
+rays cylinder cam d 0 1 1 lattice -344 30 -144 7 24 z 0 hits 0 cover 0 hash 391badaa32980f55
+rays cylinder plan d 0 0 1 lattice -344 30 -144 7 24 z 0 hits 184 cover 184 hash 6537dfcae028262d
+rays cylinder horiz d 1 0 0 lattice -344 30 -144 7 24 z 112 202 292 hits 276 cover 228 hash 2b530fb4b293a452
+rays cylinder down d f:3e800000 f:bf000000 -1 lattice -344 30 -144 7 24 z 304 hits 345 cover 345 hash 1b126c4e7c9007fa
+rays cylinder par_y d 0 1 0 lattice -344 30 -144 7 24 z 112 202 292 hits 480 cover 306 hash c0e8495a479a1969
+rays cylinder light_ref d f:bf0f694d f:be0f069d 1 lattice -344 30 -144 7 24 z 0 hits 241 cover 241 hash e328e16708d8bda6
+rays cylinder light_s25 d f:bf42aefc f:beb59099 1 lattice -344 30 -144 7 24 z 0 hits 222 cover 222 hash bf3a64897b01fc78
+rays cylinder light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -344 30 -144 7 24 z 0 hits 205 cover 205 hash 6cfcd9db0ca4e29c
+rays cylinder light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -344 30 -144 7 24 z 0 hits 209 cover 209 hash c9ca231c916321c1
+shape ellipsoid tree_round 0
+rays ellipsoid cam d 0 1 1 lattice -344 30 -248 21 24 z 0 hits 28 cover 28 hash 206378a6ac148caa
+rays ellipsoid plan d 0 0 1 lattice -344 30 -248 21 24 z 0 hits 310 cover 310 hash 70ab915d8b248275
+rays ellipsoid horiz d 1 0 0 lattice -344 30 -248 21 24 z 256 460 664 hits 456 cover 383 hash 0a6eb73579d8393b
+rays ellipsoid down d f:3e800000 f:bf000000 -1 lattice -344 30 -248 21 24 z 676 hits 316 cover 316 hash 3e9336dfa14e6f0a
+rays ellipsoid par_y d 0 1 0 lattice -344 30 -248 21 24 z 256 460 664 hits 480 cover 386 hash e56b4aca8728979b
+rays ellipsoid light_ref d f:bf0f694d f:be0f069d 1 lattice -344 30 -248 21 24 z 0 hits 230 cover 230 hash 199c0c618ad439ba
+rays ellipsoid light_s25 d f:bf42aefc f:beb59099 1 lattice -344 30 -248 21 24 z 0 hits 157 cover 157 hash ebffdde998146bd0
+rays ellipsoid light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -344 30 -248 21 24 z 0 hits 164 cover 164 hash 5506d0f2035572f5
+rays ellipsoid light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -344 30 -248 21 24 z 0 hits 148 cover 148 hash b5394d4b66fbebc1
+shape capsule_tall figure 0
+rays capsule_tall cam d 0 1 1 lattice -72 7 -112 7 24 z 0 hits 175 cover 175 hash 2e6a18e439a04a83
+rays capsule_tall plan d 0 0 1 lattice -72 7 -112 7 24 z 0 hits 100 cover 100 hash 7f64106c2e8d7718
+rays capsule_tall horiz d 1 0 0 lattice -72 7 -112 7 24 z -4 88 180 hits 279 cover 175 hash bb89a05ef265f0d7
+rays capsule_tall down d f:3e800000 f:bf000000 -1 lattice -72 7 -112 7 24 z 192 hits 171 cover 171 hash d624c3e07f443988
+rays capsule_tall par_y d 0 1 0 lattice -72 7 -112 7 24 z -4 88 180 hits 279 cover 175 hash c54ba97d328427be
+rays capsule_tall light_ref d f:bf0f694d f:be0f069d 1 lattice -72 7 -112 7 24 z 0 hits 205 cover 205 hash d1ee2cced1755d68
+rays capsule_tall light_s25 d f:bf42aefc f:beb59099 1 lattice -72 7 -112 7 24 z 0 hits 218 cover 218 hash ee5f587e4eed53e2
+rays capsule_tall light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -72 7 -112 7 24 z 0 hits 203 cover 203 hash e4341992ede06109
+rays capsule_tall light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -72 7 -112 7 24 z 0 hits 226 cover 226 hash ea6742a1c2ae142b
+shape capsule_low bollard 1
+rays capsule_low cam d 0 1 1 lattice -56 5 -72 5 24 z 0 hits 67 cover 67 hash 71eff30331134f9f
+rays capsule_low plan d 0 0 1 lattice -56 5 -72 5 24 z 0 hits 69 cover 69 hash d2bc4c79db889992
+rays capsule_low horiz d 1 0 0 lattice -56 5 -72 5 24 z 36 50 64 hits 192 cover 118 hash d49b50c23b52c3a4
+rays capsule_low down d f:3e800000 f:bf000000 -1 lattice -56 5 -72 5 24 z 76 hits 72 cover 72 hash 45dfc15019ebc640
+rays capsule_low par_y d 0 1 0 lattice -56 5 -72 5 24 z 36 50 64 hits 192 cover 118 hash bb8f613d46921dd4
+rays capsule_low light_ref d f:bf0f694d f:be0f069d 1 lattice -56 5 -72 5 24 z 0 hits 73 cover 73 hash b3a8427069982edc
+rays capsule_low light_s25 d f:bf42aefc f:beb59099 1 lattice -56 5 -72 5 24 z 0 hits 75 cover 75 hash e72edd386f8e7355
+rays capsule_low light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -56 5 -72 5 24 z 0 hits 73 cover 73 hash fc3d6456dea26166
+rays capsule_low light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -56 5 -72 5 24 z 0 hits 79 cover 79 hash cebb3007ff0d98d7
+shape silhouette post_slab 0
+rays silhouette cam d 0 1 1 lattice -80 7 -44 4 24 z 0 hits 156 cover 156 hash 478fb37ba44fd0af
+rays silhouette plan d 0 0 1 lattice -80 7 -44 4 24 z 0 hits 52 cover 52 hash f4c4d5324d9098f5
+rays silhouette horiz d 1 0 0 lattice -80 7 -44 4 24 z -4 94 192 hits 96 cover 72 hash d775fe305ce13a1c
+rays silhouette down d f:3e800000 f:bf000000 -1 lattice -80 7 -44 4 24 z 204 hits 197 cover 197 hash be019943e36beb0c
+rays silhouette par_y d 0 1 0 lattice -80 7 -44 4 24 z -4 94 192 hits 312 cover 156 hash 5e9bbd6f0ab70254
+rays silhouette light_ref d f:bf0f694d f:be0f069d 1 lattice -80 7 -44 4 24 z 0 hits 131 cover 131 hash 247b63851a6aa515
+rays silhouette light_s25 d f:bf42aefc f:beb59099 1 lattice -80 7 -44 4 24 z 0 hits 190 cover 190 hash bd09430331ea3efa
+rays silhouette light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -80 7 -44 4 24 z 0 hits 88 cover 88 hash 32a14784804c7a93
+rays silhouette light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -80 7 -44 4 24 z 0 hits 205 cover 205 hash 69e835d25cce6ba4
+shape cylinder_h0 figure 2
+rays cylinder_h0 cam d 0 1 1 lattice -110 10 -104 6 24 z 0 hits 203 cover 203 hash 7fd0cceec8fe1700
+rays cylinder_h0 plan d 0 0 1 lattice -110 10 -104 6 24 z 0 hits 129 cover 129 hash d5f62f12e9dfdbfb
+rays cylinder_h0 horiz d 1 0 0 lattice -110 10 -104 6 24 z 8 54 100 hits 256 cover 187 hash 23be61f246b6e353
+rays cylinder_h0 down d f:3e800000 f:bf000000 -1 lattice -110 10 -104 6 24 z 112 hits 238 cover 238 hash 150c0dfb9e560e22
+rays cylinder_h0 par_y d 0 1 0 lattice -110 10 -104 6 24 z 8 54 100 hits 360 cover 233 hash f9f64978ac5cbbd9
+rays cylinder_h0 light_ref d f:bf0f694d f:be0f069d 1 lattice -110 10 -104 6 24 z 0 hits 188 cover 188 hash 04e34d52f6847b60
+rays cylinder_h0 light_s25 d f:bf42aefc f:beb59099 1 lattice -110 10 -104 6 24 z 0 hits 217 cover 217 hash b428cf921a7d2a05
+rays cylinder_h0 light_s05 d f:bf55fdfa f:bd95c66a 1 lattice -110 10 -104 6 24 z 0 hits 187 cover 187 hash ae112feebf31a186
+rays cylinder_h0 light_m30 d f:bf3a07ce f:bed6cf3c 1 lattice -110 10 -104 6 24 z 0 hits 227 cover 227 hash eafc3836e2050166

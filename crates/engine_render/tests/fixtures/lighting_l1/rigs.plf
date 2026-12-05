@@ -1,0 +1,29 @@
+# plf 1 -- lighting CPU-mirror fixture (rigs); numeric only, generic names, synthetic art
+# reference: lighting_ref.py sha256 48b3bdceeaf0f9e4a14e5762518cb7a0d3ed0db7e233b132a047ad65e818cbc5
+# reference: lighting_proxies.py sha256 7b56af0b3fd54ce5c4eb87f6d8c8495fd0f58cb501621304c56745e2ef98f5d7
+# proxies: proxies_reference.json r2 sha256 504294fb126295cf3e8ab587dee81598312d039a568da65e01b16140dd572c69
+# calibration sha256 efa796108a8dc393b946086bb8f0cd147d454029015ff72eb29a8c21c33dd760
+# exporter sha256 667b43a1b262353ad571442695865103d425f4859390d7372ed773122440a37c
+# numpy 2.5.3 python 3.12.10 pillow 12.3.0
+# rig_ref = reference hour (shadow 14 deg below horizontal, sun 60 deg); rig_s25 25/50; rig_s05 5/50; rig_m30 30/50 (moon). Values are f32 bits; d and L are inputs (never recomputed in decisions).
+rig rig_ref reference 1 lamp 0 exposure 1
+sky rig_ref f:3ed32860 f:3ef07bd1 f:3fc0fe14 bounce f:3e7d639f f:3e904a4e f:3f679750
+dir rig_ref d f:3f0f694d f:3e0f069d l f:bef8654e f:bdf7ba5f f:3f5db3d8 ci f:3ef3ec68 f:3eef0b85 f:3ee549be color 1 f:3f7ae148 f:3f70a3d7 intensity f:3ef3ec68 angles d:402c000000000000 d:404e000000000000
+k rig_ref 1 1 1
+table rig_ref i d:3ff0000000000000 sky f:3f5d9cae f:3f7c63d0 f:404a8c26 bounce f:3f04f798 f:3f176f1a f:3ff30e99
+rig rig_s25 reference 0 lamp f:3e800000 exposure f:3f352006
+sky rig_s25 f:3e973b88 f:3e925aa5 f:3eaf9ffa bounce f:3e432387 f:3e2f9ffa f:3e432387
+dir rig_s25 d f:3f42aefc f:3eb59099 l f:bf1522e1 f:be8b1634 f:3f441b7d ci f:3eaabf16 f:3e8898df f:3e75dff7 color 1 f:3f4ccccd f:3f3851ec intensity f:3eaabf16 angles d:4039000000000000 d:4049000000000000
+k rig_s25 f:3f352006 f:3f170e3f f:3e98abfe
+table rig_s25 i d:3fe6666666666666 sky f:3f1eb852 f:3f19999a f:3f3851ec bounce f:3ecccccd f:3eb851ec f:3ecccccd
+rig rig_s05 reference 0 lamp f:3f333333 exposure f:3f401a35
+sky rig_s05 f:3e86286d f:3e5b87f7 f:3e973b88 bounce f:3e2abf16 f:3e0898de f:3e125aa5
+dir rig_s05 d f:3f55fdfa f:3d95c66a l f:bf23ed6e f:bd6577fd f:3f441b7d ci f:3ecf55bf f:3e9547fb f:3e3a99f8 color 1 f:3f3851ec f:3ee66666 intensity f:3ecf55bf angles d:4014000000000000 d:4049000000000000
+k rig_s05 f:3f401a35 f:3f0a4b47 f:3e7a1662
+table rig_s05 i d:3feb333333333333 sky f:3f0ccccd f:3ee66666 f:3f1eb852 bounce f:3eb33333 f:3e8f5c29 f:3e99999a
+rig rig_m30 reference 0 lamp 1 exposure f:3e2d3170
+sky rig_m30 f:3d8898de f:3da5de32 f:3e125aa5 bounce f:3cc32387 f:3cc32387 f:3d432387
+dir rig_m30 d f:3f3a07ce f:3ed6cf3c l f:bf0e81f3 f:bea48dbb f:3f441b7d ci f:3d86286d f:3d9e8cdd f:3df3ec68 color f:3f0ccccd f:3f266666 1 intensity f:3df3ec68 angles d:403e000000000000 d:4049000000000000
+k rig_m30 f:3e184f4b f:3e2d3170 f:3e093480
+table rig_m30 i d:3fd0000000000000 sky f:3e0f5c29 f:3e2e147b f:3e99999a bounce f:3d4ccccd f:3d4ccccd f:3dcccccd
+calib r f:3eed9168 f:3f00624e f:3f456042 sun 1 f:3f7ae148 f:3f70a3d7 bounce_over_sky f:3f19999a sky_raw_json 0.865672 0.985898 3.164804 bounce_raw_json 0.519403 0.591539 1.898883 norm_json 2.099019 norm_f32 f:40065654

@@ -21,7 +21,8 @@ pub enum PhaseResolution {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RenderPhase {
-    /// Phase 2 3D meshes sharing the scene's camera and `Depth24Plus` buffer (reserved).
+    /// Light-space prepasses (lighting v1 occlusion maps, planned; ADR-0007 §8). Meshes are drawn
+    /// inside `World2d` after the ground batches (ADR-0007, amending ADR-0002 §4). Reserved.
     Opaque3d,
     /// Sprites and tiles into the `SceneTarget`; casters' shadows are resolved between receiver and caster batches.
     World2d,

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (T-137 P0; engine program decisions PD1 (3D path) Option A, PD3 and D8).
   - Amends ADR-0002 §4: the 2.5D mesh path's camera is `SceneView::view_proj_oblique`; a perspective camera stays possible later.
-  - ADR-0007 is reserved for lighting v1.
+  - Lighting v1 is [ADR-0007](0007-lighting-v1.md), which builds on §1-§5.
 - **Date:** 2026-12-04
 
 ## Context

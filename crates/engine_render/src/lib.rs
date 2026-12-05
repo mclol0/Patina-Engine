@@ -5,10 +5,14 @@
 //!
 //! 1. **Extract**:
 //!    - [`extract_look`] copies [`LookSettings`] (if present) and visible [`PointLight2d`]s first.
+//!    - [`extract_lighting`] then copies the light rig ([`DirectionalLight`]s, [`SkyLight`],
+//!      [`LightReference`], and in the `Lit` tier point and spot lights) while
+//!      [`LookSettings::lighting`] resolves to a tier other than `Off`.
 //!    - [`extract_sprites`] copies visible [`Sprite`] entities (plus [`ShadowCaster`] indices when
 //!      shadows are active; sprites with [`SpriteSway`] are sheared by whole texels while
-//!      [`LookSettings::wind`] is active) and the active [`Camera2d`] into the `RenderWorld` as
-//!      [`ExtractedSprites`] and [`ExtractedView`].
+//!      [`LookSettings::wind`] is active; [`ExtractedLitSprites`] for sprites with lighting
+//!      components while lighting is not `Off`) and the active [`Camera2d`] into the
+//!      `RenderWorld` as [`ExtractedSprites`] and [`ExtractedView`].
 //! 2. **Render** ([`render_system`]): the [`Renderer`] walks [`RenderPhase::ORDERED`]:
 //!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
 //!      ([`SpriteInstance`]) grouped by texture, and draws them into the low-resolution
@@ -53,6 +57,12 @@
 //! via [`LookSettings`] and [`ActiveLook`] (ADR-0006). With no [`LookSettings`] resource or
 //! [`LookQuality::Off`], zero extra GPU allocations or render passes occur.
 //!
+//! # Lighting v1
+//!
+//! The [`lighting`] module (ADR-0007) holds the light model's settings
+//! ([`LookSettings::lighting`], disabled by default), components, extract and CPU mirror. In this
+//! release they are plumbing only: no pass reads them, so no setting changes a pixel.
+//!
 //! # WebGL2 safety
 //!
 //! All pipelines use uniform buffers and per-instance vertex buffers only (no storage buffers,
@@ -68,6 +78,7 @@ mod fog;
 mod gpu;
 mod grade;
 mod instance;
+pub mod lighting;
 mod lights;
 mod look;
 mod look_passes;
@@ -106,6 +117,15 @@ pub use grade::{
     grade_lut_lookup, grade_lut_node, grade_lut_size, meadow_day_rgb,
 };
 pub use instance::{SpriteInstance, pack_sprite_instance, pack_sprite_instance_for_zoom};
+pub use lighting::{
+    AoSettings, DEFAULT_PROXY_ALPHA_CUTOFF, DirectionalLight, EmissiveRect, ExitGroup,
+    ExtractedDirectionalLight, ExtractedLighting, ExtractedLitPointLight, ExtractedLitSprite,
+    ExtractedLitSprites, ExtractedSpotLight, GableAxis, LightAnchor, LightGlow, LightGroup,
+    LightHeight, LightProxy, LightReference, LightingFrameStats, LightingSettings, LightingTier,
+    LitMode, LitSurface, MAX_PROXY_PARTS, PartShape, ProxyError, ProxyPart, ReceiverMask, SkyLight,
+    SpotLight, SpriteEmissive, extract_lighting, from_shadow_screen_angle, light_direction,
+    shadow_ground_point, shadow_offset_per_height,
+};
 pub use lights::{LightInstance, light_band};
 pub use look::{
     ActiveLook, BloomSettings, ExtractedLight, ExtractedLights, ExtractedLook,
@@ -151,7 +171,8 @@ use engine_core::{App, Plugin};
 pub const DEFAULT_INTERNAL_SIZE: glam::UVec2 = glam::UVec2::new(640, 360);
 
 /// Registers the renderer: [`RenderSettings`] and [`RenderFrameStats`] in `RenderResources`,
-/// the [`extract_sprites`] extract system and the [`render_system`] render system.
+/// the extract systems [`extract_look`], [`extract_lighting`] and [`extract_sprites`] (in that
+/// order; a game registering them by hand keeps it) and the [`render_system`] render system.
 ///
 /// GPU initialisation starts on the first frame after `engine_platform` has inserted its
 /// `WindowResource` (synchronously on native, asynchronously on the web).
@@ -169,6 +190,7 @@ impl Plugin for RenderPlugin {
         app.insert_render_resource(self.settings.clone());
         app.insert_render_resource(RenderFrameStats::default());
         app.add_extract_system(extract_look);
+        app.add_extract_system(extract_lighting);
         app.add_extract_system(extract_sprites);
         app.add_render_system(render_system);
     }

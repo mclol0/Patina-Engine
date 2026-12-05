@@ -11,6 +11,7 @@ use glam::{Vec2, Vec4};
 
 use crate::components::{PointLight2d, ShadowCaster};
 use crate::extract::interpolated_world_matrix;
+use crate::lighting::{LightingFrameStats, LightingSettings, LightingTier};
 
 /// Quality tier. Minimum tiers: shadows, grade, sway, palette cycles `Low`; lights, fog,
 /// vignette `Medium`; bloom `High`.
@@ -37,6 +38,9 @@ pub struct LookSettings {
     pub bloom: BloomSettings,
     pub fog: FogSettings,
     pub vignette: VignetteSettings,
+    /// Lighting v1 (ADR-0007). Disabled by default; in this release it is resolved and extracted
+    /// but changes no pixel.
+    pub lighting: LightingSettings,
     /// Routes the frame through the PostTarget with every effect off (identity tests).
     #[doc(hidden)]
     pub debug_force_post_target: bool,
@@ -269,6 +273,14 @@ pub struct ActiveLook {
     pub fog: bool,
     pub vignette: bool,
     pub force_post_target: bool,
+    /// Lighting tier (ADR-0007 §7): `Off` unless `LookSettings::lighting.enabled`; `Low` gives
+    /// `ProxyMask`, `Medium` and `High` give `Lit`; capped by `gl_quality_cap` (GL and browser
+    /// backends) and `LightingSettings::mode_cap`. No pass reads it yet.
+    pub lighting: LightingTier,
+    /// The shadow mask draws flipped sprite silhouettes (ADR-0006 §3). Equal to `shadows` in
+    /// every tier for now; once proxies fill the mask (ADR-0007 milestone L3) it becomes `false`
+    /// under `ProxyMask` and `Lit`, while `Off` keeps `silhouettes == shadows`.
+    pub silhouettes: bool,
 }
 impl ActiveLook {
     /// `backend: None` (extract-time callers) skips the GL/browser cap. CPU effects (sway,
@@ -283,7 +295,7 @@ impl ActiveLook {
             _ => s.quality,
         };
         let still = look.reduced_motion;
-        Self {
+        let mut active = Self {
             shadows: s.shadows.enabled && gpu >= LookQuality::Low && s.shadows.opacity > 0.0,
             grade: s.grade.enabled
                 && gpu >= LookQuality::Low
@@ -299,7 +311,11 @@ impl ActiveLook {
                 && s.vignette.edge_opacity > 0.0
                 && s.vignette.width > 0.0,
             force_post_target: s.debug_force_post_target,
-        }
+            lighting: s.lighting.tier(gpu),
+            silhouettes: false,
+        };
+        active.silhouettes = active.shadows;
+        active
     }
     pub fn needs_post_target(&self) -> bool {
         self.lights || self.bloom || self.fog || self.vignette || self.force_post_target
@@ -323,6 +339,8 @@ pub struct LookFrameStats {
     pub bloom_levels: u32,
     /// Render passes recorded on top of today's frame (mask, grade, lights, bloom, resolve).
     pub extra_passes: u32,
+    /// Lighting data extracted this frame; all zero while `active.lighting` is `Off`.
+    pub lighting: LightingFrameStats,
 }
 
 /// Extract system (register BEFORE `extract_sprites`): writes `ExtractedLook` and `ExtractedLights`.
@@ -458,6 +476,8 @@ mod tests {
                 fog: false,
                 vignette: false,
                 force_post_target: false,
+                lighting: LightingTier::Off,
+                silhouettes: true,
             }
         );
         assert!(!low.needs_post_target());
@@ -476,6 +496,8 @@ mod tests {
                 fog: true,
                 vignette: true,
                 force_post_target: false,
+                lighting: LightingTier::Off,
+                silhouettes: true,
             }
         );
         assert!(med.needs_post_target());
@@ -568,5 +590,269 @@ mod tests {
         let active = ActiveLook::resolve(&look, Some(wgpu::Backend::Gl));
         assert!(active.force_post_target);
         assert!(active.needs_post_target());
+    }
+
+    const QUALITIES: [LookQuality; 4] = [
+        LookQuality::Off,
+        LookQuality::Low,
+        LookQuality::Medium,
+        LookQuality::High,
+    ];
+    const BACKENDS: [Option<wgpu::Backend>; 4] = [
+        None,
+        Some(wgpu::Backend::Vulkan),
+        Some(wgpu::Backend::Gl),
+        Some(wgpu::Backend::BrowserWebGpu),
+    ];
+    const TIERS: [LightingTier; 3] = [
+        LightingTier::Off,
+        LightingTier::ProxyMask,
+        LightingTier::Lit,
+    ];
+
+    fn expected_tier(s: &LookSettings, backend: Option<wgpu::Backend>) -> LightingTier {
+        let gpu = match backend {
+            Some(wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu) => {
+                s.quality.min(s.gl_quality_cap)
+            }
+            _ => s.quality,
+        };
+        let by_quality = match (s.lighting.enabled, gpu) {
+            (false, _) | (true, LookQuality::Off) => LightingTier::Off,
+            (true, LookQuality::Low) => LightingTier::ProxyMask,
+            (true, LookQuality::Medium | LookQuality::High) => LightingTier::Lit,
+        };
+        by_quality.min(s.lighting.mode_cap)
+    }
+
+    /// Every lighting setting x quality x GL cap x backend x mode cap gives the table's tier.
+    #[test]
+    fn lighting_tier_follows_quality_gl_cap_and_mode_cap() {
+        let mut server = AssetServer::new("assets");
+        let mut look = ExtractedLook {
+            settings: all_enabled_settings(&mut server),
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        };
+        for quality in QUALITIES {
+            for cap in QUALITIES {
+                for backend in BACKENDS {
+                    for enabled in [false, true] {
+                        for mode_cap in TIERS {
+                            let s = &mut look.settings;
+                            s.quality = quality;
+                            s.gl_quality_cap = cap;
+                            s.lighting.enabled = enabled;
+                            s.lighting.mode_cap = mode_cap;
+                            let got = ActiveLook::resolve(&look, backend).lighting;
+                            assert_eq!(
+                                got,
+                                expected_tier(&look.settings, backend),
+                                "{quality:?} cap {cap:?} {backend:?} enabled {enabled} \
+                                 mode_cap {mode_cap:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Spot checks of the table.
+        let s = &mut look.settings;
+        s.lighting.enabled = true;
+        s.lighting.mode_cap = LightingTier::Lit;
+        s.quality = LookQuality::High;
+        s.gl_quality_cap = LookQuality::Low;
+        assert_eq!(
+            ActiveLook::resolve(&look, Some(wgpu::Backend::Gl)).lighting,
+            LightingTier::ProxyMask
+        );
+        assert_eq!(
+            ActiveLook::resolve(&look, Some(wgpu::Backend::Vulkan)).lighting,
+            LightingTier::Lit
+        );
+        assert_eq!(ActiveLook::resolve(&look, None).lighting, LightingTier::Lit);
+        look.settings.gl_quality_cap = LookQuality::Off;
+        assert_eq!(
+            ActiveLook::resolve(&look, Some(wgpu::Backend::BrowserWebGpu)).lighting,
+            LightingTier::Off
+        );
+        look.settings.lighting.mode_cap = LightingTier::ProxyMask;
+        assert_eq!(
+            ActiveLook::resolve(&look, None).lighting,
+            LightingTier::ProxyMask
+        );
+        look.settings.lighting.mode_cap = LightingTier::Off;
+        assert_eq!(ActiveLook::resolve(&look, None).lighting, LightingTier::Off);
+    }
+
+    #[test]
+    fn lighting_disabled_or_quality_off_resolves_off() {
+        let mut server = AssetServer::new("assets");
+        let mut look = ExtractedLook {
+            settings: all_enabled_settings(&mut server),
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        };
+        assert!(!look.settings.lighting.enabled);
+        for backend in BACKENDS {
+            assert_eq!(
+                ActiveLook::resolve(&look, backend).lighting,
+                LightingTier::Off
+            );
+        }
+        look.settings.lighting.enabled = true;
+        look.settings.quality = LookQuality::Off;
+        assert_eq!(ActiveLook::resolve(&look, None), ActiveLook::default());
+        let default_look = ExtractedLook {
+            settings: LookSettings::default(),
+            globals: FrameGlobals::default(),
+            reduced_motion: false,
+        };
+        let a = ActiveLook::resolve(&default_look, None);
+        assert_eq!(a.lighting, LightingTier::Off);
+        assert!(!a.silhouettes);
+        assert_eq!(ActiveLook::default().lighting, LightingTier::Off);
+        assert!(!ActiveLook::default().silhouettes);
+    }
+
+    /// The nine ADR-0006 gates as `ActiveLook::resolve` computed them before lighting existed
+    /// (frozen copy; it must never be edited to follow `resolve`).
+    #[derive(Debug, PartialEq)]
+    struct LegacyGates([bool; 9]);
+
+    fn legacy_resolve(look: &ExtractedLook, backend: Option<wgpu::Backend>) -> LegacyGates {
+        let s = &look.settings;
+        let cpu = s.quality;
+        let gpu = match backend {
+            Some(wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu) => {
+                s.quality.min(s.gl_quality_cap)
+            }
+            _ => s.quality,
+        };
+        let still = look.reduced_motion;
+        LegacyGates([
+            s.shadows.enabled && gpu >= LookQuality::Low && s.shadows.opacity > 0.0,
+            s.grade.enabled
+                && gpu >= LookQuality::Low
+                && s.grade.lut.is_some()
+                && s.grade.strength > 0.0,
+            s.wind.enabled && cpu >= LookQuality::Low && !still,
+            cpu >= LookQuality::Low && !still,
+            s.lights.enabled && gpu >= LookQuality::Medium && s.lights.intensity > 0.0,
+            s.bloom.enabled && gpu >= LookQuality::High && s.bloom.intensity > 0.0,
+            s.fog.enabled && gpu >= LookQuality::Medium && s.fog.opacity > 0.0,
+            s.vignette.enabled
+                && gpu >= LookQuality::Medium
+                && s.vignette.edge_opacity > 0.0
+                && s.vignette.width > 0.0,
+            s.debug_force_post_target,
+        ])
+    }
+
+    fn legacy_fields(a: &ActiveLook) -> LegacyGates {
+        LegacyGates([
+            a.shadows,
+            a.grade,
+            a.sway,
+            a.palette_cycle,
+            a.lights,
+            a.bloom,
+            a.fog,
+            a.vignette,
+            a.force_post_target,
+        ])
+    }
+
+    type Switch = fn(&mut LookSettings, bool, &Handle<ImageAsset>);
+
+    /// Every input of the legacy gates, each settable to "on" or "off".
+    const SWITCHES: [Switch; 16] = [
+        |s, on, _| s.shadows.enabled = on,
+        |s, on, _| s.shadows.opacity = if on { 0.35 } else { 0.0 },
+        |s, on, _| s.grade.enabled = on,
+        |s, on, lut| s.grade.lut = on.then(|| lut.clone()),
+        |s, on, _| s.grade.strength = if on { 1.0 } else { 0.0 },
+        |s, on, _| s.wind.enabled = on,
+        |s, on, _| s.lights.enabled = on,
+        |s, on, _| s.lights.intensity = if on { 1.0 } else { 0.0 },
+        |s, on, _| s.bloom.enabled = on,
+        |s, on, _| s.bloom.intensity = if on { 0.35 } else { 0.0 },
+        |s, on, _| s.fog.enabled = on,
+        |s, on, _| s.fog.opacity = if on { 0.2 } else { 0.0 },
+        |s, on, _| s.vignette.enabled = on,
+        |s, on, _| s.vignette.edge_opacity = if on { 0.165 } else { 0.0 },
+        |s, on, _| s.vignette.width = if on { 40.0 } else { 0.0 },
+        |s, on, _| s.debug_force_post_target = on,
+    ];
+
+    /// Proof that lighting changes none of the existing gates: every legacy gate depends only on
+    /// its own effect's switches plus quality, GL cap, backend and reduced motion, so each switch
+    /// is flipped alone from an all-on and an all-off baseline, crossed with the full lighting x
+    /// quality x GL cap x backend x reduced-motion product.
+    #[test]
+    fn legacy_gates_are_unchanged_by_lighting() {
+        let mut server = AssetServer::new("assets");
+        let lut = server.insert(ImageAsset::solid(4, 2, [0, 0, 0, 255]));
+        let mut configs = Vec::new();
+        for baseline in [true, false] {
+            let mut base = LookSettings::default();
+            for switch in SWITCHES {
+                switch(&mut base, baseline, &lut);
+            }
+            configs.push(base.clone());
+            for switch in SWITCHES {
+                let mut flipped = base.clone();
+                switch(&mut flipped, !baseline, &lut);
+                configs.push(flipped);
+            }
+        }
+        assert_eq!(configs.len(), 34);
+
+        let mut checked = 0u32;
+        for config in &configs {
+            for quality in QUALITIES {
+                for cap in QUALITIES {
+                    for reduced_motion in [false, true] {
+                        let mut look = ExtractedLook {
+                            settings: config.clone(),
+                            globals: FrameGlobals::default(),
+                            reduced_motion,
+                        };
+                        look.settings.quality = quality;
+                        look.settings.gl_quality_cap = cap;
+                        for backend in BACKENDS {
+                            let legacy = legacy_resolve(&look, backend);
+                            let legacy_post = legacy.0[4..].iter().any(|&b| b);
+                            for enabled in [false, true] {
+                                for mode_cap in TIERS {
+                                    look.settings.lighting.enabled = enabled;
+                                    look.settings.lighting.mode_cap = mode_cap;
+                                    let got = ActiveLook::resolve(&look, backend);
+                                    assert_eq!(legacy_fields(&got), legacy, "{look:?} {backend:?}");
+                                    assert_eq!(got.needs_post_target(), legacy_post);
+                                    assert_eq!(got.silhouettes, got.shadows);
+                                    assert_eq!(
+                                        got.lighting,
+                                        expected_tier(&look.settings, backend)
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 34 * 4 * 4 * 2 * 4 * 2 * 3);
+    }
+
+    #[test]
+    fn look_frame_stats_lighting_defaults_to_zero() {
+        assert_eq!(
+            LookFrameStats::default().lighting,
+            LightingFrameStats::default()
+        );
+        assert_eq!(LookFrameStats::default().active.lighting, LightingTier::Off);
     }
 }

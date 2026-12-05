@@ -8,6 +8,7 @@ use crate::composite::OutputPlan;
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::grade::GradePass;
+use crate::lighting::{LightingFrameStats, LightingTier};
 use crate::look::{
     ActiveLook, ExtractedLight, ExtractedLook, ExtractedShadowCaster, LookFrameStats,
 };
@@ -29,6 +30,8 @@ pub(crate) struct LookFrame<'a> {
     pub lights: &'a [ExtractedLight],
     pub sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
+    /// Lighting counters of the extracted data (CPU only; no pass reads lighting yet).
+    pub lighting: LightingFrameStats,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +57,9 @@ impl LookPasses {
             active: f.active,
             ..LookFrameStats::default()
         };
+        if f.active.lighting != LightingTier::Off {
+            self.stats.lighting = f.lighting;
+        }
         match f.look {
             Some(look) if f.active.shadows && !f.casters.is_empty() => {
                 let pass = self

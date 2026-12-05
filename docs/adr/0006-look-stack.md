@@ -1,6 +1,7 @@
 # ADR-0006: Overworld Look Stack — Cast Shadows, 3D-LUT Grade, Sway, and Fused Native Post
 
 - **Status:** Accepted. Amends ADR-0002 §2 (where the sRGB step happens) and §4 (`LightingAndGrade` and the post stack now record work).
+  - Amended by [ADR-0007](0007-lighting-v1.md) (§3: silhouettes become optional (`ActiveLook::silhouettes`); `ProxyMask` fills the mask from proxies and contacts, `Lit` uses a contacts-only mask feeding AO; §8: in `Lit`, `PostLights` draws only `LightGlow` halos and surface light comes from `World2d`; each part takes effect with the pass that consumes it, ADR-0007 §7)
 - **Date:** 2026-12-03
 
 ## Context
