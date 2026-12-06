@@ -697,6 +697,9 @@ impl UiTree {
                 self.activate(pressed);
             }
             self.drag = None;
+        } else if !pointer.down {
+            self.pressed = None;
+            self.drag = None;
         }
         if scroll != IVec2::ZERO
             && let Some(view) = self.scroll_at(pointer.position)
@@ -825,6 +828,11 @@ impl UiTree {
     /// Quads of the last update, in painter's order (UI pixels).
     pub fn draw_list(&self) -> &[UiQuad] {
         &self.draw_list
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_pointer(&self) -> Option<PointerInput> {
+        self.pointer
     }
 
     // ----------------------------------------------------------------- ordering

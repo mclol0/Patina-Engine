@@ -581,3 +581,1015 @@ fn status_badge_and_events_survive_node_removal() {
     assert!(tree.get(badge.root).is_none());
     assert!(tree.contains(fresh));
 }
+
+mod focus_loss {
+    use super::*;
+    use engine_core::web_time::Duration;
+    use engine_core::{App, AppConfig, EventReader, Resources, Stage};
+    use engine_input::{
+        ActionMap, ActiveInputDevice, GamepadButtonKind, InputBinding, InputPlugin, InputState,
+        KeyCode, MouseButton,
+    };
+    use engine_platform::{
+        PlatformPlugin, RawInputEvent, ScreenOrientationState, TouchPhaseKind, WindowLifecycleEvent,
+    };
+    use glam::Vec2;
+
+    const FOCUS_LOST: WindowLifecycleEvent = WindowLifecycleEvent::FocusChanged(false);
+    const FOCUS_GAINED: WindowLifecycleEvent = WindowLifecycleEvent::FocusChanged(true);
+    const HIDDEN: WindowLifecycleEvent = WindowLifecycleEvent::VisibilityChanged(false);
+    const SHOWN: WindowLifecycleEvent = WindowLifecycleEvent::VisibilityChanged(true);
+
+    fn key(key: KeyCode, pressed: bool) -> RawInputEvent {
+        RawInputEvent::Key {
+            key,
+            pressed,
+            repeat: false,
+        }
+    }
+
+    fn key_repeat(key: KeyCode) -> RawInputEvent {
+        RawInputEvent::Key {
+            key,
+            pressed: true,
+            repeat: true,
+        }
+    }
+
+    fn cursor_move(x: f32, y: f32) -> RawInputEvent {
+        RawInputEvent::CursorMoved {
+            position: Vec2::new(x, y),
+        }
+    }
+
+    fn mouse_left(pressed: bool) -> RawInputEvent {
+        RawInputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+        }
+    }
+
+    fn touch(id: u64, phase: TouchPhaseKind, x: f32, y: f32) -> RawInputEvent {
+        RawInputEvent::Touch {
+            id,
+            phase,
+            position: Vec2::new(x, y),
+        }
+    }
+
+    fn non_loss_lifecycle_events() -> Vec<WindowLifecycleEvent> {
+        vec![
+            WindowLifecycleEvent::Created {
+                physical_size: UVec2::new(640, 360),
+                scale_factor: 1.0,
+            },
+            FOCUS_GAINED,
+            SHOWN,
+            WindowLifecycleEvent::Resized {
+                physical_size: UVec2::new(640, 360),
+                scale_factor: 1.0,
+            },
+            WindowLifecycleEvent::ScaleFactorChanged {
+                scale_factor: 1.0,
+                physical_size: UVec2::new(640, 360),
+            },
+            WindowLifecycleEvent::OrientationChanged(ScreenOrientationState::Landscape),
+            WindowLifecycleEvent::CloseRequested,
+        ]
+    }
+
+    struct UiHarness {
+        app: App,
+        events: EventReader<UiEvent>,
+    }
+
+    impl UiHarness {
+        fn new(with_platform: bool) -> Self {
+            let mut app = App::new(AppConfig {
+                worker_threads: Some(1),
+                ..AppConfig::default()
+            });
+            if with_platform {
+                app.add_plugin(PlatformPlugin::default());
+            } else {
+                app.add_event::<RawInputEvent>();
+            }
+            app.add_plugin(InputPlugin);
+
+            let mut assets = AssetServer::new("");
+            let mut theme = UiTheme::from_json(THEME).unwrap();
+            theme.set_image("skin", assets.insert(ImageAsset::solid(6, 6, [255; 4])));
+            let metrics = BmFont::fixed_grid(&FixedGridFont {
+                page: "grid.png".into(),
+                cell_size: UVec2::new(4, 6),
+                columns: 16,
+                spacing: 1,
+                ..FixedGridFont::default()
+            })
+            .unwrap();
+            let font_page = assets.insert(ImageAsset::solid(64, 36, [255; 4]));
+            let mut fonts = Fonts::new();
+            fonts.insert("grid", Font::new(metrics, vec![font_page]));
+            theme.prepare(&mut assets, Some(&mut fonts));
+
+            app.insert_resource(assets);
+            app.insert_resource(fonts);
+            app.insert_resource(theme);
+            app.add_plugin(UiPlugin);
+
+            Self {
+                app,
+                events: EventReader::default(),
+            }
+        }
+
+        fn tree(&self) -> &UiTree {
+            self.app.resources.get::<UiTree>().unwrap()
+        }
+
+        fn tree_mut(&mut self) -> &mut UiTree {
+            self.app.resources.get_mut::<UiTree>().unwrap()
+        }
+
+        fn frame(
+            &mut self,
+            raw: &[RawInputEvent],
+            lifecycle: &[WindowLifecycleEvent],
+        ) -> Vec<UiEvent> {
+            self.frame_dt(raw, lifecycle, Duration::from_millis(16))
+        }
+
+        fn frame_dt(
+            &mut self,
+            raw: &[RawInputEvent],
+            lifecycle: &[WindowLifecycleEvent],
+            dt: Duration,
+        ) -> Vec<UiEvent> {
+            for ev in lifecycle {
+                self.app.resources.send_event(ev.clone());
+            }
+            for ev in raw {
+                self.app.resources.send_event(ev.clone());
+            }
+            self.app.tick_frame_with_dt(dt);
+            self.drain_ui_events()
+        }
+
+        fn drain_ui_events(&mut self) -> Vec<UiEvent> {
+            let bus = self.app.resources.events::<UiEvent>().unwrap();
+            self.events.read(bus).cloned().collect()
+        }
+
+        fn glyph_y(&self, min_x: i32, max_x: i32) -> i32 {
+            let font_page = self
+                .app
+                .resources
+                .get::<Fonts>()
+                .unwrap()
+                .get("grid")
+                .unwrap()
+                .pages[0]
+                .clone();
+            self.tree()
+                .draw_list()
+                .iter()
+                .find(|q| q.image == font_page && q.position.x >= min_x && q.position.x <= max_x)
+                .expect("button label glyph drawn")
+                .position
+                .y
+        }
+    }
+
+    #[test]
+    fn mouse_press_cancelled_on_focus_or_visibility_loss_without_activating() {
+        for (loss, regain) in [(FOCUS_LOST, FOCUS_GAINED), (HIDDEN, SHOWN)] {
+            let mut h = UiHarness::new(true);
+            let btn = h
+                .tree_mut()
+                .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+            h.tree_mut()
+                .add(Some(btn), Node::label("a", "").anchor(Anchor::Center));
+
+            // Settle initial layout and record resting glyph Y.
+            let _ = h.frame(&[], &[]);
+            let resting_y = h.glyph_y(20, 60);
+
+            // Press mouse left over the button -> down + pressed visual offset (+1 px), no click yet.
+            let evs = h.frame(&[cursor_move(30.0, 30.0), mouse_left(true)], &[]);
+            assert!(
+                !evs.iter().any(|e| matches!(e, UiEvent::Activated(_))),
+                "{loss:?}: {evs:?}"
+            );
+            let p = h.tree().last_pointer().unwrap();
+            assert!(
+                p.down && p.just_pressed && !p.just_released,
+                "{loss:?}: {p:?}"
+            );
+            assert_eq!(h.glyph_y(20, 60), resting_y + 1, "{loss:?}");
+
+            // Lose focus/visibility -> down cleared, unpressed visuals restored, zero click.
+            let evs = h.frame(&[], std::slice::from_ref(&loss));
+            assert!(
+                !evs.iter().any(|e| matches!(e, UiEvent::Activated(_))),
+                "{loss:?}: {evs:?}"
+            );
+            let p = h.tree().last_pointer().unwrap();
+            assert!(
+                !p.down && !p.just_pressed && !p.just_released,
+                "{loss:?}: {p:?}"
+            );
+            assert_eq!(h.glyph_y(20, 60), resting_y, "{loss:?}");
+
+            // Late physical mouse-up (before or after regain) produces no just_released and no click.
+            for lifecycle in [&[][..], std::slice::from_ref(&regain)] {
+                let evs = h.frame(&[mouse_left(false)], lifecycle);
+                assert!(
+                    !evs.iter().any(|e| matches!(e, UiEvent::Activated(_))),
+                    "{loss:?}: {evs:?}"
+                );
+                let p = h.tree().last_pointer().unwrap();
+                assert!(!p.down && !p.just_released, "{loss:?}: {p:?}");
+            }
+
+            // Fresh press + release after regain activates normally.
+            let evs = h.frame(&[mouse_left(true)], &[]);
+            assert!(!evs.contains(&UiEvent::Activated(btn)));
+            assert_eq!(h.glyph_y(20, 60), resting_y + 1);
+            let evs = h.frame(&[mouse_left(false)], &[]);
+            assert_eq!(evs, vec![UiEvent::Activated(btn)], "{loss:?}");
+
+            // Mouse-down before any CursorMoved, then loss, then CursorMoved -> not stuck down.
+            let mut h2 = UiHarness::new(true);
+            let _ = h2.frame(&[mouse_left(true)], &[]);
+            assert_eq!(h2.tree().last_pointer(), None);
+            let _ = h2.frame(&[], std::slice::from_ref(&loss));
+            let _ = h2.frame(&[cursor_move(10.0, 10.0)], &[]);
+            assert!(!h2.tree().last_pointer().unwrap().down, "{loss:?}");
+        }
+    }
+
+    #[test]
+    fn touch_press_and_scroll_drag_cancelled_on_loss_without_activating() {
+        for (loss, regain) in [(FOCUS_LOST, FOCUS_GAINED), (HIDDEN, SHOWN)] {
+            let mut h = UiHarness::new(true);
+            let list = h.tree_mut().add_root(
+                Node::scroll(Arrange::Column { gap: 2 })
+                    .size_px(60, 30)
+                    .offset(20, 20),
+            );
+            let items: Vec<UiId> = (0..6)
+                .map(|_| {
+                    let b = h
+                        .tree_mut()
+                        .add(Some(list), Node::button("btn").size(Dim::Fill, Dim::Px(12)));
+                    h.tree_mut()
+                        .add(Some(b), Node::label("a", "").anchor(Anchor::Center));
+                    b
+                })
+                .collect();
+            let _ = h.frame(&[], &[]);
+            let resting_y = h.glyph_y(20, 80);
+
+            // Start touch on first button inside scroll container -> pressed + drag armed.
+            let evs = h.frame(&[touch(7, TouchPhaseKind::Started, 40.0, 26.0)], &[]);
+            assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+            let p = h.tree().last_pointer().unwrap();
+            assert!(p.down && p.just_pressed && p.kind == PointerKind::Touch);
+            assert_eq!(h.glyph_y(20, 80), resting_y + 1, "{loss:?}");
+
+            // Lose focus/visibility -> touch cancelled, unpressed visuals, drag cleared, zero click.
+            let evs = h.frame(&[], std::slice::from_ref(&loss));
+            assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+            let p = h.tree().last_pointer().unwrap();
+            assert!(!p.down && !p.just_released);
+            assert_eq!(h.glyph_y(20, 80), resting_y, "{loss:?}");
+
+            // Late Touch(Ended) produces zero click.
+            let evs = h.frame(
+                &[touch(7, TouchPhaseKind::Ended, 40.0, 26.0)],
+                std::slice::from_ref(&regain),
+            );
+            assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+            assert!(!h.tree().last_pointer().unwrap().just_released);
+
+            // Pressing mouse in empty space and moving must NOT inherit a stale TouchDrag scroll!
+            let _ = h.frame(&[cursor_move(200.0, 200.0), mouse_left(true)], &[]);
+            let _ = h.frame(&[cursor_move(200.0, 150.0)], &[]);
+            match h.tree().get(list).unwrap().widget {
+                Widget::Scroll { offset, .. } => assert_eq!(offset, IVec2::ZERO, "{loss:?}"),
+                _ => unreachable!(),
+            }
+            let _ = h.frame(&[mouse_left(false)], &[]);
+            let _ = items;
+        }
+
+        // Direct tree check: a cancelled pointer frame (!down && !just_released) clears pressed
+        // so a subsequent synthetic release over the same button cannot activate it.
+        let fx = Fixture::new();
+        let mut tree = UiTree::new();
+        let btn = tree.add_root(Node::button("btn").size_px(40, 20).offset(10, 10));
+        let _ = fx.step(&mut tree, UiInput::default());
+        let over = IVec2::new(20, 20);
+        assert!(
+            fx.step(
+                &mut tree,
+                pointer(over, PointerKind::Mouse, true, true, false)
+            )
+            .is_empty()
+        );
+        assert!(
+            fx.step(
+                &mut tree,
+                pointer(over, PointerKind::Mouse, false, false, false)
+            )
+            .is_empty()
+        );
+        assert!(
+            fx.step(
+                &mut tree,
+                pointer(over, PointerKind::Mouse, false, false, true)
+            )
+            .is_empty()
+        );
+        let _ = btn;
+    }
+
+    #[test]
+    fn forgotten_touch_moves_do_not_press_while_fresh_started_reusing_id_activates() {
+        for loss in [FOCUS_LOST, HIDDEN] {
+            let mut h = UiHarness::new(true);
+            let btn = h
+                .tree_mut()
+                .add_root(Node::button("btn").size_px(50, 24).offset(40, 40));
+            h.tree_mut()
+                .add(Some(btn), Node::label("a", "").anchor(Anchor::Center));
+            let _ = h.frame(&[], &[]);
+            let resting_y = h.glyph_y(40, 90);
+
+            // Contact 42 starts away from the button, then focus/visibility is lost.
+            let _ = h.frame(&[touch(42, TouchPhaseKind::Started, 10.0, 10.0)], &[]);
+            assert!(h.tree().last_pointer().unwrap().down);
+            let _ = h.frame(&[], std::slice::from_ref(&loss));
+            assert!(!h.tree().last_pointer().unwrap().down);
+
+            // Forgotten contact 42 moves onto the button (before and after regain) -> stays up!
+            for lifecycle in [&[][..], &[FOCUS_GAINED][..], &[][..]] {
+                let evs = h.frame(&[touch(42, TouchPhaseKind::Moved, 55.0, 50.0)], lifecycle);
+                assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+                let p = h.tree().last_pointer().unwrap();
+                assert!(
+                    !p.down && !p.just_pressed && !p.just_released,
+                    "{loss:?}: {p:?}"
+                );
+                assert_eq!(h.glyph_y(40, 90), resting_y, "{loss:?}");
+            }
+
+            // Ending forgotten contact 42 over the button does not activate it.
+            let evs = h.frame(&[touch(42, TouchPhaseKind::Ended, 55.0, 50.0)], &[]);
+            assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+
+            // A fresh Touch(Started) reusing id 42 presses and activates normally.
+            let evs = h.frame(&[touch(42, TouchPhaseKind::Started, 55.0, 50.0)], &[]);
+            assert!(!evs.contains(&UiEvent::Activated(btn)));
+            assert!(h.tree().last_pointer().unwrap().down);
+            assert_eq!(h.glyph_y(40, 90), resting_y + 1, "{loss:?}");
+            let evs = h.frame(&[touch(42, TouchPhaseKind::Ended, 55.0, 50.0)], &[]);
+            assert_eq!(evs, vec![UiEvent::Activated(btn)], "{loss:?}");
+        }
+    }
+
+    #[test]
+    fn held_navigation_stops_repeating_on_loss_for_keyboard_gamepad_and_post_preupdate() {
+        for loss in [FOCUS_LOST, HIDDEN] {
+            // (a) Keyboard held across loss (including OS key auto-repeats after regain).
+            let mut h = UiHarness::new(true);
+            h.app.resources.insert(UiSettings {
+                repeat_delay: 0.16,
+                repeat_interval: 0.08,
+                ..UiSettings::default()
+            });
+            let col = h.tree_mut().add_root(
+                Node::container()
+                    .size_px(80, 200)
+                    .arrange(Arrange::Column { gap: 2 }),
+            );
+            let items: Vec<UiId> = (0..6)
+                .map(|_| {
+                    h.tree_mut()
+                        .add(Some(col), Node::button("btn").size_px(60, 16))
+                })
+                .collect();
+            let _ = h.frame(&[], &[]);
+            assert_eq!(h.tree().focused(), Some(items[0]));
+
+            // Initial press moves 0 -> 1; holding 200 ms repeats 1 -> 2.
+            let _ = h.frame_dt(
+                &[key(KeyCode::ArrowDown, true)],
+                &[],
+                Duration::from_millis(50),
+            );
+            assert_eq!(h.tree().focused(), Some(items[1]));
+            for _ in 0..4 {
+                let _ = h.frame_dt(&[], &[], Duration::from_millis(50));
+            }
+            assert_eq!(h.tree().focused(), Some(items[2]));
+
+            // Loss stops repeat immediately; OS key_repeat events after regain do not resume it.
+            let _ = h.frame_dt(&[], std::slice::from_ref(&loss), Duration::from_millis(50));
+            assert_eq!(h.tree().focused(), Some(items[2]), "{loss:?}");
+            let _ = h.frame_dt(
+                &[key_repeat(KeyCode::ArrowDown)],
+                &[FOCUS_GAINED],
+                Duration::from_millis(50),
+            );
+            for _ in 0..10 {
+                let _ = h.frame_dt(
+                    &[key_repeat(KeyCode::ArrowDown)],
+                    &[],
+                    Duration::from_millis(50),
+                );
+            }
+            assert_eq!(h.tree().focused(), Some(items[2]), "{loss:?}");
+
+            // Fresh non-repeat press moves 2 -> 3.
+            let _ = h.frame_dt(
+                &[key(KeyCode::ArrowDown, true)],
+                &[],
+                Duration::from_millis(50),
+            );
+            assert_eq!(h.tree().focused(), Some(items[3]), "{loss:?}");
+
+            // (b) Gamepad DPadDown stays pressed in InputState across loss -> repeat still stops!
+            let mut hg = UiHarness::new(true);
+            hg.app.resources.insert(UiSettings {
+                repeat_delay: 0.16,
+                repeat_interval: 0.08,
+                ..UiSettings::default()
+            });
+            hg.app
+                .resources
+                .get_mut::<ActionMap>()
+                .unwrap()
+                .bind_all("down", [InputBinding::Gamepad(GamepadButtonKind::DPadDown)]);
+            let col = hg.tree_mut().add_root(
+                Node::container()
+                    .size_px(80, 200)
+                    .arrange(Arrange::Column { gap: 2 }),
+            );
+            let g_items: Vec<UiId> = (0..6)
+                .map(|_| {
+                    hg.tree_mut()
+                        .add(Some(col), Node::button("btn").size_px(60, 16))
+                })
+                .collect();
+            let _ = hg.frame(&[], &[]);
+            assert_eq!(hg.tree().focused(), Some(g_items[0]));
+
+            // Press DPadDown via InputState after PreUpdate? Better: bind & set in a PreUpdate hook
+            // or directly after begin_frame via a PreUpdate system before UiPlugin!
+            // InputPlugin runs in PreUpdate; adding a PreUpdate system after InputPlugin sets the
+            // gamepad button exactly as poll_native_gamepads does!
+            let dpad_state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1));
+            let dpad_clone = std::sync::Arc::clone(&dpad_state);
+            hg.app.add_system(Stage::PreUpdate, move |_w, res| {
+                let mode = dpad_clone.load(std::sync::atomic::Ordering::SeqCst);
+                if mode == 1 {
+                    res.get_mut::<InputState>().unwrap().set_binding_state(
+                        InputBinding::Gamepad(GamepadButtonKind::DPadDown),
+                        true,
+                        ActiveInputDevice::Gamepad,
+                    );
+                } else if mode == 2 {
+                    res.get_mut::<InputState>().unwrap().set_binding_state(
+                        InputBinding::Gamepad(GamepadButtonKind::DPadDown),
+                        false,
+                        ActiveInputDevice::Gamepad,
+                    );
+                }
+            });
+
+            // Frame 1: initial gamepad press moves 0 -> 1; 4 * 50ms = 200ms repeats 1 -> 2.
+            let _ = hg.frame_dt(&[], &[], Duration::from_millis(50));
+            assert_eq!(hg.tree().focused(), Some(g_items[1]), "{loss:?}");
+            for _ in 0..4 {
+                let _ = hg.frame_dt(&[], &[], Duration::from_millis(50));
+            }
+            assert_eq!(hg.tree().focused(), Some(g_items[2]), "{loss:?}");
+
+            // Send loss while DPadDown remains continuously held (mode == 1) -> stops repeating!
+            let _ = hg.frame_dt(&[], std::slice::from_ref(&loss), Duration::from_millis(80));
+            assert_eq!(hg.tree().focused(), Some(g_items[2]), "{loss:?}");
+            for _ in 0..10 {
+                let _ = hg.frame_dt(&[], &[], Duration::from_millis(80));
+                assert_eq!(hg.tree().focused(), Some(g_items[2]), "{loss:?}");
+            }
+
+            // Release DPadDown for one frame, then press freshly -> moves 2 -> 3!
+            dpad_state.store(2, std::sync::atomic::Ordering::SeqCst);
+            let _ = hg.frame_dt(&[], &[], Duration::from_millis(50));
+            dpad_state.store(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = hg.frame_dt(&[], &[], Duration::from_millis(50));
+            assert_eq!(hg.tree().focused(), Some(g_items[3]), "{loss:?}");
+
+            // (c) Lifecycle loss emitted AFTER PreUpdate (in an Update system registered before UiPlugin)
+            // on the exact frame held_time crosses repeat_delay!
+            let mut hp = App::new(AppConfig {
+                worker_threads: Some(1),
+                ..AppConfig::default()
+            });
+            hp.add_plugin(PlatformPlugin::default());
+            hp.add_plugin(InputPlugin);
+            hp.insert_resource(UiSettings {
+                repeat_delay: 0.16,
+                repeat_interval: 0.08,
+                ..UiSettings::default()
+            });
+            let fire_late_loss = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fire_clone = std::sync::Arc::clone(&fire_late_loss);
+            let loss_copy = loss.clone();
+            hp.add_system(Stage::Update, move |_w, res| {
+                if fire_clone.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    res.send_event(loss_copy.clone());
+                }
+            });
+            hp.add_plugin(UiPlugin);
+            let col = hp.resources.get_mut::<UiTree>().unwrap().add_root(
+                Node::container()
+                    .size_px(80, 200)
+                    .arrange(Arrange::Column { gap: 2 }),
+            );
+            let p_items: Vec<UiId> = (0..5)
+                .map(|_| {
+                    hp.resources
+                        .get_mut::<UiTree>()
+                        .unwrap()
+                        .add(Some(col), Node::button("btn").size_px(60, 16))
+                })
+                .collect();
+            hp.tick_frame_with_dt(Duration::from_millis(16));
+            hp.resources.send_event(key(KeyCode::ArrowDown, true));
+            hp.tick_frame_with_dt(Duration::from_millis(50));
+            assert_eq!(
+                hp.resources.get::<UiTree>().unwrap().focused(),
+                Some(p_items[1])
+            );
+            hp.tick_frame_with_dt(Duration::from_millis(100));
+            // Next 80ms would cross 0.16s repeat_delay, while InputState still has ArrowDown pressed
+            // because fire_late_loss sends the loss in Update (after InputPlugin's PreUpdate)!
+            fire_late_loss.store(true, std::sync::atomic::Ordering::SeqCst);
+            hp.tick_frame_with_dt(Duration::from_millis(80));
+            assert_eq!(
+                hp.resources.get::<UiTree>().unwrap().focused(),
+                Some(p_items[1]),
+                "post-PreUpdate {loss:?} must suppress repeat in that Update and clear held"
+            );
+            for _ in 0..6 {
+                hp.tick_frame_with_dt(Duration::from_millis(80));
+                assert_eq!(
+                    hp.resources.get::<UiTree>().unwrap().focused(),
+                    Some(p_items[1])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_frame_press_and_loss_ends_released_even_with_same_frame_regain() {
+        let sequences: &[&[WindowLifecycleEvent]] = &[
+            &[FOCUS_LOST],
+            &[HIDDEN],
+            &[FOCUS_LOST, FOCUS_GAINED],
+            &[FOCUS_GAINED, FOCUS_LOST],
+            &[HIDDEN, SHOWN],
+            &[SHOWN, HIDDEN],
+        ];
+
+        for seq in sequences {
+            // 1. Mouse press (and press+release pair) in the loss frame -> down=false, zero click.
+            for raw in [
+                vec![cursor_move(30.0, 30.0), mouse_left(true)],
+                vec![cursor_move(30.0, 30.0), mouse_left(true), mouse_left(false)],
+            ] {
+                let mut h = UiHarness::new(true);
+                let btn = h
+                    .tree_mut()
+                    .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+                h.tree_mut()
+                    .add(Some(btn), Node::label("a", "").anchor(Anchor::Center));
+                let _ = h.frame(&[], &[]);
+                let resting_y = h.glyph_y(20, 60);
+
+                let evs = h.frame(&raw, seq);
+                assert!(
+                    !evs.iter().any(|e| matches!(e, UiEvent::Activated(_))),
+                    "{seq:?} {raw:?}: {evs:?}"
+                );
+                let p = h.tree().last_pointer().unwrap();
+                assert!(!p.down && !p.just_released, "{seq:?}: {p:?}");
+                assert_eq!(h.glyph_y(20, 60), resting_y, "{seq:?}");
+
+                let evs = h.frame(&[mouse_left(false)], &[]);
+                assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+            }
+
+            // 2. Touch Started (and Started+Ended pair) in the loss frame -> down=false, zero click.
+            for raw in [
+                vec![touch(9, TouchPhaseKind::Started, 30.0, 30.0)],
+                vec![
+                    touch(9, TouchPhaseKind::Started, 30.0, 30.0),
+                    touch(9, TouchPhaseKind::Ended, 30.0, 30.0),
+                ],
+            ] {
+                let mut h = UiHarness::new(true);
+                let btn = h
+                    .tree_mut()
+                    .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+                h.tree_mut()
+                    .add(Some(btn), Node::label("a", "").anchor(Anchor::Center));
+                let _ = h.frame(&[], &[]);
+                let resting_y = h.glyph_y(20, 60);
+
+                let evs = h.frame(&raw, seq);
+                assert!(
+                    !evs.iter().any(|e| matches!(e, UiEvent::Activated(_))),
+                    "{seq:?} {raw:?}: {evs:?}"
+                );
+                let p = h.tree().last_pointer().unwrap();
+                assert!(!p.down && !p.just_released, "{seq:?}: {p:?}");
+                assert_eq!(h.glyph_y(20, 60), resting_y, "{seq:?}");
+
+                let evs = h.frame(&[touch(9, TouchPhaseKind::Ended, 30.0, 30.0)], &[]);
+                assert!(!evs.iter().any(|e| matches!(e, UiEvent::Activated(_))));
+            }
+
+            // 3. Same-frame Gamepad nav just_pressed + loss -> initial edge is not left held!
+            let mut hg = UiHarness::new(true);
+            hg.app.resources.insert(UiSettings {
+                repeat_delay: 0.12,
+                repeat_interval: 0.06,
+                ..UiSettings::default()
+            });
+            hg.app
+                .resources
+                .get_mut::<ActionMap>()
+                .unwrap()
+                .bind_all("down", [InputBinding::Gamepad(GamepadButtonKind::DPadDown)]);
+            let col = hg.tree_mut().add_root(
+                Node::container()
+                    .size_px(80, 200)
+                    .arrange(Arrange::Column { gap: 2 }),
+            );
+            let items: Vec<UiId> = (0..5)
+                .map(|_| {
+                    hg.tree_mut()
+                        .add(Some(col), Node::button("btn").size_px(60, 16))
+                })
+                .collect();
+            let _ = hg.frame(&[], &[]);
+            hg.app.add_system(Stage::PreUpdate, move |_w, res| {
+                res.get_mut::<InputState>().unwrap().set_binding_state(
+                    InputBinding::Gamepad(GamepadButtonKind::DPadDown),
+                    true,
+                    ActiveInputDevice::Gamepad,
+                );
+            });
+            // Loss arrives in the exact same frame as DPadDown's initial press.
+            let _ = hg.frame_dt(&[], seq, Duration::from_millis(50));
+            let after_first = hg.tree().focused();
+            for _ in 0..10 {
+                let _ = hg.frame_dt(&[], &[], Duration::from_millis(60));
+                assert_eq!(
+                    hg.tree().focused(),
+                    after_first,
+                    "{seq:?}: same-frame nav press + loss must not stay held"
+                );
+            }
+            let _ = items;
+        }
+    }
+
+    /// Exact baseline `UiInputTracker` logic prior to focus-loss handling, used to prove
+    /// step-for-step no-loss equivalence across thousands of randomized frames.
+    #[derive(Default)]
+    struct BaselineTracker {
+        raw: EventReader<RawInputEvent>,
+        held: Option<NavDirection>,
+        held_time: f32,
+        next_repeat: f32,
+        cursor: Option<Vec2>,
+        mouse_down: bool,
+        touch: Option<u64>,
+        kind: PointerKind,
+        wheel: f32,
+    }
+
+    impl BaselineTracker {
+        fn build(
+            &mut self,
+            res: &Resources,
+            actions: &UiActions,
+            settings: &UiSettings,
+            scale: u32,
+            dt: f32,
+        ) -> UiInput {
+            let mut input = UiInput::default();
+            if let (Some(state), Some(map)) = (res.get::<InputState>(), res.get::<ActionMap>()) {
+                let dirs = [
+                    (NavDirection::Up, actions.up.as_str()),
+                    (NavDirection::Down, actions.down.as_str()),
+                    (NavDirection::Left, actions.left.as_str()),
+                    (NavDirection::Right, actions.right.as_str()),
+                ];
+                if let Some((dir, _)) = dirs.iter().find(|(_, a)| state.action_just_pressed(map, a))
+                {
+                    input.nav = Some(*dir);
+                    self.held = Some(*dir);
+                    self.held_time = 0.0;
+                    self.next_repeat = settings.repeat_delay.max(0.05);
+                } else if let Some(held) = self.held {
+                    let action = dirs.iter().find(|(d, _)| *d == held).map_or("", |(_, a)| a);
+                    if state.action_pressed(map, action) {
+                        self.held_time += dt;
+                        if self.held_time >= self.next_repeat {
+                            input.nav = Some(held);
+                            self.next_repeat += settings.repeat_interval.max(0.02);
+                        }
+                    } else {
+                        self.held = None;
+                    }
+                }
+                input.confirm = state.action_just_pressed(map, &actions.confirm);
+                input.cancel = state.action_just_pressed(map, &actions.cancel);
+            }
+            let mut pointer = PointerInput::default();
+            if let Some(events) = res.events::<RawInputEvent>() {
+                for event in self.raw.read(events) {
+                    match event {
+                        RawInputEvent::CursorMoved { position } => {
+                            if self.touch.is_none() {
+                                self.kind = PointerKind::Mouse;
+                            }
+                            self.cursor = Some(*position);
+                            pointer.moved = true;
+                        }
+                        RawInputEvent::MouseButton { button, pressed } => {
+                            if *button == MouseButton::Left {
+                                self.kind = PointerKind::Mouse;
+                                self.mouse_down = *pressed;
+                                if *pressed {
+                                    pointer.just_pressed = true;
+                                } else {
+                                    pointer.just_released = true;
+                                }
+                            }
+                        }
+                        RawInputEvent::MouseWheel { delta } => {
+                            self.wheel -= delta.y;
+                        }
+                        RawInputEvent::Touch {
+                            id,
+                            phase,
+                            position,
+                        } => {
+                            self.kind = PointerKind::Touch;
+                            match phase {
+                                TouchPhaseKind::Started if self.touch.is_none() => {
+                                    self.touch = Some(*id);
+                                    self.cursor = Some(*position);
+                                    pointer.just_pressed = true;
+                                    pointer.moved = true;
+                                }
+                                TouchPhaseKind::Moved if self.touch == Some(*id) => {
+                                    self.cursor = Some(*position);
+                                    pointer.moved = true;
+                                }
+                                TouchPhaseKind::Ended | TouchPhaseKind::Cancelled
+                                    if self.touch == Some(*id) =>
+                                {
+                                    self.cursor = Some(*position);
+                                    self.touch = None;
+                                    pointer.just_released = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        RawInputEvent::Key { .. } => {}
+                    }
+                }
+            }
+            let steps = self.wheel.trunc();
+            self.wheel -= steps;
+            input.scroll = IVec2::new(0, steps as i32);
+            if let Some(cursor) = self.cursor {
+                let scale = scale.max(1) as f32;
+                pointer.position = (cursor / scale).floor().as_ivec2();
+                pointer.kind = self.kind;
+                pointer.down = self.mouse_down || self.touch.is_some();
+                input.pointer = Some(pointer);
+            }
+            input
+        }
+    }
+
+    fn setup_identical_scene(tree: &mut UiTree) {
+        let root = tree.add_root(
+            Node::panel("box")
+                .size_px(240, 160)
+                .offset(20, 20)
+                .arrange(Arrange::Row { gap: 8 }),
+        );
+        let list = tree.add(
+            Some(root),
+            Node::scroll(Arrange::Column { gap: 2 }).size_px(90, 120),
+        );
+        for _ in 0..8 {
+            let b = tree.add(Some(list), Node::button("btn").size(Dim::Fill, Dim::Px(18)));
+            tree.add(Some(b), Node::label("item", "").anchor(Anchor::Center));
+        }
+        let side = tree.add(
+            Some(root),
+            Node::container()
+                .size_px(100, 120)
+                .arrange(Arrange::Column { gap: 4 }),
+        );
+        for _ in 0..4 {
+            let b = tree.add(Some(side), Node::button("btn").size_px(80, 22));
+            tree.add(Some(b), Node::label("act", "").anchor(Anchor::Center));
+        }
+    }
+
+    #[test]
+    fn apps_without_lifecycle_bus_and_seeded_no_loss_streams_match_baseline_identically() {
+        let mut with_bus = UiHarness::new(true);
+        let mut without_bus = UiHarness::new(false);
+        assert!(
+            without_bus
+                .app
+                .resources
+                .events::<WindowLifecycleEvent>()
+                .is_none()
+        );
+        setup_identical_scene(with_bus.tree_mut());
+        setup_identical_scene(without_bus.tree_mut());
+
+        let mut base_tracker = BaselineTracker::default();
+        let fx = Fixture::new();
+        let mut base_tree = UiTree::new();
+        setup_identical_scene(&mut base_tree);
+
+        let non_loss = non_loss_lifecycle_events();
+        let nav_keys = [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::Enter,
+            KeyCode::Escape,
+        ];
+        let mut held_keys = [false; 6];
+        let mut mouse_down = false;
+        let mut active_touch: Option<u64> = None;
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as u32
+        };
+
+        for step in 0..3_000usize {
+            let mut raw = Vec::new();
+            let count = (next_u32() % 4) as usize;
+            for _ in 0..count {
+                match next_u32() % 6 {
+                    0 => {
+                        let x = (next_u32() % 300) as f32;
+                        let y = (next_u32() % 220) as f32;
+                        raw.push(cursor_move(x, y));
+                    }
+                    1 => {
+                        mouse_down = !mouse_down;
+                        raw.push(mouse_left(mouse_down));
+                    }
+                    2 => {
+                        let dy = (next_u32() % 5) as f32 - 2.0;
+                        raw.push(RawInputEvent::MouseWheel {
+                            delta: Vec2::new(0.0, dy),
+                        });
+                    }
+                    3 => match active_touch {
+                        None => {
+                            let id = u64::from(next_u32() % 4 + 1);
+                            let x = (next_u32() % 280) as f32;
+                            let y = (next_u32() % 200) as f32;
+                            active_touch = Some(id);
+                            raw.push(touch(id, TouchPhaseKind::Started, x, y));
+                        }
+                        Some(id) if next_u32() % 2 == 0 => {
+                            let x = (next_u32() % 280) as f32;
+                            let y = (next_u32() % 200) as f32;
+                            raw.push(touch(id, TouchPhaseKind::Moved, x, y));
+                        }
+                        Some(id) => {
+                            let x = (next_u32() % 280) as f32;
+                            let y = (next_u32() % 200) as f32;
+                            let phase = if next_u32() % 4 == 0 {
+                                TouchPhaseKind::Cancelled
+                            } else {
+                                TouchPhaseKind::Ended
+                            };
+                            active_touch = None;
+                            raw.push(touch(id, phase, x, y));
+                        }
+                    },
+                    4 => {
+                        let idx = (next_u32() as usize) % nav_keys.len();
+                        held_keys[idx] = !held_keys[idx];
+                        raw.push(key(nav_keys[idx], held_keys[idx]));
+                    }
+                    _ => {
+                        let idx = (next_u32() as usize) % 4;
+                        if held_keys[idx] {
+                            raw.push(key_repeat(nav_keys[idx]));
+                        }
+                    }
+                }
+            }
+
+            let lifecycle: &[WindowLifecycleEvent] = if step % 5 == 0 {
+                std::slice::from_ref(&non_loss[step % non_loss.len()])
+            } else {
+                &[]
+            };
+            let dt_ms = 16;
+            let dt = Duration::from_millis(dt_ms);
+
+            let ev_with = with_bus.frame_dt(&raw, lifecycle, dt);
+            let ev_without = without_bus.frame_dt(&raw, &[], dt);
+
+            let actual_dt = without_bus
+                .app
+                .resources
+                .get::<engine_core::Time>()
+                .map_or(0.0, engine_core::Time::delta_secs);
+            let base_in = base_tracker.build(
+                &without_bus.app.resources,
+                &UiActions::default(),
+                &UiSettings::default(),
+                1,
+                actual_dt,
+            );
+            base_tree.update(actual_dt, &base_in, &fx.ctx());
+            let ev_base = base_tree.drain_events();
+
+            assert_eq!(ev_with, ev_without, "step {step}");
+            assert_eq!(ev_with, ev_base, "step {step}");
+            assert_eq!(
+                with_bus.tree().focused(),
+                without_bus.tree().focused(),
+                "step {step}"
+            );
+            assert_eq!(
+                with_bus.tree().focused(),
+                base_tree.focused(),
+                "step {step}"
+            );
+            assert_eq!(
+                with_bus.tree().last_pointer(),
+                without_bus.tree().last_pointer(),
+                "step {step}"
+            );
+            assert_eq!(
+                with_bus.tree().last_pointer(),
+                base_in.pointer,
+                "step {step}"
+            );
+            assert_eq!(
+                with_bus.tree().draw_list().len(),
+                without_bus.tree().draw_list().len(),
+                "step {step}"
+            );
+            assert_eq!(
+                with_bus.tree().draw_list().len(),
+                base_tree.draw_list().len(),
+                "step {step}"
+            );
+            for ((qa, qb), qc) in with_bus
+                .tree()
+                .draw_list()
+                .iter()
+                .zip(without_bus.tree().draw_list().iter())
+                .zip(base_tree.draw_list().iter())
+            {
+                assert_eq!(qa.position, qb.position, "step {step}");
+                assert_eq!(qa.position, qc.position, "step {step}");
+                assert_eq!(qa.size, qb.size, "step {step}");
+                assert_eq!(qa.size, qc.size, "step {step}");
+                assert_eq!(qa.source, qb.source, "step {step}");
+                assert_eq!(qa.source, qc.source, "step {step}");
+                assert_eq!(qa.tint, qb.tint, "step {step}");
+                assert_eq!(qa.tint, qc.tint, "step {step}");
+            }
+        }
+    }
+}

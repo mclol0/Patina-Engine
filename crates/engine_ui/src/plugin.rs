@@ -4,7 +4,7 @@
 use engine_assets::AssetServer;
 use engine_core::{App, EventReader, Plugin, Resources, Stage, Time, ViewportConfig, World};
 use engine_input::{ActionMap, InputState};
-use engine_platform::{RawInputEvent, TouchPhaseKind, WindowResource};
+use engine_platform::{RawInputEvent, TouchPhaseKind, WindowLifecycleEvent, WindowResource};
 use engine_render::{ExtractedUi, UiTarget, ViewportLayout};
 use engine_text::Fonts;
 use glam::{IVec2, UVec2, Vec2};
@@ -62,9 +62,18 @@ pub fn canvas_for_window(
 }
 
 /// Turns actions and raw pointer events into [`UiInput`], with held-direction auto-repeat.
+///
+/// When `Events<WindowLifecycleEvent>` is present in [`Resources`], `build` also reads it: in a
+/// frame carrying [`WindowLifecycleEvent::FocusChanged`]`(false)` or
+/// [`WindowLifecycleEvent::VisibilityChanged`]`(false)`, after applying that frame's
+/// [`RawInputEvent`]s, any held left mouse button or active touch contact is cancelled without
+/// `just_released` (so neither the loss nor a late physical release activates a widget, and a
+/// forgotten contact's subsequent `Moved` events stay ignored until a fresh `Started` contact
+/// arrives), and held navigation auto-repeat stops until a fresh press.
 #[derive(Debug, Default)]
 pub struct UiInputTracker {
     raw: EventReader<RawInputEvent>,
+    lifecycle: EventReader<WindowLifecycleEvent>,
     held: Option<NavDirection>,
     held_time: f32,
     next_repeat: f32,
@@ -85,6 +94,17 @@ impl UiInputTracker {
         scale: u32,
         dt: f32,
     ) -> UiInput {
+        let mut focus_lost = false;
+        if let Some(events) = res.events::<WindowLifecycleEvent>() {
+            for event in self.lifecycle.read(events) {
+                focus_lost |= matches!(
+                    event,
+                    WindowLifecycleEvent::FocusChanged(false)
+                        | WindowLifecycleEvent::VisibilityChanged(false)
+                );
+            }
+        }
+
         let mut input = UiInput::default();
         if let (Some(state), Some(map)) = (res.get::<InputState>(), res.get::<ActionMap>()) {
             let dirs = [
@@ -98,7 +118,7 @@ impl UiInputTracker {
                 self.held = Some(*dir);
                 self.held_time = 0.0;
                 self.next_repeat = settings.repeat_delay.max(0.05);
-            } else if let Some(held) = self.held {
+            } else if !focus_lost && let Some(held) = self.held {
                 let action = dirs.iter().find(|(d, _)| *d == held).map_or("", |(_, a)| a);
                 if state.action_pressed(map, action) {
                     self.held_time += dt;
@@ -112,6 +132,11 @@ impl UiInputTracker {
             }
             input.confirm = state.action_just_pressed(map, &actions.confirm);
             input.cancel = state.action_just_pressed(map, &actions.cancel);
+        }
+        if focus_lost {
+            self.held = None;
+            self.held_time = 0.0;
+            self.next_repeat = 0.0;
         }
 
         let mut pointer = PointerInput::default();
@@ -128,10 +153,11 @@ impl UiInputTracker {
                     RawInputEvent::MouseButton { button, pressed } => {
                         if *button == engine_input::MouseButton::Left {
                             self.kind = PointerKind::Mouse;
-                            self.mouse_down = *pressed;
                             if *pressed {
+                                self.mouse_down = true;
                                 pointer.just_pressed = true;
-                            } else {
+                            } else if self.mouse_down {
+                                self.mouse_down = false;
                                 pointer.just_released = true;
                             }
                         }
@@ -170,6 +196,11 @@ impl UiInputTracker {
                     RawInputEvent::Key { .. } => {}
                 }
             }
+        }
+        if focus_lost {
+            self.mouse_down = false;
+            self.touch = None;
+            pointer.just_released = false;
         }
         let steps = self.wheel.trunc();
         self.wheel -= steps;
@@ -257,6 +288,10 @@ pub fn extract_ui(_world: &World, res: &Resources, render_world: &mut Resources)
 /// Insert your own `UiTheme` (and register fonts) before or after adding the plugin; the
 /// theme's images are prepared on the first frame an `AssetServer` exists. Read
 /// `Events<UiEvent>` in `Update` systems registered after this plugin, or in `PostUpdate`.
+///
+/// When `PlatformPlugin` (or another owner) has registered `Events<WindowLifecycleEvent>`,
+/// [`UiInputTracker`] reads it each frame to cancel active pointer/touch presses and stop held
+/// navigation auto-repeat on focus or visibility loss.
 #[derive(Debug, Default)]
 pub struct UiPlugin;
 
