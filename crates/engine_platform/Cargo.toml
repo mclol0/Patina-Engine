@@ -11,8 +11,9 @@ workspace = true
 
 [features]
 default = []
-# Queries `org.freedesktop.portal.Desktop` (`org.freedesktop.portal.Settings.ReadOne`) over
-# D-Bus on Linux with a bounded timeout before falling back to GTK `settings.ini`.
+# Queries `org.freedesktop.portal.Desktop` (`org.freedesktop.portal.Settings.ReadOne`, with
+# `Read` fallback for v1 portals) over D-Bus on Linux with bounded timeouts alongside GTK
+# `settings.ini`.
 linux-portal = ["dep:zbus", "dep:futures-lite"]
 
 [dependencies]
