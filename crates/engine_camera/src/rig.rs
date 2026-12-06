@@ -243,9 +243,10 @@ impl CameraRig {
 
     /// The current pose (after the last step or immediate command).
     ///
-    /// When [`CameraRigConfig::interpolate`] is `true`, non-cut step-pose shake is room-limited
-    /// over the swept centre span across `alpha ∈ [0, 1]` rather than the step centre alone, so
-    /// step traces can differ from `interpolate: false`.
+    /// When [`CameraRigConfig::interpolate`] is `true`, step-pose shake is room-limited over the
+    /// swept centre span across `alpha ∈ [0, 1]` rather than the step centre alone (except after
+    /// a follow `Cut`, or a centre cut outside target phase), so step traces can differ from
+    /// `interpolate: false`.
     pub fn pose(&self) -> CameraPose {
         self.curr
     }
@@ -356,12 +357,21 @@ impl CameraRig {
             vmax_h: vmax * h,
             ticks_per_s: ((1.0 / h).round() as u64).max(1),
         };
+        let cap = self.config.shake.cap_px;
+        self.last_raw_shake = self.last_raw_shake.clamp(-cap, cap);
+        self.last_bounded_shake = self.last_bounded_shake.clamp(-cap, cap);
+    }
+
+    fn reset_shake_hold(&mut self) {
+        self.last_raw_shake = IVec2::ZERO;
+        self.last_bounded_shake = IVec2::ZERO;
     }
 
     /// Restores what deserialization leaves out: the step coefficients (`#[serde(skip)]`, so
     /// they are invalid only after deserialization) and the reserved buffers. A deserialized
-    /// configuration is sanitized here too, because serde writes it as stored: a hand-edited
-    /// negative shake cap or overrun would otherwise reach `i32::clamp` with `min > max`.
+    /// configuration is sanitized here too (and `R-HOLD`'s `last_*_shake` fields are clamped to
+    /// `[-cap_px, cap_px]` in `refresh_coeffs`), because serde writes fields as stored: a
+    /// hand-edited negative shake cap or out-of-range hold field cannot panic or exceed `cap_px`.
     /// `sanitized()` is the identity on a sanitized configuration, so a rig that was
     /// serialized and read back continues bit for bit.
     fn ensure_runtime(&mut self) {
@@ -524,6 +534,7 @@ impl CameraRig {
         self.lead = LeadState::default();
         self.prev_l = Vec2::ZERO;
         self.cut_this_step = true;
+        self.reset_shake_hold();
         self.settled = true;
     }
 
@@ -548,6 +559,7 @@ impl CameraRig {
                 if self.bounds.rect != rect {
                     self.center_cut = true;
                 }
+                self.reset_shake_hold();
                 self.bounds.rect = rect;
                 self.bounds.blend = None;
             }
@@ -701,8 +713,7 @@ impl CameraRig {
         let tick = input.tick;
         if self.last_tick.is_some_and(|l| tick < l) {
             self.shake.reset_timing();
-            self.last_raw_shake = IVec2::ZERO;
-            self.last_bounded_shake = IVec2::ZERO;
+            self.reset_shake_hold();
             self.lead.reset_timing();
             self.last_motion_tick = None;
         }
@@ -733,8 +744,9 @@ impl CameraRig {
         }
         if prefs.shake == ShakeLevel::Off {
             self.shake.clear();
-            self.last_raw_shake = IVec2::ZERO;
-            self.last_bounded_shake = IVec2::ZERO;
+            // Redundant with S12 / R3-3 (`Off` evaluates `raw = 0`, which bounds `|shown| <= 0`);
+            // kept as an explicit invariant clear alongside `shake.clear()`.
+            self.reset_shake_hold();
         }
         // S3. Zoom.
         let zoom_walking = self.advance_zoom(&view);
@@ -1027,6 +1039,7 @@ impl CameraRig {
                     st.phase = Phase::Holding;
                     st.pos = target;
                     self.center_cut = true;
+                    self.reset_shake_hold();
                     self.sync_shot_zoom(None);
                     return (target, bypass, false);
                 }
@@ -1042,6 +1055,7 @@ impl CameraRig {
                     st.vel = Vec2::ZERO;
                     if matches!(step, MoveStep::Jumped) {
                         self.center_cut = true;
+                        self.reset_shake_hold();
                     }
                     return (target, bypass, false);
                 }
@@ -1071,6 +1085,7 @@ impl CameraRig {
                     }
                     if matches!(step, MoveStep::Jumped) {
                         self.center_cut = true;
+                        self.reset_shake_hold();
                     }
                     self.shots.pop();
                     let out = match self.shots.last_mut() {
@@ -1113,8 +1128,11 @@ impl CameraRig {
         // Showing where a shot's cut lands moves the centre at once: that is a cut, so the
         // interpolation history is reset (as when the next step completes the cut) and no
         // sample pans from the old centre. A centre that does not move keeps the history.
-        if by_cut && pre != self.unquantized {
-            self.center_cut = true;
+        if by_cut {
+            self.reset_shake_hold();
+            if pre != self.unquantized {
+                self.center_cut = true;
+            }
         }
         self.unquantized = pre;
         let tick = self.last_tick.unwrap_or(0);
@@ -1272,9 +1290,13 @@ impl CameraRig {
         let c = if c.is_finite() { c } else { self.curr.center };
         // S12. Shake.
         let sc = self.config.shake;
+        if self.cut_this_step || self.center_cut {
+            self.reset_shake_hold();
+        }
         if prefs.shake == ShakeLevel::Off {
-            self.last_raw_shake = IVec2::ZERO;
-            self.last_bounded_shake = IVec2::ZERO;
+            // Equivalent mutant: `Off` evaluates `raw = 0` below, and `bound_shake` (`|prev_b| <=
+            // |raw|`) / the unbounded arm already write `0` to both `last_*_shake` fields.
+            self.reset_shake_hold();
         }
         let raw = if prefs.shake == ShakeLevel::Off {
             IVec2::ZERO
@@ -1402,10 +1424,13 @@ impl CameraRig {
     /// Quantized centre span `[c_lo, c_hi]` that [`sample`](Self::sample) can visit across
     /// `alpha in [0, 1]` for the step finishing at `c`.
     ///
-    /// Returns `(c, c)` when `interpolate` is off, on a follow `Cut`, or on a `center_cut` outside
-    /// [`target_phase`](Self::target_phase). On `target_phase`, `set_pose` resets `prev` (`prev.center = c`)
-    /// on a `center_cut` without resetting `prev_focus_s` or `prev_l`, so `dead_zone == 0` axes keep
-    /// their focus/lead span while `dead_zone != 0` axes start from `c`.
+    /// Returns `(c, c)` when `interpolate` is off, after a follow `Cut`, or after a centre cut
+    /// outside [`target_phase`](Self::target_phase). Because [`sample`](Self::sample) uses the
+    /// endpoint-exact monotonic `sample_lerp_f32` helper (`[min(p, q), max(p, q)]`), exact
+    /// `[min, max]` endpoint spans cover every `alpha` without epsilon widening. On
+    /// `target_phase`, `set_pose` resets `prev` (`prev.center = c`) on a `center_cut` without
+    /// resetting `prev_focus_s` or `prev_l`, so `dead_zone == 0` axes keep their focus/lead span
+    /// while `dead_zone != 0` axes start from `c`.
     fn shake_center_span(&self, zview: &ViewInfo, c: Vec2, limits: Limits) -> (Vec2, Vec2) {
         if !self.config.interpolate
             || self.cut_this_step
@@ -1424,8 +1449,14 @@ impl CameraRig {
                     && self.prev_focus_s[a].is_finite()
                     && self.prev_l[a].is_finite()
                 {
-                    let (s_lo, s_hi) = lerp_span_1d(self.prev_focus_s[a], self.focus_s[a]);
-                    let (l_lo, l_hi) = lerp_span_1d(self.prev_l[a], self.lead.l[a]);
+                    let (s_lo, s_hi) = (
+                        self.prev_focus_s[a].min(self.focus_s[a]),
+                        self.prev_focus_s[a].max(self.focus_s[a]),
+                    );
+                    let (l_lo, l_hi) = (
+                        self.prev_l[a].min(self.lead.l[a]),
+                        self.prev_l[a].max(self.lead.l[a]),
+                    );
                     let off = grid_round(f.offset[a], n);
                     (
                         packer_snap(s_lo, n) + grid_round(l_lo, n) + off,
@@ -1437,7 +1468,7 @@ impl CameraRig {
                     } else {
                         self.prev.center[a]
                     };
-                    let (p_lo, p_hi) = lerp_span_1d(p0, c[a]);
+                    let (p_lo, p_hi) = (p0.min(c[a]), p0.max(c[a]));
                     (grid_round(p_lo, n), grid_round(p_hi, n))
                 };
                 let c0 = limits.axis(a).clamp_snapped(lo_raw, n).0;
@@ -1457,7 +1488,7 @@ impl CameraRig {
             let mut lo = c;
             let mut hi = c;
             for a in 0..2 {
-                let (p_lo, p_hi) = lerp_span_1d(self.prev.center[a], c[a]);
+                let (p_lo, p_hi) = (self.prev.center[a].min(c[a]), self.prev.center[a].max(c[a]));
                 let c0 = limits.axis(a).quantize(p_lo, g).0;
                 let c1 = limits.axis(a).quantize(p_hi, g).0;
                 if c0.is_finite() {
@@ -1472,30 +1503,17 @@ impl CameraRig {
     }
 }
 
-/// Conservative 1D range `[lo, hi]` for `glam::Vec2::lerp` (`x * (1 - a) + y * a`) over
-/// `a in [0, 1]`, widened by `2 * f32::EPSILON * max(|x|, |y|)` (`2^-22 * M`) before snapping so
-/// non-monotonic 1-ulp rounding on ties stays inside `[lo, hi]` without touching `sample()`.
-fn lerp_span_1d(x: f32, y: f32) -> (f32, f32) {
-    let lo = x.min(y);
-    let hi = x.max(y);
-    let err = 2.0 * f32::EPSILON * x.abs().max(y.abs());
-    if err.is_finite() {
-        ((lo - err).max(-f32::MAX), (hi + err).min(f32::MAX))
-    } else {
-        (lo, hi)
-    }
-}
-
 /// S12 room rule + `R-HOLD` mirror-flicker guard:
 /// - The both-zero `±overrun_px` fallback is decided strictly at the step centre `c`
 ///   (`center_both_zero`).
 /// - Otherwise `overrun_px` is ignored and `(room_lo, room_hi)` is measured from the swept span
-///   `[c_lo, c_hi]`: if both span rooms are `0` while `c` has room, shake on that axis is `0`;
-///   else a shake pushing into a `0`-room wall mirrors inward (`(-v).min(room_hi)` or
+///   `[c_lo, c_hi]`: if both span rooms are `0` while `c` has room, shake on that axis is `0` for
+///   that tick; else a shake pushing into a `0`-room wall mirrors inward (`(-v).min(room_hi)` or
 ///   `-(v.min(room_lo))`), and every other case clamps to `[-room_lo, room_hi]`.
 /// - `R-HOLD`: while the raw held sum `v` on axis `a` equals `last_raw[a]`, reuse `last_bounded[a]`
-///   unless keeping it would now leak outside `[-room_lo, room_hi]` (or `[-overrun, overrun]` when
-///   `center_both_zero`).
+///   when `|last_bounded[a]| <= |v|`, keeping it does not leak outside `[-room_lo, room_hi]` (or
+///   `[-overrun, overrun]` when `center_both_zero`), and it is not a single-tick `0` from a
+///   wall-to-wall swept span (`last_bounded[a] != 0 || v == 0 || center_both_zero`).
 #[allow(clippy::too_many_arguments)]
 fn bound_shake(
     raw: IVec2,
@@ -1535,7 +1553,11 @@ fn bound_shake(
         } else {
             prev_b < -room_lo || prev_b > room_hi
         };
-        let bounded = if v == last_raw[a] && !prev_leaks {
+        let can_reuse = v == last_raw[a]
+            && !prev_leaks
+            && prev_b.unsigned_abs() <= v.unsigned_abs()
+            && (prev_b != 0 || v == 0 || center_both_zero);
+        let bounded = if can_reuse {
             prev_b
         } else if center_both_zero {
             v.clamp(-sc.overrun_px[a], sc.overrun_px[a])

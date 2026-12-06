@@ -33,8 +33,9 @@ pub struct CameraRigConfig {
     pub zoom: ZoomConfig,
     /// Whether [`CameraRig::sample`](crate::CameraRig::sample) interpolates between fixed steps.
     ///
-    /// When `true`, non-cut step-pose shake is room-limited over the swept centre span across
-    /// `alpha ∈ [0, 1]` rather than the step centre alone, so step traces can differ from `false`.
+    /// When `true`, step-pose shake is room-limited over the swept centre span across
+    /// `alpha ∈ [0, 1]` rather than the step centre alone (except after a follow `Cut`, or a
+    /// centre cut outside target phase), so step traces can differ from `false`.
     pub interpolate: bool,
 }
 
@@ -82,8 +83,9 @@ impl CameraRigConfig {
 
     /// Lock for games whose sprites are interpolated: `Exact` extents, rest quantum one scene
     /// texel, `SubPixel` moving quantization, interpolation on (the target-phase snap keeps the
-    /// locked sprite still on screen; non-cut step-pose shake is room-limited over the swept
-    /// centre span across `alpha ∈ [0, 1]`, so traces can differ from `interpolate: false`).
+    /// locked sprite still on screen; step-pose shake is room-limited over the swept centre span
+    /// across `alpha ∈ [0, 1]` except after a follow `Cut`, or a centre cut outside target phase,
+    /// so traces can differ from `interpolate: false`).
     pub fn interpolated_lock() -> Self {
         Self {
             follow: FollowConfig {
@@ -369,8 +371,9 @@ pub struct ShakeConfig {
     pub quantum_px: f32,
     /// Per-axis cap of the summed shake, in quanta.
     pub cap_px: IVec2,
-    /// How far (quanta) a shake may push the view past the bounds clamp limit on an axis with
-    /// zero whole-quantum room on both sides (ignored when at least one side has room).
+    /// How far (quanta) a shake may push the view past the bounds clamp limit on an axis when
+    /// the quantized step centre has zero whole-quantum room on both sides (ignored when at least
+    /// one side has room).
     pub overrun_px: IVec2,
     /// New shake sources allowed per second (1..=8); extra requests merge.
     pub max_starts_per_s: u8,
