@@ -1297,18 +1297,23 @@ impl CameraRig {
     /// Interpolated pose between the last two steps at `alpha` (the extract's
     /// `Time::fixed_alpha()`). Without `interpolate` it is [`pose`](Self::pose).
     ///
-    /// - Lock with no shot: target-phase snap of the lerped focus (`packer_snap` on the scene
-    ///   texel grid), so a locked interpolated sprite keeps its on-screen texel exactly.
+    /// - Lock with no shot: the current centre when neither the focus nor the lead moved (and
+    ///   either there is no dead zone or the centre did not move), else the target-phase snap of
+    ///   the lerped focus (`packer_snap` on the scene texel grid), so a locked interpolated
+    ///   sprite keeps its on-screen texel without 1-texel tie flicker at rest or on a stationary
+    ///   axis.
     /// - Otherwise: the current centre when the centre did not move (so a camera at rest keeps
     ///   its rest snap), else the lerped centre on the moving grid, clamped per axis to the
     ///   current bounds limits exactly as the step's quantization does (no limits under a shot
     ///   with `bypass_bounds`). A frame therefore never shows outside the level, even when the
     ///   previous pose was clamped to other bounds.
     ///
-    /// After a cut (`Cut`, a shot that enters, exits or is revealed by cut, or a bounds cut
-    /// that changed the rect) `previous == current`, so no frame pans across the jump. Shake,
-    /// zoom steps and the shot come from the current pose and are never lerped. Every field
-    /// is finite: a lerp or grid value that overflows falls back to the current pose's value.
+    /// Per-axis interpolation is endpoint-exact and monotonic in `alpha`, so stationary
+    /// half-texel coordinates never dip one ulp below a snap tie. After a cut (`Cut`, a shot
+    /// that enters, exits or is revealed by cut, or a bounds cut that changed the rect)
+    /// `previous == current`, so no frame pans across the jump. Shake, zoom steps and the shot
+    /// come from the current pose and are never lerped. Every field is finite: a lerp or grid
+    /// value that overflows falls back to the current pose's value.
     pub fn sample(&self, alpha: f32) -> CameraPose {
         if !self.config.interpolate {
             return self.curr;
@@ -1319,16 +1324,24 @@ impl CameraRig {
         }
         let zview = self.last_zview;
         let n = zview.texels_per_px() as f32;
-        let l = self.prev_l.lerp(self.lead.l, a);
+        let l = sample_lerp_vec2(self.prev_l, self.lead.l, a);
         let l = if l.is_finite() { l } else { self.lead.l };
         let c = if self.target_phase() {
-            let s = self.prev_focus_s.lerp(self.focus_s, a);
-            let fallback = self.prev.center.lerp(self.curr.center, a);
-            self.target_phase_center(s, l, fallback, n).0
+            if self.prev_focus_s == self.focus_s
+                && self.prev_l == self.lead.l
+                && (self.config.follow.dead_zone == Vec2::ZERO
+                    || self.prev.center == self.curr.center)
+            {
+                self.curr.center
+            } else {
+                let s = sample_lerp_vec2(self.prev_focus_s, self.focus_s, a);
+                let fallback = sample_lerp_vec2(self.prev.center, self.curr.center, a);
+                self.target_phase_center(s, l, fallback, n).0
+            }
         } else if self.prev.center == self.curr.center {
             self.curr.center
         } else {
-            let p = self.prev.center.lerp(self.curr.center, a);
+            let p = sample_lerp_vec2(self.prev.center, self.curr.center, a);
             let g = self.moving_grid(&zview);
             let bypass = self
                 .shots
@@ -1345,9 +1358,9 @@ impl CameraRig {
             c
         };
         let c = if c.is_finite() { c } else { self.curr.center };
-        let hz = self.prev.look_at.z * (1.0 - a) + self.curr.look_at.z * a;
+        let hz = sample_lerp_f32(self.prev.look_at.z, self.curr.look_at.z, a);
         let hq = finite_height(grid_round(hz, SUBPIXEL_GRID as f32), c.y);
-        let focus = self.prev.focus.lerp(self.curr.focus, a);
+        let focus = sample_lerp_vec3(self.prev.focus, self.curr.focus, a);
         CameraPose {
             focus: if focus.is_finite() {
                 focus
@@ -1409,6 +1422,40 @@ fn shot_is_finite(shot: &Shot) -> bool {
         }
         ShotFocus::Target(_) | ShotFocus::Blend => true,
     }
+}
+
+/// Endpoint-exact, monotonic scalar linear interpolation on `a in [0, 1]` using only ADR-0009
+/// §12 arithmetic (`+ - *`, `min`, `max` and [`clamp_f`]).
+///
+/// `glam::Vec2::lerp` evaluates `p * (1 - a) + q * a`, which can round one ulp below `p` when
+/// `p == q` (for example `320.5` at `a = 1 / 6` becomes `320.49997`, flipping [`packer_snap`]
+/// by one scene texel) and can lose monotonicity across a half-texel tie when `p != q`.
+fn sample_lerp_f32(p: f32, q: f32, a: f32) -> f32 {
+    if p == q || a <= 0.0 {
+        return p;
+    }
+    if a >= 1.0 {
+        return q;
+    }
+    let d = q - p;
+    let raw = if d.is_finite() {
+        p + d * a
+    } else {
+        p * (1.0 - a) + q * a
+    };
+    clamp_f(raw, p.min(q), p.max(q))
+}
+
+fn sample_lerp_vec2(p: Vec2, q: Vec2, a: f32) -> Vec2 {
+    Vec2::new(sample_lerp_f32(p.x, q.x, a), sample_lerp_f32(p.y, q.y, a))
+}
+
+fn sample_lerp_vec3(p: Vec3, q: Vec3, a: f32) -> Vec3 {
+    Vec3::new(
+        sample_lerp_f32(p.x, q.x, a),
+        sample_lerp_f32(p.y, q.y, a),
+        sample_lerp_f32(p.z, q.z, a),
+    )
 }
 
 /// Dead zone of half extent `dz` around the follow state `x`: `x` inside, else

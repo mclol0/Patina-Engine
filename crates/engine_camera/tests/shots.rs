@@ -670,6 +670,99 @@ fn revealed_pending_shot_is_not_interpolated() {
     assert_cut_to(&d, b, "reveal");
 }
 
+/// When an eased shot finishes exiting back onto `Lock + interpolate` (`target_phase`) while the
+/// player stands still on a half-texel focus:
+/// - with `dead_zone == 0`, the arrival tick and later idle ticks stay locked to the snapped
+///   half-texel pose with zero `sample(alpha)` flicker;
+/// - with a non-zero `dead_zone`, the arrival tick (`prev.center != curr.center`) still
+///   interpolates the final step from the exiting shot to the dead-zoned follow, and the next
+///   stationary tick holds steady without flicker.
+#[test]
+fn eased_shot_exit_to_stationary_half_texel_target_phase_never_flickers() {
+    let focus = Vec2::new(320.5, -993.5);
+    let shot_goal = Vec2::new(420.5, -993.5);
+    let ease = ShotMove::Ease {
+        ticks: 10,
+        curve: EaseCurve::Linear,
+    };
+
+    // Case 1: `dead_zone == 0` (`interpolated_lock`).
+    let mut d = Driver::new(CameraRigConfig::interpolated_lock(), view640());
+    d.cut(focus);
+    let rest_pose = d.step_at(focus);
+    assert_eq!(rest_pose.center, Vec2::new(321.0, -993.0));
+    d.cmd(CameraCommand::PushShot(Shot {
+        enter: ShotMove::Cut,
+        hold: ShotHold::UntilReleased,
+        exit: ease,
+        ..point_shot(1, shot_goal, 1)
+    }));
+    d.step_at(focus);
+    d.cmd(CameraCommand::ReleaseShot(ShotId(1)));
+    for _ in 1..10 {
+        assert_eq!(d.step_at(focus).shot, Some(ShotId(1)));
+    }
+    let arrived = d.step_at(focus);
+    assert_eq!(arrived.shot, None);
+    assert_eq!(arrived.center, Vec2::new(321.0, -993.0));
+    for _ in 0..2 {
+        let pose = d.rig.pose();
+        for k in 0..=144 {
+            let a = k as f32 / 144.0;
+            assert_eq!(d.rig.sample(a).center, pose.center, "dz=0 alpha {a}");
+        }
+        assert_eq!(d.rig.sample(1.0 / 6.0).center, pose.center);
+        d.step_at(focus);
+    }
+
+    // Case 2: `dead_zone != 0` — the arrival tick has `prev.center != curr.center` even though
+    // `prev_focus_s == focus_s`, so `sample(0.5)` must interpolate `fallback` rather than
+    // jumping immediately to `curr.center`.
+    let cfg_dz = CameraRigConfig {
+        follow: FollowConfig {
+            mode: FollowMode::Lock,
+            dead_zone: Vec2::splat(8.0),
+            ..FollowConfig::default()
+        },
+        ..CameraRigConfig::interpolated_lock()
+    };
+    let mut d = Driver::new(cfg_dz, view640());
+    d.cut(focus);
+    d.step_at(focus);
+    d.cmd(CameraCommand::PushShot(Shot {
+        enter: ShotMove::Cut,
+        hold: ShotHold::UntilReleased,
+        exit: ease,
+        ..point_shot(1, shot_goal, 1)
+    }));
+    d.step_at(focus);
+    d.cmd(CameraCommand::ReleaseShot(ShotId(1)));
+    for _ in 1..10 {
+        d.step_at(focus);
+    }
+    let arrived = d.step_at(focus);
+    let prev = d.rig.previous_pose();
+    assert_eq!(arrived.shot, None);
+    assert!(prev.center.x > arrived.center.x + 4.0);
+    let mid_x = d.rig.sample(0.5).center.x;
+    assert!(
+        arrived.center.x < mid_x && mid_x < prev.center.x,
+        "arrival tick with dead_zone must interpolate fallback: curr={} mid={mid_x} prev={}",
+        arrived.center.x,
+        prev.center.x
+    );
+    let settled = d.step_at(focus);
+    for k in 0..=144 {
+        let a = k as f32 / 144.0;
+        assert_eq!(
+            d.rig.sample(a).center,
+            settled.center,
+            "dz=8 settled alpha {a}"
+        );
+    }
+    assert_eq!(d.rig.sample(1.0 / 6.0).center, settled.center);
+}
+
 /// Eased moves still interpolate: only cuts reset the history.
 #[test]
 fn eased_shot_still_interpolates() {
