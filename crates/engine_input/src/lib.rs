@@ -1,6 +1,56 @@
 #![forbid(unsafe_code)]
 //! Cross-device input state, action mapping with JSON rebinding, active-device detection
 //! (`KeyboardMouse`, `Gamepad`, `Touch`), and mobile virtual D-pad / touch button helpers.
+//!
+//! # Focus and visibility loss
+//!
+//! A key or mouse button that goes up while the window is unfocused or hidden is not always
+//! reported. winit synthesizes such releases only for keys, never for mouse buttons, and only
+//! on Windows and X11 (where it also synthesizes presses for the keys still down when focus
+//! returns); the web, macOS, Wayland and mobile send none. Without help the binding would stay
+//! held (a movement or sprint action stuck on) until the key is pressed again. So in a frame
+//! whose `Events<WindowLifecycleEvent>` carries `FocusChanged(false)` or
+//! `VisibilityChanged(false)`, the [`InputPlugin`] `PreUpdate` system:
+//!
+//! 1. applies that frame's `RawInputEvent`s as usual;
+//! 2. then releases every held [`InputBinding::Key`] and [`InputBinding::Mouse`] binding, each
+//!    with a release edge in that frame, so [`InputState::action_just_released`] fires for every
+//!    action with such a binding, and [`InputState::action_pressed`] is `false` from that frame
+//!    on unless another binding of the action (a gamepad button or a touch button) is still held;
+//! 3. forgets the active touches before the virtual touch controls are evaluated, so the D-pad
+//!    directions and buttons of enabled [`VirtualTouchControls`] release the same way. A
+//!    forgotten contact stays forgotten until it ends: its later `Moved` events (a browser keeps
+//!    sending them after a blur) still move the cursor but do not press the controls again. A
+//!    new contact (`Started`) presses as usual.
+//!
+//! [`InputBinding::Gamepad`] bindings are left alone: gamepad polling reports their real state,
+//! and a forced release would add a false release-then-press pair. The active device, the cursor
+//! position and the left stick do not change either.
+//!
+//! The two buses do not record how their events interleave within a frame, so the loss wins
+//! within its frame: a key or mouse button press reported in the frame of a loss ends released,
+//! with both a press and a release edge in that frame (like a press and release inside one
+//! frame), even when a regain follows the loss in that frame. A late release of a binding the
+//! loss already released gives no second edge.
+//!
+//! A key still physically down when focus returns stays released until the platform reports a
+//! press with `repeat == false` in a later frame than the loss; auto-repeat key-downs stay
+//! ignored. winit synthesizes that press on Windows and X11; on every other platform (web,
+//! macOS, Wayland, mobile) the key has to be pressed again. A press in the frame of the loss
+//! does not count: neither one made just after focus returns, nor winit's synthetic one when
+//! focus leaves and returns within one frame or when no frame ran while the window was hidden or
+//! minimized. Such a key needs a new press, with one X11 exception: winit forgets its auto-repeat
+//! tracking on focus loss, so the first auto-repeat after the return arrives with
+//! `repeat == false` and holds an auto-repeating key again; keys that do not auto-repeat, such as
+//! Shift, stay released.
+//!
+//! Only [`InputState`] is covered. Code that tracks buttons or touches from `RawInputEvent`
+//! itself, as `engine_ui`'s `UiInputTracker` does for its pointer, does not see this release.
+//!
+//! A frame without any focus or visibility loss so far (in that frame or an earlier one) is
+//! processed exactly as before; so is every frame of an app without an
+//! `Events<WindowLifecycleEvent>` bus. After a loss, a later frame differs only in the `Moved`
+//! events of the contacts that loss forgot, which no longer make them active (see 3 above).
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +58,7 @@ use engine_core::{App, EventReader, Events, Plugin, Resources, Stage};
 pub use engine_platform::gesture::{
     FirstUserGestureEvent, UserGestureUnlock, register_gesture_unlock_callback,
 };
-use engine_platform::{RawInputEvent, TouchPhaseKind};
+use engine_platform::{RawInputEvent, TouchPhaseKind, WindowLifecycleEvent};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 pub use winit::event::MouseButton;
@@ -214,6 +264,11 @@ pub struct VirtualTouchControls {
 }
 
 /// Per-frame aggregated input state stored in `Resources`.
+///
+/// When the window loses focus or is hidden, [`InputPlugin`] releases the held keyboard and
+/// mouse bindings and forgets the active touches; gamepad bindings stay as polled. See the crate
+/// docs, [*Focus and visibility loss*](crate#focus-and-visibility-loss), for the edges and the
+/// same-frame ordering.
 #[derive(Debug, Default)]
 pub struct InputState {
     held_bindings: HashSet<InputBinding>,
@@ -318,9 +373,39 @@ impl InputState {
         self.just_released_bindings.clear();
         self.scroll_delta = Vec2::ZERO;
     }
+
+    /// Focus or visibility loss: releases every held key and mouse binding with a release edge
+    /// and forgets the active touches, adding their ids to `forgotten_touches`. Gamepad and
+    /// touch-button bindings and the active device are left alone (virtual touch buttons then
+    /// release through their evaluation).
+    fn release_on_focus_loss(&mut self, forgotten_touches: &mut HashSet<u64>) {
+        let just_released = &mut self.just_released_bindings;
+        self.held_bindings.retain(|binding| {
+            let release = matches!(binding, InputBinding::Key(_) | InputBinding::Mouse(_));
+            if release {
+                just_released.insert(binding.clone());
+            }
+            !release
+        });
+        forgotten_touches.extend(self.active_touches.drain().map(|(id, _)| id));
+    }
+}
+
+/// `true` for the lifecycle events after which the platform may never report the release of
+/// keys and mouse buttons held at that moment.
+fn loses_input_focus(event: &WindowLifecycleEvent) -> bool {
+    matches!(
+        event,
+        WindowLifecycleEvent::FocusChanged(false) | WindowLifecycleEvent::VisibilityChanged(false)
+    )
 }
 
 /// Plugin registering `InputState`, `ActionMap`, `VirtualTouchControls`, and native/web gamepad polling.
+///
+/// Its `PreUpdate` system also reads `Events<WindowLifecycleEvent>` (registered by
+/// `engine_platform`'s `PlatformPlugin`): a focus or visibility loss releases the held keyboard
+/// and mouse bindings and forgets the active touches, as the crate docs,
+/// [*Focus and visibility loss*](crate#focus-and-visibility-loss), describe.
 #[derive(Debug, Default)]
 pub struct InputPlugin;
 
@@ -331,6 +416,12 @@ impl Plugin for InputPlugin {
         app.insert_resource(VirtualTouchControls::default());
 
         let mut reader = EventReader::<RawInputEvent>::default();
+        let mut lifecycle_reader = EventReader::<WindowLifecycleEvent>::default();
+        // Ids of the touch contacts a focus or visibility loss forgot that have not ended yet:
+        // their `Moved` events no longer make them active. Empty until the first loss; kept here,
+        // like the readers, so `InputState` is unchanged. An id whose end is never reported
+        // stays until a new contact reuses it.
+        let mut forgotten_touches: HashSet<u64> = HashSet::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut gilrs_opt = gilrs::Gilrs::new().ok();
 
@@ -348,6 +439,13 @@ impl Plugin for InputPlugin {
                 } else {
                     Vec::new()
                 };
+
+            let mut focus_lost = false;
+            if let Some(bus) = res.get::<Events<WindowLifecycleEvent>>() {
+                for ev in lifecycle_reader.read(bus) {
+                    focus_lost |= loses_input_focus(ev);
+                }
+            }
 
             let touch_cfg = res
                 .get::<VirtualTouchControls>()
@@ -395,20 +493,33 @@ impl Plugin for InputPlugin {
                             input.active_device = ActiveInputDevice::Touch;
                             input.cursor_position = position;
                             match phase {
-                                TouchPhaseKind::Started | TouchPhaseKind::Moved => {
+                                TouchPhaseKind::Started => {
+                                    // A new contact, also when it reuses a forgotten id.
+                                    forgotten_touches.remove(&id);
                                     input.active_touches.insert(id, position);
-                                    if matches!(phase, TouchPhaseKind::Started)
-                                        && !hit_virtual_controls(&touch_cfg, position)
-                                    {
+                                    if !hit_virtual_controls(&touch_cfg, position) {
                                         world_tap = Some(position);
+                                    }
+                                }
+                                TouchPhaseKind::Moved => {
+                                    // A contact a loss forgot stays forgotten until it ends.
+                                    if !forgotten_touches.contains(&id) {
+                                        input.active_touches.insert(id, position);
                                     }
                                 }
                                 TouchPhaseKind::Ended | TouchPhaseKind::Cancelled => {
                                     input.active_touches.remove(&id);
+                                    forgotten_touches.remove(&id);
                                 }
                             }
                         }
                     }
+                }
+
+                // After this frame's raw events, so a loss wins over a same-frame press, and
+                // before the touch evaluation, so virtual touch buttons release with it.
+                if focus_lost {
+                    input.release_on_focus_loss(&mut forgotten_touches);
                 }
 
                 if touch_cfg.enabled {
@@ -668,5 +779,838 @@ mod tests {
         );
         assert!(state.action_just_pressed(&restored, "confirm"));
         assert_eq!(state.active_device(), ActiveInputDevice::Gamepad);
+    }
+
+    /// Focus and visibility loss, driven through `PlatformPlugin` + `InputPlugin`, the
+    /// `RawInputEvent` and `WindowLifecycleEvent` buses and whole frames (`PreUpdate` included).
+    mod focus_loss {
+        use super::*;
+        use engine_core::AppConfig;
+        use engine_core::web_time::Duration;
+        use engine_platform::{PlatformPlugin, ScreenOrientationState, WindowLifecycleEvent};
+        use glam::UVec2;
+
+        const FOCUS_LOST: WindowLifecycleEvent = WindowLifecycleEvent::FocusChanged(false);
+        const FOCUS_GAINED: WindowLifecycleEvent = WindowLifecycleEvent::FocusChanged(true);
+        const HIDDEN: WindowLifecycleEvent = WindowLifecycleEvent::VisibilityChanged(false);
+        const SHOWN: WindowLifecycleEvent = WindowLifecycleEvent::VisibilityChanged(true);
+
+        fn key(key: KeyCode, pressed: bool) -> RawInputEvent {
+            RawInputEvent::Key {
+                key,
+                pressed,
+                repeat: false,
+            }
+        }
+
+        fn key_repeat(key: KeyCode) -> RawInputEvent {
+            RawInputEvent::Key {
+                key,
+                pressed: true,
+                repeat: true,
+            }
+        }
+
+        fn mouse_left(pressed: bool) -> RawInputEvent {
+            RawInputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+            }
+        }
+
+        fn touch(id: u64, phase: TouchPhaseKind, x: f32, y: f32) -> RawInputEvent {
+            RawInputEvent::Touch {
+                id,
+                phase,
+                position: Vec2::new(x, y),
+            }
+        }
+
+        /// Every lifecycle event that is neither a focus loss nor a visibility loss.
+        fn non_loss_lifecycle_events() -> Vec<WindowLifecycleEvent> {
+            vec![
+                WindowLifecycleEvent::Created {
+                    physical_size: UVec2::new(640, 360),
+                    scale_factor: 1.0,
+                },
+                FOCUS_GAINED,
+                SHOWN,
+                WindowLifecycleEvent::Resized {
+                    physical_size: UVec2::new(1280, 720),
+                    scale_factor: 2.0,
+                },
+                WindowLifecycleEvent::ScaleFactorChanged {
+                    scale_factor: 1.5,
+                    physical_size: UVec2::new(960, 540),
+                },
+                WindowLifecycleEvent::OrientationChanged(ScreenOrientationState::Portrait),
+                WindowLifecycleEvent::CloseRequested,
+            ]
+        }
+
+        /// Every field of `InputState` (sets sorted) plus the recorded world tap.
+        #[derive(Debug, PartialEq)]
+        struct Snapshot {
+            held: Vec<String>,
+            just_pressed: Vec<String>,
+            just_released: Vec<String>,
+            cursor: Vec2,
+            scroll: Vec2,
+            left_stick: Vec2,
+            touches: Vec<(u64, Vec2)>,
+            device: ActiveInputDevice,
+            world_tap: Option<Vec2>,
+        }
+
+        fn sorted(set: &HashSet<InputBinding>) -> Vec<String> {
+            let mut list: Vec<String> = set.iter().map(|b| format!("{b:?}")).collect();
+            list.sort();
+            list
+        }
+
+        /// `bindings` listed like a `Snapshot` field.
+        fn listed<const N: usize>(bindings: [InputBinding; N]) -> Vec<String> {
+            sorted(&HashSet::from(bindings))
+        }
+
+        /// A headless app wired like a real one: `PlatformPlugin` registers the event buses
+        /// (its winit runner is never started) and `InputPlugin` reads them in `PreUpdate`.
+        struct Harness {
+            app: App,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                let mut app = App::new(AppConfig {
+                    worker_threads: Some(1),
+                    ..AppConfig::default()
+                });
+                app.add_plugin(PlatformPlugin::default());
+                app.add_plugin(InputPlugin);
+                app.resources
+                    .get_mut::<ActionMap>()
+                    .expect("InputPlugin inserts ActionMap")
+                    .bind_all("fire", [InputBinding::Mouse("Left".into())]);
+                Self { app }
+            }
+
+            /// Enables virtual touch controls: a D-pad around (200, 200) ("up" above it) and a
+            /// `btn_confirm` touch button at (400, 200).
+            fn enable_virtual_controls(&mut self) {
+                *self
+                    .app
+                    .resources
+                    .get_mut::<VirtualTouchControls>()
+                    .expect("InputPlugin inserts VirtualTouchControls") = VirtualTouchControls {
+                    enabled: true,
+                    dpad_center: Vec2::new(200.0, 200.0),
+                    dpad_deadzone: 8.0,
+                    dpad_radius: 60.0,
+                    buttons: vec![("btn_confirm".to_owned(), Vec2::new(400.0, 200.0), 30.0)],
+                    last_world_tap_px: None,
+                };
+            }
+
+            /// Sends `lifecycle` and `raw` on their buses (the lifecycle events first, so a
+            /// same-frame loss is not helped by send order) and runs one whole frame.
+            fn frame(&mut self, raw: &[RawInputEvent], lifecycle: &[WindowLifecycleEvent]) {
+                for ev in lifecycle {
+                    self.app.resources.send_event(ev.clone());
+                }
+                for ev in raw {
+                    self.app.resources.send_event(ev.clone());
+                }
+                self.app.tick_frame_with_dt(Duration::from_millis(16));
+            }
+
+            fn input(&self) -> &InputState {
+                self.app
+                    .resources
+                    .get::<InputState>()
+                    .expect("InputPlugin inserts InputState")
+            }
+
+            fn input_mut(&mut self) -> &mut InputState {
+                self.app
+                    .resources
+                    .get_mut::<InputState>()
+                    .expect("InputPlugin inserts InputState")
+            }
+
+            fn map(&self) -> &ActionMap {
+                self.app
+                    .resources
+                    .get::<ActionMap>()
+                    .expect("InputPlugin inserts ActionMap")
+            }
+
+            /// Takes the recorded world tap, as a game consuming it would.
+            fn take_world_tap(&mut self) -> Option<Vec2> {
+                self.app
+                    .resources
+                    .get_mut::<VirtualTouchControls>()
+                    .expect("InputPlugin inserts VirtualTouchControls")
+                    .last_world_tap_px
+                    .take()
+            }
+
+            /// The live lifecycle events: between frames, those sent before or during the last one.
+            fn live_lifecycle_events(&self) -> Vec<WindowLifecycleEvent> {
+                self.app
+                    .resources
+                    .events::<WindowLifecycleEvent>()
+                    .expect("PlatformPlugin registers Events<WindowLifecycleEvent>")
+                    .iter_all_live()
+                    .cloned()
+                    .collect()
+            }
+
+            fn pressed(&self, action: &str) -> bool {
+                self.input().action_pressed(self.map(), action)
+            }
+
+            fn just_pressed(&self, action: &str) -> bool {
+                self.input().action_just_pressed(self.map(), action)
+            }
+
+            fn just_released(&self, action: &str) -> bool {
+                self.input().action_just_released(self.map(), action)
+            }
+
+            fn snapshot(&self) -> Snapshot {
+                let input = self.input();
+                let mut touches: Vec<(u64, Vec2)> =
+                    input.active_touches.iter().map(|(&i, &p)| (i, p)).collect();
+                touches.sort_by_key(|&(i, _)| i);
+                Snapshot {
+                    held: sorted(&input.held_bindings),
+                    just_pressed: sorted(&input.just_pressed_bindings),
+                    just_released: sorted(&input.just_released_bindings),
+                    cursor: input.cursor_position,
+                    scroll: input.scroll_delta,
+                    left_stick: input.left_stick,
+                    touches,
+                    device: input.active_device,
+                    world_tap: self
+                        .app
+                        .resources
+                        .get::<VirtualTouchControls>()
+                        .and_then(|vc| vc.last_world_tap_px),
+                }
+            }
+        }
+
+        /// Holds `KeyW` ("up") for two frames, then sends `loss`.
+        fn assert_loss_releases_held_key(loss: WindowLifecycleEvent) {
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyW, true)], &[]);
+            assert!(h.pressed("up") && h.just_pressed("up"));
+            h.frame(&[], &[]);
+            assert!(h.pressed("up") && !h.just_pressed("up") && !h.just_released("up"));
+
+            h.frame(&[], std::slice::from_ref(&loss));
+            assert!(!h.pressed("up"), "{loss:?} must release the held key");
+            assert!(h.just_released("up"), "{loss:?} must give a release edge");
+            assert!(!h.just_pressed("up"));
+            assert!(!h.input().key_pressed(KeyCode::KeyW));
+            assert_eq!(h.input().movement_axis(h.map()), Vec2::ZERO);
+
+            // The edge lasts one frame; the key stays released.
+            h.frame(&[], &[]);
+            assert!(!h.pressed("up") && !h.just_released("up") && !h.just_pressed("up"));
+
+            // A release the platform reports late (synthetic or real) gives no second edge.
+            h.frame(&[key(KeyCode::KeyW, false)], &[]);
+            assert!(!h.pressed("up") && !h.just_released("up"));
+        }
+
+        #[test]
+        fn focus_loss_releases_a_held_key_with_a_release_edge() {
+            assert_loss_releases_held_key(FOCUS_LOST);
+        }
+
+        #[test]
+        fn visibility_loss_releases_a_held_key_with_a_release_edge() {
+            assert_loss_releases_held_key(HIDDEN);
+        }
+
+        #[test]
+        fn focus_loss_releases_a_held_mouse_button() {
+            let mut h = Harness::new();
+            h.frame(&[mouse_left(true), key(KeyCode::KeyD, true)], &[]);
+            h.frame(&[], &[]);
+            assert!(h.pressed("fire") && h.pressed("right"));
+
+            h.frame(&[], &[FOCUS_LOST]);
+            assert!(!h.pressed("fire") && h.just_released("fire"));
+            assert!(!h.pressed("right") && h.just_released("right"));
+            assert_eq!(h.snapshot().held, Vec::<String>::new());
+
+            h.frame(&[], &[]);
+            assert!(!h.pressed("fire") && !h.just_released("fire"));
+            // The device that was last used does not change.
+            assert_eq!(h.input().active_device(), ActiveInputDevice::KeyboardMouse);
+        }
+
+        #[test]
+        fn key_pressed_in_the_same_frame_as_a_loss_ends_released() {
+            for loss in [FOCUS_LOST, HIDDEN] {
+                let mut h = Harness::new();
+                h.frame(&[key(KeyCode::KeyW, true)], std::slice::from_ref(&loss));
+                assert!(!h.pressed("up"), "{loss:?}: the key must end released");
+                // Like a press and a release inside one frame: both edges.
+                assert!(h.just_pressed("up") && h.just_released("up"));
+
+                // The same edges and state as a press + release in one frame.
+                let mut tap = Harness::new();
+                tap.frame(&[key(KeyCode::KeyW, true), key(KeyCode::KeyW, false)], &[]);
+                assert_eq!(h.snapshot(), tap.snapshot());
+
+                h.frame(&[], &[]);
+                assert!(!h.pressed("up") && !h.just_pressed("up") && !h.just_released("up"));
+            }
+
+            // A held key whose (synthetic) release lands in the frame of the loss: one edge.
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyW, true)], &[]);
+            h.frame(&[key(KeyCode::KeyW, false)], &[FOCUS_LOST]);
+            assert!(!h.pressed("up") && h.just_released("up"));
+            assert_eq!(
+                h.snapshot().just_released,
+                vec![format!("{:?}", InputBinding::key(KeyCode::KeyW))]
+            );
+        }
+
+        #[test]
+        fn loss_and_regain_in_one_frame_still_releases() {
+            for pair in [
+                [FOCUS_LOST, FOCUS_GAINED],
+                [FOCUS_GAINED, FOCUS_LOST],
+                [HIDDEN, SHOWN],
+                [SHOWN, HIDDEN],
+            ] {
+                let mut h = Harness::new();
+                h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+                h.frame(&[], &[]);
+                assert!(h.pressed("up") && h.pressed("fire"));
+
+                h.frame(&[], &pair);
+                assert!(!h.pressed("up") && h.just_released("up"), "{pair:?}");
+                assert!(!h.pressed("fire") && h.just_released("fire"), "{pair:?}");
+
+                h.frame(&[], &[]);
+                assert!(!h.pressed("up") && !h.pressed("fire"));
+            }
+        }
+
+        /// Focus leaves and returns within one frame (or no frame ran while the window was hidden
+        /// or minimized): a press in that frame, winit's synthetic one (Windows, X11) or one made
+        /// just after the return, does not count.
+        #[test]
+        fn a_press_in_a_loss_and_regain_frame_does_not_count() {
+            let cases: [&[WindowLifecycleEvent]; 2] = [
+                &[FOCUS_LOST, FOCUS_GAINED],
+                &[FOCUS_LOST, HIDDEN, SHOWN, FOCUS_GAINED],
+            ];
+            for lifecycle in cases {
+                // W held through the loss; winit reports its synthetic release and press.
+                let mut h = Harness::new();
+                h.frame(&[key(KeyCode::KeyW, true)], &[]);
+                h.frame(&[], &[]);
+                h.frame(
+                    &[key(KeyCode::KeyW, false), key(KeyCode::KeyW, true)],
+                    lifecycle,
+                );
+                assert!(!h.pressed("up"), "{lifecycle:?}: the key must end released");
+                assert!(
+                    h.just_pressed("up") && h.just_released("up"),
+                    "{lifecycle:?}"
+                );
+
+                // The auto-repeat of the still-held key does not hold it again ...
+                for _ in 0..3 {
+                    h.frame(&[key_repeat(KeyCode::KeyW)], &[]);
+                    assert!(!h.pressed("up") && !h.just_pressed("up") && !h.just_released("up"));
+                }
+                // ... a press with `repeat == false` in a later frame does.
+                h.frame(&[key(KeyCode::KeyW, true)], &[]);
+                assert!(h.pressed("up") && h.just_pressed("up"), "{lifecycle:?}");
+
+                // A fresh press made just after the return, in the same frame: released too.
+                let mut h = Harness::new();
+                h.frame(&[], &[]);
+                h.frame(&[key(KeyCode::KeyW, true)], lifecycle);
+                assert!(!h.pressed("up") && h.just_pressed("up") && h.just_released("up"));
+                h.frame(&[key_repeat(KeyCode::KeyW)], &[]);
+                assert!(!h.pressed("up") && !h.just_pressed("up"), "{lifecycle:?}");
+            }
+        }
+
+        #[test]
+        fn an_action_also_held_through_a_gamepad_button_stays_pressed() {
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyZ, true)], &[]);
+            h.input_mut().set_binding_state(
+                InputBinding::Gamepad(GamepadButtonKind::South),
+                true,
+                ActiveInputDevice::Gamepad,
+            );
+            h.frame(&[], &[]);
+            assert!(h.pressed("confirm") && !h.just_pressed("confirm"));
+
+            // "confirm" is bound to KeyZ and to Gamepad South: the key binding gets its release
+            // edge, so the action does too, while the gamepad button keeps it pressed.
+            h.frame(&[], &[FOCUS_LOST]);
+            assert!(h.pressed("confirm") && h.just_released("confirm"));
+            assert!(!h.input().key_pressed(KeyCode::KeyZ));
+
+            h.frame(&[], &[]);
+            assert!(h.pressed("confirm") && !h.just_released("confirm"));
+        }
+
+        #[test]
+        fn gamepad_bindings_are_untouched_by_a_loss() {
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyW, true)], &[]);
+            // Stand in for gamepad polling reporting South held and a tilted left stick.
+            h.input_mut().set_binding_state(
+                InputBinding::Gamepad(GamepadButtonKind::South),
+                true,
+                ActiveInputDevice::Gamepad,
+            );
+            h.input_mut().left_stick = Vec2::new(0.5, 0.0);
+            h.frame(&[], &[]);
+            assert!(h.pressed("confirm") && h.pressed("up"));
+
+            h.frame(&[], &[FOCUS_LOST, HIDDEN]);
+            assert!(!h.pressed("up") && h.just_released("up"));
+            assert!(h.pressed("confirm"), "a gamepad button must stay held");
+            assert!(!h.just_released("confirm") && !h.just_pressed("confirm"));
+            let snap = h.snapshot();
+            assert_eq!(
+                snap.held,
+                vec![format!(
+                    "{:?}",
+                    InputBinding::Gamepad(GamepadButtonKind::South)
+                )]
+            );
+            assert_eq!(snap.left_stick, Vec2::new(0.5, 0.0));
+            assert_eq!(snap.device, ActiveInputDevice::Gamepad);
+
+            h.frame(&[], &[FOCUS_GAINED, SHOWN]);
+            assert!(h.pressed("confirm") && !h.just_pressed("confirm"));
+        }
+
+        #[test]
+        fn focus_loss_releases_enabled_virtual_touch_buttons() {
+            let mut h = Harness::new();
+            h.enable_virtual_controls();
+            h.frame(
+                &[
+                    touch(1, TouchPhaseKind::Started, 200.0, 160.0),
+                    touch(2, TouchPhaseKind::Started, 400.0, 200.0),
+                ],
+                &[],
+            );
+            assert!(h.pressed("up") && h.pressed("confirm"));
+            h.frame(&[], &[]);
+            assert!(h.pressed("up") && h.pressed("confirm"));
+
+            h.frame(&[], &[FOCUS_LOST]);
+            assert!(!h.pressed("up") && h.just_released("up"));
+            assert!(!h.pressed("confirm") && h.just_released("confirm"));
+            assert!(h.snapshot().touches.is_empty());
+
+            // The forgotten contacts do not come back by themselves.
+            h.frame(&[], &[]);
+            assert!(!h.pressed("up") && !h.pressed("confirm"));
+            assert!(!h.just_pressed("up") && !h.just_pressed("confirm"));
+        }
+
+        #[test]
+        fn a_forgotten_contact_stays_forgotten_until_it_ends() {
+            let mut h = Harness::new();
+            h.enable_virtual_controls();
+            h.frame(
+                &[
+                    touch(1, TouchPhaseKind::Started, 200.0, 160.0),
+                    touch(2, TouchPhaseKind::Started, 400.0, 200.0),
+                ],
+                &[],
+            );
+            h.frame(&[], &[FOCUS_LOST]);
+            assert!(!h.pressed("up") && !h.pressed("confirm"));
+
+            // The same fingers keep moving (a browser sends moves after a blur), before and after
+            // the regain: no press and no edge, while the cursor follows them.
+            let none: &[WindowLifecycleEvent] = &[];
+            for lifecycle in [none, &[FOCUS_GAINED], none] {
+                h.frame(
+                    &[
+                        touch(1, TouchPhaseKind::Moved, 200.0, 159.0),
+                        touch(2, TouchPhaseKind::Moved, 401.0, 200.0),
+                    ],
+                    lifecycle,
+                );
+                assert!(!h.pressed("up") && !h.pressed("confirm"), "{lifecycle:?}");
+                assert!(!h.just_pressed("up") && !h.just_pressed("confirm"));
+                assert!(!h.just_released("up") && !h.just_released("confirm"));
+                let snap = h.snapshot();
+                assert!(snap.touches.is_empty());
+                assert_eq!(snap.cursor, Vec2::new(401.0, 200.0));
+                assert_eq!(snap.device, ActiveInputDevice::Touch);
+            }
+
+            // Contact 1 ends, then touches again: it presses as usual and follows its moves.
+            h.frame(&[touch(1, TouchPhaseKind::Ended, 200.0, 159.0)], &[]);
+            assert!(!h.pressed("up") && !h.just_released("up"));
+            h.frame(&[touch(1, TouchPhaseKind::Started, 200.0, 160.0)], &[]);
+            assert!(h.pressed("up") && h.just_pressed("up"));
+            h.frame(&[touch(1, TouchPhaseKind::Moved, 150.0, 200.0)], &[]);
+            assert!(!h.pressed("up") && h.just_released("up"));
+            assert!(h.pressed("left") && h.just_pressed("left"));
+
+            // A new contact reusing id 2, whose end was never reported, presses as usual too and
+            // follows its moves (here off the button).
+            h.frame(&[touch(2, TouchPhaseKind::Started, 400.0, 200.0)], &[]);
+            assert!(h.pressed("confirm") && h.just_pressed("confirm"));
+            h.frame(&[touch(2, TouchPhaseKind::Moved, 401.0, 200.0)], &[]);
+            assert!(h.pressed("confirm") && !h.just_pressed("confirm"));
+            assert!(!h.just_released("confirm"));
+            h.frame(&[touch(2, TouchPhaseKind::Moved, 600.0, 200.0)], &[]);
+            assert!(!h.pressed("confirm") && h.just_released("confirm"));
+            assert!(h.pressed("left"), "contact 1 is untouched");
+        }
+
+        #[test]
+        fn frames_without_a_loss_are_unchanged() {
+            let script: Vec<Vec<RawInputEvent>> = vec![
+                vec![
+                    key(KeyCode::KeyW, true),
+                    mouse_left(true),
+                    RawInputEvent::CursorMoved {
+                        position: Vec2::new(12.0, 34.0),
+                    },
+                ],
+                vec![],
+                vec![
+                    RawInputEvent::MouseWheel {
+                        delta: Vec2::new(0.0, 1.0),
+                    },
+                    touch(7, TouchPhaseKind::Started, 50.0, 60.0),
+                    key_repeat(KeyCode::KeyW),
+                ],
+                vec![],
+                vec![
+                    key(KeyCode::KeyD, true),
+                    touch(7, TouchPhaseKind::Moved, 55.0, 61.0),
+                ],
+                vec![],
+                vec![key(KeyCode::KeyW, false), mouse_left(false)],
+                vec![],
+            ];
+
+            let mut plain = Harness::new();
+            let mut noisy = Harness::new();
+            for (i, raw) in script.iter().enumerate() {
+                if i == 1 {
+                    // Gamepad state as polling would report it, in both apps.
+                    for h in [&mut plain, &mut noisy] {
+                        h.input_mut().set_binding_state(
+                            InputBinding::Gamepad(GamepadButtonKind::South),
+                            true,
+                            ActiveInputDevice::Gamepad,
+                        );
+                    }
+                }
+                plain.frame(raw, &[]);
+                noisy.frame(raw, &non_loss_lifecycle_events());
+                assert_eq!(plain.snapshot(), noisy.snapshot(), "frame {i}");
+            }
+
+            // Held state survives empty frames with or without non-loss lifecycle events.
+            let before = plain.snapshot();
+            assert!(
+                before
+                    .held
+                    .contains(&format!("{:?}", InputBinding::key(KeyCode::KeyD)))
+            );
+            // A contact no loss forgot follows its `Moved` events.
+            assert_eq!(before.touches, vec![(7, Vec2::new(55.0, 61.0))]);
+            for _ in 0..3 {
+                plain.frame(&[], &[]);
+                noisy.frame(&[], &non_loss_lifecycle_events());
+                assert_eq!(plain.snapshot(), before);
+                assert_eq!(noisy.snapshot(), before);
+            }
+        }
+
+        #[test]
+        fn auto_repeat_after_regain_does_not_re_hold() {
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyW, true)], &[]);
+            h.frame(&[], &[FOCUS_LOST]);
+            h.frame(&[], &[FOCUS_GAINED]);
+            assert!(!h.pressed("up"));
+
+            // The key is still physically down: the platform only reports auto-repeat.
+            for _ in 0..3 {
+                h.frame(&[key_repeat(KeyCode::KeyW)], &[]);
+                assert!(!h.pressed("up"), "auto-repeat must not re-hold");
+                assert!(!h.just_pressed("up") && !h.just_released("up"));
+            }
+        }
+
+        #[test]
+        fn fresh_press_after_regain_holds_again() {
+            let mut h = Harness::new();
+            h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+            h.frame(&[], &[HIDDEN]);
+            h.frame(&[], &[SHOWN]);
+            assert!(!h.pressed("up") && !h.pressed("fire"));
+
+            h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+            assert!(h.pressed("up") && h.just_pressed("up"));
+            assert!(h.pressed("fire") && h.just_pressed("fire"));
+
+            h.frame(&[key(KeyCode::KeyW, false)], &[]);
+            assert!(!h.pressed("up") && h.just_released("up"));
+            assert!(h.pressed("fire"));
+        }
+
+        /// The loss is still live on its bus in the next frame (events last two frames), but
+        /// `InputPlugin` reads each lifecycle event once: that frame is an ordinary one, so a key
+        /// or mouse button pressed in it holds, with one press edge and no second release edge.
+        #[test]
+        fn a_press_in_the_frame_after_a_loss_holds() {
+            for loss in [FOCUS_LOST, HIDDEN] {
+                let mut h = Harness::new();
+                h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+                h.frame(&[], std::slice::from_ref(&loss));
+                assert!(!h.pressed("up") && h.just_released("up"), "{loss:?}");
+                assert!(!h.pressed("fire") && h.just_released("fire"), "{loss:?}");
+                assert_eq!(h.live_lifecycle_events(), vec![loss.clone()]);
+
+                h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+                assert!(
+                    h.pressed("up") && h.pressed("fire"),
+                    "{loss:?}: the presses must hold"
+                );
+                let snap = h.snapshot();
+                assert_eq!(
+                    snap.just_pressed,
+                    listed([
+                        InputBinding::key(KeyCode::KeyW),
+                        InputBinding::Mouse("Left".into())
+                    ]),
+                    "{loss:?}"
+                );
+                assert_eq!(snap.just_released, Vec::<String>::new(), "{loss:?}");
+
+                h.frame(&[], &[]);
+                assert!(h.pressed("up") && h.pressed("fire"), "{loss:?}");
+                let snap = h.snapshot();
+                assert!(snap.just_pressed.is_empty() && snap.just_released.is_empty());
+            }
+        }
+
+        /// Lifecycle events an `Update` system sends, after `InputPlugin`'s `PreUpdate` system
+        /// ran in that frame (a stand-in for anything that reports a loss mid-frame).
+        #[derive(Default)]
+        struct SendInUpdate(Vec<WindowLifecycleEvent>);
+
+        /// A loss sent during a frame after `InputPlugin`'s `PreUpdate` system has run is applied
+        /// in the next frame. The lifecycle bus must rotate once per frame (`PlatformPlugin`
+        /// registers it, `InputPlugin` must not register it again), or the loss would be dropped
+        /// before the next `PreUpdate`.
+        #[test]
+        fn a_loss_sent_after_pre_update_releases_in_the_next_frame() {
+            for loss in [FOCUS_LOST, HIDDEN] {
+                let mut h = Harness::new();
+                h.app.insert_resource(SendInUpdate::default());
+                h.app
+                    .add_system(Stage::Update, |_world, res: &mut Resources| {
+                        let pending = res
+                            .get_mut::<SendInUpdate>()
+                            .map(|send| std::mem::take(&mut send.0))
+                            .unwrap_or_default();
+                        for ev in pending {
+                            res.send_event(ev);
+                        }
+                    });
+                h.frame(&[key(KeyCode::KeyW, true), mouse_left(true)], &[]);
+                assert!(h.pressed("up") && h.pressed("fire"));
+
+                h.app
+                    .resources
+                    .get_mut::<SendInUpdate>()
+                    .expect("inserted above")
+                    .0
+                    .push(loss.clone());
+                h.frame(&[], &[]);
+                // Sent after `PreUpdate`: not seen in its own frame, still live after it.
+                assert!(h.pressed("up") && h.pressed("fire"), "{loss:?}");
+                assert_eq!(h.live_lifecycle_events(), vec![loss.clone()]);
+
+                h.frame(&[], &[]);
+                assert!(
+                    !h.pressed("up") && h.just_released("up"),
+                    "{loss:?} must release the key in the next frame"
+                );
+                assert!(!h.pressed("fire") && h.just_released("fire"), "{loss:?}");
+
+                h.frame(&[], &[]);
+                assert!(!h.pressed("up") && !h.just_pressed("up") && !h.just_released("up"));
+                assert!(h.live_lifecycle_events().is_empty());
+            }
+        }
+
+        /// Touch-button bindings are left alone: one the game holds itself, with the virtual
+        /// controls disabled (so no evaluation releases it), survives a loss without an edge.
+        #[test]
+        fn a_touch_button_binding_held_by_the_game_survives_a_loss() {
+            for loss in [FOCUS_LOST, HIDDEN] {
+                let mut h = Harness::new();
+                assert!(
+                    !h.app
+                        .resources
+                        .get::<VirtualTouchControls>()
+                        .expect("InputPlugin inserts VirtualTouchControls")
+                        .enabled
+                );
+                h.frame(&[key(KeyCode::KeyW, true)], &[]);
+                h.input_mut().set_binding_state(
+                    InputBinding::TouchButton("btn_confirm".into()),
+                    true,
+                    ActiveInputDevice::Touch,
+                );
+                h.frame(&[], &[]);
+                assert!(h.pressed("confirm") && h.pressed("up"));
+
+                h.frame(&[], std::slice::from_ref(&loss));
+                assert!(!h.pressed("up") && h.just_released("up"), "{loss:?}");
+                assert!(
+                    h.pressed("confirm"),
+                    "{loss:?}: the touch button must stay held"
+                );
+                assert!(!h.just_released("confirm") && !h.just_pressed("confirm"));
+                let snap = h.snapshot();
+                assert_eq!(
+                    snap.held,
+                    listed([InputBinding::TouchButton("btn_confirm".into())])
+                );
+                assert_eq!(
+                    snap.just_released,
+                    listed([InputBinding::key(KeyCode::KeyW)])
+                );
+
+                h.frame(&[], &[]);
+                assert!(
+                    h.pressed("confirm") && !h.just_released("confirm"),
+                    "{loss:?}"
+                );
+            }
+        }
+
+        /// Only a `Started` contact outside the virtual controls records a world tap. `Moved`
+        /// events never do: neither a live contact's nor those of a contact a loss forgot, with
+        /// the virtual controls disabled or enabled.
+        #[test]
+        fn a_moved_touch_never_sets_the_world_tap() {
+            for enabled in [false, true] {
+                let mut h = Harness::new();
+                if enabled {
+                    h.enable_virtual_controls();
+                }
+                h.frame(&[touch(1, TouchPhaseKind::Started, 600.0, 500.0)], &[]);
+                assert_eq!(
+                    h.take_world_tap(),
+                    Some(Vec2::new(600.0, 500.0)),
+                    "enabled: {enabled}"
+                );
+
+                h.frame(&[touch(1, TouchPhaseKind::Moved, 610.0, 505.0)], &[]);
+                assert_eq!(h.take_world_tap(), None, "enabled: {enabled}");
+                assert_eq!(h.snapshot().touches, vec![(1, Vec2::new(610.0, 505.0))]);
+
+                h.frame(&[], &[FOCUS_LOST]);
+                let none: &[WindowLifecycleEvent] = &[];
+                for lifecycle in [none, &[FOCUS_GAINED], none] {
+                    h.frame(&[touch(1, TouchPhaseKind::Moved, 620.0, 510.0)], lifecycle);
+                    assert_eq!(
+                        h.take_world_tap(),
+                        None,
+                        "enabled: {enabled}, {lifecycle:?}"
+                    );
+                    assert_eq!(h.input().cursor_position(), Vec2::new(620.0, 510.0));
+                }
+
+                // The contact ends; a new one records a tap again and its moves do not.
+                h.frame(&[touch(1, TouchPhaseKind::Ended, 620.0, 510.0)], &[]);
+                assert_eq!(h.take_world_tap(), None, "enabled: {enabled}");
+                h.frame(&[touch(2, TouchPhaseKind::Started, 650.0, 480.0)], &[]);
+                assert_eq!(
+                    h.take_world_tap(),
+                    Some(Vec2::new(650.0, 480.0)),
+                    "enabled: {enabled}"
+                );
+                h.frame(&[touch(2, TouchPhaseKind::Moved, 660.0, 470.0)], &[]);
+                assert_eq!(h.take_world_tap(), None, "enabled: {enabled}");
+            }
+        }
+
+        /// A loss leaves the cursor where the last mouse move or touch put it.
+        #[test]
+        fn a_loss_does_not_move_the_cursor() {
+            for loss in [FOCUS_LOST, HIDDEN] {
+                let mut h = Harness::new();
+                h.frame(
+                    &[
+                        RawInputEvent::CursorMoved {
+                            position: Vec2::new(12.0, 34.0),
+                        },
+                        mouse_left(true),
+                    ],
+                    &[],
+                );
+                h.frame(&[], std::slice::from_ref(&loss));
+                assert!(!h.pressed("fire") && h.just_released("fire"), "{loss:?}");
+                assert_eq!(
+                    h.input().cursor_position(),
+                    Vec2::new(12.0, 34.0),
+                    "{loss:?}"
+                );
+                h.frame(&[], &[]);
+                assert_eq!(
+                    h.input().cursor_position(),
+                    Vec2::new(12.0, 34.0),
+                    "{loss:?}"
+                );
+
+                // A cursor move reported in the frame of a loss is kept.
+                h.frame(
+                    &[RawInputEvent::CursorMoved {
+                        position: Vec2::new(56.0, 78.0),
+                    }],
+                    std::slice::from_ref(&loss),
+                );
+                assert_eq!(
+                    h.input().cursor_position(),
+                    Vec2::new(56.0, 78.0),
+                    "{loss:?}"
+                );
+
+                // Touch: the cursor stays on the contact the loss forgot.
+                let mut h = Harness::new();
+                h.enable_virtual_controls();
+                h.frame(&[touch(1, TouchPhaseKind::Started, 200.0, 160.0)], &[]);
+                assert!(h.pressed("up"));
+                h.frame(&[], std::slice::from_ref(&loss));
+                assert!(!h.pressed("up") && h.just_released("up"), "{loss:?}");
+                let snap = h.snapshot();
+                assert_eq!(snap.cursor, Vec2::new(200.0, 160.0), "{loss:?}");
+                assert_eq!(snap.device, ActiveInputDevice::Touch);
+            }
+        }
     }
 }
