@@ -1,4 +1,4 @@
-//! Shake: authored kicks, held rumbles, Low/Off, room + overrun, rate limit, exact adds.
+//! Shake: authored kicks, held rumbles, Low/Off, mirrored/clamped room rule + both-zero overrun, R-HOLD, rate limit, exact adds.
 
 mod common;
 
@@ -209,7 +209,7 @@ fn shake_whole_quanta() {
 }
 
 #[test]
-fn shake_room_clamp_whole_plus_overrun() {
+fn shake_room_clamp_ignores_overrun_with_room() {
     let cfg = |overrun| CameraRigConfig {
         quantize: QuantizeConfig {
             rest_quantum_px: Some(1.0 / 256.0),
@@ -218,7 +218,8 @@ fn shake_room_clamp_whole_plus_overrun() {
         ..shake_cfg(4, overrun, 8)
     };
     for overrun in [0, 2] {
-        // 640 px view, level 1000 px: limits [320, 680]; the camera rests 1.75 px from 680.
+        // 640 px view, level 1000 px: limits [320, 680]; resting at 678.25 leaves 1 whole quantum
+        // of high room, so overrun is ignored and ink stays 0.
         let mut d = Driver::new(cfg(overrun), view640());
         d.cmd(CameraCommand::SetBounds {
             rect: Some((Vec2::ZERO, Vec2::new(1000.0, 1000.0))),
@@ -227,9 +228,21 @@ fn shake_room_clamp_whole_plus_overrun() {
         d.cut(Vec2::new(678.25, 500.0));
         assert_eq!(d.rig.pose().center.x, 678.25);
         d.cmd(kick(&[4, 4, -4, -4], &[], 2, false));
-        let got: Vec<i32> = (0..8)
-            .map(|_| d.step_at(Vec2::new(678.25, 500.0)).shake.x)
-            .collect();
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            let pose = d.step_at(Vec2::new(678.25, 500.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            let ink = Vec2::new(
+                (lim.0.x - pose.position().x)
+                    .max(pose.position().x - lim.1.x)
+                    .max(0.0),
+                (lim.0.y - pose.position().y)
+                    .max(pose.position().y - lim.1.y)
+                    .max(0.0),
+            );
+            assert_eq!(ink, Vec2::ZERO, "overrun={overrun}");
+            got.push(pose.shake.x);
+        }
         assert_eq!(got, [1, 1, 1, 1, -4, -4, -4, -4]);
         // A stage exactly the size of the view: only the overrun.
         let mut d = Driver::new(cfg(overrun), view640());
@@ -578,209 +591,346 @@ fn expired_kick_stays_expired_after_huge_tick_jumps() {
 
 fn pose_ink(pose: &engine_camera::CameraPose, lim: (Vec2, Vec2)) -> Vec2 {
     let p = pose.position();
-    let f = |a: usize| (lim.0[a] - p[a]).max(p[a] - lim.1[a]).max(0.0);
-    Vec2::new(f(0), f(1))
+    Vec2::new(
+        (lim.0.x - p.x).max(p.x - lim.1.x).max(0.0),
+        (lim.0.y - p.y).max(p.y - lim.1.y).max(0.0),
+    )
+}
+
+fn center_ink(c: Vec2, lim: (Vec2, Vec2)) -> Vec2 {
+    Vec2::new(
+        (lim.0.x - c.x).max(c.x - lim.1.x).max(0.0),
+        (lim.0.y - c.y).max(c.y - lim.1.y).max(0.0),
+    )
+}
+
+fn assert_zero_sample_ink(
+    d: &Driver,
+    pose: &engine_camera::CameraPose,
+    lim: (Vec2, Vec2),
+    ctx: &str,
+) {
+    for i in 0..=36 {
+        let alpha = i as f32 / 36.0;
+        let s = d.rig.sample(alpha);
+        assert_eq!(s.shake, pose.shake, "sample shake constant ({ctx})");
+        assert_eq!(
+            pose_ink(&s, lim),
+            Vec2::ZERO,
+            "sample ink alpha={alpha} ({ctx})"
+        );
+    }
 }
 
 #[test]
 fn shake_zero_room_mirrors_and_nonzero_room_clamps_symmetrically() {
-    let seq: &[i8] = &[4, -3, 2, -1, 1, 0];
-    let expected_by_room: [(i32, [i32; 6]); 3] = [
-        (0, [-4, -3, -2, -1, -1, 0]),
-        (1, [1, -3, 1, -1, 1, 0]),
-        (2, [2, -3, 2, -1, 1, 0]),
+    use engine_camera::{FollowConfig, FollowMode};
+
+    // Sequence of raw magnitudes toward the tested wall: +1..+4 push toward the wall, -1..-4 pull away.
+    let seq: [i8; 8] = [1, 2, 3, 4, -1, -2, -3, -4];
+    let expected: [(i32, [i32; 8]); 3] = [
+        // room 0: pushing toward the 0-room wall mirrors away (-1..-4); pulling away stays (-1..-4).
+        (0, [-1, -2, -3, -4, -1, -2, -3, -4]),
+        // room 1: pushing toward clamps to +1; pulling away stays -1..-4 (no mirror).
+        (1, [1, 1, 1, 1, -1, -2, -3, -4]),
+        // room 2: pushing toward clamps to +1, +2, +2, +2; pulling away stays -1..-4.
+        (2, [1, 2, 2, 2, -1, -2, -3, -4]),
     ];
 
-    for overrun in [0, 4] {
-        for (room, exp_toward) in expected_by_room {
-            // Check both X and Y axes, and both low and high bounds.
-            for axis in 0..2 {
-                for side_hi in [false, true] {
-                    let mut d = Driver::new(shake_cfg(4, overrun, 8), view640());
-                    d.cmd(CameraCommand::SetBounds {
-                        rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
-                        transition: BoundsTransition::Cut,
-                    });
-                    let (lo_lim, hi_lim) = if axis == 0 {
-                        (320.0, 1680.0)
-                    } else {
-                        (180.0, 1820.0)
-                    };
-                    let coord = if side_hi {
-                        hi_lim - room as f32
-                    } else {
-                        lo_lim + room as f32
-                    };
-                    let target_pt = if axis == 0 {
-                        Vec2::new(coord, 1000.0)
-                    } else {
-                        Vec2::new(1000.0, coord)
-                    };
-                    d.cut(target_pt);
-                    d.step_at(target_pt);
-                    let signed_seq: Vec<i8> = if side_hi {
-                        seq.to_vec()
-                    } else {
-                        seq.iter().map(|v| -*v).collect()
-                    };
-                    let cmd = if axis == 0 {
-                        kick(&signed_seq, &[], 2, false)
-                    } else {
-                        kick(&[], &signed_seq, 2, false)
-                    };
-                    d.cmd(cmd);
+    for interpolate in [false, true] {
+        for spring in [false, true] {
+            let base_mode = if spring {
+                FollowMode::Spring { omega: 14.0 }
+            } else {
+                FollowMode::Lock
+            };
+            for overrun in [0, 4] {
+                for (room, exp_toward) in expected {
+                    for axis in [0usize, 1usize] {
+                        for side_hi in [false, true] {
+                            let mut cfg = shake_cfg(4, overrun, 8);
+                            cfg.interpolate = interpolate;
+                            cfg.follow = FollowConfig {
+                                mode: base_mode,
+                                ..FollowConfig::default()
+                            };
+                            let mut d = Driver::new(cfg, view640());
+                            d.cmd(CameraCommand::SetBounds {
+                                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                                transition: BoundsTransition::Cut,
+                            });
+                            let (lo_lim, hi_lim) = if axis == 0 {
+                                (320.0, 1680.0)
+                            } else {
+                                (180.0, 1820.0)
+                            };
+                            let coord = if side_hi {
+                                hi_lim - room as f32
+                            } else {
+                                lo_lim + room as f32
+                            };
+                            let target_pt = if axis == 0 {
+                                Vec2::new(coord, 1000.0)
+                            } else {
+                                Vec2::new(1000.0, coord)
+                            };
+                            d.cut(target_pt);
+                            d.step_at(target_pt);
+                            let signed_seq: Vec<i8> = if side_hi {
+                                seq.to_vec()
+                            } else {
+                                seq.iter().map(|v| -*v).collect()
+                            };
+                            let cmd = if axis == 0 {
+                                kick(&signed_seq, &[], 2, false)
+                            } else {
+                                kick(&[], &signed_seq, 2, false)
+                            };
+                            d.cmd(cmd);
 
-                    let mut toward = Vec::new();
-                    for step in 0..(seq.len() * 2) {
-                        let pose = d.step_at(target_pt);
-                        let lim = d.rig.snapshot().limits.expect("limits");
-                        assert_eq!(
-                            pose_ink(&pose, lim),
-                            Vec2::ZERO,
-                            "ov={overrun} room={room} axis={axis} side_hi={side_hi} step={step}"
-                        );
-                        if step % 2 == 0 {
-                            let s_ax = pose.shake[axis];
-                            toward.push(if side_hi { s_ax } else { -s_ax });
+                            let mut toward = Vec::new();
+                            for step in 0..(seq.len() * 2) {
+                                let pose = d.step_at(target_pt);
+                                let lim = d.rig.snapshot().limits.expect("limits");
+                                let ctx = format!(
+                                    "interp={interpolate} spring={spring} ov={overrun} room={room} axis={axis} side_hi={side_hi} step={step}"
+                                );
+                                assert_eq!(pose_ink(&pose, lim), Vec2::ZERO, "{ctx}");
+                                if interpolate {
+                                    assert_zero_sample_ink(&d, &pose, lim, &ctx);
+                                }
+                                if step % 2 == 0 {
+                                    let s_ax = pose.shake[axis];
+                                    toward.push(if side_hi { s_ax } else { -s_ax });
+                                }
+                            }
+                            assert_eq!(
+                                toward, exp_toward,
+                                "interp={interpolate} spring={spring} ov={overrun} room={room} axis={axis} side_hi={side_hi}"
+                            );
                         }
                     }
-                    assert_eq!(
-                        toward, exp_toward,
-                        "ov={overrun} room={room} axis={axis} side_hi={side_hi}"
-                    );
+                }
+
+                // Stationary narrow corridor (width = view + 2 px => total travel 2 quanta):
+                // mirroring a magnitude-4 kick off the 0-room wall clamps to opposite room (2).
+                for (x_at, kick_val, exp_shake) in [(320.0f32, -4i8, 2), (322.0f32, 4i8, -2)] {
+                    let mut cfg = shake_cfg(4, overrun, 8);
+                    cfg.interpolate = interpolate;
+                    cfg.follow = FollowConfig {
+                        mode: base_mode,
+                        ..FollowConfig::default()
+                    };
+                    let mut d = Driver::new(cfg, view640());
+                    d.cmd(CameraCommand::SetBounds {
+                        rect: Some((Vec2::ZERO, Vec2::new(642.0, 600.0))),
+                        transition: BoundsTransition::Cut,
+                    });
+                    let pt = Vec2::new(x_at, 300.0);
+                    d.cut(pt);
+                    d.step_at(pt);
+                    d.cmd(kick(&[kick_val, kick_val], &[], 2, false));
+                    let pose = d.step_at(pt);
+                    let lim = d.rig.snapshot().limits.expect("limits");
+                    assert_eq!(pose.shake.x, exp_shake);
+                    assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+                    if interpolate {
+                        assert_zero_sample_ink(&d, &pose, lim, "corridor stationary");
+                    }
                 }
             }
-        }
-
-        // Narrow corridor (width = view + 2 px => total travel 2 quanta): mirroring a magnitude-4
-        // kick off the 0-room wall clamps to the opposite wall's room (2), keeping 0 ink on both!
-        for (x_at, kick_val, exp_shake) in [(320.0f32, -4i8, 2), (322.0f32, 4i8, -2)] {
-            let mut d = Driver::new(shake_cfg(4, overrun, 8), view640());
-            d.cmd(CameraCommand::SetBounds {
-                rect: Some((Vec2::ZERO, Vec2::new(642.0, 600.0))),
-                transition: BoundsTransition::Cut,
-            });
-            let pt = Vec2::new(x_at, 300.0);
-            d.cut(pt);
-            d.step_at(pt);
-            d.cmd(kick(&[kick_val, kick_val], &[], 2, false));
-            let pose = d.step_at(pt);
-            let lim = d.rig.snapshot().limits.expect("limits");
-            assert_eq!(pose.shake.x, exp_shake);
-            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
         }
     }
 }
 
 #[test]
 fn shake_walk_into_bound_under_held_kick_pins_one_to_zero_mirror_step() {
-    // Low bound (320): walking 324 -> 320 at 1 px/tick under a held -3 kick with overrun=4.
-    let mut d = Driver::new(shake_cfg(4, 4, 8), view640());
-    d.cmd(CameraCommand::SetBounds {
-        rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
-        transition: BoundsTransition::Cut,
-    });
-    let mut x = 324.0f32;
-    d.cut(Vec2::new(x, 1000.0));
-    d.step_at(Vec2::new(x, 1000.0));
-    d.cmd(kick(&[-3; 12], &[], 2, false));
+    use engine_camera::{FollowConfig, FollowMode};
 
-    let mut shakes_lo = Vec::new();
-    let mut edge_offsets_lo = Vec::new();
-    for _ in 0..6 {
-        x = (x - 1.0).max(320.0);
-        let pose = d.step_at(Vec2::new(x, 1000.0));
-        let lim = d.rig.snapshot().limits.expect("limits");
-        assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
-        shakes_lo.push(pose.shake.x);
-        edge_offsets_lo.push(pose.position().x - 320.0);
+    for interpolate in [false, true] {
+        let mut base = shake_cfg(4, 4, 8);
+        base.interpolate = interpolate;
+        base.follow = FollowConfig {
+            mode: FollowMode::Lock,
+            ..FollowConfig::default()
+        };
+
+        // Low bound (320): walking 324 -> 320 at 1 px/tick under a held -3 kick with overrun=4.
+        let mut d = Driver::new(base.clone(), view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        let mut x = 324.0f32;
+        d.cut(Vec2::new(x, 1000.0));
+        d.step_at(Vec2::new(x, 1000.0));
+        d.cmd(kick(&[-3; 12], &[], 2, false));
+
+        let mut shakes_lo = Vec::new();
+        let mut edge_offsets_lo = Vec::new();
+        for _ in 0..6 {
+            x = (x - 1.0).max(320.0);
+            let pose = d.step_at(Vec2::new(x, 1000.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d, &pose, lim, "walk_in_lo");
+            }
+            shakes_lo.push(pose.shake.x);
+            edge_offsets_lo.push(pose.position().x - 320.0);
+        }
+        assert_eq!(shakes_lo, [-3, -2, -1, 3, 3, 3], "interp={interpolate}");
+        assert_eq!(
+            edge_offsets_lo,
+            [0.0, 0.0, 0.0, 3.0, 3.0, 3.0],
+            "interp={interpolate}"
+        );
+
+        // High bound (1680): walking 1676 -> 1680 at 1 px/tick under a held +3 kick with overrun=4.
+        let mut d = Driver::new(base, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        let mut x = 1676.0f32;
+        d.cut(Vec2::new(x, 1000.0));
+        d.step_at(Vec2::new(x, 1000.0));
+        d.cmd(kick(&[3; 12], &[], 2, false));
+
+        let mut shakes_hi = Vec::new();
+        for _ in 0..6 {
+            x = (x + 1.0).min(1680.0);
+            let pose = d.step_at(Vec2::new(x, 1000.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d, &pose, lim, "walk_in_hi");
+            }
+            shakes_hi.push(pose.shake.x);
+        }
+        assert_eq!(shakes_hi, [3, 2, 1, -3, -3, -3], "interp={interpolate}");
     }
-    // Rooms 3, 2, 1 clamp to -3, -2, -1 (view edge pinned at 0); reaching room 0 mirrors to +3
-    // (view edge jumps from 0 to +3 == |s|, never going negative).
-    assert_eq!(shakes_lo, [-3, -2, -1, 3, 3, 3]);
-    assert_eq!(edge_offsets_lo, [0.0, 0.0, 0.0, 3.0, 3.0, 3.0]);
-
-    // High bound (1680): walking 1676 -> 1680 at 1 px/tick under a held +3 kick with overrun=4.
-    let mut d = Driver::new(shake_cfg(4, 4, 8), view640());
-    d.cmd(CameraCommand::SetBounds {
-        rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
-        transition: BoundsTransition::Cut,
-    });
-    let mut x = 1676.0f32;
-    d.cut(Vec2::new(x, 1000.0));
-    d.step_at(Vec2::new(x, 1000.0));
-    d.cmd(kick(&[3; 12], &[], 2, false));
-
-    let mut shakes_hi = Vec::new();
-    for _ in 0..6 {
-        x = (x + 1.0).min(1680.0);
-        let pose = d.step_at(Vec2::new(x, 1000.0));
-        let lim = d.rig.snapshot().limits.expect("limits");
-        assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
-        shakes_hi.push(pose.shake.x);
-    }
-    assert_eq!(shakes_hi, [3, 2, 1, -3, -3, -3]);
 }
 
 #[test]
 fn shake_mirror_and_clamp_across_symmetric_extents_grids_quanta_low_level_and_rumbles() {
-    use engine_camera::{BoundsConfig, BoundsExtents};
+    use engine_camera::{BoundsConfig, BoundsExtents, FollowConfig, FollowMode};
 
-    // 1. Symmetric extents (even 640 and odd 683 logical widths).
+    // 1. Symmetric extents: assert exact 0 ink at rooms 0, 1, 2 on both walls!
     for v in [view640(), view(683, 384, 2, 2)] {
         let mut cfg = shake_cfg(4, 3, 8);
         cfg.bounds.extents = BoundsExtents::Symmetric;
         cfg.quantize = QuantizeConfig {
-            rest_quantum_px: Some(0.5),
-            moving: MovingQuantize::SceneTexel,
+            rest_quantum_px: Some(1.0 / 256.0),
+            moving: MovingQuantize::SubPixel,
         };
-        let mut d = Driver::new(cfg, v);
-        d.cmd(CameraCommand::SetBounds {
-            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
-            transition: BoundsTransition::Cut,
-        });
-        d.cut(Vec2::new(-100.0, 1000.0));
-        d.step_at(Vec2::new(-100.0, 1000.0));
-        d.cmd(kick(&[-3, 2], &[], 2, false));
-        let p0 = d.step_at(Vec2::new(-100.0, 1000.0));
-        assert_eq!(p0.shake.x, 3, "Symmetric 0-room mirrors inward: {v:?}");
-        let lim = d.rig.snapshot().limits.expect("limits");
-        assert!(p0.position().x >= lim.0.x - 0.5 && p0.position().x <= lim.1.x);
+        for side_hi in [false, true] {
+            for (room, exp_toward) in [(0, -3), (1, 1), (2, 2)] {
+                let mut d = Driver::new(cfg.clone(), v);
+                d.cmd(CameraCommand::SetBounds {
+                    rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                    transition: BoundsTransition::Cut,
+                });
+                let _ = d.step_at(Vec2::new(1000.0, 1000.0));
+                let lim = d.rig.snapshot().limits.expect("limits");
+                let cx = if side_hi {
+                    lim.1.x - room as f32
+                } else {
+                    lim.0.x + room as f32
+                };
+                let k = if side_hi { 3i8 } else { -3i8 };
+                d.cut(Vec2::new(cx, 1000.0));
+                d.step_at(Vec2::new(cx, 1000.0));
+                d.cmd(kick(&[k, k], &[], 2, false));
+                let p0 = d.step_at(Vec2::new(cx, 1000.0));
+                let toward = if side_hi { p0.shake.x } else { -p0.shake.x };
+                assert_eq!(
+                    toward, exp_toward,
+                    "Symmetric side_hi={side_hi} room={room} {v:?}"
+                );
+                assert_eq!(
+                    pose_ink(&p0, lim),
+                    Vec2::ZERO,
+                    "Symmetric exact 0 ink side_hi={side_hi} room={room} {v:?}"
+                );
+            }
+        }
     }
 
-    // 2. SubPixel and SceneTexel moving grids with fractional centres.
-    for moving in [MovingQuantize::SubPixel, MovingQuantize::SceneTexel] {
-        let cfg = CameraRigConfig {
-            quantize: QuantizeConfig {
-                rest_quantum_px: Some(1.0 / 256.0),
-                moving,
-            },
-            ..shake_cfg(4, 3, 8)
-        };
-        let mut d = Driver::new(cfg, view(640, 360, 2, 2));
-        d.cmd(CameraCommand::SetBounds {
-            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
-            transition: BoundsTransition::Cut,
-        });
-        // 320.5 has 0 whole 1-px quanta to 320.0 -> mirrors -3 to +3; 321.5 has 1 -> clamps to -1.
-        for (cx, expected_x) in [(320.5f32, 3), (321.5f32, -1)] {
-            let pt = Vec2::new(cx, 1000.0);
-            d.cut(pt);
-            d.step_at(pt);
+    // 2. Moving camera (!settled) on SubPixel and SceneTexel moving grids with interpolate off & on!
+    for interpolate in [false, true] {
+        for moving in [MovingQuantize::SubPixel, MovingQuantize::SceneTexel] {
+            let cfg = CameraRigConfig {
+                follow: FollowConfig {
+                    mode: FollowMode::Spring { omega: 6.0 },
+                    ..FollowConfig::default()
+                },
+                quantize: QuantizeConfig {
+                    rest_quantum_px: Some(1.0),
+                    moving,
+                },
+                interpolate,
+                ..shake_cfg(4, 3, 8)
+            };
+            // Start at 320.0, pull toward 400.0 so step 1 moves ~0.374 px and lands at 320.375
+            // (SubPixel) / 320.5 (SceneTexel) with !settled (room 0 -> mirrors -3 to +3).
+            let mut d = Driver::new(cfg.clone(), view(640, 360, 2, 2));
+            d.cmd(CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                transition: BoundsTransition::Cut,
+            });
+            d.cut(Vec2::new(320.0, 1000.0));
+            d.step_at(Vec2::new(320.0, 1000.0));
             d.cmd(kick(&[-3, -3], &[], 2, false));
-            let pose = d.step_at(pt);
+            let p_r0 = d.step_at(Vec2::new(400.0, 1000.0));
+            assert!(
+                !d.rig.snapshot().settled,
+                "must exercise moving grid (!settled): {moving:?}"
+            );
+            assert!(
+                p_r0.center.x > 320.0 && p_r0.center.x < 321.0,
+                "expected fractional room-0 centre, got {}",
+                p_r0.center.x
+            );
             let lim = d.rig.snapshot().limits.expect("limits");
-            assert_eq!(pose.shake.x, expected_x, "{moving:?} cx={cx}");
-            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO, "{moving:?} cx={cx}");
+            assert_eq!(p_r0.shake.x, 3, "{moving:?} interp={interpolate}");
+            assert_eq!(pose_ink(&p_r0, lim), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d, &p_r0, lim, "moving_grid_r0");
+            }
+
+            // Fresh moving camera starting at 321.0 pulled toward 401.0 so step 1 lands at
+            // 321.375 (SubPixel) / 321.5 (SceneTexel) with !settled (room 1 -> clamps -3 to -1).
+            let mut d2 = Driver::new(cfg, view(640, 360, 2, 2));
+            d2.cmd(CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                transition: BoundsTransition::Cut,
+            });
+            d2.cut(Vec2::new(321.0, 1000.0));
+            d2.step_at(Vec2::new(321.0, 1000.0));
+            d2.cmd(kick(&[-3, -3], &[], 2, false));
+            let p_r1 = d2.step_at(Vec2::new(401.0, 1000.0));
+            assert!(!d2.rig.snapshot().settled);
+            assert!(
+                p_r1.center.x > 321.0 && p_r1.center.x < 322.0,
+                "expected fractional room-1 centre, got {}",
+                p_r1.center.x
+            );
+            let lim2 = d2.rig.snapshot().limits.expect("limits");
+            assert_eq!(p_r1.shake.x, -1, "{moving:?} interp={interpolate}");
+            assert_eq!(pose_ink(&p_r1, lim2), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d2, &p_r1, lim2, "moving_grid_r1");
+            }
         }
     }
 
     // 3. quantum_px != 1.0 (0.5 px and 2.0 px quanta).
     for (q, dist, kick_q, exp_q) in [
-        (0.5f32, 0.25f32, -3i8, 3), // 0.25 / 0.5 -> room 0 -> mirrors +3 quanta (+1.5 px)
-        (0.5f32, 0.75f32, -3i8, -1), // 0.75 / 0.5 -> room 1 -> clamps -1 quantum (-0.5 px)
-        (2.0f32, 1.5f32, -3i8, 3),  // 1.5 / 2.0 -> room 0 -> mirrors +3 quanta (+6.0 px)
-        (2.0f32, 2.5f32, -3i8, -1), // 2.5 / 2.0 -> room 1 -> clamps -1 quantum (-2.0 px)
+        (0.5f32, 0.25f32, -3i8, 3),
+        (0.5f32, 0.75f32, -3i8, -1),
+        (2.0f32, 1.5f32, -3i8, 3),
+        (2.0f32, 2.5f32, -3i8, -1),
     ] {
         let cfg = CameraRigConfig {
             shake: ShakeConfig {
@@ -825,7 +975,6 @@ fn shake_mirror_and_clamp_across_symmetric_extents_grids_quanta_low_level_and_ru
         let pt = Vec2::new(320.0 + room as f32, 1000.0);
         d.cut(pt);
         d.step_at(pt);
-        // [-4, 3, -2, 0] under Low halves to [-2, 1, -1, 0]; at room 0 negative values mirror positive!
         d.cmd(kick(&[-4, 3, -2, 0], &[], 2, false));
         let got: Vec<i32> = (0..8)
             .step_by(2)
@@ -888,7 +1037,10 @@ fn shake_mirror_and_clamp_across_symmetric_extents_grids_quanta_low_level_and_ru
 #[test]
 fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_phase_rounding() {
     use common::target;
-    use engine_camera::{Engage, FollowConfig, FollowMode, LookaheadConfig, StopPolicy};
+    use engine_camera::{
+        Engage, FollowConfig, FollowMode, LookaheadConfig, ShotHold, ShotMove, StampedCommand,
+        StopPolicy,
+    };
 
     // 1. Spring + interpolate: resting on low/high bound, jumping inward under repeated kicks.
     for (start_x, goal_x, k_val) in [(100.0f32, 420.0f32, -4i8), (1900.0f32, 1580.0f32, 4i8)] {
@@ -927,24 +1079,96 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
         }
     }
 
-    // 2. Cut step with interpolate=true uses [c, c], not the pre-cut previous centre: cutting
-    //    from the 0-room wall (320) to an interior point (500) keeps a negative kick negative!
+    // 2. Stamped Cut and stamped non-target-phase center_cut applied in S1 under Spring +
+    //    interpolate=true use [c, c], NOT the pre-cut previous centre at the 0-room wall (320):
+    //    cutting from 320 to 500 keeps a -3 kick negative (-3) rather than mirroring to +3!
+    //    (Kills both m7 and m7b!)
     {
-        let mut cfg = shake_cfg(4, 4, 8);
-        cfg.interpolate = true;
-        let mut d = Driver::new(cfg, view640());
+        let spring_interp = CameraRigConfig {
+            follow: FollowConfig {
+                mode: FollowMode::Spring { omega: 12.0 },
+                ..FollowConfig::default()
+            },
+            interpolate: true,
+            ..shake_cfg(4, 4, 8)
+        };
+
+        // (a) Stamped CameraCommand::Cut in S1 (tests cut_this_step -> kills m7).
+        let mut d = Driver::new(spring_interp.clone(), view640());
         d.cmd(CameraCommand::SetBounds {
             rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
             transition: BoundsTransition::Cut,
         });
         d.cut(Vec2::new(320.0, 1000.0));
         d.step_at(Vec2::new(320.0, 1000.0));
-        d.cmd(CameraCommand::Cut {
-            focus: Vec3::new(500.0, 1000.0, 0.0),
-        });
-        d.cmd(kick(&[-3, -3], &[], 2, false));
+        assert_eq!(d.rig.pose().center.x, 320.0);
+        let next_tick = d.tick + 1;
+        d.rig.command(StampedCommand::at(
+            next_tick,
+            CameraCommand::Cut {
+                focus: Vec3::new(500.0, 1000.0, 0.0),
+            },
+        ));
+        d.rig.command(StampedCommand::at(
+            next_tick,
+            kick(&[-3, -3], &[], 2, false),
+        ));
         let pose = d.step_at(Vec2::new(500.0, 1000.0));
-        assert_eq!(pose.shake.x, -3);
+        assert_eq!(pose.center.x, 500.0);
+        assert_eq!(d.rig.previous_pose().center.x, 500.0);
+        assert_eq!(pose.shake.x, -3, "stamped S1 Cut must use [c, c]");
+
+        // (b) Stamped PushShot (enter: Cut) in S1 under Spring (tests center_cut && !target_phase() -> kills m7b).
+        let mut d2 = Driver::new(spring_interp, view640());
+        d2.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d2.cut(Vec2::new(320.0, 1000.0));
+        d2.step_at(Vec2::new(320.0, 1000.0));
+        let next_tick = d2.tick + 1;
+        d2.rig.command(StampedCommand::at(
+            next_tick,
+            CameraCommand::PushShot(Shot {
+                id: ShotId(7),
+                focus: ShotFocus::Point(Vec3::new(500.0, 1000.0, 0.0)),
+                enter: ShotMove::Cut,
+                hold: ShotHold::UntilReleased,
+                bypass_bounds: false,
+                ..Shot::default()
+            }),
+        ));
+        d2.rig.command(StampedCommand::at(
+            next_tick,
+            kick(&[-3, -3], &[], 2, false),
+        ));
+        let pose2 = d2.step_at(Vec2::new(320.0, 1000.0));
+        assert_eq!(pose2.center.x, 500.0);
+        assert_eq!(d2.rig.previous_pose().center.x, 500.0);
+        assert_eq!(pose2.shake.x, -3, "stamped S1 Shot Cut must use [c, c]");
+
+        // (c) Non-cut step from 320 -> 325 starting a fresh -3 kick: interpolate=false uses [c, c]
+        //     (room_lo = 5 -> -3, killing m8!), whereas interpolate=true uses swept [320, 325]
+        //     (room_lo = 0 -> mirrors to +3, killing m2!).
+        for (interp, exp_shake) in [(false, -3), (true, 3)] {
+            let mut cfg_c = shake_cfg(4, 4, 8);
+            cfg_c.interpolate = interp;
+            cfg_c.follow = FollowConfig {
+                mode: FollowMode::Lock,
+                ..FollowConfig::default()
+            };
+            let mut dc = Driver::new(cfg_c, view640());
+            dc.cmd(CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                transition: BoundsTransition::Cut,
+            });
+            dc.cut(Vec2::new(320.0, 1000.0));
+            dc.step_at(Vec2::new(320.0, 1000.0));
+            dc.cmd(kick(&[-3, -3], &[], 2, false));
+            let pc = dc.step_at(Vec2::new(325.0, 1000.0));
+            assert_eq!(pc.center.x, 325.0);
+            assert_eq!(pc.shake.x, exp_shake, "interp={interp} step 320->325");
+        }
     }
 
     // 3. Lock + interpolate (target_phase), including opposing focus_s + lead half-texel rounding!
@@ -977,8 +1201,6 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
             rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
             transition: BoundsTransition::Cut,
         });
-        // Sweep scripted sub-texel reversals right against both low (320) and high (1680) walls,
-        // driving focus_s inward across 0.5/n while lead slews outward across 0.5/n!
         let mut rng = XorShift(0x7149_0004 ^ (v.texels_per_px() as u64));
         for wall_hi in [false, true] {
             let wall_x = if wall_hi { 1680.0f32 } else { 320.0f32 };
@@ -1020,10 +1242,8 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
             }
         }
     }
-    // 4. Exact target_phase opposing focus_s + lead rounding witness (#1667 #4):
-    //    prev.center.x == 321.0 (320.505 -> 321 + lead 0.49 -> 0) and
-    //    curr.center.x == 321.0 (320.485 -> 320 + lead 0.51 -> 1), yet at alpha = 0.4
-    //    s = 320.497 -> 320 and l = 0.498 -> 0 give sample(0.4).center.x == 320.0!
+
+    // 4. Exact target_phase opposing focus_s + lead rounding witness (#1667 #4).
     {
         let witness_cfg = CameraRigConfig {
             follow: FollowConfig {
@@ -1055,7 +1275,6 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
         });
         let p0 = Vec2::new(320.505, 1000.0);
         d.cut(p0);
-        // Slew lead up in 0.02 increments until lead.x == 0.48 (24 steps: round(0.48) == 0).
         for _ in 0..24 {
             d.step(&[target(p0, Some(Vec2::new(5.0, 0.0)), true)]);
         }
@@ -1065,8 +1284,6 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
             "lead={:?}",
             d.rig.snapshot().lead
         );
-        // Step 25: focus steps down across 320.5 (320.505 -> 320.485, snap 321 -> 320) while
-        // lead slews up across 0.5 (0.48 -> 0.50, round 0 -> 1), keeping step center at 321.0!
         d.cmd(kick(&[-3, -3], &[], 2, false));
         let pose = d.step(&[target(
             Vec2::new(320.485, 1000.0),
@@ -1086,5 +1303,601 @@ fn shake_interpolated_swept_span_keeps_zero_ink_across_spring_lock_and_target_ph
             "room 0 at mid-tick sample mirrors -3 to +3"
         );
         assert_eq!(pose_ink(&mid, lim), Vec2::ZERO);
+    }
+}
+
+/// E1: When the step centre `c` has whole-quantum room on >= 1 side, `overrun_px` is NEVER used;
+/// if the swept span `[c_lo, c_hi]` touches both walls (`room_lo == 0 && room_hi == 0`), shake is
+/// `0` for that tick rather than `±overrun_px`.
+#[test]
+fn shake_e1_step_center_overrun_vs_wall_to_wall_swept_span() {
+    use engine_camera::{FollowConfig, FollowMode};
+
+    for spring in [false, true] {
+        let cfg = CameraRigConfig {
+            follow: FollowConfig {
+                mode: if spring {
+                    FollowMode::Spring { omega: 40.0 }
+                } else {
+                    FollowMode::Lock
+                },
+                ..FollowConfig::default()
+            },
+            interpolate: true,
+            ..shake_cfg(4, 4, 8)
+        };
+
+        // (a) Narrow 642 px corridor (limits [320, 322]): jumping 320 -> 322 sweeps both walls
+        // while c has room -> shake is 0 and sample ink is 0 across all alpha!
+        for k_val in [-4i8, 4i8] {
+            let mut d = Driver::new(cfg.clone(), view640());
+            d.cmd(CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(642.0, 600.0))),
+                transition: BoundsTransition::Cut,
+            });
+            d.cut(Vec2::new(320.0, 300.0));
+            d.step_at(Vec2::new(320.0, 300.0));
+            d.cmd(kick(&[k_val; 4], &[], 2, false));
+            let pose = d.step_at(Vec2::new(340.0, 300.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose.center.x, 322.0);
+            assert_eq!(
+                pose.shake.x, 0,
+                "E1 corridor wall-to-wall span must give shake 0 (spring={spring}, k={k_val})"
+            );
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+            assert_zero_sample_ink(&d, &pose, lim, "E1 corridor");
+        }
+
+        // (b) Long jump 300 -> 1700 in a 2000 px level (limits [320, 1680]) under Lock + interpolate:
+        // span is [320, 1680] (both span rooms 0 while c = 1680 has cen_lo = 1360) -> shake 0, ink 0!
+        if !spring {
+            for k_val in [-4i8, 4i8] {
+                let mut d = Driver::new(cfg.clone(), view640());
+                d.cmd(CameraCommand::SetBounds {
+                    rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                    transition: BoundsTransition::Cut,
+                });
+                d.cut(Vec2::new(300.0, 1000.0));
+                d.step_at(Vec2::new(300.0, 1000.0));
+                d.cmd(kick(&[k_val; 4], &[], 2, false));
+                let pose = d.step_at(Vec2::new(1700.0, 1000.0));
+                let lim = d.rig.snapshot().limits.expect("limits");
+                assert_eq!(pose.center.x, 1680.0);
+                assert_eq!(pose.shake.x, 0, "E1 long jump k={k_val}");
+                assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+                assert_zero_sample_ink(&d, &pose, lim, "E1 long jump");
+            }
+        }
+    }
+}
+
+/// E2: `center_cut` resets `prev = curr` without resetting `prev_focus_s` or `prev_l`, so
+/// `target_phase()` keeps the swept focus/lead span on `dead_zone == 0` axes across stamped and
+/// immediate `SetBounds { Cut }` and across a shot exiting by cut (while `Spring` uses `[c, c]`).
+#[test]
+fn shake_e2_target_phase_preserves_swept_span_across_bounds_and_shot_center_cuts() {
+    use engine_camera::{FollowConfig, FollowMode, ShotHold, ShotMove, StampedCommand};
+
+    // 1. Stamped SetBounds { Cut } changing max.y under Spring: center_cut resets prev=curr -> [c, c].
+    {
+        let cfg = CameraRigConfig {
+            follow: FollowConfig {
+                mode: FollowMode::Spring { omega: 14.0 },
+                ..FollowConfig::default()
+            },
+            interpolate: true,
+            ..shake_cfg(4, 4, 8)
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 1000.0));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        let next = d.tick + 1;
+        d.rig.command(StampedCommand::at(
+            next,
+            CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2001.0))),
+                transition: BoundsTransition::Cut,
+            },
+        ));
+        d.rig
+            .command(StampedCommand::at(next, kick(&[-3, -3], &[], 2, false)));
+        let pose = d.step_at(Vec2::new(400.0, 1000.0));
+        assert!(pose.center.x >= 321.0);
+        let room_lo = (pose.center.x - 320.0).floor() as i32;
+        assert_eq!(pose.shake.x, (-3).max(-room_lo));
+    }
+
+    // 2. Lock + interpolate (interpolated_lock): focus steps 300 -> 321 under -3 kick while a
+    //    SetBounds { Cut } changes max.y (both stamped in S1 and unstamped immediate after step).
+    //    sample(alpha) still lerps focus 300 -> 321 (visiting 320 at small alpha), so shake MUST
+    //    mirror to +3 with 0 sample ink!
+    for immediate in [false, true] {
+        let mut cfg = CameraRigConfig::interpolated_lock();
+        cfg.shake = ShakeConfig {
+            quantum_px: 1.0,
+            cap_px: IVec2::splat(4),
+            overrun_px: IVec2::splat(4),
+            max_starts_per_s: 8,
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        let a = Vec2::new(300.0, 1000.0);
+        d.cut(a);
+        d.step_at(a);
+        d.step_at(a);
+        d.cmd(kick(&[-3; 6], &[], 2, false));
+        let new_rect = (Vec2::ZERO, Vec2::new(2000.0, 2001.0));
+        if !immediate {
+            d.rig.command(StampedCommand::at(
+                d.tick + 1,
+                CameraCommand::SetBounds {
+                    rect: Some(new_rect),
+                    transition: BoundsTransition::Cut,
+                },
+            ));
+        }
+        let pose = d.step_at(Vec2::new(321.0, 1000.0));
+        let pose = if immediate {
+            d.cmd(CameraCommand::SetBounds {
+                rect: Some(new_rect),
+                transition: BoundsTransition::Cut,
+            });
+            d.rig.pose()
+        } else {
+            pose
+        };
+        let lim = d.rig.snapshot().limits.expect("limits");
+        assert_eq!(pose.center.x, 321.0);
+        assert_eq!(
+            pose.shake.x, 3,
+            "E2 target_phase SetBounds Cut (immediate={immediate}) must keep swept span"
+        );
+        assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+        assert_zero_sample_ink(&d, &pose, lim, "E2 bounds cut");
+    }
+
+    // 3. Dead-zone != 0 axis on target_phase with SetBounds { Cut } uses p0 = c (since set_pose
+    //    sets prev = curr, sample's fallback lerp stays at c).
+    {
+        let mut cfg = CameraRigConfig::interpolated_lock();
+        cfg.follow.dead_zone = Vec2::new(2.0, 0.0);
+        cfg.shake = ShakeConfig {
+            quantum_px: 1.0,
+            cap_px: IVec2::splat(4),
+            overrun_px: IVec2::splat(4),
+            max_starts_per_s: 8,
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 1000.0));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        let next = d.tick + 1;
+        d.rig.command(StampedCommand::at(
+            next,
+            CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2001.0))),
+                transition: BoundsTransition::Cut,
+            },
+        ));
+        d.rig
+            .command(StampedCommand::at(next, kick(&[-3, -3], &[], 2, false)));
+        let pose = d.step_at(Vec2::new(324.0, 1000.0));
+        let lim = d.rig.snapshot().limits.expect("limits");
+        assert_eq!(pose.center.x, 322.0);
+        assert_eq!(pose.shake.x, -2, "dead_zone axis uses p0 = c on center_cut");
+        assert_zero_sample_ink(&d, &pose, lim, "E2 dead_zone bounds cut");
+    }
+
+    // 4. Shot exit by Cut under Lock + interpolate (interpolated_lock): when the shot pops in S9,
+    //    shots becomes empty so target_phase() resumes with prev_focus_s = 320 -> focus_s = 321!
+    {
+        let mut cfg = CameraRigConfig::interpolated_lock();
+        cfg.shake = ShakeConfig {
+            quantum_px: 1.0,
+            cap_px: IVec2::splat(4),
+            overrun_px: IVec2::splat(4),
+            max_starts_per_s: 8,
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 1000.0));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        d.cmd(CameraCommand::PushShot(Shot {
+            id: ShotId(9),
+            focus: ShotFocus::Point(Vec3::new(600.0, 1000.0, 0.0)),
+            enter: ShotMove::Cut,
+            exit: ShotMove::Cut,
+            hold: ShotHold::UntilReleased,
+            bypass_bounds: false,
+            ..Shot::default()
+        }));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        assert_eq!(d.rig.pose().center.x, 600.0);
+
+        d.cmd(CameraCommand::ReleaseShot(ShotId(9)));
+        d.cmd(kick(&[-3; 4], &[], 2, false));
+        let pose = d.step_at(Vec2::new(321.0, 1000.0));
+        let lim = d.rig.snapshot().limits.expect("limits");
+        assert_eq!(pose.center.x, 321.0);
+        assert_eq!(
+            pose.shake.x, 3,
+            "E2 shot exit by cut resumes target_phase span"
+        );
+        assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+        assert_zero_sample_ink(&d, &pose, lim, "E2 shot exit by cut");
+    }
+}
+
+/// E3: `glam::Vec2::lerp(a, a, alpha)` (`a * (1 - alpha) + a * alpha`) can round 1 ulp below `a`
+/// (e.g. `a = 320.5` at `alpha = 1.0 / 6.0`), stepping `packer_snap` down from `321` to `320`.
+/// Widening raw lerp endpoints in `shake_center_span` keeps `0` sample ink without touching `sample()`.
+#[test]
+fn shake_e3_glam_lerp_ulp_dip_on_half_texel_focus_keeps_zero_sample_ink() {
+    use common::target;
+
+    // Confirm glam's 1-ulp dip at 320.5, alpha = 1/6.
+    let dip = Vec2::new(320.5, 1000.0)
+        .lerp(Vec2::new(320.5, 1000.0), 1.0 / 6.0)
+        .x;
+    assert!(
+        dip < 320.5,
+        "expected glam lerp 1-ulp dip at 320.5, got {dip}"
+    );
+
+    for ov in [0, 4] {
+        for fx in [320.5f32, 321.5, 1679.5] {
+            let mut cfg = CameraRigConfig::interpolated_lock();
+            cfg.shake = ShakeConfig {
+                quantum_px: 1.0,
+                cap_px: IVec2::splat(4),
+                overrun_px: IVec2::splat(ov),
+                max_starts_per_s: 8,
+            };
+            let mut d = Driver::new(cfg, view640());
+            d.cmd(CameraCommand::SetBounds {
+                rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+                transition: BoundsTransition::Cut,
+            });
+            let p = Vec2::new(fx, 1000.0);
+            let k_val = if fx > 1000.0 { 4i8 } else { -4i8 };
+            d.cut(p);
+            d.step(&[target(p, None, false)]);
+            d.step(&[target(p, None, false)]);
+            d.cmd(kick(&[k_val; 4], &[], 2, false));
+            let pose = d.step(&[target(p, None, false)]);
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+
+            if (fx - 320.5).abs() < 1.0e-6 {
+                assert_eq!(d.rig.sample(1.0 / 6.0).center.x, 320.0);
+                assert_eq!(pose.shake.x, 4, "ov={ov} fx={fx} must mirror -4 to +4");
+            }
+            for k in 0..=144 {
+                let s = d.rig.sample(k as f32 / 144.0);
+                assert_eq!(
+                    pose_ink(&s, lim),
+                    Vec2::ZERO,
+                    "E3 sample ink at k={k}/144 ov={ov} fx={fx}"
+                );
+            }
+        }
+    }
+}
+
+/// R-HOLD: A held raw shake value may change under the room rule ONLY when `raw != last_raw` or
+/// when keeping `last_bounded` would now show ink across `[c_lo, c_hi]`.
+#[test]
+fn shake_r_hold_prevents_mirror_flicker_on_wall_jitter_and_walk_away() {
+    use engine_camera::{CameraRig, FollowConfig, FollowMode, RigInput};
+
+    // 1. Jitter 320 <-> 321 at 0-room wall under held -3: constant +3 (no +3 / -1 flicker!).
+    for interpolate in [false, true] {
+        let mut cfg = shake_cfg(4, 4, 8);
+        cfg.interpolate = interpolate;
+        cfg.follow = FollowConfig {
+            mode: FollowMode::Lock,
+            ..FollowConfig::default()
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 1000.0));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        d.cmd(kick(&[-3; 8], &[], 2, false));
+        let xs = [320.0f32, 321.0, 320.0, 321.0, 320.0, 321.0];
+        let mut got = Vec::new();
+        for &x in &xs {
+            let pose = d.step_at(Vec2::new(x, 1000.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d, &pose, lim, "r_hold_jitter");
+            }
+            got.push(pose.shake.x);
+        }
+        assert_eq!(
+            got,
+            [3, 3, 3, 3, 3, 3],
+            "R-HOLD jitter interp={interpolate}"
+        );
+    }
+
+    // 2. Walking 1 px/tick AWAY from low wall (320 -> 325) under held -3 keeps +3 while -3 is
+    //    held, then switches cleanly when raw changes to -2!
+    for interpolate in [false, true] {
+        let mut cfg = shake_cfg(4, 4, 8);
+        cfg.interpolate = interpolate;
+        cfg.follow = FollowConfig {
+            mode: FollowMode::Lock,
+            ..FollowConfig::default()
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        let mut x = 320.0f32;
+        d.cut(Vec2::new(x, 1000.0));
+        d.step_at(Vec2::new(x, 1000.0));
+        // 3 knots of -3 (6 ticks: tick 0 at 320, ticks 1..5 walking 321..325), then 1 knot of -2 (2 ticks).
+        d.cmd(kick(&[-3, -3, -3, -2], &[], 2, false));
+        let p0 = d.step_at(Vec2::new(x, 1000.0));
+        assert_eq!(p0.shake.x, 3);
+        let mut walk_away = Vec::new();
+        for _ in 0..7 {
+            x += 1.0;
+            let pose = d.step_at(Vec2::new(x, 1000.0));
+            let lim = d.rig.snapshot().limits.expect("limits");
+            assert_eq!(pose_ink(&pose, lim), Vec2::ZERO);
+            if interpolate {
+                assert_zero_sample_ink(&d, &pose, lim, "r_hold_walk_away");
+            }
+            walk_away.push(pose.shake.x);
+        }
+        // Ticks 1..5 keep +3 while raw == -3; ticks 6..7 see raw == -2 != -3 and evaluate -2!
+        assert_eq!(
+            walk_away,
+            [3, 3, 3, 3, 3, -2, -2],
+            "R-HOLD walk away interp={interpolate}"
+        );
+    }
+
+    // 3. Composition of R-HOLD with E1: mirrored +2 held at 320 in a 642 px corridor ([320, 322]),
+    //    then jumping 320 -> 322 with interpolate=true makes span rooms (0, 0) while cen_lo = 2,
+    //    so prev_b (+2 > room_hi 0) leaks -> drops to 0 (0 sample ink)!
+    {
+        let mut cfg = CameraRigConfig::interpolated_lock();
+        cfg.shake = ShakeConfig {
+            quantum_px: 1.0,
+            cap_px: IVec2::splat(4),
+            overrun_px: IVec2::splat(4),
+            max_starts_per_s: 8,
+        };
+        let mut d = Driver::new(cfg, view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(642.0, 600.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 300.0));
+        d.step_at(Vec2::new(320.0, 300.0));
+        d.cmd(kick(&[-2; 6], &[], 2, false));
+        let p1 = d.step_at(Vec2::new(320.0, 300.0));
+        assert_eq!(p1.shake.x, 2);
+        let p2 = d.step_at(Vec2::new(322.0, 300.0));
+        let lim = d.rig.snapshot().limits.expect("limits");
+        assert_eq!(p2.shake.x, 0, "R-HOLD + E1 corridor span must drop +2 to 0");
+        assert_zero_sample_ink(&d, &p2, lim, "R-HOLD + E1");
+    }
+
+    // 4. Serde snapshot round-trip mid-hold + ShakeLevel::Off / tick-rewind reset!
+    {
+        let mut d = Driver::new(shake_cfg(4, 4, 8), view640());
+        d.cmd(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        d.cut(Vec2::new(320.0, 1000.0));
+        d.step_at(Vec2::new(320.0, 1000.0));
+        d.cmd(kick(&[-3; 6], &[], 2, false));
+        let p0 = d.step_at(Vec2::new(320.0, 1000.0));
+        assert_eq!(p0.shake.x, 3);
+
+        // Serialize mid-hold before stepping to 321, deserialize, and verify identical +3 hold!
+        let json = serde_json::to_string(&d.rig).expect("serialize CameraRig");
+        let mut restored: CameraRig = serde_json::from_str(&json).expect("deserialize CameraRig");
+        let next_tick = d.tick + 1;
+        let targets = [common::target(Vec2::new(321.0, 1000.0), None, false)];
+        let live_pose = d.step_at(Vec2::new(321.0, 1000.0));
+        let rest_pose = restored.step(&RigInput {
+            tick: next_tick,
+            targets: &targets,
+            view: view640(),
+            prefs: CameraMotionPrefs::FULL,
+        });
+        assert_eq!(live_pose.shake.x, 3);
+        assert_eq!(
+            rest_pose, live_pose,
+            "serde round-trip mid-hold must match bit-for-bit"
+        );
+
+        // ShakeLevel::Off clears last_raw / last_bounded so a subsequent -3 at room 323 starts at -3!
+        d.prefs = CameraMotionPrefs {
+            shake: ShakeLevel::Off,
+            ..CameraMotionPrefs::FULL
+        };
+        assert_eq!(d.step_at(Vec2::new(323.0, 1000.0)).shake.x, 0);
+        d.prefs = CameraMotionPrefs::FULL;
+        d.cmd(kick(&[-3, -3], &[], 2, false));
+        assert_eq!(d.step_at(Vec2::new(323.0, 1000.0)).shake.x, -3);
+    }
+}
+
+/// Widened property sweep across Exact & Symmetric extents, quantum_px in [0.5, 1.0, 2.0],
+/// ShakeLevel::Low & Full, kicks & rumbles, and interpolate off & on: 0 shake-caused ink at
+/// every step and sample whenever the step centre has whole-quantum room on >= 1 side!
+#[test]
+fn shake_property_sweep_across_extents_quanta_levels_sources_and_interpolation() {
+    use common::target;
+    use engine_camera::num::{grid_ceil, grid_floor};
+    use engine_camera::{BoundsConfig, BoundsExtents, FollowConfig, FollowMode};
+
+    let mut rng = XorShift(0x7149_5EE9);
+    for ext in [BoundsExtents::Exact, BoundsExtents::Symmetric] {
+        for q in [0.5f32, 1.0, 2.0] {
+            for level in [ShakeLevel::Full, ShakeLevel::Low] {
+                for use_rumble in [false, true] {
+                    for interpolate in [false, true] {
+                        let spring = rng.coin();
+                        let moving = *rng.pick(&[
+                            MovingQuantize::WholePx,
+                            MovingQuantize::SceneTexel,
+                            MovingQuantize::SubPixel,
+                        ]);
+                        let v = *rng.pick(&[view640(), view(640, 360, 2, 2), view(683, 384, 2, 2)]);
+                        let cfg = CameraRigConfig {
+                            follow: FollowConfig {
+                                mode: if spring {
+                                    FollowMode::Spring { omega: 11.0 }
+                                } else {
+                                    FollowMode::Lock
+                                },
+                                ..FollowConfig::default()
+                            },
+                            shake: ShakeConfig {
+                                quantum_px: q,
+                                cap_px: IVec2::splat(4),
+                                overrun_px: IVec2::splat(3),
+                                max_starts_per_s: 8,
+                            },
+                            bounds: BoundsConfig {
+                                soft_band_px: if rng.coin() { 0.0 } else { 6.0 },
+                                extents: ext,
+                            },
+                            quantize: QuantizeConfig {
+                                rest_quantum_px: if rng.coin() { None } else { Some(1.0) },
+                                moving,
+                            },
+                            interpolate,
+                            ..CameraRigConfig::default()
+                        };
+                        let mut d = Driver::new(cfg.clone(), v);
+                        d.prefs = CameraMotionPrefs {
+                            shake: level,
+                            ..CameraMotionPrefs::FULL
+                        };
+                        let w = v.world_size();
+                        let extra = Vec2::new(rng.range(4, 200) as f32, rng.range(4, 200) as f32);
+                        let rect = (Vec2::ZERO, w + extra);
+                        d.cmd(CameraCommand::SetBounds {
+                            rect: Some(rect),
+                            transition: BoundsTransition::Cut,
+                        });
+                        let mut p = w * 0.5;
+                        d.cut(p);
+                        d.step(&[target(p, None, false)]);
+
+                        let n = v.texels_per_px() as f32;
+                        let g = if interpolate && !spring {
+                            n
+                        } else {
+                            match moving {
+                                MovingQuantize::WholePx => 1.0,
+                                MovingQuantize::SceneTexel => n,
+                                MovingQuantize::SubPixel => {
+                                    if v.texel_upscale.is_some() {
+                                        256.0
+                                    } else {
+                                        n
+                                    }
+                                }
+                            }
+                        };
+
+                        for t in 0..40 {
+                            if t % 6 == 0 {
+                                if use_rumble {
+                                    d.cmd(CameraCommand::Rumble(RumbleEvent {
+                                        preset: RUMBLES[0].0,
+                                        trauma: 1.0,
+                                        seed: rng.next_u64(),
+                                    }));
+                                } else {
+                                    let kx: Vec<i8> =
+                                        (0..4).map(|_| rng.range(-4, 4) as i8).collect();
+                                    let ky: Vec<i8> =
+                                        (0..4).map(|_| rng.range(-4, 4) as i8).collect();
+                                    d.cmd(kick(&kx, &ky, 2, false));
+                                }
+                            }
+                            p += Vec2::new(
+                                rng.range(-1200, 1200) as f32 / 128.0,
+                                rng.range(-1200, 1200) as f32 / 128.0,
+                            );
+                            p = p.clamp(Vec2::splat(-40.0), rect.1 + Vec2::splat(40.0));
+                            let pose = d.step(&[target(p, None, false)]);
+                            let lim = d.rig.snapshot().limits.expect("limits");
+                            let step_shake_ink = (pose_ink(&pose, lim)
+                                - center_ink(pose.center, lim))
+                            .max(Vec2::ZERO);
+                            for a in 0..2 {
+                                let room0 = match ext {
+                                    BoundsExtents::Exact => {
+                                        lim.0[a] > lim.1[a]
+                                            || grid_ceil(lim.0[a], g) > grid_floor(lim.1[a], g)
+                                    }
+                                    BoundsExtents::Symmetric => rect.1[a] - rect.0[a] <= w[a],
+                                };
+                                let cen_lo = if room0 {
+                                    0
+                                } else {
+                                    (((pose.center[a] - lim.0[a]) / q).floor() as i32).max(0)
+                                };
+                                let cen_hi = if room0 {
+                                    0
+                                } else {
+                                    (((lim.1[a] - pose.center[a]) / q).floor() as i32).max(0)
+                                };
+                                if cen_lo > 0 || cen_hi > 0 {
+                                    assert!(
+                                        step_shake_ink[a] <= 1.0e-5,
+                                        "step shake ink {} on {ext:?} q={q} {level:?} rmb={use_rumble} interp={interpolate} t={t}",
+                                        step_shake_ink[a]
+                                    );
+                                    if interpolate {
+                                        for k in [1u32, 6, 12, 18, 24, 30, 35] {
+                                            let s = d.rig.sample(k as f32 / 36.0);
+                                            let si = (pose_ink(&s, lim)
+                                                - center_ink(s.center, lim))
+                                            .max(Vec2::ZERO);
+                                            assert!(
+                                                si[a] <= 1.0e-5,
+                                                "sample shake ink {} at k={k}/36 on {ext:?} q={q} {level:?} rmb={use_rumble} t={t}",
+                                                si[a]
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

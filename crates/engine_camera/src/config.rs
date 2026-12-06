@@ -32,6 +32,9 @@ pub struct CameraRigConfig {
     /// Integer zoom-step limits.
     pub zoom: ZoomConfig,
     /// Whether [`CameraRig::sample`](crate::CameraRig::sample) interpolates between fixed steps.
+    ///
+    /// When `true`, non-cut step-pose shake is room-limited over the swept centre span across
+    /// `alpha ∈ [0, 1]` rather than the step centre alone, so step traces can differ from `false`.
     pub interpolate: bool,
 }
 
@@ -79,7 +82,8 @@ impl CameraRigConfig {
 
     /// Lock for games whose sprites are interpolated: `Exact` extents, rest quantum one scene
     /// texel, `SubPixel` moving quantization, interpolation on (the target-phase snap keeps the
-    /// locked sprite still on screen).
+    /// locked sprite still on screen; non-cut step-pose shake is room-limited over the swept
+    /// centre span across `alpha ∈ [0, 1]`, so traces can differ from `interpolate: false`).
     pub fn interpolated_lock() -> Self {
         Self {
             follow: FollowConfig {

@@ -134,6 +134,10 @@ pub struct CameraRig {
     zoom: ZoomState,
     // Shake.
     shake: ShakeState,
+    #[serde(default)]
+    last_raw_shake: IVec2,
+    #[serde(default)]
+    last_bounded_shake: IVec2,
     // Shots.
     shots: Vec<ShotState>,
     // Output.
@@ -193,6 +197,8 @@ impl CameraRig {
             follow_out: Vec2::ZERO,
             zoom: ZoomState::default(),
             shake: ShakeState::default(),
+            last_raw_shake: IVec2::ZERO,
+            last_bounded_shake: IVec2::ZERO,
             shots: Vec::with_capacity(MAX_SHOTS),
             unquantized: Vec2::ZERO,
             prev: CameraPose {
@@ -236,6 +242,10 @@ impl CameraRig {
     }
 
     /// The current pose (after the last step or immediate command).
+    ///
+    /// When [`CameraRigConfig::interpolate`] is `true`, non-cut step-pose shake is room-limited
+    /// over the swept centre span across `alpha ∈ [0, 1]` rather than the step centre alone, so
+    /// step traces can differ from `interpolate: false`.
     pub fn pose(&self) -> CameraPose {
         self.curr
     }
@@ -691,6 +701,8 @@ impl CameraRig {
         let tick = input.tick;
         if self.last_tick.is_some_and(|l| tick < l) {
             self.shake.reset_timing();
+            self.last_raw_shake = IVec2::ZERO;
+            self.last_bounded_shake = IVec2::ZERO;
             self.lead.reset_timing();
             self.last_motion_tick = None;
         }
@@ -721,6 +733,8 @@ impl CameraRig {
         }
         if prefs.shake == ShakeLevel::Off {
             self.shake.clear();
+            self.last_raw_shake = IVec2::ZERO;
+            self.last_bounded_shake = IVec2::ZERO;
         }
         // S3. Zoom.
         let zoom_walking = self.advance_zoom(&view);
@@ -1258,7 +1272,11 @@ impl CameraRig {
         let c = if c.is_finite() { c } else { self.curr.center };
         // S12. Shake.
         let sc = self.config.shake;
-        let s = if prefs.shake == ShakeLevel::Off {
+        if prefs.shake == ShakeLevel::Off {
+            self.last_raw_shake = IVec2::ZERO;
+            self.last_bounded_shake = IVec2::ZERO;
+        }
+        let raw = if prefs.shake == ShakeLevel::Off {
             IVec2::ZERO
         } else {
             self.shake
@@ -1267,9 +1285,23 @@ impl CameraRig {
         let s = match limits {
             Some(lim) => {
                 let (c_lo, c_hi) = self.shake_center_span(zview, c, lim);
-                bound_shake(s, c_lo, c_hi, room0, lim, &sc)
+                bound_shake(
+                    raw,
+                    c,
+                    c_lo,
+                    c_hi,
+                    room0,
+                    lim,
+                    &sc,
+                    &mut self.last_raw_shake,
+                    &mut self.last_bounded_shake,
+                )
             }
-            None => s,
+            None => {
+                self.last_raw_shake = raw;
+                self.last_bounded_shake = raw;
+                raw
+            }
         };
         // S13. Pose.
         let hq = finite_height(grid_round(self.hz, SUBPIXEL_GRID as f32), c.y);
@@ -1368,12 +1400,16 @@ impl CameraRig {
 
 impl CameraRig {
     /// Quantized centre span `[c_lo, c_hi]` that [`sample`](Self::sample) can visit across
-    /// `alpha in [0, 1]` for the step finishing at `c` (`(c, c)` when `interpolate` is off or
-    /// the step cut).
+    /// `alpha in [0, 1]` for the step finishing at `c`.
+    ///
+    /// Returns `(c, c)` when `interpolate` is off, on a follow `Cut`, or on a `center_cut` outside
+    /// [`target_phase`](Self::target_phase). On `target_phase`, `set_pose` resets `prev` (`prev.center = c`)
+    /// on a `center_cut` without resetting `prev_focus_s` or `prev_l`, so `dead_zone == 0` axes keep
+    /// their focus/lead span while `dead_zone != 0` axes start from `c`.
     fn shake_center_span(&self, zview: &ViewInfo, c: Vec2, limits: Limits) -> (Vec2, Vec2) {
         if !self.config.interpolate
             || self.cut_this_step
-            || self.center_cut
+            || (self.center_cut && !self.target_phase())
             || !self.prev.center.is_finite()
         {
             return (c, c);
@@ -1388,21 +1424,20 @@ impl CameraRig {
                     && self.prev_focus_s[a].is_finite()
                     && self.prev_l[a].is_finite()
                 {
-                    let s_end = self.prev_focus_s[a] + (self.focus_s[a] - self.prev_focus_s[a]);
-                    let s_lo = self.prev_focus_s[a].min(self.focus_s[a]).min(s_end);
-                    let s_hi = self.prev_focus_s[a].max(self.focus_s[a]).max(s_end);
-                    let l_end = self.prev_l[a] + (self.lead.l[a] - self.prev_l[a]);
-                    let l_lo = self.prev_l[a].min(self.lead.l[a]).min(l_end);
-                    let l_hi = self.prev_l[a].max(self.lead.l[a]).max(l_end);
+                    let (s_lo, s_hi) = lerp_span_1d(self.prev_focus_s[a], self.focus_s[a]);
+                    let (l_lo, l_hi) = lerp_span_1d(self.prev_l[a], self.lead.l[a]);
                     let off = grid_round(f.offset[a], n);
                     (
                         packer_snap(s_lo, n) + grid_round(l_lo, n) + off,
                         packer_snap(s_hi, n) + grid_round(l_hi, n) + off,
                     )
                 } else {
-                    let p_end = self.prev.center[a] + (c[a] - self.prev.center[a]);
-                    let p_lo = self.prev.center[a].min(c[a]).min(p_end);
-                    let p_hi = self.prev.center[a].max(c[a]).max(p_end);
+                    let p0 = if self.center_cut {
+                        c[a]
+                    } else {
+                        self.prev.center[a]
+                    };
+                    let (p_lo, p_hi) = lerp_span_1d(p0, c[a]);
                     (grid_round(p_lo, n), grid_round(p_hi, n))
                 };
                 let c0 = limits.axis(a).clamp_snapped(lo_raw, n).0;
@@ -1422,9 +1457,7 @@ impl CameraRig {
             let mut lo = c;
             let mut hi = c;
             for a in 0..2 {
-                let p_end = self.prev.center[a] + (c[a] - self.prev.center[a]);
-                let p_lo = self.prev.center[a].min(c[a]).min(p_end);
-                let p_hi = self.prev.center[a].max(c[a]).max(p_end);
+                let (p_lo, p_hi) = lerp_span_1d(self.prev.center[a], c[a]);
                 let c0 = limits.axis(a).quantize(p_lo, g).0;
                 let c1 = limits.axis(a).quantize(p_hi, g).0;
                 if c0.is_finite() {
@@ -1439,32 +1472,75 @@ impl CameraRig {
     }
 }
 
-/// S12 room rule: per axis with bounds limits, measure whole quanta of room `(room_lo, room_hi)`
-/// between `[c_lo, c_hi]` and `lim.lo` / `lim.hi` (`(0, 0)` when `room0`). When both rooms are `0`,
-/// fall back to `clamp(-overrun_px, overrun_px)`. Otherwise `overrun_px` is ignored: a shake
-/// pushing into an exact `0`-room wall mirrors away (`(-v).min(room_hi)` or `-(v.min(room_lo))`),
-/// and every other case clamps to `[-room_lo, room_hi]`.
+/// Conservative 1D range `[lo, hi]` for `glam::Vec2::lerp` (`x * (1 - a) + y * a`) over
+/// `a in [0, 1]`, widened by `2 * f32::EPSILON * max(|x|, |y|)` (`2^-22 * M`) before snapping so
+/// non-monotonic 1-ulp rounding on ties stays inside `[lo, hi]` without touching `sample()`.
+fn lerp_span_1d(x: f32, y: f32) -> (f32, f32) {
+    let lo = x.min(y);
+    let hi = x.max(y);
+    let err = 2.0 * f32::EPSILON * x.abs().max(y.abs());
+    if err.is_finite() {
+        ((lo - err).max(-f32::MAX), (hi + err).min(f32::MAX))
+    } else {
+        (lo, hi)
+    }
+}
+
+/// S12 room rule + `R-HOLD` mirror-flicker guard:
+/// - The both-zero `±overrun_px` fallback is decided strictly at the step centre `c`
+///   (`center_both_zero`).
+/// - Otherwise `overrun_px` is ignored and `(room_lo, room_hi)` is measured from the swept span
+///   `[c_lo, c_hi]`: if both span rooms are `0` while `c` has room, shake on that axis is `0`;
+///   else a shake pushing into a `0`-room wall mirrors inward (`(-v).min(room_hi)` or
+///   `-(v.min(room_lo))`), and every other case clamps to `[-room_lo, room_hi]`.
+/// - `R-HOLD`: while the raw held sum `v` on axis `a` equals `last_raw[a]`, reuse `last_bounded[a]`
+///   unless keeping it would now leak outside `[-room_lo, room_hi]` (or `[-overrun, overrun]` when
+///   `center_both_zero`).
+#[allow(clippy::too_many_arguments)]
 fn bound_shake(
-    mut s: IVec2,
+    raw: IVec2,
+    c: Vec2,
     c_lo: Vec2,
     c_hi: Vec2,
     room0: [bool; 2],
     lim: Limits,
     sc: &crate::config::ShakeConfig,
+    last_raw: &mut IVec2,
+    last_bounded: &mut IVec2,
 ) -> IVec2 {
+    let mut out = IVec2::ZERO;
+    let q = sc.quantum_px;
     for a in 0..2 {
+        let (cen_lo, cen_hi) = if room0[a] {
+            (0, 0)
+        } else {
+            (
+                (((c[a] - lim.lo[a]) / q).floor() as i32).max(0),
+                (((lim.hi[a] - c[a]) / q).floor() as i32).max(0),
+            )
+        };
+        let center_both_zero = room0[a] || (cen_lo == 0 && cen_hi == 0);
         let (room_lo, room_hi) = if room0[a] {
             (0, 0)
         } else {
-            let q = sc.quantum_px;
             (
                 (((c_lo[a] - lim.lo[a]) / q).floor() as i32).max(0),
                 (((lim.hi[a] - c_hi[a]) / q).floor() as i32).max(0),
             )
         };
-        let v = s[a];
-        s[a] = if room_lo == 0 && room_hi == 0 {
+        let v = raw[a];
+        let prev_b = last_bounded[a];
+        let prev_leaks = if center_both_zero {
+            prev_b < -sc.overrun_px[a] || prev_b > sc.overrun_px[a]
+        } else {
+            prev_b < -room_lo || prev_b > room_hi
+        };
+        let bounded = if v == last_raw[a] && !prev_leaks {
+            prev_b
+        } else if center_both_zero {
             v.clamp(-sc.overrun_px[a], sc.overrun_px[a])
+        } else if room_lo == 0 && room_hi == 0 {
+            0
         } else if room_lo == 0 && v < 0 {
             v.saturating_neg().min(room_hi)
         } else if room_hi == 0 && v > 0 {
@@ -1472,8 +1548,11 @@ fn bound_shake(
         } else {
             v.clamp(-room_lo, room_hi)
         };
+        last_raw[a] = v;
+        last_bounded[a] = bounded;
+        out[a] = bounded;
     }
-    s
+    out
 }
 
 /// Whether a command stamped `at_tick` is due now, given the tick of the last step: an

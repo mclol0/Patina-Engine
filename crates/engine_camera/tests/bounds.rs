@@ -13,6 +13,9 @@ use glam::{IVec2, Vec2};
 
 fn grid_of(cfg: &CameraRigConfig, zview: &ViewInfo, settled: bool) -> f32 {
     let n = zview.texels_per_px() as f32;
+    if cfg.interpolate && cfg.follow.mode == FollowMode::Lock {
+        return n;
+    }
     if settled {
         return cfg.quantize.rest_quantum_px.map_or(n, |q| 1.0 / q);
     }
@@ -95,6 +98,7 @@ fn bounds_never_exceeded() {
                 overrun_px: IVec2::splat(rng.range(0, 3) as i32),
                 max_starts_per_s: 8,
             },
+            interpolate: rng.coin(),
             ..CameraRigConfig::default()
         };
         let overrun = cfg.shake.overrun_px.x as f64;
@@ -188,10 +192,47 @@ fn bounds_never_exceeded() {
                     if room_lo > 0 || room_hi > 0 {
                         assert!(c64 + s - lo64 >= mn - tol, "shake overrun with room: {ctx}");
                         assert!(c64 + s + hi64 <= mx + tol, "shake overrun with room: {ctx}");
+                        if cfg.interpolate {
+                            for alpha in [1.0f32 / 6.0, 0.25, 0.5, 0.75, 5.0 / 6.0] {
+                                let sp = d.rig.sample(alpha);
+                                assert_eq!(sp.shake, pose.shake, "sample shake constant: {ctx}");
+                                let sc64 = f64::from(sp.center[a]);
+                                assert!(
+                                    sc64 - lo64 >= mn - tol,
+                                    "sample centre lo alpha={alpha}: {ctx}"
+                                );
+                                assert!(
+                                    sc64 + hi64 <= mx + tol,
+                                    "sample centre hi alpha={alpha}: {ctx}"
+                                );
+                                assert!(
+                                    sc64 + s - lo64 >= mn - tol,
+                                    "sample shake lo alpha={alpha}: {ctx}"
+                                );
+                                assert!(
+                                    sc64 + s + hi64 <= mx + tol,
+                                    "sample shake hi alpha={alpha}: {ctx}"
+                                );
+                            }
+                        }
                     } else {
                         assert!(s.abs() <= overrun + tol, "room 0, overrun only: {ctx}");
                         assert!(c64 + s - lo64 >= mn - overrun - tol, "shake overrun: {ctx}");
                         assert!(c64 + s + hi64 <= mx + overrun + tol, "shake overrun: {ctx}");
+                        if cfg.interpolate {
+                            for alpha in [1.0f32 / 6.0, 0.5, 5.0 / 6.0] {
+                                let sp = d.rig.sample(alpha);
+                                let sc64 = f64::from(sp.center[a]);
+                                assert!(
+                                    sc64 + s - lo64 >= mn - overrun - tol,
+                                    "room 0 sample lo alpha={alpha}: {ctx}"
+                                );
+                                assert!(
+                                    sc64 + s + hi64 <= mx + overrun + tol,
+                                    "room 0 sample hi alpha={alpha}: {ctx}"
+                                );
+                            }
+                        }
                     }
                 } else {
                     assert_eq!(c, grid_round((lo + hi) * 0.5, g), "centred: {ctx}");

@@ -158,8 +158,10 @@ impl AxisLimits {
     }
 
     /// Quantized clamp of `p` on grid `g`. Returns `(centre, room_zero)`; `room_zero` marks an
-    /// axis where the clamp cannot keep the view inside (both rooms are zero, so shake uses only
-    /// `overrun_px`; axes with room on at least one side mirror at a zero-room wall or clamp).
+    /// axis where the clamp cannot keep the view inside (the step centre has zero room on both
+    /// sides, so shake uses `±overrun_px`; axes whose step centre has room on at least one side
+    /// mirror at a zero-room wall, clamp to room, or drop to `0` if an interpolated swept span
+    /// touches both walls).
     pub fn quantize(&self, p: f32, g: f32) -> (f32, bool) {
         match self.extents {
             BoundsExtents::Exact => {
