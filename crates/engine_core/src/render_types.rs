@@ -180,7 +180,20 @@ fn fit_aspect_aperture(base_w: u32, base_h: u32, phys_w: u32, phys_h: u32) -> (U
     (UVec2::new(dst_w, dst_h), glam::IVec2::new(ox, oy))
 }
 
-/// Computed integer (or sharp-fractional fallback) viewport placement for a physical window size.
+/// Plain-value integer (or sharp-fractional fallback) viewport placement returned by
+/// [`ViewportConfig::compute_viewport`].
+///
+/// # Plain value — not an ECS resource
+///
+/// `ComputedViewport` is **not** an ECS resource: no engine plugin or system ever inserts it into
+/// [`crate::Resources`], so `resources.get::<ComputedViewport>()` is always `None`. It also omits
+/// `scene_density` (as well as sub-pixel camera phase and integer zoom state), so it cannot
+/// reproduce the renderer's view origin or picking geometry on its own.
+///
+/// Callers converting window or capture coordinates to logical/world space — or matching the
+/// renderer's actual aperture placement — should call `engine::render::ViewportLayout::compute`
+/// with [`ViewportConfig`] and the live window or capture physical size as the press-time or
+/// frame-time source of truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputedViewport {
     /// Logical internal target resolution to render (`internal_size` for `Letterbox`/`IntegerCrop`
@@ -197,7 +210,12 @@ pub struct ComputedViewport {
 }
 
 impl ViewportConfig {
-    /// Computes exact scaling and viewport placement for `physical_size`.
+    /// Computes basic scaling and aperture placement for `physical_size` as a plain
+    /// [`ComputedViewport`] value.
+    ///
+    /// The returned [`ComputedViewport`] is never inserted into [`crate::Resources`], and omits
+    /// `scene_density`; prefer `engine::render::ViewportLayout::compute` whenever matching
+    /// renderer placement or input picking.
     pub fn compute_viewport(&self, physical_size: UVec2) -> ComputedViewport {
         let base_w = self.internal_size.x.max(1);
         let base_h = self.internal_size.y.max(1);

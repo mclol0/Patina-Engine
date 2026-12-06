@@ -59,14 +59,24 @@ pub use engine_debug as debug;
 pub use engine_steam as steam;
 
 /// Commonly used types re-exported for ergonomic app setup.
+///
+/// [`crate::core::ComputedViewport`] is intentionally omitted from `prelude`: it is a plain value
+/// returned by [`crate::core::ViewportConfig::compute_viewport`], never an ECS resource stored in
+/// [`crate::core::Resources`], and callers matching renderer placement or picking should use
+/// `engine::render::ViewportLayout::compute` (or import `engine::core::ComputedViewport`
+/// explicitly when inspecting the raw value).
+///
+/// ```compile_fail
+/// use engine::prelude::ComputedViewport;
+/// ```
 pub mod prelude {
     pub use crate::core::{
-        App, AppConfig, ClockTick, Color, ComputedViewport, Entity, Environment, EnvironmentPlugin,
-        EventReader, EventSeq, EventSeqGenerator, Events, GlobalTransform, InheritedVisibility,
-        JobCancelToken, JobError, JobHandle, JobPool, LocalStorage, MainThreadQueue, Plugin,
-        PreviousTransform, RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper,
-        SequencedEvent, SimTick, Stage, Time, Transform, ViewportConfig, Visibility,
-        WasmThreadingCapability, WorkerBackendKind, World, WorldClock, WorldTime, YSort,
+        App, AppConfig, ClockTick, Color, Entity, Environment, EnvironmentPlugin, EventReader,
+        EventSeq, EventSeqGenerator, Events, GlobalTransform, InheritedVisibility, JobCancelToken,
+        JobError, JobHandle, JobPool, LocalStorage, MainThreadQueue, Plugin, PreviousTransform,
+        RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent,
+        SimTick, Stage, Time, Transform, ViewportConfig, Visibility, WasmThreadingCapability,
+        WorkerBackendKind, World, WorldClock, WorldTime, YSort,
     };
     pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
 
