@@ -147,10 +147,10 @@ struct ModalLayer {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TouchDrag {
-    scroll: UiId,
-    last: IVec2,
-    travelled: i32,
+pub(crate) struct TouchDrag {
+    pub(crate) scroll: UiId,
+    pub(crate) last: IVec2,
+    pub(crate) travelled: i32,
 }
 
 /// Text colour and style inherited from an enclosing button.
@@ -169,9 +169,9 @@ pub struct UiTree {
     roots: Vec<UiId>,
     focused: Option<UiId>,
     hovered: Option<UiId>,
-    pressed: Option<UiId>,
+    pub(crate) pressed: Option<UiId>,
     press_flash: Option<(UiId, f32)>,
-    drag: Option<TouchDrag>,
+    pub(crate) drag: Option<TouchDrag>,
     modals: Vec<ModalLayer>,
     canvas: UiCanvas,
     /// Content extent and viewport size of every scroll container.
@@ -180,8 +180,6 @@ pub struct UiTree {
     draw_list: Vec<UiQuad>,
     time: f32,
     pointer: Option<PointerInput>,
-    #[cfg(test)]
-    pub(crate) legacy_pointer_mode: bool,
 }
 
 const PRESS_FLASH_SECS: f32 = 0.1;
@@ -705,14 +703,8 @@ impl UiTree {
             }
             self.drag = None;
         } else if !pointer.down {
-            #[cfg(test)]
-            let cancel = !self.legacy_pointer_mode;
-            #[cfg(not(test))]
-            let cancel = true;
-            if cancel {
-                self.pressed = None;
-                self.drag = None;
-            }
+            self.pressed = None;
+            self.drag = None;
         }
         if scroll != IVec2::ZERO
             && let Some(view) = self.scroll_at(pointer.position)
@@ -742,7 +734,7 @@ impl UiTree {
         }
     }
 
-    fn scroll_at(&self, point: IVec2) -> Option<UiId> {
+    pub(crate) fn scroll_at(&self, point: IVec2) -> Option<UiId> {
         self.draw_order().into_iter().rev().find(|id| {
             self.in_scope(*id)
                 && self

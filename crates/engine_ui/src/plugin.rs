@@ -76,8 +76,9 @@ pub fn canvas_for_window(
 ///   loss, so neither the loss nor a late physical release can emit [`UiEvent::Activated`]. A
 ///   pointer/touch press reported in the loss frame still sets `just_pressed = true` (moving focus
 ///   to the hit widget) while ending with `down = false` so the press itself is cancelled; a
-///   forgotten touch's subsequent `Moved` and `Ended` events stay ignored until a fresh
-///   [`TouchPhaseKind::Started`] contact arrives;
+///   forgotten touch's subsequent `Moved` and `Ended` events stay ignored for good, while the next
+///   [`TouchPhaseKind::Started`] contact — including one that reuses the same touch id — becomes
+///   the active touch;
 /// - press-time action edges (`confirm`, `cancel`, and an initial `nav` step from
 ///   `action_just_pressed`) still fire in the loss frame, while held navigation auto-repeat is
 ///   suppressed and `held` is cleared so no direction stays repeating into subsequent frames until

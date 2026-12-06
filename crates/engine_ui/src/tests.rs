@@ -1469,9 +1469,218 @@ mod focus_loss {
         }
     }
 
-    /// Exact pre-T-162 (`90b69b9`) `UiInputTracker` logic, paired with `UiTree`'s
-    /// `legacy_pointer_mode = true` (pre-T-162 `handle_pointer` without `!pointer.down`), used
-    /// in B2 to prove 0 divergences over 12 x 3,000-frame consistent and stray streams.
+    /// P1: Pins all three `mouse_forgotten` boundaries through observable `UiEvent::Activated`
+    /// transitions:
+    /// 1. Flag cleared after swallowing one late `Left`-up: a second stray `Left`-up over a
+    ///    touch-pressed button activates as on baseline.
+    /// 2. Flag not set when the mouse was not held at loss (neither idle nor a press+release pair
+    ///    inside the loss frame): a subsequent stray `Left`-up over a touch-pressed button
+    ///    activates.
+    /// 3. Flag not cleared by `Right` or `Middle` mouse buttons (or a second loss / idle frames):
+    ///    the first late `Left`-up over a touch-pressed button is still swallowed (`0`
+    ///    `Activated`), and the next stray `Left`-up activates.
+    #[test]
+    fn mouse_forgotten_flag_clears_after_one_swallow_ignores_other_buttons_and_requires_held_mouse()
+    {
+        let mouse_btn =
+            |button: MouseButton, pressed: bool| RawInputEvent::MouseButton { button, pressed };
+
+        for loss in [FOCUS_LOST, HIDDEN] {
+            // (1) + (3): Held Left across loss -> Right/Middle presses & releases + second loss +
+            // idle frames do NOT clear `mouse_forgotten` -> first `Left`-up over a touch-pressed
+            // button is swallowed (`0` `Activated`), and a second stray `Left`-up activates!
+            let mut h = UiHarness::new(true);
+            let btn = h
+                .tree_mut()
+                .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+            let _ = h.frame(&[cursor_move(30.0, 30.0), mouse_left(true)], &[]);
+            let _ = h.frame(&[], std::slice::from_ref(&loss));
+            let _ = h.frame(
+                &[
+                    mouse_btn(MouseButton::Right, true),
+                    mouse_btn(MouseButton::Middle, true),
+                ],
+                &[FOCUS_GAINED],
+            );
+            let _ = h.frame(
+                &[
+                    mouse_btn(MouseButton::Right, false),
+                    mouse_btn(MouseButton::Middle, false),
+                ],
+                &[],
+            );
+            let _ = h.frame(&[], &[HIDDEN]);
+            for _ in 0..30 {
+                let _ = h.frame(&[], &[]);
+            }
+            let _ = h.frame(&[touch(3, TouchPhaseKind::Started, 30.0, 30.0)], &[SHOWN]);
+            let first_up = h.frame(&[mouse_left(false)], &[]);
+            assert!(
+                first_up.is_empty(),
+                "{loss:?}: first late Left-up must stay swallowed after Right/Middle buttons: {first_up:?}"
+            );
+            let second_up = h.frame(&[mouse_left(false)], &[]);
+            assert_eq!(
+                second_up,
+                vec![UiEvent::Activated(btn)],
+                "{loss:?}: second stray Left-up over touch-pressed button must activate"
+            );
+
+            // (2a): Loss with mouse never held -> `mouse_forgotten` stays false -> stray `Left`-up
+            // over a touch-pressed button activates.
+            let mut h_idle = UiHarness::new(true);
+            let btn_idle = h_idle
+                .tree_mut()
+                .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+            let _ = h_idle.frame(&[cursor_move(30.0, 30.0)], &[]);
+            let _ = h_idle.frame(&[], std::slice::from_ref(&loss));
+            let _ = h_idle.frame(
+                &[touch(4, TouchPhaseKind::Started, 30.0, 30.0)],
+                &[FOCUS_GAINED],
+            );
+            assert_eq!(
+                h_idle.frame(&[mouse_left(false)], &[]),
+                vec![UiEvent::Activated(btn_idle)],
+                "{loss:?}: loss without mouse held must not swallow later Left-up"
+            );
+
+            // (2b): Complete Left press+release pair inside the loss frame ends with `mouse_down ==
+            // false` before the loss check -> `mouse_forgotten` stays false -> later stray
+            // `Left`-up over a touch-pressed button activates.
+            let mut h_pair = UiHarness::new(true);
+            let btn_pair = h_pair
+                .tree_mut()
+                .add_root(Node::button("btn").size_px(40, 20).offset(20, 20));
+            let _ = h_pair.frame(&[cursor_move(30.0, 30.0)], &[]);
+            assert!(
+                h_pair
+                    .frame(
+                        &[mouse_left(true), mouse_left(false)],
+                        std::slice::from_ref(&loss)
+                    )
+                    .is_empty()
+            );
+            let _ = h_pair.frame(
+                &[touch(5, TouchPhaseKind::Started, 30.0, 30.0)],
+                &[FOCUS_GAINED],
+            );
+            assert_eq!(
+                h_pair.frame(&[mouse_left(false)], &[]),
+                vec![UiEvent::Activated(btn_pair)],
+                "{loss:?}: press+release pair in loss frame must leave mouse_forgotten clear"
+            );
+        }
+    }
+
+    /// P2/P3: Direct `UiTree::update` callers passing hand-built `PointerInput` with
+    /// `!down && !just_released` cancel pending press and drag state in production `UiTree`,
+    /// contrasting with the pre-`T-162` (`90b69b9`) baseline helper.
+    #[test]
+    fn hand_built_pointer_down_false_cancels_pending_press_unlike_90b69b9_baseline() {
+        let fx = Fixture::new();
+        let over = IVec2::new(20, 20);
+
+        // Production UiTree cancels on `!down && !just_released`:
+        let mut prod = UiTree::new();
+        let _btn_prod = prod.add_root(Node::button("btn").size_px(40, 20).offset(10, 10));
+        let _ = fx.step(&mut prod, UiInput::default());
+        assert!(
+            fx.step(
+                &mut prod,
+                pointer(over, PointerKind::Mouse, false, true, false)
+            )
+            .is_empty()
+        );
+        assert!(
+            fx.step(
+                &mut prod,
+                pointer(over, PointerKind::Mouse, false, false, true)
+            )
+            .is_empty(),
+            "press frame with down=false cancels pending press before next-frame release"
+        );
+        assert!(
+            fx.step(
+                &mut prod,
+                pointer(over, PointerKind::Mouse, true, true, false)
+            )
+            .is_empty()
+        );
+        assert!(
+            fx.step(
+                &mut prod,
+                pointer(over, PointerKind::Mouse, false, false, false)
+            )
+            .is_empty()
+        );
+        assert!(
+            fx.step(
+                &mut prod,
+                pointer(over, PointerKind::Mouse, false, false, true)
+            )
+            .is_empty(),
+            "edge-less frame with down=false cancels held press before release"
+        );
+
+        // Pre-T-162 (`90b69b9`) baseline helper retains `pressed` across `!down && !just_released`:
+        let mut base = UiTree::new();
+        let btn_base = base.add_root(Node::button("btn").size_px(40, 20).offset(10, 10));
+        step_90b69b9_baseline_tree(&mut base, 0.016, &UiInput::default(), &fx.ctx());
+        let _ = base.drain_events();
+        step_90b69b9_baseline_tree(
+            &mut base,
+            0.016,
+            &pointer(over, PointerKind::Mouse, false, true, false),
+            &fx.ctx(),
+        );
+        assert!(base.drain_events().is_empty());
+        step_90b69b9_baseline_tree(
+            &mut base,
+            0.016,
+            &pointer(over, PointerKind::Mouse, false, false, true),
+            &fx.ctx(),
+        );
+        assert_eq!(base.drain_events(), vec![UiEvent::Activated(btn_base)]);
+    }
+
+    /// Exact pre-T-162 (`90b69b9`) `UiTree::update` pointer behaviour (without the
+    /// `else if !pointer.down` press/drag cancellation), kept strictly in `tests.rs` so
+    /// production `UiTree` carries zero `#[cfg(test)]` switches.
+    fn step_90b69b9_baseline_tree(
+        tree: &mut UiTree,
+        dt: f32,
+        input: &UiInput,
+        ctx: &UiContext<'_>,
+    ) {
+        let prev_pressed = tree.pressed;
+        let prev_drag = tree.drag;
+        tree.update(dt, input, ctx);
+        if let Some(p) = input.pointer
+            && !p.just_released
+            && !p.down
+        {
+            if p.just_pressed {
+                tree.pressed = tree.hit_test(p.position, p.kind, ctx);
+                tree.drag = if p.kind == PointerKind::Touch {
+                    tree.scroll_at(p.position)
+                        .map(|scroll| crate::tree::TouchDrag {
+                            scroll,
+                            last: p.position,
+                            travelled: 0,
+                        })
+                } else {
+                    prev_drag
+                };
+            } else {
+                tree.pressed = prev_pressed;
+                tree.drag = prev_drag;
+            }
+        }
+    }
+
+    /// Exact pre-T-162 (`90b69b9`) `UiInputTracker` logic, paired with
+    /// `step_90b69b9_baseline_tree`, used in B2 to prove 0 divergences over 12 x 3,000-frame
+    /// consistent and stray streams.
     #[derive(Default)]
     struct BaselineTracker {
         raw: EventReader<RawInputEvent>,
@@ -1636,8 +1845,8 @@ mod focus_loss {
         [list1, list2]
     }
 
-    /// B2: Compares BOTH `UiInputTracker` AND `UiTree` (against `BaselineTracker` + `UiTree` in
-    /// `legacy_pointer_mode = true`, plus an app without `Events<WindowLifecycleEvent>`) across
+    /// B2: Compares BOTH `UiInputTracker` AND `UiTree` (against `BaselineTracker` +
+    /// `step_90b69b9_baseline_tree`, plus an app without `Events<WindowLifecycleEvent>`) across
     /// `12 x 3,000 = 36,000` frames (`6` seeds x `consistent` + `stray` streams with unpaired left
     /// presses/releases, Right/Middle mouse buttons, multi-touch active contacts, second-finger
     /// and orphan touch ids in all 4 phases, stray key releases, wheel steps, and variable dt).
@@ -1681,7 +1890,6 @@ mod focus_loss {
                 let mut base_tracker = BaselineTracker::default();
                 let fx = Fixture::new();
                 let mut base_tree = UiTree::new();
-                base_tree.legacy_pointer_mode = true;
                 let scrolls_base = setup_identical_scene(&mut base_tree);
 
                 let mut held_keys = [false; 8];
@@ -1815,7 +2023,7 @@ mod focus_loss {
                         1,
                         actual_dt,
                     );
-                    base_tree.update(actual_dt, &base_in, &fx.ctx());
+                    step_90b69b9_baseline_tree(&mut base_tree, actual_dt, &base_in, &fx.ctx());
                     let ev_base = base_tree.drain_events();
 
                     assert_eq!(
