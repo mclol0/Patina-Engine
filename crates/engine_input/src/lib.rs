@@ -44,8 +44,9 @@
 //! `repeat == false` and holds an auto-repeating key again; keys that do not auto-repeat, such as
 //! Shift, stay released.
 //!
-//! Only [`InputState`] is covered. Code that tracks buttons or touches from `RawInputEvent`
-//! itself, as `engine_ui`'s `UiInputTracker` does for its pointer, does not see this release.
+//! Only [`InputState`] is covered here. Code that tracks buttons or touches from
+//! [`RawInputEvent`] itself must read `Events<WindowLifecycleEvent>` on its own (`engine_ui`'s
+//! `UiInputTracker` does so for its pointer and held navigation repeat).
 //!
 //! A frame without any focus or visibility loss so far (in that frame or an earlier one) is
 //! processed exactly as before; so is every frame of an app without an

@@ -47,7 +47,12 @@ pub struct PointerInput {
     pub position: IVec2,
     /// Mouse or touch.
     pub kind: PointerKind,
-    /// Button / finger is down.
+    /// Button / finger is down at the end of this frame.
+    ///
+    /// Hand-built inputs for a press that stays held (`just_pressed && !just_released`) must set
+    /// `down = true` (whereas a press-and-release click in one frame sets `just_pressed = true`,
+    /// `just_released = true`, `down = false`); when `!down && !just_released`,
+    /// [`crate::UiTree::update`] treats any pending press or touch scroll drag as cancelled.
     pub down: bool,
     /// Went down this frame.
     pub just_pressed: bool,

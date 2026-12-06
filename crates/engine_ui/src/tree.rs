@@ -180,6 +180,8 @@ pub struct UiTree {
     draw_list: Vec<UiQuad>,
     time: f32,
     pointer: Option<PointerInput>,
+    #[cfg(test)]
+    pub(crate) legacy_pointer_mode: bool,
 }
 
 const PRESS_FLASH_SECS: f32 = 0.1;
@@ -599,6 +601,11 @@ impl UiTree {
 
     /// Advances the UI by `dt` seconds with `input`: layout, pointer / touch / wheel input,
     /// keyboard and gamepad navigation, confirm / cancel, typewriters, and the draw list.
+    ///
+    /// Callers constructing [`PointerInput`] directly must set `down = true` on any press frame
+    /// that has not yet released (`just_pressed && !just_released`): whenever `!pointer.down &&
+    /// !pointer.just_released`, any pending widget press and touch scroll drag are cancelled
+    /// without emitting [`UiEvent::Activated`].
     pub fn update(&mut self, dt: f32, input: &UiInput, ctx: &UiContext<'_>) {
         self.time += dt.max(0.0);
         if let Some((id, t)) = self.press_flash {
@@ -697,6 +704,15 @@ impl UiTree {
                 self.activate(pressed);
             }
             self.drag = None;
+        } else if !pointer.down {
+            #[cfg(test)]
+            let cancel = !self.legacy_pointer_mode;
+            #[cfg(not(test))]
+            let cancel = true;
+            if cancel {
+                self.pressed = None;
+                self.drag = None;
+            }
         }
         if scroll != IVec2::ZERO
             && let Some(view) = self.scroll_at(pointer.position)
@@ -825,6 +841,11 @@ impl UiTree {
     /// Quads of the last update, in painter's order (UI pixels).
     pub fn draw_list(&self) -> &[UiQuad] {
         &self.draw_list
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_pointer(&self) -> Option<PointerInput> {
+        self.pointer
     }
 
     // ----------------------------------------------------------------- ordering

@@ -4,7 +4,7 @@
 use engine_assets::AssetServer;
 use engine_core::{App, EventReader, Plugin, Resources, Stage, Time, ViewportConfig, World};
 use engine_input::{ActionMap, InputState};
-use engine_platform::{RawInputEvent, TouchPhaseKind, WindowResource};
+use engine_platform::{RawInputEvent, TouchPhaseKind, WindowLifecycleEvent, WindowResource};
 use engine_render::{ExtractedUi, UiTarget, ViewportLayout};
 use engine_text::Fonts;
 use glam::{IVec2, UVec2, Vec2};
@@ -62,14 +62,39 @@ pub fn canvas_for_window(
 }
 
 /// Turns actions and raw pointer events into [`UiInput`], with held-direction auto-repeat.
+///
+/// When `Events<WindowLifecycleEvent>` is present in [`Resources`], `build` also reads it with a
+/// persistent [`EventReader`]: in a frame carrying [`WindowLifecycleEvent::FocusChanged`]`(false)`
+/// or [`WindowLifecycleEvent::VisibilityChanged`]`(false)`, after applying that frame's
+/// [`RawInputEvent`]s:
+/// - any held left mouse button is marked forgotten and cleared (`mouse_down = false`), any active
+///   touch contact is cleared (`touch = None`), and `pointer.just_released` is cleared to `false`.
+///   Unlike `InputState` (`engine_input`), which keeps both press and release edges on low-level
+///   bindings in a loss frame, `UiInputTracker` drops any release edge in the loss frame (whether
+///   the press started in an earlier frame or inside the loss frame itself) and swallows the
+///   single late `MouseButton { button: Left, pressed: false }` of a mouse press forgotten by a
+///   loss, so neither the loss nor a late physical release can emit [`UiEvent::Activated`]. A
+///   pointer/touch press reported in the loss frame still sets `just_pressed = true` (moving focus
+///   to the hit widget) while ending with `down = false` so the press itself is cancelled; a
+///   forgotten touch's subsequent `Moved` and `Ended` events stay ignored until a fresh
+///   [`TouchPhaseKind::Started`] contact arrives;
+/// - press-time action edges (`confirm`, `cancel`, and an initial `nav` step from
+///   `action_just_pressed`) still fire in the loss frame, while held navigation auto-repeat is
+///   suppressed and `held` is cleared so no direction stays repeating into subsequent frames until
+///   a fresh press arrives.
+///
+/// Before the first focus or visibility loss, every frame — including unpaired mouse releases or
+/// stray events — behaves identically to an app without lifecycle events.
 #[derive(Debug, Default)]
 pub struct UiInputTracker {
     raw: EventReader<RawInputEvent>,
+    lifecycle: EventReader<WindowLifecycleEvent>,
     held: Option<NavDirection>,
     held_time: f32,
     next_repeat: f32,
     cursor: Option<Vec2>,
     mouse_down: bool,
+    mouse_forgotten: bool,
     touch: Option<u64>,
     kind: PointerKind,
     wheel: f32,
@@ -85,6 +110,17 @@ impl UiInputTracker {
         scale: u32,
         dt: f32,
     ) -> UiInput {
+        let mut focus_lost = false;
+        if let Some(events) = res.events::<WindowLifecycleEvent>() {
+            for event in self.lifecycle.read(events) {
+                focus_lost |= matches!(
+                    event,
+                    WindowLifecycleEvent::FocusChanged(false)
+                        | WindowLifecycleEvent::VisibilityChanged(false)
+                );
+            }
+        }
+
         let mut input = UiInput::default();
         if let (Some(state), Some(map)) = (res.get::<InputState>(), res.get::<ActionMap>()) {
             let dirs = [
@@ -98,7 +134,7 @@ impl UiInputTracker {
                 self.held = Some(*dir);
                 self.held_time = 0.0;
                 self.next_repeat = settings.repeat_delay.max(0.05);
-            } else if let Some(held) = self.held {
+            } else if !focus_lost && let Some(held) = self.held {
                 let action = dirs.iter().find(|(d, _)| *d == held).map_or("", |(_, a)| a);
                 if state.action_pressed(map, action) {
                     self.held_time += dt;
@@ -112,6 +148,11 @@ impl UiInputTracker {
             }
             input.confirm = state.action_just_pressed(map, &actions.confirm);
             input.cancel = state.action_just_pressed(map, &actions.cancel);
+        }
+        if focus_lost {
+            self.held = None;
+            self.held_time = 0.0;
+            self.next_repeat = 0.0;
         }
 
         let mut pointer = PointerInput::default();
@@ -130,7 +171,10 @@ impl UiInputTracker {
                             self.kind = PointerKind::Mouse;
                             self.mouse_down = *pressed;
                             if *pressed {
+                                self.mouse_forgotten = false;
                                 pointer.just_pressed = true;
+                            } else if self.mouse_forgotten {
+                                self.mouse_forgotten = false;
                             } else {
                                 pointer.just_released = true;
                             }
@@ -170,6 +214,12 @@ impl UiInputTracker {
                     RawInputEvent::Key { .. } => {}
                 }
             }
+        }
+        if focus_lost {
+            self.mouse_forgotten |= self.mouse_down;
+            self.mouse_down = false;
+            self.touch = None;
+            pointer.just_released = false;
         }
         let steps = self.wheel.trunc();
         self.wheel -= steps;
@@ -257,6 +307,10 @@ pub fn extract_ui(_world: &World, res: &Resources, render_world: &mut Resources)
 /// Insert your own `UiTheme` (and register fonts) before or after adding the plugin; the
 /// theme's images are prepared on the first frame an `AssetServer` exists. Read
 /// `Events<UiEvent>` in `Update` systems registered after this plugin, or in `PostUpdate`.
+///
+/// When `PlatformPlugin` (or another owner) has registered `Events<WindowLifecycleEvent>`,
+/// [`UiInputTracker`] reads it each frame to cancel active pointer/touch presses and stop held
+/// navigation auto-repeat on focus or visibility loss.
 #[derive(Debug, Default)]
 pub struct UiPlugin;
 
