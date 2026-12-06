@@ -14,13 +14,20 @@ use crate::look::{
 };
 use crate::math::SceneView;
 use crate::post::{PostFrame, PostStack};
+use crate::renderer::ZoomFrame;
+use crate::scene_cache::{SlotMask, SlotRef};
 use crate::scene_target::SceneTarget;
 use crate::shadow::{ShadowFrame, ShadowPass};
 use crate::sprite_batch::SpriteBatcher;
 
 /// Everything the look needs from `Renderer::draw`, built once per frame.
 pub(crate) struct LookFrame<'a> {
+    /// The drawn plan (its layout is the zoomed one while a zoom step is drawn).
     pub plan: &'a OutputPlan,
+    /// The unzoomed aperture, scale and bar clear while a zoom step is drawn.
+    pub zoom: Option<&'a ZoomFrame>,
+    /// The scene-cache slot of this frame's scene target.
+    pub slot: SlotRef,
     pub output_format: wgpu::TextureFormat,
     pub view: &'a SceneView,
     pub shift: IVec2,
@@ -69,6 +76,7 @@ impl LookPasses {
                     gpu,
                     &ShadowFrame {
                         view: f.view,
+                        slot: f.slot,
                         scene_size: scene.size(),
                         scene_density: f.plan.layout.scene_density.max(1),
                         settings: &look.settings.shadows,
@@ -93,7 +101,7 @@ impl LookPasses {
             && let Some(look) = f.look
         {
             let pass = self.grade.get_or_insert_with(|| GradePass::new(gpu));
-            self.grade_ready = pass.prepare(gpu, scene, &look.settings.grade, f.assets);
+            self.grade_ready = pass.prepare(gpu, scene, f.slot, &look.settings.grade, f.assets);
             self.stats.graded = self.grade_ready;
             self.stats.extra_passes += u32::from(self.grade_ready);
         }
@@ -102,6 +110,8 @@ impl LookPasses {
                 gpu,
                 &PostFrame {
                     layout: &f.plan.layout,
+                    zoom: f.zoom,
+                    slot: f.slot,
                     srgb_output: f.plan.srgb_output,
                     output_format: f.output_format,
                     view: f.view,
@@ -135,6 +145,27 @@ impl LookPasses {
             (Some(grade), true) => grade.encode(encoder, scene),
             _ => 0,
         }
+    }
+
+    /// Drops the scene-sized resources and bind groups of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(s) = self.shadow.as_mut() {
+            s.evict_slots(mask);
+        }
+        if let Some(g) = self.grade.as_mut() {
+            g.evict_slots(mask);
+        }
+        self.post.evict_slots(mask);
+    }
+
+    /// Slot-keyed resources (textures and bind groups) created so far.
+    pub(crate) fn slot_allocations(&self) -> u64 {
+        self.shadow.as_ref().map_or(0, ShadowPass::allocations)
+            + self.grade.as_ref().map_or(0, GradePass::allocations)
+            + self.post.allocations()
     }
 
     pub(crate) fn invalidate_image(&mut self, image: u64) {

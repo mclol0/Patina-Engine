@@ -14,6 +14,7 @@ use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom, resolve_sou
 use crate::look::{ExtractedShadowCaster, ShadowSettings};
 use crate::math::SceneView;
 use crate::palette::palette_lookup;
+use crate::scene_cache::{PerSlot, SlotMask, SlotRef};
 use crate::scene_target::SceneTarget;
 use crate::sprite_batch::{SpriteBatch, SpriteBatcher, create_instance_buffer, overlaps};
 
@@ -331,6 +332,8 @@ struct ShadowGridUniform {
 
 pub(crate) struct ShadowFrame<'a> {
     pub view: &'a SceneView,
+    /// The scene-cache slot of this frame's scene target.
+    pub slot: SlotRef,
     pub scene_size: UVec2,
     pub scene_density: u32,
     pub settings: &'a ShadowSettings,
@@ -347,9 +350,22 @@ pub(crate) struct ShadowStats {
     pub culled: u32,
 }
 
+/// The shadow mask of one scene-cache slot and the resolve bind group that reads it.
+#[derive(Debug)]
+struct ShadowMask {
+    /// The slot id (`SlotRef::id`) the mask was built for.
+    id: u64,
+    size: UVec2,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    resolve_bind_group: wgpu::BindGroup,
+}
+
 #[derive(Debug)]
 pub(crate) struct ShadowPass {
-    mask: Option<(UVec2, wgpu::Texture, wgpu::TextureView)>,
+    masks: PerSlot<ShadowMask>,
+    current: usize,
+    allocations: u64,
     silhouette: wgpu::RenderPipeline,
     silhouette_palette: wgpu::RenderPipeline,
     contact: wgpu::RenderPipeline,
@@ -358,7 +374,6 @@ pub(crate) struct ShadowPass {
     resolve: wgpu::RenderPipeline,
     resolve_layout: wgpu::BindGroupLayout,
     resolve_uniform: wgpu::Buffer,
-    resolve_bind_group: Option<wgpu::BindGroup>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instances: Vec<SpriteInstance>,
@@ -515,7 +530,9 @@ impl ShadowPass {
         let instance_buffer = create_instance_buffer(device, INITIAL_SHADOW_INSTANCE_CAPACITY);
 
         Self {
-            mask: None,
+            masks: PerSlot::default(),
+            current: 0,
+            allocations: 0,
             silhouette,
             silhouette_palette,
             contact,
@@ -524,7 +541,6 @@ impl ShadowPass {
             resolve,
             resolve_layout,
             resolve_uniform,
-            resolve_bind_group: None,
             instance_buffer,
             instance_capacity: INITIAL_SHADOW_INSTANCE_CAPACITY,
             instances: Vec::new(),
@@ -538,7 +554,12 @@ impl ShadowPass {
 
     pub(crate) fn prepare(&mut self, gpu: &GpuContext, f: &ShadowFrame<'_>) -> ShadowStats {
         let size = f.scene_size.max(UVec2::ONE);
-        if self.mask.as_ref().map(|m| m.0) != Some(size) {
+        self.current = f.slot.index;
+        if self
+            .masks
+            .get(f.slot.index)
+            .is_none_or(|m| m.id != f.slot.id || m.size != size)
+        {
             let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("shadow_mask"),
                 size: wgpu::Extent3d {
@@ -570,8 +591,17 @@ impl ShadowPass {
                     },
                 ],
             });
-            self.mask = Some((size, tex, view));
-            self.resolve_bind_group = Some(bg);
+            self.masks.set(
+                f.slot.index,
+                ShadowMask {
+                    id: f.slot.id,
+                    size,
+                    texture: tex,
+                    view,
+                    resolve_bind_group: bg,
+                },
+            );
+            self.allocations += 1;
         }
 
         let density = f.scene_density.max(1);
@@ -709,11 +739,21 @@ impl ShadowPass {
     }
 
     pub(crate) fn has_work(&self) -> bool {
-        self.mask.is_some() && !self.instances.is_empty()
+        self.masks.get(self.current).is_some() && !self.instances.is_empty()
     }
 
     pub(crate) fn mask_texture(&self) -> Option<&wgpu::Texture> {
-        self.mask.as_ref().map(|m| &m.1)
+        self.masks.get(self.current).map(|m| &m.texture)
+    }
+
+    /// Drops the masks and bind groups of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        self.masks.evict(mask);
+    }
+
+    /// Masks (each with its resolve bind group) created so far.
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
     }
 
     pub(crate) fn invalidate_image(&mut self, id: u64) {
@@ -730,7 +770,10 @@ impl ShadowPass {
         encoder: &mut wgpu::CommandEncoder,
         batcher: &SpriteBatcher,
     ) -> u32 {
-        let Some((_, _, ref mask_view)) = self.mask else {
+        let Some(ShadowMask {
+            view: mask_view, ..
+        }) = self.masks.get(self.current)
+        else {
             return 0;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -788,7 +831,11 @@ impl ShadowPass {
     }
 
     pub(crate) fn encode_resolve(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
-        let Some(ref bg) = self.resolve_bind_group else {
+        let Some(ShadowMask {
+            resolve_bind_group: bg,
+            ..
+        }) = self.masks.get(self.current)
+        else {
             return 0;
         };
         pass.set_pipeline(&self.resolve);

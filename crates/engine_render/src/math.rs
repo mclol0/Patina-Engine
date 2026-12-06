@@ -113,6 +113,33 @@ impl ViewportLayout {
         self.scene_size() + UVec2::splat(2)
     }
 
+    /// `[min, max)` of the aperture clipped to the surface: the surface pixels the scene covers
+    /// (empty when `min` is not below `max` on both axes).
+    ///
+    /// While the renderer draws a zoom step, the zoomed aperture can overflow this layout's
+    /// aperture by less than `S'` px; the composite and the post passes are scissored to the
+    /// **unzoomed** layout's `visible_rect`, so that band shows the bar colour. A game that
+    /// mirrors the composite for picking (pixel to world point) can reject the band with
+    /// `layout.visible_rect()` of the unzoomed layout.
+    pub fn visible_rect(&self) -> (IVec2, IVec2) {
+        let surface = IVec2::try_from(self.surface_size).unwrap_or(IVec2::MAX);
+        let size = IVec2::try_from(self.dst_size).unwrap_or(IVec2::MAX);
+        (
+            self.dst_origin.clamp(IVec2::ZERO, surface),
+            self.dst_origin
+                .saturating_add(size)
+                .clamp(IVec2::ZERO, surface),
+        )
+    }
+
+    /// The [`visible_rect`](Self::visible_rect) as a scissor `[x, y, width, height]`, or `None`
+    /// when it is empty.
+    pub(crate) fn visible_scissor(&self) -> Option<[u32; 4]> {
+        let (lo, hi) = self.visible_rect();
+        let size = (hi - lo).max(IVec2::ZERO).as_uvec2();
+        (size.x > 0 && size.y > 0).then_some([lo.x as u32, lo.y as u32, size.x, size.y])
+    }
+
     /// The allowed zoomed composite scales `S'` (ascending): multiples of the render density
     /// `D` with `S < S' <= S · max_ratio`, so every zoomed frame keeps the exact texel upscale
     /// `S'/D` (camera ADR-0009, C2 A). Empty on the fractional small-window fallback.
@@ -1002,7 +1029,8 @@ mod tests {
                     assert_eq!(z.dst_size, z.logical_size * s2);
                     assert_eq!(z.surface_size, l.surface_size);
                     // Every pixel of the unzoomed aperture samples the texel of its (S'/D)²
-                    // block (the zoomed aperture covers it; the scissor is P1b-1).
+                    // block (the zoomed aperture covers it; the renderer scissors the zoomed
+                    // frame to it).
                     let ts = ts as i32;
                     let lo = l.dst_origin.max(IVec2::ZERO);
                     let hi =
@@ -1031,6 +1059,71 @@ mod tests {
             let l = ViewportLayout::compute(&zoom_config(2), UVec2::new(w, h));
             assert_eq!(l.zoom_scales(1.6).count(), 0, "{w}x{h}");
         }
+    }
+
+    /// `visible_rect` is the aperture clipped to the surface. A zoom step's aperture contains
+    /// the unzoomed one and overflows it by less than `S'` px; in the D 1 and D 2 tables at max
+    /// ratio 1.6 the only overflow on screen is row 850 at 1600×900, D 1 (`S'` = 3).
+    #[test]
+    fn visible_rect_and_the_zoom_overflow_band() {
+        let l = ViewportLayout::compute(&zoom_config(1), UVec2::new(1600, 900));
+        assert_eq!(l.visible_rect(), (IVec2::new(0, 50), IVec2::new(1600, 850)));
+        assert_eq!(l.visible_scissor(), Some([0, 50, 1600, 800]));
+        let z = l.zoomed(1);
+        assert_eq!(
+            (z.scale, z.dst_origin, z.dst_size),
+            (3, IVec2::new(-1, 50), UVec2::new(1602, 801))
+        );
+        assert_eq!(z.visible_rect(), (IVec2::new(0, 50), IVec2::new(1600, 851)));
+        let mut on_screen = Vec::new();
+        for ((w, h), ..) in ZOOM_TABLE {
+            for density in [1u32, 2] {
+                let l = ViewportLayout::compute(&zoom_config(density), UVec2::new(w, h));
+                for (k, s2) in l.zoom_scales(1.6).enumerate() {
+                    let z = l.zoomed(k as u32 + 1);
+                    let (a0, a1) = (l.dst_origin, l.dst_origin + l.dst_size.as_ivec2());
+                    let (b0, b1) = (z.dst_origin, z.dst_origin + z.dst_size.as_ivec2());
+                    assert!(b0.cmple(a0).all() && b1.cmpge(a1).all(), "{w}x{h} S' {s2}");
+                    let s2 = s2 as i32;
+                    assert!((a0 - b0).max_element() < s2 && (b1 - a1).max_element() < s2);
+                    if z.visible_rect() != l.visible_rect() {
+                        on_screen.push((w, h, density, z.visible_rect()));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            on_screen,
+            [(1600, 900, 1, (IVec2::new(0, 50), IVec2::new(1600, 851)))]
+        );
+        // Letterbox bars, an IntegerCrop aperture larger than the surface, and an empty rect.
+        let lb = ViewportLayout::compute(
+            &ViewportConfig {
+                internal_size: UVec2::new(640, 360),
+                scaling_mode: ScalingMode::Letterbox,
+                ..ViewportConfig::default()
+            },
+            UVec2::new(1930, 1090),
+        );
+        assert_eq!(
+            lb.visible_rect(),
+            (IVec2::new(5, 5), IVec2::new(1925, 1085))
+        );
+        let crop = ViewportLayout::compute(
+            &ViewportConfig {
+                internal_size: UVec2::new(640, 360),
+                scaling_mode: ScalingMode::IntegerCrop,
+                ..ViewportConfig::default()
+            },
+            UVec2::new(1366, 768),
+        );
+        assert!(crop.dst_origin.cmplt(IVec2::ZERO).all());
+        assert_eq!(crop.visible_rect(), (IVec2::ZERO, IVec2::new(1366, 768)));
+        let off = ViewportLayout {
+            dst_origin: IVec2::new(5000, 0),
+            ..lb
+        };
+        assert_eq!(off.visible_scissor(), None);
     }
 
     #[test]

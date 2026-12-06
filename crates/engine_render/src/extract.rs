@@ -1,4 +1,5 @@
-//! `Stage::Extract`: copies visible sprites and the active camera into the `RenderWorld`.
+//! `Stage::Extract`: copies visible sprites, the active camera and its zoom into the
+//! `RenderWorld`.
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
@@ -10,6 +11,7 @@ use engine_platform::WindowResource;
 use glam::{Mat2, Mat4, UVec2, Vec2, Vec3};
 
 use crate::DEFAULT_INTERNAL_SIZE;
+use crate::camera_rig::CameraZoom;
 use crate::components::{Camera2d, ShadowCaster, Sprite, SpritePalette, SpriteRect, SpriteSway};
 use crate::lighting::{
     ExtractedLitSprites, LightGroup, LightProxy, LightingTier, LitSurface, SpriteEmissive,
@@ -296,15 +298,69 @@ pub(crate) fn interpolated_world_matrix(
     }
 }
 
-/// Entity camera with the lowest id, else a `Camera2d` resource, else the default camera.
-fn find_camera(world: &World, res: &Resources) -> Camera2d {
+/// The `Camera2d` entity with the lowest id (`Entity::to_bits`): the camera
+/// [`extract_sprites`] renders and [`extract_view_zoom`] reads the zoom of.
+fn camera_entity(world: &World) -> Option<(Entity, Camera2d)> {
     let mut query = world.query::<(Entity, &Camera2d)>();
     query
         .iter()
         .min_by_key(|(e, _)| e.to_bits().get())
-        .map(|(_, c)| *c)
+        .map(|(e, c)| (e, *c))
+}
+
+/// Entity camera with the lowest id, else a `Camera2d` resource, else the default camera.
+fn find_camera(world: &World, res: &Resources) -> Camera2d {
+    camera_entity(world)
+        .map(|(_, c)| c)
         .or_else(|| res.get::<Camera2d>().copied())
         .unwrap_or_default()
+}
+
+/// The zoom of the rendered camera, in the `RenderWorld` only while it has a [`CameraZoom`]
+/// with `steps > 0` (written by [`extract_view_zoom`]).
+///
+/// The renderer draws `min(steps, n)` integer composite-scale steps of the output's layout,
+/// where `n` is the number of whole-texel steps within [`max_ratio`](Self::max_ratio); a step
+/// count that leaves the layout unchanged draws the unzoomed frame (camera ADR-0009 §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractedViewZoom {
+    /// Zoom steps above the layout's scale (always above 0).
+    pub steps: u32,
+    /// `CameraZoom::max_ratio_milli` of the camera.
+    pub max_ratio_milli: Option<u32>,
+}
+
+impl ExtractedViewZoom {
+    /// The ratio the renderer clamps the steps to (`CameraZoom::max_ratio`).
+    pub fn max_ratio(&self) -> f32 {
+        CameraZoom {
+            steps: self.steps,
+            max_ratio_milli: self.max_ratio_milli,
+        }
+        .max_ratio()
+    }
+}
+
+/// Extract system (registered by `RenderPlugin`): inserts [`ExtractedViewZoom`] when the
+/// rendered camera (the `Camera2d` entity [`extract_sprites`] picks) has a [`CameraZoom`] with
+/// `steps > 0`, and removes it otherwise (no camera entity, no component, or 0 steps), because
+/// the `RenderWorld` keeps resources between frames. Without a zoomed camera the frame path is
+/// unchanged.
+pub fn extract_view_zoom(world: &World, _res: &Resources, render_world: &mut Resources) {
+    let zoom = camera_entity(world)
+        .and_then(|(e, _)| world.get::<&CameraZoom>(e).ok().map(|z| *z))
+        .filter(|z| z.steps > 0);
+    match zoom {
+        Some(z) => {
+            render_world.insert(ExtractedViewZoom {
+                steps: z.steps,
+                max_ratio_milli: z.max_ratio_milli,
+            });
+        }
+        None => {
+            render_world.remove::<ExtractedViewZoom>();
+        }
+    }
 }
 
 #[cfg(test)]

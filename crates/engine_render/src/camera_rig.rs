@@ -1,9 +1,25 @@
 //! ECS adapter for the deterministic camera rig (`engine_camera`, ADR-0009).
 //!
 //! [`CameraRigPlugin`] steps every [`CameraRigComponent`] (on a [`Camera2d`] entity) once per
-//! fixed tick in `FixedPostUpdate` and writes the result into `Camera2d.position` in
-//! `PostUpdate`. Without the plugin, or with the plugin and no rig component, nothing on the
-//! frame path changes: no extract or render system is added, and no component is written.
+//! fixed tick in `FixedPostUpdate` and writes the result into `Camera2d.position` and
+//! [`CameraZoom`] in `PostUpdate`. Without the plugin, or with the plugin and no rig
+//! component, nothing on the frame path changes: no extract or render system is added, and no
+//! component is written (except that a camera whose rig was removed after the adapter zoomed
+//! it gets `CameraZoom.steps` 0, once; see "Zoom").
+//!
+//! # Zoom
+//!
+//! [`CameraZoom`] is the renderer's only zoom input, whichever rig wrote it: `RenderPlugin`'s
+//! `extract_view_zoom` copies it from the rendered camera (the one `extract_sprites` picks) and
+//! the renderer draws that many integer composite-scale steps (camera ADR-0009 §10). The
+//! adapter writes the steps of the rig's pose and the rig's `max_ratio` into the component when
+//! the camera has one; a game that owns its rig writes the component itself. When a rig is
+//! removed from a camera whose zoom the adapter set, the adapter sets its steps back to 0.
+//!
+//! A rig zooms only when its camera has a [`CameraZoom`] (spawn it with
+//! `CameraZoom::default()`). For a rig camera without one nothing would draw the zoom, so the
+//! adapter masks zoom for that rig (`CameraMotionPrefs::zoom`): its zoom requests are ignored
+//! and its bounds keep the unzoomed extents the frame is drawn with.
 //!
 //! # Ordering
 //!
@@ -63,7 +79,7 @@ use std::mem;
 
 use engine_camera::{
     CameraCommand, CameraMotionPrefs, CameraRig, CameraRigConfig, CameraTarget,
-    MAX_PENDING_COMMANDS, RigInput, StampedCommand, ViewInfo, ZoomResolution,
+    MAX_PENDING_COMMANDS, RigInput, StampedCommand, ViewCrop, ViewInfo, ZoomResolution,
 };
 use engine_core::{
     App, Entity, GlobalTransform, Plugin, Resources, ScalingMode, Stage, Time, Transform,
@@ -76,10 +92,6 @@ use glam::{UVec2, Vec2};
 use crate::DEFAULT_INTERNAL_SIZE;
 use crate::components::Camera2d;
 use crate::math::ViewportLayout;
-
-/// The zoom render path (`ExtractedViewZoom`, T-137 P1b-1) is not built yet: zoom preferences
-/// are masked so rigs never resolve zoom steps the renderer would not show.
-const ZOOM_RENDER_PATH: bool = false;
 
 /// The fixed step used when the `App` has no `Time` resource (the engine default, 60 Hz).
 const DEFAULT_STEP_SECS: f32 = 1.0 / 60.0;
@@ -103,6 +115,9 @@ impl Plugin for CameraRigPlugin {
 }
 
 /// A camera rig on a [`Camera2d`] entity.
+///
+/// Give the camera a [`CameraZoom`] too if the rig should zoom: without one the adapter masks
+/// the rig's zoom (see the module docs, "Zoom").
 #[derive(Debug, Clone)]
 pub struct CameraRigComponent(pub CameraRig);
 
@@ -145,14 +160,52 @@ impl Default for CameraFollow {
     }
 }
 
-/// Integer composite-scale zoom steps of a [`Camera2d`] entity (camera ADR-0009, C2 A).
+/// Integer composite-scale zoom steps of a [`Camera2d`] entity (camera ADR-0009 §10, C2 A).
 ///
-/// Written by [`camera_rig_apply`]; always 0 until the zoom render path lands (T-137 P1b-1),
-/// which will read it during extract.
+/// The renderer's only zoom input: `RenderPlugin` extracts it from the rendered camera
+/// (`extract_view_zoom`) and draws `min(steps, allowed)` steps of the output's layout, where
+/// `allowed` is the number of whole-texel steps within `max_ratio_milli` (no extra clamp when
+/// `None`). [`camera_rig_apply`] writes both fields from the rig; a game that owns its rig
+/// writes them itself. A [`CameraRigComponent`] camera zooms only with this component: without
+/// it the adapter masks the rig's zoom, as nothing would draw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CameraZoom {
     /// Steps above the layout's scale (0 = unzoomed).
     pub steps: u32,
+    /// The rig's largest `S' / S` in thousandths (see [`CameraZoom::ratio_milli`]), so an
+    /// output of another size than the one the rig framed (a capture, an editor viewport) is
+    /// clamped to the same ratio. `None` applies no extra clamp (the renderer's limit is 8).
+    pub max_ratio_milli: Option<u32>,
+}
+
+impl CameraZoom {
+    /// The largest ratio the renderer allows when `max_ratio_milli` is `None`
+    /// (`engine_camera::allowed_zoom_scales` clamps every ratio to `[1, 8]`).
+    pub const UNCLAMPED_RATIO: f32 = 8.0;
+
+    /// `max_ratio` in whole thousandths, rounded so that the ratio read back
+    /// ([`max_ratio`](Self::max_ratio)) is never below `max_ratio`: the renderer then allows
+    /// at least every step the rig allowed for the same layout. Non-finite or below 1 gives
+    /// 1000; above 8 gives 8000 (the rig's own range).
+    pub fn ratio_milli(max_ratio: f32) -> u32 {
+        let r = if max_ratio.is_finite() {
+            max_ratio.clamp(1.0, Self::UNCLAMPED_RATIO)
+        } else {
+            1.0
+        };
+        let mut milli = (r * 1000.0).round() as u32;
+        if (milli as f32 / 1000.0) < r {
+            milli += 1;
+        }
+        milli
+    }
+
+    /// The ratio the renderer clamps to: `max_ratio_milli / 1000`, or
+    /// [`UNCLAMPED_RATIO`](Self::UNCLAMPED_RATIO) when `None`.
+    pub fn max_ratio(&self) -> f32 {
+        self.max_ratio_milli
+            .map_or(Self::UNCLAMPED_RATIO, |m| m as f32 / 1000.0)
+    }
 }
 
 /// Commands for the rig, kept until a rig takes them (see the module docs, "Commands").
@@ -229,6 +282,10 @@ pub(crate) struct CameraRigScratch {
     stepped: bool,
     warned_late: bool,
     last_zoom: Option<ZoomResolution>,
+    /// Cameras whose `CameraZoom` the adapter last wrote with steps above 0 (reset to 0 when
+    /// their rig is removed).
+    zoomed: Vec<Entity>,
+    zoomed_next: Vec<Entity>,
 }
 
 /// The rig's view of `layout` at whole-number `camera_zoom` (the same layout `engine_ui` and
@@ -247,6 +304,7 @@ pub fn camera_view_info(layout: &ViewportLayout, camera_zoom: u32) -> ViewInfo {
         camera_zoom: camera_zoom.max(1),
         texel_upscale: layout.texel_upscale(),
         fractional: layout.is_fractional_upscale(),
+        crop: None,
     }
 }
 
@@ -257,16 +315,26 @@ pub fn camera_view_info(layout: &ViewportLayout, camera_zoom: u32) -> ViewInfo {
 /// of the scene that lands on the surface, per axis `min(logical, ceil(surface / S) + 1)` with
 /// `S` the composite scale in physical px per logical px, so the result does not depend on the
 /// render density. The extra logical px absorbs the integer rounding of the centred crop and
-/// of the scene's centre texel: the view's `BoundsExtents::Exact` extents always contain the
-/// visible part of the scene, so the bounds clamp never shows the outside of the level, and at
-/// most 1.5 logical px of the level's edge stay cropped (`ceil(surface / S)` alone could show
-/// up to one logical px outside the level). Every other field is that of [`camera_view_info`].
+/// of the scene's centre texel: the view's `BoundsExtents::Exact` extents contain the visible
+/// part of the scene at the texel-aligned camera phase (`ceil(surface / S)` alone could show
+/// up to one logical px outside the level) and within half a physical px at every phase (the
+/// sub-pixel shift), so the bounds clamp keeps the outside of the level off the surface; at
+/// most 1.5 logical px of the level's edge stay cropped at the aligned phase (7/4 world px at
+/// density 1 with the shift).
+///
+/// `ViewInfo::crop` carries the surface size and the layout's full logical size, so a zoom
+/// step (`ViewInfo::zoomed`) frames the part of the zoomed scene the surface shows with the
+/// same containment: per axis `min(L2, ceil(surface / S') + 1)` of the zoomed scene
+/// `L2 = ceil(L·S / S')`, plus one logical px where that would leave the view's texels a
+/// different parity from the zoomed scene's (odd densities only), so their centre texels
+/// coincide. The zoomed view's extents contain what the surface shows within half a physical
+/// px at every camera phase, never frame past the zoomed scene, and keep at most 11/6 world px
+/// of the level's edge cropped (5/4 at density 2, 9/8 at density 4; camera ADR-0009 §10).
+/// Every other field is that of [`camera_view_info`].
 ///
 /// For every other mode it equals [`camera_view_info`] bit for bit, including the small-window
-/// cases where `Letterbox` and `Expand` also crop.
-///
-/// Zoom steps (the zoom render path, T-137 P1b-1, not built yet) would shrink this view with
-/// `ViewInfo::zoomed`, which approximates the zoomed crop; P1b-1 has to revisit it.
+/// cases where `Letterbox` and `Expand` also crop (their zoomed views are
+/// `ViewInfo::zoomed` of it, which equals [`camera_view_info`] of `layout.zoomed(k)`).
 pub fn camera_view_info_for_mode(
     layout: &ViewportLayout,
     scaling_mode: ScalingMode,
@@ -275,6 +343,10 @@ pub fn camera_view_info_for_mode(
     let mut view = camera_view_info(layout, camera_zoom);
     if matches!(scaling_mode, ScalingMode::IntegerCrop) && !layout.is_fractional_upscale() {
         view.logical_size = crop_visible_logical_size(layout);
+        view.crop = Some(ViewCrop {
+            surface_size: layout.surface_size.max(UVec2::ONE),
+            full_logical_size: layout.logical_size.max(UVec2::ONE),
+        });
     }
     view
 }
@@ -401,7 +473,8 @@ fn hand_over(rig: &mut CameraRig, queue: &mut Vec<StampedCommand>, h: f32) -> bo
 
 /// `FixedPostUpdate`: steps every rig once with the [`CameraFollow`] targets (in entity order:
 /// the first is the primary target), the current view and the motion preferences
-/// (`CameraMotionPrefs` resource, else `from_reduced_motion(ViewportConfig::reduced_motion)`).
+/// (`CameraMotionPrefs` resource, else `from_reduced_motion(ViewportConfig::reduced_motion)`),
+/// with zoom masked for a rig whose camera has no [`CameraZoom`].
 /// A rig that has never stepped and has no `Cut` is first started where its camera is.
 /// Queued commands go to the first rig in entity order. With no rig, only the queue is
 /// trimmed (see [`CameraCommandQueue`]). Must be the last `FixedPostUpdate` system.
@@ -420,14 +493,12 @@ pub fn camera_rig_step(world: &mut World, res: &mut Resources) {
     let tick = res.get::<Time>().map_or(0, Time::fixed_tick_count);
     let h = fixed_step_secs(res);
     let viewport = viewport_of(res);
-    let mut prefs =
+    let prefs =
         res.get::<CameraMotionPrefs>()
             .copied()
             .unwrap_or(CameraMotionPrefs::from_reduced_motion(
                 viewport.reduced_motion,
             ));
-    prefs.zoom &= ZOOM_RENDER_PATH;
-
     // Targets, in entity order.
     let mut entries = mem::take(&mut scratch.entries);
     entries.clear();
@@ -468,6 +539,12 @@ pub fn camera_rig_step(world: &mut World, res: &mut Resources) {
     let primary_rig = scratch.rigs[0].1;
     let rigs = mem::take(&mut scratch.rigs);
     for &(_, entity) in &rigs {
+        // The renderer draws only `CameraZoom`: a rig whose camera has none does not zoom, so
+        // its bounds keep the extents of the frame actually drawn.
+        let prefs = CameraMotionPrefs {
+            zoom: prefs.zoom && world.get::<&CameraZoom>(entity).is_ok(),
+            ..prefs
+        };
         let Ok((rig, camera)) = world.query_one_mut::<(&mut CameraRigComponent, &Camera2d)>(entity)
         else {
             continue;
@@ -526,6 +603,23 @@ pub fn camera_rig_step(world: &mut World, res: &mut Resources) {
     put_back(res, queue, scratch);
 }
 
+/// Sets `CameraZoom.steps` to 0 on every camera the adapter zoomed last frame that has no rig
+/// now (its rig was removed), then remembers this frame's zoomed rig cameras
+/// (`zoomed_next`, filled by [`camera_rig_apply`]). Touches no other camera.
+fn reset_zoom_of_removed_rigs(world: &mut World, scratch: &mut CameraRigScratch) {
+    for &entity in &scratch.zoomed {
+        if scratch.zoomed_next.contains(&entity) || world.get::<&CameraRigComponent>(entity).is_ok()
+        {
+            continue;
+        }
+        if let Ok(mut z) = world.get::<&mut CameraZoom>(entity) {
+            z.steps = 0;
+        }
+    }
+    mem::swap(&mut scratch.zoomed, &mut scratch.zoomed_next);
+    scratch.zoomed_next.clear();
+}
+
 /// The scratch, moved out of its resource slot without reboxing (no allocation per tick).
 fn take_scratch(res: &mut Resources) -> CameraRigScratch {
     res.get_mut::<CameraRigScratch>()
@@ -552,8 +646,10 @@ fn put_back(res: &mut Resources, queue: Vec<StampedCommand>, scratch: CameraRigS
 /// hands queued commands to the first rig in entity order (immediate ones act on this frame's
 /// pose; a `Configure` gets the app's fixed step), re-clamps on a view change (`SetView`, no
 /// cut), and writes each rig's pose into its `Camera2d.position` (interpolated with
-/// `Time::fixed_alpha()` when the rig's config asks for it) and `CameraZoom.steps`. With no
-/// rig, only the queue is trimmed (see [`CameraCommandQueue`]). Registered after the root
+/// `Time::fixed_alpha()` when the rig's config asks for it) and, when the camera has one, its
+/// [`CameraZoom`] (`steps` from the pose, `max_ratio_milli` from the rig's `max_ratio`). A
+/// camera whose zoom it set above 0 and that has lost its rig gets `steps` 0. With no rig,
+/// only the queue is trimmed (see [`CameraCommandQueue`]). Registered after the root
 /// transform sync, before `Extract`.
 pub fn camera_rig_apply(world: &mut World, res: &mut Resources) {
     let mut scratch = take_scratch(res);
@@ -564,6 +660,7 @@ pub fn camera_rig_apply(world: &mut World, res: &mut Resources) {
     collect_rigs(world, &mut scratch.rigs);
     if scratch.rigs.is_empty() {
         hold_without_rig(res, &mut queue);
+        reset_zoom_of_removed_rigs(world, &mut scratch);
         scratch.stepped = false;
         put_back(res, queue, scratch);
         return;
@@ -599,9 +696,14 @@ pub fn camera_rig_apply(world: &mut World, res: &mut Resources) {
         camera.position = pose.position();
         if let Some(z) = zoom {
             z.steps = pose.zoom_steps;
+            z.max_ratio_milli = Some(CameraZoom::ratio_milli(rig.config().zoom.max_ratio));
+            if z.steps > 0 {
+                scratch.zoomed_next.push(entity);
+            }
         }
     }
     scratch.rigs = rigs;
+    reset_zoom_of_removed_rigs(world, &mut scratch);
 
     // Late-move check (root targets only: children are propagated in PostUpdate). A due `Cut`
     // handed to the commanded rig this frame already re-placed the camera (a teleport sent
@@ -648,8 +750,16 @@ mod tests {
         // ceil(1366 / 3) + 1 and ceil(768 / 3) + 1.
         assert_eq!(v.logical_size, UVec2::new(457, 257));
         assert_eq!(
+            v.crop,
+            Some(ViewCrop {
+                surface_size: surface,
+                full_logical_size: UVec2::new(640, 360),
+            })
+        );
+        assert_eq!(
             ViewInfo {
                 logical_size: l.logical_size,
+                crop: None,
                 ..v
             },
             camera_view_info(&l, 1)

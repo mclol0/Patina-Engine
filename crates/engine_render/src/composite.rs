@@ -6,6 +6,7 @@ use engine_core::{Color, ViewportConfig};
 use glam::{IVec2, UVec2};
 
 use crate::math::ViewportLayout;
+use crate::scene_cache::SCENE_SLOTS;
 use crate::scene_target::SceneTarget;
 
 /// Uniform block of `composite.wgsl` (64 bytes, std140-compatible).
@@ -89,15 +90,33 @@ impl OutputPlan {
     }
 }
 
+/// One cached bind group: the scene generation it reads, the bind group and its last use.
+#[derive(Debug)]
+struct SceneBinding {
+    generation: u64,
+    bind_group: wgpu::BindGroup,
+    last_used: u64,
+}
+
 /// Pipeline and bindings for one output format.
+///
+/// [`prepare`](Self::prepare) keeps one bind group, for the scene target it was last prepared
+/// with (keyed by `SceneTarget::generation`, which is unique per allocation), so a caller that
+/// resizes its own target frees the old texture. The renderer instead keeps one bind group per
+/// cached scene size (up to four, the least recently used replaced, each dropped with its cache
+/// slot), so switching between zoom steps rebinds nothing.
 #[derive(Debug)]
 pub struct CompositePass {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
-    bind_group: Option<(u64, wgpu::BindGroup)>,
+    bindings: Vec<SceneBinding>,
+    current: Option<usize>,
+    clock: u64,
     clear: wgpu::Color,
+    scissor: Option<[u32; 4]>,
+    allocations: u64,
 }
 
 impl CompositePass {
@@ -175,8 +194,12 @@ impl CompositePass {
             pipeline,
             bind_group_layout,
             uniform_buffer,
-            bind_group: None,
+            bindings: Vec::with_capacity(SCENE_SLOTS),
+            current: None,
+            clock: 0,
             clear: wgpu::Color::BLACK,
+            scissor: None,
+            allocations: 0,
         }
     }
 
@@ -185,8 +208,27 @@ impl CompositePass {
         self.format
     }
 
-    /// Uploads the uniform and (re)binds `scene` when it was reallocated.
+    /// Uploads the uniform and binds `scene`: the bind group of the last `prepare` is reused
+    /// when `scene` is the same target (same generation) and replaced otherwise, so the
+    /// previous target's texture is freed.
     pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneTarget,
+        uniform: &CompositeUniform,
+        clear: wgpu::Color,
+    ) {
+        let generation = scene.generation();
+        self.retain_scenes(|g| g == generation);
+        self.prepare_cached(device, queue, scene, uniform, clear);
+    }
+
+    /// [`prepare`](Self::prepare) for the renderer's scene cache: a scene target seen before
+    /// (same generation) reuses its bind group, a new one gets a bind group (replacing the
+    /// least recently used when four are kept). The renderer drops the bind groups of evicted
+    /// cache slots with [`retain_scenes`](Self::retain_scenes).
+    pub(crate) fn prepare_cached(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -196,32 +238,83 @@ impl CompositePass {
     ) {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniform));
         self.clear = clear;
-        if self
-            .bind_group
-            .as_ref()
-            .is_none_or(|(generation, _)| *generation != scene.generation())
+        self.clock += 1;
+        let generation = scene.generation();
+        let index = match self
+            .bindings
+            .iter()
+            .position(|b| b.generation == generation)
         {
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("composite_upscale_bg"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(scene.color_view()),
-                    },
-                ],
-            });
-            self.bind_group = Some((scene.generation(), bind_group));
-        }
+            Some(i) => i,
+            None => {
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("composite_upscale_bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(scene.color_view()),
+                        },
+                    ],
+                });
+                self.allocations += 1;
+                let binding = SceneBinding {
+                    generation,
+                    bind_group,
+                    last_used: 0,
+                };
+                if self.bindings.len() < SCENE_SLOTS {
+                    self.bindings.push(binding);
+                    self.bindings.len() - 1
+                } else {
+                    let lru = (0..self.bindings.len())
+                        .min_by_key(|&i| self.bindings[i].last_used)
+                        .unwrap_or(0);
+                    self.bindings[lru] = binding;
+                    lru
+                }
+            }
+        };
+        self.bindings[index].last_used = self.clock;
+        self.current = Some(index);
     }
 
-    /// Records the upscale into `output` (one fullscreen triangle). No-op before `prepare`.
+    /// Restricts the draw of the next [`encode`](Self::encode)s to the rectangle
+    /// `[x, y, width, height]` of the output; the pass clear still covers the whole output.
+    /// `None` (the default) draws every pixel. The renderer sets the unzoomed aperture while it
+    /// draws a zoom step, so the zoomed aperture's overflow band keeps the bar-coloured clear.
+    pub fn set_scissor(&mut self, scissor: Option<[u32; 4]>) {
+        self.scissor = scissor;
+    }
+
+    /// Drops the bind groups of scene targets for which `keep(generation)` is false (the
+    /// renderer's evicted cache slots), so their textures are freed.
+    pub(crate) fn retain_scenes(&mut self, keep: impl Fn(u64) -> bool) {
+        let current = self
+            .current
+            .and_then(|i| self.bindings.get(i))
+            .map(|b| b.generation);
+        self.bindings.retain(|b| keep(b.generation));
+        self.current = current.and_then(|g| self.bindings.iter().position(|b| b.generation == g));
+    }
+
+    /// Bind groups created so far.
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    /// Records the upscale into `output` (one fullscreen triangle, scissored by
+    /// [`set_scissor`](Self::set_scissor)). No-op before `prepare`.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
-        let Some((_, bind_group)) = &self.bind_group else {
+        let Some(bind_group) = self
+            .current
+            .and_then(|i| self.bindings.get(i))
+            .map(|b| &b.bind_group)
+        else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -242,6 +335,9 @@ impl CompositePass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        if let Some([x, y, w, h]) = self.scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         pass.draw(0..3, 0..1);
     }
 }

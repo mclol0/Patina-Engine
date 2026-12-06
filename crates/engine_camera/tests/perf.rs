@@ -62,6 +62,7 @@ impl Bench {
                 camera_zoom: 1,
                 texel_upscale: Some(2),
                 fractional: false,
+                crop: None,
             },
         }
     }

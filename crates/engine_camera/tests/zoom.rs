@@ -5,8 +5,8 @@ mod common;
 use common::{Driver, view};
 use engine_camera::{
     BoundsExtents, BoundsTransition, CameraCommand, CameraMotionPrefs, CameraRigConfig, Shot,
-    ShotFocus, ShotId, ViewInfo, ZoomConfig, ZoomMode, ZoomRequest, ZoomStop, allowed_zoom_scales,
-    resolve_zoom, zoom_step_count,
+    ShotFocus, ShotId, ViewCrop, ViewInfo, ZoomConfig, ZoomMode, ZoomRequest, ZoomStop,
+    allowed_zoom_scales, resolve_zoom, zoom_step_count,
 };
 use glam::{UVec2, Vec2, Vec3};
 
@@ -410,4 +410,143 @@ fn zoom_step_count_is_arithmetic_for_huge_scales() {
         d.step_at(Vec2::ZERO);
     }
     assert_eq!(d.rig.stats().steps, 100);
+}
+
+/// `ViewInfo::crop` (`ViewCrop`, the renderer's `IntegerCrop` view): absent from the JSON when
+/// `None` (recordings keep their bytes) and read back as `None` from streams written without
+/// it, written and read back when set, sanitized, and it only changes `zoomed`. Per axis the
+/// zoomed view frames `Lr = min(L2, ceil(P / S') + 1)` of the zoomed scene
+/// `L2 = ceil(B · S / S')`, plus one when `(L2 − Lr) · D` is odd (the view takes the zoomed
+/// scene's texel parity), also on an axis the crop view leaves whole; the crop view's own
+/// logical size plays no part.
+#[test]
+fn view_info_crop() {
+    let plain = view(640, 360, 2, 1);
+    let json = serde_json::to_string(&plain).expect("json");
+    // The bytes of a view without crop data, as every earlier recording wrote them.
+    assert_eq!(
+        json,
+        r#"{"logical_size":[640,360],"scale":2,"scene_density":1,"camera_zoom":1,"texel_upscale":2,"fractional":false}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ViewInfo>(&json).expect("back"),
+        plain
+    );
+    // Surface 718 × 400 at S 2 of the full 640 × 360: the crop view frames
+    // ceil(P / 2) + 1 = 360 × 201.
+    let surface = ViewCrop {
+        surface_size: UVec2::new(718, 400),
+        full_logical_size: UVec2::new(640, 360),
+    };
+    let crop = ViewInfo {
+        logical_size: UVec2::new(360, 201),
+        crop: Some(surface),
+        ..plain
+    };
+    let json = serde_json::to_string(&crop).expect("json");
+    assert!(
+        json.ends_with(
+            r#""fractional":false,"crop":{"surface_size":[718,400],"full_logical_size":[640,360]}}"#
+        ),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<ViewInfo>(&json).expect("back"), crop);
+    assert_eq!(
+        crop.half_extents(BoundsExtents::Exact),
+        ViewInfo { crop: None, ..crop }.half_extents(BoundsExtents::Exact)
+    );
+    // S' 3: the zoomed scene is ceil(640 · 2 / 3) × ceil(360 · 2 / 3) = 427 × 240, of which the
+    // surface shows ceil(718 / 3) + 1 = 241 by ceil(400 / 3) + 1 = 135. 427 − 241 is even, but
+    // 240 − 135 is odd at D 1, so y frames 136. Without crop data, ceil(L · 2 / 3) of the crop
+    // view frames 240 × 134 and shows the outside.
+    let z = crop.zoomed(1);
+    assert_eq!((z.scale, z.logical_size), (3, UVec2::new(241, 136)));
+    assert_eq!(z.crop, crop.crop);
+    assert_eq!(
+        ViewInfo {
+            logical_size: UVec2::new(7, 9),
+            ..crop
+        }
+        .zoomed(1),
+        z
+    );
+    assert_eq!(
+        ViewInfo { crop: None, ..crop }.zoomed(1).logical_size,
+        UVec2::new(240, 134)
+    );
+    // An axis the surface does not crop: 300 × 360 at S 2 in 600 × 400 frames the whole zoomed
+    // scene on x, min(ceil(600 / 3), ceil(600 / 3) + 1) = 200; y as above.
+    let narrow = ViewInfo {
+        logical_size: UVec2::new(300, 201),
+        crop: Some(ViewCrop {
+            surface_size: UVec2::new(600, 400),
+            full_logical_size: UVec2::new(300, 360),
+        }),
+        ..plain
+    };
+    assert_eq!(narrow.zoomed(1).logical_size, UVec2::new(200, 136));
+    // D 2 (S 4, S' 6), 640 × 360 in 1432 × 1400: x frames min(427, ceil(1432 / 6) + 1) = 240 and
+    // y min(240, ceil(1400 / 6) + 1) = 235. 427 − 240 and 240 − 235 are odd, but the texel
+    // counts differ by twice that, an even number: no step.
+    let hd = ViewInfo {
+        logical_size: UVec2::new(359, 351),
+        scale: 4,
+        scene_density: 2,
+        texel_upscale: Some(2),
+        crop: Some(ViewCrop {
+            surface_size: UVec2::new(1432, 1400),
+            full_logical_size: UVec2::new(640, 360),
+        }),
+        ..plain
+    };
+    let z = hd.zoomed(1);
+    assert_eq!((z.scale, z.logical_size), (6, UVec2::new(240, 235)));
+    // D 3 (S 3, S' 6), 640 × 360 in 1200 × 1000: x min(320, ceil(1200 / 6) + 1) = 201, and
+    // 320 − 201 is odd at an odd D, so 202; y min(180, ceil(1000 / 6) + 1) = 168 (12, even).
+    let d3 = ViewInfo {
+        logical_size: UVec2::new(401, 335),
+        scale: 3,
+        scene_density: 3,
+        texel_upscale: Some(1),
+        crop: Some(ViewCrop {
+            surface_size: UVec2::new(1200, 1000),
+            full_logical_size: UVec2::new(640, 360),
+        }),
+        ..plain
+    };
+    let z = d3.zoomed(1);
+    assert_eq!((z.scale, z.logical_size), (6, UVec2::new(202, 168)));
+    // An axis the crop view leaves whole takes the step as well: 321 × 181 in 1596 × 896 at
+    // S 5 (D 1) frames min(321, ceil(1596 / 5) + 1) = 321 by min(181, ceil(896 / 5) + 1) = 181,
+    // the full layout. S' 6: x min(268, ceil(1596 / 6) + 1) = 267 of ceil(321 · 5 / 6) = 268, an
+    // odd difference, so 268; y min(151, 151) = 151. S' 7: x min(230, 229) and y min(130, 129),
+    // both one short, so 230 × 130.
+    let whole = ViewInfo {
+        logical_size: UVec2::new(321, 181),
+        scale: 5,
+        texel_upscale: Some(5),
+        crop: Some(ViewCrop {
+            surface_size: UVec2::new(1596, 896),
+            full_logical_size: UVec2::new(321, 181),
+        }),
+        ..plain
+    };
+    assert_eq!(whole.zoomed(1).logical_size, UVec2::new(268, 151));
+    assert_eq!(whole.zoomed(2).logical_size, UVec2::new(230, 130));
+    assert_eq!(crop.zoomed(0), crop);
+    let zero = ViewInfo {
+        crop: Some(ViewCrop {
+            surface_size: UVec2::new(0, 5),
+            full_logical_size: UVec2::new(7, 0),
+        }),
+        ..crop
+    };
+    assert_eq!(
+        zero.sanitized().crop,
+        Some(ViewCrop {
+            surface_size: UVec2::new(1, 5),
+            full_logical_size: UVec2::new(7, 1),
+        })
+    );
+    assert_eq!(plain.sanitized().crop, None);
 }

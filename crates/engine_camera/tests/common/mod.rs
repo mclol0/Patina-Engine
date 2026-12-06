@@ -24,6 +24,7 @@ pub fn view(w: u32, h: u32, scale: u32, density: u32) -> ViewInfo {
         camera_zoom: 1,
         texel_upscale: scale.is_multiple_of(density).then_some(scale / density),
         fractional: false,
+        crop: None,
     }
 }
 

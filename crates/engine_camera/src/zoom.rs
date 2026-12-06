@@ -1,7 +1,7 @@
 //! Integer composite-scale zoom maths (C2 A): allowed scales `S'` are multiples of the render
 //! density `D` with `S < S' <= S · max_ratio`, so every zoomed frame has the exact texel
-//! upscale `S'/D`. Pure functions; the render path (P1b-1) consumes them through
-//! `engine_render::ViewportLayout::zoomed`.
+//! upscale `S'/D`. Pure functions; the renderer's zoom render path consumes them through
+//! `engine_render::ViewportLayout::zoom_scales` and `ViewportLayout::zoomed`.
 
 use serde::{Deserialize, Serialize};
 

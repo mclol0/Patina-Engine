@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{assert_fixture, synthetic};
+use common::{assert_fixture, scenarios, synthetic};
 use engine_camera::{
     BoundsTransition, CameraCommand, CameraMotionPrefs, CameraRig, CameraRigConfig, CameraTarget,
     FollowConfig, FollowMode, QuantizeConfig, REPLAY_FORMAT, REPLAY_VERSION, RecordedRig,
@@ -28,6 +28,43 @@ const FIXTURES: [(&str, &str, &str); 2] = [
         include_str!("fixtures/replay/recorded_grid_session_01.trace"),
     ),
 ];
+
+/// The zoom scenario (`traces/zoom_steps.trace`, non-zero zoom rows) replays from its own JSON
+/// lines, natively and on wasm32-wasip1: the stream round-trips (including a view with crop
+/// data, `ViewInfo::crop`, the only field written when set), and the replay equals the live
+/// trace and the fixture.
+#[test]
+fn zoom_scenario_replays_through_json_lines() {
+    let (log, live) = scenarios::zoom_steps_log();
+    let jsonl = synthetic::to_jsonl(&log);
+    assert!(jsonl.matches("full_logical_size").count() > 1);
+    let back = synthetic::from_jsonl(&jsonl);
+    assert_eq!(synthetic::to_jsonl(&back), jsonl);
+    let replayed = back.replay().to_text();
+    assert_eq!(replayed, live);
+    assert_eq!(replay(&back.header.config, &back.events).to_text(), live);
+    assert_fixture(
+        "traces/zoom_steps.trace",
+        include_str!("fixtures/traces/zoom_steps.trace"),
+        &replayed,
+    );
+    let zooms: Vec<u32> = replayed
+        .lines()
+        .skip(2)
+        .map(|l| {
+            l.split(' ')
+                .nth(5)
+                .expect("zoom column")
+                .parse()
+                .expect("zoom")
+        })
+        .collect();
+    assert_eq!(zooms.len(), 200);
+    for s in 1..=3 {
+        assert!(zooms.contains(&s), "zoom steps {s} are traced");
+    }
+    assert!(zooms.iter().filter(|&&s| s > 0).count() > 60, "{zooms:?}");
+}
 
 #[test]
 fn replay_fixtures_match_traces() {
@@ -165,6 +202,7 @@ fn non_finite_recording_round_trips_as_json() {
         camera_zoom: 1,
         texel_upscale: Some(2),
         fractional: false,
+        crop: None,
     };
     let prefs = CameraMotionPrefs::FULL;
     let mut rec = RecordedRig::new(config.clone());

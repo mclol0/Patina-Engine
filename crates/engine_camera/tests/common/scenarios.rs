@@ -3,11 +3,13 @@
 
 use engine_camera::{
     BoundsConfig, BoundsExtents, BoundsTransition, CameraCommand, CameraMotionPrefs,
-    CameraRigConfig, EaseCurve, Engage, FollowConfig, FollowMode, KickEvent, KickPreset,
-    LookaheadConfig, MovingQuantize, QuantizeConfig, RumbleEvent, RumblePreset, ShakeConfig,
-    ShakeLevel, Shot, ShotFocus, ShotHold, ShotId, ShotMove, ShotReduced, StopPolicy,
+    CameraRigConfig, CameraTarget, EaseCurve, Engage, FollowConfig, FollowMode, KickEvent,
+    KickPreset, LookaheadConfig, MovingQuantize, QuantizeConfig, RecordedRig, ReplayLog, RigInput,
+    RumbleEvent, RumblePreset, ShakeConfig, ShakeLevel, Shot, ShotFocus, ShotHold, ShotId,
+    ShotMove, ShotReduced, StampedCommand, StopPolicy, ViewCrop, ViewInfo, ZoomConfig, ZoomMode,
+    ZoomRequest, ZoomStop,
 };
-use glam::{IVec2, Vec2, Vec3};
+use glam::{IVec2, UVec2, Vec2, Vec3};
 
 use super::{Driver, Mover, target, view};
 
@@ -332,4 +334,104 @@ pub fn shots_stack() -> String {
         d.step(&[target(p, None, false)]);
     }
     finish(&d)
+}
+
+/// Integer zoom steps (C2 A), recorded with `RecordedRig` so the same session also replays
+/// from its JSON lines: a view at density 1 and scale 6 (`S'` 7, 8, 9 within max ratio 1.6),
+/// stepped and cut zooms by steps and by ratio, the bounds clamp against the zoomed extents
+/// while the target walks to the level edge, stepped and cut resets, a view change while
+/// zoomed (density 2: `S'` 8), a crop view with crop data (its zoomed view frames the part of
+/// the zoomed scene the surface shows, 241 × 136 logical px at `S'` 3), and reduced motion
+/// dropping the zoom.
+pub fn zoom_steps_log() -> (ReplayLog, String) {
+    let cfg = CameraRigConfig {
+        follow: FollowConfig {
+            mode: FollowMode::Spring { omega: 12.0 },
+            offset: Vec2::new(0.0, -16.0),
+            ..FollowConfig::default()
+        },
+        zoom: ZoomConfig {
+            max_ratio: 1.6,
+            ticks_per_step: 4,
+        },
+        ..CameraRigConfig::default()
+    };
+    let zoom = |stop, mode| CameraCommand::Zoom(ZoomRequest { stop, mode });
+    let mut rig = RecordedRig::new(cfg);
+    rig.enable_trace(256);
+    let mut view_now = view(640, 360, 6, 1);
+    rig.command(StampedCommand::now(CameraCommand::SetView(view_now)));
+    rig.command(StampedCommand::now(CameraCommand::SetBounds {
+        rect: Some((Vec2::ZERO, Vec2::new(1400.0, 900.0))),
+        transition: BoundsTransition::Cut,
+    }));
+    let mut pos = Vec2::new(700.0, 450.0);
+    rig.command(StampedCommand::now(CameraCommand::Cut {
+        focus: pos.extend(0.0),
+    }));
+    let mut prefs = CameraMotionPrefs::FULL;
+    for tick in 1..=200u64 {
+        let command = match tick {
+            5 => Some(zoom(
+                ZoomStop::Steps(3),
+                ZoomMode::Stepped { ticks_per_step: 4 },
+            )),
+            30 => Some(CameraCommand::ZoomReset {
+                mode: ZoomMode::Stepped { ticks_per_step: 2 },
+            }),
+            45 => Some(zoom(ZoomStop::Ratio(1.5), ZoomMode::Cut)),
+            70 => {
+                view_now = view(640, 360, 6, 2);
+                Some(CameraCommand::SetView(view_now))
+            }
+            90 => Some(zoom(ZoomStop::Steps(1), ZoomMode::Cut)),
+            110 => {
+                view_now = ViewInfo {
+                    logical_size: UVec2::new(360, 201),
+                    crop: Some(ViewCrop {
+                        surface_size: UVec2::new(718, 400),
+                        full_logical_size: UVec2::new(640, 360),
+                    }),
+                    ..view(640, 360, 2, 1)
+                };
+                Some(CameraCommand::SetView(view_now))
+            }
+            112 => Some(zoom(ZoomStop::Steps(1), ZoomMode::Cut)),
+            140 => {
+                prefs = CameraMotionPrefs::REDUCED;
+                None
+            }
+            150 => {
+                prefs = CameraMotionPrefs::FULL;
+                Some(zoom(ZoomStop::Ratio(1.25), ZoomMode::Cut))
+            }
+            175 => Some(CameraCommand::ZoomReset {
+                mode: ZoomMode::Cut,
+            }),
+            _ => None,
+        };
+        if let Some(c) = command {
+            rig.command(StampedCommand::now(c));
+        }
+        // Walk right to the level edge and back, then down.
+        if (20..80).contains(&tick) {
+            pos.x += 10.0;
+        } else if (120..135).contains(&tick) {
+            pos.x -= 20.0;
+            pos.y += 8.0;
+        }
+        rig.step(&RigInput {
+            tick,
+            targets: &[CameraTarget::at_plane(pos)],
+            view: view_now,
+            prefs,
+        });
+    }
+    let trace = rig.rig().trace().expect("trace enabled").to_text();
+    (rig.into_log(), trace)
+}
+
+/// The trace of [`zoom_steps_log`].
+pub fn zoom_steps() -> String {
+    zoom_steps_log().1
 }

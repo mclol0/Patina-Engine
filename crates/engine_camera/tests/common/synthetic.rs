@@ -50,6 +50,7 @@ fn view(w: u32, h: u32) -> ViewInfo {
         camera_zoom: 1,
         texel_upscale: Some(1),
         fractional: false,
+        crop: None,
     }
 }
 

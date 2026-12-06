@@ -14,6 +14,7 @@ use glam::UVec2;
 
 use crate::gpu::GpuContext;
 use crate::look::GradeSettings;
+use crate::scene_cache::{PerSlot, SlotMask, SlotRef};
 use crate::scene_target::SceneTarget;
 use crate::sprite_batch::{GpuTexture, upload_texture};
 
@@ -168,18 +169,30 @@ struct LutTexture {
     size: u32,
 }
 
+/// The scene-sized part of the grade for one scene-cache slot: the scratch copy of the scene
+/// and the bind group that reads it (keyed by the two LUT ids).
+#[derive(Debug)]
+struct GradeSlot {
+    /// The slot id (`SlotRef::id`) the entry was built for.
+    id: u64,
+    size: UVec2,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: Option<((u64, u64), wgpu::BindGroup)>,
+}
+
 /// GPU state of the grade (created lazily by `LookPasses`).
 #[derive(Debug)]
 pub(crate) struct GradePass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
-    scratch: Option<(UVec2, wgpu::Texture, wgpu::TextureView)>,
-    scratch_generation: u64,
+    slots: PerSlot<GradeSlot>,
+    current: usize,
     luts: HashMap<u64, LutTexture>,
     rejected: HashSet<u64>,
-    bind_group: Option<((u64, u64, u64), wgpu::BindGroup)>,
     ready: bool,
+    allocations: u64,
 }
 
 impl GradePass {
@@ -257,12 +270,12 @@ impl GradePass {
             pipeline,
             layout,
             uniform,
-            scratch: None,
-            scratch_generation: 0,
+            slots: PerSlot::default(),
+            current: 0,
             luts: HashMap::new(),
             rejected: HashSet::new(),
-            bind_group: None,
             ready: false,
+            allocations: 0,
         }
     }
 
@@ -270,13 +283,25 @@ impl GradePass {
     pub(crate) fn invalidate_image(&mut self, image: u64) {
         self.luts.remove(&image);
         self.rejected.remove(&image);
-        if self
-            .bind_group
-            .as_ref()
-            .is_some_and(|((_, a, b), _)| *a == image || *b == image)
-        {
-            self.bind_group = None;
+        for slot in self.slots.iter_mut() {
+            if slot
+                .bind_group
+                .as_ref()
+                .is_some_and(|((a, b), _)| *a == image || *b == image)
+            {
+                slot.bind_group = None;
+            }
         }
+    }
+
+    /// Drops the scratch textures and bind groups of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        self.slots.evict(mask);
+    }
+
+    /// Scratch textures and bind groups created so far.
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
     }
 
     fn ensure_lut(
@@ -314,15 +339,18 @@ impl GradePass {
         Some(size)
     }
 
-    /// Uploads LUTs, the uniform and the bind group. `false` = nothing to record this frame.
+    /// Uploads LUTs, the uniform and the bind group of `slot`, the scene-cache slot `scene`
+    /// belongs to. `false` = nothing to record this frame.
     pub(crate) fn prepare(
         &mut self,
         gpu: &GpuContext,
         scene: &SceneTarget,
+        slot: SlotRef,
         s: &GradeSettings,
         assets: &AssetServer,
     ) -> bool {
         self.ready = false;
+        self.current = slot.index;
         let Some(lut_a) = s.lut.as_ref() else {
             return false;
         };
@@ -343,7 +371,11 @@ impl GradePass {
             None => None,
         };
         let size = scene.size();
-        if self.scratch.as_ref().is_none_or(|(sz, _, _)| *sz != size) {
+        let stale = self
+            .slots
+            .get(slot.index)
+            .is_none_or(|g| g.id != slot.id || g.size != size);
+        if stale {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("grade_scratch"),
                 size: wgpu::Extent3d {
@@ -359,13 +391,26 @@ impl GradePass {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.scratch = Some((size, texture, view));
-            self.scratch_generation += 1;
+            self.slots.set(
+                slot.index,
+                GradeSlot {
+                    id: slot.id,
+                    size,
+                    texture,
+                    view,
+                    bind_group: None,
+                },
+            );
+            self.allocations += 1;
         }
-        let key = (self.scratch_generation, a_id, b_id.unwrap_or(a_id));
-        if self.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
-            let (_, _, scratch_view) = self.scratch.as_ref().expect("scratch allocated above");
-            let view = |id: u64| &self.luts[&id].texture.view;
+        let key = (a_id, b_id.unwrap_or(a_id));
+        let luts = &self.luts;
+        let Some(entry) = self.slots.get_mut(slot.index) else {
+            return false;
+        };
+        if entry.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
+            let scratch_view = &entry.view;
+            let view = |id: u64| &luts[&id].texture.view;
             let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("grade_bg"),
                 layout: &self.layout,
@@ -380,15 +425,16 @@ impl GradePass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(view(key.1)),
+                        resource: wgpu::BindingResource::TextureView(view(key.0)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(view(key.2)),
+                        resource: wgpu::BindingResource::TextureView(view(key.1)),
                     },
                 ],
             });
-            self.bind_group = Some((key, bind_group));
+            entry.bind_group = Some((key, bind_group));
+            self.allocations += 1;
         }
         let uniform = GradeUniform {
             blend,
@@ -409,8 +455,12 @@ impl GradePass {
 
     /// Records copy(scene -> scratch) + `grade_pass` (scratch -> scene). Returns draw calls.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, scene: &SceneTarget) -> u32 {
-        let (true, Some((size, scratch, _)), Some((_, bind_group))) =
-            (self.ready, &self.scratch, &self.bind_group)
+        let Some(GradeSlot {
+            size,
+            texture: scratch,
+            bind_group: Some((_, bind_group)),
+            ..
+        }) = self.slots.get(self.current).filter(|_| self.ready)
         else {
             return 0;
         };

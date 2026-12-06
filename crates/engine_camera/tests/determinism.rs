@@ -21,10 +21,14 @@ const REPLAY_JSONL: &str = include_str!("fixtures/replay/synthetic_grid_walk.jso
 const REPLAY_TRACE: &str = include_str!("fixtures/replay/synthetic_grid_walk.trace");
 const RECORDED_JSONL: &str = include_str!("fixtures/replay/recorded_grid_session_01.jsonl");
 const RECORDED_TRACE: &str = include_str!("fixtures/replay/recorded_grid_session_01.trace");
+/// The recorded stream's length and FNV-1a 64 hash (LF line endings). Every refresh from a new
+/// downstream recording (T-137 P1b decision 13) updates both, with the CHANGELOG sizes.
+const RECORDED_JSONL_LEN: usize = 321_753;
+const RECORDED_JSONL_FNV1A64: u64 = 0x4f3c_4d37_b55d_e34b;
 
 type Scenario = (&'static str, &'static str, fn() -> String);
 
-const TRACES: [Scenario; 5] = [
+const TRACES: [Scenario; 6] = [
     (
         "traces/follow_spring_walk.trace",
         include_str!("fixtures/traces/follow_spring_walk.trace"),
@@ -49,6 +53,11 @@ const TRACES: [Scenario; 5] = [
         "traces/shots_stack.trace",
         include_str!("fixtures/traces/shots_stack.trace"),
         scenarios::shots_stack,
+    ),
+    (
+        "traces/zoom_steps.trace",
+        include_str!("fixtures/traces/zoom_steps.trace"),
+        scenarios::zoom_steps,
     ),
 ];
 
@@ -615,6 +624,29 @@ fn camera_fixtures_are_small_generic() {
             "unexpected word {w:?} in the fixture README"
         );
     }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The recorded stream is the downstream recording the engine copied, not just any stream that
+/// replays to its own trace: an older or another self-consistent recording passes every replay
+/// test. The trace is not pinned: `replay_fixtures_match_traces` ties it to this stream, and
+/// bless may rewrite it after an intended rig change.
+#[test]
+fn recorded_stream_is_the_pinned_recording() {
+    let stream = RECORDED_JSONL.replace("\r\n", "\n");
+    let (len, hash) = (stream.len(), fnv1a64(stream.as_bytes()));
+    assert_eq!(
+        (len, hash),
+        (RECORDED_JSONL_LEN, RECORDED_JSONL_FNV1A64),
+        "replay/recorded_grid_session_01.jsonl is {len} bytes with FNV-1a 64 {hash:#018x}; \
+         a refresh from a new downstream recording updates RECORDED_JSONL_LEN and \
+         RECORDED_JSONL_FNV1A64"
+    );
 }
 
 #[cfg(not(target_os = "wasi"))]

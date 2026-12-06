@@ -2,6 +2,8 @@
 
 use glam::UVec2;
 
+use crate::post::next_generation;
+
 /// Offscreen render target for the world (ADR-0002 §2–§3).
 ///
 /// `W × H` is the logical view size; the extra texel on every edge lets the composite shift
@@ -46,7 +48,7 @@ impl SceneTarget {
             depth_view,
             sampler,
             logical_size,
-            generation: 0,
+            generation: next_generation(),
         }
     }
 
@@ -63,7 +65,7 @@ impl SceneTarget {
         self.depth = depth;
         self.depth_view = depth_view;
         self.logical_size = logical_size;
-        self.generation += 1;
+        self.generation = next_generation();
         true
     }
 
@@ -102,7 +104,9 @@ impl SceneTarget {
         &self.sampler
     }
 
-    /// Increments whenever the textures are reallocated (invalidates cached bind groups).
+    /// Changes whenever the textures are reallocated (invalidates cached bind groups). Taken
+    /// from a process-wide counter, so no two targets (the renderer keeps one per cached scene
+    /// size) ever share a value and a bind group keyed on it never samples another target.
     pub fn generation(&self) -> u64 {
         self.generation
     }

@@ -12,6 +12,8 @@ use crate::gpu::GpuContext;
 use crate::lights::{LightInstance, LightsPass, light_instances};
 use crate::look::{ActiveLook, ExtractedLight, ExtractedLook, FrameGlobals};
 use crate::math::{SceneView, ViewportLayout};
+use crate::renderer::ZoomFrame;
+use crate::scene_cache::{PerSlot, SlotMask, SlotRef};
 use crate::sprite_batch::{GpuTexture, upload_texture};
 
 pub(crate) const POST_RESOLVE_WGSL: &str = concat!(
@@ -26,8 +28,8 @@ pub const FOG_OFF: u32 = 0;
 pub const FOG_FLAT: u32 = 1;
 pub const FOG_NOISE: u32 = 2;
 
-/// Process-wide, so bind-group caches keyed on `(post, bloom, noise)` generations never collide
-/// (`SceneTarget` generations restart at `0` per instance).
+/// Process-wide, so bind-group caches keyed on `(post, bloom, noise)` and `SceneTarget`
+/// generations never collide (the renderer keeps one scene target per cached scene size).
 pub(crate) static LOOK_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_generation() -> u64 {
@@ -206,6 +208,26 @@ pub fn vignette_alpha(edge_opacity: f32, width: f32, logical_px_from_edge: f32) 
     edge_opacity * (1.0 - logical_px_from_edge / width.max(1.0)).max(0.0)
 }
 
+/// The vignette ramp width (`VignetteSettings::width`, logical px of the unzoomed layout) in
+/// logical px of a frame drawn at composite scale `scale` instead of `base_scale`:
+/// `max(width · S / S', 1)`, so the ramp keeps its on-screen width under a zoom step. The
+/// identity (`max(width, 1)`) when the scales are equal.
+#[doc(hidden)]
+pub fn vignette_width_for_zoom(width: f32, base_scale: u32, scale: u32) -> f32 {
+    if base_scale == scale || scale == 0 {
+        return width.max(1.0);
+    }
+    (width * base_scale as f32 / scale as f32).max(1.0)
+}
+
+/// `[x, y, w, h]` of the overlap of two scissor rectangles (zero-sized when they do not meet).
+pub(crate) fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let lo = |i: usize| a[i].max(b[i]);
+    let hi = |i: usize| (a[i] + a[i + 2]).min(b[i] + b[i + 2]);
+    let (x, y) = (lo(0), lo(1));
+    [x, y, hi(0).saturating_sub(x), hi(1).saturating_sub(y)]
+}
+
 /// `ResolveParams` in `post_resolve.wgsl` (112 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -296,7 +318,12 @@ pub(crate) fn fullscreen_pass(
 }
 
 pub(crate) struct PostFrame<'a> {
+    /// The drawn layout (the zoomed one while a zoom step is drawn).
     pub layout: &'a ViewportLayout,
+    /// The unzoomed aperture, scale and bar clear while a zoom step is drawn.
+    pub zoom: Option<&'a ZoomFrame>,
+    /// The scene-cache slot of this frame's scene target.
+    pub slot: SlotRef,
     pub srgb_output: bool,
     pub output_format: wgpu::TextureFormat,
     pub view: &'a SceneView,
@@ -316,6 +343,11 @@ pub(crate) struct PostFrameState {
     pub bloom_levels: u32,
     pub scissor: [u32; 4],
     pub passes: u32,
+    /// The scene-cache slot whose resolve bind group the resolve uses.
+    pub slot: usize,
+    /// While a zoom step is drawn: the resolve's scissor (the unzoomed aperture) and clear
+    /// (the bar colour). `None`: clear to black, no scissor.
+    pub zoom_resolve: Option<([u32; 4], wgpu::Color)>,
 }
 
 #[derive(Debug)]
@@ -328,7 +360,12 @@ struct PostCore {
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_buffer: wgpu::Buffer,
     resolve_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    resolve_bg: Option<((u64, u64, u64), wgpu::BindGroup)>,
+    /// One resolve bind group per scene-cache slot (each slot has its own bloom chain), keyed
+    /// by the post target, bloom and noise generations. The post target and the noise are
+    /// shared by every slot: once either is replaced, every entry that reads the old one is
+    /// dropped (see `PostStack::prepare`).
+    resolve_bgs: PerSlot<((u64, u64, u64), wgpu::BindGroup)>,
+    resolve_allocations: u64,
     linear: wgpu::Sampler,
     dummy: GpuTexture,
 }
@@ -462,7 +499,8 @@ impl PostCore {
             resolve_bgl,
             resolve_buffer,
             resolve_pipelines: Vec::new(),
-            resolve_bg: None,
+            resolve_bgs: PerSlot::default(),
+            resolve_allocations: 0,
             linear,
             dummy,
         }
@@ -560,6 +598,7 @@ impl PostStack {
                 .prepare(
                     gpu,
                     &s.bloom,
+                    f.slot,
                     f.scene_target_size,
                     density,
                     f.view.target_origin_texels(),
@@ -581,6 +620,11 @@ impl PostStack {
         );
 
         let (fc, vc) = (s.fog.color, s.vignette.color);
+        // The ramp keeps its on-screen width under a zoom step (logical px scale by S / S').
+        let vignette_width = match f.zoom {
+            Some(z) => vignette_width_for_zoom(s.vignette.width, z.base_scale, f.layout.scale),
+            None => s.vignette.width.max(1.0),
+        };
         let off = self.fog.snapped_offset(f.view.zoom);
         let u_res = PostResolveUniform {
             flags: [
@@ -605,7 +649,7 @@ impl PostStack {
                 0.0,
             ],
             vignette_color_opacity: [vc.r, vc.g, vc.b, s.vignette.edge_opacity.clamp(0.0, 1.0)],
-            vignette_params: [s.vignette.width.max(1.0), 0.0, 0.0, 0.0],
+            vignette_params: [vignette_width, 0.0, 0.0, 0.0],
         };
         gpu.queue
             .write_buffer(&core.resolve_buffer, 0, bytemuck::bytes_of(&u_res));
@@ -622,7 +666,17 @@ impl PostStack {
             0
         };
         let bg_key = (core.target.generation(), bloom_gen, noise_gen);
-        if core.resolve_bg.as_ref().is_none_or(|(k, _)| *k != bg_key) {
+        // The post target and the fog noise are shared by every slot. Once one of them is
+        // replaced (a surface resize that keeps the scene size, a new noise image), the other
+        // slots' resolve bind groups would keep the old texture alive until those slots are
+        // drawn again, so they are dropped now (and rebuilt on their next frame).
+        core.resolve_bgs
+            .retain(|((target, _, noise), _)| *target == bg_key.0 && *noise == bg_key.2);
+        if core
+            .resolve_bgs
+            .get(f.slot.index)
+            .is_none_or(|(k, _)| *k != bg_key)
+        {
             let bloom_view = if bloom {
                 self.bloom
                     .as_ref()
@@ -666,15 +720,22 @@ impl PostStack {
                     },
                 ],
             });
-            core.resolve_bg = Some((bg_key, bg));
+            core.resolve_bgs.set(f.slot.index, (bg_key, bg));
+            core.resolve_allocations += 1;
         }
 
-        let scissor = [
+        let visible = [
             vis_lo.x as u32,
             vis_lo.y as u32,
             (vis_hi.x - vis_lo.x) as u32,
             (vis_hi.y - vis_lo.y) as u32,
         ];
+        // Under a zoom step nothing is drawn outside the unzoomed aperture: those pixels keep
+        // the bar colour of the composite and resolve clears.
+        let scissor = match f.zoom {
+            Some(z) => intersect_scissor(visible, z.base_scissor),
+            None => visible,
+        };
         let passes = u32::from(n_lights > 0) + if bloom { 2 * bloom_levels - 1 } else { 0 } + 1;
         self.frame = PostFrameState {
             in_use: true,
@@ -682,12 +743,30 @@ impl PostStack {
             bloom_levels,
             scissor,
             passes,
+            slot: f.slot.index,
+            zoom_resolve: f.zoom.map(|z| (z.base_scissor, z.bar_clear)),
         };
         true
     }
 
+    /// Drops the bloom chains and resolve bind groups of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        if let Some(bloom) = self.bloom.as_mut() {
+            bloom.evict_slots(mask);
+        }
+        if let Some(core) = self.core.as_mut() {
+            core.resolve_bgs.evict(mask);
+        }
+    }
+
+    /// Slot-keyed resources created so far (bloom chains and resolve bind groups).
+    pub(crate) fn allocations(&self) -> u64 {
+        self.bloom.as_ref().map_or(0, BloomChain::allocations)
+            + self.core.as_ref().map_or(0, |c| c.resolve_allocations)
+    }
+
     pub(crate) fn encode_lights(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
-        if self.frame.lights == 0 {
+        if self.frame.lights == 0 || self.frame.scissor[2] == 0 || self.frame.scissor[3] == 0 {
             return 0;
         }
         let (Some(core), Some(lights)) = (&self.core, &self.lights) else {
@@ -723,17 +802,26 @@ impl PostStack {
         let Some(core) = &self.core else {
             return 0;
         };
-        let (Some(pipe), Some((_, bg))) = (core.resolve_pipeline(format), &core.resolve_bg) else {
+        let (Some(pipe), Some((_, bg))) = (
+            core.resolve_pipeline(format),
+            core.resolve_bgs.get(self.frame.slot),
+        ) else {
             return 0;
+        };
+        // Unzoomed: every pixel is written (bars pass through from the post target). Under a
+        // zoom step the bars outside the unzoomed aperture come from the clear.
+        let (clear, scissor) = match self.frame.zoom_resolve {
+            Some((scissor, clear)) => (clear, Some(scissor)),
+            None => (wgpu::Color::BLACK, None),
         };
         fullscreen_pass(
             encoder,
             "post_resolve_pass",
             output,
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            wgpu::LoadOp::Clear(clear),
             pipe,
             &[bg],
-            None,
+            scissor,
         );
         1
     }
@@ -1008,6 +1096,95 @@ mod tests {
             post_logical_px_from_edge(&frac_u, IVec2::new(2, 270)),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn scissor_intersection() {
+        assert_eq!(
+            intersect_scissor([0, 50, 1600, 801], [0, 50, 1600, 800]),
+            [0, 50, 1600, 800]
+        );
+        assert_eq!(
+            intersect_scissor([10, 10, 5, 5], [12, 0, 100, 12]),
+            [12, 10, 3, 2]
+        );
+        assert_eq!(intersect_scissor([0, 0, 5, 5], [6, 6, 2, 2])[2..], [0, 0]);
+    }
+
+    /// Under a zoom step the vignette width scales by `S / S'` (it is given in logical px):
+    /// along the middle row and column of every zoomed layout of the D 1 / D 2 tables, the ramp
+    /// ends within `S'` px of the unzoomed ramp end and the per-pixel alpha differs by at most
+    /// one zoomed logical step (`opacity / width'`). The shader floors the edge distance in
+    /// whole logical px, which is what both sides use here.
+    #[test]
+    fn vignette_keeps_its_on_screen_width_under_zoom() {
+        let cfg = |density| ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            scene_density: density,
+            ..ViewportConfig::default()
+        };
+        assert_eq!(vignette_width_for_zoom(40.0, 3, 3), 40.0);
+        assert_eq!(vignette_width_for_zoom(40.0, 3, 4), 30.0);
+        assert_eq!(vignette_width_for_zoom(0.5, 3, 4), 1.0);
+        let (opacity, width) = (42.0 / 255.0, 40.0);
+        let mut checked = 0;
+        for (w, h) in [(1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for density in [1u32, 2] {
+                let l = ViewportLayout::compute(&cfg(density), UVec2::new(w, h));
+                let uniform = |layout: &ViewportLayout| {
+                    let view =
+                        SceneView::new(Vec2::new(500.25, 300.5), density, layout.scene_size());
+                    let shift = layout
+                        .texel_upscale()
+                        .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts));
+                    PostViewUniform::new(layout, &view, shift, &FrameGlobals::default())
+                };
+                let u0 = uniform(&l);
+                for k in 1..=l.zoom_scales(1.6).count() as u32 {
+                    let z = l.zoomed(k);
+                    let u1 = uniform(&z);
+                    let width1 = vignette_width_for_zoom(width, l.scale, z.scale);
+                    let step = opacity / width1;
+                    let (lo, hi) = l.visible_rect();
+                    let mid = (lo + hi) / 2;
+                    for axis in 0..2 {
+                        let alpha = |u: &PostViewUniform, wv: f32, t: i32| {
+                            let mut p = mid;
+                            p[axis] = t;
+                            post_logical_px_from_edge(u, p).map(|e| vignette_alpha(opacity, wv, e))
+                        };
+                        let (mut end0, mut end1) = (None, None);
+                        for t in lo[axis]..mid[axis] {
+                            let a0 = alpha(&u0, width, t).expect("inside the aperture");
+                            let a1 = alpha(&u1, width1, t).expect("inside the zoomed aperture");
+                            assert!(
+                                (a1 - a0).abs() <= step + 1e-6,
+                                "{w}x{h} D {density} S' {} axis {axis} px {t}: {a0} vs {a1}",
+                                z.scale
+                            );
+                            if a0 == 0.0 && end0.is_none() {
+                                end0 = Some(t);
+                            }
+                            if a1 == 0.0 && end1.is_none() {
+                                end1 = Some(t);
+                            }
+                            checked += 1;
+                        }
+                        let (e0, e1) = (end0.unwrap(), end1.unwrap());
+                        assert!(
+                            (e1 - e0).abs() <= z.scale as i32,
+                            "{w}x{h} D {density} S' {} axis {axis}: ramp ends {e0} vs {e1}",
+                            z.scale
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 5000, "{checked}");
     }
 
     #[test]

@@ -69,6 +69,19 @@ impl Default for CameraMotionPrefs {
     }
 }
 
+/// How the composite crops the scene to the surface under the renderer's
+/// `ScalingMode::IntegerCrop`, as [`ViewInfo::crop`] carries it: the two sizes a zoom step
+/// needs to frame the part of the zoomed scene the surface shows (see [`ViewInfo::zoomed`]).
+/// They are only meaningful together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ViewCrop {
+    /// Physical size `P` of the surface the composite crops the scene to.
+    pub surface_size: UVec2,
+    /// The layout's full logical size `B` (`ViewportLayout::logical_size`), before the crop
+    /// view cut [`ViewInfo::logical_size`] down to the part the surface shows.
+    pub full_logical_size: UVec2,
+}
+
 /// The view the rig frames, in the renderer's terms (see `engine_render::camera_view_info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +98,15 @@ pub struct ViewInfo {
     pub texel_upscale: Option<u32>,
     /// Whether the layout is the fractional small-window fallback.
     pub fractional: bool,
+    /// The composite's crop of the scene to the surface under the renderer's
+    /// `ScalingMode::IntegerCrop` (the surface size and the layout's full logical size; the
+    /// crop view's `logical_size` is already the visible part), or `None` when the whole
+    /// logical view is framed (every other mode, the fractional fallback, and every view
+    /// recorded before the field existed). It only changes [`zoomed`](Self::zoomed), which
+    /// needs both sizes to frame the part of the zoomed scene the surface shows. Not serialized
+    /// when `None`, so recordings keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<ViewCrop>,
 }
 
 impl Default for ViewInfo {
@@ -96,6 +118,7 @@ impl Default for ViewInfo {
             camera_zoom: 1,
             texel_upscale: Some(1),
             fractional: false,
+            crop: None,
         }
     }
 }
@@ -121,6 +144,25 @@ impl ViewInfo {
     /// The view after `steps` integer composite-scale steps (`S' = D·(S/D + steps)`): the
     /// logical size becomes `ceil(logical · S / S')`, the texel upscale `S'/D`. Identity for
     /// 0 steps, a fractional layout or overflow. Mirrors `ViewportLayout::zoomed`.
+    ///
+    /// With [`crop`](Self::crop) (surface `P`, full logical size `B`) the zoomed view frames,
+    /// per axis, the part of the zoomed scene the surface shows; its own `logical_size` (the
+    /// unzoomed crop view) plays no part:
+    /// - `L2 = ceil(B · S / S')`, the zoomed scene (`ViewportLayout::zoomed`);
+    /// - `Lr = min(L2, ceil(P / S') + 1)`: what the surface shows, plus one logical px that
+    ///   absorbs the rounding of the centred crop and of the camera's sub-pixel shift;
+    /// - then `Lr + 1` when `(L2 − Lr) · D` is odd, so the view's `Lr · D` texels take the
+    ///   parity of the zoomed scene's `L2 · D`. The renderer centres the zoomed scene on texel
+    ///   `floor(L2·D / 2)` and [`half_extents`](Self::half_extents) centres the view on
+    ///   `floor(Lr·D / 2)`; with different parities the two sit half a texel apart (half a
+    ///   world px at `D` 1), enough for the bounds clamp to show up to 1.5 physical px of the
+    ///   outside of the level. The step only happens at an odd `D` and never takes `Lr` past
+    ///   `L2`.
+    ///
+    /// The `BoundsExtents::Exact` extents of that view contain everything the surface shows of
+    /// the zoomed scene within half a physical px at every camera phase, and keep at most 11/6
+    /// world px of the level's edge off the surface at `D` 1 and 3 (5/4 at `D` 2, 9/8 at `D` 4;
+    /// `engine_render`'s `view_info_zoomed_letterbox_and_integer_crop` sweeps them).
     #[must_use]
     pub fn zoomed(&self, steps: u32) -> Self {
         if steps == 0 || self.fractional {
@@ -132,9 +174,31 @@ impl ViewInfo {
             return *self;
         };
         let logical = self.logical_size.max(UVec2::ONE);
+        let s_64 = u64::from(s);
         let s2_64 = u64::from(s2);
-        let shrink = |l: u32| (u64::from(l) * u64::from(s)).div_ceil(s2_64).max(1) as u32;
-        let logical = UVec2::new(shrink(logical.x), shrink(logical.y));
+        let odd_density = d % 2 == 1;
+        // One axis: `crop` is `(P, B)` (see above).
+        let shrink = |l: u32, crop: Option<(u32, u32)>| {
+            let framed = match crop {
+                Some((p, b)) => {
+                    let scene = (u64::from(b.max(1)) * s_64).div_ceil(s2_64).max(1);
+                    let mut framed = scene.min(u64::from(p.max(1)).div_ceil(s2_64) + 1);
+                    // `(L2 − Lr) · D` odd; then `L2 − Lr >= 1`, so `Lr + 1 <= L2`.
+                    if odd_density && (scene - framed) % 2 == 1 {
+                        framed += 1;
+                    }
+                    framed
+                }
+                None => (u64::from(l) * s_64).div_ceil(s2_64).max(1),
+            };
+            // `framed <= max(l, B)` (S' > S >= 1), so it fits in `u32`.
+            u32::try_from(framed).unwrap_or(u32::MAX)
+        };
+        let crop = self.crop.map(|c| (c.surface_size, c.full_logical_size));
+        let logical = UVec2::new(
+            shrink(logical.x, crop.map(|(p, b)| (p.x, b.x))),
+            shrink(logical.y, crop.map(|(p, b)| (p.y, b.y))),
+        );
         Self {
             logical_size: logical,
             scale: s2,
@@ -142,6 +206,7 @@ impl ViewInfo {
             camera_zoom: self.camera_zoom,
             texel_upscale: Some(s2 / d),
             fractional: false,
+            crop: self.crop,
         }
     }
 
@@ -173,7 +238,8 @@ impl ViewInfo {
         Vec2::new((big_n.x as f32) / n, (big_n.y as f32) / n)
     }
 
-    /// Every zero replaced by 1 (`texel_upscale: Some(0)` becomes `None`).
+    /// Every zero replaced by 1 (`texel_upscale: Some(0)` becomes `None`; a zero axis of a
+    /// [`crop`](Self::crop) size becomes 1).
     #[must_use]
     pub fn sanitized(&self) -> Self {
         Self {
@@ -183,6 +249,10 @@ impl ViewInfo {
             camera_zoom: self.camera_zoom.max(1),
             texel_upscale: self.texel_upscale.filter(|t| *t > 0),
             fractional: self.fractional,
+            crop: self.crop.map(|c| ViewCrop {
+                surface_size: c.surface_size.max(UVec2::ONE),
+                full_logical_size: c.full_logical_size.max(UVec2::ONE),
+            }),
         }
     }
 }

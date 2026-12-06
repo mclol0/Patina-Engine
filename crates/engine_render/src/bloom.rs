@@ -6,6 +6,7 @@ use glam::{IVec2, UVec2, Vec2};
 use crate::gpu::GpuContext;
 use crate::look::BloomSettings;
 use crate::post::{PostTarget, fullscreen_pass, fullscreen_pipeline, next_generation};
+use crate::scene_cache::{PerSlot, SlotMask, SlotRef};
 
 pub(crate) const BLOOM_WGSL: &str = concat!(
     include_str!("shaders/fullscreen.wgsl"),
@@ -192,6 +193,17 @@ struct BloomLevel {
     src_bg: wgpu::BindGroup,
 }
 
+/// The level chain of one scene-cache slot (its sizes follow the slot's scene size).
+#[derive(Debug)]
+struct BloomLevels {
+    /// The slot id (`SlotRef::id`) the chain was built for.
+    id: u64,
+    spec: (UVec2, u32, u32),
+    levels: Vec<BloomLevel>,
+    /// Process-wide unique; keys the post resolve bind group that reads level 0.
+    generation: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct BloomChain {
     globals_bgl: wgpu::BindGroupLayout,
@@ -202,9 +214,9 @@ pub(crate) struct BloomChain {
     uniform: wgpu::Buffer,
     globals_bg: Option<wgpu::BindGroup>,
     post_src_bg: Option<(u64, wgpu::BindGroup)>,
-    levels: Vec<BloomLevel>,
-    spec: Option<(UVec2, u32, u32)>,
-    generation: u64,
+    slots: PerSlot<BloomLevels>,
+    current: usize,
+    allocations: u64,
 }
 
 impl BloomChain {
@@ -303,9 +315,9 @@ impl BloomChain {
             uniform,
             globals_bg: None,
             post_src_bg: None,
-            levels: Vec::new(),
-            spec: None,
-            generation: 0,
+            slots: PerSlot::default(),
+            current: 0,
+            allocations: 0,
         }
     }
 
@@ -314,6 +326,7 @@ impl BloomChain {
         &mut self,
         gpu: &GpuContext,
         settings: &BloomSettings,
+        slot: SlotRef,
         scene_target_size: UVec2,
         density: u32,
         target_origin_texels: IVec2,
@@ -323,9 +336,14 @@ impl BloomChain {
     ) -> (UVec2, IVec2, u32) {
         let n = settings.levels.clamp(1, 6);
         let key = (scene_target_size, density.max(1), n);
-        if self.spec != Some(key) {
+        self.current = slot.index;
+        if self
+            .slots
+            .get(slot.index)
+            .is_none_or(|s| s.id != slot.id || s.spec != key)
+        {
             let sizes = bloom_level_sizes(scene_target_size, density, n);
-            self.levels = sizes
+            let levels = sizes
                 .into_iter()
                 .enumerate()
                 .map(|(i, sz)| {
@@ -372,8 +390,16 @@ impl BloomChain {
                     }
                 })
                 .collect();
-            self.spec = Some(key);
-            self.generation = next_generation();
+            self.slots.set(
+                slot.index,
+                BloomLevels {
+                    id: slot.id,
+                    spec: key,
+                    levels,
+                    generation: next_generation(),
+                },
+            );
+            self.allocations += 1;
         }
 
         if self.globals_bg.is_none() {
@@ -427,33 +453,53 @@ impl BloomChain {
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
 
-        (self.levels[0].size, anchor, n)
+        let l0 = self.levels().first().map_or(UVec2::ONE, |level| level.size);
+        (l0, anchor, n)
     }
 
+    /// The level chain of the last prepared slot.
+    fn levels(&self) -> &[BloomLevel] {
+        self.slots
+            .get(self.current)
+            .map_or(&[][..], |s| s.levels.as_slice())
+    }
+
+    /// The generation of the last prepared slot's chain (0 before the first `prepare`).
     pub(crate) fn generation(&self) -> u64 {
-        self.generation
+        self.slots.get(self.current).map_or(0, |s| s.generation)
     }
 
     pub(crate) fn level0_view(&self) -> Option<&wgpu::TextureView> {
-        self.levels.first().map(|l| &l.view)
+        self.levels().first().map(|l| &l.view)
     }
 
     pub(crate) fn level0_texture(&self) -> Option<&wgpu::Texture> {
-        self.levels.first().map(|l| &l.texture)
+        self.levels().first().map(|l| &l.texture)
+    }
+
+    /// Drops the level chains of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        self.slots.evict(mask);
+    }
+
+    /// Level chains (textures and their bind groups) created so far.
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
     }
 
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
         let (Some(globals_bg), Some((_, post_bg))) = (&self.globals_bg, &self.post_src_bg) else {
             return 0;
         };
-        if self.levels.is_empty() {
+        let levels = self.levels();
+        if levels.is_empty() {
             return 0;
         }
-        let n = self.levels.len();
+        let n = levels.len();
         fullscreen_pass(
             encoder,
             "bloom_bright_pass",
-            &self.levels[0].view,
+            &levels[0].view,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             &self.bright_pipeline,
             &[globals_bg, post_bg],
@@ -463,10 +509,10 @@ impl BloomChain {
             fullscreen_pass(
                 encoder,
                 "bloom_down_pass",
-                &self.levels[i + 1].view,
+                &levels[i + 1].view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &self.down_pipeline,
-                &[globals_bg, &self.levels[i].src_bg],
+                &[globals_bg, &levels[i].src_bg],
                 None,
             );
         }
@@ -474,10 +520,10 @@ impl BloomChain {
             fullscreen_pass(
                 encoder,
                 "bloom_up_pass",
-                &self.levels[i].view,
+                &levels[i].view,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &self.up_pipeline,
-                &[globals_bg, &self.levels[i + 1].src_bg],
+                &[globals_bg, &levels[i + 1].src_bg],
                 None,
             );
         }

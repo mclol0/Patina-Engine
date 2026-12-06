@@ -9,7 +9,7 @@ use glam::{IVec2, UVec2};
 
 use crate::DEFAULT_INTERNAL_SIZE;
 use crate::composite::{CompositePass, CompositeUniform, OutputPlan};
-use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView};
+use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView, ExtractedViewZoom};
 use crate::gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState};
 use crate::lighting::LightingFrameStats;
 use crate::look::{
@@ -19,6 +19,7 @@ use crate::look_passes::{LookFrame, LookPasses};
 use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
 use crate::phases::{RenderPhase, UiTarget};
 use crate::post::PostTarget;
+use crate::scene_cache::{SCENE_SLOTS, SceneCache};
 use crate::scene_target::SceneTarget;
 use crate::shadow::ShadowPass;
 use crate::sprite_batch::{SpriteBatcher, SpritePrepareStats};
@@ -57,9 +58,10 @@ pub struct RenderFrameStats {
     pub output_size: UVec2,
     /// Output format.
     pub output_format: Option<wgpu::TextureFormat>,
-    /// Logical scene size `W × H`.
+    /// Logical scene size `W × H` of the layout drawn: the zoomed view while a zoom step is
+    /// drawn (camera ADR-0009 §10).
     pub logical_size: UVec2,
-    /// Integer upscale factor.
+    /// Integer upscale factor of the layout drawn (`S'` while a zoom step is drawn).
     pub scale: u32,
     /// Sub-pixel composite shift in physical pixels.
     pub shift: IVec2,
@@ -69,6 +71,50 @@ pub struct RenderFrameStats {
     pub ui: SpritePrepareStats,
     /// Draw calls recorded (sprite batches + shadow mask/resolve + grade + composite + post passes + UI batches and composite).
     pub draw_calls: u32,
+    /// Zoom steps drawn: 0 when unzoomed, else the [`ExtractedViewZoom`] steps after the clamp
+    /// to the output's allowed steps.
+    pub zoom_steps: u32,
+}
+
+/// The scene-size cache after the last frame (tests and diagnostics).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SceneCacheStats {
+    /// The scene size (`ViewportLayout::scene_size`) each slot holds; slot 0 is the unzoomed
+    /// size, slots 1 to 3 hold zoom sizes of it.
+    pub slots: [Option<UVec2>; 4],
+    /// The slot the last frame rendered into.
+    pub current: usize,
+    /// Slot-keyed allocations so far: scene targets, composite bind groups, grade scratch
+    /// textures and bind groups, shadow masks (with their bind groups), bloom chains and post
+    /// resolve bind groups. A frame that revisits a cached size adds nothing.
+    pub allocations: u64,
+}
+
+/// What the passes need while a zoom step is drawn (`None` when unzoomed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ZoomFrame {
+    /// The unzoomed layout's visible rect as a scissor `[x, y, w, h]` (never empty).
+    pub base_scissor: [u32; 4],
+    /// The unzoomed composite scale `S`.
+    pub base_scale: u32,
+    /// The bar colour as the output pass clear: opaque, as the composite writes its bars, and
+    /// linearised for sRGB outputs so the hardware encode writes the exact bytes.
+    pub bar_clear: wgpu::Color,
+}
+
+/// The layout drawn for the unzoomed `base` under `zoom` and the steps drawn:
+/// `base.zoomed(min(steps, n))`, with `n` the allowed steps within `zoom.max_ratio()`. `None`
+/// (draw `base`) when that equals `base` (a fractional layout, no allowed step, overflow) or
+/// `base` shows nothing on the surface.
+pub(crate) fn zoomed_layout(
+    base: &ViewportLayout,
+    zoom: &ExtractedViewZoom,
+) -> Option<(ViewportLayout, u32)> {
+    let allowed = base.zoom_scales(zoom.max_ratio()).count();
+    let steps = zoom.steps.min(u32::try_from(allowed).unwrap_or(u32::MAX));
+    let layout = base.zoomed(steps);
+    (steps > 0 && layout != *base && base.visible_scissor().is_some()).then_some((layout, steps))
 }
 
 /// Records the `World2d` phase: clears `scene` (colour to `clear`, raw sRGB; depth to `1.0`)
@@ -140,7 +186,8 @@ pub fn encode_world_2d_pass_split(
 pub struct Renderer {
     gpu: GpuContext,
     surface: Option<SurfaceState>,
-    scene: SceneTarget,
+    /// One scene target per cached scene size (the unzoomed size and up to three zoom steps).
+    scene: SceneCache,
     sprites: SpriteBatcher,
     look: LookPasses,
     composites: Vec<CompositePass>,
@@ -158,7 +205,7 @@ impl std::fmt::Debug for Renderer {
         f.debug_struct("Renderer")
             .field("backend", &self.gpu.backend())
             .field("surface", &self.surface)
-            .field("scene", &self.scene)
+            .field("scene", self.scene.current())
             .field(
                 "composite_formats",
                 &self
@@ -183,7 +230,7 @@ impl Renderer {
             .as_ref()
             .map_or(viewport.internal_size, SurfaceState::size);
         let layout = ViewportLayout::compute_clamped(viewport, size, gpu.max_texture_dimension());
-        let scene = SceneTarget::new(&gpu.device, layout.scene_size());
+        let scene = SceneCache::new(&gpu.device, layout.scene_size());
         let sprites = SpriteBatcher::new(&gpu);
         Self {
             gpu,
@@ -212,9 +259,29 @@ impl Renderer {
         self.surface.as_ref()
     }
 
-    /// The low-resolution scene target.
+    /// The low-resolution scene target of the last frame (the zoom step's cached target while
+    /// a zoom step is drawn).
     pub fn scene_target(&self) -> &SceneTarget {
-        &self.scene
+        self.scene.current()
+    }
+
+    /// The scene-size cache after the last frame (tests and diagnostics).
+    #[doc(hidden)]
+    pub fn scene_cache_stats(&self) -> SceneCacheStats {
+        let sizes = self.scene.sizes();
+        let mut slots = [None; 4];
+        slots[..SCENE_SLOTS].copy_from_slice(&sizes);
+        SceneCacheStats {
+            slots,
+            current: self.scene.current_index(),
+            allocations: self.scene.allocations()
+                + self
+                    .composites
+                    .iter()
+                    .map(CompositePass::allocations)
+                    .sum::<u64>()
+                + self.look.slot_allocations(),
+        }
     }
 
     /// What the look did last frame.
@@ -393,15 +460,50 @@ impl Renderer {
                     }),
             ),
         };
-        let plan = OutputPlan::new(
+        let base_plan = OutputPlan::new(
             &viewport,
             output_size,
             output_format,
             self.gpu.max_texture_dimension(),
         );
+        // A zoom step draws the zoomed layout; everything else keeps the base plan (camera
+        // ADR-0009 §10). Without `ExtractedViewZoom` the frame path is unchanged.
+        let zoom = render_world
+            .get::<ExtractedViewZoom>()
+            .and_then(|z| zoomed_layout(&base_plan.layout, z));
+        let (plan, zoom_steps) = match zoom {
+            Some((layout, steps)) => (
+                OutputPlan {
+                    layout,
+                    ..base_plan
+                },
+                steps,
+            ),
+            None => (base_plan, 0),
+        };
+        let opaque_bar = Color {
+            a: 1.0,
+            ..viewport.clear_color
+        };
+        let zoom_frame = zoom.and_then(|_| {
+            Some(ZoomFrame {
+                base_scissor: base_plan.layout.visible_scissor()?,
+                base_scale: base_plan.layout.scale,
+                bar_clear: base_plan.clear_color(opaque_bar),
+            })
+        });
         let scene_size = plan.layout.scene_size();
         let density = plan.layout.scene_density.max(1);
-        self.scene.ensure_size(&self.gpu.device, scene_size);
+        let (slot, evicted) =
+            self.scene
+                .select(&self.gpu.device, base_plan.layout.scene_size(), scene_size);
+        if evicted != 0 {
+            let live = self.scene.live_ids();
+            for composite in &mut self.composites {
+                composite.retain_scenes(|g| live.contains(&Some(g)));
+            }
+            self.look.evict_slots(evicted);
+        }
         let view = SceneView::new(
             camera.position,
             camera.zoom.saturating_mul(density),
@@ -439,6 +541,8 @@ impl Renderer {
             &self.gpu,
             &LookFrame {
                 plan: &plan,
+                zoom: zoom_frame.as_ref(),
+                slot,
                 output_format,
                 view: &view,
                 shift,
@@ -451,7 +555,7 @@ impl Renderer {
                 lighting,
             },
             &self.sprites,
-            &self.scene,
+            self.scene.current(),
         );
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
@@ -476,13 +580,20 @@ impl Renderer {
             viewport.clear_color,
         )
         .with_sub_texel_frac(view.snap.frac);
-        self.composites[ci].prepare(
+        // Under a zoom step the bars outside the unzoomed aperture are the pass clear (the
+        // draw is scissored to the aperture), so the clear is the bar colour the shader writes.
+        let composite_clear = match zoom_frame {
+            Some(_) => composite_plan.clear_color(opaque_bar),
+            None => composite_plan.clear_color(viewport.clear_color),
+        };
+        self.composites[ci].prepare_cached(
             &self.gpu.device,
             &self.gpu.queue,
-            &self.scene,
+            self.scene.current(),
             &uniform,
-            composite_plan.clear_color(viewport.clear_color),
+            composite_clear,
         );
+        self.composites[ci].set_scissor(zoom_frame.map(|z| z.base_scissor));
 
         let mut encoder = self
             .gpu
@@ -503,19 +614,22 @@ impl Renderer {
                             self.look.stats.extra_passes += 1;
                             mask + encode_world_2d_pass_split(
                                 &mut encoder,
-                                &self.scene,
+                                self.scene.current(),
                                 &self.sprites,
                                 clear,
                                 |pass| shadow.encode_resolve(pass),
                             )
                         }
-                        None => {
-                            encode_world_2d_pass(&mut encoder, &self.scene, &self.sprites, clear)
-                        }
+                        None => encode_world_2d_pass(
+                            &mut encoder,
+                            self.scene.current(),
+                            &self.sprites,
+                            clear,
+                        ),
                     };
                 }
                 RenderPhase::LightingAndGrade => {
-                    draw_calls += self.look.encode_grade(&mut encoder, &self.scene);
+                    draw_calls += self.look.encode_grade(&mut encoder, self.scene.current());
                 }
                 RenderPhase::CompositeUpscale => {
                     let target = if use_post {
@@ -541,9 +655,11 @@ impl Renderer {
                 }
                 RenderPhase::Ui => {
                     let ui = render_world.get::<ExtractedUi>();
+                    // The UI never zooms: its fallback scale is the unzoomed layout's (as
+                    // `engine_ui` computes it from the unzoomed layout).
                     let ui_target = match ui.and_then(|u| u.scale) {
                         Some(scale) => UiTarget::with_scale(output_size, scale),
-                        None => UiTarget::compute(&viewport, output_size, plan.layout.scale),
+                        None => UiTarget::compute(&viewport, output_size, base_plan.layout.scale),
                     };
                     self.ui_target = Some(ui_target);
                     if let Some(ui) = ui.filter(|u| !u.quads.is_empty()) {
@@ -577,6 +693,7 @@ impl Renderer {
             sprites: sprite_stats,
             ui: ui_stats,
             draw_calls,
+            zoom_steps,
         }
     }
 }
@@ -693,4 +810,75 @@ pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut
     let look_stats = renderer.look_stats();
     render_res.insert(stats);
     render_res.insert(look_stats);
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_core::ScalingMode;
+
+    use super::*;
+
+    fn expand(density: u32) -> ViewportConfig {
+        ViewportConfig {
+            internal_size: UVec2::new(640, 360),
+            scaling_mode: ScalingMode::Expand,
+            min_view_size: Some(UVec2::new(568, 320)),
+            max_view_size: Some(UVec2::new(880, 400)),
+            sharp_upscale_below_scale: Some(2),
+            scene_density: density,
+            ..ViewportConfig::default()
+        }
+    }
+
+    fn zoom(steps: u32, max_ratio_milli: Option<u32>) -> ExtractedViewZoom {
+        ExtractedViewZoom {
+            steps,
+            max_ratio_milli,
+        }
+    }
+
+    /// The layout override: `base.zoomed(min(steps, allowed))`, with no extra clamp when the
+    /// ratio is `None`, and the unzoomed frame whenever that equals the base layout.
+    #[test]
+    fn zoomed_layout_clamps_to_the_ratio_and_skips_identity() {
+        // 4K, D 1: S 6; within 1.5 the steps are S' 7, 8, 9.
+        let base = ViewportLayout::compute(&expand(1), UVec2::new(3840, 2160));
+        assert_eq!(base.scale, 6);
+        assert_eq!(
+            zoomed_layout(&base, &zoom(2, None)),
+            Some((base.zoomed(2), 2))
+        );
+        assert_eq!(
+            zoomed_layout(&base, &zoom(5, Some(1500))),
+            Some((base.zoomed(3), 3))
+        );
+        assert_eq!(
+            zoomed_layout(&base, &zoom(40, None)),
+            Some((base.zoomed(40), 40)),
+            "None: no clamp below the renderer's own limit"
+        );
+        assert_eq!(
+            zoomed_layout(&base, &zoom(u32::MAX, None)).unwrap().0.scale,
+            48
+        );
+        assert_eq!(zoomed_layout(&base, &zoom(0, None)), None);
+        assert_eq!(zoomed_layout(&base, &zoom(1, Some(1000))), None, "ratio 1");
+        // 720p at D 2: S 2, the only step S' 4 is beyond 1.6, so the zoom is skipped.
+        let hd = ViewportLayout::compute(&expand(2), UVec2::new(1280, 720));
+        assert_eq!(zoomed_layout(&hd, &zoom(1, Some(1600))), None);
+        assert_eq!(
+            zoomed_layout(&hd, &zoom(1, None)).map(|(l, s)| (l.scale, s)),
+            Some((4, 1))
+        );
+        // The fractional small-window fallback never zooms.
+        let small = ViewportLayout::compute(&expand(1), UVec2::new(960, 540));
+        assert!(small.is_fractional_upscale());
+        assert_eq!(zoomed_layout(&small, &zoom(3, None)), None);
+        // A layout whose aperture misses the surface draws unzoomed.
+        let off = ViewportLayout {
+            dst_origin: IVec2::new(5000, 0),
+            ..base
+        };
+        assert_eq!(zoomed_layout(&off, &zoom(1, None)), None);
+    }
 }

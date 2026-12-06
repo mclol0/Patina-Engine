@@ -1,6 +1,8 @@
 //! GPU pins for the camera rig adapter (ADR-0009, "Off is byte-identical"): with the
 //! `CameraRigPlugin` and no rig, full frames equal the frames of an `App` without the plugin;
-//! a hard-lock rig on a static target renders exactly the manual camera.
+//! a hard-lock rig on a static target renders exactly the manual camera; and a camera that
+//! zooms in, zooms out and drops its `CameraZoom` draws every unzoomed frame byte-identical to
+//! a camera that never zoomed (the zoom render path, T-137 P1b-1).
 //!
 //! Frames come from headless `App`s (no platform or render plugin; the extract systems are
 //! registered by hand) and are read back from an `Rgba8UnormSrgb` output with the look stack on.
@@ -15,9 +17,10 @@ use engine_core::{
 };
 use engine_render::{
     BloomSettings, Camera2d, CameraCommandQueue, CameraFollow, CameraRigComponent, CameraRigPlugin,
-    ExternalTarget, GpuContext, GradeSettings, LookSettings, RenderSettings, RenderTarget,
-    Renderer, ShadowCaster, ShadowSettings, Sprite, SpriteSway, VignetteSettings, WindSettings,
-    extract_lighting, extract_look, extract_sprites, grade_lut_identity, read_texture_rgba8,
+    CameraZoom, ExternalTarget, GpuContext, GradeSettings, LookSettings, RenderSettings,
+    RenderTarget, Renderer, ShadowCaster, ShadowSettings, Sprite, SpriteSway, VignetteSettings,
+    WindSettings, extract_lighting, extract_look, extract_sprites, extract_view_zoom,
+    grade_lut_identity, read_texture_rgba8,
 };
 use glam::{UVec2, Vec2};
 
@@ -147,6 +150,14 @@ fn build_app(density: u32, follow: bool, camera: Camera2d, rig: Option<CameraRig
 }
 
 fn render(renderer: &mut Renderer, app: &App, size: UVec2) -> Vec<u8> {
+    render_with_stats(renderer, app, size).1
+}
+
+fn render_with_stats(
+    renderer: &mut Renderer,
+    app: &App,
+    size: UVec2,
+) -> (engine_render::RenderFrameStats, Vec<u8>) {
     let tex = renderer
         .gpu()
         .device
@@ -171,7 +182,10 @@ fn render(renderer: &mut Renderer, app: &App, size: UVec2) -> Vec<u8> {
     });
     let stats = renderer.render_frame(&app.render_world, &app.resources, &target);
     assert!(stats.rendered);
-    read_texture_rgba8(renderer.gpu(), &tex).expect("readback")
+    (
+        stats,
+        read_texture_rgba8(renderer.gpu(), &tex).expect("readback"),
+    )
 }
 
 fn assert_same(a: &[u8], b: &[u8], width: u32, label: &str) {
@@ -245,6 +259,76 @@ fn camera_rig_absent_is_byte_identical_readback() {
                 &format!("{size} D {density} frame {frame}"),
             );
             assert!(plain.chunks(4).any(|p| p != &plain[..4]), "a real frame");
+        }
+    }
+}
+
+/// Sets the camera's `CameraZoom` (`None` removes the component).
+fn set_camera_zoom(app: &mut App, steps: Option<u32>) {
+    let cam = app
+        .world
+        .query::<(Entity, &Camera2d)>()
+        .iter()
+        .map(|(e, _)| e)
+        .next()
+        .expect("camera");
+    match steps {
+        Some(steps) => {
+            let zoom = CameraZoom {
+                steps,
+                max_ratio_milli: None,
+            };
+            if let Ok(mut z) = app.world.get::<&mut CameraZoom>(cam) {
+                *z = zoom;
+            } else {
+                app.world.insert_one(cam, zoom).unwrap();
+            }
+        }
+        None => {
+            let _ = app.world.remove_one::<CameraZoom>(cam);
+        }
+    }
+}
+
+/// The zoom render path leaves no trace: one app's camera zooms in (1 then 2 steps), back to 0
+/// and then loses its `CameraZoom`, while another app never zooms. Rendered by the same
+/// renderer (so its scene-size cache switches slots between the two every frame), with the look
+/// stack on, every unzoomed frame of the first app equals the second's byte for byte, and the
+/// zoomed frames differ.
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn camera_zoom_round_trip_is_byte_identical() {
+    let mut renderer = Renderer::new(gpu(), None, &viewport(1));
+    for (size, density) in [(UVec2::new(1280, 720), 1), (UVec2::new(1920, 1080), 2)] {
+        let mut apps: Vec<App> = (0..2)
+            .map(|_| {
+                let mut app =
+                    build_app(density, false, Camera2d::new(Vec2::new(300.0, 200.0)), None);
+                app.add_extract_system(extract_view_zoom);
+                app.add_system(Stage::FixedUpdate, walk);
+                app.add_system(Stage::Update, game_camera);
+                app
+            })
+            .collect();
+        for (frame, zoom) in [None, Some(1), Some(2), Some(0), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            set_camera_zoom(&mut apps[1], zoom);
+            let dt = Duration::from_millis([16, 7, 25, 11, 16, 9][frame]);
+            for app in &mut apps {
+                app.tick_frame_with_dt(dt);
+            }
+            let (_, plain) = render_with_stats(&mut renderer, &apps[0], size);
+            let (stats, zoomed) = render_with_stats(&mut renderer, &apps[1], size);
+            let label = format!("{size} D {density} frame {frame} zoom {zoom:?}");
+            let steps = zoom.unwrap_or(0);
+            assert_eq!(stats.zoom_steps, steps, "{label}");
+            if steps == 0 {
+                assert_same(&zoomed, &plain, size.x, &label);
+            } else {
+                assert_ne!(zoomed, plain, "{label}");
+            }
         }
     }
 }

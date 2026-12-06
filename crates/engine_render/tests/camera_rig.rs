@@ -4,14 +4,18 @@
 //! `Configure` keeps the fixed rate, a rig without a cut starts at its camera, entity order by
 //! id, a teleport with its cut is not a late move, commands wait for a deferred rig, and the
 //! `IntegerCrop` view frames the visible scene; a shot queued at startup waits for the first
-//! step's motion preferences. GPU-free (headless `App`, no platform or render plugin;
-//! `extract_sprites` is registered by hand).
+//! step's motion preferences. The zoom render path's data side (T-137 P1b-1): the zoom reaches
+//! `CameraZoom` with the rig's ratio, a rig whose camera has no `CameraZoom` does not zoom,
+//! `extract_view_zoom` follows the rendered camera and is removed with the zoom, and zoomed
+//! views under `Letterbox` and `IntegerCrop` (containment at every camera phase against the
+//! renderer's placement, and the adapter's zoomed clamp at a map corner). GPU-free
+//! (headless `App`, no platform or render plugin; `extract_sprites` is registered by hand).
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_camera::{
     BoundsTransition, CameraCommand, CameraMotionPrefs, CameraRigConfig, Engage, FollowConfig,
     FollowMode, KickEvent, KickPreset, LookaheadConfig, MAX_PENDING_COMMANDS, ShakeConfig, Shot,
-    ShotFocus, ShotId, ShotReduced, ViewInfo, ZoomMode, ZoomRequest, ZoomStop,
+    ShotFocus, ShotId, ShotReduced, ViewCrop, ViewInfo, ZoomMode, ZoomRequest, ZoomStop,
 };
 use engine_core::web_time::Duration;
 use engine_core::{
@@ -21,8 +25,9 @@ use engine_core::{
 use engine_render::{
     Camera2d, CameraCommandQueue, CameraFollow, CameraRigComponent, CameraRigDiagnostics,
     CameraRigPlugin, CameraRigView, CameraSnap, CameraZoom, ExtractedSprites, ExtractedView,
-    ExtractedViewBounds, OutputPlan, SceneView, Sprite, ViewportLayout, camera_view_info,
-    camera_view_info_for_mode, extract_sprites, pack_sprite_instance_for_zoom, sub_pixel_shift,
+    ExtractedViewBounds, ExtractedViewZoom, OutputPlan, SceneView, Sprite, ViewportLayout,
+    camera_view_info, camera_view_info_for_mode, composite_source_texel, extract_sprites,
+    extract_view_zoom, pack_sprite_instance_for_zoom, sub_pixel_shift,
 };
 use glam::{IVec2, UVec2, Vec2};
 
@@ -725,8 +730,11 @@ fn reduced_motion_maps_to_prefs() {
     assert_eq!(rig_of(&app.world).pose().shake, IVec2::new(2, 0));
 }
 
+/// The zoom reaches `CameraZoom` (P1a masked it until the render path existed): the rig's
+/// steps and its `max_ratio` in thousandths, with the bounds clamped to the zoomed extents.
+/// Reduced motion drops it back to 0.
 #[test]
-fn zoom_masked_until_render_path() {
+fn zoom_reaches_camera_zoom() {
     let mut app = new_app(60.0, 1);
     spawn_target(&mut app, Vec2::new(500.0, 500.0), true);
     let layout = ViewportLayout::compute(&expand(1), UVec2::new(3840, 2160));
@@ -749,17 +757,265 @@ fn zoom_masked_until_render_path() {
         app.tick_frame_with_dt(Duration::from_secs_f64(1.0 / 60.0));
     }
     let zoom = *app.world.get::<&CameraZoom>(cam).unwrap();
-    assert_eq!(zoom.steps, 0);
+    assert_eq!(
+        zoom,
+        CameraZoom {
+            steps: 2,
+            max_ratio_milli: Some(1500),
+        }
+    );
+    assert_eq!(zoom.max_ratio(), 1.5);
     let rig = rig_of(&app.world);
-    assert_eq!(rig.pose().zoom_steps, 0);
+    assert_eq!(rig.pose().zoom_steps, 2);
     let (lo, hi) = rig.snapshot().limits.unwrap();
-    let v = camera_view_info(&layout, 1);
+    let v = camera_view_info(&layout, 1).zoomed(2);
+    assert_eq!(v, camera_view_info(&layout.zoomed(2), 1));
+    assert!(v.logical_size.cmplt(layout.logical_size).all());
     let (h_lo, h_hi) = v.half_extents(engine_camera::BoundsExtents::Exact);
     assert_eq!(
         (lo, hi),
         (Vec2::ZERO + h_lo, Vec2::splat(2000.0) - h_hi),
-        "unzoomed extents"
+        "zoomed extents"
     );
+    // Reduced motion ignores zoom: the steps drop to 0 and so does the component.
+    app.insert_resource(CameraMotionPrefs::REDUCED);
+    app.tick_frame_with_dt(Duration::from_secs_f64(1.0 / 60.0));
+    assert_eq!(app.world.get::<&CameraZoom>(cam).unwrap().steps, 0);
+    assert_eq!(rig_of(&app.world).pose().zoom_steps, 0);
+}
+
+/// A rig whose camera has no `CameraZoom` does not zoom: nothing would draw the zoom (the
+/// renderer reads only `CameraZoom`), so the adapter masks zoom for that rig, and its bounds
+/// keep the unzoomed extents the frame is drawn with (the zoomed ones would show the outside
+/// of the level at its edges). Adding the component lets the next request through; removing
+/// it drops the rig back to 0 steps.
+#[test]
+fn zoom_needs_a_camera_zoom_component() {
+    let mut app = new_app(60.0, 1);
+    spawn_target(&mut app, Vec2::new(5.0, 5.0), true);
+    let layout = ViewportLayout::compute(&expand(1), UVec2::new(1920, 1080));
+    let view = camera_view_info(&layout, 1);
+    app.insert_resource(CameraRigView(view));
+    let cam = app.world.spawn((
+        Camera2d::new(Vec2::new(5.0, 5.0)),
+        CameraRigComponent::new(CameraRigConfig::default()),
+    ));
+    app.add_plugin(CameraRigPlugin);
+    app.add_extract_system(extract_view_zoom);
+    let zoom_in = |app: &mut App| {
+        queue(app).push(CameraCommand::Zoom(ZoomRequest {
+            stop: ZoomStop::Steps(1),
+            mode: ZoomMode::Cut,
+        }));
+    };
+    queue(&mut app).push(CameraCommand::SetBounds {
+        rect: Some((Vec2::ZERO, Vec2::new(2000.0, 2000.0))),
+        transition: BoundsTransition::Cut,
+    });
+    zoom_in(&mut app);
+    let dt = Duration::from_secs_f64(1.0 / 60.0);
+    for _ in 0..20 {
+        app.tick_frame_with_dt(dt);
+    }
+    let (unzoomed, _) = view.half_extents(engine_camera::BoundsExtents::Exact);
+    let (zoomed, _) = view
+        .zoomed(1)
+        .half_extents(engine_camera::BoundsExtents::Exact);
+    assert!(zoomed.cmplt(unzoomed).all());
+    assert_eq!(rig_of(&app.world).pose().zoom_steps, 0, "no CameraZoom");
+    assert_eq!(app.render_world.get::<ExtractedViewZoom>(), None);
+    assert_eq!(
+        camera_at(&app, cam),
+        unzoomed,
+        "the level's corner at the unzoomed frame's corner"
+    );
+    // With the component the same request zooms, and the bounds use the zoomed extents.
+    app.world.insert_one(cam, CameraZoom::default()).unwrap();
+    zoom_in(&mut app);
+    for _ in 0..5 {
+        app.tick_frame_with_dt(dt);
+    }
+    assert_eq!(rig_of(&app.world).pose().zoom_steps, 1);
+    assert_eq!(app.world.get::<&CameraZoom>(cam).unwrap().steps, 1);
+    assert_eq!(
+        app.render_world.get::<ExtractedViewZoom>().map(|z| z.steps),
+        Some(1)
+    );
+    assert_eq!(camera_at(&app, cam), zoomed);
+    // Without it again, the rig drops back to 0 steps and the unzoomed extents.
+    app.world.remove_one::<CameraZoom>(cam).unwrap();
+    for _ in 0..5 {
+        app.tick_frame_with_dt(dt);
+    }
+    assert_eq!(rig_of(&app.world).pose().zoom_steps, 0);
+    assert_eq!(app.render_world.get::<ExtractedViewZoom>(), None);
+    assert_eq!(camera_at(&app, cam), unzoomed);
+}
+
+/// `CameraZoom::ratio_milli` never rounds a ratio down, so the renderer's clamp allows at least
+/// every step the rig allowed for the same layout.
+#[test]
+fn camera_zoom_ratio_milli_never_loses_a_step() {
+    for (r, m) in [
+        (1.0f32, 1000u32),
+        (1.25, 1250),
+        (1.5, 1500),
+        (1.6, 1600),
+        (2.0, 2000),
+        (8.0, 8000),
+        (20.0, 8000),
+        (0.5, 1000),
+        (f32::NAN, 1000),
+        (f32::INFINITY, 1000),
+    ] {
+        assert_eq!(CameraZoom::ratio_milli(r), m, "{r}");
+    }
+    assert_eq!(
+        CameraZoom::default().max_ratio(),
+        CameraZoom::UNCLAMPED_RATIO
+    );
+    let mut r = 1.0f32;
+    while r <= 8.0 {
+        for ratio in [r, 4.0 / 3.0, r + 1.0e-4] {
+            let milli = CameraZoom::ratio_milli(ratio);
+            let back = CameraZoom {
+                steps: 1,
+                max_ratio_milli: Some(milli),
+            }
+            .max_ratio();
+            assert!(back >= ratio.min(8.0), "{ratio}: {milli}");
+            assert!(
+                milli as f32 <= (ratio * 1000.0).ceil() + 1.0,
+                "{ratio}: {milli}"
+            );
+            for s in 1..=12u32 {
+                for d in 1..=3u32 {
+                    assert!(
+                        engine_camera::allowed_zoom_scales(s, d, back).count()
+                            >= engine_camera::allowed_zoom_scales(s, d, ratio).count(),
+                        "{ratio} S {s} D {d}"
+                    );
+                }
+            }
+        }
+        r += 0.0137;
+    }
+}
+
+fn extracted_zoom(app: &mut App) -> Option<ExtractedViewZoom> {
+    extract_view_zoom(&app.world, &app.resources, &mut app.render_world);
+    app.render_world.get::<ExtractedViewZoom>().copied()
+}
+
+/// `extract_view_zoom` inserts `ExtractedViewZoom` only while the rendered camera (the one
+/// `extract_sprites` frames) has a `CameraZoom` above 0 steps, and removes it otherwise: no
+/// component, 0 steps, no camera, or a rig removed from a camera the adapter zoomed.
+#[test]
+fn extract_removes_zoom() {
+    let mut app = new_app(60.0, 1);
+    assert_eq!(extracted_zoom(&mut app), None, "no camera");
+    let zoom = |steps| CameraZoom {
+        steps,
+        max_ratio_milli: Some(1600),
+    };
+    let cam = app
+        .world
+        .spawn((Camera2d::new(Vec2::new(40.0, 30.0)), zoom(2)));
+    assert_eq!(
+        extracted_zoom(&mut app),
+        Some(ExtractedViewZoom {
+            steps: 2,
+            max_ratio_milli: Some(1600),
+        })
+    );
+    assert_eq!(
+        app.render_world
+            .get::<ExtractedViewZoom>()
+            .unwrap()
+            .max_ratio(),
+        1.6
+    );
+    *app.world.get::<&mut CameraZoom>(cam).unwrap() = zoom(0);
+    assert_eq!(extracted_zoom(&mut app), None, "0 steps");
+    *app.world.get::<&mut CameraZoom>(cam).unwrap() = zoom(1);
+    assert!(extracted_zoom(&mut app).is_some());
+    app.world.remove_one::<CameraZoom>(cam).unwrap();
+    assert_eq!(extracted_zoom(&mut app), None, "no component");
+    app.world.insert_one(cam, zoom(3)).unwrap();
+    assert_eq!(extracted_zoom(&mut app).map(|z| z.steps), Some(3));
+    app.world.despawn(cam).unwrap();
+    app.insert_resource(Camera2d::new(Vec2::ZERO));
+    assert_eq!(
+        extracted_zoom(&mut app),
+        None,
+        "camera despawned (resource camera)"
+    );
+
+    // Two cameras: the zoom is read from the camera `extract_sprites` renders (the lowest
+    // `Entity::to_bits`, here the first spawned in a fresh world).
+    let mut app = new_app(60.0, 1);
+    let first = app.world.spawn((Camera2d::new(Vec2::new(1.0, 2.0)),));
+    let second = app
+        .world
+        .spawn((Camera2d::new(Vec2::new(3.0, 4.0)), zoom(2)));
+    extract_sprites(&app.world, &app.resources, &mut app.render_world);
+    assert_eq!(
+        app.render_world
+            .get::<ExtractedView>()
+            .unwrap()
+            .camera
+            .position,
+        Vec2::new(1.0, 2.0)
+    );
+    assert_eq!(
+        extracted_zoom(&mut app),
+        None,
+        "the rendered camera has no zoom"
+    );
+    app.world.insert_one(first, zoom(1)).unwrap();
+    *app.world.get::<&mut CameraZoom>(second).unwrap() = zoom(0);
+    assert_eq!(extracted_zoom(&mut app).map(|z| z.steps), Some(1));
+
+    // A rig removed from a camera the adapter zoomed: the adapter sets the steps back to 0.
+    let mut app = new_app(60.0, 1);
+    spawn_target(&mut app, Vec2::new(500.0, 500.0), true);
+    let layout = ViewportLayout::compute(&expand(1), UVec2::new(3840, 2160));
+    app.insert_resource(CameraRigView(camera_view_info(&layout, 1)));
+    let cam = spawn_rig_camera(
+        &mut app,
+        Vec2::new(500.0, 500.0),
+        CameraRigConfig::default(),
+    );
+    app.add_plugin(CameraRigPlugin);
+    app.add_extract_system(extract_view_zoom);
+    queue(&mut app).push(CameraCommand::Zoom(ZoomRequest {
+        stop: ZoomStop::Steps(1),
+        mode: ZoomMode::Cut,
+    }));
+    let dt = Duration::from_secs_f64(1.0 / 60.0);
+    for _ in 0..3 {
+        app.tick_frame_with_dt(dt);
+    }
+    assert_eq!(
+        app.render_world.get::<ExtractedViewZoom>().copied(),
+        Some(ExtractedViewZoom {
+            steps: 1,
+            max_ratio_milli: Some(1500),
+        }),
+        "extracted by the registered system"
+    );
+    app.world.remove_one::<CameraRigComponent>(cam).unwrap();
+    app.tick_frame_with_dt(dt);
+    assert_eq!(app.world.get::<&CameraZoom>(cam).unwrap().steps, 0);
+    assert_eq!(
+        app.render_world.get::<ExtractedViewZoom>(),
+        None,
+        "rig removed"
+    );
+    // The camera keeps its last position and is not written again.
+    let before = camera_at(&app, cam);
+    app.tick_frame_with_dt(dt);
+    assert_eq!(camera_at(&app, cam), before);
 }
 
 // ------------------------------------------------------------- review fixes (adapter)
@@ -1076,9 +1332,13 @@ fn commands_wait_for_a_deferred_rig() {
         .get::<&mut CameraFollow>(target)
         .unwrap()
         .step_started = true;
-    let plain = app
-        .world
-        .spawn((Camera2d::new(Vec2::new(5.0, 5.0)), CameraZoom { steps: 3 }));
+    let plain = app.world.spawn((
+        Camera2d::new(Vec2::new(5.0, 5.0)),
+        CameraZoom {
+            steps: 3,
+            max_ratio_milli: None,
+        },
+    ));
     app.add_plugin(CameraRigPlugin);
     let mut sent = false;
     app.add_system(Stage::Update, move |_, res| {
@@ -1104,7 +1364,10 @@ fn commands_wait_for_a_deferred_rig() {
     );
     assert_eq!(
         *app.world.get::<&CameraZoom>(plain).unwrap(),
-        CameraZoom { steps: 3 }
+        CameraZoom {
+            steps: 3,
+            max_ratio_milli: None,
+        }
     );
     assert!(app.world.get::<&CameraFollow>(target).unwrap().step_started);
     assert_eq!(queue(&mut app).0.len(), 2);
@@ -1174,10 +1437,19 @@ fn integer_crop_view_contains_the_visible_scene() {
                     let surface = UVec2::new(w, h);
                     let l = ViewportLayout::compute(&cfg, surface);
                     let v = camera_view_info_for_mode(&l, ScalingMode::IntegerCrop, 1);
-                    // Only the logical size differs from the full view.
+                    // Only the logical size and the crop data (zoom steps only) differ from
+                    // the full view.
+                    assert_eq!(
+                        v.crop,
+                        Some(ViewCrop {
+                            surface_size: surface,
+                            full_logical_size: l.logical_size,
+                        })
+                    );
                     assert_eq!(
                         ViewInfo {
                             logical_size: l.logical_size,
+                            crop: None,
                             ..v
                         },
                         camera_view_info(&l, 1)
@@ -1239,6 +1511,257 @@ fn integer_crop_view_contains_the_visible_scene() {
     }
 }
 
+/// The world span `[lo, hi)` per axis (world px, camera zoom 1) the surface shows when the
+/// renderer draws `layout` (on an exact texel upscale, zoomed or not) with the camera at
+/// `camera`, from the renderer's own placement: the scene view `floor(N/2)` texels from the
+/// camera (`SceneView::new`), the sub-pixel shift `round(frac · S/D)` (`sub_pixel_shift`) and
+/// the aperture origin. Each end is checked against the texel `composite_source_texel`
+/// samples at the surface's first and last pixel.
+fn shown_world_span(layout: &ViewportLayout, camera: Vec2) -> [(f64, f64); 2] {
+    let ts = layout.texel_upscale().expect("an exact texel upscale");
+    let view = SceneView::new(camera, layout.scene_density, layout.scene_size());
+    let shift = sub_pixel_shift(view.snap.frac, ts);
+    let last = layout.surface_size.as_ivec2() - IVec2::ONE;
+    let first_texel = composite_source_texel(layout, shift, IVec2::ZERO).expect("first pixel");
+    let last_texel = composite_source_texel(layout, shift, last).expect("last pixel");
+    let (ts, scale) = (i64::from(ts), f64::from(layout.scale));
+    std::array::from_fn(|a| {
+        // Physical px from world texel 0: surface pixel `p` is `origin·ts + shift − o + p`, in
+        // world texel `floor(that / ts)` (scene target texel 0 is the margin).
+        let origin = i64::from(view.snap.texel_origin[a]);
+        let lo = origin * ts + i64::from(shift[a]) - i64::from(layout.dst_origin[a]);
+        let hi = lo + i64::from(layout.surface_size[a]);
+        assert_eq!(origin - 1 + i64::from(first_texel[a]), lo.div_euclid(ts));
+        assert_eq!(
+            origin - 1 + i64::from(last_texel[a]),
+            (hi - 1).div_euclid(ts)
+        );
+        (lo as f64 / scale, hi as f64 / scale)
+    })
+}
+
+/// Per axis `(leak, hidden)` of `view` against the frame the renderer draws for `layout` with
+/// the camera at `camera`: `leak` is how far (physical px) the surface shows past the view's
+/// `BoundsExtents::Exact` extents, which is the outside of the level when the bounds clamp
+/// holds the camera at that edge; `hidden` is how much of the level's edge (world px) the
+/// extents keep off the surface. Each is the worse of the two sides.
+fn crop_containment(view: &ViewInfo, layout: &ViewportLayout, camera: Vec2) -> [(f64, f64); 2] {
+    let (h_lo, h_hi) = view.half_extents(engine_camera::BoundsExtents::Exact);
+    let shown = shown_world_span(layout, camera);
+    let scale = f64::from(layout.scale);
+    std::array::from_fn(|a| {
+        let c = f64::from(camera[a]);
+        let (lo, hi) = (c - f64::from(h_lo[a]), c + f64::from(h_hi[a]));
+        let (shown_lo, shown_hi) = shown[a];
+        (
+            (lo - shown_lo).max(shown_hi - hi) * scale,
+            (shown_lo - lo).max(hi - shown_hi),
+        )
+    })
+}
+
+/// The most of the level's edge (world px) an `IntegerCrop` view keeps off the surface, by
+/// density, zoomed or not (the sup over every camera phase, from the exact per-axis analysis
+/// of the swept sizes; the sweep below measures it).
+fn crop_hidden_bound(density: u32, zoomed: bool) -> f64 {
+    match (density, zoomed) {
+        (1 | 3, true) => 11.0 / 6.0,
+        (1, false) => 1.75,
+        (2, _) | (3, false) => 1.25,
+        _ => 1.125,
+    }
+}
+
+/// Zoomed views under `Letterbox` and `IntegerCrop` (`Expand` is pinned by
+/// `view_info_zoomed_matches_layout_zoomed`).
+/// - `Letterbox`: the rig's zoomed view equals the view of the zoomed layout.
+/// - `IntegerCrop`: `camera_view_info_for_mode(..).zoomed(k)` against the frame the renderer
+///   draws for `layout.zoomed(k)` (`shown_world_span`), at every camera phase on a 1/256 world
+///   px grid (so the sub-pixel shift takes its values) and on both axes: odd and even internal
+///   sizes, densities 1 to 4, cropped and uncropped axes, steps 1 to 3 and the last step of max
+///   ratio 8, and the unzoomed view. Besides the surface grid it sweeps every surface within
+///   2·S below `B·S` at S 1 to 6, where the crop view cuts no axis (it is the whole layout) and
+///   the zoomed view still needs the parity step on some axes (counted: at least one; without
+///   it 321×181 in 1596×896 shows the outside). The view's `Exact` extents contain what the
+///   surface shows within half a physical px everywhere, the view never frames past the zoomed
+///   scene, and at most [`crop_hidden_bound`] of the level's edge stays hidden. The same view
+///   without its crop data (`ceil(L·S/S')` of the crop view) shows the outside.
+#[test]
+fn view_info_zoomed_letterbox_and_integer_crop() {
+    for (w, h) in [
+        (1280, 720),
+        (1280, 800),
+        (1600, 900),
+        (1366, 768),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+    ] {
+        for density in [1u32, 2] {
+            let cfg = ViewportConfig {
+                scaling_mode: ScalingMode::Letterbox,
+                ..crop_config(UVec2::new(640, 360), density)
+            };
+            let l = ViewportLayout::compute(&cfg, UVec2::new(w, h));
+            for z in [1u32, 2] {
+                for k in 1..=l.zoom_scales(1.6).count() as u32 {
+                    assert_eq!(
+                        camera_view_info_for_mode(&l, ScalingMode::Letterbox, z).zoomed(k),
+                        camera_view_info(&l.zoomed(k), z),
+                        "letterbox {w}x{h} D {density} k {k}"
+                    );
+                }
+            }
+        }
+    }
+    // Worst (leak, hidden) per density and zoomed (index 1) or not.
+    let mut worst = [[(0.0f64, 0.0f64); 2]; 4];
+    let (mut checked, mut leaks_without_crop, mut uncut_steps) = (0u64, 0u64, 0u64);
+    // Failures by kind (outside shown, framed past the scene, too much hidden), with the
+    // first examples of each.
+    let mut failures = [0u64; 3];
+    let mut examples = Vec::new();
+    let mut fail = |kind: usize, what: String| {
+        failures[kind] += 1;
+        if failures[kind] <= 4 {
+            examples.push(what);
+        }
+    };
+    for internal in [
+        UVec2::new(640, 360),
+        UVec2::new(641, 361),
+        UVec2::new(320, 180),
+        UVec2::new(427, 240),
+        UVec2::new(641, 360),
+        UVec2::new(640, 361),
+        UVec2::new(321, 181),
+    ] {
+        // The surface grid, then every surface within 2·S below B·S at S 1 to 6, where the crop
+        // view is the whole layout (`ceil(P / S) + 1 >= B` on both axes: no axis cut).
+        let grid: Vec<UVec2> = (97..=4100u32)
+            .step_by(53)
+            .flat_map(|w| [97u32, 360, 599, 768, 800, 1080, 1441, 2160].map(|h| UVec2::new(w, h)))
+            .collect();
+        let whole: Vec<UVec2> = (1..=6u32)
+            .flat_map(|s| (0..2 * s).map(move |j| internal * s - UVec2::splat(j)))
+            .collect();
+        for density in 1..=4u32 {
+            let cfg = crop_config(internal, density);
+            for surfaces in [&grid, &whole] {
+                for &surface in surfaces {
+                    let l = ViewportLayout::compute(&cfg, surface);
+                    // The layout the renderer draws (`OutputPlan` clamps to the texture limit).
+                    assert_eq!(l, ViewportLayout::compute_clamped(&cfg, surface, 8192));
+                    let base = camera_view_info_for_mode(&l, ScalingMode::IntegerCrop, 1);
+                    let count = l.zoom_scales(8.0).count() as u32;
+                    let mut steps: Vec<u32> = (0..=count.min(3)).collect();
+                    if count > 3 {
+                        steps.push(count);
+                    }
+                    for k in steps {
+                        let lz = l.zoomed(k);
+                        if lz.texel_upscale().is_none() {
+                            // Unzoomed with `S` not a multiple of `D`: the filtered composite.
+                            assert_eq!(k, 0);
+                            continue;
+                        }
+                        let ctx = format!("{internal} D {density} {surface} k {k}");
+                        let v = base.zoomed(k);
+                        assert_eq!(
+                            (v.scale, v.texel_upscale, v.crop),
+                            (lz.scale, lz.texel_upscale(), base.crop),
+                            "{ctx}"
+                        );
+                        if !v.logical_size.cmple(lz.logical_size).all() {
+                            let (vl, zl) = (v.logical_size, lz.logical_size);
+                            fail(
+                                1,
+                                format!("framed past the zoomed scene: {ctx}: {vl} > {zl}"),
+                            );
+                        }
+                        // Axes the crop view leaves whole that take the parity step.
+                        if k > 0 {
+                            for a in 0..2 {
+                                let framed =
+                                    lz.logical_size[a].min(surface[a].div_ceil(lz.scale) + 1);
+                                uncut_steps += u64::from(
+                                    base.logical_size[a] == l.logical_size[a]
+                                        && v.logical_size[a] > framed,
+                                );
+                            }
+                        }
+                        let approx = ViewInfo { crop: None, ..base }.zoomed(k);
+                        let bound = crop_hidden_bound(density, k > 0);
+                        let slot = &mut worst[density as usize - 1][usize::from(k > 0)];
+                        let mut approx_leaks = false;
+                        for j in 0..256u16 {
+                            let camera = Vec2::splat(1000.0 + f32::from(j) / 256.0);
+                            for (a, (leak, hidden)) in
+                                crop_containment(&v, &lz, camera).into_iter().enumerate()
+                            {
+                                if leak > 0.5 + 1e-2 {
+                                    fail(
+                                        0,
+                                        format!(
+                                            "outside shown: {ctx} axis {a} {camera}: {leak} px"
+                                        ),
+                                    );
+                                }
+                                if hidden > bound + 1e-3 {
+                                    fail(
+                                        2,
+                                        format!(
+                                            "{ctx} axis {a} {camera}: {hidden} world px hidden"
+                                        ),
+                                    );
+                                }
+                                slot.0 = slot.0.max(leak);
+                                slot.1 = slot.1.max(hidden);
+                            }
+                            if k > 0 && !approx_leaks {
+                                approx_leaks = crop_containment(&approx, &lz, camera)
+                                    .iter()
+                                    .any(|&(leak, _)| leak > 0.5 + 1e-2);
+                            }
+                            checked += 1;
+                        }
+                        leaks_without_crop += u64::from(approx_leaks);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        failures, [0; 3],
+        "cases [outside shown, framed past the zoomed scene, too much hidden]: {examples:#?}"
+    );
+    assert!(checked > 10_000_000, "{checked}");
+    assert!(
+        leaks_without_crop > 0,
+        "the view without crop data never leaked"
+    );
+    assert!(
+        uncut_steps > 0,
+        "no axis the crop view left whole took the parity step"
+    );
+    for (d, w) in worst.iter().enumerate() {
+        eprintln!(
+            "IntegerCrop D {}: worst leak (px) / hidden (world px): unzoomed {:.3} / {:.4}, \
+             zoomed {:.3} / {:.4}",
+            d + 1,
+            w[0].0,
+            w[0].1,
+            w[1].0,
+            w[1].1
+        );
+    }
+    eprintln!(
+        "IntegerCrop: {checked} (view, camera phase) cases, {leaks_without_crop} zoomed views \
+         show the outside without crop data, {uncut_steps} zoomed axes the crop view left whole \
+         take the parity step"
+    );
+}
+
 #[test]
 fn integer_crop_bounds_frame_the_map_edges() {
     // 640x360 cropped into a 1366x768 window: scale 3, about 455x256 logical px visible.
@@ -1275,6 +1798,73 @@ fn integer_crop_bounds_frame_the_map_edges() {
     );
 }
 
+/// The adapter end to end under `IntegerCrop` with a zoom step: a rig framing the crop view
+/// (`CameraRigView`) zooms through `CameraZoom`, its bounds clamp holds the camera at the map's
+/// top-left corner, and the zoomed frame the renderer draws there (`layout.zoomed(steps)`, as
+/// `shown_world_span` places it) shows at most half a physical px past the corner and hides at
+/// most 11/6 world px of the map. 641×361 in 2800×800 (S 5, S' 7: an odd width at D 1) is a
+/// case where the zoomed crop view once showed a whole physical px column of the outside.
+/// 321×181 in 1596×896 (S 5) is one where the crop view cuts no axis (it is the whole layout)
+/// and the zoomed view still needs the parity step: on x at S' 6, on both axes at S' 7.
+#[test]
+fn integer_crop_zoom_bounds_frame_the_map_edges() {
+    for (internal, surface, steps) in [
+        (UVec2::new(640, 360), UVec2::new(1366, 768), 1u32),
+        (UVec2::new(641, 361), UVec2::new(2800, 800), 2),
+        (UVec2::new(321, 181), UVec2::new(1596, 896), 1),
+        (UVec2::new(321, 181), UVec2::new(1596, 896), 2),
+    ] {
+        let layout = ViewportLayout::compute(&crop_config(internal, 1), surface);
+        let visible = camera_view_info_for_mode(&layout, ScalingMode::IntegerCrop, 1);
+        // Only 321×181 in 1596×896 frames the whole layout (no axis cut).
+        assert_eq!(
+            visible.logical_size == layout.logical_size,
+            internal == UVec2::new(321, 181),
+            "{internal}"
+        );
+        let mut app = new_app(60.0, 1);
+        app.insert_resource(CameraRigView(visible));
+        spawn_target(&mut app, Vec2::ZERO, true);
+        // The default config: Lock with `Exact` extents and max ratio 1.5.
+        let cam = spawn_rig_camera(&mut app, Vec2::ZERO, CameraRigConfig::default());
+        app.add_plugin(CameraRigPlugin);
+        queue(&mut app).push(CameraCommand::SetBounds {
+            rect: Some((Vec2::ZERO, Vec2::new(3000.0, 2000.0))),
+            transition: BoundsTransition::Cut,
+        });
+        queue(&mut app).push(CameraCommand::Zoom(ZoomRequest {
+            stop: ZoomStop::Steps(steps as u8),
+            mode: ZoomMode::Cut,
+        }));
+        for _ in 0..4 {
+            app.tick_frame_with_dt(Duration::from_millis(17));
+        }
+        let zoom = *app.world.get::<&CameraZoom>(cam).unwrap();
+        assert_eq!(zoom.steps, steps, "{internal}");
+        // What the renderer draws for that `CameraZoom` (`ExtractedViewZoom`).
+        let zoomed = layout.zoomed(steps);
+        assert_eq!(
+            layout.zoom_scales(zoom.max_ratio()).nth(steps as usize - 1),
+            Some(zoomed.scale)
+        );
+        let c = camera_at(&app, cam);
+        let (lo, _) = visible
+            .zoomed(steps)
+            .half_extents(engine_camera::BoundsExtents::Exact);
+        assert_eq!(c, lo, "{internal}: clamped at the corner");
+        let shown = shown_world_span(&zoomed, c);
+        for (a, (shown_lo, _)) in shown.into_iter().enumerate() {
+            // The map's corner is at 0.
+            let ctx = format!("{internal} in {surface} k {steps} axis {a}: {shown_lo} world px");
+            assert!(
+                shown_lo * f64::from(zoomed.scale) >= -0.5,
+                "outside shown: {ctx}"
+            );
+            assert!(shown_lo <= 11.0 / 6.0, "{ctx}");
+        }
+    }
+}
+
 /// A rig that has never stepped has no motion preferences yet. A shot queued at startup is
 /// handed over by the first apply, which then sends the rig a `SetView` (an immediate command)
 /// because the view differs from the rig's default; the shot still waits for the first fixed
@@ -1292,6 +1882,7 @@ fn startup_shot_waits_for_the_first_step_preferences() {
             camera_zoom: 1,
             texel_upscale: Some(2),
             fractional: false,
+            crop: None,
         }));
         spawn_target(&mut app, p, true);
         let cam = spawn_rig_camera(&mut app, p, CameraRigConfig::hard_lock());

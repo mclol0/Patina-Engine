@@ -72,7 +72,9 @@ pub use config::{
     BoundsConfig, BoundsExtents, CameraRigConfig, Engage, FocusMode, FollowConfig, FollowMode,
     LookaheadConfig, MovingQuantize, QuantizeConfig, ShakeConfig, StopPolicy, ZoomConfig,
 };
-pub use input::{CameraMotionPrefs, CameraTarget, RigInput, RigInputRecord, ShakeLevel, ViewInfo};
+pub use input::{
+    CameraMotionPrefs, CameraTarget, RigInput, RigInputRecord, ShakeLevel, ViewCrop, ViewInfo,
+};
 pub use pose::CameraPose;
 pub use replay::{
     REPLAY_FORMAT, REPLAY_VERSION, RecordedRig, ReplayEvent, ReplayHeader, ReplayLog, replay,

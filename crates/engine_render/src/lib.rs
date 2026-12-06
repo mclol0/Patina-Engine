@@ -13,6 +13,8 @@
 //!      [`LookSettings::wind`] is active; [`ExtractedLitSprites`] for sprites with lighting
 //!      components while lighting is not `Off`) and the active [`Camera2d`] into the
 //!      `RenderWorld` as [`ExtractedSprites`] and [`ExtractedView`].
+//!    - [`extract_view_zoom`] copies that camera's [`CameraZoom`] as [`ExtractedViewZoom`] while
+//!      its `steps` are above 0, and removes it otherwise.
 //! 2. **Render** ([`render_system`]): the [`Renderer`] walks [`RenderPhase::ORDERED`]:
 //!    - `World2d` sorts sprites by [`SpriteSortKey`], packs them into instanced quads
 //!      ([`SpriteInstance`]) grouped by texture, and draws them into the low-resolution
@@ -24,7 +26,13 @@
 //!    - `CompositeUpscale` blits the scene to the output ([`RenderTarget`]: the window surface
 //!      or an [`ExternalTarget`] texture such as an editor viewport) at an integer scale
 //!      ([`ViewportLayout`]), shifted by `-round(frac * scale)` physical pixels for smooth
-//!      sub-pixel camera motion, with sRGB-aware output ([`CompositeUniform`]).
+//!      sub-pixel camera motion, with sRGB-aware output ([`CompositeUniform`]). While an
+//!      [`ExtractedViewZoom`] is present the frame uses [`ViewportLayout::zoomed`] of the
+//!      output's layout (a larger integer scale, a smaller scene): the composite and the post
+//!      passes are scissored to the unzoomed aperture, the bars come from the pass clears,
+//!      logical-px post widths are scaled by `S / S'` and the UI keeps the unzoomed scale.
+//!      Scene-size resources are cached for up to four sizes (the unzoomed one and three zoom
+//!      steps), so revisiting a zoom step allocates nothing.
 //!    - `Ui` draws the [`ExtractedUi`] quads (written by a UI crate such as `engine_ui`) into
 //!      their own integer-scaled canvas ([`UiTarget`], UI pixels, painter's order) and
 //!      composites it crisp-nearest over the output with premultiplied alpha.
@@ -48,11 +56,12 @@
 //!
 //! The opt-in [`CameraRigPlugin`] steps an `engine_camera::CameraRig` held in a
 //! [`CameraRigComponent`] on the [`Camera2d`] entity as the last `FixedPostUpdate` system and
-//! writes its pose into `Camera2d.position` in `PostUpdate` (ADR-0009). [`CameraFollow`] marks
-//! targets and [`CameraCommandQueue`] carries commands. The plugin adds no extract or render
-//! system, so without a rig every frame is unchanged. [`ViewportLayout::zoom_scales`] and
-//! [`ViewportLayout::zoomed`] hold the integer zoom-step maths; the zoom render path is
-//! planned (T-137 P1b-1).
+//! writes its pose into `Camera2d.position` and [`CameraZoom`] in `PostUpdate` (ADR-0009).
+//! [`CameraFollow`] marks targets and [`CameraCommandQueue`] carries commands. The plugin adds
+//! no extract or render system, so without a rig every frame is unchanged.
+//! [`ViewportLayout::zoom_scales`] and [`ViewportLayout::zoomed`] hold the integer zoom-step
+//! maths; [`CameraZoom`] on the rendered camera is the zoom render path's only input,
+//! whichever rig wrote it (see "Frame structure" above).
 //!
 //! # Indexed palette remap
 //!
@@ -100,6 +109,7 @@ mod post;
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 mod renderer;
+mod scene_cache;
 mod scene_target;
 mod shadow;
 // `wgpu` only enables naga's GLSL writer where its GL backend is built (Windows/Linux).
@@ -124,7 +134,7 @@ pub use components::{
 pub use composite::{CompositePass, CompositeUniform, OutputPlan};
 pub use extract::{
     ExtractedCamera, ExtractedSprite, ExtractedSprites, ExtractedView, ExtractedViewBounds,
-    extract_sprites,
+    ExtractedViewZoom, extract_sprites, extract_view_zoom,
 };
 pub use fog::{fog_density_cpu, fog_noise_value};
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
@@ -161,12 +171,13 @@ pub use post::{
     FOG_FLAT, FOG_NOISE, FOG_OFF, PostResolveUniform, PostTarget, PostViewUniform,
     post_logical_px_from_edge, post_pixel_to_texel, post_scene_texel, post_texel_to_pixel,
     post_texel_to_world, post_visible_rect, post_world_to_texel, vignette_alpha,
+    vignette_width_for_zoom,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use readback::{read_texture_r8, read_texture_rgba8};
 pub use renderer::{
-    ExternalTarget, RenderFrameStats, RenderTarget, Renderer, encode_world_2d_pass,
-    encode_world_2d_pass_split, render_system,
+    ExternalTarget, RenderFrameStats, RenderTarget, Renderer, SceneCacheStats,
+    encode_world_2d_pass, encode_world_2d_pass_split, render_system,
 };
 pub use scene_target::SceneTarget;
 pub use shadow::{
@@ -187,8 +198,9 @@ use engine_core::{App, Plugin};
 pub const DEFAULT_INTERNAL_SIZE: glam::UVec2 = glam::UVec2::new(640, 360);
 
 /// Registers the renderer: [`RenderSettings`] and [`RenderFrameStats`] in `RenderResources`,
-/// the extract systems [`extract_look`], [`extract_lighting`] and [`extract_sprites`] (in that
-/// order; a game registering them by hand keeps it) and the [`render_system`] render system.
+/// the extract systems [`extract_look`], [`extract_lighting`], [`extract_sprites`] and
+/// [`extract_view_zoom`] (in that order; a game registering them by hand keeps it, and leaves
+/// out [`extract_view_zoom`] only if it never zooms) and the [`render_system`] render system.
 ///
 /// GPU initialisation starts on the first frame after `engine_platform` has inserted its
 /// `WindowResource` (synchronously on native, asynchronously on the web).
@@ -208,6 +220,7 @@ impl Plugin for RenderPlugin {
         app.add_extract_system(extract_look);
         app.add_extract_system(extract_lighting);
         app.add_extract_system(extract_sprites);
+        app.add_extract_system(extract_view_zoom);
         app.add_render_system(render_system);
     }
 }
