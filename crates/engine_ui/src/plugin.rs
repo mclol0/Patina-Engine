@@ -63,13 +63,28 @@ pub fn canvas_for_window(
 
 /// Turns actions and raw pointer events into [`UiInput`], with held-direction auto-repeat.
 ///
-/// When `Events<WindowLifecycleEvent>` is present in [`Resources`], `build` also reads it: in a
-/// frame carrying [`WindowLifecycleEvent::FocusChanged`]`(false)` or
-/// [`WindowLifecycleEvent::VisibilityChanged`]`(false)`, after applying that frame's
-/// [`RawInputEvent`]s, any held left mouse button or active touch contact is cancelled without
-/// `just_released` (so neither the loss nor a late physical release activates a widget, and a
-/// forgotten contact's subsequent `Moved` events stay ignored until a fresh `Started` contact
-/// arrives), and held navigation auto-repeat stops until a fresh press.
+/// When `Events<WindowLifecycleEvent>` is present in [`Resources`], `build` also reads it with a
+/// persistent [`EventReader`]: in a frame carrying [`WindowLifecycleEvent::FocusChanged`]`(false)`
+/// or [`WindowLifecycleEvent::VisibilityChanged`]`(false)`, after applying that frame's
+/// [`RawInputEvent`]s:
+/// - any held left mouse button is marked forgotten and cleared (`mouse_down = false`), any active
+///   touch contact is cleared (`touch = None`), and `pointer.just_released` is cleared to `false`.
+///   Unlike `InputState` (`engine_input`), which keeps both press and release edges on low-level
+///   bindings in a loss frame, `UiInputTracker` drops any release edge in the loss frame (whether
+///   the press started in an earlier frame or inside the loss frame itself) and swallows the
+///   single late `MouseButton { button: Left, pressed: false }` of a mouse press forgotten by a
+///   loss, so neither the loss nor a late physical release can emit [`UiEvent::Activated`]. A
+///   pointer/touch press reported in the loss frame still sets `just_pressed = true` (moving focus
+///   to the hit widget) while ending with `down = false` so the press itself is cancelled; a
+///   forgotten touch's subsequent `Moved` and `Ended` events stay ignored until a fresh
+///   [`TouchPhaseKind::Started`] contact arrives;
+/// - press-time action edges (`confirm`, `cancel`, and an initial `nav` step from
+///   `action_just_pressed`) still fire in the loss frame, while held navigation auto-repeat is
+///   suppressed and `held` is cleared so no direction stays repeating into subsequent frames until
+///   a fresh press arrives.
+///
+/// Before the first focus or visibility loss, every frame — including unpaired mouse releases or
+/// stray events — behaves identically to an app without lifecycle events.
 #[derive(Debug, Default)]
 pub struct UiInputTracker {
     raw: EventReader<RawInputEvent>,
@@ -79,6 +94,7 @@ pub struct UiInputTracker {
     next_repeat: f32,
     cursor: Option<Vec2>,
     mouse_down: bool,
+    mouse_forgotten: bool,
     touch: Option<u64>,
     kind: PointerKind,
     wheel: f32,
@@ -153,11 +169,13 @@ impl UiInputTracker {
                     RawInputEvent::MouseButton { button, pressed } => {
                         if *button == engine_input::MouseButton::Left {
                             self.kind = PointerKind::Mouse;
+                            self.mouse_down = *pressed;
                             if *pressed {
-                                self.mouse_down = true;
+                                self.mouse_forgotten = false;
                                 pointer.just_pressed = true;
-                            } else if self.mouse_down {
-                                self.mouse_down = false;
+                            } else if self.mouse_forgotten {
+                                self.mouse_forgotten = false;
+                            } else {
                                 pointer.just_released = true;
                             }
                         }
@@ -198,6 +216,7 @@ impl UiInputTracker {
             }
         }
         if focus_lost {
+            self.mouse_forgotten |= self.mouse_down;
             self.mouse_down = false;
             self.touch = None;
             pointer.just_released = false;
