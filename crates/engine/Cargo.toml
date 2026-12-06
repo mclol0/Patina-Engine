@@ -12,6 +12,8 @@ workspace = true
 [features]
 default = ["platform", "assets", "input", "scene", "script", "camera", "render", "sprites", "tilemap", "text", "ui", "audio"]
 platform = ["dep:engine_platform"]
+# Optional Linux XDG Desktop Portal D-Bus query for `engine_platform::prefers_reduced_motion`.
+linux-portal = ["engine_platform?/linux-portal"]
 assets = ["dep:engine_assets"]
 input = ["dep:engine_input", "platform"]
 scene = ["dep:engine_scene"]

@@ -70,6 +70,12 @@ hound = "3.5"
 gilrs = "0.11"
 tungstenite = "0.30"
 
+# Native OS accessibility queries (already locked in Cargo.lock)
+windows = { version = "0.62", default-features = false, features = ["UI_ViewManagement"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+zbus = { version = "5.18", default-features = false, features = ["async-io"] }
+futures-lite = "2.6"
+
 # Debug UI (only compiled when `debug` feature is enabled)
 egui = { version = "0.37.0", default-features = false, features = ["bytemuck", "default_fonts"] }
 egui-wgpu = { version = "0.37.0", default-features = false }

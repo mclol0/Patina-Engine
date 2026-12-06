@@ -9,6 +9,12 @@ description = "Cross-platform winit windowing, web canvas/visibility/DPI integra
 [lints]
 workspace = true
 
+[features]
+default = []
+# Queries `org.freedesktop.portal.Desktop` (`org.freedesktop.portal.Settings.ReadOne`) over
+# D-Bus on Linux with a bounded timeout before falling back to GTK `settings.ini`.
+linux-portal = ["dep:zbus", "dep:futures-lite"]
+
 [dependencies]
 engine_core.workspace = true
 glam.workspace = true
@@ -20,3 +26,13 @@ log.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }

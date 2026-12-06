@@ -14,9 +14,14 @@ use engine::render::{
 
 #[test]
 fn camera_types_are_reachable_through_the_facade() {
-    // Native targets have no reduced-motion query.
-    assert_eq!(engine::prelude::prefers_reduced_motion(), None);
-    assert_eq!(engine::platform::prefers_reduced_motion(), None);
+    let t0 = std::time::Instant::now();
+    let first = engine::prelude::prefers_reduced_motion();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "prefers_reduced_motion took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(engine::platform::prefers_reduced_motion(), first);
 
     let mut rig = CameraRig::new(CameraRigConfig::hard_lock());
     rig.command(StampedCommand::now(CameraCommand::Cut {
