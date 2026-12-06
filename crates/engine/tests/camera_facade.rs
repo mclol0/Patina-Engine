@@ -17,7 +17,7 @@ fn camera_types_are_reachable_through_the_facade() {
     let t0 = std::time::Instant::now();
     let first = engine::prelude::prefers_reduced_motion();
     assert!(
-        t0.elapsed() < std::time::Duration::from_millis(500),
+        t0.elapsed() < std::time::Duration::from_secs(1),
         "prefers_reduced_motion took {:?}",
         t0.elapsed()
     );

@@ -58,7 +58,7 @@ engine_editor (Patina Studio; not in the facade) ──► engine_script, engine
 | `engine_debug` | Optional (`--features debug`) `DebugPlugin` that collects data only: `FrameDiagnostics` (FPS, rolling frame times, p95, entity count and a sample of up to 64 entities), `RenderStats` (draw calls, sprites) and a `DebugGizmos` queue copied into the render world. The `egui` overlay (the `egui_overlay` feature has no code yet), gizmo drawing and the tile-chunk counter are *not built yet* | Yes | Yes |
 | `engine_steam` | Optional desktop-only Steamworks integration (`--features steam`), isolated behind `cfg(not(target_arch = "wasm32"))` | Excluded | Optional |
 | `engine_editor` | Patina Studio (`patina-studio` binary): desktop scene, prefab and level editor (`egui` + `wgpu`) built on `engine_scene` and `engine_script`; not re-exported by the facade and never a runtime dependency | Data modules only (UI is desktop-only) | Yes |
-| `engine` | Thin facade crate re-exporting sub-crates behind granular Cargo features: default `platform`, `assets`, `input`, `scene`, `script`, `camera` (implied by `render`), `render`, `sprites`, `tilemap`, `text`, `ui`, `audio`; opt-in `net`, `debug`, `steam` | Yes | Yes |
+| `engine` | Thin facade crate re-exporting sub-crates behind granular Cargo features: default `platform`, `assets`, `input`, `scene`, `script`, `camera` (implied by `render`), `render`, `sprites`, `tilemap`, `text`, `ui`, `audio`; opt-in `linux-portal`, `net`, `debug`, `steam` | Yes | Yes |
 | `xtask` | Workspace build CLI (`web-build`, `web-serve`, `size-report`) bundling wasm via `wasm-bindgen-cli-support` and measuring raw + Brotli `.wasm` sizes | Host tool | Host tool |
 
 ---
