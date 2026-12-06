@@ -365,7 +365,8 @@ pub struct ShakeConfig {
     pub quantum_px: f32,
     /// Per-axis cap of the summed shake, in quanta.
     pub cap_px: IVec2,
-    /// How far (quanta) a shake may push the view past the bounds clamp limit.
+    /// How far (quanta) a shake may push the view past the bounds clamp limit on an axis with
+    /// zero whole-quantum room on both sides (ignored when at least one side has room).
     pub overrun_px: IVec2,
     /// New shake sources allowed per second (1..=8); extra requests merge.
     pub max_starts_per_s: u8,

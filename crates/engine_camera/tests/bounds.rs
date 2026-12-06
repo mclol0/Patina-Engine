@@ -161,6 +161,7 @@ fn bounds_never_exceeded() {
             let pose = d.step(&[target(p, None, false)]);
             let snap = d.rig.snapshot();
             let (min, max) = snap.rect.expect("bounded");
+            let (lim_lo_v, lim_hi_v) = snap.limits.expect("limits");
             let zview = v.zoomed(pose.zoom_steps);
             let (h_lo, h_hi) = zview.half_extents(BoundsExtents::Exact);
             let g = grid_of(&cfg, &zview, snap.settled);
@@ -179,10 +180,19 @@ fn bounds_never_exceeded() {
                 // half an ulp of rounding (≈ 3e-5 px at 1000 px), far below a texel.
                 let tol = 1.0e-3;
                 if grid_ceil(lo, g) <= grid_floor(hi, g) {
+                    let q = cfg.shake.quantum_px;
+                    let room_lo = (((c - lim_lo_v[a]) / q).floor() as i32).max(0);
+                    let room_hi = (((lim_hi_v[a] - c) / q).floor() as i32).max(0);
                     assert!(c64 - lo64 >= mn - tol, "left/top edge outside: {ctx}");
                     assert!(c64 + hi64 <= mx + tol, "right/bottom edge outside: {ctx}");
-                    assert!(c64 + s - lo64 >= mn - overrun - tol, "shake overrun: {ctx}");
-                    assert!(c64 + s + hi64 <= mx + overrun + tol, "shake overrun: {ctx}");
+                    if room_lo > 0 || room_hi > 0 {
+                        assert!(c64 + s - lo64 >= mn - tol, "shake overrun with room: {ctx}");
+                        assert!(c64 + s + hi64 <= mx + tol, "shake overrun with room: {ctx}");
+                    } else {
+                        assert!(s.abs() <= overrun + tol, "room 0, overrun only: {ctx}");
+                        assert!(c64 + s - lo64 >= mn - overrun - tol, "shake overrun: {ctx}");
+                        assert!(c64 + s + hi64 <= mx + overrun + tol, "shake overrun: {ctx}");
+                    }
                 } else {
                     assert_eq!(c, grid_round((lo + hi) * 0.5, g), "centred: {ctx}");
                     if max[a] - min[a] >= world[a] {

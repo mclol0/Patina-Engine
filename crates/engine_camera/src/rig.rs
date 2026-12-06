@@ -1258,28 +1258,19 @@ impl CameraRig {
         let c = if c.is_finite() { c } else { self.curr.center };
         // S12. Shake.
         let sc = self.config.shake;
-        let mut s = if prefs.shake == ShakeLevel::Off {
+        let s = if prefs.shake == ShakeLevel::Off {
             IVec2::ZERO
         } else {
             self.shake
                 .evaluate(tick, prefs.shake, sc.quantum_px, sc.cap_px)
         };
-        if let Some(lim) = limits {
-            for a in 0..2 {
-                let (room_lo, room_hi) = if room0[a] {
-                    (0, 0)
-                } else {
-                    let q = sc.quantum_px;
-                    (
-                        (((c[a] - lim.lo[a]) / q).floor() as i32).max(0),
-                        (((lim.hi[a] - c[a]) / q).floor() as i32).max(0),
-                    )
-                };
-                let lo = -room_lo.saturating_add(sc.overrun_px[a]);
-                let hi = room_hi.saturating_add(sc.overrun_px[a]);
-                s[a] = s[a].clamp(lo, hi);
+        let s = match limits {
+            Some(lim) => {
+                let (c_lo, c_hi) = self.shake_center_span(zview, c, lim);
+                bound_shake(s, c_lo, c_hi, room0, lim, &sc)
             }
-        }
+            None => s,
+        };
         // S13. Pose.
         let hq = finite_height(grid_round(self.hz, SUBPIXEL_GRID as f32), c.y);
         CameraPose {
@@ -1373,6 +1364,116 @@ impl CameraRig {
             ..self.curr
         }
     }
+}
+
+impl CameraRig {
+    /// Quantized centre span `[c_lo, c_hi]` that [`sample`](Self::sample) can visit across
+    /// `alpha in [0, 1]` for the step finishing at `c` (`(c, c)` when `interpolate` is off or
+    /// the step cut).
+    fn shake_center_span(&self, zview: &ViewInfo, c: Vec2, limits: Limits) -> (Vec2, Vec2) {
+        if !self.config.interpolate
+            || self.cut_this_step
+            || self.center_cut
+            || !self.prev.center.is_finite()
+        {
+            return (c, c);
+        }
+        let n = zview.texels_per_px() as f32;
+        if self.target_phase() {
+            let f = self.config.follow;
+            let mut lo = c;
+            let mut hi = c;
+            for a in 0..2 {
+                let (lo_raw, hi_raw) = if f.dead_zone[a] == 0.0
+                    && self.prev_focus_s[a].is_finite()
+                    && self.prev_l[a].is_finite()
+                {
+                    let s_end = self.prev_focus_s[a] + (self.focus_s[a] - self.prev_focus_s[a]);
+                    let s_lo = self.prev_focus_s[a].min(self.focus_s[a]).min(s_end);
+                    let s_hi = self.prev_focus_s[a].max(self.focus_s[a]).max(s_end);
+                    let l_end = self.prev_l[a] + (self.lead.l[a] - self.prev_l[a]);
+                    let l_lo = self.prev_l[a].min(self.lead.l[a]).min(l_end);
+                    let l_hi = self.prev_l[a].max(self.lead.l[a]).max(l_end);
+                    let off = grid_round(f.offset[a], n);
+                    (
+                        packer_snap(s_lo, n) + grid_round(l_lo, n) + off,
+                        packer_snap(s_hi, n) + grid_round(l_hi, n) + off,
+                    )
+                } else {
+                    let p_end = self.prev.center[a] + (c[a] - self.prev.center[a]);
+                    let p_lo = self.prev.center[a].min(c[a]).min(p_end);
+                    let p_hi = self.prev.center[a].max(c[a]).max(p_end);
+                    (grid_round(p_lo, n), grid_round(p_hi, n))
+                };
+                let c0 = limits.axis(a).clamp_snapped(lo_raw, n).0;
+                let c1 = limits.axis(a).clamp_snapped(hi_raw, n).0;
+                if c0.is_finite() {
+                    lo[a] = lo[a].min(c0);
+                }
+                if c1.is_finite() {
+                    hi[a] = hi[a].max(c1);
+                }
+            }
+            (lo, hi)
+        } else if self.prev.center == c {
+            (c, c)
+        } else {
+            let g = self.moving_grid(zview);
+            let mut lo = c;
+            let mut hi = c;
+            for a in 0..2 {
+                let p_end = self.prev.center[a] + (c[a] - self.prev.center[a]);
+                let p_lo = self.prev.center[a].min(c[a]).min(p_end);
+                let p_hi = self.prev.center[a].max(c[a]).max(p_end);
+                let c0 = limits.axis(a).quantize(p_lo, g).0;
+                let c1 = limits.axis(a).quantize(p_hi, g).0;
+                if c0.is_finite() {
+                    lo[a] = lo[a].min(c0);
+                }
+                if c1.is_finite() {
+                    hi[a] = hi[a].max(c1);
+                }
+            }
+            (lo, hi)
+        }
+    }
+}
+
+/// S12 room rule: per axis with bounds limits, measure whole quanta of room `(room_lo, room_hi)`
+/// between `[c_lo, c_hi]` and `lim.lo` / `lim.hi` (`(0, 0)` when `room0`). When both rooms are `0`,
+/// fall back to `clamp(-overrun_px, overrun_px)`. Otherwise `overrun_px` is ignored: a shake
+/// pushing into an exact `0`-room wall mirrors away (`(-v).min(room_hi)` or `-(v.min(room_lo))`),
+/// and every other case clamps to `[-room_lo, room_hi]`.
+fn bound_shake(
+    mut s: IVec2,
+    c_lo: Vec2,
+    c_hi: Vec2,
+    room0: [bool; 2],
+    lim: Limits,
+    sc: &crate::config::ShakeConfig,
+) -> IVec2 {
+    for a in 0..2 {
+        let (room_lo, room_hi) = if room0[a] {
+            (0, 0)
+        } else {
+            let q = sc.quantum_px;
+            (
+                (((c_lo[a] - lim.lo[a]) / q).floor() as i32).max(0),
+                (((lim.hi[a] - c_hi[a]) / q).floor() as i32).max(0),
+            )
+        };
+        let v = s[a];
+        s[a] = if room_lo == 0 && room_hi == 0 {
+            v.clamp(-sc.overrun_px[a], sc.overrun_px[a])
+        } else if room_lo == 0 && v < 0 {
+            v.saturating_neg().min(room_hi)
+        } else if room_hi == 0 && v > 0 {
+            -(v.min(room_lo))
+        } else {
+            v.clamp(-room_lo, room_hi)
+        };
+    }
+    s
 }
 
 /// Whether a command stamped `at_tick` is due now, given the tick of the last step: an

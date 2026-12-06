@@ -16,7 +16,7 @@
 //!         ─► dead zone ─► follow (Lock | critically damped spring, speed cap)
 //!         ─► bounds limits (exact half extents; Spring state clamp) ─► top shot (cut/ease/spring)
 //!         ─► soft band ─► quantize (rest snap | SubPixel | SceneTexel | WholePx; inward-rounded limits)
-//!         ─► + shake (whole-quantum kicks and held rumbles, cap, room + overrun) ─► CameraPose
+//!         ─► + shake (whole-quantum kicks and held rumbles, cap, 0-room mirror / room clamp, room-0 overrun) ─► CameraPose
 //! ```
 //!
 //! The output [`CameraPose`] carries the raw `focus`, the clamped and quantized `look_at` in
