@@ -124,7 +124,7 @@ Due immediate commands (`Cut`, `SetBounds { Cut }`, `SetView`) do not wait for s
 ### 13. Accessibility
 - `CameraMotionPrefs { shake, sweeps, zoom, lookahead, bounds_blend }`; `from_reduced_motion(true)` turns everything off.
 - The adapter uses a `CameraMotionPrefs` resource, else `from_reduced_motion(ViewportConfig::reduced_motion)`.
-- `engine_platform::prefers_reduced_motion()` reports the browser's `prefers-reduced-motion` (`None` on native). The engine never applies it by itself; games map it to their persisted setting.
+- `engine_platform::prefers_reduced_motion()` reports the OS or browser reduced-motion preference (web `matchMedia`, Windows `UISettings::AnimationsEnabled`, macOS `NSWorkspace::accessibilityDisplayShouldReduceMotion`, and Linux GTK `settings.ini` plus optional `linux-portal` XDG Desktop Portal `Settings`; cached once on native, `None` where unknown). The engine never applies it by itself; games map it to their persisted setting.
 
 ### 14. Off is byte-identical
 - Without `CameraRigPlugin` no system, resource or frame-path function changes.

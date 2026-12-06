@@ -1243,13 +1243,17 @@ name = "engine_platform"
 version = "0.1.0"
 dependencies = [
  "engine_core",
+ "futures-lite",
  "glam",
  "js-sys",
  "log",
+ "objc2-app-kit 0.3.2",
  "serde",
  "wasm-bindgen",
  "web-sys",
+ "windows",
  "winit",
+ "zbus",
 ]
 
 [[package]]
