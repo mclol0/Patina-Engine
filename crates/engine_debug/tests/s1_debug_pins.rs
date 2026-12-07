@@ -489,6 +489,29 @@ fn zip_export_privacy_test_enforces_strict_allow_list_and_blocks_secrets() {
     assert_eq!(clip.get_text().as_deref(), Some(saved.comment_id.as_str()));
     assert!(saved.comment.local_resolution_only);
 
+    // Must-Fix 4: `session_journal.jsonl` and `starting_save_redacted.json` are referenced by
+    // byte-length + SHA-256 in `comment.json` WITHOUT duplicating them into `comments/<DBG-ID>/`!
+    assert!(!saved.comment_dir.join("session_journal.jsonl").exists());
+    assert!(
+        !saved
+            .comment_dir
+            .join("starting_save_redacted.json")
+            .exists()
+    );
+    let snapshotted_journal =
+        b"{\"kind\":\"header\",\"seed\":42}\n{\"kind\":\"tick\",\"tick\":1}\n";
+
+    // Append post-pin ticks to `session_dir/session_journal.jsonl` BEFORE exporting `.zip`:
+    // `export_pin_zip` must slice strictly `0..bytes` matching the pin's SHA-256!
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(session_dir.join("session_journal.jsonl"))
+            .unwrap();
+        f.write_all(b"{\"kind\":\"tick\",\"tick\":999}\n").unwrap();
+    }
+
     // Plant more decoy secret files directly inside `saved.comment_dir`!
     std::fs::write(
         saved.comment_dir.join(".env"),
@@ -519,6 +542,16 @@ fn zip_export_privacy_test_enforces_strict_allow_list_and_blocks_secrets() {
             "session_journal.jsonl",
             "starting_save_redacted.json",
         ]
+    );
+    let exported_journal = &entries
+        .iter()
+        .find(|(n, _)| n == "session_journal.jsonl")
+        .unwrap()
+        .1;
+    assert_eq!(
+        exported_journal.as_slice(),
+        &snapshotted_journal[..],
+        "exported zip must slice session_journal.jsonl up to the exact byte length at pin save"
     );
     for (name, payload) in &entries {
         assert!(ALLOWED_BUNDLE_FILENAMES.contains(&name.as_str()));
@@ -679,6 +712,27 @@ fn headless_gpu_s1_pause_clean_external_capture_without_overlay_and_bundle_expor
     app.tick_frame_with_dt(Duration::from_millis(16));
 
     let ctrl = app.resources.get::<DebugPinsController>().unwrap().clone();
+    assert!(ctrl.has_clean_frame());
+    assert_eq!(ctrl.clean_capture_count(), 1);
+
+    // Must-Fix 1: Advance 12 more consecutive paused frames -> `render_to_external` clean capture
+    // must NOT re-run (`clean_capture_count() == 1` and `is_capture_pending() == false`)!
+    for _ in 0..12 {
+        app.tick_frame_with_dt(Duration::from_millis(16));
+    }
+    assert_eq!(
+        ctrl.clean_capture_count(),
+        1,
+        "render_to_external clean capture must run strictly once across N paused frames"
+    );
+    assert!(
+        !app.resources
+            .get::<DebugPause>()
+            .unwrap()
+            .is_capture_pending(),
+        "capture_pending must be cleared once clean frame is captured"
+    );
+
     let clean = ctrl
         .clean_frame()
         .expect("clean window-size frame must be captured on pause");
@@ -790,6 +844,37 @@ fn headless_gpu_s1_pause_clean_external_capture_without_overlay_and_bundle_expor
     assert_eq!(zips.len(), 1);
     let zip_entries = inspect_zip_entries(&std::fs::read(&zips[0].zip_path).unwrap()).unwrap();
     assert_eq!(zip_entries.len(), 3); // comment.json, frame_clean.png, frame_annotated.png
+
+    // Unpause, run 2 unpaused frames, then pause a second time across 6 paused frames ->
+    // `clean_capture_count()` must advance strictly from 1 to 2!
+    dispatch_synthetic_window_input(
+        &mut app.resources,
+        PlatformHookInput::Key {
+            key: KeyCode::F9,
+            pressed: true,
+            repeat: false,
+            text: None,
+        },
+    );
+    assert!(!ctrl.has_clean_frame());
+    app.tick_frame_with_dt(Duration::from_millis(16));
+    app.tick_frame_with_dt(Duration::from_millis(16));
+    assert_eq!(ctrl.clean_capture_count(), 1);
+
+    dispatch_synthetic_window_input(
+        &mut app.resources,
+        PlatformHookInput::Key {
+            key: KeyCode::F9,
+            pressed: true,
+            repeat: false,
+            text: None,
+        },
+    );
+    for _ in 0..6 {
+        app.tick_frame_with_dt(Duration::from_millis(16));
+    }
+    assert!(ctrl.has_clean_frame());
+    assert_eq!(ctrl.clean_capture_count(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

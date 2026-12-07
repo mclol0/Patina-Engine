@@ -49,29 +49,91 @@ pub struct ZipExportReceipt {
     pub sha256: String,
 }
 
-/// Packages an `S1` comment bundle (`comment_dir` plus optional fallback `session_dir` for
-/// `session_journal.jsonl` / `starting_save_redacted.json`) into a standard PKZIP archive at
-/// `out_zip_path`, strictly ignoring any non-allow-listed file and validating JSON payloads.
+/// Packages an `S1` comment bundle (`comment_dir` plus `session_dir` for referenced
+/// `session_journal.jsonl` / `starting_save_redacted.json` slices) into a standard PKZIP archive
+/// at `out_zip_path`, strictly ignoring any non-allow-listed file and verifying SHA-256 digests.
 pub fn export_bundle_zip(
     comment_dir: &Path,
     session_dir: Option<&Path>,
     out_zip_path: &Path,
 ) -> Result<ZipExportReceipt, String> {
+    use std::io::Read;
+
+    let comment_path = comment_dir.join("comment.json");
+    if !comment_path.is_file() {
+        return Err(format!(
+            "required bundle artifact `comment.json` missing in {}",
+            comment_dir.display()
+        ));
+    }
+    let comment_bytes = std::fs::read(&comment_path).map_err(|e| {
+        format!(
+            "failed reading `comment.json` ({}): {e}",
+            comment_path.display()
+        )
+    })?;
+    // Round-trip through `CommentJsonV1` (`#[serde(deny_unknown_fields)]`) to guarantee zero
+    // unapproved fields exist in the exported `comment.json`!
+    let parsed_comment: CommentJsonV1 = serde_json::from_slice(&comment_bytes)
+        .map_err(|e| format!("comment.json failed strict allow-list validation: {e}"))?;
+    for art in &parsed_comment.artifacts {
+        if !ALLOWED_BUNDLE_FILENAMES.contains(&art.filename.as_str()) {
+            return Err(format!(
+                "comment.json references non-allow-listed artifact `{}`",
+                art.filename
+            ));
+        }
+    }
+
     let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
 
     for &allowed in ALLOWED_BUNDLE_FILENAMES {
-        let candidate = comment_dir.join(allowed);
-        let resolved = if candidate.is_file() {
-            Some(candidate)
-        } else {
-            session_dir.map(|s| s.join(allowed)).filter(|p| p.is_file())
-        };
+        if allowed == "comment.json" {
+            entries.push((allowed, comment_bytes.clone()));
+            continue;
+        }
 
-        let Some(path) = resolved else {
-            if matches!(
-                allowed,
-                "comment.json" | "frame_clean.png" | "frame_annotated.png"
-            ) {
+        let expected_art = parsed_comment
+            .artifacts
+            .iter()
+            .find(|a| a.filename == allowed);
+
+        let in_comment_dir = comment_dir.join(allowed);
+        let bytes = if in_comment_dir.is_file() {
+            std::fs::read(&in_comment_dir).map_err(|e| {
+                format!(
+                    "failed reading `{allowed}` ({}): {e}",
+                    in_comment_dir.display()
+                )
+            })?
+        } else if let Some(src_path) = session_dir.map(|s| s.join(allowed)).filter(|p| p.is_file())
+        {
+            if let Some(art) = expected_art {
+                // Stream strictly the exact `0..art.bytes` prefix recorded when the pin was saved!
+                let file = std::fs::File::open(&src_path).map_err(|e| {
+                    format!("failed opening `{allowed}` ({}): {e}", src_path.display())
+                })?;
+                let cap = usize::try_from(art.bytes)
+                    .map_err(|_| format!("artifact `{allowed}` byte length overflow"))?;
+                let mut slice_buf = Vec::with_capacity(cap);
+                file.take(art.bytes)
+                    .read_to_end(&mut slice_buf)
+                    .map_err(|e| format!("failed reading `{allowed}` slice: {e}"))?;
+                if slice_buf.len() as u64 != art.bytes {
+                    return Err(format!(
+                        "`{allowed}` truncated on disk: expected {} bytes, got {}",
+                        art.bytes,
+                        slice_buf.len()
+                    ));
+                }
+                slice_buf
+            } else {
+                std::fs::read(&src_path).map_err(|e| {
+                    format!("failed reading `{allowed}` ({}): {e}", src_path.display())
+                })?
+            }
+        } else {
+            if matches!(allowed, "frame_clean.png" | "frame_annotated.png") {
                 return Err(format!(
                     "required bundle artifact `{allowed}` missing in {}",
                     comment_dir.display()
@@ -80,23 +142,24 @@ pub fn export_bundle_zip(
             continue;
         };
 
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("failed reading `{allowed}` ({}): {e}", path.display()))?;
-
-        if allowed == "comment.json" {
-            // Round-trip through `CommentJsonV1` (`#[serde(deny_unknown_fields)]`) to guarantee
-            // zero unapproved fields exist in the exported `comment.json`!
-            let parsed: CommentJsonV1 = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("comment.json failed strict allow-list validation: {e}"))?;
-            for art in &parsed.artifacts {
-                if !ALLOWED_BUNDLE_FILENAMES.contains(&art.filename.as_str()) {
-                    return Err(format!(
-                        "comment.json references non-allow-listed artifact `{}`",
-                        art.filename
-                    ));
-                }
+        if let Some(art) = expected_art {
+            if bytes.len() as u64 != art.bytes {
+                return Err(format!(
+                    "`{allowed}` byte length mismatch: expected {}, got {}",
+                    art.bytes,
+                    bytes.len()
+                ));
             }
-        } else if allowed == "starting_save_redacted.json" {
+            let actual_sha = sha256_hex(&bytes);
+            if actual_sha != art.sha256 {
+                return Err(format!(
+                    "`{allowed}` SHA-256 mismatch: expected {}, got {actual_sha}",
+                    art.sha256
+                ));
+            }
+        }
+
+        if allowed == "starting_save_redacted.json" {
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("starting_save_redacted.json is invalid JSON: {e}"))?;
             verify_no_forbidden_keys(&parsed)?;

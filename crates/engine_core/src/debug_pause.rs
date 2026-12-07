@@ -12,6 +12,7 @@ use crate::time::Time;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DebugPause {
     paused: bool,
+    pause_epoch: u64,
     paused_at_frame: u64,
     paused_at_fixed_tick: u64,
     time_was_paused_before_debug: bool,
@@ -23,11 +24,18 @@ impl DebugPause {
     pub const fn new() -> Self {
         Self {
             paused: false,
+            pause_epoch: 0,
             paused_at_frame: 0,
             paused_at_fixed_tick: 0,
             time_was_paused_before_debug: false,
             capture_pending: false,
         }
+    }
+
+    /// Monotonic counter incremented on each pause entry (`1, 2, ...`; `0` before first pause).
+    #[inline]
+    pub const fn pause_epoch(&self) -> u64 {
+        self.pause_epoch
     }
 
     /// Returns `true` while the debugger has frozen simulation time.
@@ -90,6 +98,7 @@ impl DebugPause {
             None => (false, 0, 0),
         };
         self.paused = true;
+        self.pause_epoch = self.pause_epoch.wrapping_add(1).max(1);
         self.time_was_paused_before_debug = was_paused;
         self.paused_at_frame = frame;
         self.paused_at_fixed_tick = tick;

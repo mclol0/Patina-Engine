@@ -351,6 +351,19 @@ impl InputState {
         self.active_device
     }
 
+    /// Current gamepad left-stick vector in `[-1.0, 1.0]^2` (up is negative Y).
+    pub fn left_stick(&self) -> Vec2 {
+        self.left_stick
+    }
+
+    /// Programmatically sets the gamepad left-stick vector (used by headless gamepad tests).
+    pub fn set_left_stick(&mut self, stick: Vec2) {
+        if stick.length_squared() > 0.04 {
+            self.active_device = ActiveInputDevice::Gamepad;
+        }
+        self.left_stick = stick;
+    }
+
     /// Programmatically injects a binding state transition (used by `@codex` headless bot tests and virtual touch buttons).
     pub fn set_binding_state(
         &mut self,
@@ -391,8 +404,8 @@ impl InputState {
         forgotten_touches.extend(self.active_touches.drain().map(|(id, _)| id));
     }
 
-    /// Releases every held keyboard, mouse, and gamepad binding and forgets active touches while
-    /// [`engine_core::DebugPause`] is active (`ADR-0011` `S1`).
+    /// Releases every held keyboard, mouse, and gamepad binding, zeroes analog stick deflection,
+    /// and forgets active touches while [`engine_core::DebugPause`] is active (`ADR-0011` `S1`).
     fn release_for_debug_pause(&mut self, forgotten_touches: &mut HashSet<u64>) {
         let just_released = &mut self.just_released_bindings;
         self.held_bindings.retain(|binding| {
@@ -405,6 +418,7 @@ impl InputState {
             }
             !release
         });
+        self.left_stick = Vec2::ZERO;
         forgotten_touches.extend(self.active_touches.drain().map(|(id, _)| id));
     }
 }
@@ -440,6 +454,7 @@ impl Plugin for InputPlugin {
         // like the readers, so `InputState` is unchanged. An id whose end is never reported
         // stays until a new contact reuses it.
         let mut forgotten_touches: HashSet<u64> = HashSet::new();
+        let mut was_debug_paused = false;
         #[cfg(not(target_arch = "wasm32"))]
         let mut gilrs_opt = gilrs::Gilrs::new().ok();
 
@@ -553,15 +568,22 @@ impl Plugin for InputPlugin {
                     if debug_paused {
                         while gilrs.next_event().is_some() {}
                     } else {
+                        if was_debug_paused {
+                            resync_native_gamepad_axes(input, gilrs);
+                        }
                         poll_native_gamepads(input, gilrs);
                     }
                 }
 
                 #[cfg(target_arch = "wasm32")]
                 if !debug_paused {
+                    if was_debug_paused {
+                        input.left_stick = Vec2::ZERO;
+                    }
                     poll_web_gamepads(input);
                 }
             }
+            was_debug_paused = debug_paused;
 
             if let Some(tap) = world_tap
                 && let Some(vc) = res.get_mut::<VirtualTouchControls>()
@@ -642,6 +664,24 @@ fn evaluate_virtual_touch_controls(input: &mut InputState, cfg: &VirtualTouchCon
         } else if input.held_bindings.remove(&b) {
             input.just_released_bindings.insert(b);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
+    use gilrs::Axis;
+    input.left_stick = Vec2::ZERO;
+    for (_id, pad) in gilrs.gamepads() {
+        if !pad.is_connected() {
+            continue;
+        }
+        let lx = pad.value(Axis::LeftStickX);
+        let ly = -pad.value(Axis::LeftStickY);
+        if lx.abs() > 0.2 || ly.abs() > 0.2 {
+            input.active_device = ActiveInputDevice::Gamepad;
+        }
+        input.left_stick = Vec2::new(lx, ly);
+        break;
     }
 }
 
@@ -1645,16 +1685,17 @@ mod tests {
         fn debug_pause_releases_held_gamepad_and_keyboard_bindings() {
             let mut h = Harness::new();
             h.app.insert_resource(engine_core::DebugPause::new());
-            h.app
-                .resources
-                .get_mut::<InputState>()
-                .unwrap()
-                .set_binding_state(
+            {
+                let inp = h.app.resources.get_mut::<InputState>().unwrap();
+                inp.set_binding_state(
                     InputBinding::Gamepad(GamepadButtonKind::DPadUp),
                     true,
                     ActiveInputDevice::Gamepad,
                 );
+                inp.set_left_stick(Vec2::new(0.85, -0.45));
+            }
             assert!(h.pressed("up"));
+            assert_eq!(h.input().left_stick(), Vec2::new(0.85, -0.45));
 
             {
                 let mut dp = h.app.resources.remove::<engine_core::DebugPause>().unwrap();
@@ -1664,6 +1705,39 @@ mod tests {
             h.frame(&[], &[]);
             assert!(!h.pressed("up"));
             assert!(h.just_released("up"));
+            assert_eq!(
+                h.input().left_stick(),
+                Vec2::ZERO,
+                "deflected left_stick must reset to zero on DebugPause entry"
+            );
+
+            // Advance additional paused frames, then resume DebugPause: left_stick stays zero
+            // across resume (resyncing against connected pads, or staying zero with none) until
+            // a fresh post-resume stick input arrives!
+            h.frame(&[], &[]);
+            assert_eq!(h.input().left_stick(), Vec2::ZERO);
+            {
+                let mut dp = h.app.resources.remove::<engine_core::DebugPause>().unwrap();
+                dp.resume(h.app.resources.get_mut::<engine_core::Time>(), false);
+                h.app.resources.insert(dp);
+            }
+            h.frame(&[], &[]);
+            assert_eq!(
+                h.input().left_stick(),
+                Vec2::ZERO,
+                "left_stick must not remain latched after resuming from DebugPause"
+            );
+            let map = h.app.resources.get::<ActionMap>().unwrap();
+            assert_eq!(h.input().movement_axis(map), Vec2::ZERO);
+
+            // Fresh stick input after resume drives movement normally again.
+            h.app
+                .resources
+                .get_mut::<InputState>()
+                .unwrap()
+                .set_left_stick(Vec2::new(-0.75, 0.25));
+            let map = h.app.resources.get::<ActionMap>().unwrap();
+            assert_eq!(h.input().movement_axis(map), Vec2::new(-0.75, 0.25));
         }
     }
 }

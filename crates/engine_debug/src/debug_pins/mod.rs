@@ -137,6 +137,8 @@ struct SharedPinsState {
     save_requested: bool,
     export_zip_for_id: Option<String>,
     clean_frame: Option<RgbaImage>,
+    captured_pause_key: Option<(u64, u64)>,
+    clean_capture_count: u64,
     saved_receipts: Vec<SavedPinReceipt>,
     exported_zips: Vec<ZipExportReceipt>,
     last_status: Option<String>,
@@ -172,6 +174,8 @@ impl DebugPinsController {
                 save_requested: false,
                 export_zip_for_id: None,
                 clean_frame: None,
+                captured_pause_key: None,
+                clean_capture_count: 0,
                 saved_receipts: Vec::new(),
                 exported_zips: Vec::new(),
                 last_status: None,
@@ -307,7 +311,45 @@ impl DebugPinsController {
             .clean_frame = Some(frame);
     }
 
-    /// Returns the currently captured clean frame for the active pause, if available.
+    /// Records the clean window-size capture for `(pause_epoch, paused_at_frame)` and increments
+    /// the monotonic capture counter (`ADR-0011` `S1` Must-Fix 1).
+    pub fn record_clean_frame_for_pause(
+        &self,
+        pause_epoch: u64,
+        paused_at_frame: u64,
+        frame: RgbaImage,
+    ) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.clean_frame = Some(frame);
+        s.captured_pause_key = Some((pause_epoch, paused_at_frame));
+        s.clean_capture_count += 1;
+    }
+
+    /// Returns `true` if a clean frame is stored for the active pause, without cloning the RGBA8 buffer.
+    pub fn has_clean_frame(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clean_frame
+            .is_some()
+    }
+
+    /// Returns `true` if a clean frame has already been captured for `(pause_epoch, paused_at_frame)`,
+    /// without cloning the RGBA8 buffer.
+    pub fn has_clean_frame_for_pause(&self, pause_epoch: u64, paused_at_frame: u64) -> bool {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.clean_frame.is_some() && s.captured_pause_key == Some((pause_epoch, paused_at_frame))
+    }
+
+    /// Total number of `render_to_external` clean-frame captures executed across this session.
+    pub fn clean_capture_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clean_capture_count
+    }
+
+    /// Returns a cloned copy of the currently captured clean frame for the active pause, if available.
     pub fn clean_frame(&self) -> Option<RgbaImage> {
         self.inner
             .lock()
@@ -593,6 +635,7 @@ impl DebugPinsEventInterceptor {
         } else {
             s.drag_start_phys = None;
             s.clean_frame = None;
+            s.captured_pause_key = None;
         }
     }
 }
@@ -870,11 +913,26 @@ impl Plugin for DebugPinsPlugin {
                         .unwrap_or_else(|e| e.into_inner());
                     s.note_focused = false;
                     s.clean_frame = None;
+                    s.captured_pause_key = None;
                 }
             }
 
-            if !DebugPause::is_active(res) {
+            let Some((pause_epoch, paused_at_frame, capture_pending)) =
+                res.get::<DebugPause>().and_then(|dp| {
+                    dp.is_paused().then_some((
+                        dp.pause_epoch(),
+                        dp.paused_at_frame(),
+                        dp.is_capture_pending(),
+                    ))
+                })
+            else {
                 return;
+            };
+            if capture_pending
+                && post_update_ctrl.has_clean_frame_for_pause(pause_epoch, paused_at_frame)
+                && let Some(dp) = res.get_mut::<DebugPause>()
+            {
+                dp.clear_capture_pending();
             }
 
             let needs_refresh = {
@@ -946,13 +1004,15 @@ impl Plugin for DebugPinsPlugin {
         {
             let render_ctrl = controller;
             app.add_render_system(move |render_world, res, render_res| {
-                let needs_capture = res.get::<DebugPause>().is_some_and(|dp| {
-                    dp.is_paused()
-                        && (dp.is_capture_pending() || render_ctrl.clean_frame().is_none())
-                });
-                if !needs_capture {
+                let Some((pause_epoch, paused_at_frame)) = res.get::<DebugPause>().and_then(|dp| {
+                    (dp.is_paused()
+                        && dp.is_capture_pending()
+                        && !render_ctrl
+                            .has_clean_frame_for_pause(dp.pause_epoch(), dp.paused_at_frame()))
+                    .then_some((dp.pause_epoch(), dp.paused_at_frame()))
+                }) else {
                     return;
-                }
+                };
                 let Some(renderer) = render_res.get_mut::<Renderer>() else {
                     return;
                 };
@@ -984,12 +1044,13 @@ impl Plugin for DebugPinsPlugin {
                     size,
                     format,
                 };
-                // `render_to_external` omits `RenderPhase::DebugOverlay` (`ADR-0011` R3 Fix 3)!
+                // `render_to_external` omits `RenderPhase::DebugOverlay` (`ADR-0011` R3 Fix 3)
+                // and runs strictly once per pause entry (`ADR-0011` S1 Must-Fix 1)!
                 renderer.render_to_external(render_world, res, &ext);
                 if let Ok(rgba) = engine_render::read_texture_rgba8(renderer.gpu(), &texture)
                     && let Ok(img) = RgbaImage::from_raw(size.x, size.y, rgba)
                 {
-                    render_ctrl.set_clean_frame(img);
+                    render_ctrl.record_clean_frame_for_pause(pause_epoch, paused_at_frame, img);
                 }
             });
         }

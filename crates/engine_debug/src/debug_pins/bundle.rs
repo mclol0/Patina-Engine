@@ -549,14 +549,14 @@ pub fn write_local_pin_bundle(args: WritePinBundleArgs<'_>) -> Result<SavedPinRe
             },
         ];
 
-        // Snapshot session-level allow-listed files into the manifest if present in `session_dir`.
+        // Reference session-level allow-listed files by exact byte length and SHA-256 up to this
+        // pause point WITHOUT copying them into `comments/<DBG-ID>/` (`ADR-0011` S1 Must-Fix 4).
+        // `Export Bundle (.zip)` slices `0..bytes` from `session_dir` and verifies `sha256` on export.
         for session_file in ["session_journal.jsonl", "starting_save_redacted.json"] {
             let src = args.session_dir.join(session_file);
             if src.is_file() {
                 let bytes = std::fs::read(&src)
                     .map_err(|e| format!("failed reading {session_file}: {e}"))?;
-                std::fs::write(tmp_dir.join(session_file), &bytes)
-                    .map_err(|e| format!("failed copying {session_file} into bundle: {e}"))?;
                 artifacts.push(BundleArtifactV1 {
                     filename: session_file.to_owned(),
                     bytes: bytes.len() as u64,
