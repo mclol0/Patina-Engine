@@ -1224,6 +1224,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_mesh"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "engine_assets",
+ "engine_core",
+ "glam",
+ "libm",
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engine_net"
 version = "0.1.0"
 dependencies = [

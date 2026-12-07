@@ -1,0 +1,21 @@
+[package]
+name = "engine_mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GPU-free 3D mesh assets, MikkTSpace procedural primitives, materials, projections, frustum culling, and binary glTF 2.0 (.glb) loading."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+engine_assets.workspace = true
+engine_core.workspace = true
+glam.workspace = true
+libm.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

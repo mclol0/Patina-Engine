@@ -51,7 +51,10 @@
 //! Trigonometry is evaluated in `f64` and returned as `f32`. It is not guaranteed to be
 //! bit-identical across platforms, so keep it out of lockstep simulation state.
 
-use glam::{DVec3, Vec2, Vec3};
+use std::num::NonZeroU32;
+
+use glam::{DVec3, Mat3, Quat, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 /// Plane position (2D world plane, world px, +Y down; not surface pixels) where the
 /// lighting-space point `p` is drawn: `(X, Y − H)`.
@@ -159,6 +162,163 @@ pub fn shadow_ground_point(p: Vec3, offset_per_height: Vec2) -> Vec2 {
         p.x + p.z * offset_per_height.x,
         p.y + p.z * offset_per_height.y,
     )
+}
+
+// ---------------- Phase 2 3D Handedness Reflection Bridge (ADR-0010 §2) ----------------
+
+/// Symmetric axis-swap reflection matrix `P` between left-handed 2D lighting space `(X, Y, H)` and
+/// glTF 2.0 right-handed 3D Y-up space `(x_east, y_up, z_south)`:
+///
+/// ```text
+///     [ 1  0  0 ]
+/// P = [ 0  0  1 ],   det(P) = -1,   P^-1 = P^T = P
+///     [ 0  1  0 ]
+/// ```
+///
+/// **Important (`ADR-0010` §2.2):** Because `det(P) = -1`, `P` is an **axis reflection**, not a
+/// proper rotation. Never evaluate cross products, surface normals, or MikkTSpace tangent frames
+/// in `(X, Y, H)`; construct and transform all 3D geometry natively in right-handed Y-up space.
+pub const XYH_YUP_REFLECTION_MATRIX: Mat3 = Mat3::from_cols(Vec3::X, Vec3::Z, Vec3::Y);
+
+/// Reflects a left-handed 2D lighting-space `(X, Y, H)` vector (`+X` east, `+Y` south/screen-down,
+/// `+H` up) into glTF 2.0 right-handed 3D Y-up coordinates (`+x` east, `+y` up/height,
+/// `+z` south/toward-viewer, `−z` north/forward): `(X, H, Y)`.
+///
+/// Applies [`XYH_YUP_REFLECTION_MATRIX`] (`det = -1`, self-inverse). Do **not** take cross
+/// products or build TBN tangent frames in `(X, Y, H)` before reflecting.
+#[inline]
+pub const fn xyh_to_yup(xyh: Vec3) -> Vec3 {
+    Vec3::new(xyh.x, xyh.z, xyh.y)
+}
+
+/// Reflects a right-handed 3D Y-up vector `(x_east, y_up, z_south)` into left-handed 2D lighting
+/// space `(X, Y, H)`: `(x, z, y)`. Bit-exact self-inverse of [`xyh_to_yup`] (`det = -1`).
+#[inline]
+pub const fn yup_to_xyh(yup: Vec3) -> Vec3 {
+    Vec3::new(yup.x, yup.z, yup.y)
+}
+
+/// Conjugates a rotation quaternion `q` from left-handed `(X, Y, H)` into right-handed 3D Y-up
+/// across the reflection `P` ([`XYH_YUP_REFLECTION_MATRIX`]): `R_yup = P * R_xyh * P`.
+///
+/// Because `det(P) = -1`, the rotation-axis pseudovector both permutes `(y <-> z)` and negates
+/// sign: `Quat::from_xyzw(-q.x, -q.z, -q.y, q.w)`, satisfying
+/// `xyh_to_yup(q * v) == quat_xyh_to_yup(q) * xyh_to_yup(v)`.
+#[inline]
+pub fn quat_xyh_to_yup(q: Quat) -> Quat {
+    Quat::from_xyzw(-q.x, -q.z, -q.y, q.w)
+}
+
+/// Conjugates a rotation quaternion `q` from right-handed 3D Y-up into left-handed `(X, Y, H)`
+/// across `P` (`R_xyh = P * R_yup * P`). Bit-exact self-inverse of [`quat_xyh_to_yup`].
+#[inline]
+pub fn quat_yup_to_xyh(q: Quat) -> Quat {
+    Quat::from_xyzw(-q.x, -q.z, -q.y, q.w)
+}
+
+/// Power-of-two scale bridge between 3D Y-up metres (`1.0 == 1.0 m`) and 2D `(X, Y, H)` world
+/// pixels (`ADR-0010` §2.2).
+///
+/// Restricting the scale factor to powers of two makes metre <-> pixel conversion an exact
+/// IEEE-754 binary exponent shift with zero mantissa rounding drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct PixelsPerMeter(NonZeroU32);
+
+impl PixelsPerMeter {
+    /// Default scale (`32` world pixels per metre).
+    pub const DEFAULT: Self = match NonZeroU32::new(32) {
+        Some(v) => Self(v),
+        None => unreachable!(),
+    };
+
+    /// Constructs a [`PixelsPerMeter`] strictly when `px > 0 && px.is_power_of_two()`.
+    #[inline]
+    pub const fn new(px: u32) -> Option<Self> {
+        if px.is_power_of_two()
+            && let Some(nz) = NonZeroU32::new(px)
+        {
+            return Some(Self(nz));
+        }
+        None
+    }
+
+    /// Underlying power-of-two pixel count per metre.
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Scale factor `pixels / metre` as `f32` (exact power of two).
+    #[inline]
+    pub const fn as_f32(self) -> f32 {
+        self.0.get() as f32
+    }
+
+    /// Inverse scale factor `metres / pixel` as `f32` (exact reciprocal power of two).
+    #[inline]
+    pub const fn meters_per_pixel(self) -> f32 {
+        1.0 / (self.0.get() as f32)
+    }
+
+    /// Converts `(X, Y, H)` world pixels into right-handed 3D Y-up metres.
+    #[inline]
+    pub fn xyh_to_yup_meters(self, xyh_px: Vec3) -> Vec3 {
+        xyh_to_yup(xyh_px) * self.meters_per_pixel()
+    }
+
+    /// Converts right-handed 3D Y-up metres into `(X, Y, H)` world pixels.
+    #[inline]
+    pub fn yup_meters_to_xyh(self, yup_meters: Vec3) -> Vec3 {
+        yup_to_xyh(yup_meters * self.as_f32())
+    }
+}
+
+impl Default for PixelsPerMeter {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl From<PixelsPerMeter> for u32 {
+    #[inline]
+    fn from(ppm: PixelsPerMeter) -> Self {
+        ppm.get()
+    }
+}
+
+impl TryFrom<u32> for PixelsPerMeter {
+    type Error = &'static str;
+
+    fn try_from(px: u32) -> Result<Self, Self::Error> {
+        Self::new(px).ok_or("PixelsPerMeter must be a non-zero power of two")
+    }
+}
+
+/// Converts a lighting-space `(X, Y, H)` position in world pixels into 3D Y-up metres using the
+/// power-of-two [`PixelsPerMeter`] scale resource.
+#[inline]
+pub fn xyh_to_yup_meters(xyh_px: Vec3, pixels_per_meter: PixelsPerMeter) -> Vec3 {
+    pixels_per_meter.xyh_to_yup_meters(xyh_px)
+}
+
+/// Converts a 3D Y-up position in metres back into lighting-space `(X, Y, H)` world pixels using
+/// the power-of-two [`PixelsPerMeter`] scale resource.
+#[inline]
+pub fn yup_meters_to_xyh(yup_meters: Vec3, pixels_per_meter: PixelsPerMeter) -> Vec3 {
+    pixels_per_meter.yup_meters_to_xyh(yup_meters)
+}
+
+/// Unit vector **toward** a light at compass `azimuth_deg` (clockwise from north `−Z`: `0°` =
+/// north `−Z`, `90°` = east `+X`, `180°` = south `+Z`, `270°` = west `−X`) and `elevation_deg`
+/// above the horizon (`90°` = zenith `+Y`), expressed in the right-handed 3D Y-up frame:
+/// `(sin a·cos e, sin e, −cos a·cos e)`.
+///
+/// Bit-exact with `xyh_to_yup(light_direction(azimuth_deg, elevation_deg))`.
+#[inline]
+pub fn light_direction_yup(azimuth_deg: f32, elevation_deg: f32) -> Vec3 {
+    xyh_to_yup(light_direction(azimuth_deg, elevation_deg))
 }
 
 #[cfg(test)]
@@ -448,6 +608,134 @@ mod tests {
                 shadow_ground_point(Vec3::new(4.0, 9.0, 0.0), d),
                 Vec2::new(4.0, 9.0)
             );
+        }
+    }
+
+    #[test]
+    fn xyh_yup_reflection_has_det_minus_one_and_round_trips_bit_exact() {
+        let p = XYH_YUP_REFLECTION_MATRIX;
+        assert_eq!(p.determinant(), -1.0);
+        assert_eq!(p * p, Mat3::IDENTITY);
+        assert_eq!(p.transpose(), p);
+
+        let col_x = xyh_to_yup(Vec3::X);
+        let col_y = xyh_to_yup(Vec3::Y);
+        let col_h = xyh_to_yup(Vec3::Z);
+        assert_eq!(Mat3::from_cols(col_x, col_y, col_h), p);
+        assert_eq!(Mat3::from_cols(col_x, col_y, col_h).determinant(), -1.0);
+
+        for sample in [
+            Vec3::ZERO,
+            Vec3::new(12.5, -34.25, 64.0),
+            Vec3::new(-4096.0, 2048.75, -16.5),
+        ] {
+            let yup = xyh_to_yup(sample);
+            assert_eq!(yup, p * sample);
+            assert_eq!(yup, Vec3::new(sample.x, sample.z, sample.y));
+            assert_eq!(
+                yup_to_xyh(yup).to_array().map(f32::to_bits),
+                sample.to_array().map(f32::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn quat_xyh_to_yup_conjugates_rotations_across_reflection_p() {
+        let p = XYH_YUP_REFLECTION_MATRIX;
+        let test_axes = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(1.0, 2.0, -3.0).normalize(),
+            Vec3::new(-0.4, 0.7, 0.5).normalize(),
+        ];
+        let test_angles = [-2.3f32, -0.75, 0.0, 0.42, 1.57, 2.85];
+        let sample_vec = Vec3::new(3.5, -7.25, 11.0);
+
+        for axis in test_axes {
+            for angle in test_angles {
+                let q_xyh = Quat::from_axis_angle(axis, angle);
+                let q_yup = quat_xyh_to_yup(q_xyh);
+                assert!((q_yup.length() - 1.0).abs() < 1e-6);
+
+                let lhs = Mat3::from_quat(q_yup);
+                let rhs = p * Mat3::from_quat(q_xyh) * p;
+                let diff = (lhs.x_axis - rhs.x_axis)
+                    .abs()
+                    .max((lhs.y_axis - rhs.y_axis).abs())
+                    .max((lhs.z_axis - rhs.z_axis).abs())
+                    .max_element();
+                assert!(diff < 1e-5, "axis={axis:?} angle={angle} diff={diff}");
+
+                // Equivariance: xyh_to_yup(q_xyh * v) == q_yup * xyh_to_yup(v).
+                let rotated_then_reflected = xyh_to_yup(q_xyh * sample_vec);
+                let reflected_then_rotated = q_yup * xyh_to_yup(sample_vec);
+                assert!(
+                    (rotated_then_reflected - reflected_then_rotated).length() < 1e-4,
+                    "{rotated_then_reflected:?} vs {reflected_then_rotated:?}"
+                );
+
+                // Bit-exact self-inverse.
+                assert_eq!(
+                    quat_yup_to_xyh(q_yup).to_array().map(f32::to_bits),
+                    q_xyh.to_array().map(f32::to_bits)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pixels_per_meter_enforces_power_of_two_and_round_trips_bit_exact() {
+        assert_eq!(PixelsPerMeter::default().get(), 32);
+        for invalid in [0u32, 3, 5, 6, 12, 24, 30, 48, 100] {
+            assert_eq!(PixelsPerMeter::new(invalid), None, "invalid={invalid}");
+            assert!(
+                serde_json::from_str::<PixelsPerMeter>(&invalid.to_string()).is_err(),
+                "serde should reject {invalid}"
+            );
+        }
+        for shift in 0..=10u32 {
+            let px = 1u32 << shift;
+            let ppm = PixelsPerMeter::new(px).expect("power of two");
+            assert_eq!(ppm.get(), px);
+            let json = serde_json::to_string(&ppm).unwrap();
+            assert_eq!(json, px.to_string());
+            let parsed: PixelsPerMeter = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, ppm);
+
+            let xyh = Vec3::new(32.25, -64.5, 48.125);
+            let m = xyh_to_yup_meters(xyh, ppm);
+            let back = yup_meters_to_xyh(m, ppm);
+            assert_eq!(
+                back.to_array().map(f32::to_bits),
+                xyh.to_array().map(f32::to_bits),
+                "power-of-two scaling must be bit-exact for normal floats (ppm={px})"
+            );
+        }
+    }
+
+    #[test]
+    fn light_direction_yup_matches_adr0008_compass_and_elevation() {
+        let tol = 1e-6;
+        assert!((light_direction_yup(0.0, 0.0) - Vec3::NEG_Z).length() < tol);
+        assert!((light_direction_yup(90.0, 0.0) - Vec3::X).length() < tol);
+        assert!((light_direction_yup(180.0, 0.0) - Vec3::Z).length() < tol);
+        assert!((light_direction_yup(270.0, 0.0) - Vec3::NEG_X).length() < tol);
+        assert!((light_direction_yup(123.0, 90.0) - Vec3::Y).length() < tol);
+        assert!((light_direction_yup(123.0, -90.0) - Vec3::NEG_Y).length() < tol);
+
+        for az in [0.0f32, 37.5, 90.0, 142.0, 225.0, 315.0] {
+            for el in [-45.0f32, 0.0, 15.0, 60.0, 82.5] {
+                let l_yup = light_direction_yup(az, el);
+                assert!((l_yup.length() - 1.0).abs() < tol);
+                let l_xyh = yup_to_xyh(l_yup);
+                assert_eq!(
+                    l_xyh.to_array().map(f32::to_bits),
+                    light_direction(az, el).to_array().map(f32::to_bits)
+                );
+                assert!(angle_diff_deg(light_azimuth_deg(l_xyh), az) < 1e-3);
+                assert!(close(light_elevation_deg(l_xyh), el, 1e-3));
+            }
         }
     }
 }
