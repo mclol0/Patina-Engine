@@ -30,6 +30,29 @@ const COMP_U32: u64 = 5125;
 const COMP_F32: u64 = 5126;
 const MODE_TRIANGLES: u64 = 4;
 
+/// Maximum `.glb` JSON chunk size (`16 MiB`).
+pub const MAX_GLTF_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative buffer payload across a `.glb` (`128 MiB`).
+pub const MAX_GLTF_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum scene-graph node count (`4,096`).
+pub const MAX_GLTF_NODES: usize = 4_096;
+/// Maximum scene-graph parent-to-leaf nesting depth (`256`, evaluated iteratively on the heap).
+pub const MAX_GLTF_HIERARCHY_DEPTH: usize = 256;
+/// Maximum mesh definitions per `.glb` (`1,024`).
+pub const MAX_GLTF_MESHES: usize = 1_024;
+/// Maximum primitives per mesh (`256`).
+pub const MAX_GLTF_PRIMITIVES_PER_MESH: usize = 256;
+/// Maximum vertices in a single glTF primitive (`1,000,000`).
+pub const MAX_GLTF_VERTICES_PER_PRIMITIVE: usize = 1_000_000;
+/// Maximum triangle indices in a single glTF primitive (`3,000,000`).
+pub const MAX_GLTF_INDICES_PER_PRIMITIVE: usize = 3_000_000;
+/// Maximum PNG width or height in texels (`4,096`), checked via `IHDR` before decoding.
+pub const MAX_GLTF_IMAGE_DIMENSION: u32 = 4_096;
+/// Maximum decoded RGBA8 byte footprint for a single image (`64 MiB`).
+pub const MAX_GLTF_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cumulative decoded RGBA8 byte footprint across all images in one `.glb` (`128 MiB`).
+pub const MAX_GLTF_TOTAL_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
 /// Typed errors raised while decoding a `.glb` asset (`ADR-0010` §3.2).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GltfError {
@@ -66,6 +89,9 @@ pub enum GltfError {
     /// Node hierarchy contains a cycle or multiple parents.
     #[error("glTF node hierarchy contains a cycle involving node {0}")]
     NodeCycle(usize),
+    /// Asset exceeds a safety / memory / hierarchy-depth cap (`MAX_GLTF_*`).
+    #[error("glTF resource limit exceeded: {0}")]
+    LimitExceeded(String),
 }
 
 /// Backwards-compatible alias for [`GltfError`].
@@ -260,6 +286,12 @@ pub fn decode_glb_bytes(bytes: &[u8]) -> Result<DecodedGltfDocument, GltfError> 
 
     let json_bytes = json_chunk
         .ok_or_else(|| GltfError::InvalidGlbHeader("missing required JSON chunk".into()))?;
+    if json_bytes.len() > MAX_GLTF_JSON_BYTES {
+        return Err(GltfError::LimitExceeded(format!(
+            "JSON chunk size {} exceeds maximum {MAX_GLTF_JSON_BYTES}",
+            json_bytes.len()
+        )));
+    }
     let root: Value =
         serde_json::from_slice(json_bytes).map_err(|e| GltfError::JsonSyntax(e.to_string()))?;
     parse_gltf_document(&root, bin_chunk)
@@ -306,12 +338,19 @@ fn parse_gltf_document(
 
     // 1. Buffers (GLB BIN chunk or embedded RFC 4648 data: URI; external URIs rejected explicitly).
     let mut buffers: Vec<Vec<u8>> = Vec::new();
+    let mut total_buffer_bytes: usize = 0;
     if let Some(arr) = root.get("buffers").and_then(Value::as_array) {
         for (bi, b) in arr.iter().enumerate() {
-            let declared_len =
-                b.get("byteLength").and_then(Value::as_u64).ok_or_else(|| {
-                    GltfError::InvalidReference(format!("buffers[{bi}].byteLength"))
-                })? as usize;
+            let declared_len_u64 = b
+                .get("byteLength")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| GltfError::InvalidReference(format!("buffers[{bi}].byteLength")))?;
+            if declared_len_u64 > MAX_GLTF_BUFFER_BYTES as u64 {
+                return Err(GltfError::LimitExceeded(format!(
+                    "buffers[{bi}].byteLength {declared_len_u64} exceeds maximum {MAX_GLTF_BUFFER_BYTES}"
+                )));
+            }
+            let declared_len = declared_len_u64 as usize;
             let data = if let Some(uri) = b.get("uri").and_then(Value::as_str) {
                 let (_mime, raw) = decode_data_uri_or_reject_external(uri)?;
                 raw
@@ -332,6 +371,12 @@ fn parse_gltf_document(
                 return Err(GltfError::InvalidReference(format!(
                     "buffers[{bi}] has {} bytes < byteLength {declared_len}",
                     data.len()
+                )));
+            }
+            total_buffer_bytes = total_buffer_bytes.saturating_add(data.len());
+            if total_buffer_bytes > MAX_GLTF_BUFFER_BYTES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "cumulative buffer bytes {total_buffer_bytes} exceed maximum {MAX_GLTF_BUFFER_BYTES}"
                 )));
             }
             buffers.push(data);
@@ -414,6 +459,7 @@ fn parse_gltf_document(
 
     // 4. Images (PNG only; explicit GltfError::UnsupportedImageMime & ExternalUriUnsupported).
     let mut images: Vec<ImageAsset> = Vec::new();
+    let mut total_decoded_image_bytes: usize = 0;
     if let Some(arr) = root.get("images").and_then(Value::as_array) {
         for (ii, img) in arr.iter().enumerate() {
             let declared_mime = img.get("mimeType").and_then(Value::as_str);
@@ -455,8 +501,21 @@ fn parse_gltf_document(
                 return Err(GltfError::UnsupportedImageMime("image/ktx2".into()));
             }
 
+            let rgba_estimate = validate_png_ihdr_limits(ii, &png_bytes)?;
+            let next_total = total_decoded_image_bytes
+                .checked_add(rgba_estimate)
+                .ok_or_else(|| {
+                    GltfError::LimitExceeded("cumulative PNG image size overflow".into())
+                })?;
+            if next_total > MAX_GLTF_TOTAL_IMAGE_BYTES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "images[{ii}] brings cumulative decoded RGBA size to {next_total} bytes (max {MAX_GLTF_TOTAL_IMAGE_BYTES})"
+                )));
+            }
+
             let decoded = ImageAsset::from_png_bytes(&png_bytes)
                 .map_err(|e| GltfError::ImageDecode(format!("images[{ii}]: {e}")))?;
+            total_decoded_image_bytes = next_total;
             images.push(decoded);
         }
     }
@@ -601,6 +660,12 @@ fn parse_gltf_document(
     let mut fallback_mat_idx: Option<usize> = None;
 
     if let Some(arr) = root.get("meshes").and_then(Value::as_array) {
+        if arr.len() > MAX_GLTF_MESHES {
+            return Err(GltfError::LimitExceeded(format!(
+                "meshes.len() {} exceeds maximum {MAX_GLTF_MESHES}",
+                arr.len()
+            )));
+        }
         for (mi, mesh_val) in arr.iter().enumerate() {
             let label = mesh_val
                 .get("name")
@@ -615,6 +680,12 @@ fn parse_gltf_document(
             if prims.is_empty() {
                 return Err(GltfError::InvalidReference(format!(
                     "meshes[{mi}].primitives is empty"
+                )));
+            }
+            if prims.len() > MAX_GLTF_PRIMITIVES_PER_MESH {
+                return Err(GltfError::LimitExceeded(format!(
+                    "meshes[{mi}].primitives.len() {} exceeds maximum {MAX_GLTF_PRIMITIVES_PER_MESH}",
+                    prims.len()
                 )));
             }
 
@@ -645,6 +716,14 @@ fn parse_gltf_document(
                         ))
                     })? as usize;
 
+                if let Some(acc) = accessors.get(pos_acc)
+                    && acc.count > MAX_GLTF_VERTICES_PER_PRIMITIVE
+                {
+                    return Err(GltfError::LimitExceeded(format!(
+                        "meshes[{mi}].primitives[{pi}] vertex count {} exceeds maximum {MAX_GLTF_VERTICES_PER_PRIMITIVE}",
+                        acc.count
+                    )));
+                }
                 let positions = read_vec3_f32(pos_acc, &accessors, &views, &buffers)?;
                 let vert_count = positions.len();
                 if vert_count < 3 {
@@ -785,9 +864,15 @@ fn parse_gltf_document(
         }
     }
 
-    // 8. Nodes & cycle-checked hierarchy propagation + `mirrored_winding` detection.
+    // 8. Nodes & iterative cycle- and depth-checked hierarchy propagation + `mirrored_winding`.
     let mut nodes: Vec<GltfNode> = Vec::new();
     if let Some(arr) = root.get("nodes").and_then(Value::as_array) {
+        if arr.len() > MAX_GLTF_NODES {
+            return Err(GltfError::LimitExceeded(format!(
+                "nodes.len() {} exceeds maximum {MAX_GLTF_NODES}",
+                arr.len()
+            )));
+        }
         for (ni, n) in arr.iter().enumerate() {
             let name = n.get("name").and_then(Value::as_str).map(str::to_owned);
             let mesh_index = n.get("mesh").and_then(Value::as_u64).map(|m| m as usize);
@@ -839,11 +924,11 @@ fn parse_gltf_document(
         }
     }
 
-    // Propagate world matrices with 3-colour DFS cycle detection.
+    // Propagate world matrices iteratively on an explicit heap stack (zero call-stack recursion!).
     let mut state = vec![0u8; node_count]; // 0=unvisited, 1=visiting, 2=done
     for start in 0..node_count {
         if nodes[start].parent.is_none() {
-            propagate_node_dfs(start, Mat4::IDENTITY, &mut nodes, &mut state)?;
+            propagate_nodes_iterative(start, &mut nodes, &mut state)?;
         }
     }
     if let Some(unreached) = state.iter().position(|&s| s != 2) {
@@ -881,27 +966,105 @@ fn parse_gltf_document(
     })
 }
 
-fn propagate_node_dfs(
-    idx: usize,
-    parent_world: Mat4,
+/// Inspects the 8-byte PNG signature and 13-byte `IHDR` header before invoking `png::Decoder`,
+/// rejecting oversized images (`> 4096×4096` or `> 64 MiB` RGBA) before any pixel buffer allocates.
+fn validate_png_ihdr_limits(image_index: usize, png_bytes: &[u8]) -> Result<usize, GltfError> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png_bytes.len() < 33 || png_bytes[0..8] != PNG_SIG {
+        return Err(GltfError::ImageDecode(format!(
+            "images[{image_index}]: invalid or truncated PNG signature"
+        )));
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
+    if &png_bytes[12..16] != b"IHDR" || ihdr_len != 13 {
+        return Err(GltfError::ImageDecode(format!(
+            "images[{image_index}]: missing or invalid 13-byte PNG IHDR chunk"
+        )));
+    }
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err(GltfError::ImageDecode(format!(
+            "images[{image_index}]: zero-dimension PNG ({width}x{height})"
+        )));
+    }
+    if width > MAX_GLTF_IMAGE_DIMENSION || height > MAX_GLTF_IMAGE_DIMENSION {
+        return Err(GltfError::LimitExceeded(format!(
+            "images[{image_index}] PNG dimensions {width}x{height} exceed maximum {MAX_GLTF_IMAGE_DIMENSION}x{MAX_GLTF_IMAGE_DIMENSION}"
+        )));
+    }
+    let rgba_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if rgba_bytes > MAX_GLTF_IMAGE_RGBA_BYTES as u64 {
+        return Err(GltfError::LimitExceeded(format!(
+            "images[{image_index}] decoded RGBA size {rgba_bytes} exceeds maximum {MAX_GLTF_IMAGE_RGBA_BYTES}"
+        )));
+    }
+    Ok(rgba_bytes as usize)
+}
+
+enum NodeVisitOp {
+    Enter {
+        idx: usize,
+        parent_world: Mat4,
+        depth: usize,
+    },
+    Exit {
+        idx: usize,
+    },
+}
+
+/// Iterative heap-allocated 3-colour DFS world-matrix propagation with hard `MAX_GLTF_HIERARCHY_DEPTH`
+/// cap (`O(1)` OS thread call-stack usage regardless of node count or nesting depth).
+fn propagate_nodes_iterative(
+    root_idx: usize,
     nodes: &mut [GltfNode],
     state: &mut [u8],
 ) -> Result<(), GltfError> {
-    if state[idx] == 1 {
-        return Err(GltfError::NodeCycle(idx));
+    let mut stack = Vec::with_capacity(64);
+    stack.push(NodeVisitOp::Enter {
+        idx: root_idx,
+        parent_world: Mat4::IDENTITY,
+        depth: 1,
+    });
+
+    while let Some(op) = stack.pop() {
+        match op {
+            NodeVisitOp::Enter {
+                idx,
+                parent_world,
+                depth,
+            } => {
+                if state[idx] == 1 {
+                    return Err(GltfError::NodeCycle(idx));
+                }
+                if state[idx] == 2 {
+                    continue;
+                }
+                if depth > MAX_GLTF_HIERARCHY_DEPTH {
+                    return Err(GltfError::LimitExceeded(format!(
+                        "node hierarchy depth {depth} at node {idx} exceeds maximum {MAX_GLTF_HIERARCHY_DEPTH}"
+                    )));
+                }
+                state[idx] = 1;
+                let world = parent_world * nodes[idx].local_matrix;
+                nodes[idx].world_matrix = world;
+                nodes[idx].mirrored_winding = is_mirrored_winding(world);
+                stack.push(NodeVisitOp::Exit { idx });
+                for &child in nodes[idx].children.iter().rev() {
+                    stack.push(NodeVisitOp::Enter {
+                        idx: child,
+                        parent_world: world,
+                        depth: depth + 1,
+                    });
+                }
+            }
+            NodeVisitOp::Exit { idx } => {
+                state[idx] = 2;
+            }
+        }
     }
-    if state[idx] == 2 {
-        return Ok(());
-    }
-    state[idx] = 1;
-    let world = parent_world * nodes[idx].local_matrix;
-    nodes[idx].world_matrix = world;
-    nodes[idx].mirrored_winding = is_mirrored_winding(world);
-    let children = nodes[idx].children.clone();
-    for child in children {
-        propagate_node_dfs(child, world, nodes, state)?;
-    }
-    state[idx] = 2;
     Ok(())
 }
 
@@ -981,6 +1144,12 @@ fn accessor_slice<'a>(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
+    if acc.count > MAX_GLTF_INDICES_PER_PRIMITIVE {
+        return Err(GltfError::LimitExceeded(format!(
+            "accessor {acc_idx} count {} exceeds maximum {MAX_GLTF_INDICES_PER_PRIMITIVE}",
+            acc.count
+        )));
+    }
     let bv_idx = acc.buffer_view.ok_or_else(|| {
         GltfError::UnsupportedAccessorFormat(format!("sparse/zero accessor {acc_idx} unsupported"))
     })?;
@@ -1711,6 +1880,125 @@ mod tests {
             assert!((Vec3::from_array(v.normal) - Vec3::Z).length() < 1e-5);
             assert!((Vec3::from_slice(&v.tangent[0..3]) - Vec3::X).length() < 1e-5);
             assert_eq!(v.tangent[3], 1.0);
+        }
+    }
+
+    #[test]
+    fn glb_rejects_oversized_png_ihdr_bomb_before_allocating() {
+        // Craft a minimal 37-byte PNG header claiming 20_000 x 20_000 RGBA (1.6 GB decoded!).
+        let mut fake_png = Vec::with_capacity(40);
+        fake_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&20_000u32.to_be_bytes());
+        fake_png.extend_from_slice(&20_000u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        fake_png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC
+
+        let bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": fake_png.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": fake_png.len() }],
+            "images": [{ "bufferView": 0, "mimeType": "image/png" }]
+        });
+        let glb = pack_custom_json_glb(&bomb_json, &fake_png);
+        assert!(
+            glb.len() < 360,
+            "test payload must stay tiny (~300 B), got {}",
+            glb.len()
+        );
+        let err =
+            decode_glb_bytes(&glb).expect_err("20000x20000 PNG IHDR must be rejected pre-decode");
+        assert!(
+            matches!(err, GltfError::LimitExceeded(_)),
+            "expected LimitExceeded on oversized PNG IHDR, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn glb_iterative_node_traversal_survives_1mib_stack_and_enforces_node_and_depth_caps() {
+        let build_chain_glb = |len: usize| -> Vec<u8> {
+            let mut nodes = Vec::with_capacity(len);
+            for i in 0..len {
+                if i + 1 < len {
+                    nodes.push(serde_json::json!({
+                        "translation": [1.0, 0.0, 0.0],
+                        "children": [i + 1]
+                    }));
+                } else {
+                    nodes.push(serde_json::json!({
+                        "translation": [1.0, 0.0, 0.0]
+                    }));
+                }
+            }
+            let j = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "nodes": nodes,
+                "scenes": [{ "nodes": [0] }],
+                "scene": 0
+            });
+            pack_custom_json_glb(&j, &[])
+        };
+
+        let check_all = move || {
+            // 1. Exact max depth (256 nodes deep) succeeds and accumulates world translation = 256 m.
+            let ok_glb = build_chain_glb(MAX_GLTF_HIERARCHY_DEPTH);
+            let doc = decode_glb_bytes(&ok_glb).expect("256-deep chain must succeed");
+            let leaf_x = doc.nodes[MAX_GLTF_HIERARCHY_DEPTH - 1]
+                .world_matrix
+                .w_axis
+                .x;
+            assert!((leaf_x - (MAX_GLTF_HIERARCHY_DEPTH as f32)).abs() < 1e-3);
+
+            // 2. Depth 257 -> typed LimitExceeded (no recursion!).
+            let deep_glb = build_chain_glb(MAX_GLTF_HIERARCHY_DEPTH + 1);
+            let deep_err =
+                decode_glb_bytes(&deep_glb).expect_err("257-deep chain must hit depth cap");
+            assert!(
+                matches!(deep_err, GltfError::LimitExceeded(_)),
+                "got {deep_err:?}"
+            );
+
+            // 3. 5,000-node chain -> typed LimitExceeded (zero stack overflow!).
+            let huge_glb = build_chain_glb(5_000);
+            let huge_err =
+                decode_glb_bytes(&huge_glb).expect_err("5,000-node chain must hit node cap");
+            assert!(
+                matches!(huge_err, GltfError::LimitExceeded(_)),
+                "got {huge_err:?}"
+            );
+
+            // 4. 2-node cycle (0 -> 1 -> 0) -> typed NodeCycle.
+            let cycle_json = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "nodes": [
+                    { "children": [1] },
+                    { "children": [0] }
+                ],
+                "scenes": [{ "nodes": [0] }],
+                "scene": 0
+            });
+            let cycle_err = decode_glb_bytes(&pack_custom_json_glb(&cycle_json, &[]))
+                .expect_err("2-node cycle must be rejected");
+            assert!(
+                matches!(cycle_err, GltfError::NodeCycle(_)),
+                "got {cycle_err:?}"
+            );
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::Builder::new()
+                .name("gltf-1mib-stack-proof".into())
+                .stack_size(1024 * 1024)
+                .spawn(check_all)
+                .expect("spawn 1 MiB stack thread")
+                .join()
+                .expect("1 MiB stack thread panicked or overflowed");
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            check_all();
         }
     }
 }

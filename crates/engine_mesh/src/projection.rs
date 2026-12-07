@@ -776,4 +776,90 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn oblique_view_proj_xyh_matches_scene_view_reference_equations_bit_exact() {
+        // Exact mirror of `engine_render::math::SceneView::{new, view_proj, view_proj_oblique, oblique_depth}`
+        // (`crates/engine_render/src/math.rs:330-409`) verified across negative/fractional cameras,
+        // integer zooms, and odd/even logical viewport dimensions.
+        let scene_view_ref =
+            |camera_pos: Vec2, zoom: u32, logical_size: UVec2| -> (Mat4, glam::IVec2, UVec2) {
+                let z = zoom.max(1);
+                let target_size = logical_size.max(UVec2::ONE) + UVec2::splat(2);
+                let half = (logical_size.max(UVec2::ONE) / 2).as_vec2();
+                let raw = camera_pos * (z as f32) - half;
+                let cam_int =
+                    glam::IVec2::new(libm::floorf(raw.x) as i32, libm::floorf(raw.y) as i32);
+                let origin = cam_int - glam::IVec2::ONE;
+
+                let size = target_size.as_dvec2();
+                let orig_d = origin.as_dvec2();
+                let zf = f64::from(z);
+                let sx = 2.0 * zf / size.x;
+                let sy = -2.0 * zf / size.y;
+                let tx = -2.0 * orig_d.x / size.x - 1.0;
+                let ty = 2.0 * orig_d.y / size.y + 1.0;
+                let sz_2d = -0.5 / 4096.0;
+                let mut m = Mat4::from_cols(
+                    Vec4::new(sx as f32, 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, sy as f32, 0.0, 0.0),
+                    Vec4::new(0.0, 0.0, sz_2d as f32, 0.0),
+                    Vec4::new(tx as f32, ty as f32, 0.5, 1.0),
+                );
+                let top = orig_d.y / zf;
+                let bottom = (orig_d.y + size.y) / zf;
+                let reach = 2.0 * 4096.0;
+                let near = bottom + reach;
+                let span = (bottom - top) + 2.0 * reach;
+                let dz = (-1.0 / span) as f32;
+                m.y_axis.z = dz;
+                m.z_axis = Vec4::new(0.0, -m.y_axis.y, dz, 0.0);
+                m.w_axis.z = (near / span) as f32;
+                (m, origin, target_size)
+            };
+
+        let cameras = [
+            Vec2::ZERO,
+            Vec2::new(-137.35, 84.90),
+            Vec2::new(1024.75, -512.25),
+            Vec2::new(0.4999, -0.5001),
+        ];
+        let viewports = [
+            UVec2::new(320, 180),
+            UVec2::new(640, 360),
+            UVec2::new(569, 321),
+        ];
+        for cam in cameras {
+            for vp in viewports {
+                for zoom in [1u32, 2, 3, 4] {
+                    let got = oblique_view_proj_xyh(cam, zoom, vp);
+                    let (expected, orig, tsize) = scene_view_ref(cam, zoom, vp);
+                    assert_eq!(
+                        got.to_cols_array().map(f32::to_bits),
+                        expected.to_cols_array().map(f32::to_bits),
+                        "bit mismatch for cam={cam:?}, vp={vp:?}, zoom={zoom}"
+                    );
+                    // Also verify depth key `Y + H` matches `SceneView::oblique_depth(Y + H)`!
+                    let zf = f64::from(zoom);
+                    let top = f64::from(orig.y) / zf;
+                    let bottom = (f64::from(orig.y) + f64::from(tsize.y)) / zf;
+                    let near = bottom + 8192.0;
+                    let span = (bottom - top) + 16384.0;
+                    for p_xyh in [
+                        Vec3::new(cam.x, cam.y, 0.0),
+                        Vec3::new(cam.x + 24.0, cam.y - 18.0, 48.0),
+                        Vec3::new(cam.x - 40.0, cam.y + 33.0, -16.0),
+                    ] {
+                        let clip = got * p_xyh.extend(1.0);
+                        let expected_depth = ((near - f64::from(p_xyh.y + p_xyh.z)) / span) as f32;
+                        assert!(
+                            (clip.z - expected_depth).abs() < 1e-6,
+                            "depth mismatch at {p_xyh:?}: {} vs {expected_depth}",
+                            clip.z
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

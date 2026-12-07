@@ -223,22 +223,94 @@ pub fn icosphere(radius: f32, subdivisions: u32) -> MeshAsset {
         tris = next_tris;
     }
 
-    let vertices: Vec<Vertex3d> = positions
-        .iter()
-        .map(|&n| {
-            let u = 0.5 + (libm::atan2(f64::from(-n.z), f64::from(n.x)) / (2.0 * PI_F64)) as f32;
-            let v = (libm::acos(f64::from(n.y.clamp(-1.0, 1.0))) / PI_F64) as f32;
-            let t = Vec3::Y.cross(n).try_normalize().unwrap_or(Vec3::X);
-            Vertex3d::new(
-                (n * r).to_array(),
-                n.to_array(),
-                [u, v],
-                [t.x, t.y, t.z, 1.0],
-            )
-        })
-        .collect();
-    let mut verts = vertices;
-    let indices: Vec<u32> = tris.into_iter().flatten().collect();
+    let make_vert = |n: Vec3, u: f32, v: f32| -> Vertex3d {
+        let t = Vec3::Y.cross(n).try_normalize().unwrap_or(Vec3::X);
+        Vertex3d::new(
+            (n * r).to_array(),
+            n.to_array(),
+            [u, v],
+            [t.x, t.y, t.z, 1.0],
+        )
+    };
+
+    let mut base_uvs: Vec<([f32; 2], bool)> = Vec::with_capacity(positions.len());
+    let mut verts: Vec<Vertex3d> = Vec::with_capacity(positions.len() + 64);
+    for &n in &positions {
+        let is_pole = n.x.abs() < 1e-6 && n.z.abs() < 1e-6;
+        let u = if is_pole {
+            0.5
+        } else {
+            (0.5 + libm::atan2(f64::from(-n.z), f64::from(n.x)) / (2.0 * PI_F64)) as f32
+        };
+        let v = (libm::acos(f64::from(n.y.clamp(-1.0, 1.0))) / PI_F64) as f32;
+        base_uvs.push(([u, v], is_pole));
+        verts.push(make_vert(n, u, v));
+    }
+
+    // Unwrap the u = 0 / 1 longitude seam (`max_u - min_u > 0.5`) by duplicating wrapped vertices
+    // with `u + 1.0`, and give polar apex vertices (`is_pole`) the midpoint `u` of their sector
+    // base edge so no triangle smears backwards across the back seam or swirls at the poles.
+    let mut seam_cache: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+    for [ia, ib, ic] in tris {
+        let orig = [ia, ib, ic];
+        let mut tri_u = [
+            base_uvs[ia as usize].0[0],
+            base_uvs[ib as usize].0[0],
+            base_uvs[ic as usize].0[0],
+        ];
+        let poles = [
+            base_uvs[ia as usize].1,
+            base_uvs[ib as usize].1,
+            base_uvs[ic as usize].1,
+        ];
+
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        for k in 0..3 {
+            if !poles[k] {
+                min_u = min_u.min(tri_u[k]);
+                max_u = max_u.max(tri_u[k]);
+            }
+        }
+        if max_u.is_finite() && (max_u - min_u) > 0.5 {
+            for k in 0..3 {
+                if !poles[k] && (max_u - tri_u[k]) > 0.5 {
+                    tri_u[k] += 1.0;
+                }
+            }
+        }
+        for k in 0..3 {
+            if poles[k] {
+                let o1 = tri_u[(k + 1) % 3];
+                let o2 = tri_u[(k + 2) % 3];
+                tri_u[k] = 0.5 * (o1 + o2);
+            }
+        }
+
+        for k in 0..3 {
+            let base_idx = orig[k];
+            let base_u = base_uvs[base_idx as usize].0[0];
+            let base_v = base_uvs[base_idx as usize].0[1];
+            if poles[k] {
+                // Dedicated per-sector pole vertex prevents conflicting polar tangents.
+                let new_idx = verts.len() as u32;
+                verts.push(make_vert(positions[base_idx as usize], tri_u[k], base_v));
+                indices.push(new_idx);
+            } else if (tri_u[k] - base_u).abs() > 1e-6 {
+                let key = (base_idx, tri_u[k].to_bits());
+                let dup_idx = *seam_cache.entry(key).or_insert_with(|| {
+                    let idx = verts.len() as u32;
+                    verts.push(make_vert(positions[base_idx as usize], tri_u[k], base_v));
+                    idx
+                });
+                indices.push(dup_idx);
+            } else {
+                indices.push(base_idx);
+            }
+        }
+    }
+
     compute_mikktspace_tangents(&mut verts, &indices);
     MeshAsset::from_triangles(verts, indices, Some("primitive:icosphere".into()))
 }
@@ -410,7 +482,9 @@ pub fn torus(
 
     let mut vertices = Vec::with_capacity((cols * rows) as usize);
     for mi in 0..rows {
-        let v = mi as f32 / min as f32;
+        // Flip v to `1.0 - mi / min` so MikkTSpace bottom-left `t = 1.0 - v` increases along
+        // `+b_v = -radial * sin_v + Y * cos_v`, giving `(N × T) · B = +1 > 0` (`T.w == +1.0`)!
+        let v = 1.0 - (mi as f32 / min as f32);
         let (sin_v, cos_v) = circle_sin_cos(mi, min);
         for ma in 0..cols {
             let u = ma as f32 / maj as f32;
@@ -549,5 +623,62 @@ mod tests {
 
         let tor = torus(1.5, 0.4, 20, 12);
         assert_valid_ccw_mikktspace_mesh(&tor, false);
+    }
+
+    #[test]
+    fn icosphere_has_no_wrapped_uv_seam_and_torus_chart_is_non_mirrored() {
+        for subs in 0..=3 {
+            let ico = icosphere(1.0, subs);
+            let idx = ico.indices.to_u32_vec();
+            for (ti, &[i0, i1, i2]) in idx.as_chunks::<3>().0.iter().enumerate() {
+                let uv0 = ico.vertices[i0 as usize].uv0;
+                let uv1 = ico.vertices[i1 as usize].uv0;
+                let uv2 = ico.vertices[i2 as usize].uv0;
+                let min_u = uv0[0].min(uv1[0]).min(uv2[0]);
+                let max_u = uv0[0].max(uv1[0]).max(uv2[0]);
+                assert!(
+                    (max_u - min_u) <= 0.5,
+                    "icosphere(subs={subs}) tri {ti} straddles UV wrap seam: u=[{}, {}, {}]",
+                    uv0[0],
+                    uv1[0],
+                    uv2[0]
+                );
+                // MikkTSpace (s = u, t = 1 - v) 2D UV signed determinant must be strictly positive!
+                let ds1 = uv1[0] - uv0[0];
+                let ds2 = uv2[0] - uv0[0];
+                let dt1 = uv0[1] - uv1[1];
+                let dt2 = uv0[1] - uv2[1];
+                let uv_det = ds1 * dt2 - dt1 * ds2;
+                assert!(
+                    uv_det > 1e-7,
+                    "icosphere(subs={subs}) tri {ti} has mirrored or degenerate UV det {uv_det}"
+                );
+            }
+            assert!(
+                ico.vertices.iter().all(|v| v.tangent[3] == 1.0),
+                "icosphere(subs={subs}) must have positive MikkTSpace handedness (+1.0) everywhere"
+            );
+        }
+
+        let tr = torus(1.2, 0.35, 24, 16);
+        let tr_idx = tr.indices.to_u32_vec();
+        for (ti, &[i0, i1, i2]) in tr_idx.as_chunks::<3>().0.iter().enumerate() {
+            let uv0 = tr.vertices[i0 as usize].uv0;
+            let uv1 = tr.vertices[i1 as usize].uv0;
+            let uv2 = tr.vertices[i2 as usize].uv0;
+            let ds1 = uv1[0] - uv0[0];
+            let ds2 = uv2[0] - uv0[0];
+            let dt1 = uv0[1] - uv1[1];
+            let dt2 = uv0[1] - uv2[1];
+            let uv_det = ds1 * dt2 - dt1 * ds2;
+            assert!(
+                uv_det > 1e-7,
+                "torus tri {ti} has mirrored or degenerate UV chart det {uv_det}"
+            );
+        }
+        assert!(
+            tr.vertices.iter().all(|v| v.tangent[3] == 1.0),
+            "torus UV chart must be non-mirrored (T.w == +1.0 on every vertex)"
+        );
     }
 }

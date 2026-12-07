@@ -1,5 +1,5 @@
 //! 3D surface materials ([`StandardMaterial3d`]) supporting both metallic-roughness PBR and
-//! stylized cel-banded shading (`ADR-0010`), plus weather-reactive surface parameters.
+//! stylized cel-banded shading (`ADR-0010` / `ADR-0007` §2).
 
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{Asset, Handle, ImageAsset};
@@ -36,34 +36,17 @@ pub enum ShadingModel3d {
     /// Physically grounded metallic-roughness Cook-Torrance GGX + hemispherical `SkyLight`.
     #[default]
     Pbr,
-    /// Stylized cel-banded shading matching `ADR-0007`'s `wrap` + `Band_s` artistic language,
-    /// with view-grazing rim highlight.
+    /// Stylized cel-banded shading defined by `ADR-0007` §2:
+    /// `wrap(x) = clamp((x + w) / (1 + w), 0, 1)` and `Band_s(x) = ceil(x * s) / s` (`s = bands`),
+    /// with optional view-grazing rim highlight.
     StylizedBanded {
-        /// Number of discrete diffuse/specular bands (`>= 1`, typically `3` or `4`).
+        /// Number of discrete ceiling-quantised bands `s >= 1` (`Band_s(x) = ceil(x * s) / s`).
         bands: u8,
-        /// Diffuse wrap factor in `[0.0, 1.0]` (`wrap(x) = clamp((x + w)/(1 + w), 0, 1)`).
+        /// Diffuse wrap factor `w` in `[0.0, 1.0]` (`wrap(x) = clamp((x + w)/(1 + w), 0, 1)`).
         wrap: f32,
         /// Rim-light highlight multiplier (`>= 0.0`).
         rim_strength: f32,
     },
-}
-
-/// Per-material sensitivity to `Environment::weather()` wetness and snow accumulation (`M8`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MaterialWeatherResponse3d {
-    /// Multiplier on `Environment::weather().wetness` (`1.0` = outdoor porous surface; `0.0` = indoor).
-    pub wetness_scale: f32,
-    /// Multiplier on `Environment::weather().snow_cover` (`1.0` = exposed upward surface; `0.0` = sheltered).
-    pub snow_scale: f32,
-}
-
-impl Default for MaterialWeatherResponse3d {
-    fn default() -> Self {
-        Self {
-            wetness_scale: 1.0,
-            snow_scale: 1.0,
-        }
-    }
 }
 
 /// Exact IEC 61966-2-1 sRGB channel `[0, 1]` to linear light `[0, 1]`.
@@ -138,8 +121,6 @@ pub struct StandardMaterial3d {
     pub unlit: bool,
     /// PBR vs Stylized Banded lighting model.
     pub shading_model: ShadingModel3d,
-    /// Rain-wetness and snow-accumulation sensitivity.
-    pub weather: MaterialWeatherResponse3d,
     /// Optional debug / glTF material name.
     pub label: Option<String>,
 }
@@ -167,7 +148,6 @@ impl Default for StandardMaterial3d {
             double_sided: false,
             unlit: false,
             shading_model: ShadingModel3d::Pbr,
-            weather: MaterialWeatherResponse3d::default(),
             label: None,
         }
     }
@@ -269,12 +249,7 @@ impl StandardMaterial3d {
                 self.uv_offset.x,
                 self.uv_offset.y,
             ],
-            stylized_and_weather: [
-                wrap,
-                rim_strength,
-                self.weather.wetness_scale.max(0.0),
-                self.weather.snow_scale.max(0.0),
-            ],
+            stylized_params: [wrap, rim_strength, 0.0, 0.0],
             flags: [
                 tex_mask,
                 alpha_mode_id,
@@ -297,8 +272,8 @@ pub struct MaterialUniform3d {
     pub pbr_params: [f32; 4],
     /// `[uv_scale.x, uv_scale.y, uv_offset.x, uv_offset.y]`.
     pub uv_scale_offset: [f32; 4],
-    /// `[stylized_wrap, rim_strength, wetness_scale, snow_scale]`.
-    pub stylized_and_weather: [f32; 4],
+    /// `[stylized_wrap, rim_strength, reserved_0, reserved_1]` (weather deferred to `M8` / `P5`).
+    pub stylized_params: [f32; 4],
     /// `[tex_presence_mask, alpha_mode_id, shading_model_id | (unlit << 8), f32::to_bits(bands)]`.
     pub flags: [u32; 4],
 }
@@ -343,8 +318,10 @@ mod tests {
         assert!((u.emissive_and_cutoff[3] - 0.42).abs() < 1e-6);
         assert_eq!(u.flags[2] & 0xFF, 1); // StylizedBanded
         assert_eq!(f32::from_bits(u.flags[3]), 4.0);
-        assert!((u.stylized_and_weather[0] - 0.35).abs() < 1e-6);
-        assert!((u.stylized_and_weather[1] - 0.6).abs() < 1e-6);
+        assert!((u.stylized_params[0] - 0.35).abs() < 1e-6);
+        assert!((u.stylized_params[1] - 0.6).abs() < 1e-6);
+        assert_eq!(u.stylized_params[2], 0.0);
+        assert_eq!(u.stylized_params[3], 0.0);
         assert!((u.pbr_params[1] - 0.04).abs() < 1e-6);
     }
 }

@@ -1112,8 +1112,12 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
         }
     }
 
-    // 4. Dedicated Z-buffer depth-occlusion pin in BOTH Mode 1 and Mode 2:
-    //    Near red sphere (+Z = +1.5, closer to viewer) must occlude far blue box (+Z = -1.5).
+    // 4. Dedicated 4-way order-independent Z-buffer occlusion pin in BOTH Mode 1 and Mode 2:
+    //    Place Near Red Sphere at Y-up `(0.0, +0.5, +0.5)` and Far Blue Box at `(0.0, -0.5, -0.5)`:
+    //    - In Mode 1 (Perspective eye at `(0.0, 3.5, 3.5)` looking at `(0, 0, 0)`), BOTH centres lie
+    //      dead on the center view ray (`t * (0, 1, 1)`), with `+0.5` nearer the eye than `-0.5`.
+    //    - In Mode 2 (2.5D Oblique centred on `(0, 0)`), BOTH centres project to `plane_y = Y - H = 0`
+    //      (exact pixel `(64, 64)`!), while `depth_key = Y + H` is `+32 px` (near) vs `-32 px` (far).
     {
         let mut z_fb = CpuFramebuffer::new(128, 128);
         let z_vp = ViewportRect {
@@ -1122,14 +1126,17 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
             w: 128,
             h: 128,
         };
-        let z_cam_tf = look_at_camera_transform(Vec3::new(0.0, 2.2, 6.0), Vec3::new(0.0, 0.5, 0.0));
+        let z_eye = Vec3::new(0.0, 3.5, 3.5);
+        let z_cam_tf = look_at_camera_transform(z_eye, Vec3::ZERO);
         let z_persp = cam3d.view_proj(&z_cam_tf, 1.0);
         let z_oblique = oblique_view_proj_yup_meters(Vec2::ZERO, 1, UVec2::new(128, 128), ppm);
 
-        let far_box = box_mesh(Vec3::splat(1.2));
-        let near_sphere = uv_sphere(0.65, 20, 14);
+        let far_box = box_mesh(Vec3::splat(1.25));
+        let near_sphere = uv_sphere(0.62, 20, 14);
+        let near_model = Mat4::from_translation(Vec3::new(0.0, 0.5, 0.5));
+        let far_model = Mat4::from_translation(Vec3::new(0.0, -0.5, -0.5));
         let red_style = ShadeStyle {
-            base_color: Vec3::new(0.95, 0.12, 0.12),
+            base_color: Vec3::new(0.95, 0.10, 0.10),
             roughness: 0.4,
             metallic: 0.0,
             stylized_bands: None,
@@ -1147,18 +1154,57 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
             checker_floor: false,
         };
 
+        let sample_idx = 64 * 128 + 64;
         for (label, vp_mat, is_ortho) in [
-            ("Perspective", z_persp, false),
-            ("Oblique", z_oblique, true),
+            ("Mode 1 Perspective", z_persp, false),
+            ("Mode 2 2.5D Oblique", z_oblique, true),
         ] {
+            // (a) Far Blue Box ALONE genuinely covers pixel (64, 64).
             z_fb.clear_panel_sky(z_vp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
-            // Draw NEAR red sphere FIRST, then FAR blue box SECOND: depth test must reject far blue box!
+            z_fb.draw_mesh_yup(
+                z_vp,
+                &far_box,
+                far_model,
+                vp_mat,
+                z_eye,
+                is_ortho,
+                sun_dir_yup,
+                blue_style,
+            );
+            let far_only = z_fb.color[sample_idx];
+            let far_depth = z_fb.depth[sample_idx];
+            assert!(
+                far_only[2] > 0.30 && far_only[2] > far_only[0] * 3.0 && far_depth < 1.0,
+                "{label}: far blue box did not cover center pixel (64, 64): rgb={far_only:?}, z={far_depth}"
+            );
+
+            // (b) Near Red Sphere ALONE also covers pixel (64, 64) at strictly smaller depth!
+            z_fb.clear_panel_sky(z_vp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
             z_fb.draw_mesh_yup(
                 z_vp,
                 &near_sphere,
-                Mat4::from_translation(Vec3::new(0.0, 0.5, 0.9)),
+                near_model,
                 vp_mat,
-                Vec3::new(0.0, 2.2, 6.0),
+                z_eye,
+                is_ortho,
+                sun_dir_yup,
+                red_style,
+            );
+            let near_only = z_fb.color[sample_idx];
+            let near_depth = z_fb.depth[sample_idx];
+            assert!(
+                near_only[0] > 0.30 && near_only[0] > near_only[2] * 3.0 && near_depth < far_depth,
+                "{label}: near red sphere did not cover (64, 64) closer than far box: rgb={near_only:?}, near_z={near_depth}, far_z={far_depth}"
+            );
+
+            // (c) Draw Near FIRST then Far SECOND -> Z-buffer rejects Far at (64, 64).
+            z_fb.clear_panel_sky(z_vp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            z_fb.draw_mesh_yup(
+                z_vp,
+                &near_sphere,
+                near_model,
+                vp_mat,
+                z_eye,
                 is_ortho,
                 sun_dir_yup,
                 red_style,
@@ -1166,18 +1212,43 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
             z_fb.draw_mesh_yup(
                 z_vp,
                 &far_box,
-                Mat4::from_translation(Vec3::new(0.0, 0.5, -0.9)),
+                far_model,
                 vp_mat,
-                Vec3::new(0.0, 2.2, 6.0),
+                z_eye,
                 is_ortho,
                 sun_dir_yup,
                 blue_style,
             );
-            // Sample center pixel covering overlap: red channel must dominate blue channel.
-            let center_rgb = z_fb.color[64 * 128 + 64];
-            assert!(
-                center_rgb[0] > center_rgb[2] * 2.5,
-                "{label} Z-buffer occlusion failed: center_rgb = {center_rgb:?}"
+            assert_eq!(
+                z_fb.color[sample_idx], near_only,
+                "{label}: [near, far] failed to reject occluded far box"
+            );
+
+            // (d) Draw Far FIRST then Near SECOND -> Z-buffer overwrites Far with Near at (64, 64).
+            z_fb.clear_panel_sky(z_vp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            z_fb.draw_mesh_yup(
+                z_vp,
+                &far_box,
+                far_model,
+                vp_mat,
+                z_eye,
+                is_ortho,
+                sun_dir_yup,
+                blue_style,
+            );
+            z_fb.draw_mesh_yup(
+                z_vp,
+                &near_sphere,
+                near_model,
+                vp_mat,
+                z_eye,
+                is_ortho,
+                sun_dir_yup,
+                red_style,
+            );
+            assert_eq!(
+                z_fb.color[sample_idx], near_only,
+                "{label}: [far, near] failed to overwrite far box with near sphere"
             );
         }
     }
@@ -1215,7 +1286,7 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
         18,
         10,
         2,
-        "PATINA M1 CPU RASTER PROOF - MODE 1: PERSPECTIVE 3D (RH Y-UP, [0,1] Z, CCW)",
+        "PLATE A - MODE 1: PERSPECTIVE 3D (RH Y-UP, [0,1] Z, CCW FRONT-FACE)",
         [235, 244, 255, 255],
     );
     draw_text_rgba(
@@ -1225,7 +1296,7 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
         18,
         OUT_H / 2 + 12,
         2,
-        "MODE 2: 2.5D OBLIQUE (XYH DET=-1 REFLECTION + Y-FLIP -> CCW PRESERVED)",
+        "PLATE B - MODE 2: 2.5D OBLIQUE (Y-H PLANE: SQRT2 VERTICAL STRETCH VS 45-DEG ORTHO, CCW)",
         [170, 232, 255, 255],
     );
 

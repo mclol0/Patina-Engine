@@ -16,13 +16,16 @@ pub mod vertex;
 
 pub use gltf_loader::{
     DecodedGltfDocument, DecodedGltfMaterial, GltfError, GltfLoadError, GltfNode, GltfSceneAsset,
-    decode_glb_bytes, encode_mesh_glb_with_node_matrix, encode_single_mesh_glb,
-    load_glb_from_bytes,
+    MAX_GLTF_BUFFER_BYTES, MAX_GLTF_HIERARCHY_DEPTH, MAX_GLTF_IMAGE_DIMENSION,
+    MAX_GLTF_IMAGE_RGBA_BYTES, MAX_GLTF_INDICES_PER_PRIMITIVE, MAX_GLTF_JSON_BYTES,
+    MAX_GLTF_MESHES, MAX_GLTF_NODES, MAX_GLTF_PRIMITIVES_PER_MESH, MAX_GLTF_TOTAL_IMAGE_BYTES,
+    MAX_GLTF_VERTICES_PER_PRIMITIVE, decode_glb_bytes, encode_mesh_glb_with_node_matrix,
+    encode_single_mesh_glb, load_glb_from_bytes,
 };
 pub use material::{
     AlphaMode3d, MAT_TEX_BASE_COLOR, MAT_TEX_EMISSIVE, MAT_TEX_METALLIC_ROUGHNESS, MAT_TEX_NORMAL,
-    MAT_TEX_OCCLUSION, MaterialUniform3d, MaterialWeatherResponse3d, ShadingModel3d,
-    StandardMaterial3d, linear_channel_to_srgb, srgb_channel_to_linear, srgb_color_to_linear_rgba,
+    MAT_TEX_OCCLUSION, MaterialUniform3d, ShadingModel3d, StandardMaterial3d,
+    linear_channel_to_srgb, srgb_channel_to_linear, srgb_color_to_linear_rgba,
 };
 pub use primitives::{
     box_mesh, capsule, cylinder, icosphere, plane, subdivided_grid, torus, uv_sphere,
