@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Core application building blocks: plugins, resources, double-buffered events,
-//! fixed/variable timestep `Time`, `SceneStack`, 3D-ready `Transform`, the (X, Y, H)
+//! fixed/variable timestep `Time`, `DebugPause`, `SceneStack`, 3D-ready `Transform`, the (X, Y, H)
 //! world-space contract (`world_space`), a deterministic `WorldClock`, the shared `Environment`
 //! resource, render-facing viewport/layer primitives, logging, and cross-platform local
 //! key-value storage.
 
 pub mod app;
 pub mod color;
+pub mod debug_pause;
 pub mod environment;
 pub mod events;
 pub mod jobs;
@@ -22,6 +23,7 @@ pub mod world_space;
 
 pub use app::{App, AppConfig, ExtractSystem, Plugin, RenderSystem, RunnerFn, SimSystem, Stage};
 pub use color::Color;
+pub use debug_pause::DebugPause;
 pub use environment::{
     ClockSnapshot, ClockTick, Environment, EnvironmentPlugin, PrecipitationKind, WeatherState,
     advance_environment,

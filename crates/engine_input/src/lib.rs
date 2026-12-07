@@ -390,6 +390,23 @@ impl InputState {
         });
         forgotten_touches.extend(self.active_touches.drain().map(|(id, _)| id));
     }
+
+    /// Releases every held keyboard, mouse, and gamepad binding and forgets active touches while
+    /// [`engine_core::DebugPause`] is active (`ADR-0011` `S1`).
+    fn release_for_debug_pause(&mut self, forgotten_touches: &mut HashSet<u64>) {
+        let just_released = &mut self.just_released_bindings;
+        self.held_bindings.retain(|binding| {
+            let release = matches!(
+                binding,
+                InputBinding::Key(_) | InputBinding::Mouse(_) | InputBinding::Gamepad(_)
+            );
+            if release {
+                just_released.insert(binding.clone());
+            }
+            !release
+        });
+        forgotten_touches.extend(self.active_touches.drain().map(|(id, _)| id));
+    }
 }
 
 /// `true` for the lifecycle events after which the platform may never report the release of
@@ -452,6 +469,7 @@ impl Plugin for InputPlugin {
                 .get::<VirtualTouchControls>()
                 .cloned()
                 .unwrap_or_default();
+            let debug_paused = engine_core::DebugPause::is_active(res);
             let mut world_tap: Option<Vec2> = None;
 
             if let Some(input) = res.get_mut::<InputState>() {
@@ -519,7 +537,10 @@ impl Plugin for InputPlugin {
 
                 // After this frame's raw events, so a loss wins over a same-frame press, and
                 // before the touch evaluation, so virtual touch buttons release with it.
-                if focus_lost {
+                if debug_paused {
+                    input.release_for_debug_pause(&mut forgotten_touches);
+                    world_tap = None;
+                } else if focus_lost {
                     input.release_on_focus_loss(&mut forgotten_touches);
                 }
 
@@ -529,11 +550,17 @@ impl Plugin for InputPlugin {
 
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(gilrs) = gilrs_opt.as_mut() {
-                    poll_native_gamepads(input, gilrs);
+                    if debug_paused {
+                        while gilrs.next_event().is_some() {}
+                    } else {
+                        poll_native_gamepads(input, gilrs);
+                    }
                 }
 
                 #[cfg(target_arch = "wasm32")]
-                poll_web_gamepads(input);
+                if !debug_paused {
+                    poll_web_gamepads(input);
+                }
             }
 
             if let Some(tap) = world_tap
@@ -1612,6 +1639,31 @@ mod tests {
                 assert_eq!(snap.cursor, Vec2::new(200.0, 160.0), "{loss:?}");
                 assert_eq!(snap.device, ActiveInputDevice::Touch);
             }
+        }
+
+        #[test]
+        fn debug_pause_releases_held_gamepad_and_keyboard_bindings() {
+            let mut h = Harness::new();
+            h.app.insert_resource(engine_core::DebugPause::new());
+            h.app
+                .resources
+                .get_mut::<InputState>()
+                .unwrap()
+                .set_binding_state(
+                    InputBinding::Gamepad(GamepadButtonKind::DPadUp),
+                    true,
+                    ActiveInputDevice::Gamepad,
+                );
+            assert!(h.pressed("up"));
+
+            {
+                let mut dp = h.app.resources.remove::<engine_core::DebugPause>().unwrap();
+                dp.pause(h.app.resources.get_mut::<engine_core::Time>());
+                h.app.resources.insert(dp);
+            }
+            h.frame(&[], &[]);
+            assert!(!h.pressed("up"));
+            assert!(h.just_released("up"));
         }
     }
 }

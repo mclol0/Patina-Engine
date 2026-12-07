@@ -45,7 +45,7 @@ pub enum RenderPhase {
     /// Retained pixel-art UI: `ExtractedUi` quads drawn into the `UiTarget` canvas and
     /// composited crisp-nearest at the integer UI scale.
     Ui,
-    /// Developer overlay (reserved).
+    /// Developer overlay (`OverlayPass`, ADR-0011).
     DebugOverlay,
 }
 
@@ -121,6 +121,7 @@ impl RenderPhase {
                 | Self::PostBloom
                 | Self::PostFog
                 | Self::Ui
+                | Self::DebugOverlay
         )
     }
 }

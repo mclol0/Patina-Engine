@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Developer diagnostics, FPS/frame-time telemetry, entity inspector metadata, and collision gizmo queues (debug feature only)."
+description = "Developer diagnostics, FPS/frame-time telemetry, entity inspector metadata, collision gizmo queues, and S1 local-only world-comment pinning (ADR-0011)."
 
 [lints]
 workspace = true
@@ -14,10 +14,28 @@ default = []
 egui_overlay = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
 
 [dependencies]
+engine_assets.workspace = true
+engine_camera.workspace = true
 engine_core.workspace = true
 engine_ecs.workspace = true
+engine_platform.workspace = true
 engine_render.workspace = true
 glam.workspace = true
+hecs.workspace = true
+log.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+web-time.workspace = true
+winit.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 egui = { workspace = true, optional = true }
 egui-wgpu = { workspace = true, optional = true }
 egui-winit = { workspace = true, optional = true }
+
+[dev-dependencies]
+engine_input.workspace = true
+engine_ui.workspace = true
+pollster.workspace = true

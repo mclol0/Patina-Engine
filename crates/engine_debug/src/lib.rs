@@ -1,12 +1,25 @@
 #![forbid(unsafe_code)]
-//! Developer overlay telemetry and wireframe gizmo channels (`--features debug`).
+//! Developer overlay telemetry, wireframe gizmo channels, and `ADR-0011` `S1` local-only
+//! in-context debugger & world-comment pinning (`--features debug`).
 //! Never compiled into production release builds unless explicitly enabled.
+
+pub mod debug_pins;
 
 use std::collections::VecDeque;
 
 use engine_core::{App, Color, Plugin, Resources, Stage, Time, Transform};
 use engine_ecs::Name;
 use glam::Vec2;
+
+pub use debug_pins::{
+    ALLOWED_BUNDLE_FILENAMES, AnnotationSpec, BuildProvenanceV1, BundleArtifactV1,
+    CameraSnapshotV1, ClipboardProvider, CommentJsonV1, DebugPinsConfig, DebugPinsController,
+    DebugPinsPlugin, HAssumptionSource, MemoryClipboard, PinCategory, PinCoordinatesV1,
+    PinDescriber, PinDescriberResource, PinDescription, PinKind, PinQuery, PinSpace, ResolvedPin2d,
+    RgbaImage, SavedPinReceipt, SpriteHitInfo, SystemClipboard, ZipExportReceipt,
+    annotate_clean_frame, export_bundle_zip, generate_comment_id, inspect_zip_entries,
+    is_valid_comment_id, redact_save_json, sha256_bytes, sha256_hex, unproject_2d_pin,
+};
 
 /// Per-frame rendering counters populated by `engine_render` during `Stage::Render`.
 #[derive(Debug, Clone, Copy, Default)]

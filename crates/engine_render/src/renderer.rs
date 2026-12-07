@@ -17,6 +17,7 @@ use crate::look::{
 };
 use crate::look_passes::{LookFrame, LookPasses};
 use crate::math::{SceneView, ViewportLayout, sub_pixel_shift};
+use crate::overlay::{OverlayPass, OverlayPassHook, OverlayRenderContext};
 use crate::phases::{RenderPhase, UiTarget};
 use crate::post::PostTarget;
 use crate::scene_cache::{SCENE_SLOTS, SceneCache};
@@ -193,6 +194,7 @@ pub struct Renderer {
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
     ui_layer: Option<UiLayer>,
+    overlay_pass: Option<Box<dyn OverlayPass>>,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
     palette_reader: EventReader<AssetEvent<PaletteAsset>>,
@@ -241,6 +243,7 @@ impl Renderer {
             composites: Vec::new(),
             ui_target: None,
             ui_layer: None,
+            overlay_pass: None,
             lifecycle_reader: EventReader::default(),
             image_reader: EventReader::default(),
             palette_reader: EventReader::default(),
@@ -314,6 +317,16 @@ impl Renderer {
         self.ui_target
     }
 
+    /// Installs or removes the [`OverlayPass`] executed during [`RenderPhase::DebugOverlay`].
+    pub fn set_overlay_pass(&mut self, pass: Option<Box<dyn OverlayPass>>) {
+        self.overlay_pass = pass;
+    }
+
+    /// Returns `true` when an [`OverlayPass`] is currently attached.
+    pub fn has_overlay_pass(&self) -> bool {
+        self.overlay_pass.is_some()
+    }
+
     /// Consumes window resize / scale-factor events and image / palette change events.
     pub fn handle_events(&mut self, res: &Resources) {
         if let Some(events) = res.events::<WindowLifecycleEvent>() {
@@ -383,12 +396,14 @@ impl Renderer {
                 &external.view,
                 external.size,
                 external.format,
+                false,
             ),
             RenderTarget::Surface => self.render_to_surface(render_world, res),
         }
     }
 
-    /// Renders one frame into `target` only (no surface acquire / present).
+    /// Renders one frame into `target` only (no surface acquire / present) **without**
+    /// [`RenderPhase::DebugOverlay`], producing clean post-composite + UI captures (`ADR-0011` `S1`).
     pub fn render_to_external(
         &mut self,
         render_world: &Resources,
@@ -396,7 +411,33 @@ impl Renderer {
         target: &ExternalTarget,
     ) -> RenderFrameStats {
         self.handle_events(res);
-        self.draw(render_world, res, &target.view, target.size, target.format)
+        self.draw(
+            render_world,
+            res,
+            &target.view,
+            target.size,
+            target.format,
+            false,
+        )
+    }
+
+    /// Like [`Self::render_to_external`], but includes [`RenderPhase::DebugOverlay`] (for headless
+    /// overlay GPU readback tests).
+    pub fn render_to_external_with_overlay(
+        &mut self,
+        render_world: &Resources,
+        res: &Resources,
+        target: &ExternalTarget,
+    ) -> RenderFrameStats {
+        self.handle_events(res);
+        self.draw(
+            render_world,
+            res,
+            &target.view,
+            target.size,
+            target.format,
+            true,
+        )
     }
 
     fn render_to_surface(&mut self, render_world: &Resources, res: &Resources) -> RenderFrameStats {
@@ -423,7 +464,7 @@ impl Renderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let stats = self.draw(render_world, res, &view, size, format);
+        let stats = self.draw(render_world, res, &view, size, format, true);
         self.gpu.queue.present(frame);
         stats
     }
@@ -444,6 +485,7 @@ impl Renderer {
         output: &wgpu::TextureView,
         output_size: UVec2,
         output_format: wgpu::TextureFormat,
+        include_debug_overlay: bool,
     ) -> RenderFrameStats {
         let (camera, viewport) = match render_world.get::<ExtractedView>() {
             Some(view) => (view.camera, view.viewport.clone()),
@@ -674,8 +716,28 @@ impl Renderer {
                             layer.encode(&self.gpu, &mut encoder, output, output_format, &uniform);
                     }
                 }
+                RenderPhase::DebugOverlay => {
+                    if include_debug_overlay && let Some(overlay) = self.overlay_pass.as_mut() {
+                        let scale_factor = res
+                            .get::<WindowResource>()
+                            .map_or(1.0, |w| w.scale_factor as f32);
+                        draw_calls += overlay.render(
+                            render_world,
+                            res,
+                            OverlayRenderContext {
+                                device: &self.gpu.device,
+                                queue: &self.gpu.queue,
+                                encoder: &mut encoder,
+                                output_view: output,
+                                output_format,
+                                output_size,
+                                scale_factor,
+                            },
+                        );
+                    }
+                }
                 // Reserved phases record nothing yet: Opaque3d (light-space prepasses, planned;
-                // ADR-0007 §8), Transition, PostContactShadows, PostDepthOfField and DebugOverlay.
+                // ADR-0007 §8), Transition, PostContactShadows and PostDepthOfField.
                 // The post phases also record nothing here without a post target.
                 _ => {}
             }
@@ -799,6 +861,7 @@ pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut
     if !poll_renderer_init(render_world, res, render_res) {
         return;
     }
+    let pending_overlay = render_res.remove::<OverlayPassHook>();
     let target = render_res
         .get::<RenderTarget>()
         .cloned()
@@ -806,6 +869,9 @@ pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut
     let Some(renderer) = render_res.get_mut::<Renderer>() else {
         return;
     };
+    if let Some(OverlayPassHook(pass)) = pending_overlay {
+        renderer.set_overlay_pass(Some(pass));
+    }
     let stats = renderer.render_frame(render_world, res, &target);
     let look_stats = renderer.look_stats();
     render_res.insert(stats);

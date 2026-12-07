@@ -7,9 +7,9 @@
 mod accessibility;
 pub mod gesture;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use engine_core::{App, AppConfig, Plugin, Stage, Time};
+use engine_core::{App, AppConfig, DebugPause, Plugin, Resources, Stage, Time};
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
@@ -238,6 +238,176 @@ pub enum TouchPhaseKind {
     Cancelled,
 }
 
+/// Disposition returned by a [`WindowEventHook`] before `engine_platform` forwards an input event
+/// into `Events<RawInputEvent>` (`ADR-0011` `S1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowEventOutcome {
+    /// Forward the event normally into `Events<RawInputEvent>`.
+    PassThrough,
+    /// Consume the event (e.g. paused pin click/drag or focused note keystrokes) so gameplay
+    /// `Events<RawInputEvent>` never receives it.
+    Consume,
+    /// Consume the event AND emit `WindowLifecycleEvent::FocusChanged(false)` so `InputPlugin`
+    /// (`T-158`) and `UiInputTracker` (`T-162`) release all held bindings cleanly.
+    ConsumeAndReleaseFocus,
+}
+
+/// Constructible window-input envelope used by headless tests to exercise the exact same
+/// pre-`send_event` [`WindowEventHook`] interception pipeline without an OS display server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlatformHookInput {
+    /// Physical key transition with optional committed character text.
+    Key {
+        /// Physical key code.
+        key: KeyCode,
+        /// `true` on press, `false` on release.
+        pressed: bool,
+        /// OS key-repeat flag.
+        repeat: bool,
+        /// Optional logical character text (for overlay note typing).
+        text: Option<String>,
+    },
+    /// Mouse button press or release.
+    MouseButton {
+        /// Button pressed/released.
+        button: MouseButton,
+        /// `true` on press, `false` on release.
+        pressed: bool,
+    },
+    /// Pointer motion in physical window pixels.
+    CursorMoved {
+        /// Physical `(x, y)` coordinates.
+        position: Vec2,
+    },
+    /// Scroll wheel delta.
+    MouseWheel {
+        /// Scroll vector.
+        delta: Vec2,
+    },
+    /// Committed IME / text input string.
+    TextCommit(String),
+}
+
+/// Pre-`send_event` window-event interceptor interface (`ADR-0011` `S1`).
+pub trait PlatformEventInterceptor: Send + 'static {
+    /// Inspects a live `winit` [`WindowEvent`] ahead of `send_event`.
+    fn on_window_event(
+        &mut self,
+        window: Option<&Window>,
+        event: &WindowEvent,
+        res: &mut Resources,
+    ) -> WindowEventOutcome;
+
+    /// Inspects a constructible [`PlatformHookInput`] (for headless tests) ahead of `send_event`.
+    fn on_synthetic_input(
+        &mut self,
+        input: &PlatformHookInput,
+        res: &mut Resources,
+    ) -> WindowEventOutcome;
+}
+
+/// Resource storing an active [`PlatformEventInterceptor`] invoked ahead of `send_event`.
+#[derive(Clone)]
+pub struct WindowEventHook {
+    inner: Arc<Mutex<Box<dyn PlatformEventInterceptor>>>,
+}
+
+impl WindowEventHook {
+    /// Wraps `interceptor` for insertion into `App::resources`.
+    pub fn new<I: PlatformEventInterceptor>(interceptor: I) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(interceptor))),
+        }
+    }
+}
+
+/// Runs any registered [`WindowEventHook`] on `event` ahead of `send_event`.
+pub fn dispatch_platform_window_event(
+    res: &mut Resources,
+    window: Option<&Window>,
+    event: &WindowEvent,
+) -> WindowEventOutcome {
+    let Some(hook) = res.get::<WindowEventHook>().cloned() else {
+        return WindowEventOutcome::PassThrough;
+    };
+    let outcome = hook
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_window_event(window, event, res);
+    if outcome == WindowEventOutcome::ConsumeAndReleaseFocus {
+        res.send_event(WindowLifecycleEvent::FocusChanged(false));
+    }
+    outcome
+}
+
+/// Applies window visibility/occlusion (`visible = !occluded`) while respecting [`DebugPause`]
+/// so alt-tabbing out and back never unpauses an active debugger pause (`ADR-0011` `S1`).
+pub fn apply_window_visibility(res: &mut Resources, visible: bool) {
+    if let Some(win) = res.get_mut::<WindowResource>() {
+        win.visible = visible;
+    }
+    let debug_paused = DebugPause::is_active(res);
+    if let Some(time) = res.get_mut::<Time>() {
+        time.set_paused(!visible || debug_paused);
+    }
+    res.send_event(WindowLifecycleEvent::VisibilityChanged(visible));
+}
+
+/// Feeds a synthetic [`PlatformHookInput`] through the exact [`WindowEventHook`] pre-`send_event`
+/// pipeline, forwarding unconsumed events into `Events<RawInputEvent>`.
+pub fn dispatch_synthetic_window_input(
+    res: &mut Resources,
+    input: PlatformHookInput,
+) -> WindowEventOutcome {
+    let outcome = if let Some(hook) = res.get::<WindowEventHook>().cloned() {
+        hook.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_synthetic_input(&input, res)
+    } else {
+        WindowEventOutcome::PassThrough
+    };
+
+    match outcome {
+        WindowEventOutcome::ConsumeAndReleaseFocus => {
+            res.send_event(WindowLifecycleEvent::FocusChanged(false));
+        }
+        WindowEventOutcome::Consume => {}
+        WindowEventOutcome::PassThrough => match input {
+            PlatformHookInput::Key {
+                key,
+                pressed,
+                repeat,
+                ..
+            } => {
+                if pressed {
+                    gesture::notify_user_gesture();
+                }
+                res.send_event(RawInputEvent::Key {
+                    key,
+                    pressed,
+                    repeat,
+                });
+            }
+            PlatformHookInput::MouseButton { button, pressed } => {
+                if pressed {
+                    gesture::notify_user_gesture();
+                }
+                res.send_event(RawInputEvent::MouseButton { button, pressed });
+            }
+            PlatformHookInput::CursorMoved { position } => {
+                res.send_event(RawInputEvent::CursorMoved { position });
+            }
+            PlatformHookInput::MouseWheel { delta } => {
+                res.send_event(RawInputEvent::MouseWheel { delta });
+            }
+            PlatformHookInput::TextCommit(_) => {}
+        },
+    }
+    outcome
+}
+
 /// Platform plugin registering window events, gesture unlock hooks, and the `winit` runner.
 #[derive(Debug, Clone, Default)]
 pub struct PlatformPlugin {
@@ -366,6 +536,18 @@ impl ApplicationHandler for WinitAppHandler {
             return;
         }
 
+        let win_arc = self
+            .app
+            .resources
+            .get::<WindowResource>()
+            .map(|w| Arc::clone(&w.window));
+        let hook_outcome =
+            dispatch_platform_window_event(&mut self.app.resources, win_arc.as_deref(), &event);
+        let input_consumed = !matches!(hook_outcome, WindowEventOutcome::PassThrough);
+        if input_consumed && let Some(win) = win_arc.as_deref() {
+            win.request_redraw();
+        }
+
         match event {
             WindowEvent::CloseRequested => {
                 self.app
@@ -423,19 +605,10 @@ impl ApplicationHandler for WinitAppHandler {
                     .send_event(WindowLifecycleEvent::FocusChanged(focused));
             }
             WindowEvent::Occluded(occluded) => {
-                let visible = !occluded;
-                if let Some(win) = self.app.resources.get_mut::<WindowResource>() {
-                    win.visible = visible;
-                }
-                if let Some(time) = self.app.resources.get_mut::<Time>() {
-                    time.set_paused(!visible);
-                }
-                self.app
-                    .resources
-                    .send_event(WindowLifecycleEvent::VisibilityChanged(visible));
+                apply_window_visibility(&mut self.app.resources, !occluded);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(key) = event.physical_key {
+                if !input_consumed && let PhysicalKey::Code(key) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
                     if pressed {
                         gesture::notify_user_gesture();
@@ -448,43 +621,51 @@ impl ApplicationHandler for WinitAppHandler {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                if pressed {
-                    gesture::notify_user_gesture();
+                if !input_consumed {
+                    let pressed = state == ElementState::Pressed;
+                    if pressed {
+                        gesture::notify_user_gesture();
+                    }
+                    self.app
+                        .resources
+                        .send_event(RawInputEvent::MouseButton { button, pressed });
                 }
-                self.app
-                    .resources
-                    .send_event(RawInputEvent::MouseButton { button, pressed });
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.app.resources.send_event(RawInputEvent::CursorMoved {
-                    position: Vec2::new(position.x as f32, position.y as f32),
-                });
+                if !input_consumed {
+                    self.app.resources.send_event(RawInputEvent::CursorMoved {
+                        position: Vec2::new(position.x as f32, position.y as f32),
+                    });
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let d = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => Vec2::new(x, y),
-                    MouseScrollDelta::PixelDelta(p) => Vec2::new(p.x as f32, p.y as f32),
-                };
-                self.app
-                    .resources
-                    .send_event(RawInputEvent::MouseWheel { delta: d });
+                if !input_consumed {
+                    let d = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => Vec2::new(x, y),
+                        MouseScrollDelta::PixelDelta(p) => Vec2::new(p.x as f32, p.y as f32),
+                    };
+                    self.app
+                        .resources
+                        .send_event(RawInputEvent::MouseWheel { delta: d });
+                }
             }
             WindowEvent::Touch(touch) => {
-                if matches!(touch.phase, TouchPhase::Started) {
-                    gesture::notify_user_gesture();
+                if !input_consumed {
+                    if matches!(touch.phase, TouchPhase::Started) {
+                        gesture::notify_user_gesture();
+                    }
+                    let phase = match touch.phase {
+                        TouchPhase::Started => TouchPhaseKind::Started,
+                        TouchPhase::Moved => TouchPhaseKind::Moved,
+                        TouchPhase::Ended => TouchPhaseKind::Ended,
+                        TouchPhase::Cancelled => TouchPhaseKind::Cancelled,
+                    };
+                    self.app.resources.send_event(RawInputEvent::Touch {
+                        id: touch.id,
+                        phase,
+                        position: Vec2::new(touch.location.x as f32, touch.location.y as f32),
+                    });
                 }
-                let phase = match touch.phase {
-                    TouchPhase::Started => TouchPhaseKind::Started,
-                    TouchPhase::Moved => TouchPhaseKind::Moved,
-                    TouchPhase::Ended => TouchPhaseKind::Ended,
-                    TouchPhase::Cancelled => TouchPhaseKind::Cancelled,
-                };
-                self.app.resources.send_event(RawInputEvent::Touch {
-                    id: touch.id,
-                    phase,
-                    position: Vec2::new(touch.location.x as f32, touch.location.y as f32),
-                });
             }
             WindowEvent::RedrawRequested => {
                 self.app.tick_frame();
@@ -607,8 +788,9 @@ fn sync_web_visibility_and_canvas_size(res: &mut engine_core::Resources) {
     }
 
     if vis_changed {
+        let debug_paused = DebugPause::is_active(res);
         if let Some(time) = res.get_mut::<Time>() {
-            time.set_paused(!is_visible);
+            time.set_paused(!is_visible || debug_paused);
         }
         res.send_event(WindowLifecycleEvent::VisibilityChanged(is_visible));
     }
@@ -617,5 +799,120 @@ fn sync_web_visibility_and_canvas_size(res: &mut engine_core::Resources) {
             physical_size,
             scale_factor,
         });
+    }
+}
+
+#[cfg(test)]
+mod debug_hook_tests {
+    use super::*;
+    use engine_core::Events;
+
+    struct PauseTestHook;
+    impl PlatformEventInterceptor for PauseTestHook {
+        fn on_window_event(
+            &mut self,
+            _window: Option<&Window>,
+            _event: &WindowEvent,
+            _res: &mut Resources,
+        ) -> WindowEventOutcome {
+            WindowEventOutcome::PassThrough
+        }
+
+        fn on_synthetic_input(
+            &mut self,
+            input: &PlatformHookInput,
+            res: &mut Resources,
+        ) -> WindowEventOutcome {
+            if let PlatformHookInput::Key {
+                key: KeyCode::F9,
+                pressed: true,
+                repeat: false,
+                ..
+            } = input
+            {
+                let mut dp = res.remove::<DebugPause>().unwrap_or_default();
+                dp.toggle(res.get_mut::<Time>(), false);
+                res.insert(dp);
+                return WindowEventOutcome::ConsumeAndReleaseFocus;
+            }
+            if DebugPause::is_active(res) {
+                return WindowEventOutcome::Consume;
+            }
+            WindowEventOutcome::PassThrough
+        }
+    }
+
+    #[test]
+    fn occlusion_restore_does_not_unpause_active_debug_pause() {
+        let mut app = App::default();
+        app.add_event::<WindowLifecycleEvent>();
+        app.add_event::<RawInputEvent>();
+        app.insert_resource(DebugPause::new());
+        app.insert_resource(WindowEventHook::new(PauseTestHook));
+
+        // Toggle F9 on -> DebugPause active & Time paused.
+        let out = dispatch_synthetic_window_input(
+            &mut app.resources,
+            PlatformHookInput::Key {
+                key: KeyCode::F9,
+                pressed: true,
+                repeat: false,
+                text: None,
+            },
+        );
+        assert_eq!(out, WindowEventOutcome::ConsumeAndReleaseFocus);
+        assert!(DebugPause::is_active(&app.resources));
+        assert!(app.resources.get::<Time>().unwrap().is_paused());
+        assert_eq!(
+            app.resources
+                .get::<Events<RawInputEvent>>()
+                .unwrap()
+                .iter_all_live()
+                .count(),
+            0,
+            "F9 must be consumed ahead of send_event"
+        );
+
+        // Alt-tab out (occluded) and back (visible) -> Time MUST remain paused!
+        apply_window_visibility(&mut app.resources, false);
+        assert!(app.resources.get::<Time>().unwrap().is_paused());
+        apply_window_visibility(&mut app.resources, true);
+        assert!(
+            app.resources.get::<Time>().unwrap().is_paused(),
+            "Occluded(false) must not clear DebugPause"
+        );
+
+        // Paused clicks and note keys are consumed ahead of send_event.
+        assert_eq!(
+            dispatch_synthetic_window_input(
+                &mut app.resources,
+                PlatformHookInput::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+            ),
+            WindowEventOutcome::Consume
+        );
+        assert_eq!(
+            app.resources
+                .get::<Events<RawInputEvent>>()
+                .unwrap()
+                .iter_all_live()
+                .count(),
+            0
+        );
+
+        // Toggle F9 off -> Time resumes cleanly.
+        dispatch_synthetic_window_input(
+            &mut app.resources,
+            PlatformHookInput::Key {
+                key: KeyCode::F9,
+                pressed: true,
+                repeat: false,
+                text: None,
+            },
+        );
+        assert!(!DebugPause::is_active(&app.resources));
+        assert!(!app.resources.get::<Time>().unwrap().is_paused());
     }
 }
