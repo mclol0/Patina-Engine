@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Committed Patina Phase 2 3D Milestones M2 & M3 multi-gate verification runner (`ADR-0010` §6)."""
+"""Committed Patina Phase 2 3D Milestones M2, M3 & M4 multi-gate verification runner (`ADR-0010` §6)."""
 
 import ast
 import glob
@@ -33,10 +33,11 @@ LOGGED_BYTES = 0
 
 PINNED_FILT_SHA256 = "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f"
 
-ALL_12_GPU_BINARIES = (
+ALL_13_GPU_BINARIES = (
     "gpu_2d_cross_build_pin",
     "gpu_3d_m2",
     "gpu_3d_m3",
+    "gpu_3d_m4",
     "gpu_camera_off",
     "gpu_camera_zoom",
     "gpu_lighting_off",
@@ -48,9 +49,9 @@ ALL_12_GPU_BINARIES = (
     "gpu_readback",
 )
 DEFAULT_10_GPU_BINARIES = tuple(
-    b for b in ALL_12_GPU_BINARIES if b not in ("gpu_3d_m2", "gpu_3d_m3")
+    b for b in ALL_13_GPU_BINARIES if b not in ("gpu_3d_m2", "gpu_3d_m3", "gpu_3d_m4")
 )
-MESH3D_3_GPU_BINARIES = ("gpu_2d_cross_build_pin", "gpu_3d_m2", "gpu_3d_m3")
+MESH3D_4_GPU_BINARIES = ("gpu_2d_cross_build_pin", "gpu_3d_m2", "gpu_3d_m3", "gpu_3d_m4")
 
 WASM_SECTION_NAMES = {
     1: "type",
@@ -88,10 +89,10 @@ PATINA_TMPDIR = Path(
 ).resolve()
 
 TARGET_DIR = Path(
-    os.environ.get("CARGO_TARGET_DIR", "/home/ubuntu/.cargo-target/p2-3d-m3")
+    os.environ.get("CARGO_TARGET_DIR", "/home/ubuntu/.cargo-target/p2-3d-m4")
 ).resolve()
-BASE_WASM_TARGET_DIR = Path("/home/ubuntu/.cargo-target/p2-3d-m3-basewasm").resolve()
-DOWNSTREAM_TARGET_DIR = Path("/home/ubuntu/.cargo-target/p2-3d-m3-downstream").resolve()
+BASE_WASM_TARGET_DIR = Path("/home/ubuntu/.cargo-target/p2-3d-m4-basewasm").resolve()
+DOWNSTREAM_TARGET_DIR = Path("/home/ubuntu/.cargo-target/p2-3d-m4-downstream").resolve()
 
 M2_PROOF_STRIP_PNG = Path(
     os.environ.get(
@@ -101,6 +102,11 @@ M2_PROOF_STRIP_PNG = Path(
 M3_PROOF_STRIP_PNG = Path(
     os.environ.get(
         "M3_PROOF_PNG", "/home/ubuntu/WorkDIR/engine-wt/m3_glb_hierarchy_mip_strip.png"
+    )
+).resolve()
+M4_PROOF_STRIP_PNG = Path(
+    os.environ.get(
+        "M4_PROOF_PNG", "/home/ubuntu/WorkDIR/engine-wt/m4_cascaded_shadows_strip.png"
     )
 ).resolve()
 WEBGL2_SMOKE_PNG = Path(
@@ -913,6 +919,9 @@ def main() -> None:
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
                 "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
                 "glb_rejects_u32_overflow_counts_offsets_sparse_and_invalid_scenes_on_native_and_wasi ... ok",
+                "shadow::tests::one_vs_two_cascades_enclose_frustum_slices_and_stay_within_webgl2_4096_atlas ... ok",
+                "shadow::tests::stationary_world_points_have_zero_texel_crawl_under_camera_translation_and_rotation ... ok",
+                "shadow::tests::zenith_sun_orthographic_camera_and_nan_configs_never_produce_non_finite_matrices ... ok",
                 "[hostile_mem_child] case=calibration_8mib ",
                 "[hostile_mem_child] case=max_budget_valid_glb ",
                 "[hostile_mem_child] case=max_budget_no_tangent_consistent_uv ",
@@ -944,6 +953,9 @@ def main() -> None:
                 "glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy ... ok",
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
                 "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
+                "shadow::tests::one_vs_two_cascades_enclose_frustum_slices_and_stay_within_webgl2_4096_atlas ... ok",
+                "shadow::tests::stationary_world_points_have_zero_texel_crawl_under_camera_translation_and_rotation ... ok",
+                "shadow::tests::zenith_sun_orthographic_camera_and_nan_configs_never_produce_non_finite_matrices ... ok",
                 "out_of_process_hostile_and_max_budget_glb_memory_gate ... ok",
             ],
         )
@@ -1280,6 +1292,8 @@ def main() -> None:
                 "gpu_3d_m2",
                 "--test",
                 "gpu_3d_m3",
+                "--test",
+                "gpu_3d_m4",
                 "--",
                 "--test-threads=1",
                 "--show-output",
@@ -1289,6 +1303,7 @@ def main() -> None:
                 **ci_vk_env,
                 "M2_PROOF_PNG": str(M2_PROOF_STRIP_PNG),
                 "M3_PROOF_PNG": str(M3_PROOF_STRIP_PNG),
+                "M4_PROOF_PNG": str(M4_PROOF_STRIP_PNG),
             },
             require_regex_counts={
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=true ": 1,
@@ -1296,6 +1311,8 @@ def main() -> None:
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Vulkan ": 1,
                 r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan ": 1,
                 rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
+                r"\[gpu_3d_m4\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan ": 1,
+                rf"\[gpu_3d_m4\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored("ci_step_mesh3d_show_output_vulkan", ci_m3d_vk)
@@ -1303,7 +1320,7 @@ def main() -> None:
             "ci_step_mesh3d_show_output_vulkan",
             ci_m3d_vk,
             "Vulkan",
-            MESH3D_3_GPU_BINARIES,
+            MESH3D_4_GPU_BINARIES,
         )
 
         ensure(
@@ -1314,26 +1331,39 @@ def main() -> None:
             M3_PROOF_STRIP_PNG.is_file() and M3_PROOF_STRIP_PNG.stat().st_size > 50_000,
             f"Missing M3 proof strip PNG at {M3_PROOF_STRIP_PNG}",
         )
+        ensure(
+            M4_PROOF_STRIP_PNG.is_file() and M4_PROOF_STRIP_PNG.stat().st_size > 50_000,
+            f"Missing M4 proof strip PNG at {M4_PROOF_STRIP_PNG}",
+        )
         m2_sha = sha256_file(M2_PROOF_STRIP_PNG)
         m3_sha = sha256_file(M3_PROOF_STRIP_PNG)
+        m4_sha = sha256_file(M4_PROOF_STRIP_PNG)
         mw, mh, mbuckets = decode_png_distinct_rgb5(M3_PROOF_STRIP_PNG)
+        m4w, m4h, m4buckets = decode_png_distinct_rgb5(M4_PROOF_STRIP_PNG)
         emit(
             f"M2_PROOF_STRIP={M2_PROOF_STRIP_PNG} BYTES={M2_PROOF_STRIP_PNG.stat().st_size} SHA256={m2_sha}"
         )
         emit(
             f"M3_PROOF_STRIP={M3_PROOF_STRIP_PNG} BYTES={M3_PROOF_STRIP_PNG.stat().st_size} DIM={mw}x{mh} RGB5_BUCKETS={mbuckets} SHA256={m3_sha}"
         )
+        emit(
+            f"M4_PROOF_STRIP={M4_PROOF_STRIP_PNG} BYTES={M4_PROOF_STRIP_PNG.stat().st_size} DIM={m4w}x{m4h} RGB5_BUCKETS={m4buckets} SHA256={m4_sha}"
+        )
         ensure(
             (mw, mh) == (1928, 360) and mbuckets >= 30,
             f"Invalid M3 strip {mw}x{mh} buckets={mbuckets}",
         )
+        ensure(
+            (m4w, m4h) == (1928, 360) and m4buckets >= 30,
+            f"Invalid M4 strip {m4w}x{m4h} buckets={m4buckets}",
+        )
 
-        all_12_test_flags: list[str] = []
-        for gpu_bin in ALL_12_GPU_BINARIES:
-            all_12_test_flags.extend(["--test", gpu_bin])
+        all_13_test_flags: list[str] = []
+        for gpu_bin in ALL_13_GPU_BINARIES:
+            all_13_test_flags.extend(["--test", gpu_bin])
 
         all_vk = run_step(
-            "gpu_engine_render_all_12_tests_mesh3d_vulkan",
+            "gpu_engine_render_all_13_tests_mesh3d_vulkan",
             [
                 "cargo",
                 "test",
@@ -1342,7 +1372,7 @@ def main() -> None:
                 "engine_render",
                 "--features",
                 "mesh3d",
-                *all_12_test_flags,
+                *all_13_test_flags,
                 "--",
                 "--test-threads=1",
                 "--nocapture",
@@ -1352,18 +1382,18 @@ def main() -> None:
             compact_show_output_chatter=True,
         )
         verify_test_results_zero_unexpected_ignored(
-            "gpu_engine_render_all_12_tests_mesh3d_vulkan",
+            "gpu_engine_render_all_13_tests_mesh3d_vulkan",
             all_vk,
             allow_single_look_post_benchmark=True,
         )
         verify_distinct_gpu_binaries_have_backend_banner(
-            "gpu_engine_render_all_12_tests_mesh3d_vulkan",
+            "gpu_engine_render_all_13_tests_mesh3d_vulkan",
             all_vk,
             "Vulkan",
-            ALL_12_GPU_BINARIES,
+            ALL_13_GPU_BINARIES,
         )
 
-        # 6b. GL (10/10 default + 3/3 mesh3d `--show-output` + 12/12 all-mesh3d `--nocapture`)
+        # 6b. GL (10/10 default + 4/4 mesh3d `--show-output` + 13/13 all-mesh3d `--nocapture`)
         ci_def_gl = run_step(
             "ci_step_default_4crates_show_output_gl",
             [
@@ -1418,6 +1448,8 @@ def main() -> None:
                 "gpu_3d_m2",
                 "--test",
                 "gpu_3d_m3",
+                "--test",
+                "gpu_3d_m4",
                 "--",
                 "--test-threads=1",
                 "--show-output",
@@ -1430,6 +1462,8 @@ def main() -> None:
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Gl ": 1,
                 r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl ": 1,
                 rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
+                r"\[gpu_3d_m4\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl ": 1,
+                rf"\[gpu_3d_m4\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored("ci_step_mesh3d_show_output_gl", ci_m3d_gl)
@@ -1437,11 +1471,11 @@ def main() -> None:
             "ci_step_mesh3d_show_output_gl",
             ci_m3d_gl,
             "Gl",
-            MESH3D_3_GPU_BINARIES,
+            MESH3D_4_GPU_BINARIES,
         )
 
         all_gl = run_step(
-            "gpu_engine_render_all_12_tests_mesh3d_gl",
+            "gpu_engine_render_all_13_tests_mesh3d_gl",
             [
                 "cargo",
                 "test",
@@ -1450,7 +1484,7 @@ def main() -> None:
                 "engine_render",
                 "--features",
                 "mesh3d",
-                *all_12_test_flags,
+                *all_13_test_flags,
                 "--",
                 "--test-threads=1",
                 "--nocapture",
@@ -1460,15 +1494,15 @@ def main() -> None:
             compact_show_output_chatter=True,
         )
         verify_test_results_zero_unexpected_ignored(
-            "gpu_engine_render_all_12_tests_mesh3d_gl",
+            "gpu_engine_render_all_13_tests_mesh3d_gl",
             all_gl,
             allow_single_look_post_benchmark=True,
         )
         verify_distinct_gpu_binaries_have_backend_banner(
-            "gpu_engine_render_all_12_tests_mesh3d_gl",
+            "gpu_engine_render_all_13_tests_mesh3d_gl",
             all_gl,
             "Gl",
-            ALL_12_GPU_BINARIES,
+            ALL_13_GPU_BINARIES,
         )
 
         # 7. Default 2D `sprites.wasm` Section-Level Identity Gate vs Raw `main` (`+0 B` & 100%
@@ -1661,7 +1695,7 @@ def main() -> None:
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Patina M3 First Light WebGL2 Smoke</title>
+  <title>Patina M4 First Light WebGL2 Smoke</title>
   <style>html, body { margin: 0; padding: 0; background: #0e121c; overflow: hidden; }</style>
 </head>
 <body>
@@ -1691,9 +1725,17 @@ def main() -> None:
                     "PLAYWRIGHT_PROVENANCE pkg=",
                     "browser_version=",
                     "backend=Some(Gl)",
+                    "shadow_passes=2",
                     "WEBGL2_TAB_MODE_1=first_light_3d: shading mode -> All PBR (Cook-Torrance GGX)",
                     "WEBGL2_TAB_MODE_2=first_light_3d: shading mode -> All StylizedBanded (ADR-0007)",
                     "WEBGL2_TAB_MODE_3=first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)",
+                    "WEBGL2_SHADOW_MODE_1=",
+                    "[first_light_3d] shadow_mode=One Cascade (3x3 PCF)",
+                    "WEBGL2_SHADOW_MODE_2=",
+                    "[first_light_3d] shadow_mode=Shadows Off",
+                    "WEBGL2_SHADOW_MODE_3=",
+                    "[first_light_3d] shadow_mode=Two Cascades (3x3 PCF)",
+                    "SHADOW_MODES=3",
                     "WEBGL2_SMOKE_PASS=1",
                 ],
             )
@@ -1903,7 +1945,7 @@ def main() -> None:
             LOGGED_BYTES < TARGET_R3_RECEIPT_BYTES,
             f"Verification output {LOGGED_BYTES} B exceeded < 168 KiB ({TARGET_R3_RECEIPT_BYTES} B) M3 R3.1 target!",
         )
-        emit(f"\nALL_M3_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}")
+        emit(f"\nALL_M4_GATES_PASSED=1 ALL_M3_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}")
     finally:
         wasi_runner.unlink(missing_ok=True)
 

@@ -166,6 +166,8 @@ pub use math::{
     CameraSnap, DEPTH_RANGE, OBLIQUE_HEIGHT_RANGE, SceneView, SpriteSortKey, ViewportLayout,
     composite_sharp_bilinear_sample, composite_source_texel, ordered_f32_bits, sub_pixel_shift,
 };
+#[cfg(feature = "mesh3d")]
+pub use mesh3d::{DirectionalShadowSettings3d, Mesh3dFrameStats, RenderStats3d, ShadowCaster3d};
 pub use overlay::{OverlayPass, OverlayPassHook, OverlayRenderContext};
 pub use palette::{
     IndexedPng, decode_indexed_png, index_texels, load_indexed_image, palette_lookup,

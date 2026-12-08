@@ -14,6 +14,7 @@
 //! - `[` / `]`: Scrub time of day backward / forward across dawn -> noon -> dusk -> midnight.
 //! - `Space`: Toggle automatic diurnal clock progression.
 //! - `Tab`: Cycle surface shading mode (`Side-by-Side` -> `All PBR` -> `All StylizedBanded`).
+//! - `C`: Cycle directional shadow mode (`Two Cascades (3x3 PCF)` -> `One Cascade (3x3 PCF)` -> `Shadows Off`).
 //! - `Arrow Keys` / `WASD` + `Q` / `E`: Orbit and dolly `OrbitFlyCameraController`.
 //!
 //! Runs natively (`cargo run -p engine --features mesh3d --example first_light_3d`) and in the
@@ -27,7 +28,7 @@ use engine::mesh::{
     encode_multi_node_glb, icosphere, load_glb_from_bytes, plane, torus, uv_sphere,
 };
 use engine::prelude::*;
-use engine::render::mesh3d::{Mesh3dFrameStats, spawn_gltf_scene};
+use engine::render::mesh3d::{DirectionalShadowSettings3d, Mesh3dFrameStats, spawn_gltf_scene};
 use engine::render::{DirectionalLight, RenderFrameStats, RenderPlugin, SkyLight};
 
 const INTERNAL_3D: UVec2 = UVec2::new(320, 180);
@@ -57,6 +58,39 @@ impl ShadingShowcaseMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShadowShowcaseMode {
+    TwoCascadesPcf,
+    OneCascadePcf,
+    ShadowsOff,
+}
+
+impl ShadowShowcaseMode {
+    fn next(self) -> Self {
+        match self {
+            Self::TwoCascadesPcf => Self::OneCascadePcf,
+            Self::OneCascadePcf => Self::ShadowsOff,
+            Self::ShadowsOff => Self::TwoCascadesPcf,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::TwoCascadesPcf => "Two Cascades (3x3 PCF)",
+            Self::OneCascadePcf => "One Cascade (3x3 PCF)",
+            Self::ShadowsOff => "Shadows Off",
+        }
+    }
+
+    fn to_settings(self) -> DirectionalShadowSettings3d {
+        match self {
+            Self::TwoCascadesPcf => DirectionalShadowSettings3d::two_cascades(),
+            Self::OneCascadePcf => DirectionalShadowSettings3d::one_cascade(),
+            Self::ShadowsOff => DirectionalShadowSettings3d::disabled(),
+        }
+    }
+}
+
 struct ShowcaseState {
     sun_entity: Entity,
     moon_entity: Entity,
@@ -66,6 +100,7 @@ struct ShowcaseState {
     orbit: OrbitFlyCameraController,
     paused: bool,
     mode: ShadingShowcaseMode,
+    shadow_mode: ShadowShowcaseMode,
     left_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
     right_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
 }
@@ -406,6 +441,7 @@ fn setup(world: &mut World, res: &mut Resources) {
     };
 
     res.insert(initial_rig.sky);
+    res.insert(DirectionalShadowSettings3d::default());
     res.insert(ShowcaseState {
         sun_entity,
         moon_entity,
@@ -415,6 +451,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         orbit,
         paused: false,
         mode: ShadingShowcaseMode::SideBySide,
+        shadow_mode: ShadowShowcaseMode::TwoCascadesPcf,
         left_materials,
         right_materials,
     });
@@ -476,6 +513,7 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
         scrub_fwd,
         toggle_pause,
         toggle_mode,
+        toggle_shadows,
         orbit_left,
         orbit_right,
         orbit_up,
@@ -490,6 +528,7 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
                 i.key_pressed(KeyCode::BracketRight),
                 i.key_just_pressed(KeyCode::Space),
                 i.key_just_pressed(KeyCode::Tab),
+                i.key_just_pressed(KeyCode::KeyC),
                 i.key_pressed(KeyCode::ArrowLeft) || i.key_pressed(KeyCode::KeyA),
                 i.key_pressed(KeyCode::ArrowRight) || i.key_pressed(KeyCode::KeyD),
                 i.key_pressed(KeyCode::ArrowUp) || i.key_pressed(KeyCode::KeyW),
@@ -526,6 +565,12 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
             apply_shading_mode(&state, assets);
         }
         log::info!("first_light_3d: shading mode -> {}", state.mode.label());
+    }
+
+    if toggle_shadows {
+        state.shadow_mode = state.shadow_mode.next();
+        res.insert(state.shadow_mode.to_settings());
+        log::info!("[first_light_3d] shadow_mode={}", state.shadow_mode.label());
     }
 
     let yaw_delta = (f32::from(u8::from(orbit_right)) - f32::from(u8::from(orbit_left))) * 1.4 * dt;
@@ -728,7 +773,7 @@ fn main() {
                 .copied()
                 .unwrap_or_default();
             log::info!(
-                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} total_draws={}",
+                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} shadow_passes={} shadow_draws={} total_draws={}",
                 rendered_frames,
                 stats.backend,
                 stats.logical_size.x,
@@ -736,6 +781,8 @@ fn main() {
                 stats.scale,
                 s3d.drawn_submeshes,
                 s3d.draw_calls,
+                s3d.shadow_passes,
+                s3d.shadow_caster_draws,
                 stats.draw_calls,
             );
         }

@@ -1,12 +1,16 @@
-// Phase 2 3D Route A2 First-Light Surface Shader (ADR-0010 Milestone M2):
+// Phase 2 3D Route A2 Surface & Stabilized Cascaded Shadow Shader (ADR-0010 Milestones M2–M4):
 // - Matches `engine_mesh::Vertex3d` (64 B, @location(0..4)) and `engine_mesh::MeshInstanceGpu`
 //   (128 B, @location(5..12): 5 + 8 = 13 <= 16 WebGL2 vertex attributes, 0 storage buffers).
 // - Matches `engine_mesh::MaterialUniform3d` (96 B) bit-for-bit.
 // - Supports both `ShadingModel3d::Pbr` (punctual-calibrated Cook-Torrance GGX + Schlick Fresnel
 //   + hemispherical `SkyLight`) and `ShadingModel3d::StylizedBanded` (`ADR-0007` §2 wrapped
-//   ceiling bands `Band_s(wrap(N·L))`, `Sky(N)`, `E_ref(+Y)` ratio, and view-grazing rim lift).
-// - 100% WebGL2 / GLSL ES 3.00 compatible (uniform control-flow texture sampling, 0 storage
-//   buffers, 0 deny-listed bitfield builtins, 0 integer vector `mix`).
+//   ceiling bands `Band_s(wrap(N·L))`, `v_k` shadow visibility, `Sky(N)`, unoccluded `E_ref(+Y)`
+//   ratio, and view-grazing rim lift).
+// - Evaluates 1- or 2-cascade stabilized directional shadows from a 2D `Depth24Plus` atlas using
+//   `textureSampleCompareLevel` + `sampler_comparison` (`3×3` 9-tap hardware-bilinear PCF or 1-tap
+//   texel-centered hard step; 0 implicit-derivative depth compares, 0 depth-array bindings).
+// - 100% WebGL2 / GLSL ES 3.00 compatible (uniform control-flow `textureSample`, non-uniform-safe
+//   `textureSampleCompareLevel`, 0 storage buffers, 0 deny-listed bitfield builtins, 0 int `mix`).
 
 const PI: f32 = 3.141592653589793;
 const MAX_DIR_LIGHTS: u32 = 4u;
@@ -46,6 +50,21 @@ struct LightRig3dUniform {
     dir_colors: array<vec4<f32>, 4>,
 };
 
+struct Shadow3dUniform {
+    // World -> cascade [0, 1]-depth orthographic clip matrices (Cascade 0 and Cascade 1).
+    cascade_view_proj: array<mat4x4<f32>, 2>,
+    // [c]: (scale_u, scale_v, offset_u, offset_v) mapping [0, 1]^2 tile UV -> atlas UV.
+    cascade_uv_scale_offset: array<vec4<f32>, 2>,
+    // [c]: (u_min, v_min, u_max, v_max) inner PCF-safe clamp rect inside cascade tile.
+    cascade_uv_bounds: array<vec4<f32>, 2>,
+    // x: cascade_0_split_far, y: max_distance, z: cascade_0_world_texel_size, w: cascade_1_world_texel_size
+    splits_and_texel_sizes: vec4<f32>,
+    // x: normal_bias_texels, y: receiver_depth_bias, z: 1.0 / atlas_width, w: 1.0 / atlas_height
+    bias_and_inv_atlas: vec4<f32>,
+    // x: enabled (0/1), y: cascade_count (1/2), z: shadowed_dir_index (0..3), w: pcf_3x3 (0/1)
+    flags: vec4<u32>,
+};
+
 // Exact 96-byte mirror of `engine_mesh::MaterialUniform3d`.
 struct MaterialUniform3d {
     base_color_linear: vec4<f32>,
@@ -64,6 +83,9 @@ struct MaterialUniform3d {
 
 @group(0) @binding(0) var<uniform> frame: Frame3dUniform;
 @group(0) @binding(1) var<uniform> lights: LightRig3dUniform;
+@group(0) @binding(2) var shadow_atlas_tex: texture_depth_2d;
+@group(0) @binding(3) var shadow_comp_sampler: sampler_comparison;
+@group(0) @binding(4) var<uniform> shadows: Shadow3dUniform;
 
 @group(1) @binding(0) var<uniform> material: MaterialUniform3d;
 @group(1) @binding(1) var base_color_tex: texture_2d<f32>;
@@ -96,6 +118,7 @@ struct MeshVaryings {
     @location(2) world_tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) color: vec4<f32>,
+    @location(5) receive_shadow: f32,
 };
 
 @vertex
@@ -105,7 +128,8 @@ fn vs_main(in: MeshVertexInput) -> MeshVaryings {
     let world_pos = world_p4.xyz;
 
     // `normal_col0..2` already holds `(M_3x3^-1)^T`, which preserves outward normal orientation
-    // even under negative-determinant mirrored transforms (`det_sign` stored in `normal_col0.w`).
+    // even under negative-determinant mirrored transforms (`det_sign` stored in `normal_col0.w`,
+    // `no_receive_shadow` flag stored in `normal_col1.w`).
     let normal_mat = mat3x3<f32>(
         in.normal_col0.xyz,
         in.normal_col1.xyz,
@@ -125,7 +149,119 @@ fn vs_main(in: MeshVertexInput) -> MeshVaryings {
     out.world_tangent = vec4<f32>(world_t, in.tangent.w * det_sign);
     out.uv = in.uv0 * material.uv_scale_offset.xy + material.uv_scale_offset.zw;
     out.color = in.color0 * in.tint_rgba;
+    out.receive_shadow = select(1.0, 0.0, in.normal_col1.w > 0.5);
     return out;
+}
+
+fn sample_shadow_cascade(
+    scale_off: vec4<f32>,
+    bounds: vec4<f32>,
+    tile_uv: vec2<f32>,
+    clip_z: f32,
+) -> f32 {
+    let uv_center = tile_uv * scale_off.xy + scale_off.zw;
+    let depth_ref = clamp(clip_z - shadows.bias_and_inv_atlas.y, 0.0, 1.0);
+    let texel_step = shadows.bias_and_inv_atlas.zw;
+
+    if (shadows.flags.w != 0u) {
+        var acc: f32 = 0.0;
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                let uv = clamp(
+                    uv_center + vec2<f32>(f32(dx), f32(dy)) * texel_step,
+                    bounds.xy,
+                    bounds.zw,
+                );
+                acc = acc + textureSampleCompareLevel(
+                    shadow_atlas_tex,
+                    shadow_comp_sampler,
+                    uv,
+                    depth_ref,
+                );
+            }
+        }
+        return acc * (1.0 / 9.0);
+    }
+
+    // `pcf_3x3 == false`: snap to exact shadow texel centre so the linear comparison sampler
+    // evaluates a crisp 1-tap binary `{0.0, 1.0}` comparison step without needing a 2nd sampler.
+    let snapped_uv = clamp(
+        (floor(uv_center / max(texel_step, vec2<f32>(1e-6))) + vec2<f32>(0.5)) * texel_step,
+        bounds.xy,
+        bounds.zw,
+    );
+    return textureSampleCompareLevel(shadow_atlas_tex, shadow_comp_sampler, snapped_uv, depth_ref);
+}
+
+fn evaluate_directional_shadow(
+    world_pos: vec3<f32>,
+    n_geom: vec3<f32>,
+    l_dir: vec3<f32>,
+) -> f32 {
+    if (shadows.flags.x == 0u) {
+        return 1.0;
+    }
+    let view_pos = frame.view * vec4<f32>(world_pos, 1.0);
+    let view_depth = -view_pos.z;
+    let max_dist = shadows.splits_and_texel_sizes.y;
+    if (view_depth > max_dist) {
+        return 1.0;
+    }
+
+    let slope_scale = clamp(1.0 - max(dot(n_geom, l_dir), 0.0), 0.20, 1.0);
+    let normal_bias_texels = shadows.bias_and_inv_atlas.x;
+
+    let texel_c0 = shadows.splits_and_texel_sizes.z;
+    let p_c0 = world_pos + n_geom * (normal_bias_texels * texel_c0 * slope_scale);
+    let clip_c0 = shadows.cascade_view_proj[0] * vec4<f32>(p_c0, 1.0);
+    let tile_uv_c0 = vec2<f32>(clip_c0.x * 0.5 + 0.5, 0.5 - clip_c0.y * 0.5);
+
+    if (shadows.flags.y <= 1u) {
+        if (any(tile_uv_c0 < vec2<f32>(0.002))
+            || any(tile_uv_c0 > vec2<f32>(0.998))
+            || clip_c0.z > 1.0)
+        {
+            return 1.0;
+        }
+        return sample_shadow_cascade(
+            shadows.cascade_uv_scale_offset[0],
+            shadows.cascade_uv_bounds[0],
+            tile_uv_c0,
+            clip_c0.z,
+        );
+    }
+
+    // 2-cascade inner-margin selection: prefer Cascade 0 while inside its split & safe inner UV box,
+    // seamlessly falling back to Cascade 1 across `[split_0, max_distance]`.
+    let in_c0_split = view_depth <= shadows.splits_and_texel_sizes.x;
+    let in_c0_box = all(tile_uv_c0 >= vec2<f32>(0.01))
+        && all(tile_uv_c0 <= vec2<f32>(0.99))
+        && clip_c0.z <= 1.0;
+    if (in_c0_split && in_c0_box) {
+        return sample_shadow_cascade(
+            shadows.cascade_uv_scale_offset[0],
+            shadows.cascade_uv_bounds[0],
+            tile_uv_c0,
+            clip_c0.z,
+        );
+    }
+
+    let texel_c1 = shadows.splits_and_texel_sizes.w;
+    let p_c1 = world_pos + n_geom * (normal_bias_texels * texel_c1 * slope_scale);
+    let clip_c1 = shadows.cascade_view_proj[1] * vec4<f32>(p_c1, 1.0);
+    let tile_uv_c1 = vec2<f32>(clip_c1.x * 0.5 + 0.5, 0.5 - clip_c1.y * 0.5);
+    if (any(tile_uv_c1 < vec2<f32>(0.002))
+        || any(tile_uv_c1 > vec2<f32>(0.998))
+        || clip_c1.z > 1.0)
+    {
+        return 1.0;
+    }
+    return sample_shadow_cascade(
+        shadows.cascade_uv_scale_offset[1],
+        shadows.cascade_uv_bounds[1],
+        tile_uv_c1,
+        clip_c1.z,
+    );
 }
 
 fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
@@ -311,6 +447,8 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     let sky_irradiance = evaluate_sky_irradiance(n.y);
     let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
 
+    let receive_shadows = in.receive_shadow > 0.5 && shadows.flags.x != 0u;
+
     var out_linear = vec3<f32>(0.0);
 
     if (shading_mode == 1u) {
@@ -320,17 +458,29 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
         let bands = max(bitcast<f32>(material.flags.w), 1.0);
 
         var e_dir = vec3<f32>(0.0);
+        var primary_sun_vis: f32 = 1.0;
         for (var k: u32 = 0u; k < dir_count; k = k + 1u) {
             let l_dir = normalize(lights.dir_directions[k].xyz);
+            var v_k: f32 = 1.0;
+            if (receive_shadows && k == shadows.flags.z) {
+                v_k = evaluate_directional_shadow(in.world_pos, n_geom, l_dir);
+                if (k == 0u) {
+                    primary_sun_vis = v_k;
+                }
+            }
             let ndl = dot(n, l_dir);
             let b_val = adr0007_band(adr0007_wrap(ndl, wrap_w), bands);
-            e_dir = e_dir + lights.dir_colors[k].xyz * b_val;
+            e_dir = e_dir + lights.dir_colors[k].xyz * v_k * b_val;
         }
         var e_total = e_dir + sky_irradiance * ao;
 
         if (rim_strength > 0.0) {
             let rim = rim_strength * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0);
-            let primary_sun = select(vec3<f32>(0.0), lights.dir_colors[0].xyz, dir_count >= 1u);
+            let primary_sun = select(
+                vec3<f32>(0.0),
+                lights.dir_colors[0].xyz * primary_sun_vis,
+                dir_count >= 1u,
+            );
             let rim_tint = sky_irradiance * 0.5 + primary_sun * 0.35;
             e_total = e_total + rim * rim_tint * clamp(0.5 + 0.5 * n.y, 0.15, 1.0);
         }
@@ -346,16 +496,22 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
         var direct_sum = vec3<f32>(0.0);
         for (var k: u32 = 0u; k < dir_count; k = k + 1u) {
             let l_dir = normalize(lights.dir_directions[k].xyz);
-            direct_sum = direct_sum + evaluate_pbr_directional(
-                n,
-                v,
-                l_dir,
-                lights.dir_colors[k].xyz,
-                albedo,
-                f0,
-                metallic,
-                roughness,
-            );
+            var v_k: f32 = 1.0;
+            if (receive_shadows && k == shadows.flags.z) {
+                v_k = evaluate_directional_shadow(in.world_pos, n_geom, l_dir);
+            }
+            if (v_k > 0.0) {
+                direct_sum = direct_sum + evaluate_pbr_directional(
+                    n,
+                    v,
+                    l_dir,
+                    lights.dir_colors[k].xyz * v_k,
+                    albedo,
+                    f0,
+                    metallic,
+                    roughness,
+                );
+            }
         }
 
         let f_env = f_schlick_roughness(n_dot_v, f0, roughness);

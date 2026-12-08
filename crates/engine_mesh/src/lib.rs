@@ -12,6 +12,7 @@ pub mod gltf_loader;
 pub mod material;
 pub mod primitives;
 pub mod projection;
+pub mod shadow;
 pub mod vertex;
 
 pub use gltf_loader::{
@@ -41,6 +42,12 @@ pub use projection::{
     Camera3d, Frustum3d, FrustumPlane3d, OBLIQUE_HEIGHT_RANGE_3D, OrbitFlyCameraController,
     Projection3d, Ray3d, RenderResolution3d, SkyMode3d, ndc_triangle_signed_area,
     oblique_view_proj_xyh, oblique_view_proj_yup_meters,
+};
+pub use shadow::{
+    DirectionalShadowConfig3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MAX_SHADOW_CASCADE_RESOLUTION,
+    MIN_SHADOW_CASCADE_RESOLUTION, SHADOW_CASCADE_GUARD_TEXELS, ShadowCascadeCount3d,
+    StabilizedDirectionalShadowPlan3d, StabilizedShadowCascade3d, build_world_origin_light_basis,
+    compute_stabilized_directional_cascades,
 };
 pub use vertex::{
     Aabb3d, BoundingSphere3d, IndexBuffer3d, Mesh3d, MeshAsset, MeshInstanceGpu,

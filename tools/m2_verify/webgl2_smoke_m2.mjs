@@ -90,6 +90,12 @@ const EXPECTED_TAB_MODE_LINES = [
   'first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)',
 ];
 
+const EXPECTED_SHADOW_MODE_LINES = [
+  '[first_light_3d] shadow_mode=One Cascade (3x3 PCF)',
+  '[first_light_3d] shadow_mode=Shadows Off',
+  '[first_light_3d] shadow_mode=Two Cascades (3x3 PCF)',
+];
+
 let browser;
 try {
   browser = await chromium.launch({
@@ -135,6 +141,7 @@ try {
 
   const consoleLogs = [];
   const tabModeLines = [];
+  const shadowModeLines = [];
   const errors = [];
   let readyLine = null;
   const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
@@ -150,6 +157,9 @@ try {
     }
     if (text.includes('first_light_3d: shading mode ->')) {
       tabModeLines.push(text.trim());
+    }
+    if (text.includes('[first_light_3d] shadow_mode=')) {
+      shadowModeLines.push(text.trim());
     }
   });
   page.on('pageerror', (err) => {
@@ -176,6 +186,10 @@ try {
   console.log(`WEBGL2_READY_LOG=${readyLine}`);
   if (!readyLine.includes('backend=Some(Gl)')) {
     console.error(`Expected WebGL2 Backend::Gl, got: ${readyLine}`);
+    process.exit(1);
+  }
+  if (!readyLine.includes('shadow_passes=2')) {
+    console.error(`Expected M4 2-cascade shadow prepass active on startup (shadow_passes=2), got: ${readyLine}`);
     process.exit(1);
   }
   const subMatch = readyLine.match(/submeshes=(\d+)/);
@@ -217,6 +231,26 @@ try {
     }
   }
 
+  for (let press = 0; press < EXPECTED_SHADOW_MODE_LINES.length; press += 1) {
+    const prevCount = shadowModeLines.length;
+    await page.keyboard.press('KeyC');
+    const shadowDeadline = Date.now() + 5000;
+    while (shadowModeLines.length <= prevCount && errors.length === 0 && Date.now() < shadowDeadline) {
+      await waitRenderedAnimationFrames(page, 1);
+    }
+    await waitRenderedAnimationFrames(page, 3);
+    const expectedSub = EXPECTED_SHADOW_MODE_LINES[press];
+    const observed = shadowModeLines[press] || '<missing>';
+    console.log(`WEBGL2_SHADOW_MODE_${press + 1}=${observed}`);
+    if (!observed.includes(expectedSub)) {
+      console.error(
+        `Expected KeyC press ${press + 1} to log "${expectedSub}", got "${observed}".\nCONSOLE_TRANSCRIPT:\n` +
+          consoleLogs.join('\n')
+      );
+      process.exit(1);
+    }
+  }
+
   if (errors.length > 0) {
     console.error('WEBGL2_POST_INPUT_ERRORS:\n' + errors.join('\n'));
     console.error('CONSOLE_TRANSCRIPT:\n' + consoleLogs.join('\n'));
@@ -241,7 +275,7 @@ try {
   }
   const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
   console.log(
-    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
+    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
   );
 } finally {
   if (browser) await browser.close();

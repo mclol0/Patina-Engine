@@ -10,8 +10,9 @@ use engine_core::{
 };
 use engine_ecs::{Children, Name, Parent};
 use engine_mesh::{
-    Camera3d, GltfSceneAsset, MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu,
-    RenderResolution3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
+    Camera3d, DirectionalShadowConfig3d, GltfSceneAsset, MAX_GLTF_HIERARCHY_DEPTH, Mesh3d,
+    MeshAsset, MeshInstanceGpu, RenderResolution3d, ShadowCascadeCount3d, SkyMode3d,
+    StandardMaterial3d, is_mirrored_winding,
 };
 use glam::{Mat4, Vec3};
 
@@ -33,6 +34,88 @@ pub const MAX_HIERARCHY_DEPTH_3D: usize = MAX_GLTF_HIERARCHY_DEPTH + 16;
 
 static WARNED_NATIVE_RESOLUTION_PRE_M7: AtomicBool = AtomicBool::new(false);
 static WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D: AtomicBool = AtomicBool::new(false);
+
+/// Optional `Resources` configuration activating Milestone `M4` stabilized directional cascaded
+/// shadows (`Depth24Plus` + `sampler_comparison` `3×3` PCF) when `enabled == true` (`ADR-0010` `M4`).
+///
+/// When absent from `Resources` or when `enabled == false`, zero directional shadow passes execute
+/// and a `1×1` unoccluded fallback depth texture is bound (`v_k = 1.0`), preserving `M2`/`M3`
+/// scenes bit-for-bit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalShadowSettings3d {
+    /// Master enable switch (`true` by default when inserted into `Resources`).
+    pub enabled: bool,
+    /// Stabilized cascade & bias parameters (`Two` `1024²` cascades + `3×3` PCF by default).
+    pub config: DirectionalShadowConfig3d,
+}
+
+impl Default for DirectionalShadowSettings3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            config: DirectionalShadowConfig3d::default(),
+        }
+    }
+}
+
+impl DirectionalShadowSettings3d {
+    /// Two stabilized texel-snapped square cascades (`2*S × S` atlas) with `3×3` PCF (`Default`).
+    #[inline]
+    pub fn two_cascades() -> Self {
+        Self::default()
+    }
+
+    /// Single stabilized square cascade (`S × S` atlas) with `3×3` PCF.
+    #[inline]
+    pub fn one_cascade() -> Self {
+        Self {
+            enabled: true,
+            config: DirectionalShadowConfig3d {
+                cascades: ShadowCascadeCount3d::One,
+                ..DirectionalShadowConfig3d::default()
+            },
+        }
+    }
+
+    /// Explicitly disabled shadow resource (`v_k = 1.0`, zero shadow prepasses).
+    #[inline]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            config: DirectionalShadowConfig3d::default(),
+        }
+    }
+
+    /// Overrides per-cascade square resolution `S` (`256..=2048`).
+    #[inline]
+    pub fn with_resolution(mut self, cascade_resolution: u32) -> Self {
+        self.config.cascade_resolution = cascade_resolution;
+        self
+    }
+
+    /// Overrides maximum shadow distance in metres (`> near`).
+    #[inline]
+    pub fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.config.max_distance = max_distance;
+        self
+    }
+
+    /// Enables or disables `3×3` 9-tap PCF filtering (`false` = 1-tap hard shadow comparison).
+    #[inline]
+    pub fn with_pcf_3x3(mut self, pcf_3x3: bool) -> Self {
+        self.config.pcf_3x3 = pcf_3x3;
+        self
+    }
+}
+
+/// Optional per-entity shadow-caster override component (`ADR-0010` `M4`).
+///
+/// By default, `Mesh3d` entities with `cast_shadows: true` cast directional shadows from `Opaque`
+/// and `AlphaMode3d::Mask` submeshes while `AlphaMode3d::Blend` submeshes do not write opaque
+/// shadow depth. Attaching `ShadowCaster3d(false)` suppresses shadow casting for the entity;
+/// attaching `ShadowCaster3d(true)` also opts `AlphaMode3d::Blend` submeshes into shadow casting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowCaster3d(pub bool);
 
 /// Extracted active 3D camera for the current frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +198,10 @@ pub struct ExtractedMeshItem3d {
     pub instance: MeshInstanceGpu,
     /// `true` when `det(M_3x3) < 0` (`FrontFace::Cw` pipeline variant).
     pub mirrored: bool,
+    /// `true` when this entity participates in the directional shadow depth prepass.
+    pub cast_shadows: bool,
+    /// `true` when an explicit `ShadowCaster3d(true)` opted `Blend` submeshes into shadow casting.
+    pub blend_shadow_opted_in: bool,
 }
 
 /// Render-world 3D frame payload written by [`extract_mesh3d`].
@@ -127,6 +214,8 @@ pub struct ExtractedScene3d {
     pub camera: ExtractedCamera3d,
     /// Unified 3D light rig.
     pub lights: ExtractedLightRig3d,
+    /// Optional stabilized directional shadow configuration extracted from `Resources`.
+    pub shadow_settings: Option<DirectionalShadowSettings3d>,
     /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
     pub meshes: Vec<ExtractedMeshItem3d>,
     /// Per-frame memoization table `(world_matrix, root_depth)` reused across frames to avoid
@@ -502,6 +591,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
                 transform: Transform::IDENTITY,
             },
             lights: ExtractedLightRig3d::default(),
+            shadow_settings: None,
             meshes: Vec::new(),
             interp_cache: HashMap::new(),
             scratch_chain: Vec::with_capacity(16),
@@ -523,6 +613,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         transform: cam_transform,
     };
     scene.lights.directionals.clear();
+    scene.shadow_settings = res.get::<DirectionalShadowSettings3d>().copied();
     scene.meshes.clear();
 
     // Extract 3D light rig independently of 2D `LookSettings::lighting.enabled` (`ADR-0010` §5.1).
@@ -601,10 +692,11 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         let mut q = world.query::<(
             Entity,
             &Mesh3d,
+            Option<&ShadowCaster3d>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        for (entity, mesh3d, vis, inh) in q.iter() {
+        for (entity, mesh3d, shadow_override, vis, inh) in q.iter() {
             if hidden(vis, inh) {
                 continue;
             }
@@ -620,8 +712,14 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             if !world_matrix.is_finite() {
                 continue;
             }
-            let instance = MeshInstanceGpu::from_world_matrix(world_matrix, mesh3d.tint);
+            let mut instance = MeshInstanceGpu::from_world_matrix(world_matrix, mesh3d.tint);
+            if !mesh3d.receive_shadows {
+                instance.normal_col1[3] = 1.0;
+            }
             let mirrored = is_mirrored_winding(world_matrix);
+            let cast_shadows = mesh3d.cast_shadows && shadow_override.is_none_or(|ov| ov.0);
+            let blend_shadow_opted_in =
+                mesh3d.cast_shadows && shadow_override.is_some_and(|ov| ov.0);
             scene.meshes.push(ExtractedMeshItem3d {
                 entity_bits: entity.to_bits().get(),
                 mesh: mesh3d.mesh.clone(),
@@ -629,6 +727,8 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
                 world_matrix,
                 instance,
                 mirrored,
+                cast_shadows,
+                blend_shadow_opted_in,
             });
         }
     }

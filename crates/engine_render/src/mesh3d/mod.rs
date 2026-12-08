@@ -18,9 +18,11 @@ mod gpu_cache;
 mod pass;
 
 pub use extract::{
-    ExtractedCamera3d, ExtractedDirLight3d, ExtractedLightRig3d, ExtractedMeshItem3d,
-    ExtractedScene3d, MAX_DIR_LIGHTS_3D, MAX_HIERARCHY_DEPTH_3D, SpawnedGltfScene, extract_mesh3d,
-    spawn_gltf_scene,
+    DirectionalShadowSettings3d, ExtractedCamera3d, ExtractedDirLight3d, ExtractedLightRig3d,
+    ExtractedMeshItem3d, ExtractedScene3d, MAX_DIR_LIGHTS_3D, MAX_HIERARCHY_DEPTH_3D,
+    ShadowCaster3d, SpawnedGltfScene, extract_mesh3d, spawn_gltf_scene,
 };
 pub use gpu_cache::{CpuMipLevel, Mesh3dGpuCache, build_cpu_mipmap_chain};
-pub use pass::{MESH3D_WGSL, Mesh3dFrameStats, Mesh3dState, Tonemap3d};
+pub use pass::{
+    MESH3D_WGSL, Mesh3dFrameStats, Mesh3dState, RenderStats3d, SHADOW3D_WGSL, Tonemap3d,
+};

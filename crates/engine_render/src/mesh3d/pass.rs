@@ -1,21 +1,28 @@
-//! `Route A2` (`PixelArtSceneTarget`) `Opaque3d` render pass, frustum culling, and WebGL2-safe
-//! instanced batching (`ADR-0010` §4.1.2).
+//! `Route A2` (`PixelArtSceneTarget`) `Opaque3d` render pass, stabilized 1/2-cascade
+//! `Depth24Plus` + `sampler_comparison` directional shadow prepass (`M4`), frustum culling, and
+//! WebGL2-safe instanced batching (`ADR-0010` §4.1.2 & §4.3).
 
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use engine_assets::AssetServer;
 use engine_core::{Color, Resources};
-use engine_mesh::{AlphaMode3d, Camera3d, Frustum3d, MeshInstanceGpu, Vertex3d};
-use glam::Mat4;
+use engine_mesh::{
+    AlphaMode3d, Camera3d, Frustum3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MeshInstanceGpu, Vertex3d,
+    compute_stabilized_directional_cascades,
+};
+use glam::{Mat4, UVec2};
 
 use super::extract::{ExtractedScene3d, MAX_DIR_LIGHTS_3D};
 use super::gpu_cache::Mesh3dGpuCache;
 use crate::gpu::GpuContext;
 use crate::scene_target::SceneTarget;
 
-/// WGSL source of the Milestone `M2` 3D surface shader (`mesh3d.wgsl`).
+/// WGSL source of the 3D surface & stabilized `3×3` PCF shadow-receiver shader (`mesh3d.wgsl`).
 pub const MESH3D_WGSL: &str = include_str!("../shaders/mesh3d.wgsl");
+
+/// WGSL source of the Milestone `M4` directional shadow depth-prepass shader (`shadow3d.wgsl`).
+pub const SHADOW3D_WGSL: &str = include_str!("shadow3d.wgsl");
 
 /// Tone-mapping operator applied to `ShadingModel3d::Pbr` linear radiance before `sRGB` encode.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,15 +41,22 @@ pub enum Tonemap3d {
 pub struct Mesh3dFrameStats {
     /// Whether `Route A2` (`Opaque3d` into `SceneTarget`) executed this frame.
     pub active: bool,
-    /// Submesh instances drawn after frustum culling.
+    /// Submesh instances drawn in the main colour pass after frustum culling.
     pub drawn_submeshes: u32,
-    /// Submesh instances culled by [`Frustum3d`].
+    /// Submesh instances culled by [`Frustum3d`] in the main colour pass.
     pub culled_submeshes: u32,
-    /// Indexed instanced draw calls recorded inside `Opaque3d`.
+    /// Indexed instanced draw calls recorded in the main colour pass.
     pub draw_calls: u32,
     /// Directional lights packed into `LightRig3dUniform`.
     pub directional_lights: u32,
+    /// Active directional shadow cascade views rendered in the `Depth24Plus` shadow prepass (`0`, `1`, or `2`).
+    pub shadow_passes: u32,
+    /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
+    pub shadow_caster_draws: u32,
 }
+
+/// Alias exposing 3D frame & directional shadow statistics (`ADR-0010` Milestone `M4`).
+pub type RenderStats3d = Mesh3dFrameStats;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -65,6 +79,23 @@ struct LightRig3dUniform {
     counts: [u32; 4],
     dir_directions: [[f32; 4]; MAX_DIR_LIGHTS_3D],
     dir_colors: [[f32; 4]; MAX_DIR_LIGHTS_3D],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Shadow3dUniform {
+    cascade_view_proj: [[[f32; 4]; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    cascade_uv_scale_offset: [[f32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    cascade_uv_bounds: [[f32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    splits_and_texel_sizes: [f32; 4],
+    bias_and_inv_atlas: [f32; 4],
+    flags: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ShadowCascadeUniform {
+    view_proj: [[f32; 4]; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,6 +121,27 @@ impl PipelineKey3d {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ShadowPipelineKey3d {
+    mirrored_cw: bool,
+    double_sided: bool,
+    alpha_mask: bool,
+}
+
+impl ShadowPipelineKey3d {
+    fn variant_index(self) -> usize {
+        (usize::from(self.double_sided) << 1) | usize::from(self.mirrored_cw)
+    }
+
+    fn from_variant_index(idx: usize, alpha_mask: bool) -> Self {
+        Self {
+            mirrored_cw: (idx & 1) != 0,
+            double_sided: (idx & 2) != 0,
+            alpha_mask,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PreparedDraw3d {
     pipeline: PipelineKey3d,
@@ -111,14 +163,59 @@ struct InstancedBatch3d {
     instances: Range<u32>,
 }
 
+#[derive(Debug, Clone)]
+struct PreparedShadowDraw3d {
+    pipeline: ShadowPipelineKey3d,
+    mesh_id: u64,
+    first_index: u32,
+    index_count: u32,
+    material_id: Option<u64>,
+    instance: MeshInstanceGpu,
+}
+
+#[derive(Debug, Clone)]
+struct ShadowBatch3d {
+    pipeline: ShadowPipelineKey3d,
+    mesh_id: u64,
+    first_index: u32,
+    index_count: u32,
+    material_id: Option<u64>,
+    instances: Range<u32>,
+}
+
+struct ShadowAtlasGpu3d {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: UVec2,
+}
+
 /// Lazy GPU state for 3D rendering, instantiated by [`crate::Renderer`] only on the first frame an
 /// [`ExtractedScene3d`] is present so pure 2D apps incur zero GPU pipeline or buffer allocations.
 pub struct Mesh3dState {
     cache: Mesh3dGpuCache,
+    frame_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
+    shadow_buffer: wgpu::Buffer,
+    shadow_comp_sampler: wgpu::Sampler,
+    _fallback_shadow_tex: wgpu::Texture,
+    fallback_shadow_view: wgpu::TextureView,
+    shadow_atlas: Option<ShadowAtlasGpu3d>,
+    bound_shadow_atlas_size: Option<UVec2>,
     frame_bind_group: wgpu::BindGroup,
     pipelines: [wgpu::RenderPipeline; 8],
+    shadow_shader: wgpu::ShaderModule,
+    shadow_opaque_layout: wgpu::PipelineLayout,
+    shadow_mask_layout: wgpu::PipelineLayout,
+    shadow_bias_key: (i32, u32),
+    shadow_opaque_pipelines: [wgpu::RenderPipeline; 4],
+    shadow_mask_pipelines: [wgpu::RenderPipeline; 4],
+    shadow_cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    shadow_cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    active_shadow_cascades: usize,
+    shadow_viewports: [[u32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    scratch_shadow: Vec<PreparedShadowDraw3d>,
+    shadow_batches: [Vec<ShadowBatch3d>; MAX_DIRECTIONAL_SHADOW_CASCADES],
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instances: Vec<MeshInstanceGpu>,
@@ -135,6 +232,7 @@ impl std::fmt::Debug for Mesh3dState {
         f.debug_struct("Mesh3dState")
             .field("cache", &self.cache)
             .field("instance_capacity", &self.instance_capacity)
+            .field("active_shadow_cascades", &self.active_shadow_cascades)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -212,8 +310,9 @@ const INSTANCE3D_ATTRIBUTES: [wgpu::VertexAttribute; 8] = [
 ];
 
 impl Mesh3dState {
-    /// Compiles `mesh3d.wgsl` and creates the 8 `(FrontFace::Ccw|Cw, cull, blend)` pipelines
-    /// targeting `SceneTarget` (`Rgba8Unorm` + `Depth24Plus`).
+    /// Compiles `mesh3d.wgsl` and `shadow3d.wgsl`, initializes the `1×1` `Depth24Plus` unoccluded
+    /// fallback shadow texture + `sampler_comparison`, and creates the WebGL2-safe main & shadow
+    /// render pipelines.
     pub fn new(gpu: &GpuContext) -> Self {
         let cache = Mesh3dGpuCache::new(gpu);
 
@@ -250,6 +349,36 @@ impl Mesh3dState {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                Shadow3dUniform,
+                            >(
+                            )
+                                as u64),
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -265,20 +394,63 @@ impl Mesh3dState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let frame_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh3d_frame_bg"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lights_buffer.as_entire_binding(),
-                },
-            ],
+        let shadow_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh3d_shadow_ubo"),
+            size: std::mem::size_of::<Shadow3dUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+
+        let shadow_comp_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mesh3d_shadow_comparison_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        // Create and clear the single-sampled (`sample_count: 1`) `1×1` `Depth24Plus` fallback
+        // shadow texture once to `1.0` so non-shadowed frames incur zero extra render passes.
+        let (fallback_shadow_tex, fallback_shadow_view) =
+            create_shadow_depth_texture(&gpu.device, UVec2::ONE, "mesh3d_shadow_fallback_1x1");
+        {
+            let mut init_enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mesh3d_shadow_fallback_clear"),
+                });
+            let _pass = init_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mesh3d_shadow_fallback_clear_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &fallback_shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            drop(_pass);
+            gpu.queue.submit([init_enc.finish()]);
+        }
+
+        let frame_bind_group = create_frame_bind_group(
+            &gpu.device,
+            &frame_layout,
+            &frame_buffer,
+            &lights_buffer,
+            &fallback_shadow_view,
+            &shadow_comp_sampler,
+            &shadow_buffer,
+        );
 
         let shader = gpu
             .device
@@ -299,15 +471,127 @@ impl Mesh3dState {
             create_mesh3d_pipeline(&gpu.device, &shader, &pipeline_layout, key)
         });
 
+        let shadow_cascade_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("mesh3d_shadow_cascade_bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                ShadowCascadeUniform,
+                            >(
+                            )
+                                as u64),
+                        },
+                        count: None,
+                    }],
+                });
+        let shadow_cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES] =
+            std::array::from_fn(|ci| {
+                gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if ci == 0 {
+                        "mesh3d_shadow_cascade0_ubo"
+                    } else {
+                        "mesh3d_shadow_cascade1_ubo"
+                    }),
+                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        let shadow_cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES] =
+            std::array::from_fn(|ci| {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh3d_shadow_cascade_bg"),
+                    layout: &shadow_cascade_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: shadow_cascade_buffers[ci].as_entire_binding(),
+                    }],
+                })
+            });
+
+        let shadow_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shadow3d.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(SHADOW3D_WGSL.into()),
+            });
+        let shadow_opaque_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh3d_shadow_opaque_layout"),
+                    bind_group_layouts: &[Some(&shadow_cascade_bgl)],
+                    immediate_size: 0,
+                });
+        let shadow_mask_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("mesh3d_shadow_mask_layout"),
+                    bind_group_layouts: &[Some(&shadow_cascade_bgl), Some(cache.material_layout())],
+                    immediate_size: 0,
+                });
+
+        let default_constant_bias: i32 = 2;
+        let default_slope_bias: f32 = 1.75;
+        let default_depth_bias = wgpu::DepthBiasState {
+            constant: default_constant_bias,
+            slope_scale: default_slope_bias,
+            clamp: 0.0,
+        };
+        let shadow_opaque_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
+            create_shadow3d_pipeline(
+                &gpu.device,
+                &shadow_shader,
+                &shadow_opaque_layout,
+                key,
+                default_depth_bias,
+            )
+        });
+        let shadow_mask_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
+            create_shadow3d_pipeline(
+                &gpu.device,
+                &shadow_shader,
+                &shadow_mask_layout,
+                key,
+                default_depth_bias,
+            )
+        });
+
         let initial_cap = 64usize;
         let instance_buffer = create_instance_buffer(&gpu.device, initial_cap);
 
         Self {
             cache,
+            frame_layout,
             frame_buffer,
             lights_buffer,
+            shadow_buffer,
+            shadow_comp_sampler,
+            _fallback_shadow_tex: fallback_shadow_tex,
+            fallback_shadow_view,
+            shadow_atlas: None,
+            bound_shadow_atlas_size: None,
             frame_bind_group,
             pipelines,
+            shadow_shader,
+            shadow_opaque_layout,
+            shadow_mask_layout,
+            shadow_bias_key: (default_constant_bias, default_slope_bias.to_bits()),
+            shadow_opaque_pipelines,
+            shadow_mask_pipelines,
+            shadow_cascade_buffers,
+            shadow_cascade_bgs,
+            active_shadow_cascades: 0,
+            shadow_viewports: [[0; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
+            scratch_shadow: Vec::new(),
+            shadow_batches: [Vec::new(), Vec::new()],
             instance_buffer,
             instance_capacity: initial_cap,
             instances: Vec::new(),
@@ -330,18 +614,19 @@ impl Mesh3dState {
         self.cache.invalidate_image(image_id);
     }
 
-    /// Last frame's 3D draw/cull statistics.
+    /// Last frame's 3D draw/cull/shadow statistics.
     pub fn stats(&self) -> Mesh3dFrameStats {
         self.stats
     }
 
     /// Resets per-frame stats when a frame renders pure 2D after an earlier 3D frame.
     pub fn reset_inactive_frame(&mut self) {
+        self.active_shadow_cascades = 0;
         self.stats = Mesh3dFrameStats::default();
     }
 
-    /// Uploads frame/light uniforms, frustum-culls visible submeshes, and packs WebGL2-safe
-    /// instanced draw batches for `Route A2` (`PixelArtSceneTarget` inner `W*D × H*D` region).
+    /// Uploads frame/light/shadow uniforms, frustum-culls visible submeshes & directional shadow
+    /// casters, and packs WebGL2-safe instanced draw batches for `Route A2`.
     pub fn prepare(
         &mut self,
         gpu: &GpuContext,
@@ -354,9 +639,13 @@ impl Mesh3dState {
         self.scratch_opaque.clear();
         self.scratch_blend.clear();
         self.batches.clear();
+        for sb in &mut self.shadow_batches {
+            sb.clear();
+        }
+        self.active_shadow_cascades = 0;
         self.clear_color = extracted.resolve_clear_color(viewport_clear);
 
-        let inner = scene_target.logical_size().max(glam::UVec2::ONE);
+        let inner = scene_target.logical_size().max(UVec2::ONE);
         let aspect = inner.x as f32 / inner.y as f32;
         let cam = &extracted.camera.camera;
         let cam_tr = &extracted.camera.transform;
@@ -436,6 +725,35 @@ impl Mesh3dState {
         };
         gpu.queue
             .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights_u));
+
+        // Select the highest-intensity shadow-eligible `DirectionalLight` (tie-broken by
+        // deterministic ascending `Entity::to_bits()`, since `rig.directionals` is sorted by
+        // `stable_id`) ONLY when `DirectionalShadowSettings3d` is present and `enabled`.
+        let shadow_selection =
+            extracted
+                .shadow_settings
+                .filter(|s| s.enabled)
+                .and_then(|settings| {
+                    let mut best: Option<(usize, f32)> = None;
+                    for (k, d) in rig.directionals.iter().take(dir_count).enumerate() {
+                        if !d.shadows || d.intensity <= 0.0 || !d.intensity.is_finite() {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, best_int)| d.intensity > best_int) {
+                            best = Some((k, d.intensity));
+                        }
+                    }
+                    best.map(|(k, _)| {
+                        let plan = compute_stabilized_directional_cascades(
+                            cam,
+                            cam_tr,
+                            aspect,
+                            rig.directionals[k].direction_yup,
+                            &settings.config,
+                        );
+                        (k, plan)
+                    })
+                });
 
         let frustum = Frustum3d::from_view_proj(view_proj);
         let cam_pos = cam_tr.position;
@@ -539,6 +857,235 @@ impl Mesh3dState {
             }
         }
 
+        let drawn_main_submeshes = self.instances.len() as u32;
+        let mut shadow_passes = 0u32;
+        let mut shadow_caster_draws = 0u32;
+
+        if let Some((shadow_dir_idx, plan)) = shadow_selection {
+            // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`.
+            let needs_atlas = self
+                .shadow_atlas
+                .as_ref()
+                .is_none_or(|a| a.size != plan.atlas_size);
+            if needs_atlas {
+                let (tex, view) = create_shadow_depth_texture(
+                    &gpu.device,
+                    plan.atlas_size,
+                    "mesh3d_directional_shadow_atlas",
+                );
+                self.shadow_atlas = Some(ShadowAtlasGpu3d {
+                    _texture: tex,
+                    view,
+                    size: plan.atlas_size,
+                });
+                self.bound_shadow_atlas_size = None;
+            }
+            if self.bound_shadow_atlas_size != Some(plan.atlas_size)
+                && let Some(ref atlas) = self.shadow_atlas
+            {
+                self.frame_bind_group = create_frame_bind_group(
+                    &gpu.device,
+                    &self.frame_layout,
+                    &self.frame_buffer,
+                    &self.lights_buffer,
+                    &atlas.view,
+                    &self.shadow_comp_sampler,
+                    &self.shadow_buffer,
+                );
+                self.bound_shadow_atlas_size = Some(plan.atlas_size);
+            }
+
+            let desired_bias_key = (plan.constant_depth_bias, plan.slope_depth_bias.to_bits());
+            if self.shadow_bias_key != desired_bias_key {
+                let bias_state = wgpu::DepthBiasState {
+                    constant: plan.constant_depth_bias,
+                    slope_scale: plan.slope_depth_bias,
+                    clamp: 0.0,
+                };
+                self.shadow_opaque_pipelines = std::array::from_fn(|idx| {
+                    let key = ShadowPipelineKey3d::from_variant_index(idx, false);
+                    create_shadow3d_pipeline(
+                        &gpu.device,
+                        &self.shadow_shader,
+                        &self.shadow_opaque_layout,
+                        key,
+                        bias_state,
+                    )
+                });
+                self.shadow_mask_pipelines = std::array::from_fn(|idx| {
+                    let key = ShadowPipelineKey3d::from_variant_index(idx, true);
+                    create_shadow3d_pipeline(
+                        &gpu.device,
+                        &self.shadow_shader,
+                        &self.shadow_mask_layout,
+                        key,
+                        bias_state,
+                    )
+                });
+                self.shadow_bias_key = desired_bias_key;
+            }
+
+            let shadow_u = Shadow3dUniform {
+                cascade_view_proj: [
+                    plan.cascades[0].view_proj.to_cols_array_2d(),
+                    plan.cascades[1].view_proj.to_cols_array_2d(),
+                ],
+                cascade_uv_scale_offset: [
+                    plan.cascades[0].atlas_uv_scale_offset,
+                    plan.cascades[1].atlas_uv_scale_offset,
+                ],
+                cascade_uv_bounds: [
+                    plan.cascades[0].atlas_uv_bounds,
+                    plan.cascades[1].atlas_uv_bounds,
+                ],
+                splits_and_texel_sizes: [
+                    plan.cascades[0].split_far,
+                    plan.max_distance,
+                    plan.cascades[0].world_texel_size,
+                    plan.cascades[1].world_texel_size,
+                ],
+                bias_and_inv_atlas: [
+                    plan.normal_bias_texels,
+                    plan.receiver_depth_bias,
+                    1.0 / (plan.atlas_size.x.max(1) as f32),
+                    1.0 / (plan.atlas_size.y.max(1) as f32),
+                ],
+                flags: [
+                    1,
+                    plan.cascade_count as u32,
+                    shadow_dir_idx as u32,
+                    u32::from(plan.pcf_3x3),
+                ],
+            };
+            gpu.queue
+                .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&shadow_u));
+
+            self.active_shadow_cascades = plan.cascade_count;
+            shadow_passes = plan.cascade_count as u32;
+
+            for ci in 0..plan.cascade_count {
+                let cascade = &plan.cascades[ci];
+                self.shadow_viewports[ci] = cascade.viewport_rect;
+                let cu = ShadowCascadeUniform {
+                    view_proj: cascade.view_proj.to_cols_array_2d(),
+                };
+                gpu.queue.write_buffer(
+                    &self.shadow_cascade_buffers[ci],
+                    0,
+                    bytemuck::bytes_of(&cu),
+                );
+
+                self.scratch_shadow.clear();
+                for item in &extracted.meshes {
+                    if !item.cast_shadows {
+                        continue;
+                    }
+                    let Some(gpu_mesh) = self.cache.ensure_mesh(gpu, &item.mesh, assets) else {
+                        continue;
+                    };
+                    let submeshes = gpu_mesh.submeshes.clone();
+                    let mesh_id = item.mesh.id().raw();
+
+                    for sm in submeshes {
+                        let world_aabb = sm.local_aabb.transformed(item.world_matrix);
+                        if !cascade.intersects_aabb_shadow_caster(&world_aabb) {
+                            continue;
+                        }
+                        let mat_id = item
+                            .materials
+                            .get(sm.material_slot)
+                            .or_else(|| item.materials.first())
+                            .and_then(|mh| self.cache.ensure_material(gpu, mh, assets));
+                        let gpu_mat = self.cache.get_material(mat_id);
+                        if matches!(gpu_mat.alpha_mode, AlphaMode3d::Blend)
+                            && !item.blend_shadow_opted_in
+                        {
+                            continue;
+                        }
+                        let alpha_mask = matches!(gpu_mat.alpha_mode, AlphaMode3d::Mask(_));
+                        let spipeline = ShadowPipelineKey3d {
+                            mirrored_cw: item.mirrored,
+                            double_sided: gpu_mat.double_sided,
+                            alpha_mask,
+                        };
+                        self.scratch_shadow.push(PreparedShadowDraw3d {
+                            pipeline: spipeline,
+                            mesh_id,
+                            first_index: sm.first_index,
+                            index_count: sm.index_count,
+                            // Opaque shadow draws do not bind `@group(1)`, so clear `material_id`
+                            // to coalesce identical mesh submeshes across different materials!
+                            material_id: if alpha_mask { mat_id } else { None },
+                            instance: item.instance,
+                        });
+                    }
+                }
+
+                self.scratch_shadow.sort_by(|a, b| {
+                    (
+                        a.pipeline.alpha_mask,
+                        a.pipeline,
+                        a.material_id,
+                        a.mesh_id,
+                        a.first_index,
+                        a.index_count,
+                    )
+                        .cmp(&(
+                            b.pipeline.alpha_mask,
+                            b.pipeline,
+                            b.material_id,
+                            b.mesh_id,
+                            b.first_index,
+                            b.index_count,
+                        ))
+                });
+
+                for sdraw in &self.scratch_shadow {
+                    let inst_idx = self.instances.len() as u32;
+                    self.instances.push(sdraw.instance);
+                    let can_coalesce = self.shadow_batches[ci].last().is_some_and(|last| {
+                        last.pipeline == sdraw.pipeline
+                            && last.mesh_id == sdraw.mesh_id
+                            && last.first_index == sdraw.first_index
+                            && last.index_count == sdraw.index_count
+                            && last.material_id == sdraw.material_id
+                            && last.instances.end == inst_idx
+                    });
+                    if can_coalesce {
+                        if let Some(last) = self.shadow_batches[ci].last_mut() {
+                            last.instances.end = inst_idx + 1;
+                        }
+                    } else {
+                        self.shadow_batches[ci].push(ShadowBatch3d {
+                            pipeline: sdraw.pipeline,
+                            mesh_id: sdraw.mesh_id,
+                            first_index: sdraw.first_index,
+                            index_count: sdraw.index_count,
+                            material_id: sdraw.material_id,
+                            instances: inst_idx..(inst_idx + 1),
+                        });
+                    }
+                }
+                shadow_caster_draws += self.shadow_batches[ci].len() as u32;
+            }
+        } else {
+            if self.bound_shadow_atlas_size.is_some() {
+                self.frame_bind_group = create_frame_bind_group(
+                    &gpu.device,
+                    &self.frame_layout,
+                    &self.frame_buffer,
+                    &self.lights_buffer,
+                    &self.fallback_shadow_view,
+                    &self.shadow_comp_sampler,
+                    &self.shadow_buffer,
+                );
+                self.bound_shadow_atlas_size = None;
+            }
+            let disabled_u = Shadow3dUniform::zeroed();
+            gpu.queue
+                .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&disabled_u));
+        }
+
         if self.instances.len() > self.instance_capacity {
             self.instance_capacity = self.instances.len().next_power_of_two();
             self.instance_buffer = create_instance_buffer(&gpu.device, self.instance_capacity);
@@ -553,20 +1100,96 @@ impl Mesh3dState {
 
         self.stats = Mesh3dFrameStats {
             active: true,
-            drawn_submeshes: self.instances.len() as u32,
+            drawn_submeshes: drawn_main_submeshes,
             culled_submeshes,
             draw_calls: self.batches.len() as u32,
             directional_lights: dir_count as u32,
+            shadow_passes,
+            shadow_caster_draws,
         };
         self.stats
     }
 
-    /// Encodes `RenderPhase::Opaque3d` into `scene` (`Route A2`):
-    /// clears the entire `(W*D + 2) × (H*D + 2)` `SceneTarget` (clearing the `1 px` margin ring)
-    /// and `Depth24Plus` (`1.0`), restricts viewport & scissor to the inner `W*D × H*D` region at
-    /// offset `(1, 1)`, and records all instanced draws with `base_vertex = 0` and
-    /// `first_instance = 0`.
+    /// Encodes `RenderPhase::Opaque3d` (`Route A2`):
+    /// 1. When directional shadows are active, encodes the single-sampled `Depth24Plus` shadow
+    ///    atlas prepass (`1` or `2` texel-snapped square cascade viewports, `0` non-zero
+    ///    `base_vertex` / `first_instance` draws).
+    /// 2. Clears the entire `(W*D + 2) × (H*D + 2)` `SceneTarget` (clearing the `1 px` margin ring)
+    ///    and `Depth24Plus` (`1.0`), restricts viewport & scissor to the inner `W*D × H*D` region
+    ///    at offset `(1, 1)`, and records all main 3D instanced draws.
     pub fn encode_route_a2(&self, encoder: &mut wgpu::CommandEncoder, scene: &SceneTarget) -> u32 {
+        let stride = MeshInstanceGpu::STRIDE;
+        let mut total_draws = 0u32;
+
+        if self.active_shadow_cascades > 0
+            && let Some(ref atlas) = self.shadow_atlas
+        {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("directional_shadow_3d_atlas_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &atlas.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            for ci in 0..self.active_shadow_cascades {
+                let [vx, vy, vw, vh] = self.shadow_viewports[ci];
+                spass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                spass.set_scissor_rect(vx, vy, vw, vh);
+
+                let mut bound_spipeline: Option<ShadowPipelineKey3d> = None;
+                let mut bound_smaterial: Option<Option<u64>> = None;
+                let mut bound_smesh: Option<u64> = None;
+
+                for sbatch in &self.shadow_batches[ci] {
+                    let Some(gpu_mesh) = self.cache.get_mesh(sbatch.mesh_id) else {
+                        continue;
+                    };
+                    if bound_spipeline != Some(sbatch.pipeline) {
+                        let pipe = if sbatch.pipeline.alpha_mask {
+                            &self.shadow_mask_pipelines[sbatch.pipeline.variant_index()]
+                        } else {
+                            &self.shadow_opaque_pipelines[sbatch.pipeline.variant_index()]
+                        };
+                        spass.set_pipeline(pipe);
+                        spass.set_bind_group(0, &self.shadow_cascade_bgs[ci], &[]);
+                        bound_spipeline = Some(sbatch.pipeline);
+                        bound_smaterial = None;
+                    }
+                    if sbatch.pipeline.alpha_mask && bound_smaterial != Some(sbatch.material_id) {
+                        let gpu_mat = self.cache.get_material(sbatch.material_id);
+                        spass.set_bind_group(1, &gpu_mat.bind_group, &[]);
+                        bound_smaterial = Some(sbatch.material_id);
+                    }
+                    if bound_smesh != Some(sbatch.mesh_id) {
+                        spass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                        spass.set_index_buffer(
+                            gpu_mesh.index_buffer.slice(..),
+                            gpu_mesh.index_format,
+                        );
+                        bound_smesh = Some(sbatch.mesh_id);
+                    }
+                    let inst_start = u64::from(sbatch.instances.start) * stride;
+                    let inst_end = u64::from(sbatch.instances.end) * stride;
+                    spass.set_vertex_buffer(1, self.instance_buffer.slice(inst_start..inst_end));
+                    spass.draw_indexed(
+                        sbatch.first_index..(sbatch.first_index + sbatch.index_count),
+                        0,
+                        0..(sbatch.instances.end - sbatch.instances.start),
+                    );
+                    total_draws += 1;
+                }
+            }
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("opaque_3d_route_a2_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -596,16 +1219,14 @@ impl Mesh3dState {
             multiview_mask: None,
         });
 
-        let inner = scene.logical_size().max(glam::UVec2::ONE);
+        let inner = scene.logical_size().max(UVec2::ONE);
         let m = SceneTarget::MARGIN;
         pass.set_viewport(m as f32, m as f32, inner.x as f32, inner.y as f32, 0.0, 1.0);
         pass.set_scissor_rect(m, m, inner.x, inner.y);
 
-        let stride = MeshInstanceGpu::STRIDE;
         let mut bound_pipeline: Option<PipelineKey3d> = None;
         let mut bound_material: Option<Option<u64>> = None;
         let mut bound_mesh: Option<u64> = None;
-        let mut draws = 0u32;
 
         for batch in &self.batches {
             let Some(gpu_mesh) = self.cache.get_mesh(batch.mesh_id) else {
@@ -635,10 +1256,72 @@ impl Mesh3dState {
                 0,
                 0..(batch.instances.end - batch.instances.start),
             );
-            draws += 1;
+            total_draws += 1;
         }
-        draws
+        total_draws
     }
+}
+
+fn create_shadow_depth_texture(
+    device: &wgpu::Device,
+    size: UVec2,
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    // ADR-0010 §4.3 hard invariant: `sample_count == 1` ALWAYS when `TEXTURE_BINDING` is present
+    // (`sample_count > 1` + `TEXTURE_BINDING` triggers `glow 0.17` `panic!` on WebGL2).
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.x.max(1),
+            height: size.y.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24Plus,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn create_frame_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_buffer: &wgpu::Buffer,
+    lights_buffer: &wgpu::Buffer,
+    shadow_view: &wgpu::TextureView,
+    shadow_comp_sampler: &wgpu::Sampler,
+    shadow_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mesh3d_frame_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: lights_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(shadow_comp_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: shadow_buffer.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -647,6 +1330,75 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
         size: (capacity.max(1) as u64) * MeshInstanceGpu::STRIDE,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+fn create_shadow3d_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    key: ShadowPipelineKey3d,
+    bias: wgpu::DepthBiasState,
+) -> wgpu::RenderPipeline {
+    let front_face = if key.mirrored_cw {
+        wgpu::FrontFace::Cw
+    } else {
+        wgpu::FrontFace::Ccw
+    };
+    let cull_mode = if key.double_sided {
+        None
+    } else {
+        Some(wgpu::Face::Back)
+    };
+    let (vs_entry, fs_entry) = if key.alpha_mask {
+        ("vs_shadow_mask", "fs_shadow_mask")
+    } else {
+        ("vs_shadow_opaque", "fs_shadow_opaque")
+    };
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mesh3d_directional_shadow_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vs_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: Vertex3d::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &VERTEX3D_ATTRIBUTES,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: MeshInstanceGpu::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &INSTANCE3D_ATTRIBUTES,
+                }),
+            ],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face,
+            cull_mode,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias,
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fs_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[],
+        }),
+        multiview_mask: None,
+        cache: None,
     })
 }
 
@@ -722,7 +1474,6 @@ fn create_mesh3d_pipeline(
     })
 }
 
-// Keep `Vec4` import used cleanly in compile-time layout assertions.
 #[cfg(test)]
 mod tests {
     use glam::Vec4;
@@ -741,6 +1492,73 @@ mod tests {
             std::mem::size_of::<LightRig3dUniform>() % std::mem::size_of::<Vec4>(),
             0
         );
+        assert_eq!(std::mem::size_of::<Shadow3dUniform>(), 240);
+        assert_eq!(
+            std::mem::size_of::<Shadow3dUniform>() % std::mem::size_of::<Vec4>(),
+            0
+        );
+        assert_eq!(std::mem::size_of::<ShadowCascadeUniform>(), 64);
+        assert_eq!(
+            std::mem::size_of::<ShadowCascadeUniform>() % std::mem::size_of::<Vec4>(),
+            0
+        );
         assert_eq!(VERTEX3D_ATTRIBUTES.len() + INSTANCE3D_ATTRIBUTES.len(), 13);
+        let code_only: String = MESH3D_WGSL
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code_only.contains("textureSampleCompare("));
+        assert!(!code_only.contains("texture_depth_2d_array"));
+        assert!(code_only.contains("textureSampleCompareLevel("));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn shadow3d_shader_is_valid_and_webgl2_glsl_es_300_translatable() {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(SHADOW3D_WGSL).unwrap_or_else(|e| {
+            panic!(
+                "SHADOW3D_WGSL parse error: {}",
+                e.emit_to_string(SHADOW3D_WGSL)
+            )
+        });
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("SHADOW3D_WGSL validation error: {e:?}"));
+        let options = naga::back::glsl::Options {
+            version: naga::back::glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..naga::back::glsl::Options::default()
+        };
+        for (stage, entry) in [
+            (naga::ShaderStage::Vertex, "vs_shadow_opaque"),
+            (naga::ShaderStage::Fragment, "fs_shadow_opaque"),
+            (naga::ShaderStage::Vertex, "vs_shadow_mask"),
+            (naga::ShaderStage::Fragment, "fs_shadow_mask"),
+        ] {
+            let pipeline = naga::back::glsl::PipelineOptions {
+                shader_stage: stage,
+                entry_point: entry.to_owned(),
+                multiview: None,
+            };
+            let mut glsl = String::new();
+            naga::back::glsl::Writer::new(
+                &mut glsl,
+                &module,
+                &info,
+                &options,
+                &pipeline,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .and_then(|mut w| w.write())
+            .unwrap_or_else(|e| panic!("SHADOW3D_WGSL:{entry} GLSL ES 300 failed: {e:?}"));
+            assert!(glsl.starts_with("#version 300 es"), "SHADOW3D_WGSL:{entry}");
+        }
     }
 }
