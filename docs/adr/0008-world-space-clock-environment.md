@@ -3,7 +3,7 @@
 - **Status:** Accepted (T-137 P0; engine program decisions PD1 (3D path) Option A, PD3 and D8).
   - Amends ADR-0002 §4: the 2.5D mesh path's camera is `SceneView::view_proj_oblique`; a perspective camera stays possible later.
   - Lighting v1 is [ADR-0007](0007-lighting-v1.md), which builds on §1-§5.
-- **Date:** 2026-12-04
+- **Date:** 2026-12-04; §9 added 2026-12-08 (hub #2186, ruled in #2188).
 
 ## Context
 
@@ -76,12 +76,26 @@ Lighting, particles, weather, positional audio, camera feel and the future mesh 
 - Servers without `App` drive `WorldClock` directly.
 
 ### 7. Off is unchanged
-- Nothing reads `Environment` or calls `view_proj_oblique` yet. No pixel, pass, allocation or golden changes.
+- Nothing reads `Environment` or calls `view_proj_oblique` yet. No pixel, pass, allocation or golden changes. This held when this ADR landed; from ADR-0010 M6 on, 3D renderers read the weather as §9 sets out.
 - Every change is additive; no existing public signature changed.
 
 ### 8. Game-agnostic
 - Games own their day length, calendar, season names, sun arc and weather presets.
 - The engine carries only generic units and defaults: a real-time day, a 365-day year, and 15 °C.
+
+### 9. Fog density and atmosphere ownership
+Adopted 2026-12-08 (hub #2186, ruled in #2188).
+
+- **What `fog_density` means:** `WeatherState::fog_density` is a normalised scalar with no physical unit. 0 is clear and 1 is the densest fog the game renders. Each renderer maps it with its own settings:
+  - **2D:** effective `PostFog` opacity is `FogSettings::opacity × WeatherState::fog_density`. This mapping lands with P5; until then 2D `PostFog` does not read `WeatherState`.
+  - **3D:** extinction is `max_extinction × fog_density`, with exponential height falloff (ADR-0010 M6).
+- **Height and colour:** fog height and falloff, and fog colour, are scene or look settings, not weather fields, until P5 promotes them into `WeatherState` v2. Fog colour follows `SkyLight` unless set.
+- **CPU mirror:** M6 adds a GPU-free CPU mirror of its 3D fog formula, pinned with `f32::to_bits` on native and `wasm32-wasip1`, as M4 did for its shadow planner.
+- **Sun and sky:** §8 is unchanged. Renderers read `DirectionalLight` and `SkyLight` for sun, moon and sky colour and compute no sun arc from `WorldClock`. `WorldClock` may drive procedural phase, such as star rotation.
+- **One writer, many readers:**
+  - P5 (the T-137 atmosphere system) is the only weather writer. It owns the `WeatherState` v2 schema, the weather simulation, the 2D fog mapping, and the wetness and snow shading rules that ADR-0010 M8 uses.
+  - Renderers only read. Of the `WeatherState` fields, M6 reads only `fog_density` and, optionally, `cloud_cover`. No renderer adds or renames `WeatherState` fields, and outside P5 only tests and showcases call `set_weather`.
+  - M6 leaves 2D `PostFog` byte-identical on frames without an active `Camera3d`.
 
 ## Consequences
 
