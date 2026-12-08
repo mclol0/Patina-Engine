@@ -20,7 +20,7 @@ use engine_assets::{AssetServer, ImageAsset};
 use engine_core::world_space::PixelsPerMeter;
 use engine_core::{
     Color, RenderLayer, Resources, ScalingMode, Transform, ViewportConfig, Visibility, World,
-    WorldClock, WorldTime, YSort,
+    WorldClock, WorldTime,
 };
 use engine_mesh::{
     Camera3d, Mesh3d, OrbitFlyCameraController, Projection3d, RenderResolution3d, SkyMode3d,
@@ -29,10 +29,10 @@ use engine_mesh::{
 };
 use engine_render::mesh3d::{ExtractedScene3d, Mesh3dFrameStats, extract_mesh3d};
 use engine_render::{
-    Camera2d, DirectionalLight, ExternalTarget, GpuContext, LightReference, LookQuality,
-    LookSettings, PointLight2d, RenderFrameStats, RenderSettings, RenderTarget, Renderer,
-    SceneView, ShadowCaster, ShadowSettings, SkyLight, Sprite, extract_lighting, extract_look,
-    extract_sprites, extract_view_zoom, grade_lut_identity, read_texture_rgba8, wgpu,
+    Camera2d, DirectionalLight, ExternalTarget, LightReference, LookQuality, LookSettings,
+    PointLight2d, RenderFrameStats, RenderTarget, Renderer, SceneView, ShadowCaster,
+    ShadowSettings, SkyLight, Sprite, extract_lighting, extract_look, extract_sprites,
+    extract_view_zoom, grade_lut_identity, read_texture_rgba8, wgpu,
 };
 use glam::{IVec2, Quat, UVec2, Vec2, Vec3, Vec4};
 
@@ -40,171 +40,14 @@ const LOGICAL_SMALL: UVec2 = UVec2::new(64, 36);
 const OUT_SMALL: UVec2 = UVec2::new(128, 72);
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-const EXPECTED_2D_SCENE_SHA256: &str =
-    "45f4d3b9ef7c85a11fdc58461f8f1d785f34fd65fdc0a7f7af8184400be504bb";
-const EXPECTED_2D_OUTPUT_SHA256: &str =
-    "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
+mod common;
 
-fn resolve_expected_backend(
-    patina_expect: Option<&str>,
-    wgpu_backend: Option<&str>,
-) -> Result<(&'static str, wgpu::Backend), String> {
-    let patina_clean = patina_expect.map(str::trim).filter(|s| !s.is_empty());
-    let wgpu_clean = wgpu_backend.map(str::trim).filter(|s| !s.is_empty());
-    let (source, raw) = match (patina_clean, wgpu_clean) {
-        (Some(val), _) => ("PATINA_EXPECT_GPU_BACKEND", val),
-        (None, Some(val)) => ("WGPU_BACKEND", val),
-        (None, None) => {
-            return Err(
-                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; \
-                 set one explicitly to 'vulkan' or 'gl'"
-                    .to_string(),
-            );
-        }
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "vulkan" => Ok((source, wgpu::Backend::Vulkan)),
-        "gl" => Ok((source, wgpu::Backend::Gl)),
-        other => Err(format!(
-            "GPU test fail-closed: invalid {source}={other:?}; expected 'vulkan' or 'gl'"
-        )),
-    }
-}
-
-fn check_expected_backend(
-    actual: wgpu::Backend,
-    adapter_name: &str,
-    patina_expect: Option<&str>,
-    wgpu_backend: Option<&str>,
-) -> Result<wgpu::Backend, String> {
-    let (source, expected) = resolve_expected_backend(patina_expect, wgpu_backend)?;
-    if actual == expected {
-        Ok(expected)
-    } else {
-        Err(format!(
-            "{source} required {expected:?} adapter, got {actual:?} ({adapter_name})"
-        ))
-    }
-}
-
-fn has_exact_llvm_21_1_8_token(s: &str) -> bool {
-    const TOKEN: &str = "LLVM 21.1.8";
-    s.match_indices(TOKEN).any(|(idx, _)| {
-        !s[idx + TOKEN.len()..]
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')
-    })
-}
-
-fn is_pinned_llvmpipe_llvm_21_1_8(info: &wgpu::AdapterInfo) -> bool {
-    let combined = format!("{} {} {}", info.name, info.driver, info.driver_info);
-    combined.to_ascii_lowercase().contains("llvmpipe") && has_exact_llvm_21_1_8_token(&combined)
-}
-
-fn gpu_with_info() -> (GpuContext, wgpu::AdapterInfo) {
-    let patina_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
-    let wgpu_env = std::env::var("WGPU_BACKEND").ok();
-    if let Err(msg) = resolve_expected_backend(patina_env.as_deref(), wgpu_env.as_deref()) {
-        panic!("{msg}");
-    }
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    println!(
-        "[gpu_backend] backend={:?} name={} driver={} driver_info={}",
-        info.backend, info.name, info.driver, info.driver_info
-    );
-    if let Err(msg) = check_expected_backend(
-        info.backend,
-        &info.name,
-        patina_env.as_deref(),
-        wgpu_env.as_deref(),
-    ) {
-        panic!("{msg}");
-    }
-    (gpu, info)
-}
-
-fn gpu() -> GpuContext {
-    gpu_with_info().0
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
-}
+use common::{
+    EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256, assert_conformant_canonical_2d_frame,
+    build_canonical_2d_fixture, check_expected_backend, enforce_pinned_sha256_policy, gpu,
+    gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, resolve_expected_backend,
+    resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
+};
 
 fn small_viewport(clear: Color) -> ViewportConfig {
     ViewportConfig {
@@ -406,32 +249,44 @@ fn cpu_fail_closed_backend_and_pinned_llvmpipe_guard_self_test() {
         check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("gl"), Some("vulkan")).unwrap(),
         wgpu::Backend::Gl
     );
-    assert!(
-        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some("invalid"), None).is_err()
+    for alias in ["vk", "gles", "opengl"] {
+        assert!(resolve_expected_backend(Some(alias), None).is_err());
+    }
+
+    let real_homebase_vk = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe",
+        "Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)",
+        wgpu::Backend::Vulkan,
     );
+    let real_homebase_gl = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "",
+        "4.5 (Core Profile) Mesa 26.0.8-1ubuntu0.3",
+        wgpu::Backend::Gl,
+    );
+    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_vk));
+    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_gl));
+    assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("1")).unwrap());
 
-    let pinned = wgpu::AdapterInfo {
-        name: "llvmpipe (LLVM 21.1.8, 256 bits)".to_string(),
-        vendor: 0,
-        device: 0,
-        device_type: wgpu::DeviceType::Cpu,
-        device_pci_bus_id: String::new(),
-        driver: "llvmpipe".to_string(),
-        driver_info: "Mesa (LLVM 21.1.8)".to_string(),
-        backend: wgpu::Backend::Vulkan,
-        subgroup_min_size: 4,
-        subgroup_max_size: 64,
-        transient_saves_memory: None,
-        limit_bucket: None,
-    };
-    assert!(is_pinned_llvmpipe_llvm_21_1_8(&pinned));
-
-    let unpinned = wgpu::AdapterInfo {
-        name: "llvmpipe (LLVM 19.1.1, 256 bits)".to_string(),
-        driver_info: "Mesa 24.2.8 (LLVM 19.1.1)".to_string(),
-        ..pinned
-    };
-    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&unpinned));
+    for (name, driver_info) in [
+        (
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+            "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
+        ),
+        (
+            "llvmpipe (LLVM 21.1.80, 256 bits)",
+            "Mesa 26.0.8 (LLVM 21.1.80)",
+        ),
+        (
+            "llvmpipe (LLVM 21.1.8.1, 256 bits)",
+            "Mesa 26.0.8 (LLVM 21.1.8.1)",
+        ),
+    ] {
+        let unpinned = sample_adapter_info(name, "llvmpipe", driver_info, wgpu::Backend::Vulkan);
+        assert!(!is_pinned_llvmpipe_llvm_21_1_8(&unpinned));
+        assert!(enforce_pinned_sha256_policy(&unpinned, Some("1")).is_err());
+    }
 }
 
 #[test]
@@ -659,63 +514,18 @@ fn mesh3d_off_pin_2d_frame_is_byte_identical() {
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
-    let vp = ViewportConfig {
-        internal_size: LOGICAL_SMALL,
-        scaling_mode: ScalingMode::Letterbox,
-        scene_density: 1,
-        clear_color: Color::from_rgba8(17, 34, 51, 255),
-        ..ViewportConfig::default()
-    };
+    let (vp, world_2d, mut res) = build_canonical_2d_fixture();
     let (gpu_ctx, adapter_info) = gpu_with_info();
-    let pinned_driver = is_pinned_llvmpipe_llvm_21_1_8(&adapter_info);
+    let pinned_driver = resolve_pinned_sha256_policy_from_env(&adapter_info);
     let mut renderer = Renderer::new(gpu_ctx, None, &vp);
 
-    let mut assets = AssetServer::new("");
-    let mut ground_rgba = Vec::with_capacity(48 * 24 * 4);
-    for gy in 0..24u32 {
-        for gx in 0..48u32 {
-            ground_rgba.extend_from_slice(&[
-                (17 * (2 + ((gx * 3 + gy * 5) % 6))) as u8,
-                (17 * (5 + ((gx + gy * 2) % 6))) as u8,
-                (17 * (3 + ((gx ^ gy) % 5))) as u8,
-                255,
-            ]);
-        }
-    }
-    let ground_img = assets.insert(ImageAsset {
-        width: 48,
-        height: 24,
-        rgba8: ground_rgba,
-    });
-    let coral_img = assets.insert(ImageAsset::solid(8, 12, [221, 85, 51, 255]));
-    let gold_img = assets.insert(ImageAsset::solid(8, 12, [238, 187, 34, 255]));
-    let azure_img = assets.insert(ImageAsset::solid(8, 12, [51, 153, 238, 255]));
-    let cube_mesh = assets.insert(box_mesh(Vec3::ONE));
-    let cube_mat = assets.insert(StandardMaterial3d::pbr(Color::rgb(0.75, 0.35, 0.2), 0.45));
-
-    let mut world_2d = World::new();
-    world_2d.spawn((
-        Sprite::new(ground_img).with_pivot(Vec2::ZERO),
-        Transform::from_xy(8.0, 6.0),
-        RenderLayer::GROUND,
-    ));
-    for (img, x, y) in [
-        (gold_img, 25.0, 26.0),
-        (coral_img, 22.0, 22.0),
-        (azure_img, 44.0, 24.0),
-    ] {
-        world_2d.spawn((
-            Sprite::new(img).with_pivot(Vec2::new(4.0, 12.0)),
-            Transform::from_xy(x, y),
-            RenderLayer::ACTORS,
-            YSort::default(),
-        ));
-    }
-
-    let mut res = Resources::new();
-    res.insert(vp);
-    res.insert(Camera2d::new(Vec2::new(32.0, 18.0)));
-    res.insert(assets);
+    let (cube_mesh, cube_mat) = {
+        let assets = res.get_mut::<AssetServer>().unwrap();
+        (
+            assets.insert(box_mesh(Vec3::ONE)),
+            assets.insert(StandardMaterial3d::pbr(Color::rgb(0.75, 0.35, 0.2), 0.45)),
+        )
+    };
 
     let out_tex = renderer
         .gpu()
@@ -752,10 +562,13 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         let stats = renderer.render_frame(&rw, &res, &target);
         assert!(stats.rendered, "{phase_label}: frame must render");
         assert_eq!(renderer.mesh3d_stats(), Mesh3dFrameStats::default());
-        let scene_sha = sha256_hex(
-            &read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap(),
-        );
-        let out_sha = sha256_hex(&read_texture_rgba8(renderer.gpu(), &out_tex).unwrap());
+        let scene_bytes =
+            read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap();
+        let out_bytes = read_texture_rgba8(renderer.gpu(), &out_tex).unwrap();
+        assert_conformant_canonical_2d_frame(&scene_bytes, &out_bytes);
+
+        let scene_sha = sha256_hex(&scene_bytes);
+        let out_sha = sha256_hex(&out_bytes);
         if pinned_driver {
             assert_eq!(
                 scene_sha, EXPECTED_2D_SCENE_SHA256,
@@ -804,7 +617,7 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         );
     } else {
         println!(
-            "[gpu_3d_m2] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} name={:?} driver={:?} driver_info={:?} (round-trip 2D byte-identity verified; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
+            "[gpu_3d_m2] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} name={:?} driver={:?} driver_info={:?} (conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
             adapter_info.backend, adapter_info.name, adapter_info.driver, adapter_info.driver_info
         );
     }
@@ -990,7 +803,7 @@ fn gpu_3d_route_a2_z_occlusion_inner_viewport_margin_and_2d_overlay_pin() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Side-by-Side PBR vs ADR-0007 StylizedBanded Lighting Golden
+// 4. Side-by-Side PBR vs ADR-0007 StylizedBanded Lighting Property Pins (Thresholds, No Image Hash)
 // ---------------------------------------------------------------------------
 
 #[test]
