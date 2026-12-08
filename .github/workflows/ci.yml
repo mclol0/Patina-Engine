@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system dependencies (Linux windowing, audio & D-Bus daemon)
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y dbus pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
@@ -113,6 +114,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Mesa software drivers (lavapipe Vulkan, llvmpipe EGL/GL) and build headers
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 \
