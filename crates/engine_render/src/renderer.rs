@@ -620,6 +620,8 @@ impl Renderer {
         let sprite_stats =
             self.sprites
                 .prepare_split(&self.gpu, &view, sprites, assets, shadow_split);
+        #[cfg(feature = "mesh3d")]
+        let (active, lights) = Self::filter_look_for_route_a2(active, lights, route_a2);
         let use_post = self.look.prepare(
             &self.gpu,
             &LookFrame {
@@ -640,21 +642,19 @@ impl Renderer {
             &self.sprites,
             self.scene.current(),
         );
+        // ADR-0010 §4.1.2 & M5: Route A2 suppresses 2D `PostLights` discs & 2D `PostFog` plane
+        // fog while allowing `PostBloom` on `PostTarget` for 3D HDR emissive halos. Split-field
+        // `Self::prepare_route_a2_scene3d` lives in the EOF `#[cfg(feature = "mesh3d")]` block
+        // (line-count-balanced to 35 lines across 623..=657 for `sprites.wasm` SHA-256 parity).
         #[cfg(feature = "mesh3d")]
-        if let Some(extracted_3d) = scene3d {
-            let state = self
-                .mesh3d
-                .get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(&self.gpu));
-            state.prepare(
-                &self.gpu,
-                extracted_3d,
-                self.scene.current(),
-                viewport.clear_color,
-                assets,
-            );
-        } else if let Some(state) = self.mesh3d.as_mut() {
-            state.reset_inactive_frame(&self.gpu.device);
-        }
+        Self::prepare_route_a2_scene3d(
+            &mut self.mesh3d,
+            &self.gpu,
+            self.scene.current(),
+            scene3d,
+            viewport.clear_color,
+            assets,
+        );
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
         // Into the PostTarget the composite writes raw bytes and the raw bar colour (ADR-0006).
@@ -1028,6 +1028,37 @@ fn encode_world_2d_overlay_pass_split(
 
 #[cfg(feature = "mesh3d")]
 impl Renderer {
+    #[inline]
+    fn filter_look_for_route_a2(
+        mut active: ActiveLook,
+        lights: &[crate::look::ExtractedLight],
+        route_a2: bool,
+    ) -> (ActiveLook, &[crate::look::ExtractedLight]) {
+        if route_a2 {
+            active.lights = false;
+            active.fog = false;
+            (active, &[])
+        } else {
+            (active, lights)
+        }
+    }
+
+    fn prepare_route_a2_scene3d(
+        mesh3d: &mut Option<crate::mesh3d::Mesh3dState>,
+        gpu: &GpuContext,
+        scene_target: &SceneTarget,
+        scene3d: Option<&crate::mesh3d::ExtractedScene3d>,
+        clear_color: Color,
+        assets: &AssetServer,
+    ) {
+        if let Some(extracted_3d) = scene3d {
+            let state = mesh3d.get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(gpu));
+            state.prepare(gpu, extracted_3d, scene_target, clear_color, assets);
+        } else if let Some(state) = mesh3d.as_mut() {
+            state.reset_inactive_frame(&gpu.device);
+        }
+    }
+
     #[doc(hidden)]
     pub fn has_resident_shadow_atlas_3d(&self) -> bool {
         self.mesh3d

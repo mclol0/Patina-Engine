@@ -8,13 +8,15 @@ use bytemuck::{Pod, Zeroable};
 use engine_assets::AssetServer;
 use engine_core::{Color, Resources};
 use engine_mesh::{
-    AlphaMode3d, Camera3d, Frustum3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MeshInstanceGpu, Vertex3d,
-    compute_stabilized_directional_cascades_with_limit,
+    AlphaMode3d, BoundingSphere3d, Camera3d, Frustum3d, MAX_DIRECTIONAL_SHADOW_CASCADES,
+    MeshInstanceGpu, Vertex3d, compute_stabilized_directional_cascades_with_limit,
 };
 use glam::{Mat4, UVec2};
 use wgpu::util::DeviceExt;
 
-use super::extract::{ExtractedScene3d, MAX_DIR_LIGHTS_3D};
+use super::extract::{
+    ExtractedLocalLightKind3d, ExtractedScene3d, MAX_DIR_LIGHTS_3D, MAX_LOCAL_LIGHTS_3D,
+};
 use super::gpu_cache::Mesh3dGpuCache;
 use crate::gpu::GpuContext;
 use crate::scene_target::SceneTarget;
@@ -50,6 +52,11 @@ pub struct Mesh3dFrameStats {
     pub draw_calls: u32,
     /// Directional lights packed into `LightRig3dUniform`.
     pub directional_lights: u32,
+    /// Local (`PointLight2d` + `SpotLight`) lights packed into `LightRig3dUniform` after
+    /// [`Frustum3d`] sphere culling and [`MAX_LOCAL_LIGHTS_3D`] (`32`) nearest-camera capping.
+    pub local_lights: u32,
+    /// Local (`PointLight2d` + `SpotLight`) lights culled outside [`Frustum3d`] (`BoundingSphere3d`).
+    pub culled_local_lights: u32,
     /// Active directional shadow cascade views rendered in the `Depth24Plus` shadow prepass (`0`, `1`, or `2`).
     pub shadow_passes: u32,
     /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
@@ -88,6 +95,15 @@ struct Frame3dUniform {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct LocalLight3dUniform {
+    position_radius: [f32; 4],
+    color_bands: [f32; 4],
+    direction_kind: [f32; 4],
+    cone_cosines: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct LightRig3dUniform {
     sky_color_intensity: [f32; 4],
     ground_bounce_lamp_scale: [f32; 4],
@@ -96,6 +112,7 @@ struct LightRig3dUniform {
     counts: [u32; 4],
     dir_directions: [[f32; 4]; MAX_DIR_LIGHTS_3D],
     dir_colors: [[f32; 4]; MAX_DIR_LIGHTS_3D],
+    local_lights: [LocalLight3dUniform; MAX_LOCAL_LIGHTS_3D],
 }
 
 #[repr(C)]
@@ -360,6 +377,7 @@ pub struct Mesh3dState {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instances: Vec<MeshInstanceGpu>,
+    scratch_local_lights: Vec<(f32, u64, usize)>,
     scratch_opaque: Vec<PreparedDraw3d>,
     scratch_blend: Vec<PreparedDraw3d>,
     batches: Vec<InstancedBatch3d>,
@@ -641,6 +659,7 @@ impl Mesh3dState {
             instance_buffer,
             instance_capacity: initial_cap,
             instances: Vec::new(),
+            scratch_local_lights: Vec::new(),
             scratch_opaque: Vec::new(),
             scratch_blend: Vec::new(),
             batches: Vec::new(),
@@ -752,6 +771,9 @@ impl Mesh3dState {
         gpu.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
 
+        let frustum = Frustum3d::from_view_proj(view_proj);
+        let cam_pos = cam_tr.position;
+
         let rig = &extracted.lights;
         let dir_count = rig.directionals.len().min(MAX_DIR_LIGHTS_3D);
         let mut dir_directions = [[0.0f32; 4]; MAX_DIR_LIGHTS_3D];
@@ -770,6 +792,65 @@ impl Mesh3dState {
                 d.intensity,
             ];
         }
+
+        // Frustum-sphere cull local point/spot lights (`BoundingSphere3d { center, radius }`)
+        // against `Camera3d`'s `Frustum3d`, then deterministically select up to
+        // `MAX_LOCAL_LIGHTS_3D = 32` by ascending squared distance to camera tie-broken by
+        // ascending `Entity::to_bits()` (`ADR-0010` Milestone `M5`).
+        self.scratch_local_lights.clear();
+        let mut culled_local_lights = 0u32;
+        for (idx, loc) in rig.locals.iter().enumerate() {
+            if !frustum.intersects_sphere(BoundingSphere3d {
+                center: loc.position_yup,
+                radius: loc.radius_m,
+            }) {
+                culled_local_lights += 1;
+                continue;
+            }
+            let dist_sq = (loc.position_yup - cam_pos).length_squared();
+            self.scratch_local_lights
+                .push((dist_sq, loc.stable_id, idx));
+        }
+        self.scratch_local_lights.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let local_count = self.scratch_local_lights.len().min(MAX_LOCAL_LIGHTS_3D);
+        let mut local_lights = [LocalLight3dUniform::zeroed(); MAX_LOCAL_LIGHTS_3D];
+        for (slot, &(_, _, src_idx)) in self
+            .scratch_local_lights
+            .iter()
+            .take(local_count)
+            .enumerate()
+        {
+            let loc = &rig.locals[src_idx];
+            let (dir_yup, is_spot, cos_inner, cos_outer) = match loc.kind {
+                ExtractedLocalLightKind3d::Point => (glam::Vec3::NEG_Y, 0.0f32, -1.0f32, -1.0f32),
+                ExtractedLocalLightKind3d::Spot {
+                    direction_yup,
+                    cos_inner,
+                    cos_outer,
+                } => (direction_yup, 1.0f32, cos_inner, cos_outer),
+            };
+            local_lights[slot] = LocalLight3dUniform {
+                position_radius: [
+                    loc.position_yup.x,
+                    loc.position_yup.y,
+                    loc.position_yup.z,
+                    loc.radius_m,
+                ],
+                color_bands: [
+                    loc.color_times_intensity.x,
+                    loc.color_times_intensity.y,
+                    loc.color_times_intensity.z,
+                    loc.bands.max(1) as f32,
+                ],
+                direction_kind: [dir_yup.x, dir_yup.y, dir_yup.z, is_spot],
+                cone_cosines: [cos_inner, cos_outer, 0.0, 0.0],
+            };
+        }
+
         let lights_u = LightRig3dUniform {
             sky_color_intensity: [
                 rig.sky.sky.x,
@@ -795,9 +876,10 @@ impl Mesh3dState {
                 rig.ref_wrap,
                 rig.ref_sun_bands as f32,
             ],
-            counts: [dir_count as u32, 0, 0, 0],
+            counts: [dir_count as u32, local_count as u32, 0, 0],
             dir_directions,
             dir_colors,
+            local_lights,
         };
         gpu.queue
             .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights_u));
@@ -869,8 +951,6 @@ impl Mesh3dState {
             }
         }
 
-        let frustum = Frustum3d::from_view_proj(view_proj);
-        let cam_pos = cam_tr.position;
         let mut culled_submeshes = 0u32;
 
         for item in &extracted.meshes {
@@ -1231,6 +1311,8 @@ impl Mesh3dState {
             culled_submeshes,
             draw_calls: self.batches.len() as u32,
             directional_lights: dir_count as u32,
+            local_lights: local_count as u32,
+            culled_local_lights,
             shadow_passes,
             shadow_caster_draws,
             shadow_pipelines_compiled: self.shadow_pipelines.is_some(),
@@ -1623,7 +1705,16 @@ mod tests {
             std::mem::size_of::<Frame3dUniform>() % std::mem::size_of::<Vec4>(),
             0
         );
-        assert_eq!(std::mem::size_of::<LightRig3dUniform>(), 208);
+        assert_eq!(std::mem::size_of::<LocalLight3dUniform>(), 64);
+        assert_eq!(
+            std::mem::size_of::<LocalLight3dUniform>() % std::mem::size_of::<Vec4>(),
+            0
+        );
+        assert_eq!(std::mem::size_of::<LightRig3dUniform>(), 2_256);
+        assert!(
+            std::mem::size_of::<LightRig3dUniform>() <= 16_384,
+            "LightRig3dUniform must stay well within WebGL2 MAX_UNIFORM_BLOCK_SIZE (16,384 B)"
+        );
         assert_eq!(
             std::mem::size_of::<LightRig3dUniform>() % std::mem::size_of::<Vec4>(),
             0
@@ -1651,20 +1742,8 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn shadow3d_shader_is_valid_and_webgl2_glsl_es_300_translatable() {
+    fn mesh3d_and_shadow3d_shaders_are_valid_and_webgl2_glsl_es_300_translatable() {
         use wgpu::naga;
-        let module = naga::front::wgsl::parse_str(SHADOW3D_WGSL).unwrap_or_else(|e| {
-            panic!(
-                "SHADOW3D_WGSL parse error: {}",
-                e.emit_to_string(SHADOW3D_WGSL)
-            )
-        });
-        let info = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("SHADOW3D_WGSL validation error: {e:?}"));
         let options = naga::back::glsl::Options {
             version: naga::back::glsl::Version::Embedded {
                 version: 300,
@@ -1672,29 +1751,53 @@ mod tests {
             },
             ..naga::back::glsl::Options::default()
         };
-        for (stage, entry) in [
-            (naga::ShaderStage::Vertex, "vs_shadow_opaque"),
-            (naga::ShaderStage::Fragment, "fs_shadow_opaque"),
-            (naga::ShaderStage::Vertex, "vs_shadow_mask"),
-            (naga::ShaderStage::Fragment, "fs_shadow_mask"),
+        for (label, src, entries) in [
+            (
+                "MESH3D_WGSL",
+                MESH3D_WGSL,
+                &[
+                    (naga::ShaderStage::Vertex, "vs_main"),
+                    (naga::ShaderStage::Fragment, "fs_main"),
+                ][..],
+            ),
+            (
+                "SHADOW3D_WGSL",
+                SHADOW3D_WGSL,
+                &[
+                    (naga::ShaderStage::Vertex, "vs_shadow_opaque"),
+                    (naga::ShaderStage::Fragment, "fs_shadow_opaque"),
+                    (naga::ShaderStage::Vertex, "vs_shadow_mask"),
+                    (naga::ShaderStage::Fragment, "fs_shadow_mask"),
+                ][..],
+            ),
         ] {
-            let pipeline = naga::back::glsl::PipelineOptions {
-                shader_stage: stage,
-                entry_point: entry.to_owned(),
-                multiview: None,
-            };
-            let mut glsl = String::new();
-            naga::back::glsl::Writer::new(
-                &mut glsl,
-                &module,
-                &info,
-                &options,
-                &pipeline,
-                naga::proc::BoundsCheckPolicies::default(),
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{label} parse error: {}", e.emit_to_string(src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
             )
-            .and_then(|mut w| w.write())
-            .unwrap_or_else(|e| panic!("SHADOW3D_WGSL:{entry} GLSL ES 300 failed: {e:?}"));
-            assert!(glsl.starts_with("#version 300 es"), "SHADOW3D_WGSL:{entry}");
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label} validation error: {e:?}"));
+            for &(stage, entry) in entries {
+                let pipeline = naga::back::glsl::PipelineOptions {
+                    shader_stage: stage,
+                    entry_point: entry.to_owned(),
+                    multiview: None,
+                };
+                let mut glsl = String::new();
+                naga::back::glsl::Writer::new(
+                    &mut glsl,
+                    &module,
+                    &info,
+                    &options,
+                    &pipeline,
+                    naga::proc::BoundsCheckPolicies::default(),
+                )
+                .and_then(|mut w| w.write())
+                .unwrap_or_else(|e| panic!("{label}:{entry} GLSL ES 300 failed: {e:?}"));
+                assert!(glsl.starts_with("#version 300 es"), "{label}:{entry}");
+            }
         }
     }
 }

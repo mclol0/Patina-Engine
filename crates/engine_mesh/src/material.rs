@@ -187,6 +187,42 @@ impl StandardMaterial3d {
         }
     }
 
+    /// Builder: attaches a tangent-space normal map (`RGB` linear `[0, 1]` -> `[-1, 1]`) and XY scale (`>= 0.0`).
+    #[must_use]
+    pub fn with_normal_map(mut self, texture: Handle<ImageAsset>, scale: f32) -> Self {
+        self.normal_texture = Some(texture);
+        self.normal_scale = if scale.is_finite() {
+            scale.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Builder: sets linear HDR emissive output (`sRGB emissive * intensity`, driving `PostBloom`).
+    #[must_use]
+    pub fn with_emissive(mut self, emissive: Color, intensity: f32) -> Self {
+        self.emissive = emissive;
+        self.emissive_intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Builder: attaches an sRGB emissive texture modulated by `emissive * intensity`.
+    #[must_use]
+    pub fn with_emissive_texture(
+        mut self,
+        texture: Handle<ImageAsset>,
+        emissive: Color,
+        intensity: f32,
+    ) -> Self {
+        self.emissive_texture = Some(texture);
+        self.with_emissive(emissive, intensity)
+    }
+
     /// Packs this material's scalar parameters into a 96-byte 16-byte-aligned [`MaterialUniform3d`].
     pub fn to_uniform(&self) -> MaterialUniform3d {
         let mut tex_mask = 0u32;

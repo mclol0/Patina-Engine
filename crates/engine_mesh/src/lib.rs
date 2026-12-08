@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! GPU-free 3D mesh data model, MikkTSpace procedural primitives, material assets,
-//! right-handed Y-up `[0, 1]`-depth projections, 6-plane Gribb-Hartmann frustum culling, and
-//! self-contained binary glTF 2.0 (`.glb`) loading (`ADR-0010` Milestones `M1` & `M3`).
+//! right-handed Y-up `[0, 1]`-depth projections, 6-plane Gribb-Hartmann frustum culling,
+//! stabilized `f64` directional shadow-cascade planning, and self-contained binary glTF 2.0
+//! (`.glb`) loading (`ADR-0010` Milestones `M1`–`M5`).
 //!
 //! All geometry, surface normals, and MikkTSpace tangent frames (`B = (N × T.xyz) * T.w`) live
 //! exclusively in glTF 2.0 right-handed Y-up coordinates (`+X` east/right, `+Y` up/height,

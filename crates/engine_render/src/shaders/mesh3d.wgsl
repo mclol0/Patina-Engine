@@ -1,11 +1,12 @@
-// Phase 2 3D Route A2 Surface & Stabilized Cascaded Shadow Shader (ADR-0010 Milestones M2–M4):
+// Phase 2 3D Route A2 Surface, Local-Light & Stabilized Cascaded Shadow Shader (ADR-0010 M2–M5):
 // - Matches `engine_mesh::Vertex3d` (64 B, @location(0..4)) and `engine_mesh::MeshInstanceGpu`
 //   (128 B, @location(5..12): 5 + 8 = 13 <= 16 WebGL2 vertex attributes, 0 storage buffers).
 // - Matches `engine_mesh::MaterialUniform3d` (96 B) bit-for-bit.
 // - Supports both `ShadingModel3d::Pbr` (punctual-calibrated Cook-Torrance GGX + Schlick Fresnel
 //   + hemispherical `SkyLight`) and `ShadingModel3d::StylizedBanded` (`ADR-0007` §2 wrapped
 //   ceiling bands `Band_s(wrap(N·L))`, `v_k` shadow visibility, `Sky(N)`, unoccluded `E_ref(+Y)`
-//   ratio, and view-grazing rim lift).
+//   ratio, and view-grazing rim lift), sharing `g * light_band(|P_j - P|, r_j, b_j) * cone_j`
+//   local-lamp (`PointLight2d + LightHeight` & `SpotLight`) parity across up to `32` local lights.
 // - Evaluates 1- or 2-cascade stabilized directional shadows from a 2D `Depth24Plus` atlas using
 //   `textureSampleCompareLevel` + `sampler_comparison` (`3×3` 9-tap hardware-bilinear PCF or 1-tap
 //   texel-centered hard step; 0 implicit-derivative depth compares, 0 depth-array bindings).
@@ -14,6 +15,7 @@
 
 const PI: f32 = 3.141592653589793;
 const MAX_DIR_LIGHTS: u32 = 4u;
+const MAX_LOCAL_LIGHTS: u32 = 32u;
 
 const MAT_TEX_BASE_COLOR: u32 = 1u;
 const MAT_TEX_METALLIC_ROUGHNESS: u32 = 2u;
@@ -33,6 +35,17 @@ struct Frame3dUniform {
     flags: vec4<u32>,
 };
 
+struct LocalLight3dUniform {
+    // xyz: light world position in Y-up metres, w: reach radius in metres (> 0)
+    position_radius: vec4<f32>,
+    // xyz: linear RGB `color * intensity`, w: radial ceiling band count `b_j` (>= 1)
+    color_bands: vec4<f32>,
+    // xyz: unit cone axis direction in Y-up (from light outward), w: is_spot (1.0 spot, 0.0 point)
+    direction_kind: vec4<f32>,
+    // x: cos(inner_half_angle), y: cos(outer_half_angle), zw: reserved
+    cone_cosines: vec4<f32>,
+};
+
 struct LightRig3dUniform {
     // xyz: SkyLight.sky linear RGB, w: SkyLight.intensity
     sky_color_intensity: vec4<f32>,
@@ -42,12 +55,14 @@ struct LightRig3dUniform {
     stylized_ref_e_up: vec4<f32>,
     // x: rig_exposure (`LightingSettings::exposure`), y: has_reference (1.0 or 0.0), z: ref_wrap, w: ref_sun_bands
     stylized_ref_exposure: vec4<f32>,
-    // x: dir_count (0..=4), yzw: reserved
+    // x: dir_count (0..=4), y: local_count (0..=32), zw: reserved
     counts: vec4<u32>,
     // [k].xyz: unit vector TOWARD directional light k in right-handed Y-up (`xyh_to_yup(dir)`), [k].w: shadows flag
     dir_directions: array<vec4<f32>, 4>,
     // [k].xyz: linear RGB `color * intensity`, [k].w: intensity
     dir_colors: array<vec4<f32>, 4>,
+    // [j]: up to 32 frustum-culled local point/spot lights (`64 B * 32 = 2,048 B`)
+    local_lights: array<LocalLight3dUniform, 32>,
 };
 
 struct Shadow3dUniform {
@@ -314,6 +329,39 @@ fn adr0007_band(x: f32, s: f32) -> f32 {
     return ceil(x * steps) / steps;
 }
 
+// ADR-0007 §2 / `engine_render::light_band`:
+// `t = clamp(1 - dist / max(radius, 1e-4), 0, 1); ceil(t * max(bands, 1)) / max(bands, 1)`.
+fn adr0007_light_band(dist: f32, radius: f32, bands: f32) -> f32 {
+    let r = max(radius, 1e-4);
+    let t = clamp(1.0 - dist / r, 0.0, 1.0);
+    let b = max(bands, 1.0);
+    return ceil(t * b) / b;
+}
+
+// Smooth cubic Hermite spot-light cone attenuation (`1.0` for point lights or inside `cos_inner`,
+// `0.0` at or outside `cos_outer`, `3u^2 - 2u^3` across `[cos_outer, cos_inner]`).
+fn evaluate_spot_cone(
+    from_light_to_frag: vec3<f32>,
+    spot_axis: vec3<f32>,
+    cos_inner: f32,
+    cos_outer: f32,
+    is_spot: f32,
+) -> f32 {
+    if (is_spot < 0.5) {
+        return 1.0;
+    }
+    let cos_theta = dot(from_light_to_frag, normalize(spot_axis));
+    if (cos_theta <= cos_outer) {
+        return 0.0;
+    }
+    if (cos_theta >= cos_inner) {
+        return 1.0;
+    }
+    let span = max(cos_inner - cos_outer, 1e-5);
+    let u = clamp((cos_theta - cos_outer) / span, 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
 // ADR-0007 §2 `Sky(N) = mix(ground_bounce, sky, 0.5 + 0.5 * N.y) * sky_intensity`.
 fn evaluate_sky_irradiance(n_y: f32) -> vec3<f32> {
     let t = clamp(0.5 + 0.5 * n_y, 0.0, 1.0);
@@ -434,12 +482,15 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
 
     // 2. Apply MikkTSpace tangent-space normal map only when `MAT_TEX_NORMAL` is bound so
     // untextured geometric normals suffer zero 8-bit `128/255` quantization drift.
+    // On back faces of `double_sided: true` materials (`!front_facing`), `n_geom` was negated, so
+    // `face_sign` preserves bitangent `b` orientation (`+1.0` on all front faces).
     var n = n_geom;
     if ((tex_mask & MAT_TEX_NORMAL) != 0u) {
         let t_ortho = in.world_tangent.xyz - n_geom * dot(n_geom, in.world_tangent.xyz);
         let t_len = length(t_ortho);
         let t = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / max(t_len, 1e-5), t_len > 1e-4);
-        let b = cross(n_geom, t) * in.world_tangent.w;
+        let face_sign = select(-1.0, 1.0, front_facing);
+        let b = cross(n_geom, t) * (in.world_tangent.w * face_sign);
         let n_ts = vec3<f32>(
             (normal_sample.xy * 2.0 - vec2<f32>(1.0)) * material.pbr_params.z,
             max(normal_sample.z * 2.0 - 1.0, 1e-3),
@@ -456,6 +507,8 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     let v = to_cam / max(length(to_cam), 1e-5);
     let n_dot_v = max(dot(n, v), 1e-4);
     let dir_count = min(lights.counts.x, MAX_DIR_LIGHTS);
+    let local_count = min(lights.counts.y, MAX_LOCAL_LIGHTS);
+    let lamp_scale = max(lights.ground_bounce_lamp_scale.w, 0.0);
     let sky_irradiance = evaluate_sky_irradiance(n.y);
     let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
 
@@ -484,7 +537,38 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
             let b_val = adr0007_band(adr0007_wrap(ndl, wrap_w), bands);
             e_dir = e_dir + lights.dir_colors[k].xyz * v_k * b_val;
         }
-        var e_total = e_dir + sky_irradiance * ao;
+
+        var e_local = vec3<f32>(0.0);
+        if (lamp_scale > 0.0) {
+            for (var j: u32 = 0u; j < local_count; j = j + 1u) {
+                let loc = lights.local_lights[j];
+                let to_light = loc.position_radius.xyz - in.world_pos;
+                let dist = length(to_light);
+                let radius = loc.position_radius.w;
+                if (dist < radius) {
+                    let lb = adr0007_light_band(dist, radius, loc.color_bands.w);
+                    let l_dir = select(
+                        vec3<f32>(0.0, 1.0, 0.0),
+                        to_light / max(dist, 1e-5),
+                        dist > 1e-5,
+                    );
+                    let cone = evaluate_spot_cone(
+                        -l_dir,
+                        loc.direction_kind.xyz,
+                        loc.cone_cosines.x,
+                        loc.cone_cosines.y,
+                        loc.direction_kind.w,
+                    );
+                    let atten = lamp_scale * lb * cone;
+                    if (atten > 0.0) {
+                        let ndl = dot(n, l_dir);
+                        let b_val = adr0007_band(adr0007_wrap(ndl, wrap_w), bands);
+                        e_local = e_local + loc.color_bands.xyz * atten * b_val;
+                    }
+                }
+            }
+        }
+        var e_total = e_dir + sky_irradiance * ao + e_local;
 
         if (rim_strength > 0.0) {
             let rim = rim_strength * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0);
@@ -503,7 +587,7 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
         let ratio = min((e_total / denom) * cam_exposure, vec3<f32>(max_gain));
         out_linear = albedo * ratio + emissive;
     } else {
-        // --- `ShadingModel3d::Pbr` (Cook-Torrance GGX + Hemisphere SkyLight) ---
+        // --- `ShadingModel3d::Pbr` (Cook-Torrance GGX + Hemisphere SkyLight + `g * light_band` Local Lamps) ---
         let f0 = mix(vec3<f32>(0.04), albedo, metallic);
         var direct_sum = vec3<f32>(0.0);
         for (var k: u32 = 0u; k < dir_count; k = k + 1u) {
@@ -523,6 +607,43 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
                     metallic,
                     roughness,
                 );
+            }
+        }
+
+        if (lamp_scale > 0.0) {
+            for (var j: u32 = 0u; j < local_count; j = j + 1u) {
+                let loc = lights.local_lights[j];
+                let to_light = loc.position_radius.xyz - in.world_pos;
+                let dist = length(to_light);
+                let radius = loc.position_radius.w;
+                if (dist < radius) {
+                    let lb = adr0007_light_band(dist, radius, loc.color_bands.w);
+                    let l_dir = select(
+                        vec3<f32>(0.0, 1.0, 0.0),
+                        to_light / max(dist, 1e-5),
+                        dist > 1e-5,
+                    );
+                    let cone = evaluate_spot_cone(
+                        -l_dir,
+                        loc.direction_kind.xyz,
+                        loc.cone_cosines.x,
+                        loc.cone_cosines.y,
+                        loc.direction_kind.w,
+                    );
+                    let atten = lamp_scale * lb * cone;
+                    if (atten > 0.0) {
+                        direct_sum = direct_sum + evaluate_pbr_directional(
+                            n,
+                            v,
+                            l_dir,
+                            loc.color_bands.xyz * atten,
+                            albedo,
+                            f0,
+                            metallic,
+                            roughness,
+                        );
+                    }
+                }
             }
         }
 

@@ -14,15 +14,21 @@ use engine_mesh::{
     MeshAsset, MeshInstanceGpu, RenderResolution3d, ShadowCascadeCount3d, SkyMode3d,
     StandardMaterial3d, is_mirrored_winding,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
+use crate::components::PointLight2d;
 use crate::lighting::cpu::UP;
 use crate::lighting::cpu::shade::{CpuDirectional, CpuReference, CpuSky, e_ref};
-use crate::lighting::{DirectionalLight, LightReference, LightingSettings, SkyLight};
+use crate::lighting::{
+    DirectionalLight, LightHeight, LightReference, LightingSettings, SkyLight, SpotLight,
+};
 use crate::look::LookSettings;
 
 /// Maximum directional lights packed into `LightRig3dUniform` (`mesh3d.wgsl`).
 pub const MAX_DIR_LIGHTS_3D: usize = 4;
+
+/// Maximum local (`PointLight2d` + `SpotLight`) lights packed into `LightRig3dUniform` (`mesh3d.wgsl`).
+pub const MAX_LOCAL_LIGHTS_3D: usize = 32;
 
 /// Maximum parent-to-child ancestor chain depth evaluated during `Mesh3d`-scoped root-first
 /// `PreviousTransform` hierarchy interpolation (`ADR-0010` §1 & `M3`).
@@ -179,11 +185,108 @@ pub struct ExtractedDirLight3d {
     pub shadows: bool,
 }
 
-/// Extracted unified 3D light rig (`DirectionalLight`s + `SkyLight` + `ADR-0007` `E_ref(+Y)`).
+/// Emission profile for an [`ExtractedLocalLight3d`] (`ADR-0010` Milestone `M5`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExtractedLocalLightKind3d {
+    /// Omnidirectional local light (`PointLight2d + Option<&LightHeight>`).
+    Point,
+    /// Cone-attenuated local light (`SpotLight + Option<&LightHeight>`).
+    Spot {
+        /// Unit vector the cone points **along** (from light source outward) in Y-up space.
+        direction_yup: Vec3,
+        /// Cosine of the sanitized inner full-intensity half-angle (`cos_inner >= cos_outer`).
+        cos_inner: f32,
+        /// Cosine of the sanitized outer zero-intensity half-angle (`cos_outer in [-1, 1]`).
+        cos_outer: f32,
+    },
+}
+
+/// Extracted local (`PointLight2d` or `SpotLight`) light converted into right-handed Y-up metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtractedLocalLight3d {
+    /// Deterministic entity bits.
+    pub stable_id: u64,
+    /// Light centre in right-handed Y-up metres (`ppm.xyh_to_yup_meters(center_xyh_px)`).
+    pub position_yup: Vec3,
+    /// Linear RGB colour multiplied by `intensity` (sRGB `Color` decoded via `srgb_channel_to_linear`).
+    pub color_times_intensity: Vec3,
+    /// Reach radius in Y-up metres (`radius_px * ppm.meters_per_pixel()`, `> 0`).
+    pub radius_m: f32,
+    /// Radial ceiling-quantization band count (`>= 1`, matching `ADR-0007` `light_band`).
+    pub bands: u32,
+    /// Omnidirectional point vs cone-attenuated spot profile.
+    pub kind: ExtractedLocalLightKind3d,
+}
+
+/// Losslessly places a 3D right-handed Y-up metre position `(x_east, y_up, z_south)` into the
+/// shared `(Transform, LightHeight)` contract (`LightAnchor::Ground`) across power-of-two
+/// [`world_space::PixelsPerMeter`] (`ADR-0010` §2.2 & `M5`).
+///
+/// Because `PixelsPerMeter` is restricted to powers of two, `ppm.xyh_to_yup_meters(lh.center(plane))`
+/// shifts only IEEE-754 binary exponents and round-trips normal finite coordinates bit-for-bit.
+#[inline]
+pub fn yup_meters_to_ground_light(
+    pos_yup_m: Vec3,
+    ppm: world_space::PixelsPerMeter,
+) -> (Transform, LightHeight) {
+    let xyh_px = ppm.yup_meters_to_xyh(pos_yup_m);
+    (
+        Transform::from_xyz(xyh_px.x, xyh_px.y, 0.0),
+        LightHeight::ground(xyh_px.z),
+    )
+}
+
+/// Panic-free spot-cone half-angle sanitizer (`ADR-0010` `M5`):
+/// - Rejects any non-finite (`NaN`, `±Inf`) `inner_deg` or `outer_deg` and any zero-volume
+///   `outer_deg <= 0.0` (`None`), never invoking `f32::clamp(lo, hi)`.
+/// - Clamps `outer_deg` to `(0.0, 180.0]` and `inner_deg` into `[0.0, outer_clamped]` (so inverted
+///   `inner_deg > outer_deg` collapses cleanly to a crisp step cone `cos_inner == cos_outer`),
+///   evaluating cosines in `f64` and guaranteeing `1.0 >= cos_inner >= cos_outer >= -1.0`.
+#[inline]
+pub fn sanitize_spot_cone_cosines(inner_deg: f32, outer_deg: f32) -> Option<(f32, f32)> {
+    if !(inner_deg.is_finite() && outer_deg.is_finite() && outer_deg > 0.0) {
+        return None;
+    }
+    let outer_clamped = if outer_deg > 180.0 { 180.0 } else { outer_deg };
+    let inner_nonneg = if inner_deg < 0.0 { 0.0 } else { inner_deg };
+    let inner_clamped = if inner_nonneg > outer_clamped {
+        outer_clamped
+    } else {
+        inner_nonneg
+    };
+    let cos_inner = f64::from(inner_clamped).to_radians().cos() as f32;
+    let cos_outer = f64::from(outer_clamped).to_radians().cos() as f32;
+    if !(cos_inner.is_finite() && cos_outer.is_finite()) {
+        return None;
+    }
+    let (ci, co) = if cos_inner < cos_outer {
+        (cos_outer, cos_outer)
+    } else {
+        (cos_inner, cos_outer)
+    };
+    Some((ci, co))
+}
+
+#[inline]
+fn decode_srgb_light_color_checked(c: engine_core::Color) -> Option<Vec3> {
+    if !(c.r.is_finite() && c.g.is_finite() && c.b.is_finite()) {
+        return None;
+    }
+    Some(Vec3::new(
+        engine_mesh::srgb_channel_to_linear(c.r),
+        engine_mesh::srgb_channel_to_linear(c.g),
+        engine_mesh::srgb_channel_to_linear(c.b),
+    ))
+}
+
+/// Extracted unified 3D light rig (`DirectionalLight`s + local `PointLight2d`/`SpotLight`s +
+/// `SkyLight` + `ADR-0007` `E_ref(+Y)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedLightRig3d {
     /// Visible directional lights sorted deterministically by entity id.
     pub directionals: Vec<ExtractedDirLight3d>,
+    /// Visible local point and spot lights converted to Y-up metres, sorted deterministically by entity id.
+    pub locals: Vec<ExtractedLocalLight3d>,
     /// Hemispherical sky light resource.
     pub sky: SkyLight,
     /// Global lamp scale `g` (`LookSettings::lights.intensity`).
@@ -207,6 +310,7 @@ impl Default for ExtractedLightRig3d {
         let defaults = LightingSettings::default();
         Self {
             directionals: Vec::new(),
+            locals: Vec::new(),
             sky: SkyLight::default(),
             lamp_scale: 1.0,
             stylized_e_ref_up: Vec3::ONE,
@@ -649,6 +753,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         transform: cam_transform,
     };
     scene.lights.directionals.clear();
+    scene.lights.locals.clear();
     scene.shadow_settings = res.get::<DirectionalShadowSettings3d>().copied();
     scene.meshes.clear();
 
@@ -688,7 +793,162 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
 
     let look = res.get::<LookSettings>();
     let lighting_settings = look.map_or_else(LightingSettings::default, |l| l.lighting);
-    scene.lights.lamp_scale = look.map_or(1.0, |l| l.lights.intensity.max(0.0));
+    let ppm = res
+        .get::<world_space::PixelsPerMeter>()
+        .copied()
+        .unwrap_or_default();
+    let meters_per_px = ppm.meters_per_pixel();
+    let default_point_height =
+        LightHeight::screen(if lighting_settings.default_point_height.is_finite() {
+            lighting_settings.default_point_height
+        } else {
+            16.0
+        });
+
+    // Extract visible `PointLight2d + Option<&LightHeight>` and `SpotLight + Option<&LightHeight>`
+    // independently of 2D `LightingSettings::enabled`, matching `lighting/extract.rs:218-288`
+    // (`ADR-0010` §3.3, §5.1 & Milestone `M5`).
+    {
+        let mut q = world.query::<(
+            Entity,
+            &PointLight2d,
+            Option<&LightHeight>,
+            Option<&Visibility>,
+            Option<&InheritedVisibility>,
+        )>();
+        for (entity, light, height, vis, inh) in q.iter() {
+            if hidden(vis, inh)
+                || !(light.radius.is_finite() && light.radius > 0.0)
+                || !(light.intensity.is_finite() && light.intensity > 0.0)
+            {
+                continue;
+            }
+            let Some(linear_rgb) = decode_srgb_light_color_checked(light.color) else {
+                continue;
+            };
+            let lh = height.copied().unwrap_or(default_point_height);
+            if !lh.height.is_finite() {
+                continue;
+            }
+            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
+                entity,
+                world,
+                alpha,
+                &mut scene.interp_cache,
+                &mut scene.scratch_chain,
+            ) else {
+                continue;
+            };
+            if !world_matrix.is_finite() {
+                continue;
+            }
+            let plane = Vec2::new(world_matrix.w_axis.x, world_matrix.w_axis.y);
+            let center_xyh = lh.center(plane);
+            let position_yup = ppm.xyh_to_yup_meters(center_xyh);
+            let radius_m = light.radius * meters_per_px;
+            let color_times_intensity = linear_rgb * light.intensity;
+            if !(position_yup.is_finite()
+                && radius_m.is_finite()
+                && radius_m > 0.0
+                && color_times_intensity.is_finite())
+            {
+                continue;
+            }
+            scene.lights.locals.push(ExtractedLocalLight3d {
+                stable_id: entity.to_bits().get(),
+                position_yup,
+                color_times_intensity,
+                radius_m,
+                bands: light.bands.max(1),
+                kind: ExtractedLocalLightKind3d::Point,
+            });
+        }
+    }
+    {
+        let mut q = world.query::<(
+            Entity,
+            &SpotLight,
+            Option<&LightHeight>,
+            Option<&Visibility>,
+            Option<&InheritedVisibility>,
+        )>();
+        for (entity, spot, height, vis, inh) in q.iter() {
+            if hidden(vis, inh)
+                || !(spot.radius.is_finite() && spot.radius > 0.0)
+                || !(spot.intensity.is_finite() && spot.intensity > 0.0)
+                || !spot.direction.is_finite()
+            {
+                continue;
+            }
+            let Some(linear_rgb) = decode_srgb_light_color_checked(spot.color) else {
+                continue;
+            };
+            let Some(direction_yup) = world_space::xyh_to_yup(spot.direction).try_normalize()
+            else {
+                continue;
+            };
+            let Some((cos_inner, cos_outer)) =
+                sanitize_spot_cone_cosines(spot.inner_deg, spot.outer_deg)
+            else {
+                continue;
+            };
+            let lh = height
+                .copied()
+                .unwrap_or_else(|| LightHeight::screen(spot.height));
+            if !lh.height.is_finite() {
+                continue;
+            }
+            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
+                entity,
+                world,
+                alpha,
+                &mut scene.interp_cache,
+                &mut scene.scratch_chain,
+            ) else {
+                continue;
+            };
+            if !world_matrix.is_finite() {
+                continue;
+            }
+            let plane = Vec2::new(world_matrix.w_axis.x, world_matrix.w_axis.y);
+            let center_xyh = lh.center(plane);
+            let position_yup = ppm.xyh_to_yup_meters(center_xyh);
+            let radius_m = spot.radius * meters_per_px;
+            let color_times_intensity = linear_rgb * spot.intensity;
+            if !(position_yup.is_finite()
+                && radius_m.is_finite()
+                && radius_m > 0.0
+                && color_times_intensity.is_finite())
+            {
+                continue;
+            }
+            scene.lights.locals.push(ExtractedLocalLight3d {
+                stable_id: entity.to_bits().get(),
+                position_yup,
+                color_times_intensity,
+                radius_m,
+                bands: spot.bands.max(1),
+                kind: ExtractedLocalLightKind3d::Spot {
+                    direction_yup,
+                    cos_inner,
+                    cos_outer,
+                },
+            });
+        }
+    }
+    scene.lights.locals.sort_by_key(|l| {
+        (
+            l.stable_id,
+            matches!(l.kind, ExtractedLocalLightKind3d::Spot { .. }),
+        )
+    });
+
+    let raw_lamp_scale = look.map_or(1.0, |l| l.lights.intensity);
+    scene.lights.lamp_scale = if raw_lamp_scale.is_finite() {
+        raw_lamp_scale.max(0.0)
+    } else {
+        0.0
+    };
     scene.lights.sky = res.get::<SkyLight>().copied().unwrap_or_default();
     scene.lights.max_gain = lighting_settings.max_gain.max(1.0);
     scene.lights.ref_wrap = lighting_settings.wrap.clamp(0.0, 1.0);
@@ -868,5 +1128,66 @@ mod tests {
         assert!(!leaf_has_273, "leaf-first must reject depth 273");
         assert_eq!(anc_bits.len(), 2);
         assert_eq!(leaf_bits.len(), 2);
+    }
+
+    #[test]
+    fn yup_meters_to_ground_light_round_trips_bit_for_bit_across_power_of_two_ppm() {
+        for &px_per_m in &[1u32, 8, 16, 32, 64, 128] {
+            let ppm = world_space::PixelsPerMeter::new(px_per_m).unwrap();
+            for pos in [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(-2.55, 0.45, 1.55),
+                Vec3::new(1.45, 2.25, -1.55),
+                Vec3::new(17.375, 0.125, -42.625),
+            ] {
+                let (tf, lh) = yup_meters_to_ground_light(pos, ppm);
+                let center_xyh = lh.center(Vec2::new(tf.position.x, tf.position.y));
+                let back_yup = ppm.xyh_to_yup_meters(center_xyh);
+                assert_eq!(
+                    back_yup.to_array().map(f32::to_bits),
+                    pos.to_array().map(f32::to_bits),
+                    "lossless IEEE-754 exponent round-trip failed for ppm={px_per_m} pos={pos:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_spot_cone_cosines_handles_hostile_and_inverted_angles_without_panicking() {
+        let hostile = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -90.0,
+            -0.0,
+            0.0,
+            15.0,
+            30.0,
+            90.0,
+            180.0,
+            360.0,
+        ];
+        for &inner in &hostile {
+            for &outer in &hostile {
+                let res = sanitize_spot_cone_cosines(inner, outer);
+                if !(inner.is_finite() && outer.is_finite() && outer > 0.0) {
+                    assert!(
+                        res.is_none(),
+                        "expected None for ({inner}, {outer}), got {res:?}"
+                    );
+                } else {
+                    let (ci, co) = res.expect("valid positive finite outer_deg");
+                    assert!(ci.is_finite() && co.is_finite());
+                    assert!(
+                        (-1.0..=1.0).contains(&co) && (-1.0..=1.0).contains(&ci) && ci >= co,
+                        "expected 1 >= cos_inner ({ci}) >= cos_outer ({co}) >= -1 for ({inner}, {outer})"
+                    );
+                }
+            }
+        }
+        // Inverted `inner_deg > outer_deg` collapses cleanly to `cos_inner == cos_outer`.
+        let (ci_inv, co_inv) = sanitize_spot_cone_cosines(45.0, 20.0).unwrap();
+        assert_eq!(ci_inv.to_bits(), co_inv.to_bits());
+        assert!((co_inv - 20.0f32.to_radians().cos()).abs() < 1e-6);
     }
 }

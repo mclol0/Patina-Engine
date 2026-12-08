@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-//! Phase 2 3D Milestone `M2` (`Route A2` First Light) showcase example (`ADR-0010`):
+//! Phase 2 3D Milestones `M2`–`M5` (`Route A2` First Light) showcase example (`ADR-0010`):
 //!
 //! Renders an architectural pixel-art 3D courtyard into `SceneTarget` (`320×180` internal
 //! resolution, integer-upscaled crisp-nearest to the window via `CompositeUpscale` with
-//! `shift = (0, 0)`), illuminated by `DirectionalLight` (sun + moon) and `SkyLight` driven from
-//! `WorldClock` by an example-local sun-arc helper (`ADR-0008` §8).
+//! `shift = (0, 0)`), illuminated by `DirectionalLight` (sun + moon with stabilized 2-cascade
+//! `3×3` PCF directional shadows), `SkyLight` driven from `WorldClock` (`ADR-0008` §8), 4 warm
+//! `PointLight2d + LightHeight` colonnade/courtyard lanterns (`yup_meters_to_ground_light`), 1
+//! central overhead astrolabe `SpotLight`, procedural MikkTSpace tangent-space normal maps, and
+//! glowing HDR emissive lantern cores driving `PostBloom` on `PostTarget`.
 //!
 //! - **Left wing:** `ShadingModel3d::Pbr` (Cook-Torrance GGX + Schlick Fresnel + `SkyLight`).
 //! - **Right wing:** `ShadingModel3d::StylizedBanded` (`ADR-0007` §2 wrapped ceiling bands + rim),
@@ -15,11 +18,13 @@
 //! - `Space`: Toggle automatic diurnal clock progression.
 //! - `Tab`: Cycle surface shading mode (`Side-by-Side` -> `All PBR` -> `All StylizedBanded`).
 //! - `C`: Cycle directional shadow mode (`Two Cascades (3x3 PCF)` -> `One Cascade (3x3 PCF)` -> `Shadows Off`).
+//! - `L`: Cycle local lamps & `PostBloom` (`Local Lamps + Bloom On` -> `Local Lamps Only (Bloom Off)` -> `Local Lamps & Bloom Off`).
 //! - `Arrow Keys` / `WASD` + `Q` / `E`: Orbit and dolly `OrbitFlyCameraController`.
 //!
 //! Runs natively (`cargo run -p engine --features mesh3d --example first_light_3d`) and in the
 //! browser on `wasm32-unknown-unknown` (WebGPU and WebGL2). Completely silent (no audio plugin).
 
+use engine::core::world_space::{self, PixelsPerMeter};
 use engine::glam::{Quat, UVec2, Vec2, Vec3};
 use engine::input::{InputPlugin, InputState, KeyCode};
 use engine::mesh::{
@@ -28,8 +33,13 @@ use engine::mesh::{
     encode_multi_node_glb, icosphere, load_glb_from_bytes, plane, torus, uv_sphere,
 };
 use engine::prelude::*;
-use engine::render::mesh3d::{DirectionalShadowSettings3d, RenderStats3d, spawn_gltf_scene};
-use engine::render::{DirectionalLight, RenderFrameStats, RenderPlugin, SkyLight};
+use engine::render::mesh3d::{
+    DirectionalShadowSettings3d, RenderStats3d, spawn_gltf_scene, yup_meters_to_ground_light,
+};
+use engine::render::{
+    BloomSettings, DirectionalLight, LightSettings, LookFrameStats, LookQuality, LookSettings,
+    PointLight2d, RenderFrameStats, RenderPlugin, SkyLight, SpotLight,
+};
 
 const INTERNAL_3D: UVec2 = UVec2::new(320, 180);
 
@@ -91,6 +101,58 @@ impl ShadowShowcaseMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LampBloomShowcaseMode {
+    BothOn,
+    LampsOnly,
+    BothOff,
+}
+
+impl LampBloomShowcaseMode {
+    fn next(self) -> Self {
+        match self {
+            Self::BothOn => Self::LampsOnly,
+            Self::LampsOnly => Self::BothOff,
+            Self::BothOff => Self::BothOn,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::BothOn => "Local Lamps + Bloom On",
+            Self::LampsOnly => "Local Lamps Only (Bloom Off)",
+            Self::BothOff => "Local Lamps & Bloom Off",
+        }
+    }
+
+    fn params(self) -> (f32, bool) {
+        match self {
+            Self::BothOn => (1.0, true),
+            Self::LampsOnly => (1.0, false),
+            Self::BothOff => (0.0, false),
+        }
+    }
+}
+
+fn look_settings_for(mode: LampBloomShowcaseMode) -> LookSettings {
+    let (lamp_scale, bloom_enabled) = mode.params();
+    LookSettings {
+        quality: LookQuality::High,
+        lights: LightSettings {
+            enabled: true,
+            intensity: lamp_scale,
+        },
+        bloom: BloomSettings {
+            enabled: bloom_enabled,
+            threshold: 0.74,
+            intensity: 0.75,
+            levels: 3,
+            ..BloomSettings::default()
+        },
+        ..LookSettings::default()
+    }
+}
+
 struct ShowcaseState {
     sun_entity: Entity,
     moon_entity: Entity,
@@ -102,6 +164,7 @@ struct ShowcaseState {
     paused: bool,
     mode: ShadingShowcaseMode,
     shadow_mode: ShadowShowcaseMode,
+    lamp_bloom_mode: LampBloomShowcaseMode,
     left_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
     right_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
 }
@@ -189,6 +252,94 @@ fn build_plaza_checker_image() -> ImageAsset {
     }
 }
 
+fn build_plaza_normal_image() -> ImageAsset {
+    let (w, h) = (64u32, 64u32);
+    let mut rgba8 = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let tx = x % 8;
+            let ty = y % 8;
+            let nx: f32 = if tx == 1 {
+                -0.48
+            } else if tx == 7 {
+                0.48
+            } else {
+                0.0
+            };
+            let ny: f32 = if ty == 1 {
+                0.48
+            } else if ty == 7 {
+                -0.48
+            } else {
+                0.0
+            };
+            let nz = (1.0 - nx * nx - ny * ny).max(0.2).sqrt();
+            let i = ((y * w + x) * 4) as usize;
+            rgba8[i..i + 4].copy_from_slice(&[
+                ((nx * 0.5 + 0.5) * 255.0).round() as u8,
+                ((ny * 0.5 + 0.5) * 255.0).round() as u8,
+                ((nz * 0.5 + 0.5) * 255.0).round() as u8,
+                255,
+            ]);
+        }
+    }
+    ImageAsset {
+        width: w,
+        height: h,
+        rgba8,
+    }
+}
+
+fn build_fluted_stone_normal_image() -> ImageAsset {
+    let (w, h) = (32u32, 32u32);
+    let mut rgba8 = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let u_phase = (x % 8) as f32 / 8.0 * std::f32::consts::TAU;
+            let v_phase = (y % 8) as f32 / 8.0 * std::f32::consts::TAU;
+            let nx = 0.55 * u_phase.sin();
+            let ny = 0.14 * v_phase.cos();
+            let nz = (1.0 - nx * nx - ny * ny).max(0.2).sqrt();
+            let i = ((y * w + x) * 4) as usize;
+            rgba8[i..i + 4].copy_from_slice(&[
+                ((nx * 0.5 + 0.5) * 255.0).round() as u8,
+                ((ny * 0.5 + 0.5) * 255.0).round() as u8,
+                ((nz * 0.5 + 0.5) * 255.0).round() as u8,
+                255,
+            ]);
+        }
+    }
+    ImageAsset {
+        width: w,
+        height: h,
+        rgba8,
+    }
+}
+
+fn build_lantern_emissive_image() -> ImageAsset {
+    let (w, h) = (16u32, 16u32);
+    let mut rgba8 = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5 - 8.0) / 8.0;
+            let dy = (y as f32 + 0.5 - 8.0) / 8.0;
+            let falloff = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.20, 1.0);
+            let i = ((y * w + x) * 4) as usize;
+            rgba8[i..i + 4].copy_from_slice(&[
+                (255.0 * falloff) as u8,
+                (232.0 * falloff) as u8,
+                (164.0 * falloff) as u8,
+                255,
+            ]);
+        }
+    }
+    ImageAsset {
+        width: w,
+        height: h,
+        rgba8,
+    }
+}
+
 fn setup(world: &mut World, res: &mut Resources) {
     // Configure WorldClock to start at golden mid-morning (09:30) and complete a 24h cycle every 48s.
     if let Some(clock) = res.get_mut::<WorldClock>() {
@@ -206,6 +357,10 @@ fn setup(world: &mut World, res: &mut Resources) {
     };
 
     let plaza_tex = assets.insert(build_plaza_checker_image());
+    let plaza_normal_tex = assets.insert(build_plaza_normal_image());
+    let fluted_normal_tex = assets.insert(build_fluted_stone_normal_image());
+    let lantern_emissive_tex = assets.insert(build_lantern_emissive_image());
+
     let floor_mesh = assets.insert(plane(Vec2::new(12.0, 9.0)));
     let plinth_mesh = assets.insert(box_mesh(Vec3::new(1.5, 0.45, 1.5)));
     let column_mesh = assets.insert(cylinder(0.24, 1.9, 20));
@@ -214,8 +369,11 @@ fn setup(world: &mut World, res: &mut Resources) {
     let capsule_mesh = assets.insert(capsule(0.22, 0.55, 16, 8));
     let arch_mesh = assets.insert(torus(1.05, 0.22, 32, 16));
     let fin_mesh = assets.insert(box_mesh(Vec3::new(0.32, 1.15, 0.75)));
+    let shrine_mesh = assets.insert(box_mesh(Vec3::new(1.15, 0.92, 0.16)));
+    let lantern_core_mesh = assets.insert(uv_sphere(0.15, 16, 12));
 
-    let mut floor_mat_asset = StandardMaterial3d::pbr(Color::WHITE, 0.78);
+    let mut floor_mat_asset =
+        StandardMaterial3d::pbr(Color::WHITE, 0.78).with_normal_map(plaza_normal_tex, 0.80);
     floor_mat_asset.base_color_texture = Some(plaza_tex);
     floor_mat_asset.uv_scale = Vec2::splat(3.5);
     let floor_mat = assets.insert(floor_mat_asset);
@@ -241,17 +399,17 @@ fn setup(world: &mut World, res: &mut Resources) {
         rim_strength: 0.30,
     };
 
-    let pbr_stone = assets.insert(StandardMaterial3d::pbr(stone_color, 0.55));
+    let pbr_stone = assets.insert(
+        StandardMaterial3d::pbr(stone_color, 0.55).with_normal_map(fluted_normal_tex.clone(), 0.75),
+    );
     let pbr_orb = assets.insert(StandardMaterial3d::metal(copper_color, 0.35, 0.26));
     let pbr_arch = assets.insert(StandardMaterial3d::pbr(azure_color, 0.38));
     let pbr_jade = assets.insert(StandardMaterial3d::pbr(jade_color, 0.34));
 
-    let sty_stone = assets.insert(StandardMaterial3d::stylized_banded(
-        stone_color,
-        3,
-        0.42,
-        0.22,
-    ));
+    let sty_stone = assets.insert(
+        StandardMaterial3d::stylized_banded(stone_color, 3, 0.42, 0.22)
+            .with_normal_map(fluted_normal_tex, 0.75),
+    );
     let sty_orb = assets.insert(StandardMaterial3d::stylized_banded(
         copper_color,
         4,
@@ -267,6 +425,18 @@ fn setup(world: &mut World, res: &mut Resources) {
     let sty_jade = assets.insert(StandardMaterial3d::stylized_banded(
         jade_color, 3, 0.40, 0.30,
     ));
+
+    let shrine_mat = assets.insert(StandardMaterial3d::pbr(
+        Color::from_rgba8(18, 20, 28, 255),
+        0.92,
+    ));
+    let lantern_core_mat = assets.insert(
+        StandardMaterial3d::pbr(Color::from_rgba8(56, 40, 20, 255), 0.35).with_emissive_texture(
+            lantern_emissive_tex,
+            Color::from_rgba8(255, 236, 180, 255),
+            4.5,
+        ),
+    );
 
     let left_materials = vec![
         (pbr_stone.clone(), sty_stone_model),
@@ -365,6 +535,59 @@ fn setup(world: &mut World, res: &mut Resources) {
         ));
     }
 
+    // M5 dark basalt rear beacon shrine + glowing HDR emissive lantern cores (`cast_shadows = false`):
+    let mut shrine_m3d = Mesh3d::single(shrine_mesh, shrine_mat);
+    shrine_m3d.cast_shadows = false;
+    world.spawn((Transform::from_xyz(0.0, 2.25, -1.72), shrine_m3d));
+
+    for core_pos in [
+        Vec3::new(0.0, 2.25, -1.52),
+        Vec3::new(-2.35, 0.42, 1.55),
+        Vec3::new(2.35, 0.42, 1.55),
+        Vec3::new(-1.45, 0.42, -1.55),
+        Vec3::new(1.45, 0.42, -1.55),
+    ] {
+        let mut core_m3d = Mesh3d::single(lantern_core_mesh.clone(), lantern_core_mat.clone());
+        core_m3d.cast_shadows = false;
+        world.spawn((
+            Transform::from_xyz(core_pos.x, core_pos.y, core_pos.z),
+            core_m3d,
+        ));
+    }
+
+    // M5 shared local light rig: 4 `PointLight2d + LightHeight` courtyard lanterns + 1 overhead
+    // astrolabe `SpotLight` placed losslessly in Y-up metres via `yup_meters_to_ground_light`:
+    let ppm = PixelsPerMeter::DEFAULT;
+    for (lamp_pos, radius_m, intensity) in [
+        (Vec3::new(-2.35, 0.42, 1.55), 1.25f32, 2.10f32),
+        (Vec3::new(2.35, 0.42, 1.55), 1.25f32, 2.10f32),
+        (Vec3::new(-1.45, 0.42, -1.55), 1.45f32, 1.65f32),
+        (Vec3::new(1.45, 0.42, -1.55), 1.45f32, 1.65f32),
+    ] {
+        let (tf, lh) = yup_meters_to_ground_light(lamp_pos, ppm);
+        world.spawn((
+            tf,
+            lh,
+            PointLight2d::new(
+                Color::from_rgba8(255, 182, 86, 255),
+                radius_m * ppm.as_f32(),
+            )
+            .with_intensity(intensity)
+            .with_bands(4),
+        ));
+    }
+    let (spot_tf, spot_lh) = yup_meters_to_ground_light(Vec3::new(0.0, 1.95, -0.15), ppm);
+    let mut astrolabe_spot = SpotLight::new(
+        Color::from_rgba8(255, 218, 138, 255),
+        2.35 * ppm.as_f32(),
+        world_space::yup_to_xyh(Vec3::NEG_Y),
+    );
+    astrolabe_spot.inner_deg = 14.0;
+    astrolabe_spot.outer_deg = 24.0;
+    astrolabe_spot.intensity = 1.45;
+    astrolabe_spot.bands = 4;
+    world.spawn((spot_tf, spot_lh, astrolabe_spot));
+
     // M3 multi-node `.glb` central courtyard astrolabe with embedded 16x16 mipmapped PNG texture,
     // animated parent->child arm (`FixedUpdate` -> `PreviousTransform` root-first interpolation),
     // single-mirrored wing (`FrontFace::Cw`), and double-mirrored finial (`FrontFace::Ccw`).
@@ -441,8 +664,10 @@ fn setup(world: &mut World, res: &mut Resources) {
         }
     };
 
+    let initial_lamp_mode = LampBloomShowcaseMode::BothOn;
     res.insert(initial_rig.sky);
     res.insert(DirectionalShadowSettings3d::default());
+    res.insert(look_settings_for(initial_lamp_mode));
     res.insert(ShowcaseState {
         sun_entity,
         moon_entity,
@@ -454,6 +679,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         paused: false,
         mode: ShadingShowcaseMode::SideBySide,
         shadow_mode: ShadowShowcaseMode::TwoCascadesPcf,
+        lamp_bloom_mode: initial_lamp_mode,
         left_materials,
         right_materials,
     });
@@ -516,6 +742,7 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
         toggle_pause,
         toggle_mode,
         toggle_shadows,
+        toggle_lamps_bloom,
         orbit_left,
         orbit_right,
         orbit_up,
@@ -531,6 +758,7 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
                 i.key_just_pressed(KeyCode::Space),
                 i.key_just_pressed(KeyCode::Tab),
                 i.key_just_pressed(KeyCode::KeyC),
+                i.key_just_pressed(KeyCode::KeyL),
                 i.key_pressed(KeyCode::ArrowLeft) || i.key_pressed(KeyCode::KeyA),
                 i.key_pressed(KeyCode::ArrowRight) || i.key_pressed(KeyCode::KeyD),
                 i.key_pressed(KeyCode::ArrowUp) || i.key_pressed(KeyCode::KeyW),
@@ -602,6 +830,11 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
     if toggle_shadows {
         state.shadow_mode = state.shadow_mode.next();
         res.insert(state.shadow_mode.to_settings());
+    }
+
+    if toggle_lamps_bloom {
+        state.lamp_bloom_mode = state.lamp_bloom_mode.next();
+        res.insert(look_settings_for(state.lamp_bloom_mode));
     }
 
     let yaw_delta = (f32::from(u8::from(orbit_right)) - f32::from(u8::from(orbit_left))) * 1.4 * dt;
@@ -852,7 +1085,7 @@ fn main() {
     let capture_path = parse_capture_path();
 
     let mut app = App::new(AppConfig {
-        title: "Patina Phase 2 3D M2 — First Light (Route A2)".to_owned(),
+        title: "Patina Phase 2 3D M5 — First Light (Route A2)".to_owned(),
         viewport: ViewportConfig {
             internal_size: INTERNAL_3D,
             scaling_mode: ScalingMode::Letterbox,
@@ -877,6 +1110,8 @@ fn main() {
 
     let mut rendered_frames: u64 = 0;
     let mut last_logged_shadow_key: Option<(bool, usize)> = Some((true, 2));
+    let mut last_logged_lamp_mode: Option<LampBloomShowcaseMode> =
+        Some(LampBloomShowcaseMode::BothOn);
     app.add_render_system(move |_render_world, res, render_res| {
         let Some(stats) = render_res.get::<RenderFrameStats>() else {
             return;
@@ -887,6 +1122,10 @@ fn main() {
         rendered_frames += 1;
         let s3d = render_res
             .get::<RenderStats3d>()
+            .copied()
+            .unwrap_or_default();
+        let look_stats = render_res
+            .get::<LookFrameStats>()
             .copied()
             .unwrap_or_default();
 
@@ -916,9 +1155,26 @@ fn main() {
             }
         }
 
+        if let Some(cur_lamp_mode) = res.get::<ShowcaseState>().map(|s| s.lamp_bloom_mode)
+            && last_logged_lamp_mode != Some(cur_lamp_mode)
+        {
+            last_logged_lamp_mode = Some(cur_lamp_mode);
+            let (lamp_scale, _) = cur_lamp_mode.params();
+            log::info!(
+                "[first_light_3d] lamp_bloom_mode={} local_lights={} culled_local_lights={} lamp_scale={:.2} bloom_active={} bloom_levels={} post_lights_drawn={}",
+                cur_lamp_mode.label(),
+                s3d.local_lights,
+                s3d.culled_local_lights,
+                lamp_scale,
+                look_stats.active.bloom,
+                look_stats.bloom_levels,
+                look_stats.lights_drawn,
+            );
+        }
+
         if rendered_frames == 3 || rendered_frames.is_multiple_of(120) {
             log::info!(
-                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} shadow_passes={} shadow_draws={} atlas_bytes={} total_draws={}",
+                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} local_lights={} shadow_passes={} shadow_draws={} atlas_bytes={} bloom_levels={} total_draws={}",
                 rendered_frames,
                 stats.backend,
                 stats.logical_size.x,
@@ -926,9 +1182,11 @@ fn main() {
                 stats.scale,
                 s3d.drawn_submeshes,
                 s3d.draw_calls,
+                s3d.local_lights,
                 s3d.shadow_passes,
                 s3d.shadow_caster_draws,
                 s3d.shadow_atlas_bytes,
+                look_stats.bloom_levels,
                 stats.draw_calls,
             );
         }

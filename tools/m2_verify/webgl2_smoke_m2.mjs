@@ -1,15 +1,16 @@
-// Headless Chromium WebGL2 runtime smoke & shadow-pixel verification for Patina Phase 2 3D M2–M4
-// (`first_light_3d`).
+// Headless Chromium WebGL2 runtime smoke, shadow-pixel, local-lamp, emissive-PostBloom, and 2x
+// fresh-load SHA-256 determinism verification for Patina Phase 2 3D M2–M5 (`first_light_3d`).
 // Serves the wasm-bindgen web bundle on an ephemeral localhost port, forces WebGL2
 // (disabling WebGPU so wgpu's WebGL2/glow backend + `#version 300 es` shaders execute in real
 // Chromium), logs Playwright package provenance AND `browser.version()`, waits for
-// `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10` + `shadow_passes=2` +
-// `0` console/page/WebGL errors or `GL_INVALID` warnings, exercises all 3 `Tab` shading modes,
-// pauses the diurnal sun clock (`Space`) for deterministic shadow placement, exercises all 3 `KeyC`
-// shadow modes while verifying live `RenderStats3d` (`shadow_passes`, `shadow_draws`, `atlas_bytes`),
-// captures BOTH `Shadows Off` and `Two Cascades (3x3 PCF)` WebGL2 frames, decodes raw PNG pixels,
-// and asserts deterministic courtyard floor cast-shadow darkening (`>= 0.08` linear/sRGB luma drop
-// vs sunlit stone AND vs `Shadows Off` at the exact same floor coordinates).
+// `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10` + `local_lights=5` +
+// `shadow_passes=2` + `bloom_levels>0` + `0` console/page/WebGL errors or `GL_INVALID` warnings,
+// exercises all 3 `Tab` shading modes, pauses the diurnal sun clock (`Space`) at
+// `frozen_hour = 9.7500, frozen_secs = 35100.0, arm_angle = 0.2500`, exercises all 3 `KeyC`
+// shadow modes, exercises all 3 `KeyL` local-lamp/PostBloom modes (`post_lights_drawn=0` in every
+// mode!), pixel-asserts cast-shadow darkening (`>= 0.08`), local-lamp floor illumination (`g=1` vs
+// `g=0`), and Kawase `PostBloom` beacon halo brightening (`Bloom On` vs `Bloom Off`), and verifies
+// 2x fresh-load `?smoke_clock=9.75` screenshot SHA-256 byte-identity!
 
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -215,6 +216,44 @@ const EXPECTED_SHADOW_MODES = [
   },
 ];
 
+const EXPECTED_LAMP_BLOOM_MODES = [
+  {
+    label: '[first_light_3d] lamp_bloom_mode=Local Lamps Only (Bloom Off)',
+    expectedScale: '1.00',
+    expectedBloom: 'false',
+  },
+  {
+    label: '[first_light_3d] lamp_bloom_mode=Local Lamps & Bloom Off',
+    expectedScale: '0.00',
+    expectedBloom: 'false',
+  },
+  {
+    label: '[first_light_3d] lamp_bloom_mode=Local Lamps + Bloom On',
+    expectedScale: '1.00',
+    expectedBloom: 'true',
+  },
+];
+
+const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
+
+function attachWebgl2InitScript(page) {
+  return page.addInitScript(() => {
+    Object.defineProperty(navigator, 'gpu', {
+      get: () => undefined,
+      configurable: true,
+    });
+    window.addEventListener(
+      'keydown',
+      (ev) => {
+        if (ev.key === 'Tab' || ev.code === 'Space') {
+          ev.preventDefault();
+        }
+      },
+      { capture: false }
+    );
+  });
+}
+
 let browser;
 try {
   browser = await chromium.launch({
@@ -238,30 +277,15 @@ try {
     deviceScaleFactor: 1,
   });
   const page = await context.newPage();
-
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'gpu', {
-      get: () => undefined,
-      configurable: true,
-    });
-    window.addEventListener(
-      'keydown',
-      (ev) => {
-        if (ev.key === 'Tab' || ev.code === 'Space') {
-          ev.preventDefault();
-        }
-      },
-      { capture: false }
-    );
-  });
+  await attachWebgl2InitScript(page);
 
   const consoleLogs = [];
   const tabModeLines = [];
   const shadowModeLines = [];
+  const lampModeLines = [];
   const pauseLines = [];
   const errors = [];
   let readyLine = null;
-  const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
 
   page.on('console', (msg) => {
     const text = msg.text();
@@ -277,6 +301,9 @@ try {
     }
     if (text.includes('[first_light_3d] shadow_mode=')) {
       shadowModeLines.push(text.trim());
+    }
+    if (text.includes('[first_light_3d] lamp_bloom_mode=')) {
+      lampModeLines.push(text.trim());
     }
     if (text.includes('first_light_3d: clock paused =')) {
       pauseLines.push(text.trim());
@@ -308,10 +335,19 @@ try {
     console.error(`Expected WebGL2 Backend::Gl, got: ${readyLine}`);
     process.exit(1);
   }
-  const readyStats = readyLine.match(/shadow_passes=(\d+)\s+shadow_draws=(\d+)\s+atlas_bytes=(\d+)/);
-  if (!readyStats || Number(readyStats[1]) !== 2 || Number(readyStats[2]) <= 0 || Number(readyStats[3]) <= 0) {
+  const readyStats = readyLine.match(
+    /local_lights=(\d+)\s+shadow_passes=(\d+)\s+shadow_draws=(\d+)\s+atlas_bytes=(\d+)\s+bloom_levels=(\d+)/
+  );
+  if (
+    !readyStats ||
+    Number(readyStats[1]) !== 5 ||
+    Number(readyStats[2]) !== 2 ||
+    Number(readyStats[3]) <= 0 ||
+    Number(readyStats[4]) <= 0 ||
+    Number(readyStats[5]) <= 0
+  ) {
     console.error(
-      `Expected startup 2-cascade shadow prepass (shadow_passes=2, shadow_draws>0, atlas_bytes>0), got: ${readyLine}`
+      `Expected startup M5 local_lights=5, shadow_passes=2, shadow_draws>0, atlas_bytes>0, bloom_levels>0; got: ${readyLine}`
     );
     process.exit(1);
   }
@@ -351,8 +387,7 @@ try {
     }
   }
 
-  // Pause the diurnal sun clock (`Space`), snapping via `?smoke_clock=9.75` (`35100.0` s) so
-  // `Shadows Off` and `Two Cascades` share an exact wall-clock-jitter-immune sun & astrolabe pose!
+  // Pause the diurnal sun clock (`Space`), snapping via `?smoke_clock=9.75` (`35100.0` s, `arm_angle = 0.2500`):
   {
     const prevPauses = pauseLines.length;
     await page.keyboard.press('Space');
@@ -421,6 +456,40 @@ try {
     }
   }
 
+  // Exercise all 3 `KeyL` local-lamp & `PostBloom` modes, verifying `post_lights_drawn=0` and capturing
+  // intermediate `Lamps Only (Bloom Off)` and `Lamps & Bloom Off` frames!
+  let lampsOnlyBloomOffPng = null;
+  let lampsAndBloomOffPng = null;
+  for (let press = 0; press < EXPECTED_LAMP_BLOOM_MODES.length; press += 1) {
+    const spec = EXPECTED_LAMP_BLOOM_MODES[press];
+    const prevCount = lampModeLines.length;
+    await page.keyboard.press('KeyL');
+    const lampDeadline = Date.now() + 5000;
+    while (lampModeLines.length <= prevCount && errors.length === 0 && Date.now() < lampDeadline) {
+      await waitRenderedAnimationFrames(page, 1);
+    }
+    await waitRenderedAnimationFrames(page, 3);
+    const observed = lampModeLines[press] || '<missing>';
+    console.log(`WEBGL2_LAMP_BLOOM_MODE_${press + 1}=${observed}`);
+    if (
+      !observed.includes(spec.label) ||
+      !observed.includes('local_lights=5') ||
+      !observed.includes(`lamp_scale=${spec.expectedScale}`) ||
+      !observed.includes(`bloom_active=${spec.expectedBloom}`) ||
+      !observed.includes('post_lights_drawn=0')
+    ) {
+      console.error(
+        `Expected KeyL press ${press + 1} to match "${spec.label}" (local_lights=5, lamp_scale=${spec.expectedScale}, bloom_active=${spec.expectedBloom}, post_lights_drawn=0), got "${observed}"`
+      );
+      process.exit(1);
+    }
+    if (press === 0) {
+      lampsOnlyBloomOffPng = await page.screenshot({ type: 'png' });
+    } else if (press === 1) {
+      lampsAndBloomOffPng = await page.screenshot({ type: 'png' });
+    }
+  }
+
   if (errors.length > 0) {
     console.error('WEBGL2_POST_INPUT_ERRORS:\n' + errors.join('\n'));
     console.error('CONSOLE_TRANSCRIPT:\n' + consoleLogs.join('\n'));
@@ -437,19 +506,17 @@ try {
     process.exit(1);
   }
 
+  await waitRenderedAnimationFrames(page, 3);
   await page.screenshot({ path: screenshotOut });
   const pngBytes = await readFile(screenshotOut);
-  if (pngBytes.length < 2500 || !shadowsOffPng) {
-    console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) or missing Shadows Off frame`);
+  if (pngBytes.length < 2500 || !shadowsOffPng || !lampsOnlyBloomOffPng || !lampsAndBloomOffPng) {
+    console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) or missing intermediate mode frames`);
     process.exit(1);
   }
 
-  // Decode both `Shadows Off` and `Two Cascades (3x3 PCF)` 960x540 PNGs and assert real WebGL2
-  // cast-shadow darkening on the courtyard stone floor!
+  // 1) Decode `Shadows Off` vs `Two Cascades (3x3 PCF)` 960x540 PNGs and assert cast-shadow drops:
   const decOff = decodePngRgba8(shadowsOffPng);
   const decOn = decodePngRgba8(pngBytes);
-  // Sunlit open foreground courtyard stone `(480, 462)` vs shadowed courtyard floor patches west-northwest
-  // of the right fin wall `(544, 360)` and west-northwest of the left PBR sphere `(224, 280)`:
   const litOff = patchLinearLuma(decOff, 480, 462, 3);
   const litOn = patchLinearLuma(decOn, 480, 462, 3);
   const rightShadowOff = patchLinearLuma(decOff, 544, 360, 3);
@@ -480,9 +547,99 @@ try {
     process.exit(1);
   }
 
-  const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
+  // 2) Decode `KeyL` mode frames and assert local-lamp floor illumination (`g=1` vs `g=0`) AND
+  //    Kawase `PostBloom` halo brightening around the central emissive beacon (`(456, 104)` & `(504, 104)`):
+  const decLampsOnly = decodePngRgba8(lampsOnlyBloomOffPng);
+  const decLampsOff = decodePngRgba8(lampsAndBloomOffPng);
+
+  const leftPoolOn = patchLinearLuma(decLampsOnly, 162, 462, 3);
+  const leftPoolOff = patchLinearLuma(decLampsOff, 162, 462, 3);
+  const rightPoolOn = patchLinearLuma(decLampsOnly, 798, 462, 3);
+  const rightPoolOff = patchLinearLuma(decLampsOff, 798, 462, 3);
+  const spotPoolOn = patchLinearLuma(decLampsOnly, 480, 362, 3);
+  const spotPoolOff = patchLinearLuma(decLampsOff, 480, 362, 3);
+
+  const haloLeftBloomOn = patchLinearLuma(decOn, 460, 104, 2);
+  const haloLeftBloomOff = patchLinearLuma(decLampsOnly, 460, 104, 2);
+  const haloRightBloomOn = patchLinearLuma(decOn, 500, 104, 2);
+  const haloRightBloomOff = patchLinearLuma(decLampsOnly, 500, 104, 2);
+
+  const leftLampGain = leftPoolOn - leftPoolOff;
+  const rightLampGain = rightPoolOn - rightPoolOff;
+  const spotLampGain = spotPoolOn - spotPoolOff;
+  const bloomHaloGain = 0.5 * ((haloLeftBloomOn - haloLeftBloomOff) + (haloRightBloomOn - haloRightBloomOff));
+
   console.log(
-    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
+    `WEBGL2_PIXEL_M5_LAMP_BLOOM_VERIFY left_lamp_gain=${leftLampGain.toFixed(4)} ` +
+      `right_lamp_gain=${rightLampGain.toFixed(4)} spot_lamp_gain=${spotLampGain.toFixed(4)} ` +
+      `bloom_halo_gain=${bloomHaloGain.toFixed(4)} (halo_on=${haloLeftBloomOn.toFixed(4)},${haloRightBloomOn.toFixed(4)} ` +
+      `halo_off=${haloLeftBloomOff.toFixed(4)},${haloRightBloomOff.toFixed(4)})`
+  );
+
+  if (!(leftLampGain >= 0.03 && rightLampGain >= 0.03 && spotLampGain >= 0.02)) {
+    console.error(
+      `WebGL2 M5 local-lamp illumination gain below threshold: left=${leftLampGain.toFixed(4)} right=${rightLampGain.toFixed(4)} spot=${spotLampGain.toFixed(4)}`
+    );
+    process.exit(1);
+  }
+  if (!(bloomHaloGain >= 0.0025)) {
+    console.error(`WebGL2 M5 emissive PostBloom halo gain below 0.0025 linear threshold: ${bloomHaloGain.toFixed(4)}`);
+    process.exit(1);
+  }
+
+  const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
+
+  // 3) Second independent fresh page load (`/?smoke_clock=9.75` + `Space` freeze) MUST match
+  //    Load 1's post-cycle screenshot `SHA-256` bit-for-bit (`2x` load determinism pin)!
+  const page2 = await context.newPage();
+  await attachWebgl2InitScript(page2);
+  let ready2 = null;
+  const pause2 = [];
+  page2.on('console', (msg) => {
+    const text = msg.text();
+    if (msg.type() === 'error' || webglWarnPattern.test(text)) {
+      errors.push(`load2.console.${msg.type()}: ${text}`);
+    }
+    if (text.includes('[first_light_3d_ready]')) ready2 = text;
+    if (text.includes('first_light_3d: clock paused =')) pause2.push(text.trim());
+  });
+  page2.on('pageerror', (err) => {
+    errors.push(`load2.pageerror: ${err.stack || err.message || String(err)}`);
+  });
+  await page2.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const dl2 = Date.now() + 25000;
+  while (!ready2 && errors.length === 0 && Date.now() < dl2) {
+    await page2.waitForTimeout(100);
+  }
+  if (!ready2 || errors.length > 0) {
+    console.error('Load 2 failed to reach [first_light_3d_ready]:', errors);
+    process.exit(1);
+  }
+  await page2.evaluate(() => {
+    const c = document.querySelector('canvas');
+    if (c) {
+      if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
+      c.focus();
+    }
+  });
+  await page2.click('canvas');
+  await page2.keyboard.press('Space');
+  const pdl2 = Date.now() + 5000;
+  while (pause2.length === 0 && errors.length === 0 && Date.now() < pdl2) {
+    await waitRenderedAnimationFrames(page2, 1);
+  }
+  await waitRenderedAnimationFrames(page2, 3);
+  const png2Bytes = await page2.screenshot({ type: 'png' });
+  const png2Sha256 = createHash('sha256').update(png2Bytes).digest('hex');
+  console.log(`WEBGL2_2X_LOAD_SHA256 load1=${pngSha256} load2=${png2Sha256} MATCH=${pngSha256 === png2Sha256 ? 1 : 0}`);
+  if (pngSha256 !== png2Sha256) {
+    console.error(`WebGL2 2x fresh-load SHA-256 mismatch: load1=${pngSha256} != load2=${png2Sha256}`);
+    process.exit(1);
+  }
+  await page2.close();
+
+  console.log(
+    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} LAMP_MODES=${lampModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
   );
 } finally {
   if (browser) await browser.close();
