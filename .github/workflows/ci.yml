@@ -74,9 +74,17 @@ jobs:
         run: cargo run -p xtask -- size-report --release
 
       - name: Enforce permissive licenses with cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: check licenses bans sources
+        # Native cargo-deny instead of the Docker-based action (no Docker on the Homebase runner, hub #2108).
+        # Built once into the runner tool cache, never into the shared ~/.cargo/bin, and without the
+        # workflow-wide RUSTFLAGS / CARGO_TARGET_DIR, which are meant for the engine build.
+        run: |
+          v=0.22.3
+          d="$RUNNER_TOOL_CACHE/cargo-deny/$v"
+          if [ ! -x "$d/bin/cargo-deny" ]; then
+            RUSTFLAGS= CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-deny-build" \
+              cargo install --locked --root "$d" cargo-deny --version "$v"
+          fi
+          "$d/bin/cargo-deny" check licenses bans sources
 
   desktop-build:
     name: Native build and tests (${{ matrix.os }})
