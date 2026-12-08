@@ -39,9 +39,10 @@ use engine_platform::{
     apply_window_visibility, dispatch_synthetic_window_input,
 };
 use engine_render::{
-    Camera2d, ExternalTarget, ExtractedUi, RenderPlugin, RenderSettings, RenderTarget, Renderer,
-    Sprite, UiQuad, read_texture_rgba8, wgpu,
+    Camera2d, ExtractedUi, RenderPlugin, RenderSettings, RenderTarget, Renderer, Sprite, UiQuad,
 };
+#[cfg(feature = "egui_overlay")]
+use engine_render::{ExternalTarget, read_texture_rgba8, wgpu};
 use glam::{IVec2, UVec2, Vec2};
 use serde_json::json;
 use winit::event::MouseButton;
