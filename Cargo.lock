@@ -2868,6 +2868,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "patina_proxy_fit"
+version = "0.1.0"
+dependencies = [
+ "engine_assets",
+ "engine_render",
+ "glam",
+ "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

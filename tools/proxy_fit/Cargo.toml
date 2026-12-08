@@ -1,0 +1,23 @@
+[package]
+name = "patina_proxy_fit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Light-proxy sidecar v1 and the patina-proxy-fit tool: screen-fit checks, attachment, r2 import (ADR-0007 L2)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "patina-proxy-fit"
+path = "src/main.rs"
+
+[dependencies]
+engine_render.workspace = true
+engine_assets.workspace = true
+glam.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true

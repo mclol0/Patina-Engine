@@ -1,0 +1,22 @@
+{
+ "lamp": {
+  "color": [
+   250,
+   210,
+   150
+  ],
+  "radius": 40.0,
+  "intensity": 0.5,
+  "bands": 4
+ },
+ "window": {
+  "color": [
+   240,
+   180,
+   120
+  ],
+  "radius": 24.0,
+  "intensity": 0.45,
+  "bands": 4
+ }
+}

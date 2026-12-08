@@ -1,0 +1,760 @@
+{
+ "units": "world_px",
+ "version": "generic r2-shaped proxy table (fixture)",
+ "conventions": {
+  "provenance": "exporter sha256 6badf93522ee31046546f6b24e899abc7462007015f6232c908670866fcb9e71 reference lighting_proxies.py sha256 7b56af0b3fd54ce5c4eb87f6d8c8495fd0f58cb501621304c56745e2ef98f5d7"
+ },
+ "scene_map": {
+  "S1": "gable_house"
+ },
+ "objects": {
+  "gable_house": {
+   "image": "art/gable_house.png",
+   "kit_name": "gable_house",
+   "scene_ref": "S1",
+   "pivot_px": [
+    136,
+    222
+   ],
+   "class": "building",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 1,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "gable",
+     "x0": -106,
+     "x1": 106,
+     "y0": -85,
+     "y1": -12,
+     "eave": 70,
+     "ridge": 133,
+     "axis": "y",
+     "carve": false,
+     "role": "walls and roof",
+     "exit_group": "house"
+    },
+    {
+     "type": "box",
+     "min": [
+      -36,
+      -12,
+      0
+     ],
+     "max": [
+      36,
+      0,
+      10
+     ],
+     "carve": false,
+     "role": "steps",
+     "exit_group": "steps"
+    },
+    {
+     "type": "box",
+     "min": [
+      -114,
+      -85,
+      64
+     ],
+     "max": [
+      -106,
+      -18,
+      70
+     ],
+     "carve": false,
+     "role": "roof overhang W",
+     "exit_group": "house"
+    },
+    {
+     "type": "box",
+     "min": [
+      106,
+      -85,
+      64
+     ],
+     "max": [
+      114,
+      -18,
+      70
+     ],
+     "carve": false,
+     "role": "roof overhang E",
+     "exit_group": "house"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -106,
+     106
+    ],
+    "width": 212
+   },
+   "emissive_rects": [
+    [
+     -73,
+     -73,
+     -57,
+     -65
+    ],
+    [
+     57,
+     -73,
+     73,
+     -65
+    ]
+   ],
+   "emissive_strength": 1,
+   "lights": [
+    {
+     "kind": "window",
+     "pos": [
+      -65,
+      -9,
+      52
+     ],
+     "color": [
+      240,
+      180,
+      120
+     ],
+     "intensity": 0.45,
+     "radius": 24,
+     "bands": 4,
+     "glow": false,
+     "preset": "generic preset table",
+     "note": "west pane"
+    },
+    {
+     "kind": "window",
+     "pos": [
+      65,
+      -9,
+      52
+     ],
+     "color": [
+      240,
+      180,
+      120
+     ],
+     "intensity": 0.45,
+     "radius": 24,
+     "bands": 4,
+     "glow": false,
+     "preset": "generic preset table",
+     "note": "east pane"
+    },
+    {
+     "kind": "lamp",
+     "pos": [
+      0,
+      -9,
+      75
+     ],
+     "color": [
+      250,
+      210,
+      150
+     ],
+     "intensity": 0.5,
+     "radius": 40,
+     "bands": 4,
+     "glow": true,
+     "preset": "generic preset table",
+     "note": "door lamp"
+    }
+   ],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ],
+   "emissive_tint": [
+    240,
+    180,
+    120
+   ],
+   "proposed_lights": [
+    {
+     "kind": "lamp",
+     "pos": [
+      0,
+      -9,
+      90
+     ],
+     "status": "proposal, not rendered",
+     "note": "generic proposal"
+    }
+   ]
+  },
+  "tree_drape": {
+   "image": "art/tree_drape.png",
+   "kit_name": "tree_drape",
+   "scene_ref": null,
+   "pivot_px": [
+    88,
+    165
+   ],
+   "class": "tree",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 2,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "ellipsoid",
+     "center": [
+      0,
+      -18,
+      72
+     ],
+     "radii": [
+      78,
+      34,
+      40
+     ],
+     "carve": true,
+     "role": "canopy",
+     "exit_group": "foliage"
+    },
+    {
+     "type": "cylinder",
+     "center": [
+      2,
+      -18
+     ],
+     "radii": [
+      11,
+      6
+     ],
+     "h": [
+      0,
+      60
+     ],
+     "carve": false,
+     "role": "trunk",
+     "exit_group": "wood"
+    },
+    {
+     "type": "cylinder",
+     "center": [
+      0,
+      -18
+     ],
+     "radii": [
+      78,
+      10
+     ],
+     "h": [
+      29,
+      72
+     ],
+     "carve": true,
+     "role": "curtain skirt",
+     "exit_group": "foliage"
+    },
+    {
+     "type": "box",
+     "min": [
+      -33,
+      -20,
+      0
+     ],
+     "max": [
+      39,
+      0,
+      8
+     ],
+     "carve": true,
+     "role": "root flare",
+     "exit_group": "wood"
+    },
+    {
+     "type": "box",
+     "min": [
+      9,
+      -22,
+      20
+     ],
+     "max": [
+      37,
+      -14,
+      66
+     ],
+     "carve": true,
+     "casts": false,
+     "role": "arching branch (receiver only: not cast, not in the contact footprint)",
+     "exit_group": "wood"
+    },
+    {
+     "type": "box",
+     "min": [
+      -15,
+      -22,
+      14
+     ],
+     "max": [
+      21,
+      -14,
+      26
+     ],
+     "carve": true,
+     "casts": false,
+     "role": "trunk flare above the roots (receiver only)",
+     "exit_group": "wood"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -33,
+     39
+    ],
+    "width": 72
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ],
+   "receiver_mask": {
+    "group": "wood",
+    "rule": "alpha > 8 and R >= G and R < 180",
+    "path": "masks/tree_drape.png"
+   }
+  },
+  "tree_round": {
+   "image": "art/tree_round.png",
+   "kit_name": "tree_round",
+   "scene_ref": null,
+   "pivot_px": [
+    88,
+    199
+   ],
+   "class": "tree",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 3,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "ellipsoid",
+     "center": [
+      0,
+      -4,
+      115
+     ],
+     "radii": [
+      78,
+      50,
+      50
+     ],
+     "carve": true,
+     "role": "canopy",
+     "exit_group": "foliage"
+    },
+    {
+     "type": "cylinder",
+     "center": [
+      0,
+      -7
+     ],
+     "radii": [
+      12,
+      7
+     ],
+     "h": [
+      0,
+      82
+     ],
+     "carve": false,
+     "role": "trunk",
+     "exit_group": "wood"
+    },
+    {
+     "type": "ellipsoid",
+     "center": [
+      0,
+      -4,
+      80
+     ],
+     "radii": [
+      80,
+      20,
+      28
+     ],
+     "carve": true,
+     "role": "lower canopy lobes",
+     "exit_group": "foliage"
+    },
+    {
+     "type": "box",
+     "min": [
+      -34,
+      -12,
+      0
+     ],
+     "max": [
+      34,
+      0,
+      12
+     ],
+     "carve": true,
+     "role": "root flare",
+     "exit_group": "wood"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -34,
+     34
+    ],
+    "width": 68
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ]
+  },
+  "figure": {
+   "image": "art/figure.png",
+   "kit_name": "figure",
+   "scene_ref": null,
+   "pivot_px": [
+    19,
+    58
+   ],
+   "class": "character",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 4,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "capsule",
+     "center": [
+      0,
+      -10
+     ],
+     "radius": 10,
+     "h": [
+      0,
+      44
+     ],
+     "carve": true,
+     "role": "body",
+     "exit_group": "body"
+    },
+    {
+     "type": "ellipsoid",
+     "center": [
+      0.5,
+      -10,
+      32
+     ],
+     "radii": [
+      17,
+      10,
+      12
+     ],
+     "carve": true,
+     "role": "head+hair",
+     "exit_group": "body"
+    },
+    {
+     "type": "cylinder",
+     "center": [
+      0,
+      -10
+     ],
+     "radii": [
+      19.5,
+      8
+     ],
+     "h": [
+      3,
+      24
+     ],
+     "carve": true,
+     "role": "cape+arms",
+     "exit_group": "body"
+    },
+    {
+     "type": "box",
+     "min": [
+      -12,
+      -8,
+      0
+     ],
+     "max": [
+      11,
+      0,
+      7
+     ],
+     "carve": true,
+     "role": "feet",
+     "exit_group": "body"
+    },
+    {
+     "type": "ellipsoid",
+     "center": [
+      10,
+      -12,
+      41
+     ],
+     "radii": [
+      9,
+      4,
+      5
+     ],
+     "carve": true,
+     "role": "hair bun",
+     "exit_group": "body"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -12,
+     11
+    ],
+    "width": 23
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ]
+  },
+  "post_slab": {
+   "image": "art/post_slab.png",
+   "kit_name": "post_slab",
+   "scene_ref": null,
+   "pivot_px": [
+    20,
+    62
+   ],
+   "class": "post",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 5,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "slab",
+     "plane_y": 0,
+     "thickness": 3,
+     "alpha_cutoff": 0.033333,
+     "x": [
+      -12,
+      11
+     ],
+     "h": [
+      0,
+      47
+     ],
+     "carve": true,
+     "role": "silhouette slab"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -12,
+     11
+    ],
+    "width": 23
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ]
+  },
+  "flat_patch": {
+   "image": "art/flat_patch.png",
+   "kit_name": "flat_patch",
+   "scene_ref": null,
+   "pivot_px": [
+    32,
+    40
+   ],
+   "class": "flat",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": false,
+   "receiver": "ground",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 6,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [],
+   "contact": {
+    "source": "sprite_bbox",
+    "note": "flat object"
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ]
+  },
+  "figure_crop": {
+   "image": "art/figure_crop.png",
+   "crop_to_bbox": true,
+   "kit_name": null,
+   "scene_ref": null,
+   "pivot_px": [
+    19,
+    58
+   ],
+   "class": "character",
+   "fit": "reviewed",
+   "reviewed": true,
+   "casts": true,
+   "receiver": "proxy",
+   "wrap": 0.5,
+   "normal_strength": 0.25,
+   "group": 7,
+   "alpha_cutoff": 0.033333,
+   "texel_scale": 1,
+   "proxy": [
+    {
+     "type": "capsule",
+     "center": [
+      0,
+      -10
+     ],
+     "radius": 10,
+     "h": [
+      0,
+      44
+     ],
+     "carve": true,
+     "role": "body",
+     "exit_group": "body"
+    },
+    {
+     "type": "ellipsoid",
+     "center": [
+      0.5,
+      -10,
+      32
+     ],
+     "radii": [
+      17,
+      10,
+      12
+     ],
+     "carve": true,
+     "role": "head+hair",
+     "exit_group": "body"
+    },
+    {
+     "type": "cylinder",
+     "center": [
+      0,
+      -10
+     ],
+     "radii": [
+      19.5,
+      8
+     ],
+     "h": [
+      3,
+      24
+     ],
+     "carve": true,
+     "role": "cape+arms",
+     "exit_group": "body"
+    },
+    {
+     "type": "box",
+     "min": [
+      -12,
+      -8,
+      0
+     ],
+     "max": [
+      11,
+      0,
+      7
+     ],
+     "carve": true,
+     "role": "feet",
+     "exit_group": "body"
+    },
+    {
+     "type": "ellipsoid",
+     "center": [
+      10,
+      -12,
+      41
+     ],
+     "radii": [
+      9,
+      4,
+      5
+     ],
+     "carve": true,
+     "role": "hair bun",
+     "exit_group": "body"
+    }
+   ],
+   "contact": {
+    "source": "proxy_footprint",
+    "x": [
+     -12,
+     11
+    ],
+    "width": 23
+   },
+   "emissive_rects": [],
+   "emissive_strength": 1,
+   "lights": [],
+   "screenfit_pass": true,
+   "notes": [
+    "generic fixture object"
+   ]
+  }
+ }
+}

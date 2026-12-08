@@ -2,3 +2,5 @@
 crates/engine_render/tests/fixtures/** -text
 # Camera rig fixtures are compared as text on every OS and on wasm32-wasip1: keep LF.
 crates/engine_camera/tests/fixtures/** -text
+# Proxy-fit fixtures are compared byte for byte (hashes, run-length art): never convert their line endings.
+tools/proxy_fit/tests/fixtures/** -text

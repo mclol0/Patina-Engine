@@ -1,0 +1,385 @@
+# plf 1 -- proxy-fit fixture (screenfit); numeric only, generic names, synthetic art
+# reference: lighting_proxies.py sha256 7b56af0b3fd54ce5c4eb87f6d8c8495fd0f58cb501621304c56745e2ef98f5d7
+# proxies: proxies_reference.json r2 sha256 504294fb126295cf3e8ab587dee81598312d039a568da65e01b16140dd572c69
+# l1 exporter: export_l1_fixtures.py sha256 667b43a1b262353ad571442695865103d425f4859390d7372ed773122440a37c
+# exporter sha256 6badf93522ee31046546f6b24e899abc7462007015f6232c908670866fcb9e71
+# numpy 2.5.4 python 3.12.10 pillow 12.3.0
+# objects: the L1 synthetic proxies on screen-fit art, and near-miss variants on their base's art
+# art: alpha run-length below, row-major; recipe in the README; parts are world px rel. the foot
+# want records hold the reference screen_fit values: fractions, fronts and rows as f64 bits
+object tree_round w 176 h 208 class tree px 88 py 199 exception 0 seed 11
+part tree_round 0 ellipsoid 0 -4 115 78 50 50 carve 1 casts 1 group foliage
+part tree_round 1 cylinder 0 -7 12 7 0 82 carve 0 casts 1 group wood
+part tree_round 2 ellipsoid 0 -4 80 80 20 28 carve 1 casts 1 group foliage
+part tree_round 3 box -34 -12 0 34 0 12 carve 1 casts 1 group wood
+case tree_round kind base
+rle alpha_tree_round 36608 0*1661 255 0*4 255*12 0*3 255 0*148 255 0*3 255*28 0*3 255 0*138 255*39 0 255 0*128 255 0*3 255*47 0*123
++ 255 0 255*13 9 255*40 0*118 255 0 255*59 0*113 255*66 0*108 255*54 8 255*14 0 255 0*103 255*73 0*101 255*22 9 255*54 0*97
++ 255*55 8 255*14 4 255*10 0*93 255*12 1 255*73 0*88 255*89 0*85 255 0 255*54 8 255*35 0*84 255*27 9 255*66 0*81 255*96 0
++ 255 0*76 255*54 8 255*45 0*75 255*79 3 255*22 0*73 255*20 7 255*83 0*70 255*31 9 255*21 8 255*53 0*67 255*111 0*65 255*112 0*63
++ 255*51 8 255*62 0*61 255*117 0*58 255*33 9 255*52 2 255*31 0*56 255*28 6 255*21 8 255*70 0*55 255*122 0*54 255*115 9 255*6 0*53
++ 255*46 8 255*77 0*50 255*35 9 255*91 0*49 255*129 0*46 255*44 8 255*46 1 255*38 0*46 255*31 5 255*84 9 255*14 0*43 255*133 0*43
++ 255*35 9 255*5 8 255*92 0*42 255*134 0*41 255*136 0*38 255*39 8 255*78 9 255*20 0*38 255*94 7 255*43 0*37 255*35 4 255*104 0*35
++ 255*35 8 255*105 0*35 255*142 0*34 255*116 9 255*25 0*33 255*31 8 255*112 0*32 255*34 9 255*109 0*31 255*97 6 255*48 0*30 255*27 8
++ 255*9 3 255*108 0*28 255*117 9 255*31 0*28 255*148 0*28 255*23 8 255*9 9 255*114 0*26 255*151 0*26 255*150 0*26 255*19 8 255*78 5
++ 255*15 9 255*36 0*23 255*40 2 255*112 0*24 255*32 9 255*120 0*23 255*15 8 255*136 0*24 255*147 8 255*4 0*23 255*113 9 255*40 0*22
++ 255*11 8 255*142 0*22 255*30 9 255*68 4 255*43 8 255*10 0*22 255*39 1 255*114 0*21 255*7 8 255*148 0*21 255*110 9 255*27 8
++ 255*15 0*21 255*157 0*18 255*3 8 255*25 9 255*127 0*20 255*134 8 255*21 0*20 255*99 3 255*56 0*20 255*39 7 255*68 9 255*47 0*20
++ 255*129 8 255*27 0*18 255*26 9 255*130 0*20 255*156 0*20 255*124 8 255*31 0*20 255*105 9 255*50 0*20 255*98 2 255*58 0*18 255*23 9
++ 255*15 6 255*80 8 255*36 0*20 255*156 0*20 255*156 0*20 255*102 9 255*11 8 255*41 0*20 255*157 0*20 255*18 9 255*135 0*22 255*96 1
++ 255*11 8 255*45 0*21 255*37 5 255*118 0*21 255*98 9 255*55 0*22 255*103 8 255*50 0*22 255*15 9 255*138 0*23 255*152 0*24 255*97 8
++ 255*54 0*24 255*94 7 255*57 0*23 255*35 4 255*117 0*25 255*10 9 255*80 8 255*58 0*25 255*151 0*26 255*150 0*26 255*86 8 255*3 9
++ 255*58 0*27 255*150 0*26 255*7 9 255*84 6 255*57 0*25 255*33 3 255*48 8 255*69 0*22 255*156 0*20 255*90 9 255*65 0*20 255*79 8
++ 255*77 0*18 255*8 9 255*149 0*18 255*155 1 255*3 0*17 255*75 8 255*19 5 255*62 0*17 255*36 2 255*52 9 255*70 0*16 255*160 0*16
++ 255*6 9 255*64 8 255*88 0*16 255*160 0*16 255*160 0*16 255*66 8 255*19 9 255*68 7 255*4 0*16 255*95 4 255*64 0*16 255*3 9
++ 255*31 1 255*124 0*17 255*60 8 255*98 0*17 255*158 0*17 255*83 9 255*75 0*19 255*54 8 255*102 0*18 255*153 6 255*3 0*21 255*91 3
++ 255*62 0*23 255*30 7 255*16 8 255*104 0*25 255*75 9 255*75 0*25 255*150 0*27 255*40 8 255*107 0*29 255*146 0*30 255 0 255*142 0
++ 255 0*33 255*31 8 255*35 9 255*15 2 255*57 0*36 255*22 6 255*115 0*38 255 0 255*134 0*43 255*22 8 255*109 0*46 255*128 0*50
++ 255*56 9 255*67 0*52 255*13 8 255*109 0*56 255*71 1 255*45 0*62 255*8 5 255*103 0*66 255*108 0*71 255*42 9 255*59 0*77 255*97 0*82
++ 255*90 0 255 0*88 255*82 0*3 255 0*93 255*49 7 255*26 0*103 255 0*2 255*20 9 255*43 0*3 255 0*108 255 0*4 255*53 0*2
++ 255 0*123 255 0*4 255*38 0*2 255 0*138 255 0 255*29 0*148 255*26 0*151 255*24 0*152 255*22 6 255 0*152 255*24 0*152 255*24 0*151
++ 255*26 0*151 255*24 0*152 255*24 0*152 255*24 0*152 255*21 5 255*2 0*151 255*26 0*151 255*24 0*152 255*24 0*152 255*24 0*152 255*24 0*151 255*26 0*151
++ 255*20 4 255*3 0*152 255*24 0*152 255*24 0*152 255*24 0*151 255*26 0*151 255*24 0*152 255*24 0*152 255*19 3 255*4 0*133 255 0*4 255 0*4
++ 255 0*4 255 0*3 255*24 0*2 255 0*4 255 0*4 255 0*4 255 0*112 255*68 0*107 255*5 9 255*63 0*108 255*52 8 255*15 0*108
++ 255*68 0*108 255*69 0*107 255*40 2 255*6 8 255*20 0*107 255*2 9 255*66 0*108 255*68 0*108 255*42 8 255*25 0*108 255*69 0*107 255*68 0*107
++ 255*38 8 255*30 0*108 255*39 1 255*28 0*108 255*68 0*108 255*32 8 255*36 0*107 255*68 0*107 255*69 0*108 255*27 8 255*40 0*108 255*68 0*108
++ 255*38 7 255*30 0*107 255*22 8 255*45 0*107 255*69 0*108 255*68 0*108 255*68 0*1638
+art tree_round alpha_sha256 aee466acbb244affa51fd8212a38ad5cadfffe1ea39c5a435c8197502b6f9210
+want tree_round opaque 20661 pivot 88 199 art_bbox 8 9 168 199 caster 1 pass 1
+want_i tree_round art 8 9 168 199 proxy 8 9 168 199 raw 8 9 168 199 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii tree_round applies 1 outside 16 fraction d:3f493b3a68b19a41 pass 1
+want_iii tree_round applies 1 carved 3 uncovered 108 fraction d:3f756c0d6f544bb2 pass 1
+want_att tree_round parts 2 front d:0000000000000000 lowest 199 foot 199 pass 1 exception 0
+object tree_drape w 176 h 192 class tree px 88 py 165 exception 0 seed 12
+part tree_drape 0 ellipsoid 0 -18 72 78 34 40 carve 1 casts 1 group foliage
+part tree_drape 1 cylinder 2 -18 11 6 0 60 carve 0 casts 1 group wood
+part tree_drape 2 cylinder 0 -18 78 10 29 72 carve 1 casts 1 group foliage
+part tree_drape 3 box -33 -20 0 39 0 8 carve 1 casts 1 group wood
+part tree_drape 4 box 9 -22 20 37 -14 66 carve 1 casts 0 group wood
+part tree_drape 5 box -15 -22 14 21 -14 26 carve 1 casts 0 group wood
+case tree_drape kind base
+rle alpha_tree_drape 33792 0*4117 255 0*3 255*30 0 255 0*133 255 0*4 255*42 0*3 255 0*123 255 0 255*30 8 255*21 0 255 0*118
++ 255*61 0*112 255*67 0*103 255 0*2 255*13 9 255*21 8 255*37 0*98 255 0 255*79 0*93 255 0 255*82 0 255 0*88 255*39 8
++ 255*49 0 255 0*83 255*93 0*81 255*23 9 255*52 2 255*20 0*77 255*18 6 255*21 8 255*60 0*73 255 0 255*102 0 255 0*68
++ 255 0 255*106 0*68 255*39 8 255*70 0*65 255*27 9 255*85 0*62 255*114 0*60 255*38 8 255*46 1 255*32 0*57 255*26 5 255*84 9
++ 255*9 0*53 255*123 0*53 255*30 9 255*5 8 255*87 0*51 255*126 0 255 0*46 255*130 0*45 255*35 8 255*78 9 255*17 0*43 255*92 7
++ 255*40 0*43 255*32 4 255*101 0*41 255*32 8 255*103 0*39 255*138 0*37 255*115 9 255*25 0*35 255*29 8 255*110 0*35 255*33 9 255*109 0*32
++ 255*96 6 255*47 0*31 255*27 8 255*9 3 255*108 0*30 255*115 9 255*30 0*29 255*148 0*28 255*23 8 255*9 9 255*114 0*26 255*151 0*26
++ 255*150 0*26 255*19 8 255*78 5 255*15 9 255*36 0*23 255*40 2 255*112 0*24 255*32 9 255*120 0*23 255*15 8 255*136 0*22 255*149 8
++ 255*6 0*21 255*113 9 255*40 0*22 255*11 8 255*142 0*22 255*30 9 255*68 4 255*43 8 255*10 0*21 255*40 1 255*115 0*20 255*7 8
++ 255*148 0*20 255*111 9 255*27 8 255*16 0*20 255*156 0*20 255*2 8 255*25 9 255*127 0*20 255*134 8 255*21 0*20 255*99 3 255*56 0*20
++ 255*39 7 255*68 9 255*47 0*20 255*129 8 255*26 0*20 255*25 9 255*130 0*20 255*156 0*20 255*124 8 255*31 0*20 255*105 9 255*50 0*20
++ 255*98 2 255*57 0*20 255*22 9 255*15 6 255*80 8 255*36 0*20 255*156 0*20 255*156 0*20 255*102 9 255*11 8 255*41 0*20 255*156 0*20
++ 255*19 9 255*136 0*20 255*97 1 255*11 8 255*46 0*20 255*37 5 255*118 0*20 255*99 9 255*56 0*20 255*104 8 255*51 0*20 255*16 9
++ 255*139 0*20 255*156 0*20 255*99 8 255*56 0*20 255*96 7 255*59 0*20 255*36 4 255*119 0*20 255*13 9 255*80 8 255*61 0*20 255*156 0*20
++ 255*156 0*20 255*89 8 255*3 9 255*62 0*20 255*156 0*20 255*10 9 255*84 6 255*60 0*20 255*35 3 255*48 8 255*71 0*20 255*156 0*20
++ 255*90 9 255*65 0*20 255*79 8 255*76 0*20 255*7 9 255*148 0*20 255*154 1 255 0*20 255*74 8 255*19 5 255*61 0*20 255*34 2
++ 255*52 9 255*68 0*20 255*156 0*20 255*4 9 255*64 8 255*86 0*20 255*156 0*20 255*156 0*20 255*64 8 255*19 9 255*68 7 255*2 0*20
++ 255*93 4 255*62 0*20 255 9 255*31 1 255*122 0*21 255*58 8 255*95 0*23 255*152 0*25 255 0 255*76 9 255*69 0*2 255 0*28
++ 255 0 255*46 8 255*93 0*37 255 0*3 255*130 0 255 0*48 255 0 255*73 3 255*45 0*4 255 0*53 255 0*4 255*24 8
++ 255*81 0*4 255 0*68 255 0*4 255 0*3 255*41 9 255*40 0*4 255 0*4 255 0*88 255 0*4 255 0*4 255 0*2 255*61 0
++ 255 0*113 255 0*4 255 0*3 255*52 0*123 255*53 0*124 255*53 0*123 255*12 9 255*15 2 255*7 0*4 255 0*4 255 0*4 255 0*125
++ 255*36 0*140 255*37 0*138 255*37 0*140 255*36 0*125 255 0*4 255 0*4 255 0*4 255*9 9 255*26 0*4 255 0*4 255 0*4 255 0*107
++ 255*72 0*103 255*46 1 255*26 0*104 255*73 0*103 255*72 0*104 255*24 9 255*47 0*104 255*72 0*103 255*73 0*104 255*73 0*103 255*44 7 255*27 0*104
++ 255*21 9 255*50 0*104 255*72 0*103 255*73 0*104 255*73 0*103 255*72 0*104 255*18 9 255*53 0*104 255*43 6 255*28 0*103 255*73 0*104 255*73 0*103
++ 255*72 0*104 255*15 9 255*56 0*104 255*72 0*103 255*73 0*104 255*42 5 255*30 0*103 255*72 0*104 255*12 9 255*59 0*104 255*72 0*103 255*73 0*104
++ 255*73 0*4800
+art tree_drape alpha_sha256 b26ab2ff00b8409332d0773e8d4beafaa50b714e68bc46f7a237746d28f0744f
+want tree_drape opaque 16775 pivot 88 165 art_bbox 10 23 166 165 caster 1 pass 1
+want_i tree_drape art 10 23 166 165 proxy 10 23 166 165 raw 10 23 166 165 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii tree_drape applies 1 outside 7 fraction d:3f3b866e43aa79bc pass 1
+want_iii tree_drape applies 1 carved 5 uncovered 84 fraction d:3f74855da272862f pass 1
+want_att tree_drape parts 2 front d:0000000000000000 lowest 165 foot 165 pass 1 exception 0
+object gable_house w 272 h 240 class building px 136 py 222 exception 0 seed 13
+part gable_house 0 gable -106 -85 106 -12 70 133 y carve 0 casts 1 group house
+part gable_house 1 box -36 -12 0 36 0 10 carve 0 casts 1 group steps
+part gable_house 2 box -114 -85 64 -106 -18 70 carve 0 casts 1 group house
+part gable_house 3 box 106 -85 64 114 -18 70 carve 0 casts 1 group house
+rows gable_house wall_base 210 eave 140 apex 77 back_ridge 4
+case gable_house kind base
+rle alpha_gable_house 65280 0*1223 255*3 0*267 255*6 0*265 255*8 0*262 255*12 0*258 255*17 0*254 255*18 0*252 255*22 0*248 255*26 0*244 255*29 0 255 0*239
++ 255*33 0*237 255*37 0*233 255 0 255*39 0*229 255 0 255*39 9 255*2 0 255 0*226 255*46 0*225 255*48 0*222 255*7 4 255*45 0*217
++ 255*56 0*215 255*44 9 255*13 0*212 255*62 0*208 255*67 0*204 255*68 0*202 255*72 0*198 255*18 3 255*31 9 255*25 0*194 255*81 0*189 255*83 0*187
++ 255*87 0*183 255*91 0*179 255 0 255*55 9 255*36 0 255 0*174 255 0 255*87 5 255*8 0*174 255*29 2 255*70 0*171 255*103 0*167
++ 255*106 0 255 0*162 255*61 9 255*48 0*161 255*112 0*158 255*117 0*153 255*98 4 255*21 0*151 255*39 1 255*82 0*148 255*66 9 255*59 0*144
++ 255*131 0*139 255*133 0*137 255*127 8 255*9 0*133 255*141 0*129 255*73 9 255*36 3 255*35 0*124 255 0 255*50 7 255*75 8 255*19 0*122
++ 255 0 255*150 0*120 255*154 0*117 255*126 8 255*29 0 255 0*112 255*77 9 255*82 0*110 255*164 0*107 255*119 2 255*6 8 255*40 0*103
++ 255*61 6 255*100 9 255*7 0 255 0*98 255*3 3 255*170 0*97 255*82 9 255*43 8 255*49 0*94 255*181 0*89 255*3 9 255*180 0*86
++ 255*127 8 255*40 9 255*18 0*83 255*131 1 255*59 0*79 255*73 5 255*15 9 255*106 0*74 255 0 255*13 2 255*112 8 255*69 0*72
++ 255 0 255*8 9 255*191 0*70 255*173 9 255*30 0*67 255*126 8 255*79 0 255 0*54 255 0*4 255 0*2 255*93 9 255*105 3
++ 255*10 0*2 255 0*4 255 0*45 255*148 7 255*79 0*44 255*19 9 255*68 4 255*43 8 255*95 0*44 255*28 1 255*153 9 255*45 0*44
++ 255*228 0*44 255*99 9 255*27 8 255*100 0*44 255*228 0*44 255*16 9 255*190 2 255*20 0*44 255*122 8 255*24 6 255*31 9 255*48 0*44
++ 255*87 3 255*140 0*44 255*27 7 255*68 9 255*131 0*44 255*117 8 255*110 0*44 255*13 9 255*214 0*44 255*176 9 255*51 0*44 255*112 8
++ 255*93 1 255*21 0*44 255*93 9 255*52 5 255*81 0*44 255*86 2 255*141 0*44 255*10 9 255*15 6 255*80 8 255*120 0*44 255*173 9
++ 255*54 0*44 255*228 0*44 255*90 9 255*11 8 255*125 0*44 255*205 7 255*22 0*44 255*7 9 255*137 4 255*82 0*44 255*85 1 255*11 8
++ 255*72 9 255*57 0*44 255*25 5 255*202 0*44 255*87 9 255*140 0*44 255*92 8 255*135 0*44 255*4 9 255*219 8 255*3 0*44 255*167 9
++ 255*36 6 255*23 0*44 255*87 8 255*56 3 255*83 0*44 255*84 7 255*134 8 255*8 0*44 255*24 4 255*203 0*44 255 9 255*80 8
++ 255*145 0*44 255*164 9 255*49 8 255*13 0*44 255*228 0*44 255*77 8 255*3 9 255*121 5 255*24 0*44 255*143 2 255*65 8 255*18 0*44
++ 255*83 6 255*144 0*44 255*23 3 255*48 8 255*88 9 255*66 0*44 255*204 8 255*23 0*44 255*78 9 255*149 0*44 255*67 8 255*160 0*44
++ 255*199 8 255*2 4 255*25 0*44 255*142 1 255*15 9 255*69 0*44 255*62 8 255*19 5 255*145 0*44 255*22 2 255*52 9 255*118 8
++ 255*33 0*44 255*228 0*44 255*57 8 255*170 0*44 255*155 9 255*33 8 255*38 0*44 255*201 3 255*26 0*44 255*52 8 255*19 9 255*68 7
++ 255*86 0*44 255*81 4 255*102 8 255*43 0*44 255*21 1 255*206 0*44 255*47 8 255*104 9 255*75 0*44 255*179 8 255*48 0*44 255*69 9
++ 255*158 0*44 255*42 8 255*157 2 255*27 0*44 255*140 6 255*33 8 255*53 0*44 255*80 3 255*68 9 255*78 0*44 255*20 7 255*16 8
++ 255*190 0*44 255*66 9 255*102 8 255*58 0*44 255*228 0*44 255*32 8 255*195 0*44 255*146 9 255*17 8 255*34 1 255*28 0*44 255*139 5
++ 255*88 0*44 255*27 8 255*35 9 255*15 2 255*148 0*44 255*19 6 255*139 8 255*66 9 255 0*44 255*228 0*44 255*22 8 255*120 9
++ 255*84 0*44 255*154 8 255*73 0*44 255*60 9 255*137 7 255*29 0*44 255*17 8 255*120 4 255*84 9 255*4 0*44 255*78 1 255*70 8
++ 255*78 0*44 255*18 5 255*121 9 255*87 0*47 255 0*4 255*4 8 255*207 0*3 255 0*56 255*49 9 255*86 8 255*75 0*60 255*212 0*59
++ 255*190 6 255*22 0*60 255*129 3 255 8 255*81 0*59 255*69 7 255*142 0*60 255*9 4 255*36 9 255*165 0*60 255*126 8 255*82 9
++ 255*2 0*59 255*213 0*60 255*126 9 255*86 0*59 255*121 8 255*66 5 255*23 0*60 255*43 9 255*84 2 255*83 0*60 255*68 6 255*137 9
++ 255*5 0*59 255*9 3 255*107 8 255*95 0*60 255*123 9 255*89 0*59 255*212 0*60 255*40 9 255*70 8 255*100 0*60 255*187 4 255*15 9
++ 255*8 0*59 255*128 1 255*84 0*60 255*67 5 255*38 8 255*13 9 255*92 0*59 255*7 2 255*204 0*60 255*37 9 255*174 0*60 255*101 8
++ 255*98 9 255*11 0*59 255*213 0*60 255*117 9 255*68 3 255*26 0*59 255*96 8 255*29 7 255*85 0*60 255*34 9 255*31 4 255*145 0*60
++ 255*6 1 255*190 9 255*14 0*59 255*92 8 255*120 0*60 255*114 9 255*98 0*59 255*212 0*60 255*31 9 255*54 8 255*98 2 255*26 0*60
++ 255*125 6 255*68 9 255*17 0*59 255*66 3 255*146 0*60 255*5 7 255*75 8 255*29 9 255*101 0*59 255*212 0*60 255*28 9 255*183 0*60
++ 255*76 8 255*114 9 255*20 0*59 255*185 1 255*23 8 255*3 0*60 255*108 9 255*15 5 255*88 0*59 255*64 2 255*6 8 255*140 0*60
++ 255*4 6 255*20 9 255*177 8 255*8 0*60 255*188 9 255*23 0*59 255*67 8 255*145 0*60 255*105 9 255*92 8 255*14 0*59 255*183 7
++ 255*28 0*60 255*22 9 255*38 8 255*61 4 255*88 0*60 255*63 1 255*121 9 255*7 8 255*18 0*59 255*4 5 255*208 0*60 255*56 8
++ 255*45 9 255*110 0*59 255*188 8 255*23 0*60 255*19 9 255*192 0*60 255*51 8 255*130 6 255*29 0*59 255*123 3 255*60 8 255*28 0*60
++ 255*62 7 255*36 9 255*113 0*59 255*2 4 255*43 8 255*165 0*60 255*16 9 255*161 8 255*33 0*60 255*179 9 255*32 0*59 255*42 8
++ 255*170 0*60 255*96 9 255*76 8 255*7 5 255*31 0*59 255*121 2 255*90 0*60 255*13 9 255*22 8 255*24 6 255*150 0*60 255 3
++ 255*166 8 255*7 9 255*35 0*59 255*213 0*60 255*31 8 255*61 9 255*119 0*59 255*163 8 255*48 0*60 255*10 9 255*169 4 255*31 0*60
++ 255*26 8 255*93 1 255*52 9 255*38 0*59 255*61 5 255*97 8 255*53 0*60 255*90 9 255*122 0*59 255 0*4 255 0*4 255 0*4
++ 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255*72 0*3
++ 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4 255 0*4
++ 255 0*4 255 0*131 255*72 0*200 255*72 0*199 255*73 0*200 255*17 9 255*31 7 255*23 0*199 255*72 0*200 255*72 0*200 255*72 0*199 255*73 0*200
++ 255*14 9 255*58 0*199 255*68 8 255*3 0*200 255*72 0*4996
+art gable_house alpha_sha256 73457620f2ad1894d026c4ba98a8fec36092e288c87e9e15787292da6cdef286
+want gable_house opaque 38951 pivot 136 222 art_bbox 22 4 250 222 caster 1 pass 1
+want_i gable_house art 22 4 250 222 proxy 22 4 250 222 raw 22 4 250 222 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii gable_house applies 1 outside 182 fraction d:3f7320d9945b6c37 pass 1
+want_iii gable_house applies 1 carved 0 uncovered 107 fraction d:3f66872b020c49ba pass 1
+want_att gable_house parts 2 front d:0000000000000000 lowest 222 foot 222 pass 1 exception 0
+want_iv gable_house wall_base 210 d:406a400000000000 d:0000000000000000 eave 140 d:4061800000000000 d:0000000000000000 apex 77 d:4053400000000000 d:0000000000000000 back_ridge 4 d:4010000000000000 d:0000000000000000 pass 1
+object figure w 38 h 58 class character px 19 py 58 exception 0 seed 14
+part figure 0 capsule 0 -10 10 0 44 carve 1 casts 1 group body
+part figure 1 ellipsoid f:3f000000 -10 32 17 10 12 carve 1 casts 1 group body
+part figure 2 cylinder 0 -10 f:419c0000 8 3 24 carve 1 casts 1 group body
+part figure 3 box -12 -8 0 11 0 7 carve 1 casts 1 group body
+part figure 4 ellipsoid 10 -12 41 9 4 5 carve 1 casts 1 group body
+case figure kind base
+rle alpha_figure 2204 0*15 255*7 0 255*13 0*15 255*24 0*12 255*26 0*10 255*29 0*7 255*31 0*7 255*31 0*6 255*32 0*5 255*32 0*5 255*33 0*5
++ 255*31 0*7 255*32 0*5 255*33 0*5 255*34 0*4 255*33 0*4 255*34 0*5 255*33 0*5 255*33 0*5 255*34 0*4 255*33 0*4 255*34 0*2 255*37 0
++ 255*1026 0 255*36 0*3 255*33 0*8 255*28 0*12 255*23 0*14 255*24 0*15 255*23 0*15 255*23 0*15 255*24 0*14 255*23 0*14 255*24 0*8
+art figure alpha_sha256 3798ad44c5c3106e30223a28865651993246ff4eb5101f712ddcae588f529a3f
+want figure opaque 1946 pivot 19 58 art_bbox 0 0 38 58 caster 1 pass 1
+want_i figure art 0 0 38 58 proxy 0 0 38 58 raw 0 0 38 58 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii figure applies 0 outside 0 fraction d:0000000000000000 pass 1
+want_iii figure applies 1 carved 5 uncovered 14 fraction d:3f7d7342edbb59de pass 1
+want_att figure parts 2 front d:0000000000000000 lowest 58 foot 58 pass 1 exception 0
+object post_slab w 40 h 72 class post px 20 py 62 exception 0 seed 16
+part post_slab 0 silhouette 0 3 -12 11 0 47 f:3d08882f carve 1 casts 1 group -
+case post_slab kind base
+rle alpha_post_slab 2880 0*488 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17
++ 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17
++ 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17
++ 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*17
++ 255*23 0*17 255*23 0*17 255*23 0*17 255*23 0*409
+art post_slab alpha_sha256 bb4da26a9ba5657252fd4171a4298bf81c666dbec01d8bd8f2e8e243d225b548
+want post_slab opaque 1150 pivot 20 62 art_bbox 8 12 31 62 caster 1 pass 1
+want_i post_slab art 8 12 31 62 proxy 8 12 31 62 raw 8 12 31 62 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii post_slab applies 0 outside 0 fraction d:0000000000000000 pass 1
+want_iii post_slab applies 1 carved 1 uncovered 0 fraction d:0000000000000000 pass 1
+want_att post_slab parts 1 front d:0000000000000000 lowest 62 foot 62 pass 1 exception 0
+object flat_patch w 64 h 40 class flat px 32 py 40 exception 0 seed 17
+case flat_patch kind base
+rle alpha_flat_patch 2560 0*20 255 0*4 255*14 0 255 0*41 255 0 255*24 0*36 255*31 0*31 255*36 0*26 255*41 0*21 255*44 0 255 0*16
++ 255*48 0*14 255*51 0*13 255*52 0*11 255*54 0*9 255*57 0*6 255*58 0*4 255*61 0*4 255*56 2 255*3 0*3 255*62 0 255*63 0 255*313 1
++ 255*198 0 255*62 0 255*63 0*3 255*60 0*3 255*55 7 255*5 0*5 255*58 0*7 255*56 0*9 255*54 0*11 255*53 0*11 255*51 0*15 255*48 0*18
++ 255*44 0*20 255 0 255*40 0*25 255*37 0*30 255*31 0*36 255*26 0*41 255 0*2 255*14 0*3 255 0*21
+art flat_patch alpha_sha256 6724d6e6ed4b38dd46aa6b4e9597a3648d374b408dc28a84de4b7de7510bffec
+want flat_patch opaque 2030 pivot 32 40 art_bbox 0 0 64 40 caster 0 pass 1
+object hut_y w 72 h 100 class building px 36 py 96 exception 0 seed 18
+part hut_y 0 gable -30 -40 30 -10 30 52 y carve 0 casts 1 group h
+part hut_y 1 box -10 -10 0 10 0 6 carve 0 casts 1 group -
+rows hut_y wall_base 86 eave 56 apex 34 back_ridge 4
+case hut_y kind base
+rle alpha_hut_y 7200 0*323 255*3 0*68 255*4 0*67 255*6 0*64 255*11 0*59 255*13 0*57 255*17 0*55 255*19 0*52 255*20 0*50 255*24 0*47 255*27 0*44
++ 255*28 0*42 255*32 0*38 255*36 0*34 255 0 255*36 0*34 255*40 0*31 255*43 0*27 255*46 0*25 255*48 0*23 255*51 0*19 255*54 0*16 255*57 0*15
++ 255*59 0*12 255*60 0*12 255*50 7 255*9 0*12 255*60 0*12 255*60 0*12 255*60 0*12 255*60 0*12 255*60 0*12 255*56 9 255*3 0*12 255*49 6
++ 255*10 0*12 255*60 0*12 255*60 0*12 255*60 0*12 255*53 9 255*6 0*12 255*60 0*12 255*60 0*12 255*48 5 255*11 0*12 255*60 0*12 255*50 9
++ 255*5 8 255*3 0*12 255*60 0*12 255*60 0*12 255*51 8 255*8 0*12 255*60 0*12 255*47 4 255*12 0*12 255*46 8 255*13 0*12 255*60 0*12
++ 255*60 0*12 255*41 8 255*18 0*12 255*44 9 255*15 0*12 255*60 0*12 255*36 8 255*9 3 255*13 0*12 255*60 0*12 255*60 0*12 255*31 8
++ 255*9 9 255*18 0*12 255*60 0*12 255*60 0*12 255*26 8 255*33 0*12 255*45 2 255*14 0*12 255*38 9 255*21 0*12 255*21 8 255*38 0*12
++ 255*60 0*12 255*60 0*12 255*16 8 255*43 0*12 255*35 9 255*24 0*12 255*44 1 255*15 0*12 255*11 8 255*48 0*12 255*60 0*12 255*60 0*12
++ 255*6 8 255*25 9 255*27 0*12 255*60 0*12 255*60 0*12 255 8 255*41 7 255*16 0*12 255*60 0*12 255*29 9 255*30 0*12 255*60 0*12
++ 255*60 0*12 255*60 0*12 255*60 0*12 255*26 9 255*15 6 255*17 0*12 255*60 0*12 255*60 0*14 255 0*4 255 0*4 255 0*4 255 0*2
++ 255*20 0*2 255 0*4 255 0*4 255 0*4 255 0*34 255*21 0*51 255*3 9 255*16 0*52 255*20 0*51 255*21 0*52 255*20 0*52 255*21 0*51
++ 255*20 0*52 255*20 0*51 255*21 0*314
+art hut_y alpha_sha256 84e0fa844642a100f1219ec17874d9603a71dcf2ea61a17e0746f0a737e87c29
+want hut_y opaque 4466 pivot 36 96 art_bbox 6 4 66 96 caster 1 pass 1
+want_i hut_y art 6 4 66 96 proxy 6 4 66 96 raw 6 4 66 96 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii hut_y applies 1 outside 21 fraction d:3f73404ea4a8c155 pass 1
+want_iii hut_y applies 1 carved 0 uncovered 25 fraction d:3f76f0068db8bac7 pass 1
+want_att hut_y parts 2 front d:0000000000000000 lowest 96 foot 96 pass 1 exception 0
+want_iv hut_y wall_base 86 d:4055800000000000 d:0000000000000000 eave 56 d:404c000000000000 d:0000000000000000 apex 34 d:4041000000000000 d:0000000000000000 back_ridge 4 d:4010000000000000 d:0000000000000000 pass 1
+object shed_x w 60 h 74 class building px 30 py 70 exception 0 seed 19
+part shed_x 0 gable -24 -31 24 -7 20 34 x carve 1 casts 1 group s
+part shed_x 1 box -24 -7 0 -12 0 4 carve 0 casts 1 group s
+rows shed_x wall_base 63 eave 43 apex 17 back_ridge 17
+case shed_x kind base
+rle alpha_shed_x 4440 0*1026 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12
++ 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12
++ 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*48 0*12 255*46 8 255 0*12
++ 255*48 0*12 255*48 0*12 255*41 8 255*6 0*12 255*44 9 255*3 0*12 255*48 0*12 255*36 8 255*9 3 255 0*12 255*48 0*12 255*48 0*12
++ 255*31 8 255*9 9 255*6 0*12 255*48 0*12 255*48 0*12 255*26 8 255*21 0*12 255*48 0*12 255*12 0 255 0*4 255 0*4 255 0*4
++ 255 0*4 255 0*4 255 0*4 255 0*16 255*12 0*48 255*12 0*48 255*13 0*47 255*12 0*48 255*12 0*48 255*12 0*282
+art shed_x alpha_sha256 c6c47d0f8464a7d0bc6b9a4b8570a01f36a2aabb3b971493fe3094e664b2bd48
+want shed_x opaque 2294 pivot 30 70 art_bbox 6 17 54 70 caster 1 pass 1
+want_i shed_x art 6 17 54 70 proxy 6 17 54 70 raw 6 17 54 70 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii shed_x applies 1 outside 0 fraction d:0000000000000000 pass 1
+want_iii shed_x applies 1 carved 1 uncovered 8 fraction d:3f6c970f7b9e0610 pass 1
+want_att shed_x parts 2 front d:0000000000000000 lowest 70 foot 70 pass 1 exception 0
+want_iv shed_x wall_base 63 d:404f800000000000 d:0000000000000000 eave 43 d:4045800000000000 d:0000000000000000 apex 17 d:4031000000000000 d:0000000000000000 back_ridge 17 d:4031000000000000 d:0000000000000000 pass 1
+object bollard w 16 h 26 class small_prop px 8 py 24 exception 0 seed 20
+part bollard 0 cylinder 0 -4 5 4 0 10 carve 0 casts 1 group b
+part bollard 1 capsule 0 -4 6 10 15 carve 1 casts 1 group b
+case bollard kind base
+rle alpha_bollard 416 0*52 255*7 0*9 255*9 0*6 255*10 0*6 255*11 0*5 255*10 0*5 255*12 0*4 255*12 0*4 255*12 0*4 255*12 0*5 255*10 0*6
++ 255*10 0*5 255*11 0*6 255*10 0*6 255*11 0*5 255*10 0*6 255*10 0*5 255*11 0*6 255*10 0*6 255*11 0*6 255*8 0*8 255 0 255*4 0*38
+art bollard alpha_sha256 dc9041687cae73c0aefc8291528df23a3b8089d3bb9e8a3876e92dc5f4b055f0
+want bollard opaque 212 pivot 8 24 art_bbox 2 3 14 24 caster 1 pass 1
+want_i bollard art 2 3 14 24 proxy 2 3 14 24 raw 2 3 14 24 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii bollard applies 1 outside 0 fraction d:0000000000000000 pass 1
+want_iii bollard applies 1 carved 1 uncovered 8 fraction d:3fa352a843808851 pass 1
+want_att bollard parts 1 front d:0000000000000000 lowest 24 foot 24 pass 1 exception 0
+object block w 20 h 20 class small_prop px 10 py 18 exception 0 seed 21
+part block 0 box -8 -7 0 8 0 8 carve 0 casts 1 group -
+part block 1 box -4 -4 0 4 0 3 carve 0 casts 1 group -
+case block kind base
+rle alpha_block 400 0*62 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4
++ 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*4 255*16 0*42
+art block alpha_sha256 373d236f83df21e7e3a359af3c1484e576c142abf45dcb8f9bffd76e275f33e5
+want block opaque 240 pivot 10 18 art_bbox 2 3 18 18 caster 1 pass 1
+want_i block art 2 3 18 18 proxy 2 3 18 18 raw 2 3 18 18 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii block applies 1 outside 0 fraction d:0000000000000000 pass 1
+want_iii block applies 1 carved 0 uncovered 0 fraction d:0000000000000000 pass 1
+want_att block parts 2 front d:0000000000000000 lowest 18 foot 18 pass 1 exception 0
+object block_odd w 20 h 20 class small_prop px 10 py 18 exception 0 seed 22
+part block_odd 0 box -8 -7 0 7 0 8 carve 0 casts 1 group -
+part block_odd 1 box -4 -4 0 3 0 3 carve 0 casts 1 group -
+case block_odd kind base
+rle alpha_block_odd 400 0*62 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5
++ 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*5 255*15 0*43
+art block_odd alpha_sha256 a37f48219fdc99084fb73c7126bdaa31e445d7b8af8449540cbe11020f3eb258
+want block_odd opaque 225 pivot 10 18 art_bbox 2 3 17 18 caster 1 pass 1
+want_i block_odd art 2 3 17 18 proxy 2 3 17 18 raw 2 3 17 18 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii block_odd applies 1 outside 0 fraction d:0000000000000000 pass 1
+want_iii block_odd applies 1 carved 0 uncovered 0 fraction d:0000000000000000 pass 1
+want_att block_odd parts 2 front d:0000000000000000 lowest 18 foot 18 pass 1 exception 0
+object nm_bbox2 w 272 h 240 class building px 136 py 222 exception 0 seed 13
+part nm_bbox2 0 gable -106 -85 106 -12 70 133 y carve 0 casts 1 group house
+part nm_bbox2 1 box -36 -12 0 36 0 10 carve 0 casts 1 group steps
+part nm_bbox2 2 box -116 -85 64 -106 -18 70 carve 0 casts 1 group house
+part nm_bbox2 3 box 106 -85 64 114 -18 70 carve 0 casts 1 group house
+rows nm_bbox2 wall_base 210 eave 140 apex 77 back_ridge 4
+case nm_bbox2 kind near base gable_house target i flips 0 changed -
+art nm_bbox2 alpha_sha256 73457620f2ad1894d026c4ba98a8fec36092e288c87e9e15787292da6cdef286 from gable_house
+want nm_bbox2 opaque 38951 pivot 136 222 art_bbox 22 4 250 222 caster 1 pass 1
+want_i nm_bbox2 art 22 4 250 222 proxy 20 4 250 222 raw 20 4 250 222 diffs -2 0 0 0 max_abs 2
++ pass 1
+want_ii nm_bbox2 applies 1 outside 328 fraction d:3f813e81450efdca pass 1
+want_iii nm_bbox2 applies 1 carved 0 uncovered 107 fraction d:3f66872b020c49ba pass 1
+want_att nm_bbox2 parts 2 front d:0000000000000000 lowest 222 foot 222 pass 1 exception 0
+want_iv nm_bbox2 wall_base 210 d:406a400000000000 d:0000000000000000 eave 140 d:4061800000000000 d:0000000000000000 apex 77 d:4053400000000000 d:0000000000000000 back_ridge 4 d:4010000000000000 d:0000000000000000 pass 1
+object nm_bbox3 w 272 h 240 class building px 136 py 222 exception 0 seed 13
+part nm_bbox3 0 gable -106 -85 106 -12 70 133 y carve 0 casts 1 group house
+part nm_bbox3 1 box -36 -12 0 36 0 10 carve 0 casts 1 group steps
+part nm_bbox3 2 box -117 -85 64 -106 -18 70 carve 0 casts 1 group house
+part nm_bbox3 3 box 106 -85 64 114 -18 70 carve 0 casts 1 group house
+rows nm_bbox3 wall_base 210 eave 140 apex 77 back_ridge 4
+case nm_bbox3 kind near base gable_house target i flips 1 changed i ii
+art nm_bbox3 alpha_sha256 73457620f2ad1894d026c4ba98a8fec36092e288c87e9e15787292da6cdef286 from gable_house
+want nm_bbox3 opaque 38951 pivot 136 222 art_bbox 22 4 250 222 caster 1 pass 0
+want_i nm_bbox3 art 22 4 250 222 proxy 19 4 250 222 raw 19 4 250 222 diffs -3 0 0 0 max_abs 3
++ pass 0
+want_ii nm_bbox3 applies 1 outside 401 fraction d:3f8512ec6bce8534 pass 0
+want_iii nm_bbox3 applies 1 carved 0 uncovered 107 fraction d:3f66872b020c49ba pass 1
+want_att nm_bbox3 parts 2 front d:0000000000000000 lowest 222 foot 222 pass 1 exception 0
+want_iv nm_bbox3 wall_base 210 d:406a400000000000 d:0000000000000000 eave 140 d:4061800000000000 d:0000000000000000 apex 77 d:4053400000000000 d:0000000000000000 back_ridge 4 d:4010000000000000 d:0000000000000000 pass 1
+object nm_eave12 w 272 h 240 class building px 136 py 222 exception 0 seed 13
+part nm_eave12 0 gable -106 -85 106 -12 82 133 y carve 0 casts 1 group house
+part nm_eave12 1 box -36 -12 0 36 0 10 carve 0 casts 1 group steps
+part nm_eave12 2 box -114 -85 64 -106 -18 70 carve 0 casts 1 group house
+part nm_eave12 3 box 106 -85 64 114 -18 70 carve 0 casts 1 group house
+rows nm_eave12 wall_base 210 eave 140 apex 77 back_ridge 4
+case nm_eave12 kind near base gable_house target iv flips 1 changed ii iv
+art nm_eave12 alpha_sha256 73457620f2ad1894d026c4ba98a8fec36092e288c87e9e15787292da6cdef286 from gable_house
+want nm_eave12 opaque 38951 pivot 136 222 art_bbox 22 4 250 222 caster 1 pass 0
+want_i nm_eave12 art 22 4 250 222 proxy 22 4 250 222 raw 22 4 250 222 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii nm_eave12 applies 1 outside 1414 fraction d:3fa295e9e1b089a0 pass 0
+want_iii nm_eave12 applies 1 carved 0 uncovered 67 fraction d:3f5c2e33eff19503 pass 1
+want_att nm_eave12 parts 2 front d:0000000000000000 lowest 222 foot 222 pass 1 exception 0
+want_iv nm_eave12 wall_base 210 d:406a400000000000 d:0000000000000000 eave 140 d:4060000000000000 d:c028000000000000 apex 77 d:4053400000000000 d:0000000000000000 back_ridge 4 d:4010000000000000 d:0000000000000000 pass 0
+object nm_front1 w 176 h 208 class tree px 88 py 199 exception 0 seed 11
+part nm_front1 0 ellipsoid 0 -4 115 78 50 50 carve 1 casts 1 group foliage
+part nm_front1 1 cylinder 0 -8 12 7 0 82 carve 0 casts 1 group wood
+part nm_front1 2 ellipsoid 0 -4 80 80 20 28 carve 1 casts 1 group foliage
+part nm_front1 3 box -34 -13 0 34 -1 12 carve 1 casts 1 group wood
+case nm_front1 kind near base tree_round target attachment flips 1 changed attachment
+art nm_front1 alpha_sha256 aee466acbb244affa51fd8212a38ad5cadfffe1ea39c5a435c8197502b6f9210 from tree_round
+want nm_front1 opaque 20661 pivot 88 199 art_bbox 8 9 168 199 caster 1 pass 0
+want_i nm_front1 art 8 9 168 199 proxy 8 9 168 198 raw 8 9 168 198 diffs 0 0 0 -1 max_abs 1
++ pass 1
+want_ii nm_front1 applies 1 outside 16 fraction d:3f493b3a68b19a41 pass 1
+want_iii nm_front1 applies 1 carved 3 uncovered 168 fraction d:3f80a67620ee8d11 pass 1
+want_att nm_front1 parts 2 front d:bff0000000000000 lowest 198 foot 199 pass 0 exception 0
+object nm_front1_exc w 176 h 208 class tree px 88 py 199 exception 1 seed 11
+part nm_front1_exc 0 ellipsoid 0 -4 115 78 50 50 carve 1 casts 1 group foliage
+part nm_front1_exc 1 cylinder 0 -8 12 7 0 82 carve 0 casts 1 group wood
+part nm_front1_exc 2 ellipsoid 0 -4 80 80 20 28 carve 1 casts 1 group foliage
+part nm_front1_exc 3 box -34 -13 0 34 -1 12 carve 1 casts 1 group wood
+case nm_front1_exc kind near base tree_round target attachment flips 0 changed -
+art nm_front1_exc alpha_sha256 aee466acbb244affa51fd8212a38ad5cadfffe1ea39c5a435c8197502b6f9210 from tree_round
+want nm_front1_exc opaque 20661 pivot 88 199 art_bbox 8 9 168 199 caster 1 pass 1
+want_i nm_front1_exc art 8 9 168 199 proxy 8 9 168 198 raw 8 9 168 198 diffs 0 0 0 -1 max_abs 1
++ pass 1
+want_ii nm_front1_exc applies 1 outside 16 fraction d:3f493b3a68b19a41 pass 1
+want_iii nm_front1_exc applies 1 carved 3 uncovered 168 fraction d:3f80a67620ee8d11 pass 1
+want_att nm_front1_exc parts 2 front d:bff0000000000000 lowest 198 foot 199 pass 1 exception 1
+object nm_below1_exc w 176 h 208 class tree px 88 py 199 exception 1 seed 11
+part nm_below1_exc 0 ellipsoid 0 -4 115 78 50 50 carve 1 casts 1 group foliage
+part nm_below1_exc 1 cylinder 0 -6 12 7 0 82 carve 0 casts 1 group wood
+part nm_below1_exc 2 ellipsoid 0 -4 80 80 20 28 carve 1 casts 1 group foliage
+part nm_below1_exc 3 box -34 -11 0 34 1 12 carve 1 casts 1 group wood
+case nm_below1_exc kind near base tree_round target attachment flips 1 changed attachment
+art nm_below1_exc alpha_sha256 aee466acbb244affa51fd8212a38ad5cadfffe1ea39c5a435c8197502b6f9210 from tree_round
+want nm_below1_exc opaque 20661 pivot 88 199 art_bbox 8 9 168 199 caster 1 pass 0
+want_i nm_below1_exc art 8 9 168 199 proxy 8 9 168 200 raw 8 9 168 200 diffs 0 0 0 1 max_abs 1
++ pass 1
+want_ii nm_below1_exc applies 1 outside 23 fraction d:3f522fad6cb53501 pass 1
+want_iii nm_below1_exc applies 1 carved 3 uncovered 152 fraction d:3f7e2584f4c6e6da pass 1
+want_att nm_below1_exc parts 2 front d:3ff0000000000000 lowest 200 foot 199 pass 0 exception 0
+object nm_carved_overhang w 40 h 72 class post px 20 py 62 exception 0 seed 16
+part nm_carved_overhang 0 silhouette 0 3 -12 15 0 47 f:3d08882f carve 1 casts 1 group -
+case nm_carved_overhang kind near base post_slab target i flips 0 changed -
+art nm_carved_overhang alpha_sha256 bb4da26a9ba5657252fd4171a4298bf81c666dbec01d8bd8f2e8e243d225b548 from post_slab
+want nm_carved_overhang opaque 1150 pivot 20 62 art_bbox 8 12 31 62 caster 1 pass 1
+want_i nm_carved_overhang art 8 12 31 62 proxy 8 12 31 62 raw 8 12 35 62 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii nm_carved_overhang applies 0 outside 0 fraction d:0000000000000000 pass 1
+want_iii nm_carved_overhang applies 1 carved 1 uncovered 0 fraction d:0000000000000000 pass 1
+want_att nm_carved_overhang parts 1 front d:0000000000000000 lowest 62 foot 62 pass 1 exception 0
+object nm_outside w 176 h 208 class tree px 88 py 199 exception 0 seed 11
+part nm_outside 0 ellipsoid 0 -4 115 78 50 50 carve 1 casts 1 group foliage
+part nm_outside 1 cylinder 0 -7 f:41780000 7 0 82 carve 0 casts 1 group wood
+part nm_outside 2 ellipsoid 0 -4 80 80 20 28 carve 1 casts 1 group foliage
+part nm_outside 3 box -34 -12 0 34 0 12 carve 1 casts 1 group wood
+case nm_outside kind near base tree_round target ii flips 1 changed ii
+art nm_outside alpha_sha256 aee466acbb244affa51fd8212a38ad5cadfffe1ea39c5a435c8197502b6f9210 from tree_round
+want nm_outside opaque 20661 pivot 88 199 art_bbox 8 9 168 199 caster 1 pass 0
+want_i nm_outside art 8 9 168 199 proxy 8 9 168 199 raw 8 9 168 199 diffs 0 0 0 0 max_abs 0
++ pass 1
+want_ii nm_outside applies 1 outside 208 fraction d:3f849f94855da273 pass 0
+want_iii nm_outside applies 1 carved 3 uncovered 95 fraction d:3f72d77318fc5048 pass 1
+want_att nm_outside parts 2 front d:0000000000000000 lowest 199 foot 199 pass 1 exception 0
