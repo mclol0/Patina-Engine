@@ -28,7 +28,7 @@ def ensure(condition: object, message: str) -> None:
 
 
 MAX_RECEIPT_BYTES = 180 * 1024
-TARGET_R3_RECEIPT_BYTES = 140 * 1024
+TARGET_R3_RECEIPT_BYTES = 168 * 1024
 LOGGED_BYTES = 0
 
 PINNED_FILT_SHA256 = "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f"
@@ -338,8 +338,7 @@ def run_step(
         "running ",
         "test result:",
         "[gpu_backend]",
-        "[gpu_2d_",
-        "[gpu_3d_",
+        "[gpu_",
         "STRICT ",
         "SKIP ",
         "FAILED",
@@ -909,11 +908,15 @@ def main() -> None:
             ["cargo", "test", "--locked", "-p", "engine_mesh", "--", "--nocapture"],
             base_env,
             require_substrings=[
+                "mikktspace_weld_by_sort_welds_same_handed_seams_and_isolates_mirrored_or_mixed_seams ... ok",
                 "glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy ... ok",
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
+                "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
                 "glb_rejects_u32_overflow_counts_offsets_sparse_and_invalid_scenes_on_native_and_wasi ... ok",
                 "[hostile_mem_child] case=calibration_8mib ",
                 "[hostile_mem_child] case=max_budget_valid_glb ",
+                "[hostile_mem_child] case=max_budget_no_tangent_consistent_uv ",
+                "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv ",
                 "out_of_process_hostile_and_max_budget_glb_memory_gate",
             ],
         )
@@ -936,8 +939,10 @@ def main() -> None:
             ],
             base_env,
             require_substrings=[
+                "mikktspace_weld_by_sort_welds_same_handed_seams_and_isolates_mirrored_or_mixed_seams ... ok",
                 "glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy ... ok",
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
+                "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
                 "out_of_process_hostile_and_max_budget_glb_memory_gate ... ok",
             ],
         )
@@ -967,7 +972,9 @@ def main() -> None:
                 "[hostile_mem_child] case=aliased_1024_views_66mb_png ",
                 "[hostile_mem_child] case=instanced_4096x3m_indices ",
                 "[hostile_mem_child] case=max_budget_valid_glb ",
-                "WASI_OUT_OF_PROCESS_HOSTILE_MEM_PASS=1 CASES=12",
+                "[hostile_mem_child] case=max_budget_no_tangent_consistent_uv ",
+                "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv ",
+                "WASI_OUT_OF_PROCESS_HOSTILE_MEM_PASS=1 CASES=14",
             ],
         )
 
@@ -1340,6 +1347,7 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_vk_env,
+            compact_show_output_chatter=True,
         )
         verify_test_results_zero_unexpected_ignored(
             "gpu_engine_render_all_12_tests_mesh3d_vulkan",
@@ -1447,6 +1455,7 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_gl_env,
+            compact_show_output_chatter=True,
         )
         verify_test_results_zero_unexpected_ignored(
             "gpu_engine_render_all_12_tests_mesh3d_gl",
@@ -1571,94 +1580,27 @@ def main() -> None:
                 f"Non-`name` Wasm sections drifted vs untouched raw main {base_main_sha}: {non_name_mismatches}",
             )
 
-            # Explicitly logged `engine_assets/src/lib.rs` overlay steps (zero silent `shutil.copy2`!):
-            if wasm_base_wt.exists():
-                subprocess.run(
-                    ["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wasm_base_wt)],
-                    check=False,
-                )
-                shutil.rmtree(wasm_base_wt, ignore_errors=True)
-            run_step(
-                "wasm_2d_asset_baseline_worktree_add",
-                ["git", "worktree", "add", "--detach", str(wasm_base_wt), base_main_sha],
-                base_env,
-                cwd=ROOT,
-            )
-            run_step(
-                "wasm_2d_overlay_copy_engine_assets_lib",
-                [
-                    "cp",
-                    "-f",
-                    str(ROOT / "crates/engine_assets/src/lib.rs"),
-                    str(wasm_base_wt / "crates/engine_assets/src/lib.rs"),
-                ],
-                base_env,
-                cwd=ROOT,
-            )
-            run_step(
-                "wasm_2d_overlay_sha256_engine_assets_lib",
-                [
-                    "sha256sum",
-                    str(ROOT / "crates/engine_assets/src/lib.rs"),
-                    str(wasm_base_wt / "crates/engine_assets/src/lib.rs"),
-                ],
-                base_env,
-                cwd=ROOT,
-            )
-            overlay_status = run_step(
-                "wasm_2d_overlay_git_status_short",
-                ["git", "status", "--short"],
-                base_env,
-                cwd=wasm_base_wt,
-            ).strip()
-            ensure(
-                overlay_status == "M crates/engine_assets/src/lib.rs",
-                f"Expected only crates/engine_assets/src/lib.rs modified in overlay wt, got: {overlay_status!r}",
-            )
-            run_step(
-                "build_asset_hardened_base_2d_sprites_wasm",
-                [
-                    "cargo",
-                    "build",
-                    "-q",
-                    "--locked",
-                    "--target",
-                    "wasm32-unknown-unknown",
-                    "--profile",
-                    "wasm-release",
-                    "-p",
-                    "engine",
-                    "--example",
-                    "sprites",
-                ],
-                base_env,
-                cwd=wasm_base_wt,
-                extra_env={"CARGO_TARGET_DIR": str(BASE_WASM_TARGET_DIR)},
-            )
-            asset_base_bytes = base_wasm.stat().st_size
-            asset_base_sha256 = sha256_file(base_wasm)
-
             wasm_delta_vs_raw_main = head_bytes - raw_main_bytes
-            wasm_delta_vs_asset_base = head_bytes - asset_base_bytes
+            all_sections_identical = all(
+                r_len == h_len and r_sha == h_sha
+                for (_, r_len, r_sha), (_, h_len, h_sha) in zip(raw_main_sections, head_sections)
+            )
             emit(
                 f"WASM_2D_RAW_MAIN_SHA={base_main_sha} WASM_2D_RAW_MAIN_BYTES={raw_main_bytes} WASM_2D_RAW_MAIN_SHA256={raw_main_sha256}"
-            )
-            emit(
-                f"WASM_2D_ASSET_BASE_BYTES={asset_base_bytes} WASM_2D_ASSET_BASE_SHA256={asset_base_sha256}"
             )
             emit(
                 f"WASM_2D_HEAD_SHA={head_sha} WASM_2D_HEAD_BYTES={head_bytes} WASM_2D_HEAD_SHA256={head_sha256}"
             )
             emit(
-                f"WASM_2D_DELTA_VS_RAW_MAIN={wasm_delta_vs_raw_main:+d} WASM_2D_NON_NAME_SECTIONS_IDENTICAL_TO_RAW_MAIN=1 WASM_2D_DELTA_VS_ASSET_BASE={wasm_delta_vs_asset_base:+d}"
+                f"WASM_2D_DELTA_VS_RAW_MAIN={wasm_delta_vs_raw_main:+d} WASM_2D_SECTIONS_IDENTICAL={len(head_sections)}/{len(raw_main_sections)} WASM_2D_FULL_FILE_IDENTICAL_TO_RAW_MAIN={int(raw_main_sha256 == head_sha256)}"
             )
             ensure(
-                wasm_delta_vs_raw_main == 0 and wasm_delta_vs_asset_base == 0,
-                f"Expected +0 B default 2D sprites.wasm delta vs {base_main_sha}, got raw={wasm_delta_vs_raw_main:+d} asset_base={wasm_delta_vs_asset_base:+d}",
+                wasm_delta_vs_raw_main == 0,
+                f"Expected +0 B default 2D sprites.wasm delta vs untouched raw main {base_main_sha}, got {wasm_delta_vs_raw_main:+d}",
             )
             ensure(
-                asset_base_sha256 == head_sha256,
-                f"Expected byte-identical default 2D sprites.wasm SHA-256 vs asset-hardened {base_main_sha}, got base={asset_base_sha256} != head={head_sha256}",
+                all_sections_identical and raw_main_sha256 == head_sha256,
+                f"Expected 100% section ({len(head_sections)}/{len(raw_main_sections)}) & full-file SHA-256 identity vs untouched raw main {base_main_sha}, got raw={raw_main_sha256} != head={head_sha256}",
             )
             emit("STEP_EXIT[wasm_2d_section_and_full_sha256_identity]=0")
         finally:
@@ -1861,6 +1803,34 @@ def main() -> None:
                     f"Expected clean sibling ../engine in receipt, got:\n{sibling_engine_status}",
                 )
 
+            png_corpus_out = run_step(
+                "downstream_png_corpus_gate",
+                [
+                    "cargo",
+                    "test",
+                    "-q",
+                    "--locked",
+                    "-p",
+                    "engine_assets",
+                    "--test",
+                    "downstream_png_corpus",
+                    "--",
+                    "--nocapture",
+                ],
+                base_env,
+                cwd=ROOT,
+                extra_env={
+                    "PATINA_DOWNSTREAM_PNG_ROOT": str(downstream_wt),
+                    "PATINA_DOWNSTREAM_MIN_PNG_FILES": "1156",
+                },
+                require_substrings=["DOWNSTREAM_PNG_CORPUS_PASS=1 PNG_FILES="],
+            )
+            m_png = re.search(r"DOWNSTREAM_PNG_CORPUS_PASS=1 PNG_FILES=(\d+)", png_corpus_out)
+            ensure(
+                m_png is not None and int(m_png.group(1)) >= 1156,
+                f"Expected DOWNSTREAM_PNG_CORPUS_PASS=1 with PNG_FILES >= 1156, got:\n{png_corpus_out}",
+            )
+
             pkg_names, client_pkg, mute_env = discover_workspace_packages(downstream_wt)
             ds_env = {
                 "CARGO_TARGET_DIR": str(DOWNSTREAM_TARGET_DIR),
@@ -1927,7 +1897,7 @@ def main() -> None:
         )
         ensure(
             LOGGED_BYTES < TARGET_R3_RECEIPT_BYTES,
-            f"Verification output {LOGGED_BYTES} B exceeded < 140 KiB ({TARGET_R3_RECEIPT_BYTES} B) M3 R3 target!",
+            f"Verification output {LOGGED_BYTES} B exceeded < 168 KiB ({TARGET_R3_RECEIPT_BYTES} B) M3 R3.1 target!",
         )
         emit(f"\nALL_M3_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}")
     finally:

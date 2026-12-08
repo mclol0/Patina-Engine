@@ -1,7 +1,6 @@
 //! 3D mesh vertex format, WebGL2-safe instancing layout, bounding volumes, MikkTSpace tangent
 //! generation, mirrored-winding detection, and [`MeshAsset`] (`ADR-0010` Milestone `M1`).
 
-use std::collections::HashMap;
 use std::f64::consts::TAU as TAU_F64;
 
 use bytemuck::{Pod, Zeroable};
@@ -614,20 +613,86 @@ pub fn compute_smooth_normals(vertices: &mut [Vertex3d], indices_u32: &[u32]) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct MikktWeldKey {
-    pos: [u32; 3],
-    nrm: [u32; 3],
-    uv: [u32; 2],
-    orient_positive: bool,
-}
-
 #[inline]
 fn canonical_bits(x: f32) -> u32 {
     if x == 0.0 {
         0.0f32.to_bits()
     } else {
         x.to_bits()
+    }
+}
+
+#[inline]
+fn vertex_weld_attr_bits(v: &Vertex3d) -> [u32; 8] {
+    [
+        canonical_bits(v.position[0]),
+        canonical_bits(v.position[1]),
+        canonical_bits(v.position[2]),
+        canonical_bits(v.normal[0]),
+        canonical_bits(v.normal[1]),
+        canonical_bits(v.normal[2]),
+        canonical_bits(v.uv0[0]),
+        canonical_bits(v.uv0[1]),
+    ]
+}
+
+#[inline]
+fn reduce_welded_run_u32(run: &[u32], accum_pos: &mut [[Vec3; 2]], accum_neg: &mut [[Vec3; 2]]) {
+    if !accum_pos.is_empty() {
+        let mut t_sum = Vec3::ZERO;
+        let mut b_sum = Vec3::ZERO;
+        for &idx in run {
+            let entry = accum_pos[idx as usize];
+            t_sum += entry[0];
+            b_sum += entry[1];
+        }
+        for &idx in run {
+            accum_pos[idx as usize] = [t_sum, b_sum];
+        }
+    }
+    if !accum_neg.is_empty() {
+        let mut t_sum = Vec3::ZERO;
+        let mut b_sum = Vec3::ZERO;
+        for &idx in run {
+            let entry = accum_neg[idx as usize];
+            t_sum += entry[0];
+            b_sum += entry[1];
+        }
+        for &idx in run {
+            accum_neg[idx as usize] = [t_sum, b_sum];
+        }
+    }
+}
+
+#[inline]
+fn reduce_welded_run_usize(
+    run: &[usize],
+    accum_pos: &mut [[Vec3; 2]],
+    accum_neg: &mut [[Vec3; 2]],
+) {
+    if !accum_pos.is_empty() {
+        let mut t_sum = Vec3::ZERO;
+        let mut b_sum = Vec3::ZERO;
+        for &idx in run {
+            let entry = accum_pos[idx];
+            t_sum += entry[0];
+            b_sum += entry[1];
+        }
+        for &idx in run {
+            accum_pos[idx] = [t_sum, b_sum];
+        }
+    }
+    if !accum_neg.is_empty() {
+        let mut t_sum = Vec3::ZERO;
+        let mut b_sum = Vec3::ZERO;
+        for &idx in run {
+            let entry = accum_neg[idx];
+            t_sum += entry[0];
+            b_sum += entry[1];
+        }
+        for &idx in run {
+            accum_neg[idx] = [t_sum, b_sum];
+        }
     }
 }
 
@@ -655,20 +720,32 @@ fn orthonormal_fallback_tangent(n: Vec3) -> Vec3 {
 /// Follows Mikkelsen's MikkTSpace specification adapted to glTF 2.0 (`s = uv.x`, `t = 1.0 - uv.y`
 /// so `+t = −∂P/∂v` aligns with glTF §3.9.3 `+Y`-up normal-map green channel):
 /// 1. Evaluates first-order triangle derivatives `(∂P/∂s, ∂P/∂t)`.
-/// 2. Welds vertices sharing identical `(position, normal, uv0)` **and** UV handedness sign so
-///    smooth triangle seams share a single tangent frame while mirrored UV symmetry seams never
-///    cancel across opposite-handed charts.
-/// 3. Projects per-face tangent & bitangent onto each corner's normal plane, normalizes, weights
-///    by the interior triangle corner angle `α`, and orthonormalizes via Gram-Schmidt with
-///    `T.w = +1.0` when `(N × T) · B >= 0` (`B = cross(N, T.xyz) * T.w`).
+/// 2. Accumulates angle-weighted normal-plane projections into lazy orientation-split `O(V)`
+///    buffers (`accum_pos` / `accum_neg`: `24 B × V` per active UV orientation, `first_orient`:
+///    `1 B × V`) and welds duplicate seam vertices sharing identical `(position, normal, uv0)` and
+///    UV handedness sign via in-place `sort_unstable_by` over a compact `order: Vec<u32>`
+///    (`4 B × V`, storing zero `36 B` keys and zero `HashMap` buckets — `27.66 MiB` transient peak
+///    at `1,000,000` vertices with consistent UV orientation and `50.55 MiB` worst case when a
+///    single primitive mixes `+1` and `-1` UV orientations across every vertex).
+/// 3. Orthonormalizes via Gram-Schmidt with `T.w = +1.0` when `(N × T) · B >= 0`
+///    (`B = cross(N, T.xyz) * T.w`).
 pub fn compute_mikktspace_tangents(vertices: &mut [Vertex3d], indices_u32: &[u32]) {
-    let mut group_accum: HashMap<MikktWeldKey, (Vec3, Vec3)> =
-        HashMap::with_capacity(vertices.len());
-    let mut vertex_group: Vec<Option<MikktWeldKey>> = vec![None; vertices.len()];
+    let n_verts = vertices.len();
+    if n_verts == 0 {
+        return;
+    }
+
+    // `first_orient[vi]`: 0 = untouched, 1 = positive UV det, 2 = negative UV det.
+    let mut first_orient: Vec<u8> = vec![0u8; n_verts];
+    // Lazily allocated so consistent-UV meshes (either all `+` or all `-`) allocate only one
+    // `24 B × V` accumulator (`22.89 MiB` at `V = 1,000,000`), and mixed-UV meshes cap at two
+    // (`45.78 MiB` at `V = 1,000,000`) with zero `HashMap` bucket / rehash overhead.
+    let mut accum_pos: Vec<[Vec3; 2]> = Vec::new();
+    let mut accum_neg: Vec<[Vec3; 2]> = Vec::new();
 
     for tri in indices_u32.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
             continue;
         }
         let p0 = Vec3::from_array(vertices[i0].position);
@@ -710,17 +787,78 @@ pub fn compute_mikktspace_tangents(vertices: &mut [Vertex3d], indices_u32: &[u32
             let t_proj = (t_face - n * n.dot(t_face)).normalize_or_zero();
             let b_proj = (b_face - n * n.dot(b_face)).normalize_or_zero();
 
-            let key = MikktWeldKey {
-                pos: v.position.map(canonical_bits),
-                nrm: v.normal.map(canonical_bits),
-                uv: v.uv0.map(canonical_bits),
-                orient_positive,
-            };
-            let entry = group_accum.entry(key).or_insert((Vec3::ZERO, Vec3::ZERO));
-            entry.0 += t_proj * alpha;
-            entry.1 += b_proj * alpha;
-            if vertex_group[vi].is_none() {
-                vertex_group[vi] = Some(key);
+            if orient_positive {
+                if accum_pos.is_empty() {
+                    accum_pos.resize(n_verts, [Vec3::ZERO; 2]);
+                }
+                accum_pos[vi][0] += t_proj * alpha;
+                accum_pos[vi][1] += b_proj * alpha;
+                if first_orient[vi] == 0 {
+                    first_orient[vi] = 1;
+                }
+            } else {
+                if accum_neg.is_empty() {
+                    accum_neg.resize(n_verts, [Vec3::ZERO; 2]);
+                }
+                accum_neg[vi][0] += t_proj * alpha;
+                accum_neg[vi][1] += b_proj * alpha;
+                if first_orient[vi] == 0 {
+                    first_orient[vi] = 2;
+                }
+            }
+        }
+    }
+
+    // Weld duplicate seam vertices sharing identical canonical `(position, normal, uv0)` bits
+    // within each UV orientation class via in-place `sort_unstable_by` (`4 B × V` index array).
+    if (!accum_pos.is_empty() || !accum_neg.is_empty()) && n_verts > 1 {
+        if let Ok(n_u32) = u32::try_from(n_verts) {
+            let mut order: Vec<u32> = (0..n_u32).collect();
+            order.sort_unstable_by(|&a, &b| {
+                vertex_weld_attr_bits(&vertices[a as usize])
+                    .cmp(&vertex_weld_attr_bits(&vertices[b as usize]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut run_start = 0usize;
+            while run_start < n_verts {
+                let key = vertex_weld_attr_bits(&vertices[order[run_start] as usize]);
+                let mut run_end = run_start + 1;
+                while run_end < n_verts
+                    && vertex_weld_attr_bits(&vertices[order[run_end] as usize]) == key
+                {
+                    run_end += 1;
+                }
+                if run_end - run_start > 1 {
+                    reduce_welded_run_u32(
+                        &order[run_start..run_end],
+                        &mut accum_pos,
+                        &mut accum_neg,
+                    );
+                }
+                run_start = run_end;
+            }
+        } else {
+            let mut order: Vec<usize> = (0..n_verts).collect();
+            order.sort_unstable_by(|&a, &b| {
+                vertex_weld_attr_bits(&vertices[a])
+                    .cmp(&vertex_weld_attr_bits(&vertices[b]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut run_start = 0usize;
+            while run_start < n_verts {
+                let key = vertex_weld_attr_bits(&vertices[order[run_start]]);
+                let mut run_end = run_start + 1;
+                while run_end < n_verts && vertex_weld_attr_bits(&vertices[order[run_end]]) == key {
+                    run_end += 1;
+                }
+                if run_end - run_start > 1 {
+                    reduce_welded_run_usize(
+                        &order[run_start..run_end],
+                        &mut accum_pos,
+                        &mut accum_neg,
+                    );
+                }
+                run_start = run_end;
             }
         }
     }
@@ -730,9 +868,11 @@ pub fn compute_mikktspace_tangents(vertices: &mut [Vertex3d], indices_u32: &[u32
             .try_normalize()
             .unwrap_or(Vec3::Y);
         v.normal = n.to_array();
-        let (t_sum, b_sum) = vertex_group[vi]
-            .and_then(|k| group_accum.get(&k).copied())
-            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let [t_sum, b_sum] = match first_orient[vi] {
+            1 => accum_pos[vi],
+            2 => accum_neg[vi],
+            _ => [Vec3::ZERO; 2],
+        };
         let ortho_t = (t_sum - n * n.dot(t_sum))
             .try_normalize()
             .unwrap_or_else(|| orthonormal_fallback_tangent(n));
@@ -890,6 +1030,68 @@ mod tests {
                 (b - Vec3::Y).length() < 1e-5,
                 "B={b:?} must still point +Y!"
             );
+        }
+    }
+
+    #[test]
+    fn mikktspace_weld_by_sort_welds_same_handed_seams_and_isolates_mirrored_or_mixed_seams() {
+        // 1. Two unindexed triangles sharing a duplicate seam vertex with `-0.0` vs `+0.0` coords
+        //    and rotated UVs (both positive UV det): weld-by-sort must merge their tangent frames.
+        let n = [0.0, 0.0, 1.0];
+        let mut same_handed = vec![
+            // Tri 0: T0 along +X
+            Vertex3d::new([0.0, 0.0, 0.0], n, [0.5, 0.5], [0.0; 4]),
+            Vertex3d::new([1.0, 0.0, 0.0], n, [1.0, 0.5], [0.0; 4]),
+            Vertex3d::new([0.0, 1.0, 0.0], n, [0.5, 0.0], [0.0; 4]),
+            // Tri 1: duplicate seam vertex at (-0.0, +0.0, -0.0) with rotated UV chart (T1 along +Y)
+            Vertex3d::new([-0.0, 0.0, -0.0], n, [0.5, 0.5], [0.0; 4]),
+            Vertex3d::new([1.0, 0.0, 0.0], n, [0.5, 1.0], [0.0; 4]),
+            Vertex3d::new([0.0, 1.0, 0.0], n, [1.0, 0.5], [0.0; 4]),
+        ];
+        compute_mikktspace_tangents(&mut same_handed, &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            same_handed[0].tangent, same_handed[3].tangent,
+            "duplicate seam vertices with identical canonical (pos, nrm, uv) & handedness must weld"
+        );
+        let welded_t = Vec3::from_slice(&same_handed[0].tangent[0..3]);
+        let expected_diag = Vec3::new(1.0, 1.0, 0.0).normalize();
+        assert!(
+            (welded_t - expected_diag).length() < 1e-5,
+            "expected averaged diagonal tangent {expected_diag:?}, got {welded_t:?}"
+        );
+
+        // 2. Duplicate seam vertices across a mirrored UV symmetry plane (`+1` vs `-1` UV det)
+        //    must NEVER cancel each other (`T_left = +X, w = +1` vs `T_right = -X, w = -1`).
+        let mut sym_seam = vec![
+            // Left chart (+det):
+            Vertex3d::new([0.0, 0.0, 0.0], n, [0.5, 1.0], [0.0; 4]),
+            Vertex3d::new([1.0, 0.0, 0.0], n, [1.0, 1.0], [0.0; 4]),
+            Vertex3d::new([0.0, 1.0, 0.0], n, [0.5, 0.0], [0.0; 4]),
+            // Right mirrored chart (-det) sharing identical seam vertex `(0,0,0), uv=(0.5,1.0)`:
+            Vertex3d::new([0.0, 0.0, 0.0], n, [0.5, 1.0], [0.0; 4]),
+            Vertex3d::new([0.0, 1.0, 0.0], n, [0.5, 0.0], [0.0; 4]),
+            Vertex3d::new([-1.0, 0.0, 0.0], n, [1.0, 1.0], [0.0; 4]),
+        ];
+        compute_mikktspace_tangents(&mut sym_seam, &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(sym_seam[0].tangent[3], 1.0);
+        assert_eq!(sym_seam[3].tangent[3], -1.0);
+        assert!((Vec3::from_slice(&sym_seam[0].tangent[0..3]) - Vec3::X).length() < 1e-5);
+        assert!((Vec3::from_slice(&sym_seam[3].tangent[0..3]) - Vec3::NEG_X).length() < 1e-5);
+
+        // 3. Single shared vertex referenced by BOTH `+det` and `-det` triangles stays finite & unit.
+        let mut shared_mixed = vec![
+            Vertex3d::new([0.0, 0.0, 0.0], n, [0.5, 1.0], [0.0; 4]),
+            Vertex3d::new([1.0, 0.0, 0.0], n, [1.0, 1.0], [0.0; 4]),
+            Vertex3d::new([0.0, 1.0, 0.0], n, [0.5, 0.0], [0.0; 4]),
+            Vertex3d::new([-1.0, 0.0, 0.0], n, [1.0, 1.0], [0.0; 4]),
+        ];
+        compute_mikktspace_tangents(&mut shared_mixed, &[0, 1, 2, 0, 2, 3]);
+        for v in &shared_mixed {
+            let t = Vec3::from_slice(&v.tangent[0..3]);
+            let vn = Vec3::from_array(v.normal);
+            assert!((t.length() - 1.0).abs() < 1e-5);
+            assert!(t.dot(vn).abs() < 1e-5);
+            assert!(v.tangent[3] == 1.0 || v.tangent[3] == -1.0);
         }
     }
 }

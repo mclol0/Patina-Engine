@@ -35,6 +35,8 @@ const CASES = [
   'png_chunk_spam_100k',
   'instanced_4096x3m_indices',
   'max_budget_valid_glb',
+  'max_budget_no_tangent_consistent_uv',
+  'max_budget_no_tangent_mixed_uv',
 ];
 
 const tmpRoot = env.TMPDIR || '/home/ubuntu/.cache/patina-tmp';

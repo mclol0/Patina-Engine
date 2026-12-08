@@ -1405,21 +1405,30 @@ fn truncate_str_safe(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn summarize_uri_for_error(uri: &str) -> String {
+/// Produces an ASCII-printable (`0x20..=0x7E`) preview capped at `<= 48` preview bytes (appending
+/// `... (len=<N> B)` when truncated) so attacker-controlled JSON strings (`asset.version`,
+/// `accessor.type`, `image.mimeType`, external `uri`, etc.) never inject control bytes (`\x00..\x1f`,
+/// `\x7f`, ANSI escapes) or multi-kilobyte payloads into [`GltfError`] diagnostics (`#2062` Nit A).
+fn sanitize_str_for_error(raw: &str) -> String {
     const MAX_PREVIEW_BYTES: usize = 48;
-    let preview_src = truncate_str_safe(uri, MAX_PREVIEW_BYTES);
+    let preview_src = truncate_str_safe(raw, MAX_PREVIEW_BYTES);
     let mut sanitized = String::with_capacity(preview_src.len() + 24);
     for ch in preview_src.chars() {
-        if ch.is_control() {
-            sanitized.push('?');
-        } else {
+        if ch.is_ascii() && !ch.is_ascii_control() {
             sanitized.push(ch);
+        } else {
+            sanitized.push('?');
         }
     }
-    if uri.len() > preview_src.len() {
-        sanitized.push_str(&format!("... (len={} B)", uri.len()));
+    if raw.len() > preview_src.len() {
+        sanitized.push_str(&format!("... (len={} B)", raw.len()));
     }
     sanitized
+}
+
+#[inline]
+fn summarize_uri_for_error(uri: &str) -> String {
+    sanitize_str_for_error(uri)
 }
 
 /// Maps `serde_json::Error` into [`GltfError`] while checking internal limit/reference prefixes
@@ -1639,7 +1648,9 @@ fn parse_gltf_document<'a>(
         .and_then(|a| a.version.as_deref())
         .ok_or_else(|| GltfError::UnsupportedVersion("missing asset.version".into()))?;
     if !version.starts_with("2.") {
-        return Err(GltfError::UnsupportedVersion(version.to_string()));
+        return Err(GltfError::UnsupportedVersion(sanitize_str_for_error(
+            version,
+        )));
     }
 
     // 1. Buffers (zero-copy borrow sliced strictly to `buffers[0].byteLength` — `#2047` Nit 8!).
@@ -2432,7 +2443,8 @@ fn validate_meshes_pre_read(
             if pos_acc.kind != "VEC3" || pos_acc.component_type != COMP_F32 {
                 return Err(GltfError::UnsupportedAccessorFormat(format!(
                     "expected VEC3/FLOAT on accessor {pos_acc_idx}, got {}/{}",
-                    pos_acc.kind, pos_acc.component_type
+                    sanitize_str_for_error(&pos_acc.kind),
+                    pos_acc.component_type
                 )));
             }
             if pos_acc.count < 3 {
@@ -2467,7 +2479,8 @@ fn validate_meshes_pre_read(
                 if acc.kind != "VEC3" || acc.component_type != COMP_F32 {
                     return Err(GltfError::UnsupportedAccessorFormat(format!(
                         "expected VEC3/FLOAT on accessor {na}, got {}/{}",
-                        acc.kind, acc.component_type
+                        sanitize_str_for_error(&acc.kind),
+                        acc.component_type
                     )));
                 }
                 let _ = accessor_slice(na, 12, accessors, views, buffers)?;
@@ -2485,7 +2498,7 @@ fn validate_meshes_pre_read(
                 if acc.kind != "VEC2" {
                     return Err(GltfError::UnsupportedAccessorFormat(format!(
                         "expected VEC2 UV on accessor {ua}, got {}",
-                        acc.kind
+                        sanitize_str_for_error(&acc.kind)
                     )));
                 }
                 let elem_b = match (acc.component_type, acc.normalized) {
@@ -2514,7 +2527,8 @@ fn validate_meshes_pre_read(
                 if acc.kind != "VEC4" || acc.component_type != COMP_F32 {
                     return Err(GltfError::UnsupportedAccessorFormat(format!(
                         "expected VEC4/FLOAT on accessor {ta}, got {}/{}",
-                        acc.kind, acc.component_type
+                        sanitize_str_for_error(&acc.kind),
+                        acc.component_type
                     )));
                 }
                 let _ = accessor_slice(ta, 16, accessors, views, buffers)?;
@@ -2535,7 +2549,7 @@ fn validate_meshes_pre_read(
                     _ => {
                         return Err(GltfError::UnsupportedAccessorFormat(format!(
                             "expected VEC3/VEC4 COLOR_0, got {}",
-                            acc.kind
+                            sanitize_str_for_error(&acc.kind)
                         )));
                     }
                 };
@@ -2567,7 +2581,7 @@ fn validate_meshes_pre_read(
                     if idx_acc.kind != "SCALAR" {
                         return Err(GltfError::UnsupportedAccessorFormat(format!(
                             "index accessor {ia} must be SCALAR, got {}",
-                            idx_acc.kind
+                            sanitize_str_for_error(&idx_acc.kind)
                         )));
                     }
                     let elem_b = match idx_acc.component_type {
@@ -4768,5 +4782,127 @@ mod tests {
         let err_stem_cyc = decode_glb_bytes(&pack_custom_json_glb(&stem_cycle_json, &[]))
             .expect_err("0 -> 1 -> 2 -> 1 stem cycle must report NodeCycle, not MultipleParents");
         assert_eq!(err_stem_cyc, GltfError::NodeCycle(1));
+    }
+
+    #[test]
+    fn glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors() {
+        // Build a 4,096-byte (`MAX_GLTF_SHORT_STRING_BYTES`) hostile string packed with ASCII
+        // control bytes (`\x00..\x1f`, ANSI CSI `\x1b[31m`, `\n`, `\r`, `\x7f`) and trailing text.
+        let mut hostile_4k = String::with_capacity(4_096);
+        let seed = "\u{0000}\u{0007}\u{001b}[31mPWN\r\n\t\u{007f}_BAD_";
+        while hostile_4k.len() + seed.len() <= 4_096 {
+            hostile_4k.push_str(seed);
+        }
+        while hostile_4k.len() < 4_096 {
+            hostile_4k.push('X');
+        }
+        assert_eq!(hostile_4k.len(), 4_096);
+
+        let assert_clean_bounded_error = |label: &str, err: &GltfError| {
+            let msg = err.to_string();
+            assert!(
+                msg.len() < 200,
+                "{label}: error message length {} >= 200 B: {msg:?}",
+                msg.len()
+            );
+            assert!(
+                msg.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+                "{label}: error message contains control or non-ASCII-printable byte: {msg:?}"
+            );
+            assert!(
+                !msg.contains("\u{001b}"),
+                "{label}: ANSI escape survived sanitization"
+            );
+            assert!(
+                msg.contains("(len=4096 B)"),
+                "{label}: expected truncated length suffix `(len=4096 B)` in {msg:?}"
+            );
+        };
+
+        // 1. `asset.version` (`UnsupportedVersion`)
+        let ver_json = serde_json::json!({
+            "asset": { "version": hostile_4k }
+        });
+        let ver_err = decode_glb_bytes(&pack_custom_json_glb(&ver_json, &[]))
+            .expect_err("hostile asset.version must fail");
+        assert!(matches!(ver_err, GltfError::UnsupportedVersion(_)));
+        assert_clean_bounded_error("asset.version", &ver_err);
+
+        // 2. `accessor.type` across POSITION, NORMAL, TEXCOORD_0, TANGENT, COLOR_0, and indices!
+        let mut dummy_bin = vec![0u8; 64];
+        dummy_bin[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        dummy_bin[28..32].copy_from_slice(&1.0f32.to_le_bytes());
+
+        for attr_role in [
+            "POSITION",
+            "NORMAL",
+            "TEXCOORD_0",
+            "TANGENT",
+            "COLOR_0",
+            "INDICES",
+        ] {
+            let acc_json = if attr_role == "POSITION" {
+                serde_json::json!({
+                    "asset": { "version": "2.0" },
+                    "buffers": [{ "byteLength": 64 }],
+                    "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+                    "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": hostile_4k }],
+                    "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+                })
+            } else if attr_role == "INDICES" {
+                serde_json::json!({
+                    "asset": { "version": "2.0" },
+                    "buffers": [{ "byteLength": 64 }],
+                    "bufferViews": [
+                        { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                        { "buffer": 0, "byteOffset": 36, "byteLength": 12 }
+                    ],
+                    "accessors": [
+                        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                        { "bufferView": 1, "componentType": 5125, "count": 3, "type": hostile_4k }
+                    ],
+                    "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }]
+                })
+            } else {
+                let mut attrs = serde_json::Map::new();
+                attrs.insert("POSITION".into(), serde_json::json!(0));
+                attrs.insert(attr_role.into(), serde_json::json!(1));
+                serde_json::json!({
+                    "asset": { "version": "2.0" },
+                    "buffers": [{ "byteLength": 64 }],
+                    "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 48 }],
+                    "accessors": [
+                        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                        { "bufferView": 0, "componentType": 5126, "count": 3, "type": hostile_4k }
+                    ],
+                    "meshes": [{ "primitives": [{ "attributes": attrs }] }]
+                })
+            };
+            let acc_err = decode_glb_bytes(&pack_custom_json_glb(&acc_json, &dummy_bin))
+                .expect_err("hostile accessor.type must fail");
+            assert!(matches!(acc_err, GltfError::UnsupportedAccessorFormat(_)));
+            assert_clean_bounded_error(attr_role, &acc_err);
+        }
+
+        // 3. `image.mimeType` (`UnsupportedImageMime`) & external `image.uri` (`ExternalUriUnsupported`)
+        let mime_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 64 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 16 }],
+            "images": [{ "bufferView": 0, "mimeType": hostile_4k }]
+        });
+        let mime_err = decode_glb_bytes(&pack_custom_json_glb(&mime_json, &dummy_bin))
+            .expect_err("hostile image.mimeType must fail");
+        assert!(matches!(mime_err, GltfError::UnsupportedImageMime(_)));
+        assert_clean_bounded_error("image.mimeType", &mime_err);
+
+        let uri_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "images": [{ "uri": hostile_4k }]
+        });
+        let uri_err = decode_glb_bytes(&pack_custom_json_glb(&uri_json, &[]))
+            .expect_err("hostile external image.uri must fail");
+        assert!(matches!(uri_err, GltfError::ExternalUriUnsupported(_)));
+        assert_clean_bounded_error("image.uri", &uri_err);
     }
 }

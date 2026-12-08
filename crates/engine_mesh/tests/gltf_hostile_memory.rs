@@ -47,6 +47,8 @@ const ALL_CORPUS_CASES: &[&str] = &[
     "png_chunk_spam_100k",
     "instanced_4096x3m_indices",
     "max_budget_valid_glb",
+    "max_budget_no_tangent_consistent_uv",
+    "max_budget_no_tangent_mixed_uv",
 ];
 
 fn pack_raw_bytes_glb(json_raw: &[u8], bin_payload: &[u8]) -> Vec<u8> {
@@ -450,6 +452,175 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
             });
             pack_raw_bytes_glb(&serde_json::to_vec(&j).unwrap(), &bin)
         }
+        "max_budget_no_tangent_consistent_uv" | "max_budget_no_tangent_mixed_uv" => {
+            // Max-budget valid `.glb` omitting BOTH `NORMAL` and `TANGENT` (`@claude` #2062 R3.1
+            // Item 1), exercising full `compute_smooth_normals` + weld-by-sort
+            // `compute_mikktspace_tangents` across `2 × 1,000,000 = 2,000,000` vertices,
+            // `2 × 3,000,000 = 6,000,000` indices, `2 × 4096×4096` RGBA8 PNGs (`128 MiB`), and a
+            // full `128 MiB` `BIN` chunk:
+            // - `consistent_uv`: every triangle across the 1M-vertex ribbon has positive UV
+            //   determinant (`det > 0`), exercising the single-orientation weld-by-sort path.
+            // - `mixed_uv`: folded accordion UV chart (`u` alternating `0.0 <-> 0.25` each column)
+            //   with wrap-around closing triangles + 2,000 duplicated seam vertices so shared
+            //   vertices participate in BOTH `+1` and `-1` UV-orientation triangles while also
+            //   exercising multi-vertex equal-key run reduction!
+            let mixed_uv = case_name == "max_budget_no_tangent_mixed_uv";
+            let v_per_prim = MAX_GLTF_VERTICES_PER_PRIMITIVE; // 1,000,000
+            let i_per_prim = MAX_GLTF_INDICES_PER_PRIMITIVE; // 3,000,000
+            let png0 = make_4096x4096_solid_rgba_png([48, 128, 210, 255]);
+            let png1 = make_4096x4096_solid_rgba_png([210, 96, 52, 255]);
+
+            let mut bin = Vec::with_capacity(MAX_GLTF_BUFFER_BYTES);
+
+            // 1. POSITION (`1,000,000 * 12 B = 12,000,000 B`): non-degenerate +Y ribbon in XZ plane
+            //    (with the final 2,000 vertices in `mixed_uv` duplicating `0..2,000` to exercise
+            //    multi-vertex seam runs alongside 998,000 unique shared +/- vertices).
+            let pos_off = bin.len();
+            let unique_verts = if mixed_uv {
+                v_per_prim - 2_000
+            } else {
+                v_per_prim
+            };
+            bin.reserve(v_per_prim * 12);
+            for vi in 0..v_per_prim {
+                let src_vi = if vi < unique_verts {
+                    vi
+                } else {
+                    vi - unique_verts
+                };
+                let col = (src_vi / 2) as f32;
+                let x = col * 0.01;
+                let y = 0.0f32;
+                let z = if src_vi % 2 == 0 { 0.0f32 } else { 1.0f32 };
+                bin.extend_from_slice(&x.to_le_bytes());
+                bin.extend_from_slice(&y.to_le_bytes());
+                bin.extend_from_slice(&z.to_le_bytes());
+            }
+            let pos_len = v_per_prim * 12;
+
+            // 2. TEXCOORD_0 (`1,000,000 * 8 B = 8,000,000 B`)
+            let uv_off = bin.len();
+            bin.reserve(v_per_prim * 8);
+            for vi in 0..v_per_prim {
+                let src_vi = if vi < unique_verts {
+                    vi
+                } else {
+                    vi - unique_verts
+                };
+                let m = src_vi / 2;
+                let u = if mixed_uv {
+                    if m % 2 == 0 { 0.0f32 } else { 0.25f32 }
+                } else {
+                    (m as f32) * 0.01
+                };
+                let v = if src_vi % 2 == 0 { 0.0f32 } else { 1.0f32 };
+                bin.extend_from_slice(&u.to_le_bytes());
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            let uv_len = v_per_prim * 8;
+
+            // 3. INDICES (`3,000,000 * 4 B = 12,000,000 B`, `1,000,000` non-degenerate +Y Ccw triangles)
+            let idx_off = bin.len();
+            bin.reserve(i_per_prim * 4);
+            let tri_count = i_per_prim / 3; // 1,000,000 triangles
+            let cols = unique_verts / 2; // 500,000 (consistent) or 499,000 (mixed)
+            for t in 0..tri_count {
+                let (a, b, c) = if t < unique_verts - 2 {
+                    if t % 2 == 0 {
+                        (t, t + 1, t + 2)
+                    } else {
+                        (t, t + 2, t + 1)
+                    }
+                } else if mixed_uv && t < unique_verts {
+                    // Wrap-around odd column `cols - 1` (`u = 0.25 -> u_0 = 0.0`, `det < 0`) so
+                    // boundary vertices `0, 1, unique_verts - 2, unique_verts - 1` ALSO see both
+                    // `+1` and `-1` UV orientations!
+                    let last_even = unique_verts - 2;
+                    let last_odd = unique_verts - 1;
+                    if t == unique_verts - 2 {
+                        (last_even, last_odd, 0)
+                    } else {
+                        (last_odd, 1, 0)
+                    }
+                } else if mixed_uv {
+                    // Exercise the 2,000 duplicated seam vertices `unique_verts..v_per_prim`:
+                    let dt = (t - unique_verts) % (2_000 - 2);
+                    let base = unique_verts + dt;
+                    if dt % 2 == 0 {
+                        (base, base + 1, base + 2)
+                    } else {
+                        (base, base + 2, base + 1)
+                    }
+                } else {
+                    let _ = cols;
+                    if t % 2 == 0 { (0, 1, 2) } else { (1, 3, 2) }
+                };
+                bin.extend_from_slice(&u32::try_from(a).unwrap().to_le_bytes());
+                bin.extend_from_slice(&u32::try_from(b).unwrap().to_le_bytes());
+                bin.extend_from_slice(&u32::try_from(c).unwrap().to_le_bytes());
+            }
+            let idx_len = i_per_prim * 4;
+
+            let png0_off = bin.len();
+            bin.extend_from_slice(&png0);
+            let png0_len = png0.len();
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let png1_off = bin.len();
+            bin.extend_from_slice(&png1);
+            let png1_len = png1.len();
+
+            assert!(bin.len() <= MAX_GLTF_BUFFER_BYTES);
+            bin.resize(MAX_GLTF_BUFFER_BYTES, 0);
+
+            let j = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": MAX_GLTF_BUFFER_BYTES }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                    { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+                    { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                    { "buffer": 0, "byteOffset": png0_off, "byteLength": png0_len },
+                    { "buffer": 0, "byteOffset": png1_off, "byteLength": png1_len }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": v_per_prim, "type": "VEC3" },
+                    { "bufferView": 1, "componentType": 5126, "count": v_per_prim, "type": "VEC2" },
+                    { "bufferView": 2, "componentType": 5125, "count": i_per_prim, "type": "SCALAR" }
+                ],
+                "images": [
+                    { "bufferView": 3, "mimeType": "image/png" },
+                    { "bufferView": 4, "mimeType": "image/png" }
+                ],
+                "textures": [
+                    { "source": 0 },
+                    { "source": 1 }
+                ],
+                "materials": [
+                    { "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } },
+                    { "pbrMetallicRoughness": { "baseColorTexture": { "index": 1 } } }
+                ],
+                "meshes": [{
+                    "primitives": [
+                        {
+                            "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                            "indices": 2,
+                            "material": 0
+                        },
+                        {
+                            "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                            "indices": 2,
+                            "material": 1
+                        }
+                    ]
+                }],
+                "nodes": [{ "mesh": 0 }],
+                "scenes": [{ "nodes": [0] }],
+                "scene": 0
+            });
+            pack_raw_bytes_glb(&serde_json::to_vec(&j).unwrap(), &bin)
+        }
         other => panic!("unknown hostile/max-budget corpus case: {other}"),
     }
 }
@@ -577,11 +748,61 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             assert_eq!(stats.unique_png_decodes, 2);
             assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
             assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
-            // Decoded payload holds 128 MiB images + 128 MiB Vertex3d + 24 MiB u32 indices = 280 MiB
-            // (plus zero-copy PNG decode + zero Vec-doubling slack -> decoder delta < 312 MiB!).
+            // Live payload = 272.96 MiB (`286,217,728 B`) -> decoder delta bounded to `270..=312 MiB`.
             assert!(
-                (270 * 1024 * 1024..=312 * 1024 * 1024).contains(&hwm_delta),
-                "max_budget_valid_glb expected 270..=312 MiB decoder delta (280 MiB exact live payload), got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
+                (270 * 1024 * 1024..=292 * 1024 * 1024).contains(&hwm_delta),
+                "max_budget_valid_glb expected 270..=292 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
+            );
+        }
+        "max_budget_no_tangent_consistent_uv" => {
+            let (doc, stats) =
+                res.expect("max_budget_no_tangent_consistent_uv must decode & synthesize tangents");
+            assert_eq!(doc.images.len(), 2);
+            assert_eq!(stats.unique_png_decodes, 2);
+            assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
+            assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
+            // Verify synthesized smooth normals (+Y) and unit MikkTSpace tangents (+X, w=+1):
+            let v0 = &doc.meshes[0].vertices[0];
+            assert!(
+                (v0.normal[1] - 1.0).abs() < 1e-4,
+                "expected +Y normal, got {:?}",
+                v0.normal
+            );
+            assert!(
+                (v0.tangent[0] - 1.0).abs() < 1e-4 && v0.tangent[3] == 1.0,
+                "got {:?}",
+                v0.tangent
+            );
+            // Theoretical: `272.96 MiB` live + `27.66 MiB` single-orient weld-by-sort = `300.62 MiB`
+            // (vs `440.7 MiB` native / `429.4 MiB` Wasm in R3's `HashMap`!). Enforce `<= 336 MiB`!
+            assert!(
+                (295 * 1024 * 1024..=320 * 1024 * 1024).contains(&hwm_delta),
+                "max_budget_no_tangent_consistent_uv expected 295..=320 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
+            );
+        }
+        "max_budget_no_tangent_mixed_uv" => {
+            let (doc, stats) = res
+                .expect("max_budget_no_tangent_mixed_uv must decode & synthesize mixed tangents");
+            assert_eq!(doc.images.len(), 2);
+            assert_eq!(stats.unique_png_decodes, 2);
+            assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
+            assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
+            // Verify both `+1.0` and `-1.0` handedness signs were synthesized across the mesh:
+            let saw_pos = doc.meshes[0].vertices[..64]
+                .iter()
+                .any(|v| v.tangent[3] == 1.0);
+            let saw_neg = doc.meshes[0].vertices[..64]
+                .iter()
+                .any(|v| v.tangent[3] == -1.0);
+            assert!(
+                saw_pos && saw_neg,
+                "expected both +1 and -1 tangent handedness signs"
+            );
+            // Theoretical: `272.96 MiB` live + `50.55 MiB` dual-orient weld-by-sort = `323.51 MiB`
+            // (vs `~670 MiB` delta / `~805 MiB` total in R3's `HashMap`!). Enforce `<= 360 MiB`!
+            assert!(
+                (318 * 1024 * 1024..=345 * 1024 * 1024).contains(&hwm_delta),
+                "max_budget_no_tangent_mixed_uv expected 318..=345 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
             );
         }
         other => panic!("unexpected child case {other}"),
