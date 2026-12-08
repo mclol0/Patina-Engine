@@ -176,6 +176,20 @@ jobs:
           key: wasip1
 
       - uses: bytecodealliance/actions/wasmtime/setup@v1
+        if: runner.environment == 'github-hosted'
+      - name: Set up wasmtime in the runner tool cache (self-hosted runner)
+        # The setup action hard-codes /home/<user>/downloader on Linux (os.userInfo, not $HOME), so
+        # on the shared Homebase runner install a pinned release inside the runner directory instead.
+        if: runner.environment != 'github-hosted'
+        run: |
+          v=v51.0.1
+          d="$RUNNER_TOOL_CACHE/wasmtime/$v"
+          if [ ! -x "$d/wasmtime" ]; then
+            mkdir -p "$d"
+            curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/$v/wasmtime-$v-x86_64-linux.tar.xz" \
+              | tar -xJ --strip-components=1 -C "$d" "wasmtime-$v-x86_64-linux/wasmtime"
+          fi
+          echo "$d" >> "$GITHUB_PATH"
 
       - name: Clippy (engine_camera & engine_mesh, wasm32-wasip1)
         run: cargo clippy --locked -p engine_camera -p engine_mesh --all-targets --target wasm32-wasip1 -- -D warnings
