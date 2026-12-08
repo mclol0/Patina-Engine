@@ -1,7 +1,6 @@
 //! Shared fail-closed GPU backend verification, pinned-driver `SHA-256` policy, and
-//! conformant-rasterizer two-frame 2D fixture/texel assertions (`scene_density: 1` integer camera
-//! and `scene_density: 2` fractional camera exercising `shift` & `sub_texel_frac`) for
-//! `gpu_2d_cross_build_pin`, `gpu_3d_m2`, and `gpu_3d_m3`.
+//! conformant-rasterizer two-frame 2D & Milestone `M4` 3D shadow golden assertions for
+//! `gpu_2d_cross_build_pin`, `gpu_3d_m2`, `gpu_3d_m3`, and `gpu_3d_m4`.
 #![allow(dead_code)]
 
 use engine_assets::{AssetServer, ImageAsset};
@@ -38,6 +37,16 @@ pub const EXPECTED_2D_FRAC_D2_OUTPUT_SHA256: &str =
 /// (`82,944` bytes), `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` and `GL`.
 pub const EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256: &str =
     "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f";
+
+/// Checked-in 64-hex `SHA-256` of Milestone `M4`'s deterministic `320×180` 2-cascade `3×3` PCF
+/// shadowed 3D courtyard output on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `Vulkan` (Lavapipe).
+pub const EXPECTED_3D_M4_SHADOW_VULKAN_SHA256: &str =
+    "80d272cde5426ecdcf0f9408155b0bea11f75fa0dd13cb0b9bed9c53a12f2ae1";
+
+/// Checked-in 64-hex `SHA-256` of Milestone `M4`'s deterministic `320×180` 2-cascade `3×3` PCF
+/// shadowed 3D courtyard output on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `GL`.
+pub const EXPECTED_3D_M4_SHADOW_GL_SHA256: &str =
+    "51502d048216f59a16a76eae5a8e73277ac298684c44395dedfdbab313409ed7";
 
 pub const CANONICAL_LOGICAL_SIZE: UVec2 = UVec2::new(64, 36);
 pub const CANONICAL_SCENE_SIZE: UVec2 = UVec2::new(66, 38);
@@ -1026,6 +1035,38 @@ pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
         scene_sha,
         int_out_sha,
         filt_out_sha,
+        digest_matches_pinned,
+        clean_note,
+    )
+}
+
+/// Formats the single-space `SKIP` banner for Milestone `M4`'s 3D shadow golden on unpinned adapters.
+pub fn format_unpinned_3d_m4_shadow_sha256_skip_banner(
+    suite_tag: &str,
+    info: &wgpu::AdapterInfo,
+    shadow_out_sha: &str,
+    verified_invariants_note: &str,
+) -> String {
+    let expected = match info.backend {
+        wgpu::Backend::Gl => EXPECTED_3D_M4_SHADOW_GL_SHA256,
+        _ => EXPECTED_3D_M4_SHADOW_VULKAN_SHA256,
+    };
+    let digest_matches_pinned = shadow_out_sha == expected;
+    let clean_note = sanitize_unpinned_invariants_note(verified_invariants_note);
+    format!(
+        concat!(
+            "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
+            "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
+            "shadow_3d_output_sha256={} ",
+            "digest_matches_pinned={} ",
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+        ),
+        suite_tag,
+        info.backend,
+        info.name,
+        info.driver,
+        info.driver_info,
+        shadow_out_sha,
         digest_matches_pinned,
         clean_note,
     )

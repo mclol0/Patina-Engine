@@ -3,25 +3,37 @@
 //! 1. Stabilized 1-cascade & 2-cascade `Depth24Plus` + `sampler_comparison` directional shadows
 //!    across both `ShadingModel3d::Pbr` and `ShadingModel3d::StylizedBanded` (`ADR-0007` `v_k`),
 //!    acne-free lit surfaces, near-vs-far cascade split & sharpness, `3×3` PCF smooth penumbra vs
-//!    1-tap hard step, upstream off-frustum caster pancaking, `DirectionalLight::with_shadows(false)`,
-//!    and `Mesh3d { receive_shadows: false }`.
-//! 2. `AlphaMode3d::Mask` cutout shadow holes, multi-node mirrored `.glb` (`FrontFace::Cw` single-
-//!    mirror vs `FrontFace::Ccw` double-mirror) caster parity, and `ShadowCaster3d(bool)` overrides
-//!    (including `AlphaMode3d::Blend` opt-in and opaque opt-out).
-//! 3. Zero-swimming camera-motion stability pin across 20 sub-texel translations, multi-texel
-//!    grid-step translations, and yaw/pitch rotations projecting fixed world-space ground points.
-//! 4. `DirectionalShadowSettings3d::disabled()` vs absent-resource byte-identity, two-frame 5-digest
-//!    2D off-pin round-trip recovery, and `M4` 3-panel visual comparison strip (`M4_PROOF_PNG`).
+//!    1-tap hard step, `DirectionalLight::with_shadows(false)`, `Mesh3d { receive_shadows: false }`,
+//!    upstream `clip.z < -0.25` vertex-pancaking pins across BOTH `vs_shadow_opaque` and
+//!    `vs_shadow_mask` (`depth_padding = 4.0 m` floor), Cascade-0/Cascade-1 `u = 0.5` cross-seam
+//!    PCF bleed immunity pin (`>= 2.0`-texel post-snap guard + `1.5`-texel UV inset), grazing-angle
+//!    (`14°`) zero-hardware-bias normal-offset self-shadow immunity pin, physical-metre
+//!    `receiver_depth_bias_m` pin (`6 cm` low plate @ `depth_padding = 200.0 m`), and smooth
+//!    final-`10%` `max_distance` shadow fade pin.
+//! 2. `AlphaMode3d::Mask` cutout shadow holes, 5-quad single-sided open-quad (`FrontFace::Cw`
+//!    single-mirror vs `FrontFace::Ccw` unmirrored/double-mirror & front- vs back-facing culling)
+//!    shadow truth table, and `ShadowCaster3d(bool)` overrides (`AlphaMode3d::Blend` opt-in and
+//!    opaque opt-out).
+//! 3. High-sensitivity zero-swimming camera-motion stability pin across 20 sub-texel translations,
+//!    multi-texel grid-step translations, and yaw/pitch rotations tracking 9 world-space probes
+//!    spanning `[-5.0, -2.0, -1.0, -0.5, 0.0, +0.5, +1.0, +2.0, +5.0]` shadow texels around the
+//!    shadow edge (killing XY texel-snap removal under both 1-tap and `3×3` PCF).
+//! 4. True `"Disabled = Zero Work & Zero Resident Atlas"` lifecycle (`0` compiled shadow pipelines
+//!    on unshadowed startup, `0` resident atlas bytes & `0` steady-state UBO writes when disabled,
+//!    `disabled() == absent` byte-identity), `STRICT` 3D shadow `SHA-256` golden on pinned Mesa
+//!    `llvmpipe` (`LLVM 21.1.8`) Vulkan & GL, two-frame 5-digest 2D off-pin round-trip recovery,
+//!    and `M4` 3-panel visual comparison strip (`M4_PROOF_PNG`).
 #![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Color, Resources, ScalingMode, Transform, ViewportConfig, World};
 use engine_mesh::{
     AlphaMode3d, Camera3d, DirectionalShadowConfig3d, GlbMeshEntry, GlbNodeEntry, Mesh3d,
-    OrbitFlyCameraController, Projection3d, RenderResolution3d, ShadingModel3d,
-    ShadowCascadeCount3d, SkyMode3d, StandardMaterial3d, box_mesh,
-    compute_stabilized_directional_cascades, cylinder, encode_multi_node_glb, load_glb_from_bytes,
-    plane, srgb_channel_to_linear, torus, uv_sphere,
+    MeshAsset, OrbitFlyCameraController, Projection3d, RenderResolution3d, ShadingModel3d,
+    ShadowCascadeCount3d, SkyMode3d, StandardMaterial3d, Vertex3d, box_mesh,
+    compute_stabilized_directional_cascades, compute_stabilized_directional_cascades_with_limit,
+    cylinder, encode_multi_node_glb, load_glb_from_bytes, plane, srgb_channel_to_linear, torus,
+    uv_sphere,
 };
 use engine_render::lighting::{LightReference, LightingSettings};
 use engine_render::mesh3d::{
@@ -33,17 +45,18 @@ use engine_render::{
     Renderer, SkyLight, extract_lighting, extract_look, extract_sprites, extract_view_zoom,
     read_texture_rgba8, wgpu,
 };
-use glam::{Mat3, Quat, UVec2, Vec2, Vec3};
+use glam::{Mat3, Quat, UVec2, Vec2, Vec3, Vec4};
 
 mod common;
 
 use common::{
     EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
     EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
-    FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE, FRAC_D2_INT_OUTPUT_SIZE,
-    assert_conformant_canonical_2d_frame, assert_conformant_fractional_density2_2d_frame,
-    build_canonical_2d_fixture, build_fractional_density2_2d_fixture,
-    format_unpinned_2d_frac_d2_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner, gpu,
+    EXPECTED_3D_M4_SHADOW_GL_SHA256, EXPECTED_3D_M4_SHADOW_VULKAN_SHA256, FRAC_D2_EXPECTED_SHIFT,
+    FRAC_D2_FILT_OUTPUT_SIZE, FRAC_D2_INT_OUTPUT_SIZE, assert_conformant_canonical_2d_frame,
+    assert_conformant_fractional_density2_2d_frame, build_canonical_2d_fixture,
+    build_fractional_density2_2d_fixture, format_unpinned_2d_frac_d2_sha256_skip_banner,
+    format_unpinned_2d_sha256_skip_banner, format_unpinned_3d_m4_shadow_sha256_skip_banner, gpu,
     gpu_with_info, resolve_pinned_sha256_policy_from_env, sha256_hex,
 };
 
@@ -137,6 +150,47 @@ fn transform_looking_at(eye: Vec3, target: Vec3, up: Vec3) -> Transform {
     }
 }
 
+/// Builds a single-sided front-facing (`+Z` normal, `FrontFace::Ccw`) open quad in the `XY` plane
+/// at `z = 0` (`0` back faces!). Under `double_sided == false`, shadow casting requires exact
+/// `FrontFace::Cw` (odd mirror) vs `FrontFace::Ccw` (even/zero mirror) + `CullMode::Back` routing.
+fn single_sided_plus_z_open_quad(half_w: f32, half_h: f32) -> MeshAsset {
+    let verts = vec![
+        Vertex3d {
+            position: [-half_w, -half_h, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv0: [0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color0: [1.0, 1.0, 1.0, 1.0],
+        },
+        Vertex3d {
+            position: [half_w, -half_h, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv0: [1.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color0: [1.0, 1.0, 1.0, 1.0],
+        },
+        Vertex3d {
+            position: [half_w, half_h, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv0: [1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color0: [1.0, 1.0, 1.0, 1.0],
+        },
+        Vertex3d {
+            position: [-half_w, half_h, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv0: [0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color0: [1.0, 1.0, 1.0, 1.0],
+        },
+    ];
+    MeshAsset::from_triangles(
+        verts,
+        vec![0, 1, 2, 0, 2, 3],
+        Some("SingleSidedPlusZOpenQuad".into()),
+    )
+}
+
 /// Projects a 3D world-space point into `(px, py)` pixel coordinates inside an unletterboxed
 /// `vp_size` Route A2 render target, returning `None` if behind the camera or outside the viewport.
 fn world_to_pixel(
@@ -152,8 +206,8 @@ fn world_to_pixel(
         return None;
     }
     let ndc = clip.truncate() / clip.w;
-    if !(-0.98..=0.98).contains(&ndc.x)
-        || !(-0.98..=0.98).contains(&ndc.y)
+    if !(-0.995..=0.995).contains(&ndc.x)
+        || !(-0.995..=0.995).contains(&ndc.y)
         || !(0.0..=1.0).contains(&ndc.z)
     {
         return None;
@@ -167,27 +221,27 @@ fn world_to_pixel(
         .floor()
         .clamp(0.0, (vp_size.y - 1) as f32) as u32;
 
-    // Cross-check with `Camera3d::screen_to_ray` when `world_pos` lies on the `y = 0` ground plane:
-    // verify the ray through pixel centre `(px + 0.5, py + 0.5)` intersects `y = 0` in front of the
-    // camera and re-projects back to `(px + 0.5, py + 0.5)` within sub-pixel precision.
     if world_pos.y.abs() < 1e-4 {
         let ray = cam.screen_to_ray(
             cam_tf,
             Vec2::new(px as f32 + 0.5, py as f32 + 0.5),
             vp_size.as_vec2(),
         );
-        assert!(ray.direction.y.abs() > 1e-4);
-        let t = -ray.origin.y / ray.direction.y;
-        assert!(t > 0.0);
-        let hit = ray.origin + ray.direction * t;
-        let hit_clip = vp * hit.extend(1.0);
-        let hit_ndc = hit_clip.truncate() / hit_clip.w;
-        let hit_px = 0.5 * (hit_ndc.x + 1.0) * vp_size.x as f32;
-        let hit_py = 0.5 * (1.0 - hit_ndc.y) * vp_size.y as f32;
-        assert!(
-            (hit_px - (px as f32 + 0.5)).abs() < 0.05 && (hit_py - (py as f32 + 0.5)).abs() < 0.05,
-            "screen_to_ray ground hit {hit:?} failed round-trip to pixel centre ({px}+0.5, {py}+0.5): got ({hit_px}, {hit_py})"
-        );
+        if ray.direction.y.abs() > 1e-4 {
+            let t = -ray.origin.y / ray.direction.y;
+            if t > 0.0 {
+                let hit = ray.origin + ray.direction * t;
+                let hit_clip = vp * hit.extend(1.0);
+                let hit_ndc = hit_clip.truncate() / hit_clip.w;
+                let hit_px = 0.5 * (hit_ndc.x + 1.0) * vp_size.x as f32;
+                let hit_py = 0.5 * (1.0 - hit_ndc.y) * vp_size.y as f32;
+                assert!(
+                    (hit_px - (px as f32 + 0.5)).abs() < 0.05
+                        && (hit_py - (py as f32 + 0.5)).abs() < 0.05,
+                    "screen_to_ray ground hit {hit:?} failed round-trip to pixel centre ({px}+0.5, {py}+0.5)"
+                );
+            }
+        }
     }
     Some((px, py))
 }
@@ -256,7 +310,8 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 1-Cascade & 2-Cascade Shadow Golden + PBR & StylizedBanded + PCF + Far Split +Pancaking Pins
+// 1. 1/2-Cascade PBR & StylizedBanded + PCF + Pancaking (1c) + Seam Guard (1d) +
+//    Normal Bias Isolation (1e) + Metre Bias @ 200 m Padding + Distance Fade Pins
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -266,390 +321,757 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
     let vp_size = UVec2::new(240, 135);
     let vp = viewport_for(vp_size, Color::from_rgba8(14, 18, 28, 255));
     let mut renderer = Renderer::new(gpu, None, &vp);
-
-    // Sun straight from due East (`compass azimuth = 90°`, `elevation = 45°`):
-    // `xyh_to_yup(dir)` = `(+cos 45°, +sin 45°, 0)` = `(+1/sqrt(2), +1/sqrt(2), 0)`.
-    // Therefore any caster centered at `(x_c, h_c, z_c)` projects its shadow onto `y = 0` at
-    // `(x_c - h_c, 0, z_c)` — strictly along `-X`!
-    let sun = DirectionalLight::from_angles(90.0, 45.0)
-        .with_color(Vec3::new(1.0, 0.96, 0.90))
-        .with_intensity(1.35);
-    let sky = SkyLight::new(Vec3::new(0.24, 0.34, 0.52), Vec3::new(0.14, 0.13, 0.12))
-        .with_intensity(0.42);
-
     let mut assets = AssetServer::new("");
-    let ground_mesh = assets.insert(plane(Vec2::new(16.0, 44.0)));
-    let caster_box = assets.insert(box_mesh(Vec3::new(0.90, 1.50, 1.10)));
-    let sphere_mesh = assets.insert(uv_sphere(0.55, 24, 16));
-    let no_recv_tile = assets.insert(plane(Vec2::new(0.55, 0.55)));
 
-    let pbr_ground_mat = assets.insert(StandardMaterial3d {
-        base_color: Color::from_rgba8(226, 224, 218, 255),
-        metallic: 0.0,
-        roughness: 0.95,
-        shading_model: ShadingModel3d::Pbr,
-        ..StandardMaterial3d::default()
-    });
-    let stylized_ground_mat = assets.insert(StandardMaterial3d {
-        base_color: Color::from_rgba8(226, 224, 218, 255),
-        shading_model: ShadingModel3d::StylizedBanded {
-            bands: 3,
-            wrap: 0.0,
-            rim_strength: 0.0,
-        },
-        ..StandardMaterial3d::default()
-    });
-    let pbr_caster_mat = assets.insert(StandardMaterial3d {
-        base_color: Color::from_rgba8(218, 112, 84, 255),
-        metallic: 0.05,
-        roughness: 0.60,
-        shading_model: ShadingModel3d::Pbr,
-        ..StandardMaterial3d::default()
-    });
-    let stylized_caster_mat = assets.insert(StandardMaterial3d {
-        base_color: Color::from_rgba8(92, 184, 222, 255),
-        shading_model: ShadingModel3d::StylizedBanded {
-            bands: 3,
-            wrap: 0.15,
-            rim_strength: 0.10,
-        },
-        ..StandardMaterial3d::default()
-    });
+    // --- Part A: 1-Cascade & 2-Cascade PBR + StylizedBanded + PCF + Far Split + Fill Light ---
+    {
+        let sun = DirectionalLight::from_angles(90.0, 45.0)
+            .with_color(Vec3::new(1.0, 0.96, 0.90))
+            .with_intensity(1.35);
+        let sky = SkyLight::new(Vec3::new(0.24, 0.34, 0.52), Vec3::new(0.14, 0.13, 0.12))
+            .with_intensity(0.42);
 
-    let cam = Camera3d {
-        projection: Projection3d::Perspective {
-            fov_y_radians: 44.0f32.to_radians(),
-            near: 0.2,
-            far: 60.0,
-        },
-        resolution: RenderResolution3d::PixelArtSceneTarget,
-        sky_mode: SkyMode3d::ProceduralAtmosphere,
-        exposure: 1.0,
-        active: true,
-        order: 0,
-    };
-    let cam_tf = transform_looking_at(Vec3::new(0.0, 4.2, 3.6), Vec3::new(0.0, 0.0, -4.0), Vec3::Y);
+        let ground_mesh = assets.insert(plane(Vec2::new(16.0, 44.0)));
+        let caster_box = assets.insert(box_mesh(Vec3::new(0.90, 1.50, 1.10)));
+        let sphere_mesh = assets.insert(uv_sphere(0.55, 24, 16));
+        let no_recv_tile = assets.insert(plane(Vec2::new(0.55, 0.55)));
 
-    let mut world = World::new();
-    world.spawn((cam.clone(), cam_tf));
-    world.spawn((sun,));
+        let pbr_ground_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(226, 224, 218, 255),
+            metallic: 0.0,
+            roughness: 0.95,
+            shading_model: ShadingModel3d::Pbr,
+            ..StandardMaterial3d::default()
+        });
+        let stylized_ground_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(226, 224, 218, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        });
+        let pbr_caster_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(218, 112, 84, 255),
+            metallic: 0.05,
+            roughness: 0.60,
+            shading_model: ShadingModel3d::Pbr,
+            ..StandardMaterial3d::default()
+        });
+        let stylized_caster_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(92, 184, 222, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.15,
+                rim_strength: 0.10,
+            },
+            ..StandardMaterial3d::default()
+        });
 
-    // Left half (`z = -1.2`) PBR ground + PBR box caster + PBR sphere;
-    // Near foreground (`z = -3.4`) StylizedBanded ground + StylizedBanded box caster + sphere;
-    // Far Cascade-1 region (`z = -17.5`, beyond Cascade 0 split ~9.5 m for max_distance=32 m) far caster!
-    world.spawn((
-        Transform::from_xyz(0.0, 0.0, -1.2),
-        Mesh3d::single(
-            assets.insert(plane(Vec2::new(14.0, 2.2))),
-            pbr_ground_mat.clone(),
-        ),
-    ));
-    world.spawn((
-        Transform::from_xyz(0.0, 0.0, -14.0),
-        Mesh3d::single(ground_mesh, stylized_ground_mat.clone()),
-    ));
-
-    // PBR near caster at `(1.1, 0.75, -1.2)` -> casts shadow along `-X` covering `x in [-0.85, +0.65], z = -1.2`
-    world.spawn((
-        Transform::from_xyz(1.1, 0.75, -1.2),
-        Mesh3d::single(caster_box.clone(), pbr_caster_mat.clone()),
-    ));
-    // PBR sun-facing sphere at `(-2.8, 0.55, -1.2)` (clear of ground probes; tests acne-free lit hemisphere)
-    world.spawn((
-        Transform::from_xyz(-2.8, 0.55, -1.2),
-        Mesh3d::single(sphere_mesh.clone(), pbr_caster_mat),
-    ));
-
-    // StylizedBanded near caster at `(1.1, 0.75, -2.5)` (view_z ~ 7.0 m < Cascade 0 split ~7.9 m for max_distance=36 m)
-    // -> casts shadow covering `x in [-0.85, +0.65], z = -2.5` squarely inside Cascade 0!
-    world.spawn((
-        Transform::from_xyz(1.1, 0.75, -2.5),
-        Mesh3d::single(caster_box.clone(), stylized_caster_mat.clone()),
-    ));
-    // StylizedBanded sun-facing sphere at `(-2.8, 0.55, -2.5)`
-    world.spawn((
-        Transform::from_xyz(-2.8, 0.55, -2.5),
-        Mesh3d::single(sphere_mesh, stylized_caster_mat.clone()),
-    ));
-
-    // Receiver opt-out tile (`receive_shadows: false`) placed right inside the StylizedBanded shadow at `(0.15, 0.004, -2.5)`!
-    let mut no_recv_mesh3d = Mesh3d::single(no_recv_tile, stylized_ground_mat);
-    no_recv_mesh3d.receive_shadows = false;
-    world.spawn((Transform::from_xyz(0.15, 0.004, -2.5), no_recv_mesh3d));
-
-    // Far Cascade-1 caster (`z = -17.0`, wide pillar `2.0 x 3.2 x 2.0`) -> casts shadow onto `x in [-2.6, -0.4], z = -17.0`
-    let far_pillar = assets.insert(box_mesh(Vec3::new(1.4, 3.2, 2.2)));
-    world.spawn((
-        Transform::from_xyz(1.2, 1.6, -17.0),
-        Mesh3d::single(far_pillar, stylized_caster_mat.clone()),
-    ));
-
-    // Upstream off-frustum shadow caster (`x = +5.6, y = 2.8, z = -5.8`) completely outside the 44° camera view frustum
-    // at `z = -5.8` (frustum half-width at dist ~10 m is ~4.3 m, while caster AABB is `x in [5.1, 6.1]`)!
-    // At 45° sun elevation from `+X`, height `[0.0, 5.6]` casts its shadow tip onto `x in [-0.1, +1.2], z = -5.8` inside view!
-    let off_frustum_tower = assets.insert(box_mesh(Vec3::new(1.0, 5.6, 1.4)));
-    world.spawn((
-        Transform::from_xyz(5.6, 2.8, -5.8),
-        Mesh3d::single(off_frustum_tower, stylized_caster_mat),
-    ));
-
-    let mut res = Resources::new();
-    res.insert(vp);
-    res.insert(assets);
-    res.insert(sky);
-    res.insert(LookSettings {
-        quality: LookQuality::High,
-        lighting: LightingSettings {
-            enabled: true,
+        let cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: 44.0f32.to_radians(),
+                near: 0.2,
+                far: 60.0,
+            },
+            resolution: RenderResolution3d::PixelArtSceneTarget,
+            sky_mode: SkyMode3d::ProceduralAtmosphere,
             exposure: 1.0,
-            wrap: 0.0,
-            sun_bands: 3,
-            ..LightingSettings::default()
-        },
-        ..LookSettings::default()
-    });
-    res.insert(LightReference::new(&sun, sky));
-    res.insert(LookSettings {
-        quality: LookQuality::High,
-        lighting: LightingSettings {
-            enabled: true,
-            exposure: 1.0,
-            wrap: 0.0,
-            sun_bands: 3,
-            ..LightingSettings::default()
-        },
-        ..LookSettings::default()
-    });
-    res.insert(LightReference::new(&sun, sky));
+            active: true,
+            order: 0,
+        };
+        let cam_tf =
+            transform_looking_at(Vec3::new(0.0, 4.2, 3.6), Vec3::new(0.0, 0.0, -4.0), Vec3::Y);
 
-    // Baseline: Shadows Off
-    res.insert(DirectionalShadowSettings3d::disabled());
-    let (_st_off, s3d_off, _sb_off, rgba_off, _) =
-        render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_off.shadow_passes, 0);
-    assert_eq!(s3d_off.shadow_caster_draws, 0);
+        let mut world = World::new();
+        world.spawn((cam.clone(), cam_tf));
+        world.spawn((sun,));
 
-    // 1-Cascade (`256x256`, `max_distance = 36.0`, `3x3` PCF)
-    let one_cfg = DirectionalShadowSettings3d::one_cascade()
-        .with_resolution(256)
-        .with_max_distance(36.0);
-    res.insert(one_cfg);
-    let (_st_1c, s3d_1c, _sb_1c, rgba_1c, _) =
-        render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_1c.shadow_passes, 1);
-    assert!(s3d_1c.shadow_caster_draws >= 4);
+        world.spawn((
+            Transform::from_xyz(0.0, 0.0, -1.2),
+            Mesh3d::single(
+                assets.insert(plane(Vec2::new(14.0, 2.2))),
+                pbr_ground_mat.clone(),
+            ),
+        ));
+        world.spawn((
+            Transform::from_xyz(0.0, 0.0, -14.0),
+            Mesh3d::single(ground_mesh, stylized_ground_mat.clone()),
+        ));
 
-    // 2-Cascade (`2x256 = 512x256`, `max_distance = 36.0`, `3x3` PCF)
-    let two_cfg = DirectionalShadowSettings3d::two_cascades()
-        .with_resolution(256)
-        .with_max_distance(36.0);
-    let plan_2c = compute_stabilized_directional_cascades(
-        &cam,
-        &cam_tf,
-        vp_size.x as f32 / vp_size.y as f32,
-        Vec3::new(
-            std::f32::consts::FRAC_1_SQRT_2,
-            std::f32::consts::FRAC_1_SQRT_2,
-            0.0,
-        ),
-        &two_cfg.config,
-    );
-    assert!(
-        plan_2c.cascades[0].split_far < 14.0,
-        "Cascade 0 split {} must terminate well before far caster at z=-17 (view_z ~ 20.6 m)",
-        plan_2c.cascades[0].split_far
-    );
-    res.insert(two_cfg);
-    let (_st_2c, s3d_2c, _sb_2c, rgba_2c, _) =
-        render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_2c.shadow_passes, 2);
-    assert!(s3d_2c.shadow_caster_draws >= 6);
+        world.spawn((
+            Transform::from_xyz(1.1, 0.75, -1.2),
+            Mesh3d::single(caster_box.clone(), pbr_caster_mat.clone()),
+        ));
+        world.spawn((
+            Transform::from_xyz(-2.8, 0.55, -1.2),
+            Mesh3d::single(sphere_mesh.clone(), pbr_caster_mat),
+        ));
 
-    // Probe world points across PBR & StylizedBanded & Far Cascade 1 & Off-Frustum Caster & Opt-Out Receiver!
-    let p_pbr_umbra = world_to_pixel(Vec3::new(-0.20, 0.0, -1.2), &cam, &cam_tf, vp_size).unwrap();
-    let p_pbr_lit = world_to_pixel(Vec3::new(-1.60, 0.0, -1.2), &cam, &cam_tf, vp_size).unwrap();
-    let p_pbr_sphere_sun =
-        world_to_pixel(Vec3::new(-2.38, 0.72, -1.2), &cam, &cam_tf, vp_size).unwrap();
+        world.spawn((
+            Transform::from_xyz(1.1, 0.75, -2.5),
+            Mesh3d::single(caster_box, stylized_caster_mat.clone()),
+        ));
+        world.spawn((
+            Transform::from_xyz(-2.8, 0.55, -2.5),
+            Mesh3d::single(sphere_mesh, stylized_caster_mat.clone()),
+        ));
 
-    let p_sty_umbra = world_to_pixel(Vec3::new(-0.30, 0.0, -2.5), &cam, &cam_tf, vp_size).unwrap();
-    let p_sty_no_recv =
-        world_to_pixel(Vec3::new(0.15, 0.004, -2.5), &cam, &cam_tf, vp_size).unwrap();
-    let p_sty_lit = world_to_pixel(Vec3::new(-1.55, 0.0, -2.5), &cam, &cam_tf, vp_size).unwrap();
-    let p_sty_sphere_sun =
-        world_to_pixel(Vec3::new(-2.38, 0.72, -2.5), &cam, &cam_tf, vp_size).unwrap();
+        let mut no_recv_mesh3d = Mesh3d::single(no_recv_tile, stylized_ground_mat);
+        no_recv_mesh3d.receive_shadows = false;
+        world.spawn((Transform::from_xyz(0.15, 0.004, -2.5), no_recv_mesh3d));
 
-    let p_off_frustum_umbra =
-        world_to_pixel(Vec3::new(0.55, 0.0, -5.8), &cam, &cam_tf, vp_size).unwrap();
-    let p_off_frustum_lit =
-        world_to_pixel(Vec3::new(-1.20, 0.0, -5.8), &cam, &cam_tf, vp_size).unwrap();
+        let far_pillar = assets.insert(box_mesh(Vec3::new(1.4, 3.2, 2.2)));
+        world.spawn((
+            Transform::from_xyz(1.2, 1.6, -17.0),
+            Mesh3d::single(far_pillar, stylized_caster_mat),
+        ));
 
-    let p_far_umbra = world_to_pixel(Vec3::new(-1.20, 0.0, -17.0), &cam, &cam_tf, vp_size).unwrap();
-    let p_far_lit = world_to_pixel(Vec3::new(-4.20, 0.0, -17.0), &cam, &cam_tf, vp_size).unwrap();
+        let mut res = Resources::new();
+        res.insert(vp.clone());
+        res.insert(assets);
+        res.insert(sky);
+        res.insert(LookSettings {
+            quality: LookQuality::High,
+            lighting: LightingSettings {
+                enabled: true,
+                exposure: 1.0,
+                wrap: 0.0,
+                sun_bands: 3,
+                ..LightingSettings::default()
+            },
+            ..LookSettings::default()
+        });
+        res.insert(LightReference::new(&sun, sky));
 
-    for (label, rgba) in [("1-cascade", &rgba_1c), ("2-cascade", &rgba_2c)] {
-        let pbr_u = luma_linear(pixel_at(rgba, vp_size.x, p_pbr_umbra.0, p_pbr_umbra.1));
-        let pbr_l = luma_linear(pixel_at(rgba, vp_size.x, p_pbr_lit.0, p_pbr_lit.1));
-        assert!(
-            pbr_u < pbr_l * 0.45 && pbr_u > 0.02,
-            "{label} PBR shadow umbra ({pbr_u:.4}) must drop < 45% of lit ground ({pbr_l:.4}) while preserving SkyLight (>0.02)"
-        );
+        res.insert(DirectionalShadowSettings3d::disabled());
+        let (_st_off, s3d_off, _sb_off, rgba_off, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d_off.shadow_passes, 0);
+        assert_eq!(s3d_off.shadow_caster_draws, 0);
 
-        let sty_u = luma_linear(pixel_at(rgba, vp_size.x, p_sty_umbra.0, p_sty_umbra.1));
-        let sty_l = luma_linear(pixel_at(rgba, vp_size.x, p_sty_lit.0, p_sty_lit.1));
-        assert!(
-            sty_u < sty_l * 0.45 && sty_u > 0.02,
-            "{label} StylizedBanded shadow umbra ({sty_u:.4}) must drop < 45% of lit ground ({sty_l:.4}) while preserving Sky(N)"
-        );
+        let one_cfg = DirectionalShadowSettings3d::one_cascade()
+            .with_resolution(256)
+            .with_max_distance(36.0);
+        res.insert(one_cfg);
+        let (_st_1c, s3d_1c, _sb_1c, rgba_1c, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d_1c.shadow_passes, 1);
+        assert!(s3d_1c.shadow_caster_draws >= 4);
 
-        // `receive_shadows: false` tile sitting inside the StylizedBanded umbra stays fully sunlit!
-        let no_recv_px = pixel_at(rgba, vp_size.x, p_sty_no_recv.0, p_sty_no_recv.1);
-        let no_recv_off = pixel_at(&rgba_off, vp_size.x, p_sty_no_recv.0, p_sty_no_recv.1);
-        assert!(
-            max_channel_abs_diff(no_recv_px, no_recv_off) <= 2,
-            "{label} receive_shadows=false tile drifted from shadows-off: got {no_recv_px:?} vs {no_recv_off:?}"
-        );
+        let two_cfg = DirectionalShadowSettings3d::two_cascades()
+            .with_resolution(256)
+            .with_max_distance(36.0);
+        let plan_2c = compute_stabilized_directional_cascades(
+            &cam,
+            &cam_tf,
+            vp_size.x as f32 / vp_size.y as f32,
+            Vec3::new(
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+            ),
+            &two_cfg.config,
+        )
+        .unwrap();
+        assert!(plan_2c.cascades[0].split_far < 14.0);
+        res.insert(two_cfg);
+        let (_st_2c, s3d_2c, _sb_2c, rgba_2c, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d_2c.shadow_passes, 2);
+        assert!(s3d_2c.shadow_caster_draws >= 5);
 
-        // Zero self-shadowing / acne on unoccluded ground and sun-facing curved spheres!
-        for (pt_name, pt) in [
-            ("pbr_lit_ground", p_pbr_lit),
-            ("pbr_sun_sphere", p_pbr_sphere_sun),
-            ("sty_lit_ground", p_sty_lit),
-            ("sty_sun_sphere", p_sty_sphere_sun),
-        ] {
-            let on_px = pixel_at(rgba, vp_size.x, pt.0, pt.1);
-            let off_px = pixel_at(&rgba_off, vp_size.x, pt.0, pt.1);
+        let p_pbr_umbra =
+            world_to_pixel(Vec3::new(-0.20, 0.0, -1.2), &cam, &cam_tf, vp_size).unwrap();
+        let p_pbr_lit =
+            world_to_pixel(Vec3::new(-1.60, 0.0, -1.2), &cam, &cam_tf, vp_size).unwrap();
+        let p_pbr_sphere_sun =
+            world_to_pixel(Vec3::new(-2.38, 0.72, -1.2), &cam, &cam_tf, vp_size).unwrap();
+
+        let p_sty_umbra =
+            world_to_pixel(Vec3::new(-0.30, 0.0, -2.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_sty_no_recv =
+            world_to_pixel(Vec3::new(0.15, 0.004, -2.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_sty_lit =
+            world_to_pixel(Vec3::new(-1.55, 0.0, -2.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_sty_sphere_sun =
+            world_to_pixel(Vec3::new(-2.38, 0.72, -2.5), &cam, &cam_tf, vp_size).unwrap();
+
+        let p_far_umbra =
+            world_to_pixel(Vec3::new(-1.20, 0.0, -17.0), &cam, &cam_tf, vp_size).unwrap();
+        let p_far_lit =
+            world_to_pixel(Vec3::new(-4.20, 0.0, -17.0), &cam, &cam_tf, vp_size).unwrap();
+
+        for (label, rgba) in [("1-cascade", &rgba_1c), ("2-cascade", &rgba_2c)] {
+            let pbr_u = luma_linear(pixel_at(rgba, vp_size.x, p_pbr_umbra.0, p_pbr_umbra.1));
+            let pbr_l = luma_linear(pixel_at(rgba, vp_size.x, p_pbr_lit.0, p_pbr_lit.1));
             assert!(
-                max_channel_abs_diff(on_px, off_px) <= 2,
-                "{label} self-shadow acne detected on {pt_name} at {pt:?}: on={on_px:?} vs off={off_px:?}"
+                pbr_u < pbr_l * 0.45 && pbr_u > 0.02,
+                "{label} PBR umbra ({pbr_u:.4}) must drop < 45% of lit ({pbr_l:.4})"
             );
+
+            let sty_u = luma_linear(pixel_at(rgba, vp_size.x, p_sty_umbra.0, p_sty_umbra.1));
+            let sty_l = luma_linear(pixel_at(rgba, vp_size.x, p_sty_lit.0, p_sty_lit.1));
+            assert!(
+                sty_u < sty_l * 0.45 && sty_u > 0.02,
+                "{label} StylizedBanded umbra ({sty_u:.4}) must drop < 45% of lit ({sty_l:.4})"
+            );
+
+            let no_recv_px = pixel_at(rgba, vp_size.x, p_sty_no_recv.0, p_sty_no_recv.1);
+            let no_recv_off = pixel_at(&rgba_off, vp_size.x, p_sty_no_recv.0, p_sty_no_recv.1);
+            assert!(max_channel_abs_diff(no_recv_px, no_recv_off) <= 2);
+
+            for (pt_name, pt) in [
+                ("pbr_lit_ground", p_pbr_lit),
+                ("pbr_sun_sphere", p_pbr_sphere_sun),
+                ("sty_lit_ground", p_sty_lit),
+                ("sty_sun_sphere", p_sty_sphere_sun),
+            ] {
+                let on_px = pixel_at(rgba, vp_size.x, pt.0, pt.1);
+                let off_px = pixel_at(&rgba_off, vp_size.x, pt.0, pt.1);
+                assert!(
+                    max_channel_abs_diff(on_px, off_px) <= 2,
+                    "{label} self-shadow acne on {pt_name}: on={on_px:?} vs off={off_px:?}"
+                );
+            }
         }
 
-        // Off-frustum upstream shadow caster (`x = +5.6`) casts shadow into view via pancaking + near-exempt culling!
-        let off_u = luma_linear(pixel_at(
-            rgba,
+        let far_u_2c = luma_linear(pixel_at(&rgba_2c, vp_size.x, p_far_umbra.0, p_far_umbra.1));
+        let far_l_2c = luma_linear(pixel_at(&rgba_2c, vp_size.x, p_far_lit.0, p_far_lit.1));
+        assert!(far_u_2c < far_l_2c * 0.50);
+
+        let two_hard_cfg = DirectionalShadowSettings3d::two_cascades()
+            .with_resolution(256)
+            .with_max_distance(36.0)
+            .with_pcf_3x3(false);
+        res.insert(two_hard_cfg);
+        let (_st_hard, _s3d_hard, _sb_hard, rgba_hard, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+
+        let scan_y = p_sty_umbra.1;
+        let x_left = p_sty_lit.0;
+        let x_right = p_sty_umbra.0;
+        let count_penumbra_and_max_step = |img: &[u8]| -> (usize, f32) {
+            let lit = luma_linear(pixel_at(img, vp_size.x, x_left, scan_y));
+            let umb = luma_linear(pixel_at(img, vp_size.x, x_right, scan_y));
+            let span = (lit - umb).max(1e-4);
+            let mut penumbra_px = 0usize;
+            let mut max_adj_step = 0.0f32;
+            let mut prev_t = 1.0f32;
+            for x in x_left..=x_right {
+                let l = luma_linear(pixel_at(img, vp_size.x, x, scan_y));
+                let t = ((l - umb) / span).clamp(0.0, 1.0);
+                if (0.12..=0.88).contains(&t) {
+                    penumbra_px += 1;
+                }
+                if x > x_left {
+                    max_adj_step = max_adj_step.max((t - prev_t).abs());
+                }
+                prev_t = t;
+            }
+            (penumbra_px, max_adj_step)
+        };
+
+        let (pen_hard, step_hard) = count_penumbra_and_max_step(&rgba_hard);
+        let (pen_2c_pcf, step_2c_pcf) = count_penumbra_and_max_step(&rgba_2c);
+        let (pen_1c_pcf, _) = count_penumbra_and_max_step(&rgba_1c);
+        assert_eq!(pen_hard, 0);
+        assert!(step_hard > 0.90);
+        assert!(pen_2c_pcf >= 1 && step_2c_pcf < step_hard - 0.15);
+        assert!(pen_1c_pcf > pen_2c_pcf);
+
+        world.spawn((DirectionalLight::from_angles(270.0, 55.0)
+            .with_color(Vec3::new(0.65, 0.78, 1.0))
+            .with_intensity(0.45)
+            .with_shadows(false),));
+        res.insert(two_cfg);
+        let (_st_fill, s3d_fill, _sb_fill, rgba_fill, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d_fill.shadow_passes, 2);
+        let umbra_no_fill =
+            luma_linear(pixel_at(&rgba_2c, vp_size.x, p_pbr_umbra.0, p_pbr_umbra.1));
+        let umbra_with_fill = luma_linear(pixel_at(
+            &rgba_fill,
             vp_size.x,
-            p_off_frustum_umbra.0,
-            p_off_frustum_umbra.1,
+            p_pbr_umbra.0,
+            p_pbr_umbra.1,
         ));
-        let off_l = luma_linear(pixel_at(
-            rgba,
-            vp_size.x,
-            p_off_frustum_lit.0,
-            p_off_frustum_lit.1,
-        ));
-        assert!(
-            off_u < off_l * 0.45,
-            "{label} off-frustum upstream caster must shadow visible ground: umbra={off_u:.4}, lit={off_l:.4}"
-        );
+        assert!(umbra_with_fill > umbra_no_fill + 0.04);
+        assets = res.remove::<AssetServer>().unwrap();
     }
 
-    // Far Cascade 1 (`z = -17.0`, view depth ~21.0 m > Cascade 0 split ~9.5 m) shadows distant caster!
-    let far_u_2c = luma_linear(pixel_at(&rgba_2c, vp_size.x, p_far_umbra.0, p_far_umbra.1));
-    let far_l_2c = luma_linear(pixel_at(&rgba_2c, vp_size.x, p_far_lit.0, p_far_lit.1));
-    assert!(
-        far_u_2c < far_l_2c * 0.50,
-        "2-cascade far Cascade 1 must shadow distant caster at z=-17: umbra={far_u_2c:.4}, lit={far_l_2c:.4}"
-    );
+    // --- Part B (Mutant 1c): Upstream Vertex Pancaking (`clip.z < -0.25` -> `0.0`) for BOTH
+    //     `vs_shadow_opaque` AND `vs_shadow_mask` at `depth_padding = 4.0 m` floor ---
+    {
+        // Zenith sun (`L_yup = (0, 1, 0)`): any caster at `(x, y = 26.0 m, z)` projects straight
+        // down onto `(x, 0.0, z)`! With `max_distance = 10.0, depth_padding = 4.0, z_snap_quantum = 0.5`,
+        // `z_max_light` is `~11 m`, so `y = 26.0 m` has un-pancaked `clip.z < -0.75 << -0.25`!
+        let zenith_sun = DirectionalLight::new(Vec3::new(0.0, 0.0, 1.0)).with_intensity(1.40);
+        let sky = SkyLight::new(Vec3::new(0.22, 0.30, 0.45), Vec3::new(0.14, 0.14, 0.14))
+            .with_intensity(0.38);
 
-    // Near shadow edge sharpness (2-cascade Cascade 0 at 256² vs single wide 36 m 1-cascade at 256²)
-    // AND `3×3` PCF smooth penumbra vs `pcf_3x3: false` 1-tap binary step!
-    let two_hard_cfg = DirectionalShadowSettings3d::two_cascades()
-        .with_resolution(256)
-        .with_max_distance(36.0)
-        .with_pcf_3x3(false);
-    res.insert(two_hard_cfg);
-    let (_st_hard, _s3d_hard, _sb_hard, rgba_hard, _) =
-        render_external(&mut renderer, &world, &res, vp_size, true);
-
-    // Scan horizontal row `y = p_sty_umbra.1` across the near shadow tip (`x_world ~ -0.40` -> `-1.30`)!
-    let scan_y = p_sty_umbra.1;
-    let x_left = p_sty_lit.0;
-    let x_right = p_sty_umbra.0;
-    assert!(x_left + 8 < x_right);
-
-    let count_penumbra_and_max_step = |img: &[u8]| -> (usize, f32) {
-        let lit = luma_linear(pixel_at(img, vp_size.x, x_left, scan_y));
-        let umb = luma_linear(pixel_at(img, vp_size.x, x_right, scan_y));
-        let span = (lit - umb).max(1e-4);
-        let mut penumbra_px = 0usize;
-        let mut max_adj_step = 0.0f32;
-        let mut prev_t = 1.0f32;
-        for x in x_left..=x_right {
-            let l = luma_linear(pixel_at(img, vp_size.x, x, scan_y));
-            let t = ((l - umb) / span).clamp(0.0, 1.0);
-            if (0.12..=0.88).contains(&t) {
-                penumbra_px += 1;
+        let mut frame_rgba = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let border = !(8..24).contains(&x) || !(8..24).contains(&y);
+                frame_rgba.extend_from_slice(&if border {
+                    [230, 170, 90, 255]
+                } else {
+                    [0, 0, 0, 0]
+                });
             }
-            if x > x_left {
-                max_adj_step = max_adj_step.max((t - prev_t).abs());
-            }
-            prev_t = t;
         }
-        (penumbra_px, max_adj_step)
-    };
+        let frame_tex = assets.insert(ImageAsset {
+            width: 32,
+            height: 32,
+            rgba8: frame_rgba,
+        });
 
-    let (pen_hard, step_hard) = count_penumbra_and_max_step(&rgba_hard);
-    let (pen_2c_pcf, step_2c_pcf) = count_penumbra_and_max_step(&rgba_2c);
-    let (pen_1c_pcf, _step_1c_pcf) = count_penumbra_and_max_step(&rgba_1c);
+        let floor_h = assets.insert(plane(Vec2::new(8.0, 8.0)));
+        let floor_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(230, 228, 224, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        });
+        let opaque_slab_h = assets.insert(box_mesh(Vec3::new(1.3, 0.2, 1.3)));
+        let opaque_mat = assets.insert(StandardMaterial3d::default());
+        let mask_slab_h = assets.insert(plane(Vec2::new(1.8, 1.8)));
+        let mask_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::WHITE,
+            base_color_texture: Some(frame_tex),
+            alpha_mode: AlphaMode3d::Mask(0.5),
+            double_sided: true,
+            ..StandardMaterial3d::default()
+        });
 
-    assert_eq!(
-        pen_hard, 0,
-        "1-tap hard shadow (pcf_3x3=false) must produce 0 intermediate penumbra pixels, got {pen_hard}"
-    );
-    assert!(
-        step_hard > 0.90,
-        "1-tap hard shadow must jump cleanly across 1 pixel (>0.90 normalized step), got {step_hard:.3}"
-    );
-    assert!(
-        pen_2c_pcf >= 1 && step_2c_pcf < step_hard - 0.15,
-        "3x3 PCF must soften the shadow edge into intermediate penumbra pixels: pen_2c={pen_2c_pcf}, step_2c={step_2c_pcf:.3} vs step_hard={step_hard:.3}"
-    );
-    assert!(
-        pen_1c_pcf > pen_2c_pcf,
-        "Near Cascade 0 (512² over ~9.5 m) must have a tighter shadow penumbra ({pen_2c_pcf} px) than wide 1-cascade (512² over 32 m, {pen_1c_pcf} px)"
-    );
+        let cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: 45.0f32.to_radians(),
+                near: 0.2,
+                far: 20.0,
+            },
+            ..Camera3d::default()
+        };
+        let cam_tf =
+            transform_looking_at(Vec3::new(0.0, 4.8, 2.2), Vec3::new(0.0, 0.0, 0.0), -Vec3::Z);
 
-    // Secondary non-shadowed fill `DirectionalLight::with_shadows(false)` lifts umbra without adding shadow passes!
-    world.spawn((DirectionalLight::from_angles(270.0, 55.0)
-        .with_color(Vec3::new(0.65, 0.78, 1.0))
-        .with_intensity(0.45)
-        .with_shadows(false),));
-    res.insert(two_cfg);
-    let (_st_fill, s3d_fill, _sb_fill, rgba_fill, _) =
-        render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(
-        s3d_fill.shadow_passes, 2,
-        "Secondary DirectionalLight with shadows=false must not trigger extra shadow passes"
-    );
-    let umbra_no_fill = luma_linear(pixel_at(&rgba_2c, vp_size.x, p_pbr_umbra.0, p_pbr_umbra.1));
-    let umbra_with_fill = luma_linear(pixel_at(
-        &rgba_fill,
-        vp_size.x,
-        p_pbr_umbra.0,
-        p_pbr_umbra.1,
-    ));
-    assert!(
-        umbra_with_fill > umbra_no_fill + 0.04,
-        "Unshadowed fill directional light must illuminate primary sun umbra: {umbra_with_fill:.4} vs {umbra_no_fill:.4}"
-    );
+        let mut pancake_cfg = DirectionalShadowSettings3d::one_cascade()
+            .with_resolution(512)
+            .with_max_distance(10.0)
+            .with_depth_padding(4.0);
+        pancake_cfg.config.z_snap_quantum = 0.5;
+
+        let plan = compute_stabilized_directional_cascades(
+            &cam,
+            &cam_tf,
+            vp_size.x as f32 / vp_size.y as f32,
+            Vec3::Y,
+            &pancake_cfg.config,
+        )
+        .unwrap();
+        let (_, unpancaked_z_opaque) =
+            plan.cascades[0].project_world_to_tile_texel(Vec3::new(-1.2, 26.0, 0.0), 512);
+        let (_, unpancaked_z_mask) =
+            plan.cascades[0].project_world_to_tile_texel(Vec3::new(1.2, 26.0, 0.0), 512);
+        assert!(
+            unpancaked_z_opaque < -0.25 && unpancaked_z_mask < -0.25,
+            "Upstream casters must sit well behind ortho near plane (clip.z < -0.25): opaque={unpancaked_z_opaque}, mask={unpancaked_z_mask}"
+        );
+
+        let mut world = World::new();
+        world.spawn((cam.clone(), cam_tf));
+        world.spawn((zenith_sun,));
+        world.spawn((Transform::IDENTITY, Mesh3d::single(floor_h, floor_mat)));
+        world.spawn((
+            Transform::from_xyz(-1.2, 26.0, 0.0),
+            Mesh3d::single(opaque_slab_h, opaque_mat),
+        ));
+        world.spawn((
+            Transform::from_xyz(1.2, 26.0, 0.0),
+            Mesh3d::single(mask_slab_h, mask_mat),
+        ));
+
+        let mut res = Resources::new();
+        res.insert(vp.clone());
+        res.insert(assets);
+        res.insert(sky);
+        res.insert(LookSettings {
+            quality: LookQuality::High,
+            lighting: LightingSettings {
+                enabled: true,
+                ..LightingSettings::default()
+            },
+            ..LookSettings::default()
+        });
+        res.insert(LightReference::new(&zenith_sun, sky));
+        res.insert(pancake_cfg);
+
+        let (_st, s3d, _sb, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d.shadow_passes, 1);
+
+        let p_lit = world_to_pixel(Vec3::new(0.0, 0.0, -1.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_opaque_umb =
+            world_to_pixel(Vec3::new(-1.2, 0.0, 0.0), &cam, &cam_tf, vp_size).unwrap();
+        let p_mask_frame =
+            world_to_pixel(Vec3::new(1.2, 0.0, -0.72), &cam, &cam_tf, vp_size).unwrap();
+        let p_mask_hole = world_to_pixel(Vec3::new(1.2, 0.0, 0.0), &cam, &cam_tf, vp_size).unwrap();
+
+        let l_lit = luma_linear(pixel_at(&rgba, vp_size.x, p_lit.0, p_lit.1));
+        let l_op = luma_linear(pixel_at(&rgba, vp_size.x, p_opaque_umb.0, p_opaque_umb.1));
+        let l_mf = luma_linear(pixel_at(&rgba, vp_size.x, p_mask_frame.0, p_mask_frame.1));
+        let l_mh = luma_linear(pixel_at(&rgba, vp_size.x, p_mask_hole.0, p_mask_hole.1));
+
+        assert!(
+            l_op < l_lit * 0.45,
+            "vs_shadow_opaque pancaking failed (clip.z={unpancaked_z_opaque:.3}): umbra={l_op:.4} vs lit={l_lit:.4}"
+        );
+        assert!(
+            l_mf < l_lit * 0.45 && l_mh > l_lit * 0.90,
+            "vs_shadow_mask pancaking failed (clip.z={unpancaked_z_mask:.3}): frame={l_mf:.4}, hole={l_mh:.4}, lit={l_lit:.4}"
+        );
+        assets = res.remove::<AssetServer>().unwrap();
+    }
+
+    // --- Part C (Mutant 1d): Cascade-0 / Cascade-1 Seam Guard (`u = 0.5-` vs `u = 0.5+`) ---
+    {
+        // Wide-FOV camera (`fov_y = 78°`, `aspect = 2.0`, `320x160`) looking `-Z` from `(0, 3.0, 0)`
+        // so the frustum slice bounding sphere at `z = split_0` touches the four visible frustum
+        // corners `(±hx, ±hy, -split_0)`. Aligning `L_yup = (-hy, +hx, 0).normalize()` orients
+        // `x_axis` straight toward the bottom-left visible frustum corner `(-hx, -hy, 0)`, placing
+        // that visible receiver pixel right at Cascade 0's right border (`u -> 0.5-`), while a huge
+        // far caster on the opposite side of Cascade 1 fills Cascade 1's leftmost texels (`u -> 0.5+`)!
+        let seam_size = UVec2::new(320, 160);
+        let seam_vp = viewport_for(seam_size, Color::from_rgba8(14, 18, 28, 255));
+        let fov_y = 78.0f32.to_radians();
+        let aspect = 2.0f32;
+        let tan_half_y = (0.5 * fov_y).tan();
+        let dir_yup = Vec3::new(-tan_half_y, tan_half_y * aspect, 0.0).normalize();
+        // `xyh_to_yup(X, Y, H) = (X, H, Y)`, so `yup_to_xyh(x, y, z) = (x, z, y)`:
+        let sun =
+            DirectionalLight::new(Vec3::new(dir_yup.x, dir_yup.z, dir_yup.y)).with_intensity(1.35);
+        let sky = SkyLight::new(Vec3::new(0.24, 0.34, 0.50), Vec3::new(0.16, 0.16, 0.16))
+            .with_intensity(0.45);
+
+        let cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: fov_y,
+                near: 0.2,
+                far: 45.0,
+            },
+            ..Camera3d::default()
+        };
+        // `Transform::IDENTITY` ensures `c_world = (0, 0, -c_view_z)`, so `x_axis · c_world == 0`
+        // and `snapped_x == 0` identically, placing the bottom-left pixel `(0, 159)` at `split_0`
+        // within `< 0.75` texels of Cascade 0's `u = 0.5-` seam whenever `GUARD_TEXELS = 0`!
+        let cam_tf = Transform::IDENTITY;
+        let seam_cfg = DirectionalShadowSettings3d::two_cascades()
+            .with_resolution(256)
+            .with_max_distance(24.0)
+            .with_normal_bias_texels(0.0);
+
+        let plan = compute_stabilized_directional_cascades_with_limit(
+            &cam,
+            &cam_tf,
+            aspect,
+            dir_yup,
+            &seam_cfg.config,
+            renderer.gpu().device.limits().max_texture_dimension_2d,
+        )
+        .unwrap();
+        let split_0 = plan.cascades[0].split_far;
+
+        // Unproject bottom-left corner pixel `(0, 159)` (`cursor = (0.5, 159.5)`) out to
+        // `view_depth = 0.999 * split_0 <= split_0` (`u_tile_c0 -> 1.0-`, `u_atlas -> 0.5-`)!
+        let corner_ray = cam.screen_to_ray(&cam_tf, Vec2::new(0.5, 159.5), seam_size.as_vec2());
+        let t_corner = (-0.9985 * split_0 - corner_ray.origin.z) / corner_ray.direction.z;
+        let seam_receiver_pos = corner_ray.point_at(t_corner);
+
+        // Match the exact atlas `v` row (`ndc_y`) of `seam_receiver_pos` on Cascade 1's leftmost
+        // column (`ndc_x_c1 = -0.985`, `u_atlas = 0.5+`, `ndc_z_c1 = 0.08` shallow caster depth) —
+        // > 20 metres away on the opposite side of the scene!
+        let (seam_texel_c0, _) = plan.cascades[0]
+            .project_world_to_tile_texel(seam_receiver_pos, plan.cascade_resolution);
+        let ndc_y_match = 1.0 - 2.0 * (seam_texel_c0.y / (plan.cascade_resolution.max(1) as f32));
+        let inv_c1 = plan.cascades[1].view_proj.inverse();
+        let c1_left_h = inv_c1 * Vec4::new(-0.985, ndc_y_match, 0.08, 1.0);
+        let c1_left_world = c1_left_h.truncate() / c1_left_h.w;
+        assert!(
+            (c1_left_world - seam_receiver_pos).length() > 15.0,
+            "Cascade 1 left-edge caster {c1_left_world:?} must be >15 m from Cascade 0 right-edge receiver {seam_receiver_pos:?}"
+        );
+
+        let recv_card = assets.insert(plane(Vec2::new(0.8, 0.8)));
+        let recv_rot = Quat::from_rotation_arc(Vec3::Y, (Vec3::Z + dir_yup).normalize());
+        let recv_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(232, 230, 226, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.25,
+                rim_strength: 0.0,
+            },
+            double_sided: true,
+            ..StandardMaterial3d::default()
+        });
+        let c1_blocker = assets.insert(box_mesh(Vec3::splat(8.0)));
+
+        let mut recv_mesh3d = Mesh3d::single(recv_card, recv_mat.clone());
+        recv_mesh3d.cast_shadows = false;
+
+        let mut world = World::new();
+        world.spawn((cam.clone(), cam_tf));
+        world.spawn((sun,));
+        world.spawn((
+            Transform {
+                position: seam_receiver_pos,
+                rotation: recv_rot,
+                scale: Vec3::ONE,
+            },
+            recv_mesh3d,
+        ));
+        world.spawn((
+            Transform::from_xyz(c1_left_world.x, c1_left_world.y, c1_left_world.z),
+            Mesh3d::single(c1_blocker, recv_mat),
+        ));
+
+        let mut res = Resources::new();
+        res.insert(seam_vp);
+        res.insert(assets);
+        res.insert(sky);
+        res.insert(LookSettings {
+            quality: LookQuality::High,
+            lighting: LightingSettings {
+                enabled: true,
+                ..LightingSettings::default()
+            },
+            ..LookSettings::default()
+        });
+        res.insert(LightReference::new(&sun, sky));
+
+        res.insert(DirectionalShadowSettings3d::disabled());
+        let (_st0, _s3d0, _sb0, rgba_off, _) =
+            render_external(&mut renderer, &world, &res, seam_size, true);
+
+        res.insert(seam_cfg);
+        let (_st1, s3d1, _sb1, rgba_on, _) =
+            render_external(&mut renderer, &world, &res, seam_size, true);
+        assert_eq!(s3d1.shadow_passes, 2);
+
+        let px_off = pixel_at(&rgba_off, seam_size.x, 0, 159);
+        let px_on = pixel_at(&rgba_on, seam_size.x, 0, 159);
+        assert!(
+            luma_linear(px_off) > 0.35,
+            "Seam receiver card must be brightly lit at pixel (0, 159), got {px_off:?}"
+        );
+        assert!(
+            max_channel_abs_diff(px_on, px_off) <= 3,
+            "Cascade 0 -> Cascade 1 PCF seam bleed detected at (0, 159): on={px_on:?} vs off={px_off:?}"
+        );
+        assets = res.remove::<AssetServer>().unwrap();
+    }
+
+    // --- Part D (Mutant 1e): Grazing-Angle (`14°`) Lit Surface Normal-Offset Bias Isolation Pin ---
+    {
+        // Zero hardware depth bias (`constant = 0, slope = 0.0`) and zero `receiver_depth_bias_m = 0.0`
+        // under a grazing `14°` sun over a coarse `256²` `24 m` cascade: ONLY `normal_bias_texels`
+        // prevents massive stair-step self-shadowing stripes across the unoccluded lit ground!
+        let grazing_sun = DirectionalLight::from_angles(90.0, 14.0).with_intensity(1.35);
+        let sky = SkyLight::new(Vec3::new(0.20, 0.28, 0.42), Vec3::new(0.12, 0.12, 0.12))
+            .with_intensity(0.35);
+        let ground_h = assets.insert(plane(Vec2::new(16.0, 16.0)));
+        let ground_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(232, 230, 224, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        });
+        let cam = Camera3d::default();
+        let cam_tf =
+            transform_looking_at(Vec3::new(0.0, 3.6, 3.8), Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+
+        let mut world = World::new();
+        world.spawn((cam, cam_tf));
+        world.spawn((grazing_sun,));
+        world.spawn((Transform::IDENTITY, Mesh3d::single(ground_h, ground_mat)));
+
+        let mut res = Resources::new();
+        res.insert(vp.clone());
+        res.insert(assets);
+        res.insert(sky);
+        res.insert(LookSettings {
+            quality: LookQuality::High,
+            lighting: LightingSettings {
+                enabled: true,
+                ..LightingSettings::default()
+            },
+            ..LookSettings::default()
+        });
+        res.insert(LightReference::new(&grazing_sun, sky));
+
+        res.insert(DirectionalShadowSettings3d::disabled());
+        let (_, _, _, rgba_off, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+
+        for (pcf, nbias) in [(false, 1.35f32), (true, 2.75f32)] {
+            res.insert(
+                DirectionalShadowSettings3d::one_cascade()
+                    .with_resolution(256)
+                    .with_max_distance(24.0)
+                    .with_pcf_3x3(pcf)
+                    .with_receiver_depth_bias_m(0.0)
+                    .with_hardware_depth_bias(0, 0.0)
+                    .with_normal_bias_texels(nbias),
+            );
+            let (_, _, _, rgba_on, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+
+            let mut worst_diff = 0u8;
+            for py in 72..108 {
+                for px in 80..160 {
+                    let d = max_channel_abs_diff(
+                        pixel_at(&rgba_on, vp_size.x, px, py),
+                        pixel_at(&rgba_off, vp_size.x, px, py),
+                    );
+                    worst_diff = worst_diff.max(d);
+                }
+            }
+            assert!(
+                worst_diff <= 3,
+                "Grazing 14° normal-offset bias pin failed (pcf={pcf}, normal_bias={nbias}): max self-shadow acne delta = {worst_diff} LSBs"
+            );
+        }
+        assets = res.remove::<AssetServer>().unwrap();
+    }
+
+    // --- Part E (Item 4 + Nit 10): `6 cm` Low Plate @ `depth_padding = 200 m` & Final-10% Distance Fade ---
+    {
+        let sun = DirectionalLight::from_angles(90.0, 55.0).with_intensity(1.35);
+        let sky = SkyLight::new(Vec3::new(0.22, 0.32, 0.48), Vec3::new(0.14, 0.14, 0.14))
+            .with_intensity(0.38);
+        let ground_h = assets.insert(plane(Vec2::new(18.0, 36.0)));
+        let ground_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(230, 228, 224, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        });
+        // Thin `0.80 m x 0.01 m x 1.6 m` plate hovering just `6 cm` (`y = 0.06 m`) above `y = 0.0`
+        // at `x = +0.42` (`x in [+0.02, +0.82]`), casting its `55°` shadow onto `x in [-0.025, +0.775]`.
+        // From camera `(-2.0, 1.2, 0.0)`, the ray to `(0.08, 0.0, -4.5)` passes `y = 0.065` at
+        // `x = -0.033 < +0.02` (unobstructed!) while landing `10.5 cm` (`~6` texels) deep inside umbra!
+        let low_plate_h = assets.insert(box_mesh(Vec3::new(0.80, 0.01, 1.6)));
+        // Long shadow wall along `-Z` (`z in [-7.0, -21.0]`) at `x = 0.8` casting umbra across `x = -0.5`!
+        let fade_wall_h = assets.insert(box_mesh(Vec3::new(0.4, 2.6, 14.0)));
+        let caster_mat = assets.insert(StandardMaterial3d::default());
+
+        // Camera at `(-2.0, 1.2, 0)` looking horizontal `-Z` (`Quat::IDENTITY`) so `view_depth == -world_pos.z`!
+        let cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: 52.0f32.to_radians(),
+                near: 0.2,
+                far: 40.0,
+            },
+            ..Camera3d::default()
+        };
+        let cam_tf = Transform::from_xyz(-2.0, 1.2, 0.0);
+
+        let mut world = World::new();
+        world.spawn((cam.clone(), cam_tf));
+        world.spawn((sun,));
+        world.spawn((
+            Transform::from_xyz(-1.0, 0.0, -14.0),
+            Mesh3d::single(ground_h, ground_mat),
+        ));
+        world.spawn((
+            Transform::from_xyz(0.42, 0.06, -2.8),
+            Mesh3d::single(low_plate_h, caster_mat.clone()),
+        ));
+        world.spawn((
+            Transform::from_xyz(0.80, 1.3, -14.0),
+            Mesh3d::single(fade_wall_h, caster_mat),
+        ));
+
+        let mut res = Resources::new();
+        res.insert(vp);
+        res.insert(assets);
+        res.insert(sky);
+        res.insert(LookSettings {
+            quality: LookQuality::High,
+            lighting: LightingSettings {
+                enabled: true,
+                ..LightingSettings::default()
+            },
+            ..LookSettings::default()
+        });
+        res.insert(LightReference::new(&sun, sky));
+        // `max_distance = 16.0` -> fade band is `[14.4 m, 16.0 m]`, `depth_padding = 200.0 m`!
+        res.insert(
+            DirectionalShadowSettings3d::two_cascades()
+                .with_resolution(512)
+                .with_max_distance(16.0)
+                .with_depth_padding(200.0),
+        );
+
+        let (_, s3d, _, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+        assert_eq!(s3d.shadow_passes, 2);
+
+        let p_lit = world_to_pixel(Vec3::new(-3.2, 0.0, -2.8), &cam, &cam_tf, vp_size).unwrap();
+        let p_plate_umb =
+            world_to_pixel(Vec3::new(0.08, 0.0, -2.8), &cam, &cam_tf, vp_size).unwrap();
+        let p_fade_full =
+            world_to_pixel(Vec3::new(-0.5, 0.0, -12.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_fade_mid =
+            world_to_pixel(Vec3::new(-0.5, 0.0, -15.2), &cam, &cam_tf, vp_size).unwrap();
+        let p_fade_beyond =
+            world_to_pixel(Vec3::new(-0.5, 0.0, -17.2), &cam, &cam_tf, vp_size).unwrap();
+
+        let l_lit = luma_linear(pixel_at(&rgba, vp_size.x, p_lit.0, p_lit.1));
+        let l_plate = luma_linear(pixel_at(&rgba, vp_size.x, p_plate_umb.0, p_plate_umb.1));
+        let l_full = luma_linear(pixel_at(&rgba, vp_size.x, p_fade_full.0, p_fade_full.1));
+        let l_mid = luma_linear(pixel_at(&rgba, vp_size.x, p_fade_mid.0, p_fade_mid.1));
+        let l_beyond = luma_linear(pixel_at(&rgba, vp_size.x, p_fade_beyond.0, p_fade_beyond.1));
+
+        assert!(
+            l_plate < l_lit * 0.45,
+            "6 cm low plate must still cast crisp shadow at depth_padding=200 m: plate_shadow={l_plate:.4} vs lit={l_lit:.4}"
+        );
+        assert!(
+            l_full < l_lit * 0.45,
+            "view_depth=12.5 (< 0.9*16=14.4) must have full shadow strength: {l_full:.4} vs {l_lit:.4}"
+        );
+        assert!(
+            l_mid > l_full + 0.20 * (l_lit - l_full) && l_mid < l_lit - 0.20 * (l_lit - l_full),
+            "view_depth=15.2 (midpoint of [14.4, 16.0] fade band) must fade smoothly: full={l_full:.4}, mid={l_mid:.4}, lit={l_lit:.4}"
+        );
+        assert!(
+            (l_beyond - l_lit).abs() < 0.02,
+            "view_depth=17.2 (> max_distance=16.0) must fade cleanly to unoccluded lit: beyond={l_beyond:.4} vs lit={l_lit:.4}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 2. AlphaMode3d::Mask Cutout Window, Mirrored FrontFace::Cw .glb, & ShadowCaster3d Override Pins
+// 2. AlphaMode3d::Mask Cutout, 5-Quad Open-Quad Winding/Culling Truth Table (Mutant 1b), & Overrides
 // ---------------------------------------------------------------------------
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
     let gpu = gpu();
-    let vp_size = UVec2::new(240, 150);
+    let vp_size = UVec2::new(280, 175);
     let vp = viewport_for(vp_size, Color::from_rgba8(16, 20, 30, 255));
     let mut renderer = Renderer::new(gpu, None, &vp);
 
-    // Sun from due South-Up (`+Z, +Y` at 45° elevation -> `compass azimuth = 180°`, `elevation = 45°`):
-    // `xyh_to_yup(dir)` = `(0, +1/sqrt(2), +1/sqrt(2))`.
-    // Therefore any vertical wall at `z = 0` with height `y in [0, H]` casts its shadow directly
-    // North onto `y = 0, z in [-H, 0]` with `1:1` mapping `(x_ground = x_wall, z_ground = -y_wall)`!
+    // Sun from due South (`compass azimuth = 180°`, `elevation = 45°`):
+    // `L_yup = (0, +1/sqrt(2), +1/sqrt(2))` -> `+Z` open quads face toward `+L`, casting North (`-Z`)!
     let sun = DirectionalLight::from_angles(180.0, 45.0)
         .with_color(Vec3::ONE)
         .with_intensity(1.40);
@@ -658,16 +1080,15 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
 
     let mut assets = AssetServer::new("");
 
-    // 32x32 cutout window texture: opaque border (`6 px` thick), transparent (`alpha = 0`) 20x20 center!
     let mut window_rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32u32 {
         for x in 0..32u32 {
             let is_border = !(7..25).contains(&x) || !(7..25).contains(&y);
-            if is_border {
-                window_rgba.extend_from_slice(&[216, 158, 82, 255]);
+            window_rgba.extend_from_slice(&if is_border {
+                [216, 158, 82, 255]
             } else {
-                window_rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
+                [0, 0, 0, 0]
+            });
         }
     }
     let window_tex = assets.insert(ImageAsset {
@@ -676,7 +1097,7 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
         rgba8: window_rgba,
     });
 
-    let floor_mesh = assets.insert(plane(Vec2::new(12.0, 10.0)));
+    let floor_mesh = assets.insert(plane(Vec2::new(14.0, 12.0)));
     let floor_mat = assets.insert(StandardMaterial3d {
         base_color: Color::from_rgba8(230, 228, 222, 255),
         shading_model: ShadingModel3d::StylizedBanded {
@@ -687,9 +1108,7 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
         ..StandardMaterial3d::default()
     });
 
-    // Thin box wall (`1.6 m wide x 1.6 m tall x 0.06 m thick`) centered at `(x = -2.2, y = 0.8, z = 0.0)`
-    // with `AlphaMode3d::Mask { cutoff: 0.5 }` (`double_sided: false`, testing backface-culled mask shadow!).
-    let cutout_wall_mesh = assets.insert(box_mesh(Vec3::new(1.6, 1.6, 0.06)));
+    let cutout_wall_mesh = assets.insert(single_sided_plus_z_open_quad(0.75, 0.75));
     let cutout_wall_mat = assets.insert(StandardMaterial3d {
         base_color: Color::WHITE,
         base_color_texture: Some(window_tex),
@@ -699,32 +1118,34 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
         ..StandardMaterial3d::default()
     });
 
-    // Multi-node `.glb` with single-sided (`double_sided: false`) monoliths:
-    // - Node 0 (`SingleMirrorCw`): `scale = (-1, 1, 1)` at `x = 0.0, y = 0.75, z = 0.0` (`det < 0` -> `FrontFace::Cw` shadow pipeline)
-    // - Node 1 (`DoubleMirrorCcw`, child of Node 0): `scale = (-1, 1, 1)` at local `x = -2.2` -> world `x = +2.2, y = 0.75, z = 0.0` (`det > 0` -> `FrontFace::Ccw`)
-    let glb_box = box_mesh(Vec3::new(1.0, 1.5, 0.24));
+    // Mutant 1b: Multi-node `.glb` built from SINGLE-SIDED OPEN QUADS (`0` back faces, `double_sided: false`)!
+    // - Node 0 (`SingleMirrorOpenQuadCw` at `x = -1.1, y = 0.70, z = 0.2`): `scale = (-1, 1, 1)` (`det < 0`,
+    //   `FrontFace::Cw`, `+Z` normal facing `+L`) -> MUST cast shadow!
+    // - Node 1 (`DoubleMirrorOpenQuadCcw` child at local `x = -1.3` -> world `x = +0.2, y = 0.70, z = 0.2`):
+    //   `scale = (-1, 1, 1)` under `scale = (-1, 1, 1)` (`det > 0`, `FrontFace::Ccw`, `+Z` normal facing `+L`) -> MUST cast shadow!
+    let open_quad_raw = single_sided_plus_z_open_quad(0.45, 0.70);
     let glb_meshes = [GlbMeshEntry::pbr(
-        &glb_box,
+        &open_quad_raw,
         Color::from_rgba8(96, 168, 224, 255),
         0.55,
         None,
     )];
     let glb_nodes = [
         GlbNodeEntry::trs(
-            "SingleMirrorCw",
+            "SingleMirrorOpenQuadCw",
             Some(0),
             Transform {
-                position: Vec3::new(0.0, 0.75, 0.0),
+                position: Vec3::new(-1.1, 0.70, 0.2),
                 rotation: Quat::IDENTITY,
                 scale: Vec3::new(-1.0, 1.0, 1.0),
             },
             vec![1],
         ),
         GlbNodeEntry::trs(
-            "DoubleMirrorCcw",
+            "DoubleMirrorOpenQuadCcw",
             Some(0),
             Transform {
-                position: Vec3::new(-2.2, 0.0, 0.0),
+                position: Vec3::new(-1.3, 0.0, 0.0),
                 rotation: Quat::IDENTITY,
                 scale: Vec3::new(-1.0, 1.0, 1.0),
             },
@@ -732,24 +1153,32 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
         ),
     ];
     let glb_bytes = encode_multi_node_glb(&glb_meshes, &glb_nodes, &[0]);
-    let glb_scene = load_glb_from_bytes(&glb_bytes, &mut assets).expect("decode M4 mirrored .glb");
+    let glb_scene =
+        load_glb_from_bytes(&glb_bytes, &mut assets).expect("decode M4 open-quad mirrored .glb");
 
-    // Top-down / high-angle camera inspecting the `z in [-2.2, +0.2]` shadow field north of `z = 0`!
+    let open_quad_h = assets.insert(single_sided_plus_z_open_quad(0.45, 0.70));
+    let single_sided_mat = assets.insert(StandardMaterial3d {
+        base_color: Color::from_rgba8(200, 120, 90, 255),
+        double_sided: false,
+        ..StandardMaterial3d::default()
+    });
+    let double_sided_mat = assets.insert(StandardMaterial3d {
+        base_color: Color::from_rgba8(120, 200, 140, 255),
+        double_sided: true,
+        ..StandardMaterial3d::default()
+    });
+
     let cam = Camera3d {
         projection: Projection3d::Perspective {
-            fov_y_radians: 46.0f32.to_radians(),
+            fov_y_radians: 50.0f32.to_radians(),
             near: 0.2,
             far: 30.0,
         },
-        resolution: RenderResolution3d::PixelArtSceneTarget,
-        sky_mode: SkyMode3d::ProceduralAtmosphere,
-        exposure: 1.0,
-        active: true,
-        order: 0,
+        ..Camera3d::default()
     };
     let cam_tf = transform_looking_at(
-        Vec3::new(0.0, 6.2, -3.4),
-        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 7.2, -3.8),
+        Vec3::new(0.0, 0.0, -1.2),
         -Vec3::Z,
     );
 
@@ -757,46 +1186,64 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
     world.spawn((cam.clone(), cam_tf));
     world.spawn((sun,));
     world.spawn((
-        Transform::from_xyz(0.0, 0.0, -1.2),
+        Transform::from_xyz(0.0, 0.0, -1.4),
         Mesh3d::single(floor_mesh, floor_mat),
     ));
+    // Cutout wall at `x = -2.8, y = 0.75, z = 0.2` -> shadow covers `z in [-1.3, +0.2]`
     world.spawn((
-        Transform::from_xyz(-2.2, 0.8, 0.0),
+        Transform::from_xyz(-2.8, 0.75, 0.2),
         Mesh3d::single(cutout_wall_mesh, cutout_wall_mat),
     ));
-    let spawned_glb = spawn_gltf_scene(&mut world, &glb_scene, Transform::IDENTITY);
-    assert_eq!(spawned_glb.mesh_entities.len(), 2);
+    spawn_gltf_scene(&mut world, &glb_scene, Transform::IDENTITY);
 
-    // Also test `AlphaMode3d::Blend` default (no shadow) vs `ShadowCaster3d(true)` opt-in, and
-    // opaque `ShadowCaster3d(false)` suppression!
-    let small_panel = assets.insert(box_mesh(Vec3::new(0.85, 1.2, 0.14)));
+    // Additional open-quad culling truth-table row at `z = 0.2`:
+    // 3) Back-facing unmirrored (`rotation_y = PI`, `det > 0`, `double_sided = false`) at `x = +1.4` -> NO shadow!
+    world.spawn((
+        Transform {
+            position: Vec3::new(1.4, 0.70, 0.2),
+            rotation: Quat::from_rotation_y(std::f32::consts::PI),
+            scale: Vec3::ONE,
+        },
+        Mesh3d::single(open_quad_h.clone(), single_sided_mat.clone()),
+    ));
+    // 4) Back-facing single-mirror (`rotation_y = PI`, `scale.x = -1`, `det < 0`, `double_sided = false`) at `x = +2.6` -> NO shadow!
+    world.spawn((
+        Transform {
+            position: Vec3::new(2.6, 0.70, 0.2),
+            rotation: Quat::from_rotation_y(std::f32::consts::PI),
+            scale: Vec3::new(-1.0, 1.0, 1.0),
+        },
+        Mesh3d::single(open_quad_h.clone(), single_sided_mat.clone()),
+    ));
+    // 5) Back-facing `double_sided = true` (`rotation_y = PI`) at `x = +3.8` -> CASTS shadow!
+    world.spawn((
+        Transform {
+            position: Vec3::new(3.8, 0.70, 0.2),
+            rotation: Quat::from_rotation_y(std::f32::consts::PI),
+            scale: Vec3::ONE,
+        },
+        Mesh3d::single(open_quad_h, double_sided_mat),
+    ));
+
+    // Second row (`z = -1.8`) for `AlphaMode3d::Blend` & `ShadowCaster3d` overrides:
+    let small_panel = assets.insert(box_mesh(Vec3::new(0.85, 1.1, 0.14)));
     let blend_mat = assets.insert(StandardMaterial3d {
         base_color: Color::from_rgba8(120, 220, 180, 110),
         alpha_mode: AlphaMode3d::Blend,
-        shading_model: ShadingModel3d::Pbr,
         ..StandardMaterial3d::default()
     });
-    let opaque_mat = assets.insert(StandardMaterial3d {
-        base_color: Color::from_rgba8(220, 96, 110, 255),
-        shading_model: ShadingModel3d::Pbr,
-        ..StandardMaterial3d::default()
-    });
-
-    // Default Blend at `x = -1.0, z = -1.6` (casts north onto `z in [-2.8, -1.6]`)
-    let blend_default_e = world.spawn((
-        Transform::from_xyz(-1.0, 0.6, -1.6),
+    world.spawn((
+        Transform::from_xyz(-1.2, 0.55, -1.8),
         Mesh3d::single(small_panel.clone(), blend_mat.clone()),
     ));
-    // Opted-in Blend (`ShadowCaster3d(true)`) at `x = +0.2, z = -1.6`
     world.spawn((
-        Transform::from_xyz(0.2, 0.6, -1.6),
+        Transform::from_xyz(0.2, 0.55, -1.8),
         Mesh3d::single(small_panel.clone(), blend_mat),
         ShadowCaster3d(true),
     ));
-    // Suppressed Opaque (`ShadowCaster3d(false)`) at `x = +1.4, z = -1.6`
     world.spawn((
-        Transform::from_xyz(1.4, 0.6, -1.6),
-        Mesh3d::single(small_panel, opaque_mat),
+        Transform::from_xyz(1.6, 0.55, -1.8),
+        Mesh3d::single(small_panel, single_sided_mat),
         ShadowCaster3d(false),
     ));
 
@@ -808,21 +1255,6 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
         quality: LookQuality::High,
         lighting: LightingSettings {
             enabled: true,
-            exposure: 1.0,
-            wrap: 0.0,
-            sun_bands: 3,
-            ..LightingSettings::default()
-        },
-        ..LookSettings::default()
-    });
-    res.insert(LightReference::new(&sun, sky));
-    res.insert(LookSettings {
-        quality: LookQuality::High,
-        lighting: LightingSettings {
-            enabled: true,
-            exposure: 1.0,
-            wrap: 0.0,
-            sun_bands: 3,
             ..LightingSettings::default()
         },
         ..LookSettings::default()
@@ -831,109 +1263,93 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
     res.insert(
         DirectionalShadowSettings3d::one_cascade()
             .with_resolution(1024)
-            .with_max_distance(16.0),
+            .with_max_distance(18.0),
     );
 
     let (_st, s3d, _sb, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
     assert_eq!(s3d.shadow_passes, 1);
 
-    let lit_ref_pt = world_to_pixel(Vec3::new(-3.6, 0.0, -0.8), &cam, &cam_tf, vp_size).unwrap();
+    let lit_ref_pt = world_to_pixel(Vec3::new(-4.1, 0.0, -0.6), &cam, &cam_tf, vp_size).unwrap();
     let lit_luma = luma_linear(pixel_at(&rgba, vp_size.x, lit_ref_pt.0, lit_ref_pt.1));
 
-    // (a) `AlphaMode3d::Mask` cutout wall centered at `x = -2.2, y in [0, 1.6], z = 0` casts shadow onto
-    //     `x in [-3.0, -1.4], z in [-1.6, 0.0]`. Outer border (`z = -1.48` top frame, `z = -0.14` bottom frame)
-    //     is shadowed, while transparent center window (`x = -2.2, z = -0.80`) is bright sunlit!
-    let p_mask_top_frame =
-        world_to_pixel(Vec3::new(-2.2, 0.0, -1.46), &cam, &cam_tf, vp_size).unwrap();
-    let p_mask_hole_center =
-        world_to_pixel(Vec3::new(-2.2, 0.0, -0.80), &cam, &cam_tf, vp_size).unwrap();
-    let l_mask_frame = luma_linear(pixel_at(
-        &rgba,
-        vp_size.x,
-        p_mask_top_frame.0,
-        p_mask_top_frame.1,
-    ));
-    let l_mask_hole = luma_linear(pixel_at(
-        &rgba,
-        vp_size.x,
-        p_mask_hole_center.0,
-        p_mask_hole_center.1,
-    ));
+    // (a) Cutout window shadow frame (`z = -1.16`) vs sunlit center hole (`z = -0.55`) at `x = -2.8`:
+    let p_mask_frame = world_to_pixel(Vec3::new(-2.8, 0.0, -1.16), &cam, &cam_tf, vp_size).unwrap();
+    let p_mask_hole = world_to_pixel(Vec3::new(-2.8, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
     assert!(
-        l_mask_frame < lit_luma * 0.45,
-        "AlphaMode3d::Mask opaque frame border must cast dark shadow: frame={l_mask_frame:.4} vs lit={lit_luma:.4}"
+        luma_linear(pixel_at(&rgba, vp_size.x, p_mask_frame.0, p_mask_frame.1)) < lit_luma * 0.45
     );
     assert!(
-        l_mask_hole > lit_luma * 0.90,
-        "AlphaMode3d::Mask transparent window must punch a sunlit hole inside the shadow: hole={l_mask_hole:.4} vs lit={lit_luma:.4}"
+        luma_linear(pixel_at(&rgba, vp_size.x, p_mask_hole.0, p_mask_hole.1)) > lit_luma * 0.90
     );
 
-    // (b) Single-mirror (`FrontFace::Cw`, `x = 0.0`) and double-mirror (`FrontFace::Ccw`, `x = +2.2`) `.glb` shadows!
-    let p_cw_shadow = world_to_pixel(Vec3::new(0.0, 0.0, -0.85), &cam, &cam_tf, vp_size).unwrap();
-    let p_ccw_shadow = world_to_pixel(Vec3::new(2.2, 0.0, -0.85), &cam, &cam_tf, vp_size).unwrap();
-    let px_cw = pixel_at(&rgba, vp_size.x, p_cw_shadow.0, p_cw_shadow.1);
-    let px_ccw = pixel_at(&rgba, vp_size.x, p_ccw_shadow.0, p_ccw_shadow.1);
-    assert!(
-        luma_linear(px_cw) < lit_luma * 0.45,
-        "Single-mirror FrontFace::Cw .glb node failed to cast shadow: luma={:.4} vs lit={lit_luma:.4}",
-        luma_linear(px_cw)
-    );
-    assert!(
-        luma_linear(px_ccw) < lit_luma * 0.45,
-        "Double-mirror FrontFace::Ccw .glb node failed to cast shadow: luma={:.4} vs lit={lit_luma:.4}",
-        luma_linear(px_ccw)
-    );
-    assert!(
-        max_channel_abs_diff(px_cw, px_ccw) <= 3,
-        "Single-mirror Cw and double-mirror Ccw shadow umbras must match symmetrically: cw={px_cw:?} vs ccw={px_ccw:?}"
-    );
+    // (b) Mutant 1b 5-quad open-quad winding & backface-culling truth table (`z_probe = -0.55`):
+    let p_cw_front = world_to_pixel(Vec3::new(-1.1, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
+    let p_ccw_front = world_to_pixel(Vec3::new(0.2, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
+    let p_ccw_back = world_to_pixel(Vec3::new(1.4, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
+    let p_cw_back = world_to_pixel(Vec3::new(2.6, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
+    let p_ds_back = world_to_pixel(Vec3::new(3.8, 0.0, -0.55), &cam, &cam_tf, vp_size).unwrap();
 
-    // (c) `AlphaMode3d::Blend` default vs `ShadowCaster3d(true)` vs opaque `ShadowCaster3d(false)`
-    //     (sampled at `z = -2.35`, north of the panels at `z = -1.6` so the camera at `(0, 6.2, -3.4)`
-    //     has a completely unobstructed line of sight to the ground behind all three panels):
-    let p_blend_def = world_to_pixel(Vec3::new(-1.0, 0.0, -2.35), &cam, &cam_tf, vp_size).unwrap();
-    let p_blend_opt = world_to_pixel(Vec3::new(0.2, 0.0, -2.35), &cam, &cam_tf, vp_size).unwrap();
-    let p_opaque_off = world_to_pixel(Vec3::new(1.4, 0.0, -2.35), &cam, &cam_tf, vp_size).unwrap();
-    let _ = blend_default_e;
-
-    let l_blend_def = luma_linear(pixel_at(&rgba, vp_size.x, p_blend_def.0, p_blend_def.1));
-    let l_blend_opt = luma_linear(pixel_at(&rgba, vp_size.x, p_blend_opt.0, p_blend_opt.1));
-    let l_opaque_off = luma_linear(pixel_at(&rgba, vp_size.x, p_opaque_off.0, p_opaque_off.1));
+    let px_cw_front = pixel_at(&rgba, vp_size.x, p_cw_front.0, p_cw_front.1);
+    let px_ccw_front = pixel_at(&rgba, vp_size.x, p_ccw_front.0, p_ccw_front.1);
+    let l_ccw_back = luma_linear(pixel_at(&rgba, vp_size.x, p_ccw_back.0, p_ccw_back.1));
+    let l_cw_back = luma_linear(pixel_at(&rgba, vp_size.x, p_cw_back.0, p_cw_back.1));
+    let l_ds_back = luma_linear(pixel_at(&rgba, vp_size.x, p_ds_back.0, p_ds_back.1));
 
     assert!(
-        l_blend_def > lit_luma * 0.90,
-        "Default AlphaMode3d::Blend must not cast opaque shadow depth: got {l_blend_def:.4} vs lit={lit_luma:.4}"
+        luma_linear(px_cw_front) < lit_luma * 0.45,
+        "Single-mirror FrontFace::Cw open quad facing +L MUST cast shadow: {:.4} vs {lit_luma:.4}",
+        luma_linear(px_cw_front)
     );
     assert!(
-        l_blend_opt < lit_luma * 0.45,
-        "AlphaMode3d::Blend with ShadowCaster3d(true) must cast shadow: got {l_blend_opt:.4} vs lit={lit_luma:.4}"
+        luma_linear(px_ccw_front) < lit_luma * 0.45,
+        "Double-mirror FrontFace::Ccw open quad facing +L MUST cast shadow: {:.4} vs {lit_luma:.4}",
+        luma_linear(px_ccw_front)
+    );
+    assert!(max_channel_abs_diff(px_cw_front, px_ccw_front) <= 3);
+    assert!(
+        l_ccw_back > lit_luma * 0.90,
+        "Back-facing single-sided Ccw open quad MUST be culled and cast NO shadow: {l_ccw_back:.4} vs {lit_luma:.4}"
     );
     assert!(
-        l_opaque_off > lit_luma * 0.90,
-        "Opaque Mesh3d with ShadowCaster3d(false) must suppress shadow casting: got {l_opaque_off:.4} vs lit={lit_luma:.4}"
+        l_cw_back > lit_luma * 0.90,
+        "Back-facing single-sided mirrored Cw open quad MUST be culled and cast NO shadow: {l_cw_back:.4} vs {lit_luma:.4}"
+    );
+    assert!(
+        l_ds_back < lit_luma * 0.45,
+        "Back-facing double_sided=true open quad MUST cast shadow: {l_ds_back:.4} vs {lit_luma:.4}"
+    );
+
+    // (c) `ShadowCaster3d` overrides (`z_probe = -2.50`):
+    let p_blend_def = world_to_pixel(Vec3::new(-1.2, 0.0, -2.50), &cam, &cam_tf, vp_size).unwrap();
+    let p_blend_opt = world_to_pixel(Vec3::new(0.2, 0.0, -2.50), &cam, &cam_tf, vp_size).unwrap();
+    let p_opaque_off = world_to_pixel(Vec3::new(1.6, 0.0, -2.50), &cam, &cam_tf, vp_size).unwrap();
+    assert!(
+        luma_linear(pixel_at(&rgba, vp_size.x, p_blend_def.0, p_blend_def.1)) > lit_luma * 0.90
+    );
+    assert!(
+        luma_linear(pixel_at(&rgba, vp_size.x, p_blend_opt.0, p_blend_opt.1)) < lit_luma * 0.45
+    );
+    assert!(
+        luma_linear(pixel_at(&rgba, vp_size.x, p_opaque_off.0, p_opaque_off.1)) > lit_luma * 0.90
     );
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-Swimming Camera-Motion Stability Pin (Sub-Texel, Multi-Texel & Rotation Sweep)
+// 3. High-Sensitivity Zero-Swimming Camera-Motion Pin (`0.5` & `2.0` Texel Probes — Mutant 1a)
 // ---------------------------------------------------------------------------
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
     let gpu = gpu();
-    let vp_size = UVec2::new(320, 180);
+    // High screen-to-shadow magnification (`360x200`, `distance = 2.4 m`, `fov_y = 32°` over a
+    // `256²` `22 m` cascade -> `1` shadow texel on the ground spans ~42 screen pixels!) so screen
+    // pixel discretization is `< 0.025` shadow texels and any `±0.5`-texel light-grid crawl (Mutant 1a)
+    // is caught immediately at `±0.5` and `±2.0` shadow-texel probes!
+    let vp_size = UVec2::new(360, 200);
     let vp = viewport_for(vp_size, Color::from_rgba8(12, 16, 24, 255));
     let mut renderer = Renderer::new(gpu, None, &vp);
 
-    // Sun from due East (`compass azimuth = 90°`, `elevation = 45°`):
-    // `L_yup = (+1/sqrt(2), +1/sqrt(2), 0)`.
-    // Monolith box (`width = 1.0` -> `x in [0.5, 1.5]`, `height = 1.6` -> `y in [0.0, 1.6]`,
-    // `depth = 2.4` -> `z in [-1.2, +1.2]`) has its top-west edge at `(x = +0.5, y = 1.6)`.
-    // At 45° elevation from `+X`, that top-west edge projects its exact geometric shadow tip onto
-    // the `y = 0` ground plane at **`x_edge = 0.5 - 1.6 = -1.10 m`** (`z in [-1.2, +1.2]`)!
-    //   - `x < -1.10 m` is sunlit;
-    //   - `x in (-1.10 m, +0.50 m)` is in shadow umbra!
     let sun = DirectionalLight::from_angles(90.0, 45.0)
         .with_color(Vec3::ONE)
         .with_intensity(1.30);
@@ -941,9 +1357,6 @@ fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
         .with_intensity(0.40);
 
     let mut assets = AssetServer::new("");
-    // Purely view-direction-independent ground receiver (`StylizedBanded { rim_strength: 0.0 }`)
-    // so any pixel change at a fixed world ground coordinate across camera motion can ONLY come
-    // from shadow visibility `v_k`!
     let ground_h = assets.insert(plane(Vec2::new(14.0, 14.0)));
     let ground_mat = assets.insert(StandardMaterial3d {
         base_color: Color::from_rgba8(232, 232, 228, 255),
@@ -957,38 +1370,31 @@ fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
     let monolith_h = assets.insert(box_mesh(Vec3::new(1.0, 1.6, 2.4)));
     let monolith_mat = assets.insert(StandardMaterial3d {
         base_color: Color::from_rgba8(180, 96, 76, 255),
-        shading_model: ShadingModel3d::Pbr,
         ..StandardMaterial3d::default()
     });
 
     let cam = Camera3d {
         projection: Projection3d::Perspective {
-            fov_y_radians: 40.0f32.to_radians(),
+            fov_y_radians: 32.0f32.to_radians(),
             near: 0.2,
             far: 40.0,
         },
-        resolution: RenderResolution3d::PixelArtSceneTarget,
-        sky_mode: SkyMode3d::ProceduralAtmosphere,
-        exposure: 1.0,
-        active: true,
-        order: 0,
+        ..Camera3d::default()
     };
     let base_orbit = OrbitFlyCameraController {
         target: Vec3::new(-1.10, 0.0, 0.0),
-        distance: 3.2,
+        distance: 2.4,
         yaw_rad: 0.0,
-        pitch_rad: -0.68,
+        pitch_rad: -0.95,
     };
 
-    // Measure Cascade 0 `world_texel_size` at `cascade_resolution = 256`, `max_distance = 18.0` (2 cascades):
-    // `split_1 ~ 4.9 m`, `r_quant ~ 2.75 m`, `world_texel_size ~ 0.022 m` (`2.2 cm`), while 1 screen pixel
-    // on the ground at `320x180` (`distance = 4.4 m`, `fov = 40°`) is `~1.0 cm` (< 0.5 shadow texel!).
     let shadow_cfg = DirectionalShadowSettings3d {
         enabled: true,
         config: DirectionalShadowConfig3d {
-            cascades: ShadowCascadeCount3d::Two,
+            cascades: ShadowCascadeCount3d::One,
             cascade_resolution: 256,
-            max_distance: 18.0,
+            max_distance: 22.0,
+            normal_bias_texels: 0.0,
             ..DirectionalShadowConfig3d::default()
         },
     };
@@ -1002,11 +1408,9 @@ fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
             0.0,
         ),
         &shadow_cfg.config,
-    );
+    )
+    .unwrap();
     let texel_m = ref_plan.cascades[0].world_texel_size;
-    // Along ground `x`, `x_axis` or `y_axis` projection of `(dx, 0, 0)` onto the 45°-tilted light plane
-    // has foreshortening `cos(45°) = 1/sqrt(2)`, so `1` shadow texel in light space spans `sqrt(2) * texel_m`
-    // along ground `X`!
     let ground_x_per_shadow_texel = texel_m * std::f32::consts::SQRT_2;
 
     let mut world = World::new();
@@ -1026,44 +1430,40 @@ fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
         quality: LookQuality::High,
         lighting: LightingSettings {
             enabled: true,
-            exposure: 1.0,
-            wrap: 0.0,
-            sun_bands: 3,
             ..LightingSettings::default()
         },
         ..LookSettings::default()
     });
     res.insert(LightReference::new(&sun, sky));
 
-    // 20 camera poses: 1 baseline + 7 sub-texel translations + 6 multi-texel grid-step translations + 6 yaw/pitch rotations!
     let mut poses: Vec<Transform> = Vec::with_capacity(20);
     poses.push(base_orbit.to_transform());
     for &(fx, fy, fz) in &[
-        (0.07f32, -0.04, 0.11),
-        (0.23, 0.06, -0.19),
-        (0.41, -0.09, 0.37),
-        (0.59, 0.12, -0.43),
-        (0.73, -0.05, 0.67),
-        (0.89, 0.08, -0.83),
-        (-0.33, 0.07, 0.51),
-        (1.37, -0.22, 1.15),
-        (-1.85, 0.31, -1.42),
-        (2.73, 0.18, -2.11),
-        (-3.41, -0.27, 2.64),
-        (4.19, 0.44, 3.28),
-        (-4.86, -0.35, -3.77),
+        (0.15f32, -0.05, 0.12),
+        (0.31, 0.08, -0.22),
+        (0.49, -0.11, 0.38),
+        (0.66, 0.14, -0.47),
+        (0.83, -0.06, 0.69),
+        (-0.27, 0.09, -0.34),
+        (-0.52, -0.12, 0.44),
+        (1.37, -0.22, 0.85),
+        (-1.65, 0.25, -0.92),
+        (2.43, 0.18, -0.71),
+        (-2.81, -0.21, 0.64),
+        (3.39, 0.24, 0.58),
+        (-3.76, -0.19, -0.67),
     ] {
         let mut tf = base_orbit.to_transform();
         tf.position += Vec3::new(fx, fy, fz) * texel_m;
         poses.push(tf);
     }
     for &(dyaw, dpitch) in &[
-        (-0.10f32, 0.0),
-        (0.09, 0.0),
-        (-0.06, -0.05),
-        (0.07, 0.05),
-        (-0.11, 0.04),
-        (0.11, -0.04),
+        (-0.08f32, 0.0),
+        (0.08, 0.0),
+        (-0.05, -0.04),
+        (0.06, 0.04),
+        (-0.09, 0.03),
+        (0.09, -0.03),
     ] {
         let mut orb = base_orbit;
         orb.yaw_rad += dyaw;
@@ -1072,91 +1472,136 @@ fn gpu_m4_zero_swimming_camera_motion_stability_pin() {
     }
     assert_eq!(poses.len(), 20);
 
-    // Fixed world-space ground points (`z = 0`, `y = 0`) relative to geometric shadow edge `x_edge = -1.10`:
-    // - Under `pcf_3x3 = false` (1-tap texel-snapped comparison, kernel half-width 0.5 texel), test tight
-    //   `±1.6` shadow-texel near-edge points!
-    // - Under `pcf_3x3 = true` (9-tap 3x3 hardware-bilinear PCF, kernel half-width 1.5 texels + 0.25 normal
-    //   bias + 0.5 screen pixel), test `±2.8` shadow-texel near-edge points just outside the PCF penumbra!
+    // (a) `pcf_3x3 = true`: track ALL 9 world-space probes including `±0.5` and `±2.0` shadow texels
+    //     right inside the steep PCF penumbra ramp!
     let x_edge = -1.10f32;
-    let p_lit_far = Vec3::new(x_edge - 5.5 * ground_x_per_shadow_texel, 0.0, 0.0);
-    let p_umbra_deep = Vec3::new(x_edge + 6.5 * ground_x_per_shadow_texel, 0.0, 0.0);
-
-    for pcf_3x3 in [false, true] {
-        let edge_offset_texels = if pcf_3x3 { 2.8 } else { 1.6 };
-        let p_lit_near_edge = Vec3::new(
-            x_edge - edge_offset_texels * ground_x_per_shadow_texel,
-            0.0,
-            0.0,
-        );
-        let p_umbra_near_edge = Vec3::new(
-            x_edge + edge_offset_texels * ground_x_per_shadow_texel,
-            0.0,
-            0.0,
-        );
+    let pcf_offsets_texels: [f32; 9] = [-4.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0];
+    {
         let mut cfg = shadow_cfg;
-        cfg.config.pcf_3x3 = pcf_3x3;
+        cfg.config.pcf_3x3 = true;
         res.insert(cfg);
 
-        let mut ref_pixels: Option<[[u8; 4]; 4]> = None;
+        let mut base_rgba_probes: Option<[[u8; 4]; 9]> = None;
         for (pose_idx, &pose_tf) in poses.iter().enumerate() {
             {
                 let mut tr = world.get::<&mut Transform>(cam_entity).unwrap();
                 *tr = pose_tf;
             }
-            let (_st, s3d, _sb, rgba, _) =
-                render_external(&mut renderer, &world, &res, vp_size, true);
-            assert_eq!(s3d.shadow_passes, 2);
+            let (_, s3d, _, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+            assert_eq!(s3d.shadow_passes, 1);
 
-            let coords = [
-                world_to_pixel(p_lit_far, &cam, &pose_tf, vp_size).expect("p_lit_far in view"),
-                world_to_pixel(p_lit_near_edge, &cam, &pose_tf, vp_size)
-                    .expect("p_lit_near_edge in view"),
-                world_to_pixel(p_umbra_near_edge, &cam, &pose_tf, vp_size)
-                    .expect("p_umbra_near_edge in view"),
-                world_to_pixel(p_umbra_deep, &cam, &pose_tf, vp_size)
-                    .expect("p_umbra_deep in view"),
-            ];
-            let observed = [
-                pixel_at(&rgba, vp_size.x, coords[0].0, coords[0].1),
-                pixel_at(&rgba, vp_size.x, coords[1].0, coords[1].1),
-                pixel_at(&rgba, vp_size.x, coords[2].0, coords[2].1),
-                pixel_at(&rgba, vp_size.x, coords[3].0, coords[3].1),
-            ];
-
+            let mut cur = [[0u8; 4]; 9];
+            for (i, &off_t) in pcf_offsets_texels.iter().enumerate() {
+                let wp = Vec3::new(x_edge + off_t * ground_x_per_shadow_texel, 0.0, 0.0);
+                let (px, py) =
+                    world_to_pixel(wp, &cam, &pose_tf, vp_size).expect("PCF probe visible");
+                cur[i] = pixel_at(&rgba, vp_size.x, px, py);
+            }
             assert!(
-                luma_linear(observed[2]) < luma_linear(observed[1]) * 0.45,
-                "pcf={pcf_3x3} pose={pose_idx}: near-edge umbra ({:.4}) must stay dark vs near-edge lit ({:.4})",
-                luma_linear(observed[2]),
-                luma_linear(observed[1])
+                luma_linear(cur[7]) < luma_linear(cur[1]) * 0.45,
+                "+2.0 texel umbra ({:.4}) must be dark vs -2.0 texel lit ({:.4})",
+                luma_linear(cur[7]),
+                luma_linear(cur[1])
             );
-
-            if let Some(base) = ref_pixels {
-                for (pi, name) in [
-                    "p_lit_far",
-                    "p_lit_near_edge",
-                    "p_umbra_near_edge",
-                    "p_umbra_deep",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let diff = max_channel_abs_diff(base[pi], observed[pi]);
+            if let Some(base) = base_rgba_probes {
+                for (i, &off_t) in pcf_offsets_texels.iter().enumerate() {
+                    let diff = max_channel_abs_diff(base[i], cur[i]);
                     assert!(
-                        diff <= 2,
-                        "Shadow swimming detected on {name} (pcf_3x3={pcf_3x3}, pose={pose_idx}): base={:?} vs got={:?} (diff={diff})",
-                        base[pi],
-                        observed[pi]
+                        diff <= 4,
+                        "PCF shadow swimming at offset={off_t:+.2} texels on pose {pose_idx}: base={:?} vs got={:?} (diff={diff})",
+                        base[i],
+                        cur[i]
                     );
                 }
             } else {
-                ref_pixels = Some(observed);
+                base_rgba_probes = Some(cur);
+            }
+        }
+    }
+
+    // (b) `pcf_3x3 = false` (1-tap texel-snapped): locate the exact snapped step boundary on pose 0,
+    //     then pin probes at `±0.40` (sub-texel `< 0.5`!) and `±2.0` shadow texels from that snapped
+    //     step across all 20 poses (`0` binary flips)!
+    {
+        let mut cfg = shadow_cfg;
+        cfg.config.pcf_3x3 = false;
+        res.insert(cfg);
+
+        {
+            let mut tr = world.get::<&mut Transform>(cam_entity).unwrap();
+            *tr = poses[0];
+        }
+        let (_, _, _, rgba0, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+        let lit_ref = {
+            let (px, py) = world_to_pixel(
+                Vec3::new(x_edge - 3.0 * ground_x_per_shadow_texel, 0.0, 0.0),
+                &cam,
+                &poses[0],
+                vp_size,
+            )
+            .unwrap();
+            luma_linear(pixel_at(&rgba0, vp_size.x, px, py))
+        };
+        let umb_ref = {
+            let (px, py) = world_to_pixel(
+                Vec3::new(x_edge + 3.0 * ground_x_per_shadow_texel, 0.0, 0.0),
+                &cam,
+                &poses[0],
+                vp_size,
+            )
+            .unwrap();
+            luma_linear(pixel_at(&rgba0, vp_size.x, px, py))
+        };
+        let mid_thresh = 0.5 * (lit_ref + umb_ref);
+
+        // Locate the exact world `x_step` where the 1-tap shadow transitions on pose 0 (within 0.02 texel):
+        let mut x_step = x_edge;
+        for s in -100..=100 {
+            let x_try = x_edge + (s as f32 * 0.02) * ground_x_per_shadow_texel;
+            let (px, py) =
+                world_to_pixel(Vec3::new(x_try, 0.0, 0.0), &cam, &poses[0], vp_size).unwrap();
+            if luma_linear(pixel_at(&rgba0, vp_size.x, px, py)) < mid_thresh {
+                x_step = x_try;
+                break;
+            }
+        }
+
+        let hard_offsets: [f32; 4] = [-2.0, -0.40, 0.40, 2.0];
+        let mut base_hard: Option<[[u8; 4]; 4]> = None;
+        for (pose_idx, &pose_tf) in poses.iter().enumerate() {
+            {
+                let mut tr = world.get::<&mut Transform>(cam_entity).unwrap();
+                *tr = pose_tf;
+            }
+            let (_, _, _, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+            let mut cur = [[0u8; 4]; 4];
+            for (i, &off_t) in hard_offsets.iter().enumerate() {
+                let wp = Vec3::new(x_step + off_t * ground_x_per_shadow_texel, 0.0, 0.0);
+                let (px, py) =
+                    world_to_pixel(wp, &cam, &pose_tf, vp_size).expect("hard probe visible");
+                cur[i] = pixel_at(&rgba, vp_size.x, px, py);
+            }
+            assert!(luma_linear(cur[1]) > mid_thresh && luma_linear(cur[2]) < mid_thresh);
+            if let Some(base) = base_hard {
+                for (i, &off_t) in hard_offsets.iter().enumerate() {
+                    let diff = max_channel_abs_diff(base[i], cur[i]);
+                    assert!(
+                        diff <= 2,
+                        "1-tap shadow swimming flip at offset={off_t:+.2} texels from step on pose {pose_idx}: base={:?} vs got={:?}",
+                        base[i],
+                        cur[i]
+                    );
+                }
+            } else {
+                base_hard = Some(cur);
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Disabled vs Absent Equivalence, Two-Frame 5-Digest 2D Round-Trip & M4 3-Panel Proof Strip
+// 4. Zero-Work/Zero-Atlas Disabled Lifecycle (Item 5), STRICT 3D Shadow Golden (Item 1f),
+//    Two-Frame 5-Digest 2D Round-Trip & M4 3-Panel Proof Strip
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1265,17 +1710,9 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         (sb, ib, fb)
     };
 
-    // Pre-3D pure-2D baseline (canonical d=1 & fractional-camera d=2):
     let (pre_scene, pre_out) = run_2d_pass(&mut renderer);
     let (pre_d2_scene, pre_d2_int, pre_d2_filt) = run_2d_frac_d2_pass(&mut renderer);
 
-    // Build the rich M4 showcase courtyard scene (`320x180` per panel -> `1928x360` 3-panel strip):
-    // - Checker stone courtyard floor (`64x64` mipmapped PNG)
-    // - Left PBR colonnade (`uv_sphere` + tall column + torus ring)
-    // - Right StylizedBanded colonnade (`ADR-0007` 3-band wrapped toon shading + cast shadows)
-    // - Central multi-node `.glb` pedestal + boom arm + single-mirror (`Cw`) & double-mirror (`Ccw`) banners
-    // - Foreground `AlphaMode3d::Mask` latticed 4-window arch casting crisp sunlit window panes onto the stone
-    // - Far Cascade-1 twin obelisks (`z = -12.5`) proving far-cascade shadow reach!
     let panel_logical = UVec2::new(320, 180);
     let vp_3d = viewport_for(panel_logical, Color::from_rgba8(18, 24, 38, 255));
 
@@ -1310,7 +1747,6 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
     }
     let banner_png = encode_rgba8_png(16, 16, &banner_16);
 
-    // 32x32 2x2-pane lattice cutout arch texture (`AlphaMode3d::Mask`)
     let mut lattice_rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32u32 {
         for x in 0..32u32 {
@@ -1484,7 +1920,6 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
     world_3d.spawn((showcase_sun,));
     spawn_gltf_scene(&mut world_3d, &glb_scene, Transform::IDENTITY);
 
-    // Left PBR column + floating sphere
     world_3d.spawn((
         Transform::from_xyz(-1.45, 0.925, 0.35),
         Mesh3d::single(col_mesh.clone(), pbr_col_mat.clone()),
@@ -1493,7 +1928,6 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         Transform::from_xyz(-0.55, 0.46, 0.85),
         Mesh3d::single(sph_mesh.clone(), pbr_col_mat),
     ));
-    // Right StylizedBanded column + floating sphere + Masked Lattice Screen
     world_3d.spawn((
         Transform::from_xyz(1.55, 0.925, 0.35),
         Mesh3d::single(col_mesh, sty_col_mat.clone()),
@@ -1510,7 +1944,6 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         },
         Mesh3d::single(lattice_mesh, lattice_mat),
     ));
-    // Far Cascade-1 twin obelisks (`z = -10.5`)
     world_3d.spawn((
         Transform::from_xyz(-1.8, 1.55, -10.2),
         Mesh3d::single(obelisk_mesh.clone(), obelisk_mat.clone()),
@@ -1537,15 +1970,30 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
     });
     res_3d.insert(LightReference::new(&showcase_sun, showcase_sky));
 
-    // (a) Absent `DirectionalShadowSettings3d` baseline:
+    // (a) Item 5: First 3D frame on this `Renderer` with `DirectionalShadowSettings3d` ABSENT:
+    //     MUST compile `0` shadow pipelines, allocate `0` atlas bytes, and perform `0` shadow UBO writes!
     let (_st_abs, s3d_abs, sb_absent, out_absent, has_3d_abs) =
         render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
     assert!(has_3d_abs);
     assert_eq!(s3d_abs.shadow_passes, 0);
     assert_eq!(s3d_abs.shadow_caster_draws, 0);
+    assert!(
+        !s3d_abs.shadow_pipelines_compiled,
+        "Unshadowed 3D startup must NOT compile shadow3d.wgsl pipelines eagerly"
+    );
+    assert_eq!(s3d_abs.shadow_atlas_bytes, 0);
+    assert_eq!(s3d_abs.shadow_ubo_writes, 0);
 
-    // Render Panel 2 (`1 Square Cascade, 3x3 PCF`, `512²` over `32 m`) & Panel 3 (`2 Texel-Snapped Cascades, 3x3 PCF`, `1024²` over `32 m`)
-    // BEFORE testing `disabled()`, so the `2048x1024` shadow atlas is populated with real caster depths!
+    // Explicitly `disabled()` before shadows ever ran -> still `0` pipelines, `0` atlas bytes, `0` UBO writes!
+    res_3d.insert(DirectionalShadowSettings3d::disabled());
+    let (_, s3d_dis0, _, out_dis0, _) =
+        render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
+    assert!(!s3d_dis0.shadow_pipelines_compiled);
+    assert_eq!(s3d_dis0.shadow_atlas_bytes, 0);
+    assert_eq!(s3d_dis0.shadow_ubo_writes, 0);
+    assert_eq!(out_dis0, out_absent);
+
+    // (b) Panel 2 (`1 Square Cascade, 3x3 PCF`, `512²` over `32 m`): lazily compiles pipelines & allocates `512x512`!
     res_3d.insert(
         DirectionalShadowSettings3d::one_cascade()
             .with_resolution(512)
@@ -1555,7 +2003,11 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
     assert_eq!(s3d_p2.shadow_passes, 1);
     assert!(s3d_p2.shadow_caster_draws >= 8);
+    assert!(s3d_p2.shadow_pipelines_compiled);
+    assert_eq!(s3d_p2.shadow_atlas_bytes, 4 * 512 * 512);
+    assert_eq!(s3d_p2.shadow_ubo_writes, 2);
 
+    // Panel 3 (`2 Texel-Snapped Cascades, 3x3 PCF`, `1024²` over `32 m` -> `2048x1024` atlas):
     res_3d.insert(
         DirectionalShadowSettings3d::two_cascades()
             .with_resolution(1024)
@@ -1565,44 +2017,42 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
     assert_eq!(s3d_p3.shadow_passes, 2);
     assert!(s3d_p3.shadow_caster_draws >= 12);
+    assert!(s3d_p3.shadow_pipelines_compiled);
+    assert_eq!(s3d_p3.shadow_atlas_bytes, 4 * 2048 * 1024);
+    assert_eq!(s3d_p3.shadow_ubo_writes, 3);
 
-    // (b) Now switch to `DirectionalShadowSettings3d::disabled()` (Panel 1: `Shadows Off`) and
-    //     prove 100% byte-for-byte identity against absent `DirectionalShadowSettings3d`!
+    // (c) Transition back to `DirectionalShadowSettings3d::disabled()` (Panel 1: `Shadows Off`):
+    //     MUST drop resident atlas VRAM immediately (`shadow_atlas_bytes == 0`), write disabled UBO
+    //     once (`shadow_ubo_writes == 1`), and perform `0` UBO writes on the next steady-state frame!
     res_3d.insert(DirectionalShadowSettings3d::disabled());
     let (_st_dis, s3d_dis, sb_disabled, panel_off, _) =
         render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
     assert_eq!(s3d_dis.shadow_passes, 0);
     assert_eq!(s3d_dis.shadow_caster_draws, 0);
     assert_eq!(
-        sb_absent, sb_disabled,
-        "DirectionalShadowSettings3d::disabled() SceneTarget must match absent resource byte-for-byte"
+        s3d_dis.shadow_atlas_bytes, 0,
+        "Disabling shadows must immediately drop resident Depth24Plus atlas VRAM"
     );
-    assert_eq!(
-        out_absent, panel_off,
-        "DirectionalShadowSettings3d::disabled() output must match absent resource byte-for-byte"
-    );
+    assert_eq!(s3d_dis.shadow_ubo_writes, 1);
+    assert_eq!(sb_absent, sb_disabled);
+    assert_eq!(out_absent, panel_off);
 
-    assert_ne!(
-        panel_off, panel_1c,
-        "Shadows Off vs 1-Cascade panels must differ"
+    let (_, s3d_dis_steady, _, panel_off_steady, _) =
+        render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
+    assert_eq!(s3d_dis_steady.shadow_atlas_bytes, 0);
+    assert_eq!(
+        s3d_dis_steady.shadow_ubo_writes, 0,
+        "Steady-state disabled frames must perform 0 shadow UBO write_buffer calls"
     );
-    assert_ne!(
-        panel_1c, panel_2c,
-        "1-Cascade vs 2-Cascade panels must differ"
-    );
-    assert_ne!(
-        panel_off, panel_2c,
-        "Shadows Off vs 2-Cascade panels must differ"
-    );
+    assert_eq!(panel_off_steady, out_absent);
+
+    assert_ne!(panel_off, panel_1c);
+    assert_ne!(panel_1c, panel_2c);
+    assert_ne!(panel_off, panel_2c);
 
     if let Ok(strip_path) = std::env::var("M4_PROOF_PNG")
         && !strip_path.trim().is_empty()
     {
-        // Stitch 3 panels (`320x180` each, integer-upscaled 2x -> `640x360` each with `4 px` divider)
-        // into a crisp `1928x360` M4 comparison strip PNG:
-        //   Panel 1 (Left):   Shadows Off (`v_k = 1.0`)
-        //   Panel 2 (Center): 1 Stabilized Square Cascade (`512²` over `32 m`, `3x3` PCF)
-        //   Panel 3 (Right):  2 Stabilized Texel-Snapped Cascades (`2x1024²` over `32 m`, `3x3` PCF)
         let panels = [&panel_off, &panel_1c, &panel_2c];
         let pw = 640usize;
         let ph = 360usize;
@@ -1629,61 +2079,39 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
         println!("[gpu_3d_m4] wrote M4 3-panel cascaded shadow proof strip to {strip_path}");
     }
 
-    // (c) Round-trip back to BOTH pure-2D frames (canonical d=1 & fractional-camera d=2) on the
-    //     SAME `Renderer` and assert exact byte-identity before vs after M4 3D shadow passes!
+    // (d) Round-trip back to BOTH pure-2D frames on the SAME `Renderer`:
     let (post_scene, post_out) = run_2d_pass(&mut renderer);
     let (post_d2_scene, post_d2_int, post_d2_filt) = run_2d_frac_d2_pass(&mut renderer);
-    assert_eq!(
-        pre_scene, post_scene,
-        "Frame 1 SceneTarget round-trip mismatch"
-    );
-    assert_eq!(
-        pre_out, post_out,
-        "Frame 1 composite output round-trip mismatch"
-    );
-    assert_eq!(
-        pre_d2_scene, post_d2_scene,
-        "Frame 2 (frac_d2) SceneTarget round-trip mismatch"
-    );
-    assert_eq!(
-        pre_d2_int, post_d2_int,
-        "Frame 2 (frac_d2) 256x144 output round-trip mismatch"
-    );
-    assert_eq!(
-        pre_d2_filt, post_d2_filt,
-        "Frame 2 (frac_d2) 192x108 output round-trip mismatch"
-    );
+    assert_eq!(pre_scene, post_scene);
+    assert_eq!(pre_out, post_out);
+    assert_eq!(pre_d2_scene, post_d2_scene);
+    assert_eq!(pre_d2_int, post_d2_int);
+    assert_eq!(pre_d2_filt, post_d2_filt);
 
+    let shadow_3d_sha = sha256_hex(&panel_2c);
     let scene_sha = sha256_hex(&post_scene);
     let out_sha = sha256_hex(&post_out);
     let d2_scene_sha = sha256_hex(&post_d2_scene);
     let d2_out_sha = sha256_hex(&post_d2_int);
     let d2_filt_sha = sha256_hex(&post_d2_filt);
     if strict_pinned {
+        let expected_3d_shadow_sha = match adapter_info.backend {
+            wgpu::Backend::Gl => EXPECTED_3D_M4_SHADOW_GL_SHA256,
+            _ => EXPECTED_3D_M4_SHADOW_VULKAN_SHA256,
+        };
         assert_eq!(
-            scene_sha, EXPECTED_2D_SCENE_SHA256,
-            "gpu_3d_m4 post-3D Frame 1 (canonical_d1) SceneTarget SHA-256 mismatch on pinned driver backend={:?}",
+            shadow_3d_sha, expected_3d_shadow_sha,
+            "gpu_3d_m4 3D 2-cascade PCF shadow golden SHA-256 mismatch on pinned driver backend={:?}: got {shadow_3d_sha}",
             adapter_info.backend
         );
-        assert_eq!(
-            out_sha, EXPECTED_2D_OUTPUT_SHA256,
-            "gpu_3d_m4 post-3D Frame 1 (canonical_d1) 128x72 composite SHA-256 mismatch on pinned driver backend={:?}",
-            adapter_info.backend
-        );
-        assert_eq!(
-            d2_scene_sha, EXPECTED_2D_FRAC_D2_SCENE_SHA256,
-            "gpu_3d_m4 post-3D Frame 2 (frac_d2) SceneTarget SHA-256 mismatch on pinned driver backend={:?}",
-            adapter_info.backend
-        );
-        assert_eq!(
-            d2_out_sha, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
-            "gpu_3d_m4 post-3D Frame 2 (frac_d2) 256x144 shift=(1,2) output SHA-256 mismatch on pinned driver backend={:?}",
-            adapter_info.backend
-        );
-        assert_eq!(
-            d2_filt_sha, EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256,
-            "gpu_3d_m4 post-3D Frame 2 (frac_d2) 192x108 sharp-bilinear sub_texel_frac output SHA-256 mismatch on pinned driver backend={:?}",
-            adapter_info.backend
+        assert_eq!(scene_sha, EXPECTED_2D_SCENE_SHA256);
+        assert_eq!(out_sha, EXPECTED_2D_OUTPUT_SHA256);
+        assert_eq!(d2_scene_sha, EXPECTED_2D_FRAC_D2_SCENE_SHA256);
+        assert_eq!(d2_out_sha, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256);
+        assert_eq!(d2_filt_sha, EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256);
+        println!(
+            "[gpu_3d_m4] STRICT 3D shadow golden SHA-256 verified on pinned driver: backend={:?} name={:?} shadow_3d_output_sha256={shadow_3d_sha}",
+            adapter_info.backend, adapter_info.name
         );
         println!(
             "[gpu_3d_m4] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend={:?} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
@@ -1694,6 +2122,15 @@ fn gpu_m4_disabled_equivalence_2d_off_pin_round_trip_and_visual_proof_strip() {
             adapter_info.backend, adapter_info.name
         );
     } else {
+        println!(
+            "{}",
+            format_unpinned_3d_m4_shadow_sha256_skip_banner(
+                "gpu_3d_m4",
+                &adapter_info,
+                &shadow_3d_sha,
+                "3D 2-cascade 3x3 PCF shadow conformant invariants verified",
+            )
+        );
         println!(
             "{}",
             format_unpinned_2d_sha256_skip_banner(

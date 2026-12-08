@@ -9,9 +9,10 @@ use engine_assets::AssetServer;
 use engine_core::{Color, Resources};
 use engine_mesh::{
     AlphaMode3d, Camera3d, Frustum3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MeshInstanceGpu, Vertex3d,
-    compute_stabilized_directional_cascades,
+    compute_stabilized_directional_cascades_with_limit,
 };
 use glam::{Mat4, UVec2};
+use wgpu::util::DeviceExt;
 
 use super::extract::{ExtractedScene3d, MAX_DIR_LIGHTS_3D};
 use super::gpu_cache::Mesh3dGpuCache;
@@ -53,6 +54,15 @@ pub struct Mesh3dFrameStats {
     pub shadow_passes: u32,
     /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
     pub shadow_caster_draws: u32,
+    /// Whether the 8 `shadow3d.wgsl` directional shadow depth pipelines have been lazily compiled.
+    /// Remains `false` on unshadowed 3D startup so apps with shadows off incur `0` shadow pipeline links.
+    pub shadow_pipelines_compiled: bool,
+    /// Resident VRAM bytes of the 2D `Depth24Plus` directional shadow atlas (`4 * width * height`),
+    /// dropping immediately to `0` whenever directional shadows are absent or disabled.
+    pub shadow_atlas_bytes: u64,
+    /// Shadow uniform buffer `queue.write_buffer` calls executed this frame (`0` on steady-state
+    /// disabled/absent frames, `1` on an enabled -> disabled transition, `1 + shadow_passes` when active).
+    pub shadow_ubo_writes: u32,
 }
 
 /// Alias exposing 3D frame & directional shadow statistics (`ADR-0010` Milestone `M4`).
@@ -89,6 +99,7 @@ struct Shadow3dUniform {
     cascade_uv_bounds: [[f32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
     splits_and_texel_sizes: [f32; 4],
     bias_and_inv_atlas: [f32; 4],
+    cascade1_bias_and_fade: [f32; 4],
     flags: [u32; 4],
 }
 
@@ -189,6 +200,136 @@ struct ShadowAtlasGpu3d {
     size: UVec2,
 }
 
+/// Lazily compiled directional shadow depth-prepass pipelines and per-cascade uniform bindings,
+/// allocated only on the first frame where directional shadows actually execute (`ADR-0010` `M4`).
+struct CompiledShadowPipelines3d {
+    shader: wgpu::ShaderModule,
+    opaque_layout: wgpu::PipelineLayout,
+    mask_layout: wgpu::PipelineLayout,
+    bias_key: (i32, u32),
+    opaque_pipelines: [wgpu::RenderPipeline; 4],
+    mask_pipelines: [wgpu::RenderPipeline; 4],
+    cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES],
+}
+
+impl CompiledShadowPipelines3d {
+    fn new(
+        device: &wgpu::Device,
+        material_bgl: &wgpu::BindGroupLayout,
+        constant_bias: i32,
+        slope_bias: f32,
+    ) -> Self {
+        let shadow_cascade_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mesh3d_shadow_cascade_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            ShadowCascadeUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                }],
+            });
+        let cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES] =
+            std::array::from_fn(|ci| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if ci == 0 {
+                        "mesh3d_shadow_cascade0_ubo"
+                    } else {
+                        "mesh3d_shadow_cascade1_ubo"
+                    }),
+                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        let cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES] =
+            std::array::from_fn(|ci| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh3d_shadow_cascade_bg"),
+                    layout: &shadow_cascade_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cascade_buffers[ci].as_entire_binding(),
+                    }],
+                })
+            });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow3d.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW3D_WGSL.into()),
+        });
+        let opaque_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh3d_shadow_opaque_layout"),
+            bind_group_layouts: &[Some(&shadow_cascade_bgl)],
+            immediate_size: 0,
+        });
+        let mask_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh3d_shadow_mask_layout"),
+            bind_group_layouts: &[Some(&shadow_cascade_bgl), Some(material_bgl)],
+            immediate_size: 0,
+        });
+
+        let bias_state = wgpu::DepthBiasState {
+            constant: constant_bias,
+            slope_scale: slope_bias,
+            clamp: 0.0,
+        };
+        let opaque_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
+            create_shadow3d_pipeline(device, &shader, &opaque_layout, key, bias_state)
+        });
+        let mask_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
+            create_shadow3d_pipeline(device, &shader, &mask_layout, key, bias_state)
+        });
+
+        Self {
+            shader,
+            opaque_layout,
+            mask_layout,
+            bias_key: (constant_bias, slope_bias.to_bits()),
+            opaque_pipelines,
+            mask_pipelines,
+            cascade_buffers,
+            cascade_bgs,
+        }
+    }
+
+    fn ensure_hardware_depth_bias(
+        &mut self,
+        device: &wgpu::Device,
+        constant_bias: i32,
+        slope_bias: f32,
+    ) {
+        let desired_key = (constant_bias, slope_bias.to_bits());
+        if self.bias_key == desired_key {
+            return;
+        }
+        let bias_state = wgpu::DepthBiasState {
+            constant: constant_bias,
+            slope_scale: slope_bias,
+            clamp: 0.0,
+        };
+        self.opaque_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
+            create_shadow3d_pipeline(device, &self.shader, &self.opaque_layout, key, bias_state)
+        });
+        self.mask_pipelines = std::array::from_fn(|idx| {
+            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
+            create_shadow3d_pipeline(device, &self.shader, &self.mask_layout, key, bias_state)
+        });
+        self.bias_key = desired_key;
+    }
+}
+
 /// Lazy GPU state for 3D rendering, instantiated by [`crate::Renderer`] only on the first frame an
 /// [`ExtractedScene3d`] is present so pure 2D apps incur zero GPU pipeline or buffer allocations.
 pub struct Mesh3dState {
@@ -197,6 +338,7 @@ pub struct Mesh3dState {
     frame_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
+    shadow_ubo_is_disabled: bool,
     shadow_comp_sampler: wgpu::Sampler,
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
@@ -204,14 +346,7 @@ pub struct Mesh3dState {
     bound_shadow_atlas_size: Option<UVec2>,
     frame_bind_group: wgpu::BindGroup,
     pipelines: [wgpu::RenderPipeline; 8],
-    shadow_shader: wgpu::ShaderModule,
-    shadow_opaque_layout: wgpu::PipelineLayout,
-    shadow_mask_layout: wgpu::PipelineLayout,
-    shadow_bias_key: (i32, u32),
-    shadow_opaque_pipelines: [wgpu::RenderPipeline; 4],
-    shadow_mask_pipelines: [wgpu::RenderPipeline; 4],
-    shadow_cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES],
-    shadow_cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES],
+    shadow_pipelines: Option<CompiledShadowPipelines3d>,
     active_shadow_cascades: usize,
     shadow_viewports: [[u32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
     scratch_shadow: Vec<PreparedShadowDraw3d>,
@@ -310,9 +445,10 @@ const INSTANCE3D_ATTRIBUTES: [wgpu::VertexAttribute; 8] = [
 ];
 
 impl Mesh3dState {
-    /// Compiles `mesh3d.wgsl` and `shadow3d.wgsl`, initializes the `1×1` `Depth24Plus` unoccluded
-    /// fallback shadow texture + `sampler_comparison`, and creates the WebGL2-safe main & shadow
-    /// render pipelines.
+    /// Compiles `mesh3d.wgsl`, initializes the `1×1` `Depth24Plus` unoccluded fallback shadow
+    /// texture + `sampler_comparison` + zero-initialized disabled `Shadow3dUniform` buffer, and
+    /// creates the 8 WebGL2-safe main surface render pipelines (`shadow3d.wgsl` pipelines and the
+    /// `Depth24Plus` shadow atlas remain unallocated until a frame actually runs with shadows enabled).
     pub fn new(gpu: &GpuContext) -> Self {
         let cache = Mesh3dGpuCache::new(gpu);
 
@@ -394,12 +530,13 @@ impl Mesh3dState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shadow_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mesh3d_shadow_ubo"),
-            size: std::mem::size_of::<Shadow3dUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let shadow_buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh3d_shadow_ubo"),
+                contents: bytemuck::bytes_of(&Shadow3dUniform::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
 
         let shadow_comp_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mesh3d_shadow_comparison_sampler"),
@@ -471,99 +608,6 @@ impl Mesh3dState {
             create_mesh3d_pipeline(&gpu.device, &shader, &pipeline_layout, key)
         });
 
-        let shadow_cascade_bgl =
-            gpu.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("mesh3d_shadow_cascade_bgl"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                                ShadowCascadeUniform,
-                            >(
-                            )
-                                as u64),
-                        },
-                        count: None,
-                    }],
-                });
-        let shadow_cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES] =
-            std::array::from_fn(|ci| {
-                gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(if ci == 0 {
-                        "mesh3d_shadow_cascade0_ubo"
-                    } else {
-                        "mesh3d_shadow_cascade1_ubo"
-                    }),
-                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-        let shadow_cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES] =
-            std::array::from_fn(|ci| {
-                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("mesh3d_shadow_cascade_bg"),
-                    layout: &shadow_cascade_bgl,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: shadow_cascade_buffers[ci].as_entire_binding(),
-                    }],
-                })
-            });
-
-        let shadow_shader = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("shadow3d.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(SHADOW3D_WGSL.into()),
-            });
-        let shadow_opaque_layout =
-            gpu.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("mesh3d_shadow_opaque_layout"),
-                    bind_group_layouts: &[Some(&shadow_cascade_bgl)],
-                    immediate_size: 0,
-                });
-        let shadow_mask_layout =
-            gpu.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("mesh3d_shadow_mask_layout"),
-                    bind_group_layouts: &[Some(&shadow_cascade_bgl), Some(cache.material_layout())],
-                    immediate_size: 0,
-                });
-
-        let default_constant_bias: i32 = 2;
-        let default_slope_bias: f32 = 1.75;
-        let default_depth_bias = wgpu::DepthBiasState {
-            constant: default_constant_bias,
-            slope_scale: default_slope_bias,
-            clamp: 0.0,
-        };
-        let shadow_opaque_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
-            create_shadow3d_pipeline(
-                &gpu.device,
-                &shadow_shader,
-                &shadow_opaque_layout,
-                key,
-                default_depth_bias,
-            )
-        });
-        let shadow_mask_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
-            create_shadow3d_pipeline(
-                &gpu.device,
-                &shadow_shader,
-                &shadow_mask_layout,
-                key,
-                default_depth_bias,
-            )
-        });
-
         let initial_cap = 64usize;
         let instance_buffer = create_instance_buffer(&gpu.device, initial_cap);
 
@@ -573,6 +617,7 @@ impl Mesh3dState {
             frame_buffer,
             lights_buffer,
             shadow_buffer,
+            shadow_ubo_is_disabled: true,
             shadow_comp_sampler,
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
@@ -580,14 +625,7 @@ impl Mesh3dState {
             bound_shadow_atlas_size: None,
             frame_bind_group,
             pipelines,
-            shadow_shader,
-            shadow_opaque_layout,
-            shadow_mask_layout,
-            shadow_bias_key: (default_constant_bias, default_slope_bias.to_bits()),
-            shadow_opaque_pipelines,
-            shadow_mask_pipelines,
-            shadow_cascade_buffers,
-            shadow_cascade_bgs,
+            shadow_pipelines: None,
             active_shadow_cascades: 0,
             shadow_viewports: [[0; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
             scratch_shadow: Vec::new(),
@@ -729,6 +767,7 @@ impl Mesh3dState {
         // Select the highest-intensity shadow-eligible `DirectionalLight` (tie-broken by
         // deterministic ascending `Entity::to_bits()`, since `rig.directionals` is sorted by
         // `stable_id`) ONLY when `DirectionalShadowSettings3d` is present and `enabled`.
+        let max_tex_dim = gpu.device.limits().max_texture_dimension_2d;
         let shadow_selection =
             extracted
                 .shadow_settings
@@ -743,30 +782,39 @@ impl Mesh3dState {
                             best = Some((k, d.intensity));
                         }
                     }
-                    best.map(|(k, _)| {
-                        let plan = compute_stabilized_directional_cascades(
+                    best.and_then(|(k, _)| {
+                        compute_stabilized_directional_cascades_with_limit(
                             cam,
                             cam_tr,
                             aspect,
                             rig.directionals[k].direction_yup,
                             &settings.config,
-                        );
-                        (k, plan)
+                            max_tex_dim,
+                        )
+                        .map(|plan| (k, plan))
                     })
                 });
+
+        // Pre-upload any uncached mesh / material assets once so both the main pass and per-cascade
+        // shadow loops borrow `&[GpuSubMesh3d]` in-place with zero per-frame `Vec` cloning.
+        for item in &extracted.meshes {
+            let _ = self.cache.ensure_mesh(gpu, &item.mesh, assets);
+            for mh in &item.materials {
+                let _ = self.cache.ensure_material(gpu, mh, assets);
+            }
+        }
 
         let frustum = Frustum3d::from_view_proj(view_proj);
         let cam_pos = cam_tr.position;
         let mut culled_submeshes = 0u32;
 
         for item in &extracted.meshes {
-            let Some(gpu_mesh) = self.cache.ensure_mesh(gpu, &item.mesh, assets) else {
+            let mesh_id = item.mesh.id().raw();
+            let Some(gpu_mesh) = self.cache.get_mesh(mesh_id) else {
                 continue;
             };
-            let submeshes = gpu_mesh.submeshes.clone();
-            let mesh_id = item.mesh.id().raw();
 
-            for sm in submeshes {
+            for sm in &gpu_mesh.submeshes {
                 let world_aabb = sm.local_aabb.transformed(item.world_matrix);
                 if !frustum.intersects_aabb(&world_aabb) {
                     culled_submeshes += 1;
@@ -776,7 +824,7 @@ impl Mesh3dState {
                     .materials
                     .get(sm.material_slot)
                     .or_else(|| item.materials.first())
-                    .and_then(|mh| self.cache.ensure_material(gpu, mh, assets));
+                    .and_then(|mh| self.cache.lookup_material_id(mh));
                 let gpu_mat = self.cache.get_material(mat_id);
                 let alpha_blend = matches!(gpu_mat.alpha_mode, AlphaMode3d::Blend);
                 let pipeline = PipelineKey3d {
@@ -860,6 +908,7 @@ impl Mesh3dState {
         let drawn_main_submeshes = self.instances.len() as u32;
         let mut shadow_passes = 0u32;
         let mut shadow_caster_draws = 0u32;
+        let mut shadow_ubo_writes = 0u32;
 
         if let Some((shadow_dir_idx, plan)) = shadow_selection {
             // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`.
@@ -895,36 +944,31 @@ impl Mesh3dState {
                 self.bound_shadow_atlas_size = Some(plan.atlas_size);
             }
 
-            let desired_bias_key = (plan.constant_depth_bias, plan.slope_depth_bias.to_bits());
-            if self.shadow_bias_key != desired_bias_key {
-                let bias_state = wgpu::DepthBiasState {
-                    constant: plan.constant_depth_bias,
-                    slope_scale: plan.slope_depth_bias,
-                    clamp: 0.0,
-                };
-                self.shadow_opaque_pipelines = std::array::from_fn(|idx| {
-                    let key = ShadowPipelineKey3d::from_variant_index(idx, false);
-                    create_shadow3d_pipeline(
+            // Lazily compile `shadow3d.wgsl` pipelines on the first shadowed frame; only rebuild
+            // hardware pipelines when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
+            // (receiver & normal-offset biases live purely in `Shadow3dUniform`).
+            let sp = match self.shadow_pipelines {
+                Some(ref mut sp) => {
+                    sp.ensure_hardware_depth_bias(
                         &gpu.device,
-                        &self.shadow_shader,
-                        &self.shadow_opaque_layout,
-                        key,
-                        bias_state,
-                    )
-                });
-                self.shadow_mask_pipelines = std::array::from_fn(|idx| {
-                    let key = ShadowPipelineKey3d::from_variant_index(idx, true);
-                    create_shadow3d_pipeline(
+                        plan.constant_depth_bias,
+                        plan.slope_depth_bias,
+                    );
+                    sp
+                }
+                None => {
+                    let compiled = CompiledShadowPipelines3d::new(
                         &gpu.device,
-                        &self.shadow_shader,
-                        &self.shadow_mask_layout,
-                        key,
-                        bias_state,
-                    )
-                });
-                self.shadow_bias_key = desired_bias_key;
-            }
+                        self.cache.material_layout(),
+                        plan.constant_depth_bias,
+                        plan.slope_depth_bias,
+                    );
+                    self.shadow_pipelines.insert(compiled)
+                }
+            };
 
+            let fade_start = 0.9 * plan.max_distance;
+            let inv_fade_span = 1.0 / (0.1 * plan.max_distance).max(1.0e-4);
             let shadow_u = Shadow3dUniform {
                 cascade_view_proj: [
                     plan.cascades[0].view_proj.to_cols_array_2d(),
@@ -946,9 +990,15 @@ impl Mesh3dState {
                 ],
                 bias_and_inv_atlas: [
                     plan.normal_bias_texels,
-                    plan.receiver_depth_bias,
+                    plan.cascades[0].receiver_depth_bias_ndc,
                     1.0 / (plan.atlas_size.x.max(1) as f32),
                     1.0 / (plan.atlas_size.y.max(1) as f32),
+                ],
+                cascade1_bias_and_fade: [
+                    plan.cascades[1].receiver_depth_bias_ndc,
+                    fade_start,
+                    inv_fade_span,
+                    0.0,
                 ],
                 flags: [
                     1,
@@ -959,6 +1009,8 @@ impl Mesh3dState {
             };
             gpu.queue
                 .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&shadow_u));
+            self.shadow_ubo_is_disabled = false;
+            shadow_ubo_writes += 1;
 
             self.active_shadow_cascades = plan.cascade_count;
             shadow_passes = plan.cascade_count as u32;
@@ -969,24 +1021,21 @@ impl Mesh3dState {
                 let cu = ShadowCascadeUniform {
                     view_proj: cascade.view_proj.to_cols_array_2d(),
                 };
-                gpu.queue.write_buffer(
-                    &self.shadow_cascade_buffers[ci],
-                    0,
-                    bytemuck::bytes_of(&cu),
-                );
+                gpu.queue
+                    .write_buffer(&sp.cascade_buffers[ci], 0, bytemuck::bytes_of(&cu));
+                shadow_ubo_writes += 1;
 
                 self.scratch_shadow.clear();
                 for item in &extracted.meshes {
                     if !item.cast_shadows {
                         continue;
                     }
-                    let Some(gpu_mesh) = self.cache.ensure_mesh(gpu, &item.mesh, assets) else {
+                    let mesh_id = item.mesh.id().raw();
+                    let Some(gpu_mesh) = self.cache.get_mesh(mesh_id) else {
                         continue;
                     };
-                    let submeshes = gpu_mesh.submeshes.clone();
-                    let mesh_id = item.mesh.id().raw();
 
-                    for sm in submeshes {
+                    for sm in &gpu_mesh.submeshes {
                         let world_aabb = sm.local_aabb.transformed(item.world_matrix);
                         if !cascade.intersects_aabb_shadow_caster(&world_aabb) {
                             continue;
@@ -995,7 +1044,7 @@ impl Mesh3dState {
                             .materials
                             .get(sm.material_slot)
                             .or_else(|| item.materials.first())
-                            .and_then(|mh| self.cache.ensure_material(gpu, mh, assets));
+                            .and_then(|mh| self.cache.lookup_material_id(mh));
                         let gpu_mat = self.cache.get_material(mat_id);
                         if matches!(gpu_mat.alpha_mode, AlphaMode3d::Blend)
                             && !item.blend_shadow_opted_in
@@ -1069,7 +1118,11 @@ impl Mesh3dState {
                 shadow_caster_draws += self.shadow_batches[ci].len() as u32;
             }
         } else {
-            if self.bound_shadow_atlas_size.is_some() {
+            // Immediately release any resident `Depth24Plus` shadow atlas and rebind the `1×1`
+            // fallback texture once on transition so disabled/absent frames keep `0` atlas VRAM
+            // and perform `0` steady-state `write_buffer` calls on `shadow_buffer`.
+            if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
+                self.shadow_atlas = None;
                 self.frame_bind_group = create_frame_bind_group(
                     &gpu.device,
                     &self.frame_layout,
@@ -1081,9 +1134,13 @@ impl Mesh3dState {
                 );
                 self.bound_shadow_atlas_size = None;
             }
-            let disabled_u = Shadow3dUniform::zeroed();
-            gpu.queue
-                .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&disabled_u));
+            if !self.shadow_ubo_is_disabled {
+                let disabled_u = Shadow3dUniform::zeroed();
+                gpu.queue
+                    .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&disabled_u));
+                self.shadow_ubo_is_disabled = true;
+                shadow_ubo_writes += 1;
+            }
         }
 
         if self.instances.len() > self.instance_capacity {
@@ -1098,6 +1155,11 @@ impl Mesh3dState {
             );
         }
 
+        let shadow_atlas_bytes = self
+            .shadow_atlas
+            .as_ref()
+            .map_or(0, |a| 4 * u64::from(a.size.x) * u64::from(a.size.y));
+
         self.stats = Mesh3dFrameStats {
             active: true,
             drawn_submeshes: drawn_main_submeshes,
@@ -1106,6 +1168,9 @@ impl Mesh3dState {
             directional_lights: dir_count as u32,
             shadow_passes,
             shadow_caster_draws,
+            shadow_pipelines_compiled: self.shadow_pipelines.is_some(),
+            shadow_atlas_bytes,
+            shadow_ubo_writes,
         };
         self.stats
     }
@@ -1122,7 +1187,7 @@ impl Mesh3dState {
         let mut total_draws = 0u32;
 
         if self.active_shadow_cascades > 0
-            && let Some(ref atlas) = self.shadow_atlas
+            && let (Some(atlas), Some(sp)) = (&self.shadow_atlas, &self.shadow_pipelines)
         {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("directional_shadow_3d_atlas_pass"),
@@ -1155,12 +1220,12 @@ impl Mesh3dState {
                     };
                     if bound_spipeline != Some(sbatch.pipeline) {
                         let pipe = if sbatch.pipeline.alpha_mask {
-                            &self.shadow_mask_pipelines[sbatch.pipeline.variant_index()]
+                            &sp.mask_pipelines[sbatch.pipeline.variant_index()]
                         } else {
-                            &self.shadow_opaque_pipelines[sbatch.pipeline.variant_index()]
+                            &sp.opaque_pipelines[sbatch.pipeline.variant_index()]
                         };
                         spass.set_pipeline(pipe);
-                        spass.set_bind_group(0, &self.shadow_cascade_bgs[ci], &[]);
+                        spass.set_bind_group(0, &sp.cascade_bgs[ci], &[]);
                         bound_spipeline = Some(sbatch.pipeline);
                         bound_smaterial = None;
                     }
@@ -1492,7 +1557,7 @@ mod tests {
             std::mem::size_of::<LightRig3dUniform>() % std::mem::size_of::<Vec4>(),
             0
         );
-        assert_eq!(std::mem::size_of::<Shadow3dUniform>(), 240);
+        assert_eq!(std::mem::size_of::<Shadow3dUniform>(), 256);
         assert_eq!(
             std::mem::size_of::<Shadow3dUniform>() % std::mem::size_of::<Vec4>(),
             0

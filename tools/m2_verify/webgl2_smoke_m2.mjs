@@ -1,17 +1,22 @@
-// Headless Chromium WebGL2 runtime smoke test for Patina Phase 2 3D M2/M3 (`first_light_3d`).
+// Headless Chromium WebGL2 runtime smoke & shadow-pixel verification for Patina Phase 2 3D M2–M4
+// (`first_light_3d`).
 // Serves the wasm-bindgen web bundle on an ephemeral localhost port, forces WebGL2
 // (disabling WebGPU so wgpu's WebGL2/glow backend + `#version 300 es` shaders execute in real
 // Chromium), logs Playwright package provenance AND `browser.version()`, waits for
-// `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10` + `0` console/page/WebGL
-// errors or `GL_INVALID` warnings, focuses the canvas and exercises all 3 `Tab` shading-mode
-// transitions while requiring all three `first_light_3d: shading mode -> ...` console lines and
-// real post-input `requestAnimationFrame` rendered frames, and prints the saved PNG's SHA-256.
+// `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10` + `shadow_passes=2` +
+// `0` console/page/WebGL errors or `GL_INVALID` warnings, exercises all 3 `Tab` shading modes,
+// pauses the diurnal sun clock (`Space`) for deterministic shadow placement, exercises all 3 `KeyC`
+// shadow modes while verifying live `RenderStats3d` (`shadow_passes`, `shadow_draws`, `atlas_bytes`),
+// captures BOTH `Shadows Off` and `Two Cascades (3x3 PCF)` WebGL2 frames, decodes raw PNG pixels,
+// and asserts deterministic courtyard floor cast-shadow darkening (`>= 0.08` linear/sRGB luma drop
+// vs sunlit stone AND vs `Shadows Off` at the exact same floor coordinates).
 
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { createRequire } from 'node:module';
+import { inflateSync } from 'node:zlib';
 
 const playwrightPkg = process.env.PATINA_PLAYWRIGHT_PKG || '/home/ubuntu/dbzfe-gfx/gfx/package.json';
 const require = createRequire(playwrightPkg);
@@ -23,6 +28,103 @@ const screenshotOut = process.argv[3] || '/home/ubuntu/WorkDIR/engine-wt/m2_webg
 if (!webDir) {
   console.error('Usage: node tools/m2_verify/webgl2_smoke_m2.mjs <web_bundle_dir> [screenshot_out]');
   process.exit(2);
+}
+
+function decodePngRgba8(pngBuf) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (pngBuf.length < 33 || !pngBuf.subarray(0, 8).equals(sig)) {
+    throw new Error('Invalid PNG signature');
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatParts = [];
+  while (pos + 8 <= pngBuf.length) {
+    const len = pngBuf.readUInt32BE(pos);
+    const tag = pngBuf.toString('ascii', pos + 4, pos + 8);
+    const payload = pngBuf.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (tag === 'IHDR') {
+      width = payload.readUInt32BE(0);
+      height = payload.readUInt32BE(4);
+      bitDepth = payload[8];
+      colorType = payload[9];
+    } else if (tag === 'IDAT') {
+      idatParts.push(payload);
+    } else if (tag === 'IEND') {
+      break;
+    }
+  }
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(`Unsupported PNG bitDepth=${bitDepth} colorType=${colorType}`);
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = inflateSync(Buffer.concat(idatParts));
+  const out = new Uint8Array(width * height * 4);
+  let prevRow = new Uint8Array(stride);
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * (stride + 1);
+    const fType = raw[rowOff];
+    const row = new Uint8Array(raw.subarray(rowOff + 1, rowOff + 1 + stride));
+    if (fType === 1) {
+      for (let i = bpp; i < stride; i += 1) row[i] = (row[i] + row[i - bpp]) & 0xff;
+    } else if (fType === 2) {
+      for (let i = 0; i < stride; i += 1) row[i] = (row[i] + prevRow[i]) & 0xff;
+    } else if (fType === 3) {
+      for (let i = 0; i < stride; i += 1) {
+        const left = i >= bpp ? row[i - bpp] : 0;
+        row[i] = (row[i] + ((left + prevRow[i]) >> 1)) & 0xff;
+      }
+    } else if (fType === 4) {
+      for (let i = 0; i < stride; i += 1) {
+        const a = i >= bpp ? row[i - bpp] : 0;
+        const b = prevRow[i];
+        const c = i >= bpp ? prevRow[i - bpp] : 0;
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        row[i] = (row[i] + pr) & 0xff;
+      }
+    }
+    prevRow = row;
+    for (let x = 0; x < width; x += 1) {
+      const dst = (y * width + x) * 4;
+      const src = x * bpp;
+      out[dst] = row[src];
+      out[dst + 1] = row[src + 1];
+      out[dst + 2] = row[src + 2];
+      out[dst + 3] = bpp === 4 ? row[src + 3] : 255;
+    }
+  }
+  return { width, height, rgba: out };
+}
+
+function srgbToLinear(u8) {
+  const c = u8 / 255.0;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function patchLinearLuma(decoded, cx, cy, halfRadius = 2) {
+  let sum = 0.0;
+  let count = 0;
+  for (let dy = -halfRadius; dy <= halfRadius; dy += 1) {
+    const y = Math.min(Math.max(cy + dy, 0), decoded.height - 1);
+    for (let dx = -halfRadius; dx <= halfRadius; dx += 1) {
+      const x = Math.min(Math.max(cx + dx, 0), decoded.width - 1);
+      const off = (y * decoded.width + x) * 4;
+      const r = srgbToLinear(decoded.rgba[off]);
+      const g = srgbToLinear(decoded.rgba[off + 1]);
+      const b = srgbToLinear(decoded.rgba[off + 2]);
+      sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      count += 1;
+    }
+  }
+  return sum / Math.max(count, 1);
 }
 
 const MIME = {
@@ -90,10 +192,22 @@ const EXPECTED_TAB_MODE_LINES = [
   'first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)',
 ];
 
-const EXPECTED_SHADOW_MODE_LINES = [
-  '[first_light_3d] shadow_mode=One Cascade (3x3 PCF)',
-  '[first_light_3d] shadow_mode=Shadows Off',
-  '[first_light_3d] shadow_mode=Two Cascades (3x3 PCF)',
+const EXPECTED_SHADOW_MODES = [
+  {
+    label: '[first_light_3d] shadow_mode=One Cascade (3x3 PCF)',
+    expectedPasses: 1,
+    expectActive: true,
+  },
+  {
+    label: '[first_light_3d] shadow_mode=Shadows Off',
+    expectedPasses: 0,
+    expectActive: false,
+  },
+  {
+    label: '[first_light_3d] shadow_mode=Two Cascades (3x3 PCF)',
+    expectedPasses: 2,
+    expectActive: true,
+  },
 ];
 
 let browser;
@@ -120,9 +234,6 @@ try {
   });
   const page = await context.newPage();
 
-  // Explicitly mask `navigator.gpu` before any module executes so `wgpu` unconditionally takes the
-  // WebGL2 (`Backend::Gl` / `glow`) browser codepath (`ADR-0010` §4.3 & §6), and prevent browser
-  // default focus-traversal on `Tab` from blurring the Winit canvas during the 3-mode cycle.
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'gpu', {
       get: () => undefined,
@@ -131,7 +242,7 @@ try {
     window.addEventListener(
       'keydown',
       (ev) => {
-        if (ev.key === 'Tab') {
+        if (ev.key === 'Tab' || ev.code === 'Space') {
           ev.preventDefault();
         }
       },
@@ -142,6 +253,7 @@ try {
   const consoleLogs = [];
   const tabModeLines = [];
   const shadowModeLines = [];
+  const pauseLines = [];
   const errors = [];
   let readyLine = null;
   const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
@@ -160,6 +272,9 @@ try {
     }
     if (text.includes('[first_light_3d] shadow_mode=')) {
       shadowModeLines.push(text.trim());
+    }
+    if (text.includes('first_light_3d: clock paused =')) {
+      pauseLines.push(text.trim());
     }
   });
   page.on('pageerror', (err) => {
@@ -188,8 +303,11 @@ try {
     console.error(`Expected WebGL2 Backend::Gl, got: ${readyLine}`);
     process.exit(1);
   }
-  if (!readyLine.includes('shadow_passes=2')) {
-    console.error(`Expected M4 2-cascade shadow prepass active on startup (shadow_passes=2), got: ${readyLine}`);
+  const readyStats = readyLine.match(/shadow_passes=(\d+)\s+shadow_draws=(\d+)\s+atlas_bytes=(\d+)/);
+  if (!readyStats || Number(readyStats[1]) !== 2 || Number(readyStats[2]) <= 0 || Number(readyStats[3]) <= 0) {
+    console.error(
+      `Expected startup 2-cascade shadow prepass (shadow_passes=2, shadow_draws>0, atlas_bytes>0), got: ${readyLine}`
+    );
     process.exit(1);
   }
   const subMatch = readyLine.match(/submeshes=(\d+)/);
@@ -199,9 +317,6 @@ try {
     process.exit(1);
   }
 
-  // Focus the Winit canvas explicitly, then exercise all 3 `Tab` shading-mode switches
-  // (`Side-by-Side` -> `All PBR` -> `All StylizedBanded` -> `Side-by-Side`), awaiting 3 rendered
-  // `requestAnimationFrame` frames after each press and verifying each expected mode console line!
   await page.evaluate(() => {
     const c = document.querySelector('canvas');
     if (c) {
@@ -231,7 +346,26 @@ try {
     }
   }
 
-  for (let press = 0; press < EXPECTED_SHADOW_MODE_LINES.length; press += 1) {
+  // Pause the diurnal sun clock (`Space`) so `Shadows Off` and `Two Cascades` share an identical
+  // frozen sun angle for pixel-exact cast-shadow darkening assertions.
+  {
+    const prevPauses = pauseLines.length;
+    await page.keyboard.press('Space');
+    const pauseDeadline = Date.now() + 5000;
+    while (pauseLines.length <= prevPauses && errors.length === 0 && Date.now() < pauseDeadline) {
+      await waitRenderedAnimationFrames(page, 1);
+    }
+    await waitRenderedAnimationFrames(page, 2);
+    const pauseLine = pauseLines[pauseLines.length - 1] || '<missing>';
+    if (!pauseLine.includes('clock paused = true')) {
+      console.error(`Expected Space to pause clock, got: ${pauseLine}`);
+      process.exit(1);
+    }
+  }
+
+  let shadowsOffPng = null;
+  for (let press = 0; press < EXPECTED_SHADOW_MODES.length; press += 1) {
+    const spec = EXPECTED_SHADOW_MODES[press];
     const prevCount = shadowModeLines.length;
     await page.keyboard.press('KeyC');
     const shadowDeadline = Date.now() + 5000;
@@ -239,15 +373,38 @@ try {
       await waitRenderedAnimationFrames(page, 1);
     }
     await waitRenderedAnimationFrames(page, 3);
-    const expectedSub = EXPECTED_SHADOW_MODE_LINES[press];
     const observed = shadowModeLines[press] || '<missing>';
     console.log(`WEBGL2_SHADOW_MODE_${press + 1}=${observed}`);
-    if (!observed.includes(expectedSub)) {
+    if (!observed.includes(spec.label)) {
       console.error(
-        `Expected KeyC press ${press + 1} to log "${expectedSub}", got "${observed}".\nCONSOLE_TRANSCRIPT:\n` +
+        `Expected KeyC press ${press + 1} to log "${spec.label}", got "${observed}".\nCONSOLE_TRANSCRIPT:\n` +
           consoleLogs.join('\n')
       );
       process.exit(1);
+    }
+    const m = observed.match(/shadow_passes=(\d+)\s+shadow_draws=(\d+)\s+atlas_bytes=(\d+)/);
+    if (!m) {
+      console.error(`Missing live RenderStats3d counters in "${observed}"`);
+      process.exit(1);
+    }
+    const passes = Number(m[1]);
+    const draws = Number(m[2]);
+    const atlasBytes = Number(m[3]);
+    if (passes !== spec.expectedPasses) {
+      console.error(`Expected shadow_passes=${spec.expectedPasses} for "${spec.label}", got ${passes}`);
+      process.exit(1);
+    }
+    if (spec.expectActive) {
+      if (!(draws > 0 && atlasBytes > 0)) {
+        console.error(`Expected shadow_draws>0 && atlas_bytes>0 for "${spec.label}", got draws=${draws} bytes=${atlasBytes}`);
+        process.exit(1);
+      }
+    } else {
+      if (!(draws === 0 && atlasBytes === 0)) {
+        console.error(`Expected shadow_draws==0 && atlas_bytes==0 for Shadows Off, got draws=${draws} bytes=${atlasBytes}`);
+        process.exit(1);
+      }
+      shadowsOffPng = await page.screenshot({ type: 'png' });
     }
   }
 
@@ -269,10 +426,47 @@ try {
 
   await page.screenshot({ path: screenshotOut });
   const pngBytes = await readFile(screenshotOut);
-  if (pngBytes.length < 2500) {
-    console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) — possible blank canvas`);
+  if (pngBytes.length < 2500 || !shadowsOffPng) {
+    console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) or missing Shadows Off frame`);
     process.exit(1);
   }
+
+  // Decode both `Shadows Off` and `Two Cascades (3x3 PCF)` 960x540 PNGs and assert real WebGL2
+  // cast-shadow darkening on the courtyard stone floor!
+  const decOff = decodePngRgba8(shadowsOffPng);
+  const decOn = decodePngRgba8(pngBytes);
+  // Sunlit open foreground courtyard stone `(480, 462)` vs shadowed courtyard floor patches west-northwest
+  // of the right fin wall `(544, 360)` and west-northwest of the left PBR sphere `(224, 280)`:
+  const litOff = patchLinearLuma(decOff, 480, 462, 3);
+  const litOn = patchLinearLuma(decOn, 480, 462, 3);
+  const rightShadowOff = patchLinearLuma(decOff, 544, 360, 3);
+  const rightShadowOn = patchLinearLuma(decOn, 544, 360, 3);
+  const leftShadowOff = patchLinearLuma(decOff, 224, 280, 3);
+  const leftShadowOn = patchLinearLuma(decOn, 224, 280, 3);
+
+  const litVsRightDrop = litOn - rightShadowOn;
+  const offVsOnRightDrop = rightShadowOff - rightShadowOn;
+  const litVsLeftDrop = litOn - leftShadowOn;
+  const offVsOnLeftDrop = leftShadowOff - leftShadowOn;
+  console.log(
+    `WEBGL2_PIXEL_SHADOW_VERIFY lit_off=${litOff.toFixed(4)} lit_2c=${litOn.toFixed(4)} ` +
+      `right_off=${rightShadowOff.toFixed(4)} right_2c=${rightShadowOn.toFixed(4)} ` +
+      `left_off=${leftShadowOff.toFixed(4)} left_2c=${leftShadowOn.toFixed(4)} ` +
+      `drop_lit_vs_right=${litVsRightDrop.toFixed(4)} drop_off_vs_2c_right=${offVsOnRightDrop.toFixed(4)} ` +
+      `drop_lit_vs_left=${litVsLeftDrop.toFixed(4)} drop_off_vs_2c_left=${offVsOnLeftDrop.toFixed(4)}`
+  );
+
+  if (Math.abs(litOff - litOn) > 0.03) {
+    console.error(`Unoccluded lit courtyard probe shifted unexpectedly between Shadows Off (${litOff}) and Two Cascades (${litOn})`);
+    process.exit(1);
+  }
+  if (!(litVsRightDrop >= 0.08 && offVsOnRightDrop >= 0.08 && litVsLeftDrop >= 0.08 && offVsOnLeftDrop >= 0.08)) {
+    console.error(
+      `WebGL2 cast-shadow luma drop below 0.08 threshold: right=(${litVsRightDrop.toFixed(4)}, ${offVsOnRightDrop.toFixed(4)}) left=(${litVsLeftDrop.toFixed(4)}, ${offVsOnLeftDrop.toFixed(4)})`
+    );
+    process.exit(1);
+  }
+
   const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
   console.log(
     `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`

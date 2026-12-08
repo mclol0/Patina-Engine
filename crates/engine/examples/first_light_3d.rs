@@ -28,7 +28,7 @@ use engine::mesh::{
     encode_multi_node_glb, icosphere, load_glb_from_bytes, plane, torus, uv_sphere,
 };
 use engine::prelude::*;
-use engine::render::mesh3d::{DirectionalShadowSettings3d, Mesh3dFrameStats, spawn_gltf_scene};
+use engine::render::mesh3d::{DirectionalShadowSettings3d, RenderStats3d, spawn_gltf_scene};
 use engine::render::{DirectionalLight, RenderFrameStats, RenderPlugin, SkyLight};
 
 const INTERNAL_3D: UVec2 = UVec2::new(320, 180);
@@ -570,7 +570,6 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
     if toggle_shadows {
         state.shadow_mode = state.shadow_mode.next();
         res.insert(state.shadow_mode.to_settings());
-        log::info!("[first_light_3d] shadow_mode={}", state.shadow_mode.label());
     }
 
     let yaw_delta = (f32::from(u8::from(orbit_right)) - f32::from(u8::from(orbit_left))) * 1.4 * dt;
@@ -759,7 +758,8 @@ fn main() {
     app.add_system(Stage::Update, update_showcase);
 
     let mut rendered_frames: u64 = 0;
-    app.add_render_system(move |_render_world, _res, render_res| {
+    let mut last_logged_shadow_key: Option<(bool, usize)> = Some((true, 2));
+    app.add_render_system(move |_render_world, res, render_res| {
         let Some(stats) = render_res.get::<RenderFrameStats>() else {
             return;
         };
@@ -767,13 +767,40 @@ fn main() {
             return;
         }
         rendered_frames += 1;
+        let s3d = render_res
+            .get::<RenderStats3d>()
+            .copied()
+            .unwrap_or_default();
+
+        if let Some(cur_shadow) = res.get::<DirectionalShadowSettings3d>().copied() {
+            let cur_key = (cur_shadow.enabled, cur_shadow.config.cascades.count());
+            if last_logged_shadow_key != Some(cur_key) {
+                last_logged_shadow_key = Some(cur_key);
+                let mode_label = res
+                    .get::<ShowcaseState>()
+                    .map(|s| s.shadow_mode.label())
+                    .unwrap_or_else(|| {
+                        if !cur_shadow.enabled {
+                            "Shadows Off"
+                        } else if cur_shadow.config.cascades.count() == 1 {
+                            "One Cascade (3x3 PCF)"
+                        } else {
+                            "Two Cascades (3x3 PCF)"
+                        }
+                    });
+                log::info!(
+                    "[first_light_3d] shadow_mode={} shadow_passes={} shadow_draws={} atlas_bytes={}",
+                    mode_label,
+                    s3d.shadow_passes,
+                    s3d.shadow_caster_draws,
+                    s3d.shadow_atlas_bytes,
+                );
+            }
+        }
+
         if rendered_frames == 3 || rendered_frames.is_multiple_of(120) {
-            let s3d = render_res
-                .get::<Mesh3dFrameStats>()
-                .copied()
-                .unwrap_or_default();
             log::info!(
-                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} shadow_passes={} shadow_draws={} total_draws={}",
+                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} shadow_passes={} shadow_draws={} atlas_bytes={} total_draws={}",
                 rendered_frames,
                 stats.backend,
                 stats.logical_size.x,
@@ -783,6 +810,7 @@ fn main() {
                 s3d.draw_calls,
                 s3d.shadow_passes,
                 s3d.shadow_caster_draws,
+                s3d.shadow_atlas_bytes,
                 stats.draw_calls,
             );
         }

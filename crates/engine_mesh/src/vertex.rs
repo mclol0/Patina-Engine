@@ -103,7 +103,9 @@ pub struct MeshInstanceGpu {
     pub model_col3: [f32; 4],
     /// `.xyz` = column 0 of inverse-transpose 3×3 normal matrix; `.w` = determinant sign (`±1.0`).
     pub normal_col0: [f32; 4],
-    /// `.xyz` = column 1 of inverse-transpose 3×3 normal matrix; `.w` = reserved (`0.0`).
+    /// `.xyz` = column 1 of inverse-transpose 3×3 normal matrix; `.w` = directional shadow-receiver
+    /// opt-out flag (`0.0` = receive directional shadows, `1.0` = opt out / force `v_k = 1.0` when
+    /// [`Mesh3d::receive_shadows`] is `false`).
     pub normal_col1: [f32; 4],
     /// `.xyz` = column 2 of inverse-transpose 3×3 normal matrix; `.w` = reserved (`0.0`).
     pub normal_col2: [f32; 4],

@@ -103,8 +103,7 @@ fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     !crc
 }
 
-/// Encodes a spec-valid `4096×4096` `RGBA8` PNG (`64 MiB` decoded) using `Compression::Fast` and
-/// `Filter::Up` so constant-colour rows compress cleanly to `~65 KiB`.
+/// Encodes raw bytes as standard RFC 4648 Base64 ASCII for `data:image/png;base64,...` URI tests.
 fn encode_base64(bytes: &[u8]) -> String {
     const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let out_len = bytes.len().div_ceil(3) * 4;
@@ -137,9 +136,9 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// Encodes a spec-valid `4096×4096` `RGBA8` PNG (`64 MiB` decoded) whose first `noise_rows` rows
-/// carry deterministic uncompressible LCG bytes (`~5.8 MiB` raw PNG when `noise_rows = 360`, so two
-/// `data:image/png;base64,...` URIs saturate `MAX_GLTF_JSON_BYTES = 16 MiB` while staging `~11.6 MiB`
-/// of raw `data:`-URI PNG bytes in Stage 1!).
+/// carry deterministic uncompressible LCG bytes (`~5.9 MiB` raw PNG per image when `noise_rows = 285`,
+/// so two `data:image/png;base64,...` URIs produce a `~15.8 MiB` JSON chunk saturating
+/// `MAX_GLTF_JSON_BYTES = 16 MiB` while staging `~11.8 MiB` of raw `data:`-URI PNG bytes in Stage 1).
 fn make_4096x4096_noisy_rgba_png(seed: u64, noise_rows: usize, fill_rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; 4096 * 4096 * 4];
     let noisy_bytes = (noise_rows.min(4096)) * 4096 * 4;
@@ -165,6 +164,8 @@ fn make_4096x4096_noisy_rgba_png(seed: u64, noise_rows: usize, fill_rgba: [u8; 4
     out
 }
 
+/// Encodes a spec-valid `4096×4096` `RGBA8` PNG (`64 MiB` decoded) using `Compression::Fast` and
+/// `Filter::Up` so constant-colour rows compress cleanly to `~65 KiB`.
 fn make_4096x4096_solid_rgba_png(rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; 4096 * 4096 * 4];
     for px in pixels.as_chunks_mut::<4>().0 {

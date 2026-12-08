@@ -59,8 +59,10 @@ struct Shadow3dUniform {
     cascade_uv_bounds: array<vec4<f32>, 2>,
     // x: cascade_0_split_far, y: max_distance, z: cascade_0_world_texel_size, w: cascade_1_world_texel_size
     splits_and_texel_sizes: vec4<f32>,
-    // x: normal_bias_texels, y: receiver_depth_bias, z: 1.0 / atlas_width, w: 1.0 / atlas_height
+    // x: normal_bias_texels, y: cascade_0_receiver_depth_bias_ndc, z: 1.0 / atlas_width, w: 1.0 / atlas_height
     bias_and_inv_atlas: vec4<f32>,
+    // x: cascade_1_receiver_depth_bias_ndc, y: fade_start_distance (0.9 * max_distance), z: inv_fade_span, w: reserved
+    cascade1_bias_and_fade: vec4<f32>,
     // x: enabled (0/1), y: cascade_count (1/2), z: shadowed_dir_index (0..3), w: pcf_3x3 (0/1)
     flags: vec4<u32>,
 };
@@ -158,20 +160,18 @@ fn sample_shadow_cascade(
     bounds: vec4<f32>,
     tile_uv: vec2<f32>,
     clip_z: f32,
+    receiver_depth_bias_ndc: f32,
 ) -> f32 {
-    let uv_center = tile_uv * scale_off.xy + scale_off.zw;
-    let depth_ref = clamp(clip_z - shadows.bias_and_inv_atlas.y, 0.0, 1.0);
+    let raw_uv_center = tile_uv * scale_off.xy + scale_off.zw;
+    let clamped_center = clamp(raw_uv_center, bounds.xy, bounds.zw);
+    let depth_ref = clamp(clip_z - receiver_depth_bias_ndc, 0.0, 1.0);
     let texel_step = shadows.bias_and_inv_atlas.zw;
 
     if (shadows.flags.w != 0u) {
         var acc: f32 = 0.0;
         for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
             for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-                let uv = clamp(
-                    uv_center + vec2<f32>(f32(dx), f32(dy)) * texel_step,
-                    bounds.xy,
-                    bounds.zw,
-                );
+                let uv = clamped_center + vec2<f32>(f32(dx), f32(dy)) * texel_step;
                 acc = acc + textureSampleCompareLevel(
                     shadow_atlas_tex,
                     shadow_comp_sampler,
@@ -186,7 +186,7 @@ fn sample_shadow_cascade(
     // `pcf_3x3 == false`: snap to exact shadow texel centre so the linear comparison sampler
     // evaluates a crisp 1-tap binary `{0.0, 1.0}` comparison step without needing a 2nd sampler.
     let snapped_uv = clamp(
-        (floor(uv_center / max(texel_step, vec2<f32>(1e-6))) + vec2<f32>(0.5)) * texel_step,
+        (floor(raw_uv_center / max(texel_step, vec2<f32>(1e-6))) + vec2<f32>(0.5)) * texel_step,
         bounds.xy,
         bounds.zw,
     );
@@ -204,9 +204,14 @@ fn evaluate_directional_shadow(
     let view_pos = frame.view * vec4<f32>(world_pos, 1.0);
     let view_depth = -view_pos.z;
     let max_dist = shadows.splits_and_texel_sizes.y;
-    if (view_depth > max_dist) {
+    if (view_depth >= max_dist) {
         return 1.0;
     }
+
+    // Smooth final-10% max-distance shadow fade (`1.0` at `<= 0.9 * max_dist` -> `0.0` at `max_dist`).
+    let fade_start = shadows.cascade1_bias_and_fade.y;
+    let inv_fade_span = shadows.cascade1_bias_and_fade.z;
+    let distance_fade = clamp(1.0 - max(view_depth - fade_start, 0.0) * inv_fade_span, 0.0, 1.0);
 
     let slope_scale = clamp(1.0 - max(dot(n_geom, l_dir), 0.0), 0.20, 1.0);
     let normal_bias_texels = shadows.bias_and_inv_atlas.x;
@@ -217,51 +222,58 @@ fn evaluate_directional_shadow(
     let tile_uv_c0 = vec2<f32>(clip_c0.x * 0.5 + 0.5, 0.5 - clip_c0.y * 0.5);
 
     if (shadows.flags.y <= 1u) {
-        if (any(tile_uv_c0 < vec2<f32>(0.002))
-            || any(tile_uv_c0 > vec2<f32>(0.998))
+        if (any(tile_uv_c0 < vec2<f32>(0.0))
+            || any(tile_uv_c0 > vec2<f32>(1.0))
             || clip_c0.z > 1.0)
         {
             return 1.0;
         }
-        return sample_shadow_cascade(
+        let raw_vis = sample_shadow_cascade(
             shadows.cascade_uv_scale_offset[0],
             shadows.cascade_uv_bounds[0],
             tile_uv_c0,
             clip_c0.z,
+            shadows.bias_and_inv_atlas.y,
         );
+        return mix(1.0, raw_vis, distance_fade);
     }
 
-    // 2-cascade inner-margin selection: prefer Cascade 0 while inside its split & safe inner UV box,
+    // 2-cascade selection: prefer Cascade 0 while inside its split & `[0, 1]²` tile (protected by
+    // the >= 2.0-texel post-snap guard margin and `1.5`-texel `cascade_uv_bounds` inset),
     // seamlessly falling back to Cascade 1 across `[split_0, max_distance]`.
     let in_c0_split = view_depth <= shadows.splits_and_texel_sizes.x;
-    let in_c0_box = all(tile_uv_c0 >= vec2<f32>(0.01))
-        && all(tile_uv_c0 <= vec2<f32>(0.99))
+    let in_c0_box = all(tile_uv_c0 >= vec2<f32>(0.0))
+        && all(tile_uv_c0 <= vec2<f32>(1.0))
         && clip_c0.z <= 1.0;
     if (in_c0_split && in_c0_box) {
-        return sample_shadow_cascade(
+        let raw_vis = sample_shadow_cascade(
             shadows.cascade_uv_scale_offset[0],
             shadows.cascade_uv_bounds[0],
             tile_uv_c0,
             clip_c0.z,
+            shadows.bias_and_inv_atlas.y,
         );
+        return mix(1.0, raw_vis, distance_fade);
     }
 
     let texel_c1 = shadows.splits_and_texel_sizes.w;
     let p_c1 = world_pos + n_geom * (normal_bias_texels * texel_c1 * slope_scale);
     let clip_c1 = shadows.cascade_view_proj[1] * vec4<f32>(p_c1, 1.0);
     let tile_uv_c1 = vec2<f32>(clip_c1.x * 0.5 + 0.5, 0.5 - clip_c1.y * 0.5);
-    if (any(tile_uv_c1 < vec2<f32>(0.002))
-        || any(tile_uv_c1 > vec2<f32>(0.998))
+    if (any(tile_uv_c1 < vec2<f32>(0.0))
+        || any(tile_uv_c1 > vec2<f32>(1.0))
         || clip_c1.z > 1.0)
     {
         return 1.0;
     }
-    return sample_shadow_cascade(
+    let raw_vis = sample_shadow_cascade(
         shadows.cascade_uv_scale_offset[1],
         shadows.cascade_uv_bounds[1],
         tile_uv_c1,
         clip_c1.z,
+        shadows.cascade1_bias_and_fade.x,
     );
+    return mix(1.0, raw_vis, distance_fade);
 }
 
 fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {

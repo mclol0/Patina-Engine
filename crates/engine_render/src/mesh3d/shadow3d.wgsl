@@ -1,9 +1,12 @@
 // Phase 2 3D Milestone M4 Directional Shadow Depth-Prepass Shader (ADR-0010 §4.3):
 // - Renders into a single-sampled (`sample_count: 1`) `Depth24Plus` 1-cascade (`S × S`) or
-//   2-cascade (`2*S × S <= 4096 × 2048`) 2D shadow atlas.
+//   2-cascade (`2*S × S`, clamped to `<= max_texture_dimension_2d`, e.g. `2048 × 1024` on
+//   spec-minimum WebGL2 `MAX_TEXTURE_SIZE = 2048`) 2D shadow atlas.
 // - Supports both `FrontFace::Ccw` and mirrored `FrontFace::Cw` (`det(M_3x3) < 0`) caster pipelines,
 //   zero non-zero `base_instance` / `base_vertex` draws, upstream vertex pancaking
-//   `clip.z = max(clip.z, 0.0)`, and `AlphaMode3d::Mask` alpha-cutout fragment discard.
+//   `clip.z = max(clip.z, 0.0)` (clamping occluders completely upstream of `z_max_light` onto
+//   `z_ndc = 0.0`; `depth_padding` keeps local geometry un-clamped so single large triangles do not
+//   straddle `z_ndc = 0.0`), and `AlphaMode3d::Mask` alpha-cutout fragment discard.
 // - 100% WebGL2 / GLSL ES 3.00 (`#version 300 es`) compatible.
 
 struct ShadowCascadeUniform {

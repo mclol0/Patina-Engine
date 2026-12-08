@@ -272,6 +272,11 @@ impl Mesh3dGpuCache {
         self.meshes.get(&id)
     }
 
+    pub(crate) fn lookup_material_id(&self, handle: &Handle<StandardMaterial3d>) -> Option<u64> {
+        let id = handle.id().raw();
+        self.materials.contains_key(&id).then_some(id)
+    }
+
     pub(crate) fn ensure_material(
         &mut self,
         gpu: &GpuContext,

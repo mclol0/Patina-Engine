@@ -5,9 +5,10 @@
 // 1. Runs the native `gltf_hostile_memory` binary once with `PATINA_HOSTILE_WRITE_CORPUS_DIR`
 //    to materialize all `.glb` fixtures into `TMPDIR/patina_wasi_corpus_<pid>` OUTSIDE Wasm.
 // 2. Compiles the `wasm32-wasip1` `gltf_hostile_memory-*.wasm` module once, then instantiates a
-//    **brand-new `WebAssembly.Instance` + `new WASI()` per case** (`calibration_8mib` + all 10
-//    hostile shapes + `max_budget_valid_glb`), measuring linear-memory high-water marks with zero
-//    fixture-builder pre-growth or cross-case allocator reuse.
+//    **brand-new `WebAssembly.Instance` + `new WASI()` per case** across all 15 cases
+//    (`calibration_8mib` + all 10 hostile shapes + all 4 max-budget valid `.glb` cases, including
+//    `max_budget_no_tangent_mixed_uv_data_uri_png`), measuring linear-memory high-water marks with
+//    zero fixture-builder pre-growth or cross-case allocator reuse.
 
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';

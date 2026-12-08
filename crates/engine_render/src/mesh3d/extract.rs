@@ -106,14 +106,50 @@ impl DirectionalShadowSettings3d {
         self.config.pcf_3x3 = pcf_3x3;
         self
     }
+
+    /// Overrides upstream caster depth padding in metres (`4.0..=2048.0`, default `40.0`).
+    #[inline]
+    pub fn with_depth_padding(mut self, depth_padding: f32) -> Self {
+        self.config.depth_padding = depth_padding;
+        self
+    }
+
+    /// Overrides physical receiver depth bias in world metres (`0.0..=1.0`, default `0.006`).
+    #[inline]
+    pub fn with_receiver_depth_bias_m(mut self, meters: f32) -> Self {
+        self.config.receiver_depth_bias_m = meters;
+        self
+    }
+
+    /// Overrides receiver world-space normal-offset bias in shadow texels (`0.0..=8.0`, default `0.85`).
+    #[inline]
+    pub fn with_normal_bias_texels(mut self, texels: f32) -> Self {
+        self.config.normal_bias_texels = texels;
+        self
+    }
+
+    /// Overrides hardware rasterizer constant and slope-scale depth biases.
+    #[inline]
+    pub fn with_hardware_depth_bias(mut self, constant: i32, slope_scale: f32) -> Self {
+        self.config.constant_depth_bias = constant;
+        self.config.slope_depth_bias = slope_scale;
+        self
+    }
 }
 
 /// Optional per-entity shadow-caster override component (`ADR-0010` `M4`).
 ///
-/// By default, `Mesh3d` entities with `cast_shadows: true` cast directional shadows from `Opaque`
-/// and `AlphaMode3d::Mask` submeshes while `AlphaMode3d::Blend` submeshes do not write opaque
-/// shadow depth. Attaching `ShadowCaster3d(false)` suppresses shadow casting for the entity;
-/// attaching `ShadowCaster3d(true)` also opts `AlphaMode3d::Blend` submeshes into shadow casting.
+/// Precedence and interaction with [`Mesh3d::cast_shadows`] and [`engine_mesh::AlphaMode3d`]:
+/// - If `Mesh3d::cast_shadows == false`, the entity never casts directional shadows regardless of
+///   `ShadowCaster3d`.
+/// - Without `ShadowCaster3d` (and `Mesh3d::cast_shadows == true`), `AlphaMode3d::Opaque` and
+///   `AlphaMode3d::Mask` submeshes cast directional shadows while `AlphaMode3d::Blend` submeshes do
+///   not write opaque shadow depth.
+/// - Attaching `ShadowCaster3d(false)` suppresses directional shadow casting for all submeshes on
+///   the entity without mutating [`Mesh3d`].
+/// - Attaching `ShadowCaster3d(true)` (when `Mesh3d::cast_shadows == true`) explicitly opts
+///   `AlphaMode3d::Blend` submeshes on the entity into opaque directional shadow casting alongside
+///   `Opaque` and `Mask` submeshes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShadowCaster3d(pub bool);
 

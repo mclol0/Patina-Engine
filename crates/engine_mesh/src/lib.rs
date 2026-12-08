@@ -45,9 +45,10 @@ pub use projection::{
 };
 pub use shadow::{
     DirectionalShadowConfig3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MAX_SHADOW_CASCADE_RESOLUTION,
-    MIN_SHADOW_CASCADE_RESOLUTION, SHADOW_CASCADE_GUARD_TEXELS, ShadowCascadeCount3d,
-    StabilizedDirectionalShadowPlan3d, StabilizedShadowCascade3d, build_world_origin_light_basis,
-    compute_stabilized_directional_cascades,
+    MIN_SHADOW_CASCADE_RESOLUTION, POST_SNAP_MIN_GUARD_TEXELS, SHADOW_CASCADE_GUARD_TEXELS,
+    ShadowCascadeCount3d, StabilizedDirectionalShadowPlan3d, StabilizedShadowCascade3d,
+    WEBGL2_SPEC_MIN_MAX_TEXTURE_DIMENSION_2D, build_world_origin_light_basis,
+    compute_stabilized_directional_cascades, compute_stabilized_directional_cascades_with_limit,
 };
 pub use vertex::{
     Aabb3d, BoundingSphere3d, IndexBuffer3d, Mesh3d, MeshAsset, MeshInstanceGpu,
