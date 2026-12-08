@@ -17,6 +17,7 @@ use engine_mesh::{
 use glam::{Mat4, Vec2, Vec3};
 
 use crate::components::PointLight2d;
+use crate::extract::interpolated_world_matrix;
 use crate::lighting::cpu::UP;
 use crate::lighting::cpu::shade::{CpuDirectional, CpuReference, CpuSky, e_ref};
 use crate::lighting::{
@@ -807,16 +808,21 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
 
     // Extract visible `PointLight2d + Option<&LightHeight>` and `SpotLight + Option<&LightHeight>`
     // independently of 2D `LightingSettings::enabled`, matching `lighting/extract.rs:218-288`
-    // (`ADR-0010` §3.3, §5.1 & Milestone `M5`).
+    // (`interpolated_world_matrix` across `Transform` / `PreviousTransform` / `GlobalTransform` /
+    // `Parent`, `ADR-0010` §3.3, §5.1 & Milestone `M5`).
     {
         let mut q = world.query::<(
             Entity,
             &PointLight2d,
             Option<&LightHeight>,
+            Option<&Transform>,
+            Option<&PreviousTransform>,
+            Option<&GlobalTransform>,
+            Option<&Parent>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        for (entity, light, height, vis, inh) in q.iter() {
+        for (entity, light, height, transform, previous, global, parent, vis, inh) in q.iter() {
             if hidden(vis, inh)
                 || !(light.radius.is_finite() && light.radius > 0.0)
                 || !(light.intensity.is_finite() && light.intensity > 0.0)
@@ -830,15 +836,8 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             if !lh.height.is_finite() {
                 continue;
             }
-            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
-                entity,
-                world,
-                alpha,
-                &mut scene.interp_cache,
-                &mut scene.scratch_chain,
-            ) else {
-                continue;
-            };
+            let world_matrix =
+                interpolated_world_matrix(transform, previous, global, parent, alpha);
             if !world_matrix.is_finite() {
                 continue;
             }
@@ -869,10 +868,14 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             Entity,
             &SpotLight,
             Option<&LightHeight>,
+            Option<&Transform>,
+            Option<&PreviousTransform>,
+            Option<&GlobalTransform>,
+            Option<&Parent>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        for (entity, spot, height, vis, inh) in q.iter() {
+        for (entity, spot, height, transform, previous, global, parent, vis, inh) in q.iter() {
             if hidden(vis, inh)
                 || !(spot.radius.is_finite() && spot.radius > 0.0)
                 || !(spot.intensity.is_finite() && spot.intensity > 0.0)
@@ -898,15 +901,8 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             if !lh.height.is_finite() {
                 continue;
             }
-            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
-                entity,
-                world,
-                alpha,
-                &mut scene.interp_cache,
-                &mut scene.scratch_chain,
-            ) else {
-                continue;
-            };
+            let world_matrix =
+                interpolated_world_matrix(transform, previous, global, parent, alpha);
             if !world_matrix.is_finite() {
                 continue;
             }
@@ -1189,5 +1185,87 @@ mod tests {
         let (ci_inv, co_inv) = sanitize_spot_cone_cosines(45.0, 20.0).unwrap();
         assert_eq!(ci_inv.to_bits(), co_inv.to_bits());
         assert!((co_inv - 20.0f32.to_radians().cos()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_local_lights_covers_hidden_spot_height_override_screen_vs_ground_z_offset_and_parented_matrix()
+     {
+        let mut world = World::new();
+        let mut res = Resources::new();
+        res.insert(world_space::PixelsPerMeter::new(16).unwrap());
+        let mut rw = Resources::new();
+
+        world.spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 4.0, 8.0),
+            Visibility::VISIBLE,
+        ));
+
+        // 1) Hidden `SpotLight`s (`Visibility::HIDDEN` and `InheritedVisibility(false)`) must drop:
+        let mut hid_spot = SpotLight::new(engine_core::Color::WHITE, 64.0, Vec3::NEG_Z);
+        hid_spot.intensity = 2.0;
+        world.spawn((Transform::IDENTITY, Visibility::HIDDEN, hid_spot));
+        world.spawn((Transform::IDENTITY, InheritedVisibility(false), hid_spot));
+
+        // 2) `SpotLight` without `LightHeight` falls back to `LightHeight::screen(spot.height)`:
+        //    At `plane = (16, 32)` and `spot.height = 48` (`ppm = 16`):
+        //    `from_plane((16, 32), 48) = (16, 32 + 48, 48) = (16, 80, 48)` -> `(1.0, 3.0, 5.0)` m!
+        let mut fallback_spot = SpotLight::new(engine_core::Color::WHITE, 64.0, Vec3::NEG_Z);
+        fallback_spot.height = 48.0;
+        let e_spot_fb = world.spawn((Transform::from_xyz(16.0, 32.0, 0.0), fallback_spot));
+
+        // 3) `SpotLight` with explicit `LightHeight::ground(24.0)` overrides `spot.height = 48.0`:
+        //    At `plane = (16, 32)` -> `(16, 32, 24)` -> `(1.0, 1.5, 2.0)` m!
+        let e_spot_ov = world.spawn((
+            Transform::from_xyz(16.0, 32.0, 0.0),
+            LightHeight::ground(24.0),
+            fallback_spot,
+        ));
+
+        // 4) Distinct `LightHeight::screen(32)` vs `LightHeight::ground(32)` Z-offset at same `plane = (-32, 64)`:
+        //    - `ground(32)`: `(-32, 64, 32)` px -> `(-2.0, 2.0, 4.0)` m
+        //    - `screen(32)`: `(-32, 64 + 32, 32) = (-32, 96, 32)` px -> `(-2.0, 2.0, 6.0)` m (`+2.0 m` `+Z_yup`!)
+        let e_pt_gnd = world.spawn((
+            Transform::from_xyz(-32.0, 64.0, 0.0),
+            LightHeight::ground(32.0),
+            PointLight2d::new(engine_core::Color::WHITE, 48.0),
+        ));
+        let e_pt_scr = world.spawn((
+            Transform::from_xyz(-32.0, 64.0, 0.0),
+            LightHeight::screen(32.0),
+            PointLight2d::new(engine_core::Color::WHITE, 48.0),
+        ));
+
+        // 5) Parented `PointLight2d` and `SpotLight` use `GlobalTransform` (matching 2D `lighting/extract.rs`):
+        let parent_e = world.spawn((Transform::from_xyz(999.0, 999.0, 0.0),));
+        let e_parented_pt = world.spawn((
+            Parent(parent_e),
+            Transform::from_xyz(999.0, 999.0, 0.0),
+            GlobalTransform(Mat4::from_translation(Vec3::new(80.0, -32.0, 0.0))),
+            LightHeight::ground(16.0),
+            PointLight2d::new(engine_core::Color::WHITE, 48.0),
+        ));
+
+        extract_mesh3d(&world, &res, &mut rw);
+        let scene = rw.get::<ExtractedScene3d>().expect("ExtractedScene3d");
+        assert_eq!(
+            scene.lights.locals.len(),
+            5,
+            "Both hidden SpotLights must be excluded"
+        );
+        let find = |e: Entity| {
+            scene
+                .lights
+                .locals
+                .iter()
+                .find(|l| l.stable_id == e.to_bits().get())
+                .unwrap()
+                .position_yup
+        };
+        assert_eq!(find(e_spot_fb), Vec3::new(1.0, 3.0, 5.0));
+        assert_eq!(find(e_spot_ov), Vec3::new(1.0, 1.5, 2.0));
+        assert_eq!(find(e_pt_gnd), Vec3::new(-2.0, 2.0, 4.0));
+        assert_eq!(find(e_pt_scr), Vec3::new(-2.0, 2.0, 6.0));
+        assert_eq!(find(e_parented_pt), Vec3::new(5.0, 1.0, -2.0));
     }
 }

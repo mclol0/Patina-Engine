@@ -144,8 +144,8 @@ fn look_settings_for(mode: LampBloomShowcaseMode) -> LookSettings {
         },
         bloom: BloomSettings {
             enabled: bloom_enabled,
-            threshold: 0.74,
-            intensity: 0.75,
+            threshold: 0.86,
+            intensity: 2.35,
             levels: 3,
             ..BloomSettings::default()
         },
@@ -323,12 +323,12 @@ fn build_lantern_emissive_image() -> ImageAsset {
         for x in 0..w {
             let dx = (x as f32 + 0.5 - 8.0) / 8.0;
             let dy = (y as f32 + 0.5 - 8.0) / 8.0;
-            let falloff = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.20, 1.0);
+            let falloff = (1.18 - (dx * dx + dy * dy).sqrt()).clamp(0.48, 1.0);
             let i = ((y * w + x) * 4) as usize;
             rgba8[i..i + 4].copy_from_slice(&[
                 (255.0 * falloff) as u8,
-                (232.0 * falloff) as u8,
-                (164.0 * falloff) as u8,
+                (236.0 * falloff) as u8,
+                (176.0 * falloff) as u8,
                 255,
             ]);
         }
@@ -370,7 +370,7 @@ fn setup(world: &mut World, res: &mut Resources) {
     let arch_mesh = assets.insert(torus(1.05, 0.22, 32, 16));
     let fin_mesh = assets.insert(box_mesh(Vec3::new(0.32, 1.15, 0.75)));
     let shrine_mesh = assets.insert(box_mesh(Vec3::new(1.15, 0.92, 0.16)));
-    let lantern_core_mesh = assets.insert(uv_sphere(0.15, 16, 12));
+    let lantern_core_mesh = assets.insert(uv_sphere(0.16, 16, 12));
 
     let mut floor_mat_asset =
         StandardMaterial3d::pbr(Color::WHITE, 0.78).with_normal_map(plaza_normal_tex, 0.80);
@@ -433,8 +433,8 @@ fn setup(world: &mut World, res: &mut Resources) {
     let lantern_core_mat = assets.insert(
         StandardMaterial3d::pbr(Color::from_rgba8(56, 40, 20, 255), 0.35).with_emissive_texture(
             lantern_emissive_tex,
-            Color::from_rgba8(255, 236, 180, 255),
-            4.5,
+            Color::from_rgba8(255, 246, 218, 255),
+            6.0,
         ),
     );
 
@@ -559,10 +559,10 @@ fn setup(world: &mut World, res: &mut Resources) {
     // astrolabe `SpotLight` placed losslessly in Y-up metres via `yup_meters_to_ground_light`:
     let ppm = PixelsPerMeter::DEFAULT;
     for (lamp_pos, radius_m, intensity) in [
-        (Vec3::new(-2.35, 0.42, 1.55), 1.25f32, 2.10f32),
-        (Vec3::new(2.35, 0.42, 1.55), 1.25f32, 2.10f32),
-        (Vec3::new(-1.45, 0.42, -1.55), 1.45f32, 1.65f32),
-        (Vec3::new(1.45, 0.42, -1.55), 1.45f32, 1.65f32),
+        (Vec3::new(-2.35, 0.42, 1.55), 1.35f32, 0.92f32),
+        (Vec3::new(2.35, 0.42, 1.55), 1.35f32, 0.92f32),
+        (Vec3::new(-1.45, 0.42, -1.55), 1.45f32, 0.85f32),
+        (Vec3::new(1.45, 0.42, -1.55), 1.45f32, 0.85f32),
     ] {
         let (tf, lh) = yup_meters_to_ground_light(lamp_pos, ppm);
         world.spawn((
@@ -716,6 +716,11 @@ fn apply_shading_mode(state: &ShowcaseState, assets: &mut AssetServer) {
     }
 }
 
+fn extract_y_yaw_radians(rot: Quat) -> f32 {
+    let (axis, angle) = rot.normalize().to_axis_angle();
+    if axis.y >= 0.0 { angle } else { -angle }
+}
+
 fn fixed_step_astrolabe(world: &mut World, res: &mut Resources) {
     let dt = res.get::<Time>().map_or(1.0 / 60.0, Time::fixed_delta_secs);
     let Some(state) = res.get_mut::<ShowcaseState>() else {
@@ -801,13 +806,22 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
                 }
             }
         }
+        let actual_arm_angle = state
+            .glb_arm_entity
+            .and_then(|arm| {
+                world
+                    .get::<&Transform>(arm)
+                    .ok()
+                    .map(|tr| extract_y_yaw_radians(tr.rotation))
+            })
+            .unwrap_or(state.glb_arm_angle);
         let frozen_hour = frozen_secs / 3600.0;
         log::info!(
             "first_light_3d: clock paused = {}, frozen_hour = {:.4}, frozen_secs = {:.1}, arm_angle = {:.4}",
             state.paused,
             frozen_hour,
             frozen_secs,
-            state.glb_arm_angle,
+            actual_arm_angle,
         );
     }
 
@@ -1202,7 +1216,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_query_smoke_clock_hour, resolve_smoke_clock_from_raw_values};
+    use engine::glam::Quat;
+
+    use super::{
+        extract_y_yaw_radians, parse_query_smoke_clock_hour, resolve_smoke_clock_from_raw_values,
+    };
 
     #[test]
     fn smoke_clock_precedence_last_valid_wins_and_invalid_never_clears_valid_fallback() {
@@ -1225,5 +1243,7 @@ mod tests {
             ),
             Some(9.75)
         );
+        assert!((extract_y_yaw_radians(Quat::from_rotation_y(0.25)) - 0.25).abs() < 1e-6);
+        assert!((extract_y_yaw_radians(Quat::from_rotation_y(-0.40)) + 0.40).abs() < 1e-6);
     }
 }

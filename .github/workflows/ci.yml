@@ -54,10 +54,11 @@ jobs:
       - name: Clippy (wasm32-unknown-unknown)
         run: cargo clippy --workspace --lib --examples --exclude xtask --exclude engine_steam --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Clippy (Phase 2 3D mesh3d, native & wasm32-unknown-unknown)
+      - name: Clippy & unit tests (Phase 2 3D mesh3d, native & wasm32-unknown-unknown)
         run: |
           cargo clippy --locked -p engine_mesh -p engine_render -p engine --features "engine/mesh3d,engine_render/mesh3d" --all-targets -- -D warnings
           cargo clippy --locked -p engine_mesh -p engine_render -p engine --features "engine/mesh3d,engine_render/mesh3d" --lib --examples --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked -p engine --features mesh3d --example first_light_3d
 
       - name: Build Linux desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug

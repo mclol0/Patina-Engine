@@ -57,6 +57,8 @@ pub struct Mesh3dFrameStats {
     pub local_lights: u32,
     /// Local (`PointLight2d` + `SpotLight`) lights culled outside [`Frustum3d`] (`BoundingSphere3d`).
     pub culled_local_lights: u32,
+    /// In-frustum local (`PointLight2d` + `SpotLight`) lights dropped beyond [`MAX_LOCAL_LIGHTS_3D`] (`32`).
+    pub capped_local_lights: u32,
     /// Active directional shadow cascade views rendered in the `Depth24Plus` shadow prepass (`0`, `1`, or `2`).
     pub shadow_passes: u32,
     /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
@@ -216,6 +218,140 @@ struct ShadowAtlasGpu3d {
     size: UVec2,
 }
 
+mod shadow_binding {
+    use glam::UVec2;
+
+    use super::{ShadowAtlasGpu3d, create_frame_bind_group, create_shadow_depth_texture};
+
+    /// Encapsulates `(shadow_atlas, frame_bind_group, bound_shadow_atlas_size)` with private
+    /// fields so callers outside this module can ONLY mutate them together via [`Self::bind_atlas`]
+    /// or [`Self::rebind_fallback`], preventing a stale `wgpu::BindGroup` from retaining a dropped
+    /// `Depth24Plus` shadow atlas texture (`#2169` Item 9).
+    pub(super) struct FrameShadowBinding3d {
+        shadow_atlas: Option<ShadowAtlasGpu3d>,
+        frame_bind_group: wgpu::BindGroup,
+        bound_shadow_atlas_size: Option<UVec2>,
+    }
+
+    impl FrameShadowBinding3d {
+        pub(super) fn new_fallback(
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
+            frame_buffer: &wgpu::Buffer,
+            lights_buffer: &wgpu::Buffer,
+            fallback_view: &wgpu::TextureView,
+            shadow_comp_sampler: &wgpu::Sampler,
+            shadow_buffer: &wgpu::Buffer,
+        ) -> Self {
+            Self {
+                shadow_atlas: None,
+                frame_bind_group: create_frame_bind_group(
+                    device,
+                    layout,
+                    frame_buffer,
+                    lights_buffer,
+                    fallback_view,
+                    shadow_comp_sampler,
+                    shadow_buffer,
+                ),
+                bound_shadow_atlas_size: None,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn bind_atlas(
+            &mut self,
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
+            frame_buffer: &wgpu::Buffer,
+            lights_buffer: &wgpu::Buffer,
+            shadow_comp_sampler: &wgpu::Sampler,
+            shadow_buffer: &wgpu::Buffer,
+            desired_size: UVec2,
+        ) {
+            let needs_atlas = self
+                .shadow_atlas
+                .as_ref()
+                .is_none_or(|a| a.size != desired_size);
+            if needs_atlas {
+                let (tex, view) = create_shadow_depth_texture(
+                    device,
+                    desired_size,
+                    "mesh3d_directional_shadow_atlas",
+                );
+                self.shadow_atlas = Some(ShadowAtlasGpu3d {
+                    _texture: tex,
+                    view,
+                    size: desired_size,
+                });
+                self.bound_shadow_atlas_size = None;
+            }
+            if self.bound_shadow_atlas_size != Some(desired_size)
+                && let Some(ref atlas) = self.shadow_atlas
+            {
+                self.frame_bind_group = create_frame_bind_group(
+                    device,
+                    layout,
+                    frame_buffer,
+                    lights_buffer,
+                    &atlas.view,
+                    shadow_comp_sampler,
+                    shadow_buffer,
+                );
+                self.bound_shadow_atlas_size = Some(desired_size);
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn rebind_fallback(
+            &mut self,
+            device: &wgpu::Device,
+            layout: &wgpu::BindGroupLayout,
+            frame_buffer: &wgpu::Buffer,
+            lights_buffer: &wgpu::Buffer,
+            fallback_view: &wgpu::TextureView,
+            shadow_comp_sampler: &wgpu::Sampler,
+            shadow_buffer: &wgpu::Buffer,
+        ) {
+            if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
+                self.shadow_atlas = None;
+                self.frame_bind_group = create_frame_bind_group(
+                    device,
+                    layout,
+                    frame_buffer,
+                    lights_buffer,
+                    fallback_view,
+                    shadow_comp_sampler,
+                    shadow_buffer,
+                );
+                self.bound_shadow_atlas_size = None;
+            }
+        }
+
+        pub(super) fn frame_bind_group(&self) -> &wgpu::BindGroup {
+            &self.frame_bind_group
+        }
+
+        pub(super) fn atlas_view(&self) -> Option<&wgpu::TextureView> {
+            self.shadow_atlas.as_ref().map(|a| &a.view)
+        }
+
+        pub(super) fn has_resident_atlas(&self) -> bool {
+            self.shadow_atlas.is_some()
+        }
+
+        pub(super) fn uses_fallback(&self) -> bool {
+            self.bound_shadow_atlas_size.is_none()
+        }
+
+        pub(super) fn resident_atlas_bytes(&self) -> u64 {
+            self.shadow_atlas
+                .as_ref()
+                .map_or(0, |a| 4 * u64::from(a.size.x) * u64::from(a.size.y))
+        }
+    }
+}
+
 /// Lazily initialized directional shadow depth-prepass shader/layouts, per-cascade uniform
 /// bindings, and on-demand per-variant `(Ccw/Cw × double_sided × Opaque/Mask)` render pipelines,
 /// allocated only on the first frame where directional shadows actually execute (`ADR-0010` `M4`).
@@ -363,9 +499,7 @@ pub struct Mesh3dState {
     shadow_comp_sampler: wgpu::Sampler,
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
-    shadow_atlas: Option<ShadowAtlasGpu3d>,
-    bound_shadow_atlas_size: Option<UVec2>,
-    frame_bind_group: wgpu::BindGroup,
+    shadow_binding: shadow_binding::FrameShadowBinding3d,
     pipelines: [wgpu::RenderPipeline; 8],
     shadow_pipelines: Option<CompiledShadowPipelines3d>,
     warned_unplannable_shadows: bool,
@@ -603,7 +737,7 @@ impl Mesh3dState {
             gpu.queue.submit([init_enc.finish()]);
         }
 
-        let frame_bind_group = create_frame_bind_group(
+        let shadow_binding = shadow_binding::FrameShadowBinding3d::new_fallback(
             &gpu.device,
             &frame_layout,
             &frame_buffer,
@@ -645,9 +779,7 @@ impl Mesh3dState {
             shadow_comp_sampler,
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
-            shadow_atlas: None,
-            bound_shadow_atlas_size: None,
-            frame_bind_group,
+            shadow_binding,
             pipelines,
             shadow_pipelines: None,
             warned_unplannable_shadows: false,
@@ -689,30 +821,26 @@ impl Mesh3dState {
     pub fn reset_inactive_frame(&mut self, device: &wgpu::Device) {
         self.active_shadow_cascades = 0;
         self.warned_unplannable_shadows = false;
-        if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
-            self.shadow_atlas = None;
-            self.frame_bind_group = create_frame_bind_group(
-                device,
-                &self.frame_layout,
-                &self.frame_buffer,
-                &self.lights_buffer,
-                &self.fallback_shadow_view,
-                &self.shadow_comp_sampler,
-                &self.shadow_buffer,
-            );
-            self.bound_shadow_atlas_size = None;
-        }
+        self.shadow_binding.rebind_fallback(
+            device,
+            &self.frame_layout,
+            &self.frame_buffer,
+            &self.lights_buffer,
+            &self.fallback_shadow_view,
+            &self.shadow_comp_sampler,
+            &self.shadow_buffer,
+        );
         self.stats = Mesh3dFrameStats::default();
     }
 
     /// Returns `true` when a `Depth24Plus` directional shadow atlas texture is currently resident.
     pub fn has_resident_shadow_atlas(&self) -> bool {
-        self.shadow_atlas.is_some()
+        self.shadow_binding.has_resident_atlas()
     }
 
     /// Returns `true` when `frame_bind_group` currently binds the `1×1` fallback shadow depth view.
     pub fn shadow_bind_group_uses_fallback(&self) -> bool {
-        self.bound_shadow_atlas_size.is_none()
+        self.shadow_binding.uses_fallback()
     }
 
     /// Cumulative number of edge-triggered unplannable-directional-shadow `warn` transitions emitted.
@@ -816,7 +944,9 @@ impl Mesh3dState {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let local_count = self.scratch_local_lights.len().min(MAX_LOCAL_LIGHTS_3D);
+        let in_frustum_locals = self.scratch_local_lights.len();
+        let local_count = in_frustum_locals.min(MAX_LOCAL_LIGHTS_3D);
+        let capped_local_lights = (in_frustum_locals - local_count) as u32;
         let mut local_lights = [LocalLight3dUniform::zeroed(); MAX_LOCAL_LIGHTS_3D];
         for (slot, &(_, _, src_idx)) in self
             .scratch_local_lights
@@ -1056,38 +1186,17 @@ impl Mesh3dState {
         let mut shadow_ubo_writes = 0u32;
 
         if let Some((shadow_dir_idx, plan)) = shadow_selection {
-            // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`.
-            let needs_atlas = self
-                .shadow_atlas
-                .as_ref()
-                .is_none_or(|a| a.size != plan.atlas_size);
-            if needs_atlas {
-                let (tex, view) = create_shadow_depth_texture(
-                    &gpu.device,
-                    plan.atlas_size,
-                    "mesh3d_directional_shadow_atlas",
-                );
-                self.shadow_atlas = Some(ShadowAtlasGpu3d {
-                    _texture: tex,
-                    view,
-                    size: plan.atlas_size,
-                });
-                self.bound_shadow_atlas_size = None;
-            }
-            if self.bound_shadow_atlas_size != Some(plan.atlas_size)
-                && let Some(ref atlas) = self.shadow_atlas
-            {
-                self.frame_bind_group = create_frame_bind_group(
-                    &gpu.device,
-                    &self.frame_layout,
-                    &self.frame_buffer,
-                    &self.lights_buffer,
-                    &atlas.view,
-                    &self.shadow_comp_sampler,
-                    &self.shadow_buffer,
-                );
-                self.bound_shadow_atlas_size = Some(plan.atlas_size);
-            }
+            // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`
+            // and rebinds `frame_bind_group` atomically via `FrameShadowBinding3d::bind_atlas`.
+            self.shadow_binding.bind_atlas(
+                &gpu.device,
+                &self.frame_layout,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.shadow_comp_sampler,
+                &self.shadow_buffer,
+                plan.atlas_size,
+            );
 
             // Lazily initialize `shadow3d.wgsl` on the first shadowed frame; invalidate cached
             // pipeline slots only when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
@@ -1266,19 +1375,15 @@ impl Mesh3dState {
             // Immediately release any resident `Depth24Plus` shadow atlas and rebind the `1×1`
             // fallback texture once on transition so disabled/absent frames keep `0` atlas VRAM
             // and perform `0` steady-state `write_buffer` calls on `shadow_buffer`.
-            if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
-                self.shadow_atlas = None;
-                self.frame_bind_group = create_frame_bind_group(
-                    &gpu.device,
-                    &self.frame_layout,
-                    &self.frame_buffer,
-                    &self.lights_buffer,
-                    &self.fallback_shadow_view,
-                    &self.shadow_comp_sampler,
-                    &self.shadow_buffer,
-                );
-                self.bound_shadow_atlas_size = None;
-            }
+            self.shadow_binding.rebind_fallback(
+                &gpu.device,
+                &self.frame_layout,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.fallback_shadow_view,
+                &self.shadow_comp_sampler,
+                &self.shadow_buffer,
+            );
             if !self.shadow_ubo_is_disabled {
                 let disabled_u = Shadow3dUniform::zeroed();
                 gpu.queue
@@ -1300,10 +1405,7 @@ impl Mesh3dState {
             );
         }
 
-        let shadow_atlas_bytes = self
-            .shadow_atlas
-            .as_ref()
-            .map_or(0, |a| 4 * u64::from(a.size.x) * u64::from(a.size.y));
+        let shadow_atlas_bytes = self.shadow_binding.resident_atlas_bytes();
 
         self.stats = Mesh3dFrameStats {
             active: true,
@@ -1313,6 +1415,7 @@ impl Mesh3dState {
             directional_lights: dir_count as u32,
             local_lights: local_count as u32,
             culled_local_lights,
+            capped_local_lights,
             shadow_passes,
             shadow_caster_draws,
             shadow_pipelines_compiled: self.shadow_pipelines.is_some(),
@@ -1338,13 +1441,14 @@ impl Mesh3dState {
         let mut total_draws = 0u32;
 
         if self.active_shadow_cascades > 0
-            && let (Some(atlas), Some(sp)) = (&self.shadow_atlas, &self.shadow_pipelines)
+            && let (Some(atlas_view), Some(sp)) =
+                (self.shadow_binding.atlas_view(), &self.shadow_pipelines)
         {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("directional_shadow_3d_atlas_pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &atlas.view,
+                    view: atlas_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1452,7 +1556,7 @@ impl Mesh3dState {
             };
             if bound_pipeline != Some(batch.pipeline) {
                 pass.set_pipeline(&self.pipelines[batch.pipeline.index()]);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(0, self.shadow_binding.frame_bind_group(), &[]);
                 bound_pipeline = Some(batch.pipeline);
             }
             if bound_material != Some(batch.material_id) {

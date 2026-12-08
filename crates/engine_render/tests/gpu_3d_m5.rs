@@ -32,8 +32,9 @@ use engine_core::{
     Color, RenderLayer, Resources, ScalingMode, Transform, ViewportConfig, Visibility, World,
 };
 use engine_mesh::{
-    Camera3d, Mesh3d, MeshAsset, Projection3d, SkyMode3d, StandardMaterial3d, Vertex3d, box_mesh,
-    cylinder, plane, srgb_channel_to_linear, torus, uv_sphere,
+    BoundingSphere3d, Camera3d, Frustum3d, Mesh3d, MeshAsset, Projection3d, SkyMode3d,
+    StandardMaterial3d, Vertex3d, box_mesh, cylinder, plane, srgb_channel_to_linear, torus,
+    uv_sphere,
 };
 use engine_render::lighting::{LightHeight, LightReference, LightingSettings, SpotLight};
 use engine_render::mesh3d::{
@@ -511,14 +512,77 @@ fn gpu_m5_point_and_spot_light_height_ppm_and_g_light_band_parity() {
             spot,
         ));
 
+        // 4) Hidden `SpotLight` right at `(0, 1, 0)` MUST be completely ignored (`0` light):
+        let mut hidden_spot = SpotLight::new(
+            Color::WHITE,
+            4.5 * 16.0,
+            world_space::yup_to_xyh(Vec3::NEG_Y),
+        );
+        hidden_spot.intensity = 5.0;
+        world.spawn((
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            LightHeight::ground(16.0),
+            Visibility::HIDDEN,
+            hidden_spot,
+        ));
+
+        // 5) Distinct `LightHeight::screen(24.0)` vs `LightHeight::ground(24.0)` Z-offset at the
+        //    SAME `plane = (-48.0, 0.0)` (`ppm = 16`):
+        //    - `ground(24)` -> `(-48, 0, 24)` px -> `(-3.0, 1.5, 0.0)` m!
+        //    - `screen(24)` -> `(-48, 24, 24)` px -> `(-3.0, 1.5, +1.5)` m (`+1.5 m` `+Z_yup`!)
+        //    Use `SpotLight` without `LightHeight` (`spot.height = 24.0` -> `Screen` fallback -> `+1.5 m` Z!)
+        //    at `plane = (+48.0, 0.0)` -> `(+3.0, 1.5, +1.5)` m!
+        let mut spot_screen_fb = SpotLight::new(
+            Color::from_rgba8(255, 220, 60, 255),
+            3.0 * 16.0,
+            world_space::yup_to_xyh(Vec3::NEG_Y),
+        );
+        spot_screen_fb.height = 24.0;
+        spot_screen_fb.inner_deg = 12.0;
+        spot_screen_fb.outer_deg = 20.0;
+        spot_screen_fb.intensity = 1.0;
+        world.spawn((Transform::from_xyz(48.0, 0.0, 0.0), spot_screen_fb));
+
         let mut res = Resources::new();
-        res.insert(vp);
+        res.insert(vp.clone());
         res.insert(assets);
         res.insert(ppm16);
         res.insert(LookSettings::default());
 
         let (_, s3d, _, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
-        assert_eq!(s3d.local_lights, 3);
+        let mut assets = res.remove::<AssetServer>().unwrap();
+        assert_eq!(s3d.local_lights, 4);
+
+        let p_hidden_center =
+            world_to_pixel(Vec3::new(0.0, 0.0, -0.5), &cam, &cam_tf, vp_size).unwrap();
+        assert_eq!(
+            pixel_at(&rgba, vp_size.x, p_hidden_center.0, p_hidden_center.1),
+            [0, 0, 0, 255],
+            "Visibility::HIDDEN SpotLight must contribute 0"
+        );
+
+        // `spot.height = 24` fallback (`Screen` anchor) at `plane = (+48, 0)` must land at `(+3.0, 0, +1.5)` m
+        // while `(+3.0, 0, 0.0)` m (`Ground` anchor without `+24 px` Z shift) lies outside the `20°` cone (`1.5 * tan(20°) = 0.546 m < 1.5 m`)!
+        let p_spot_fb_hit =
+            world_to_pixel(Vec3::new(3.0, 0.0, 1.5), &cam, &cam_tf, vp_size).unwrap();
+        let p_spot_fb_unshifted =
+            world_to_pixel(Vec3::new(3.0, 0.0, 0.0), &cam, &cam_tf, vp_size).unwrap();
+        let px_fb_hit = pixel_at(&rgba, vp_size.x, p_spot_fb_hit.0, p_spot_fb_hit.1);
+        let px_fb_unshifted = pixel_at(
+            &rgba,
+            vp_size.x,
+            p_spot_fb_unshifted.0,
+            p_spot_fb_unshifted.1,
+        );
+        assert!(
+            px_fb_hit[0] > 170 && px_fb_hit[1] > 150,
+            "SpotLight without LightHeight must fall back to LightHeight::screen(spot.height) at (+3.0, 0, +1.5): got {px_fb_hit:?}"
+        );
+        assert_eq!(
+            px_fb_unshifted,
+            [0, 0, 0, 255],
+            "Unshifted (+3.0, 0, 0.0) must stay dark, proving Screen vs Ground +Z offset in Y-up"
+        );
 
         let p_screen_center =
             world_to_pixel(Vec3::new(-3.0, 0.0, -2.5), &cam, &cam_tf, vp_size).unwrap();
@@ -551,6 +615,127 @@ fn gpu_m5_point_and_spot_light_height_ppm_and_g_light_band_parity() {
             [0, 0, 0, 255],
             "Outside SpotLight outer_deg (1.35 m > 1.063 m, still inside radius=4.5 m) must contribute 0"
         );
+
+        // --- Part C (#2169 Item 3): Exact Mid-Penumbra (`t_cone ≈ 0.24`) Hermite `smoothstep` Numeric Pin ---
+        // On `StylizedBanded { bands: 1, wrap: 0.0, rim_strength: 0.0 }` with `SpotLight` (`Color::WHITE`,
+        // `intensity = 1.0`, `bands = 1`, `radius = 12.0 m`) at `(0, 4, 0)` pointing `-Y`,
+        // `cos_outer = 0.80` (`36.869898°`) and `cos_inner = 0.96` (`16.260205°`):
+        // Probe near `t_cone ≈ 0.25` (`cos_theta = 0.84` -> `x = sqrt((4.0 / 0.84)^2 - 16.0) = 2.583745 m`)
+        // and evaluate the exact analytic `t_px` at the sampled pixel center `(px + 0.5, py + 0.5)`:
+        // - `light_band == 1.0` and `Band_1(N·l) == 1.0`, so `out_linear == cone_j` directly!
+        // - True Hermite `t_px^2 * (3 - 2*t_px)` (`~0.143` linear, `~105` sRGB byte) matches within
+        //   `0.006` linear luma, whereas a linear-cone mutant (`t_px ≈ 0.238`, `~134` sRGB byte)
+        //   diverges by `> 0.09` linear luma (`~29` sRGB bytes)!
+        {
+            let f_pen = assets.insert(plane(Vec2::new(10.0, 10.0)));
+            let mut pen_world = World::new();
+            pen_world.spawn((cam.clone(), cam_tf));
+            pen_world.spawn((Transform::IDENTITY, Mesh3d::single(f_pen, mat_sty.clone())));
+            let mut pen_spot = SpotLight::new(
+                Color::WHITE,
+                12.0 * 32.0,
+                world_space::yup_to_xyh(Vec3::NEG_Y),
+            );
+            pen_spot.inner_deg = 0.96f32.acos().to_degrees();
+            pen_spot.outer_deg = 0.80f32.acos().to_degrees();
+            pen_spot.intensity = 1.0;
+            pen_spot.bands = 1;
+            let (pen_tf, pen_lh) =
+                yup_meters_to_ground_light(Vec3::new(0.0, 4.0, 0.0), PixelsPerMeter::DEFAULT);
+            pen_world.spawn((pen_tf, pen_lh, pen_spot));
+
+            let mut pen_res = Resources::new();
+            pen_res.insert(vp.clone());
+            pen_res.insert(assets);
+            pen_res.insert(LookSettings {
+                quality: LookQuality::High,
+                lights: LightSettings {
+                    enabled: false,
+                    intensity: 1.0,
+                },
+                ..LookSettings::default()
+            });
+            let (_, _, _, rgba_pen, _) =
+                render_external(&mut renderer, &pen_world, &pen_res, vp_size, true);
+            assets = pen_res.remove::<AssetServer>().unwrap();
+
+            let x_t25 = ((4.0f32 / 0.84f32).powi(2) - 16.0f32).sqrt();
+            let p_t25 = world_to_pixel(Vec3::new(x_t25, 0.0, 0.0), &cam, &cam_tf, vp_size).unwrap();
+            let ray_px = cam.screen_to_ray(
+                &cam_tf,
+                Vec2::new(p_t25.0 as f32 + 0.5, p_t25.1 as f32 + 0.5),
+                vp_size.as_vec2(),
+            );
+            let hit_px = ray_px.origin - ray_px.direction * (ray_px.origin.y / ray_px.direction.y);
+            let from_light = (hit_px - Vec3::new(0.0, 4.0, 0.0)).normalize();
+            let cos_px = from_light.dot(Vec3::NEG_Y);
+            let t_px = ((cos_px - 0.80) / (0.96 - 0.80)).clamp(0.0, 1.0);
+            assert!(
+                (0.22..=0.28).contains(&t_px),
+                "Expected pixel-center penumbra probe near t=0.25, got t_px={t_px:.4}"
+            );
+            let expected_hermite = t_px * t_px * (3.0 - 2.0 * t_px);
+            let px_t25 = pixel_at(&rgba_pen, vp_size.x, p_t25.0, p_t25.1);
+            let l_t25 = luma_linear(px_t25);
+            assert!(
+                (l_t25 - expected_hermite).abs() < 0.008 && px_t25[0] < 118,
+                "SpotLight mid-penumbra t_px={t_px:.4} must evaluate unbanded Hermite smoothstep {expected_hermite:.4} (<< linear {t_px:.4}): got px={px_t25:?} luma={l_t25:.4}"
+            );
+        }
+
+        // --- Part D (#2169 Item 6, Mutant `m15`): Glossy vs Matte `Pbr` Local-Light GGX Specular Pin ---
+        // Dark dielectric (`18/255` sRGB -> `~0.006` linear albedo) at mirror reflection angle
+        // (`eye = (0, 2, 2)`, `light = (0, 2, -2)` -> `H = +Y == N` at `(0, 0, 0)`):
+        // Glossy (`roughness = 0.15`) MUST beat matte (`roughness = 0.90`) by `> 0.12` linear luma!
+        {
+            let spec_cam = Camera3d {
+                projection: Projection3d::Perspective {
+                    fov_y_radians: 40.0f32.to_radians(),
+                    near: 0.2,
+                    far: 20.0,
+                },
+                sky_mode: SkyMode3d::SolidColor(Color::BLACK),
+                exposure: 1.0,
+                ..Camera3d::default()
+            };
+            let spec_cam_tf = transform_looking_at(Vec3::new(0.0, 2.0, 2.0), Vec3::ZERO, Vec3::Y);
+            let dark_albedo = Color::from_rgba8(18, 18, 18, 255);
+            let f_spec = assets.insert(plane(Vec2::new(6.0, 6.0)));
+            let m_glossy = assets.insert(StandardMaterial3d::pbr(dark_albedo, 0.15));
+            let m_matte = assets.insert(StandardMaterial3d::pbr(dark_albedo, 0.90));
+
+            let eval_spec = |renderer: &mut Renderer,
+                             assets_in: AssetServer,
+                             mat_h: engine_assets::Handle<StandardMaterial3d>|
+             -> (f32, AssetServer) {
+                let mut w = World::new();
+                w.spawn((spec_cam.clone(), spec_cam_tf));
+                w.spawn((Transform::IDENTITY, Mesh3d::single(f_spec.clone(), mat_h)));
+                let (ltf, llh) =
+                    yup_meters_to_ground_light(Vec3::new(0.0, 2.0, -2.0), PixelsPerMeter::DEFAULT);
+                w.spawn((
+                    ltf,
+                    llh,
+                    PointLight2d::new(Color::WHITE, 6.0 * 32.0).with_intensity(1.6),
+                ));
+                let mut r = Resources::new();
+                r.insert(vp.clone());
+                r.insert(assets_in);
+                r.insert(LookSettings::default());
+                let (_, _, _, out_rgba, _) = render_external(renderer, &w, &r, vp_size, true);
+                let p_mirror =
+                    world_to_pixel(Vec3::ZERO, &spec_cam, &spec_cam_tf, vp_size).unwrap();
+                let lum = luma_linear(pixel_at(&out_rgba, vp_size.x, p_mirror.0, p_mirror.1));
+                (lum, r.remove::<AssetServer>().unwrap())
+            };
+
+            let (l_glossy, assets) = eval_spec(&mut renderer, assets, m_glossy);
+            let (l_matte, _assets) = eval_spec(&mut renderer, assets, m_matte);
+            assert!(
+                l_glossy > l_matte + 0.12,
+                "Pbr local PointLight2d must evaluate Cook-Torrance GGX specular (m15 kill): glossy={l_glossy:.4} vs matte={l_matte:.4}"
+            );
+        }
     }
 }
 
@@ -693,6 +878,7 @@ fn gpu_m5_frustum_culling_40_to_32_deterministic_cap_webgl2_limits_and_hostile_g
     let (world1, res1) = build_capped_world();
     let (_, s3d_1, _, rgba_1, _) = render_external(&mut renderer, &world1, &res1, vp_size, true);
     assert_eq!(s3d_1.culled_local_lights, 8);
+    assert_eq!(s3d_1.capped_local_lights, 8);
     assert_eq!(s3d_1.local_lights, MAX_LOCAL_LIGHTS_3D as u32);
 
     let p_red = world_to_pixel(Vec3::new(-2.2, 0.0, -8.5), &cam, &cam_tf, vp_size).unwrap();
@@ -794,16 +980,166 @@ fn gpu_m5_frustum_culling_40_to_32_deterministic_cap_webgl2_limits_and_hostile_g
 
         // Render inverted-cone world: step cone illuminates `(2.2, 0, -8.5)` and is `0` outside `22°`!
         let mut inv_res = Resources::new();
-        inv_res.insert(vp);
+        inv_res.insert(vp.clone());
         inv_res.insert(inv_assets);
         inv_res.insert(LookSettings::default());
         let (_, s3d_inv, _, rgba_inv, _) =
             render_external(&mut renderer, &inv_world, &inv_res, vp_size, true);
         assert_eq!(s3d_inv.local_lights, 1);
+        assert_eq!(s3d_inv.capped_local_lights, 0);
         let px_inv_center = pixel_at(&rgba_inv, vp_size.x, p_blue.0, p_blue.1);
         assert!(
             px_inv_center[1] > 140,
             "Inverted inner_deg > outer_deg SpotLight must clamp cleanly to step cone, got {px_inv_center:?}"
+        );
+    }
+
+    // --- #2169 Item 4: Far-From-Origin Cap-Ranking Pin Killing `m04d` (`Entity::to_bits()`) & `m21` (dist-to-origin) ---
+    {
+        let far_cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: 54.0f32.to_radians(),
+                near: 0.2,
+                far: 45.0,
+            },
+            sky_mode: SkyMode3d::SolidColor(Color::BLACK),
+            exposure: 1.0,
+            ..Camera3d::default()
+        };
+        let far_cam_tf = transform_looking_at(
+            Vec3::new(120.0, 6.0, 85.0),
+            Vec3::new(120.0, 0.0, 65.0),
+            Vec3::Y,
+        );
+        let mut far_assets = AssetServer::new("");
+        let f_h = far_assets.insert(plane(Vec2::new(26.0, 30.0)));
+        let f_m = far_assets.insert(StandardMaterial3d::pbr(Color::WHITE, 0.80));
+        let mut far_world = World::new();
+        far_world.spawn((far_cam.clone(), far_cam_tf));
+        far_world.spawn((
+            Transform::from_xyz(120.0, 0.0, 70.0),
+            Mesh3d::single(f_h, f_m),
+        ));
+
+        // Spawn Light #0 FIRST (lowest `Entity::to_bits()`!) at `(120.0, 1.0, 64.0)`:
+        // - Farther from camera `(120, 6, 85)`: `dist_cam = 21.59 m`
+        // - CLOSER to world origin `(0, 0, 0)`: `dist_origin = 136.00 m`
+        let (tf0, lh0) =
+            yup_meters_to_ground_light(Vec3::new(120.0, 1.0, 64.0), PixelsPerMeter::DEFAULT);
+        far_world.spawn((
+            tf0,
+            lh0,
+            PointLight2d::new(Color::from_rgba8(255, 40, 40, 255), 2.0 * 32.0).with_intensity(2.0),
+        ));
+
+        // Spawn 32 nearer-to-camera lights (`dist_cam <= 13.23 m < 21.59 m`) that are all
+        // FARTHER from world origin `(0, 0, 0)` (`dist_origin >= 138.38 m > 136.00 m`):
+        for idx in 0..32 {
+            let col = (idx % 8) as f32 * 0.7 - 2.45; // x in [117.55..122.45]
+            let row = (idx / 8) as f32 * 0.7; // z in [73.0..75.1]
+            let pos = Vec3::new(120.0 + col, 1.0, 73.0 + row);
+            let (ltf, llh) = yup_meters_to_ground_light(pos, PixelsPerMeter::DEFAULT);
+            far_world.spawn((
+                ltf,
+                llh,
+                PointLight2d::new(Color::from_rgba8(0, 240, 40, 255), 2.0 * 32.0)
+                    .with_intensity(0.35),
+            ));
+        }
+
+        let mut far_res = Resources::new();
+        far_res.insert(vp.clone());
+        far_res.insert(far_assets);
+        far_res.insert(LookSettings::default());
+        let (_, s3d_far, _, rgba_far, _) =
+            render_external(&mut renderer, &far_world, &far_res, vp_size, true);
+        assert_eq!(s3d_far.local_lights, 32);
+        assert_eq!(s3d_far.culled_local_lights, 0);
+        assert_eq!(s3d_far.capped_local_lights, 1);
+
+        let p_light0 =
+            world_to_pixel(Vec3::new(120.0, 0.0, 64.0), &far_cam, &far_cam_tf, vp_size).unwrap();
+        let p_near_cluster =
+            world_to_pixel(Vec3::new(120.0, 0.0, 74.0), &far_cam, &far_cam_tf, vp_size).unwrap();
+        let px_light0 = pixel_at(&rgba_far, vp_size.x, p_light0.0, p_light0.1);
+        let px_cluster = pixel_at(&rgba_far, vp_size.x, p_near_cluster.0, p_near_cluster.1);
+        assert_eq!(
+            px_light0,
+            [0, 0, 0, 255],
+            "Far-from-camera Light #0 (lowest Entity::to_bits(), closest to world origin) must be capped out (m04d/m21 kill), got {px_light0:?}"
+        );
+        assert!(
+            px_cluster[1] > 120 && px_cluster[1] > px_cluster[0] + 100,
+            "Nearer-to-camera Lights #1..#32 must illuminate (120, 0, 74), got {px_cluster:?}"
+        );
+    }
+
+    // --- #2169 Item 5: Behind-Camera Sphere-Reach Pin Killing Centre-Only Culling Mutant `m04e` ---
+    {
+        let sph_cam = Camera3d {
+            projection: Projection3d::Perspective {
+                fov_y_radians: 50.0f32.to_radians(),
+                near: 0.2,
+                far: 30.0,
+            },
+            sky_mode: SkyMode3d::SolidColor(Color::BLACK),
+            exposure: 1.0,
+            ..Camera3d::default()
+        };
+        let sph_cam_tf =
+            transform_looking_at(Vec3::new(0.0, 4.0, 2.0), Vec3::new(0.0, 0.0, -3.0), Vec3::Y);
+        let behind_center = Vec3::new(0.0, 4.2, 3.2);
+        let behind_radius = 7.5f32;
+        let frustum = Frustum3d::from_view_proj(
+            sph_cam.view_proj(&sph_cam_tf, vp_size.x as f32 / vp_size.y as f32),
+        );
+        assert!(
+            !frustum.intersects_sphere(BoundingSphere3d {
+                center: behind_center,
+                radius: 0.0,
+            }),
+            "Light centre must lie strictly outside frustum so centre-only m04e culls it"
+        );
+        assert!(
+            frustum.intersects_sphere(BoundingSphere3d {
+                center: behind_center,
+                radius: behind_radius,
+            }),
+            "Light sphere (r=7.5m) must intersect frustum"
+        );
+
+        let mut sph_assets = AssetServer::new("");
+        let f_h = sph_assets.insert(plane(Vec2::new(12.0, 12.0)));
+        let f_m = sph_assets.insert(StandardMaterial3d::pbr(Color::WHITE, 0.80));
+        let mut sph_world = World::new();
+        sph_world.spawn((sph_cam.clone(), sph_cam_tf));
+        sph_world.spawn((
+            Transform::from_xyz(0.0, 0.0, -2.0),
+            Mesh3d::single(f_h, f_m),
+        ));
+        let (btf, blh) = yup_meters_to_ground_light(behind_center, PixelsPerMeter::DEFAULT);
+        sph_world.spawn((
+            btf,
+            blh,
+            PointLight2d::new(Color::from_rgba8(255, 200, 90, 255), behind_radius * 32.0)
+                .with_intensity(2.2),
+        ));
+
+        let mut sph_res = Resources::new();
+        sph_res.insert(vp);
+        sph_res.insert(sph_assets);
+        sph_res.insert(LookSettings::default());
+        let (_, s3d_sph, _, rgba_sph, _) =
+            render_external(&mut renderer, &sph_world, &sph_res, vp_size, true);
+        assert_eq!(s3d_sph.local_lights, 1);
+        assert_eq!(s3d_sph.culled_local_lights, 0);
+        assert_eq!(s3d_sph.capped_local_lights, 0);
+        let p_vis_floor =
+            world_to_pixel(Vec3::new(0.0, 0.0, -2.0), &sph_cam, &sph_cam_tf, vp_size).unwrap();
+        let px_vis_floor = pixel_at(&rgba_sph, vp_size.x, p_vis_floor.0, p_vis_floor.1);
+        assert!(
+            px_vis_floor[0] > 80 && luma_linear(px_vis_floor) > 0.05,
+            "Behind-camera light whose 7.5m sphere reaches visible floor must not be centre-culled (m04e kill): got {px_vis_floor:?}"
         );
     }
 
@@ -913,22 +1249,33 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
         );
     }
 
-    // --- Part B: Mirrored `scale = (-1, 1, 1)` `FrontFace::Cw` & Double-Sided Back-Face `+B` (`+Y`) Parity ---
+    // --- Part B (#2169 Item 1, Mutant `m07d`): Mirrored `FrontFace::Cw` & Khronos glTF 2.0 `doubleSided` Back-Face (`n_back == -n_front`) ---
     {
         let mut local_assets = assets;
-        let mat_ccw_cw = local_assets.insert(
+        let mat_ccw_cw_up = local_assets.insert(
             StandardMaterial3d::pbr(Color::WHITE, 0.60).with_normal_map(tilt_up_nm.clone(), 1.0),
         );
-        let mut back_m =
+        let mut back_m_up =
             StandardMaterial3d::pbr(Color::WHITE, 0.60).with_normal_map(tilt_up_nm, 1.0);
-        back_m.double_sided = true;
-        let mat_back = local_assets.insert(back_m);
+        back_m_up.double_sided = true;
+        let mat_back_up = local_assets.insert(back_m_up);
+
+        let mat_ccw_cw_east = local_assets.insert(
+            StandardMaterial3d::pbr(Color::WHITE, 0.60).with_normal_map(tilt_east_nm.clone(), 1.0),
+        );
+        let mut back_m_east =
+            StandardMaterial3d::pbr(Color::WHITE, 0.60).with_normal_map(tilt_east_nm, 1.0);
+        back_m_east.double_sided = true;
+        let mat_back_east = local_assets.insert(back_m_east);
 
         let mut res = Resources::new();
         res.insert(vp);
         res.insert(local_assets);
 
-        let mut eval_light = |light_yup: Vec3| -> ([u8; 4], [u8; 4], [u8; 4]) {
+        let mut eval_light = |light_yup: Vec3,
+                              mat_front: engine_assets::Handle<StandardMaterial3d>,
+                              mat_back: engine_assets::Handle<StandardMaterial3d>|
+         -> ([u8; 4], [u8; 4], [u8; 4]) {
             let sun = DirectionalLight::new(world_space::yup_to_xyh(light_yup))
                 .with_intensity(1.1)
                 .with_shadows(false);
@@ -938,7 +1285,7 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
             // 1) Unmirrored `FrontFace::Ccw` (`x = -1.4`):
             world.spawn((
                 Transform::from_xyz(-1.4, 0.0, 0.0),
-                Mesh3d::single(quad_h.clone(), mat_ccw_cw.clone()),
+                Mesh3d::single(quad_h.clone(), mat_front.clone()),
             ));
             // 2) Mirrored `scale = (-1, 1, 1)` `FrontFace::Cw` (`x = 0.0`):
             world.spawn((
@@ -947,7 +1294,7 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
                     rotation: Quat::IDENTITY,
                     scale: Vec3::new(-1.0, 1.0, 1.0),
                 },
-                Mesh3d::single(quad_h.clone(), mat_ccw_cw.clone()),
+                Mesh3d::single(quad_h.clone(), mat_front),
             ));
             // 3) Double-sided back-facing `rotation = R_y(180°)` (`!front_facing`, `x = +1.4`):
             world.spawn((
@@ -956,7 +1303,7 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
                     rotation: Quat::from_rotation_y(std::f32::consts::PI),
                     scale: Vec3::ONE,
                 },
-                Mesh3d::single(quad_h.clone(), mat_back.clone()),
+                Mesh3d::single(quad_h.clone(), mat_back),
             ));
 
             let (_, _, _, rgba, _) = render_external(&mut renderer, &world, &res, vp_size, true);
@@ -970,8 +1317,16 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
             )
         };
 
-        let (ccw_up, cw_up, back_up) = eval_light(Vec3::new(0.0, 0.84, 0.54).normalize());
-        let (ccw_dn, cw_dn, back_dn) = eval_light(Vec3::new(0.0, -0.84, 0.54).normalize());
+        let (ccw_up, cw_up, back_up) = eval_light(
+            Vec3::new(0.0, 0.84, 0.54).normalize(),
+            mat_ccw_cw_up.clone(),
+            mat_back_up.clone(),
+        );
+        let (ccw_dn, cw_dn, back_dn) = eval_light(
+            Vec3::new(0.0, -0.84, 0.54).normalize(),
+            mat_ccw_cw_up,
+            mat_back_up,
+        );
 
         assert!(
             max_channel_abs_diff(ccw_up, cw_up) <= 1 && max_channel_abs_diff(ccw_dn, cw_dn) <= 1,
@@ -979,15 +1334,35 @@ fn gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity
         );
         assert!(
             luma_linear(cw_up) > luma_linear(cw_dn) + 0.15,
-            "Mirrored FrontFace::Cw +Y normal tilt must brighten under upper light ({:?} vs {:?})",
-            cw_up,
-            cw_dn
+            "Mirrored FrontFace::Cw +Y normal tilt must brighten under upper light ({cw_up:?} vs {cw_dn:?})"
+        );
+        // Khronos glTF 2.0 `doubleSided` (`n_back == -n_front`): on `R_y(180°)`, front face `B_front = +Y`
+        // (`n_front` tilted `+Y, -Z`), so `n_back = -n_front` tilts `-Y, +Z` (brighter under lower `-Y` light)!
+        assert!(
+            luma_linear(back_dn) > luma_linear(back_up) + 0.15,
+            "glTF 2.0 doubleSided back-face (!front_facing) +B normal must satisfy n_back == -n_front (-Y tilt, m07d kill): back_dn={back_dn:?} vs back_up={back_up:?}"
+        );
+
+        // Pin `+T` (`X`-tilted) on `R_y(180°)` back-face as well so flipping either `T` or `B` alone fails:
+        // On `R_y(180°)`, `T_front = -X` (`n_front` tilted `-X, -Z`), so `n_back = -n_front` tilts `+X, +Z` (East)!
+        let (ccw_east, cw_east, back_east) = eval_light(
+            Vec3::new(0.84, 0.0, 0.54).normalize(),
+            mat_ccw_cw_east.clone(),
+            mat_back_east.clone(),
+        );
+        let (ccw_west, cw_west, back_west) = eval_light(
+            Vec3::new(-0.84, 0.0, 0.54).normalize(),
+            mat_ccw_cw_east,
+            mat_back_east,
         );
         assert!(
-            luma_linear(back_up) > luma_linear(back_dn) + 0.15,
-            "Double-sided back-face (!front_facing) +Y normal tilt must not invert bitangent ({:?} vs {:?})",
-            back_up,
-            back_dn
+            luma_linear(ccw_east) > luma_linear(ccw_west) + 0.15
+                && luma_linear(cw_west) > luma_linear(cw_east) + 0.15,
+            "+T front-face relief must point +X on unmirrored Ccw and -X on X-mirrored Cw"
+        );
+        assert!(
+            luma_linear(back_east) > luma_linear(back_west) + 0.15,
+            "glTF 2.0 doubleSided back-face (!front_facing) +T normal must satisfy T_back == -T_front (+X tilt on R_y(180°)): back_east={back_east:?} vs back_west={back_west:?}"
         );
     }
 }
@@ -1142,6 +1517,147 @@ fn gpu_m5_emissive_post_bloom_halo_and_zero_2d_post_lights_or_post_fog_bleed() {
         px_halo_on[0] >= 12 && luma_linear(px_halo_on) > 0.003,
         "PostBloom must produce soft Kawase glow halo (>= 12 sRGB LSB) outside 3D emissive silhouette, got {px_halo_on:?}"
     );
+
+    // 3) #2169 Item 2: Global lamp scale `g` (`LookSettings::lights.intensity`) MUST scale 3D
+    //    emissive (`e_3d = emissive_linear * g`) across `Pbr`, `StylizedBanded`, AND `unlit: true`
+    //    (`g = 0.0` turns off 3D emissive & `PostBloom`, matching `emissive_intensity = 0.0`!):
+    {
+        let mut look_g0 = mk_look(true);
+        look_g0.lights.intensity = 0.0;
+        res.insert(look_g0);
+        let (_, _, _, out_pbr_g0, _) = render_external(&mut renderer, &world, &res, out_size, true);
+        assert_eq!(
+            pixel_at(&out_pbr_g0, out_size.x, p_core.0, p_core.1),
+            [0, 0, 0, 255],
+            "g = 0.0 must extinguish Pbr 3D emissive core"
+        );
+        assert_eq!(
+            pixel_at(&out_pbr_g0, out_size.x, p_halo.0, p_halo.1),
+            [0, 0, 0, 255],
+            "g = 0.0 must extinguish Pbr 3D emissive PostBloom halo"
+        );
+    }
+
+    // 4) #2169 Item 2 + Item 7 (`m10` `emissive_texture`-ignored & `m22` linear-upload kills):
+    //    Test a `24x24` 3-zone `emissive_texture`:
+    //    - `[255, 255, 255]` core (`x, y in 8..16`),
+    //    - `[128, 128, 128]` sRGB mid-ring (`x, y in 4..20` outside core),
+    //    - `[0, 0, 0]` dark outer border (`0..4` and `20..24`),
+    //    on `base_color = Color::BLACK`, `emissive = Color::WHITE`, `bloom.enabled = false`:
+    //    - Quad A (`x = -1.20`, `emissive_intensity = 1.0`, `Pbr`): core `>= 240`, black border `<= 2` (kills `m10`!).
+    //    - Quad B (`x = +0.10`, `emissive_intensity = 0.5`, `StylizedBanded`): mid-ring `[128,128,128]` sRGB
+    //      decodes via `Rgba8UnormSrgb` to `0.21586 * 0.5 = 0.10793` linear -> `92..93` sRGB output byte
+    //      (`89..=97`, `<< 137` raw linear-upload byte, killing `m22`!), and black border `<= 2` (kills `m10`!).
+    //    - Quad C (`x = +1.40`, `emissive_intensity = 0.5`, `unlit: true`): same `89..=97` mid-ring sRGB byte &
+    //      `<= 2` border, AND both Quad B (`StylizedBanded`) and Quad C (`unlit`) extinguish to `[0, 0, 0, 255]` at `g = 0.0`!
+    {
+        let mut assets = res.remove::<AssetServer>().unwrap();
+        let mut zone_rgba = vec![0u8; 24 * 24 * 4];
+        for y in 0..24u32 {
+            for x in 0..24u32 {
+                let c = if (8..16).contains(&x) && (8..16).contains(&y) {
+                    [255, 255, 255, 255]
+                } else if (4..20).contains(&x) && (4..20).contains(&y) {
+                    [128, 128, 128, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                let off = ((y * 24 + x) * 4) as usize;
+                zone_rgba[off..off + 4].copy_from_slice(&c);
+            }
+        }
+        let zone_tex = assets.insert(ImageAsset {
+            width: 24,
+            height: 24,
+            rgba8: zone_rgba,
+        });
+        let z_quad = assets.insert(single_sided_plus_z_quad(0.60, 0.60));
+        let mat_a = assets.insert(
+            StandardMaterial3d::pbr(Color::BLACK, 0.9).with_emissive_texture(
+                zone_tex.clone(),
+                Color::WHITE,
+                1.0,
+            ),
+        );
+        let mat_b =
+            assets.insert(
+                StandardMaterial3d::stylized_banded(Color::BLACK, 3, 0.0, 0.0)
+                    .with_emissive_texture(zone_tex.clone(), Color::WHITE, 0.5),
+            );
+        let mut unlit_m = StandardMaterial3d::pbr(Color::BLACK, 0.9).with_emissive_texture(
+            zone_tex,
+            Color::WHITE,
+            0.5,
+        );
+        unlit_m.unlit = true;
+        let mat_c = assets.insert(unlit_m);
+
+        let mut z_world = World::new();
+        z_world.spawn((cam.clone(), cam_tf));
+        z_world.spawn((
+            Transform::from_xyz(-1.20, 0.0, 0.0),
+            Mesh3d::single(z_quad.clone(), mat_a),
+        ));
+        z_world.spawn((
+            Transform::from_xyz(0.10, 0.0, 0.0),
+            Mesh3d::single(z_quad.clone(), mat_b),
+        ));
+        z_world.spawn((
+            Transform::from_xyz(1.40, 0.0, 0.0),
+            Mesh3d::single(z_quad, mat_c),
+        ));
+
+        let mut z_res = Resources::new();
+        z_res.insert(viewport_for(logical_size, Color::BLACK));
+        z_res.insert(assets);
+
+        let mut look_g1 = mk_look(false);
+        look_g1.lights.intensity = 1.0;
+        z_res.insert(look_g1);
+        let (_, _, _, out_z1, _) = render_external(&mut renderer, &z_world, &z_res, out_size, true);
+
+        let sample_z = |rgba: &[u8], xw: f32| -> [u8; 4] {
+            let (px, py) =
+                world_to_pixel(Vec3::new(xw, 0.0, 0.0), &cam, &cam_tf, out_size).unwrap();
+            pixel_at(rgba, out_size.x, px, py)
+        };
+
+        let px_a_core = sample_z(&out_z1, -1.20);
+        let px_a_border = sample_z(&out_z1, -1.20 - 0.50);
+        assert!(
+            px_a_core[0] >= 240 && px_a_border[0] <= 2,
+            "3-zone emissive_texture Pbr core/border failed (m10 kill): core={px_a_core:?}, border={px_a_border:?}"
+        );
+
+        for (label, x_center) in [("StylizedBanded", 0.10f32), ("unlit", 1.40f32)] {
+            let px_mid = sample_z(&out_z1, x_center - 0.30);
+            let px_border = sample_z(&out_z1, x_center - 0.50);
+            assert!(
+                px_border[0] <= 2,
+                "3-zone emissive_texture {label} black border must stay <= 2 (m10 kill), got {px_border:?}"
+            );
+            assert!(
+                (89..=97).contains(&px_mid[0]),
+                "3-zone emissive_texture {label} [128,128,128] @ intensity=0.5 must decode sRGB -> 93±4 (<< 137 linear upload, m22 kill), got {px_mid:?}"
+            );
+        }
+
+        let mut look_g0 = mk_look(false);
+        look_g0.lights.intensity = 0.0;
+        z_res.insert(look_g0);
+        let (_, _, _, out_z0, _) = render_external(&mut renderer, &z_world, &z_res, out_size, true);
+        for (label, x_center) in [
+            ("Pbr", -1.20f32),
+            ("StylizedBanded", 0.10f32),
+            ("unlit", 1.40f32),
+        ] {
+            assert_eq!(
+                sample_z(&out_z0, x_center),
+                [0, 0, 0, 255],
+                "g = 0.0 must extinguish {label} 3D emissive core to exact black"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

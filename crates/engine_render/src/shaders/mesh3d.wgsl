@@ -338,8 +338,10 @@ fn adr0007_light_band(dist: f32, radius: f32, bands: f32) -> f32 {
     return ceil(t * b) / b;
 }
 
-// Smooth cubic Hermite spot-light cone attenuation (`1.0` for point lights or inside `cos_inner`,
-// `0.0` at or outside `cos_outer`, `3u^2 - 2u^3` across `[cos_outer, cos_inner]`).
+// ADR-0007 §2 / ADR-0010 §3.3 spot-light cone attenuation (`cone_j`):
+// - `1.0` for `PointLight2d` (`is_spot < 0.5`),
+// - hard step `((-l_j) · axis >= cos_outer) ? 1.0 : 0.0` when `cos_inner <= cos_outer + 1e-5`,
+// - unbanded cubic Hermite `smoothstep` `t^2 * (3 - 2*t)` across `[cos_outer, cos_inner]` otherwise.
 fn evaluate_spot_cone(
     from_light_to_frag: vec3<f32>,
     spot_axis: vec3<f32>,
@@ -351,15 +353,18 @@ fn evaluate_spot_cone(
         return 1.0;
     }
     let cos_theta = dot(from_light_to_frag, normalize(spot_axis));
+    let span = cos_inner - cos_outer;
+    if (span <= 1e-5) {
+        return select(0.0, 1.0, cos_theta >= cos_outer);
+    }
     if (cos_theta <= cos_outer) {
         return 0.0;
     }
     if (cos_theta >= cos_inner) {
         return 1.0;
     }
-    let span = max(cos_inner - cos_outer, 1e-5);
-    let u = clamp((cos_theta - cos_outer) / span, 0.0, 1.0);
-    return u * u * (3.0 - 2.0 * u);
+    let t = clamp((cos_theta - cos_outer) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 // ADR-0007 §2 `Sky(N) = mix(ground_bounce, sky, 0.5 + 0.5 * N.y) * sky_intensity`.
@@ -465,7 +470,11 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     let out_alpha = select(raw_alpha, 1.0, alpha_mode == 0u);
 
     let albedo = base_sample.rgb * material.base_color_linear.rgb * in.color.rgb;
-    let emissive = emissive_sample.rgb * material.emissive_and_cutoff.xyz;
+    // ADR-0007:48 / ADR-0010 §3.3 (`#1921`): scale 3D emissive by global lamp scale `g`
+    // (`LookSettings::lights.intensity`, `1.0` default) across `Pbr`, `StylizedBanded`, and `unlit`
+    // so 3D lantern cores turn off at `g = 0` by day alongside 2D `SpriteEmissive` sprites.
+    let lamp_scale = max(lights.ground_bounce_lamp_scale.w, 0.0);
+    let emissive = emissive_sample.rgb * material.emissive_and_cutoff.xyz * lamp_scale;
 
     if (is_unlit) {
         var unlit_rgb = max(albedo + emissive, vec3<f32>(0.0));
@@ -482,20 +491,21 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
 
     // 2. Apply MikkTSpace tangent-space normal map only when `MAT_TEX_NORMAL` is bound so
     // untextured geometric normals suffer zero 8-bit `128/255` quantization drift.
-    // On back faces of `double_sided: true` materials (`!front_facing`), `n_geom` was negated, so
-    // `face_sign` preserves bitangent `b` orientation (`+1.0` on all front faces).
+    // Khronos glTF 2.0 `doubleSided`: on `!front_facing`, `n_geom = -Ng_front`, so
+    // `b = cross(n_geom, t) * in.world_tangent.w == -B_front` automatically; multiplying `n_ts.x`
+    // by `face_sign` (`-1.0` on back faces) negates `T` as well so `n_back == -n_front` identically.
     var n = n_geom;
     if ((tex_mask & MAT_TEX_NORMAL) != 0u) {
         let t_ortho = in.world_tangent.xyz - n_geom * dot(n_geom, in.world_tangent.xyz);
         let t_len = length(t_ortho);
         let t = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / max(t_len, 1e-5), t_len > 1e-4);
         let face_sign = select(-1.0, 1.0, front_facing);
-        let b = cross(n_geom, t) * (in.world_tangent.w * face_sign);
+        let b = cross(n_geom, t) * in.world_tangent.w;
         let n_ts = vec3<f32>(
             (normal_sample.xy * 2.0 - vec2<f32>(1.0)) * material.pbr_params.z,
             max(normal_sample.z * 2.0 - 1.0, 1e-3),
         );
-        n = normalize(t * n_ts.x + b * n_ts.y + n_geom * n_ts.z);
+        n = normalize(t * (n_ts.x * face_sign) + b * n_ts.y + n_geom * n_ts.z);
     }
 
     let roughness = clamp(material.pbr_params.y * mr_sample.g, 0.04, 1.0);
@@ -508,7 +518,6 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     let n_dot_v = max(dot(n, v), 1e-4);
     let dir_count = min(lights.counts.x, MAX_DIR_LIGHTS);
     let local_count = min(lights.counts.y, MAX_LOCAL_LIGHTS);
-    let lamp_scale = max(lights.ground_bounce_lamp_scale.w, 0.0);
     let sky_irradiance = evaluate_sky_irradiance(n.y);
     let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
 

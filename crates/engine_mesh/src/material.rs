@@ -49,9 +49,12 @@ pub enum ShadingModel3d {
     },
 }
 
-/// Exact IEC 61966-2-1 sRGB channel `[0, 1]` to linear light `[0, 1]`.
+/// Exact IEC 61966-2-1 sRGB channel `[0, 1]` to linear light `[0, 1]` (`NaN`/`-Inf` -> `0.0`, `+Inf` -> `1.0`).
 #[inline]
 pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    if !c.is_finite() {
+        return if c > 0.0 { 1.0 } else { 0.0 };
+    }
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
         x / 12.92
@@ -60,9 +63,12 @@ pub fn srgb_channel_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Exact IEC 61966-2-1 linear light `[0, 1]` to sRGB channel `[0, 1]`.
+/// Exact IEC 61966-2-1 linear light `[0, 1]` to sRGB channel `[0, 1]` (`NaN`/`-Inf` -> `0.0`, `+Inf` -> `1.0`).
 #[inline]
 pub fn linear_channel_to_srgb(c: f32) -> f32 {
+    if !c.is_finite() {
+        return if c > 0.0 { 1.0 } else { 0.0 };
+    }
     let x = c.clamp(0.0, 1.0);
     if x <= 0.003_130_8 {
         x * 12.92
@@ -71,15 +77,41 @@ pub fn linear_channel_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Converts an sRGB [`Color`] into linear `[r, g, b, a]`.
+/// Converts an sRGB [`Color`] into finite linear `[r, g, b, a]`.
 #[inline]
 pub fn srgb_color_to_linear_rgba(c: Color) -> [f32; 4] {
+    let alpha = if c.a.is_finite() {
+        c.a.clamp(0.0, 1.0)
+    } else if c.a > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
     [
         srgb_channel_to_linear(c.r),
         srgb_channel_to_linear(c.g),
         srgb_channel_to_linear(c.b),
-        c.a.clamp(0.0, 1.0),
+        alpha,
     ]
+}
+
+#[inline]
+fn sanitize_clamped(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn sanitize_nonneg(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { default }
+}
+
+#[inline]
+fn sanitize_finite(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
 }
 
 /// Unified 3D surface material asset managed by [`engine_assets::AssetServer`].
@@ -244,7 +276,7 @@ impl StandardMaterial3d {
 
         let (alpha_mode_id, alpha_cutoff) = match self.alpha_mode {
             AlphaMode3d::Opaque => (0u32, 0.0f32),
-            AlphaMode3d::Mask(c) => (1u32, c.clamp(0.0, 1.0)),
+            AlphaMode3d::Mask(c) => (1u32, sanitize_clamped(c, 0.0, 1.0, 0.5)),
             AlphaMode3d::Blend => (2u32, 0.0f32),
         };
 
@@ -257,33 +289,31 @@ impl StandardMaterial3d {
             } => (
                 1u32,
                 f32::from(bands.max(1)),
-                wrap.clamp(0.0, 1.0),
-                rim_strength.max(0.0),
+                sanitize_clamped(wrap, 0.0, 1.0, 0.0),
+                sanitize_nonneg(rim_strength, 0.0),
             ),
         };
 
         let emissive_lin = srgb_color_to_linear_rgba(self.emissive);
-        let ei = self.emissive_intensity.max(0.0);
+        let ei = sanitize_nonneg(self.emissive_intensity, 0.0);
+        let em_r = sanitize_nonneg(emissive_lin[0] * ei, 0.0);
+        let em_g = sanitize_nonneg(emissive_lin[1] * ei, 0.0);
+        let em_b = sanitize_nonneg(emissive_lin[2] * ei, 0.0);
 
         MaterialUniform3d {
             base_color_linear: srgb_color_to_linear_rgba(self.base_color),
-            emissive_and_cutoff: [
-                emissive_lin[0] * ei,
-                emissive_lin[1] * ei,
-                emissive_lin[2] * ei,
-                alpha_cutoff,
-            ],
+            emissive_and_cutoff: [em_r, em_g, em_b, alpha_cutoff],
             pbr_params: [
-                self.metallic.clamp(0.0, 1.0),
-                self.roughness.clamp(0.04, 1.0),
-                self.normal_scale.max(0.0),
-                self.occlusion_strength.clamp(0.0, 1.0),
+                sanitize_clamped(self.metallic, 0.0, 1.0, 0.0),
+                sanitize_clamped(self.roughness, 0.04, 1.0, 0.65),
+                sanitize_nonneg(self.normal_scale, 0.0),
+                sanitize_clamped(self.occlusion_strength, 0.0, 1.0, 1.0),
             ],
             uv_scale_offset: [
-                self.uv_scale.x,
-                self.uv_scale.y,
-                self.uv_offset.x,
-                self.uv_offset.y,
+                sanitize_finite(self.uv_scale.x, 1.0),
+                sanitize_finite(self.uv_scale.y, 1.0),
+                sanitize_finite(self.uv_offset.x, 0.0),
+                sanitize_finite(self.uv_offset.y, 0.0),
             ],
             stylized_params: [wrap, rim_strength, 0.0, 0.0],
             flags: [
@@ -359,5 +389,52 @@ mod tests {
         assert_eq!(u.stylized_params[2], 0.0);
         assert_eq!(u.stylized_params[3], 0.0);
         assert!((u.pbr_params[1] - 0.04).abs() < 1e-6);
+    }
+
+    #[test]
+    fn to_uniform_sanitizes_all_nan_and_infinite_public_fields_to_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            let mat = StandardMaterial3d {
+                base_color: Color::rgba(bad, -bad, f32::NAN, bad),
+                base_color_texture: None,
+                metallic: bad,
+                roughness: bad,
+                metallic_roughness_texture: None,
+                normal_texture: None,
+                normal_scale: bad,
+                occlusion_texture: None,
+                occlusion_strength: bad,
+                emissive: Color::rgba(bad, 1.0, 0.0, bad),
+                emissive_intensity: bad,
+                emissive_texture: None,
+                uv_scale: Vec2::new(bad, -bad),
+                uv_offset: Vec2::new(bad, -bad),
+                alpha_mode: AlphaMode3d::Mask(bad),
+                double_sided: true,
+                unlit: false,
+                shading_model: ShadingModel3d::StylizedBanded {
+                    bands: 0,
+                    wrap: bad,
+                    rim_strength: bad,
+                },
+                label: None,
+            };
+            let u = mat.to_uniform();
+            for &v in u
+                .base_color_linear
+                .iter()
+                .chain(u.emissive_and_cutoff.iter())
+                .chain(u.pbr_params.iter())
+                .chain(u.uv_scale_offset.iter())
+                .chain(u.stylized_params.iter())
+            {
+                assert!(
+                    v.is_finite(),
+                    "MaterialUniform3d produced non-finite float {v} for bad={bad}"
+                );
+            }
+            let bands_unpacked = f32::from_bits(u.flags[3]);
+            assert!(bands_unpacked.is_finite() && bands_unpacked >= 1.0);
+        }
     }
 }

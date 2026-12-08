@@ -582,8 +582,8 @@ try {
     );
     process.exit(1);
   }
-  if (!(bloomHaloGain >= 0.0025)) {
-    console.error(`WebGL2 M5 emissive PostBloom halo gain below 0.0025 linear threshold: ${bloomHaloGain.toFixed(4)}`);
+  if (!(bloomHaloGain >= 0.006)) {
+    console.error(`WebGL2 M5 emissive PostBloom halo gain below 0.006 linear threshold: ${bloomHaloGain.toFixed(4)}`);
     process.exit(1);
   }
 

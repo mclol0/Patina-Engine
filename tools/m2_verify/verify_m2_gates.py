@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 if sys.flags.optimize:
@@ -29,6 +30,7 @@ def ensure(condition: object, message: str) -> None:
 
 MAX_RECEIPT_BYTES = 180 * 1024
 TARGET_R3_RECEIPT_BYTES = 168 * 1024
+TARGET_M5_COMPACT_RECEIPT_BYTES = 148 * 1024
 LOGGED_BYTES = 0
 
 PINNED_FILT_SHA256 = "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f"
@@ -382,6 +384,7 @@ def run_step(
         "test result:",
         "test gpu_m4_",
         "test gpu_m5_",
+        "[hostile_mem_child]",
         "[gpu_backend]",
         "[gpu_",
         "STRICT ",
@@ -395,6 +398,7 @@ def run_step(
 
     collected: list[str] = []
     compacted_lines = 0
+    seen_gpu_backend_in_section = False
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -411,8 +415,16 @@ def run_step(
         if not compact_show_output_chatter:
             emit(line, end="")
         else:
+            if "Running " in line or "Doc-tests " in line:
+                seen_gpu_backend_in_section = False
             stripped = line.strip()
-            if stripped and any(tok in line for tok in keep_Important):
+            if "[gpu_backend]" in line:
+                if not seen_gpu_backend_in_section:
+                    seen_gpu_backend_in_section = True
+                    emit(line, end="")
+                else:
+                    compacted_lines += 1
+            elif stripped and any(tok in line for tok in keep_Important):
                 emit(line, end="")
             else:
                 compacted_lines += 1
@@ -704,11 +716,23 @@ def main() -> None:
                             banned_hits.append((rel, b))
         ensure(not banned_hits, f"Banned proper nouns found: {banned_hits}")
         ci_yml_txt = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        ensure(
-            "--test gpu_3d_m5" in ci_yml_txt,
-            ".github/workflows/ci.yml must run `--test gpu_3d_m5` in the mesh3d GPU matrix step",
+        req_ci_gpu_cmd = (
+            "cargo test --locked -p engine_render --features mesh3d "
+            "--test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 "
+            "--test gpu_3d_m4 --test gpu_3d_m5 -- --test-threads=1 --show-output"
         )
-        emit("ENGINE_LF_AND_GAME_NAME_HYGIENE=PASS (0 CR, 0 game names, ci.yml --test gpu_3d_m5 wired)")
+        req_ci_fl_cmd = "cargo test --locked -p engine --features mesh3d --example first_light_3d"
+        ensure(
+            req_ci_gpu_cmd in ci_yml_txt,
+            f".github/workflows/ci.yml missing exact mesh3d GPU suite command: {req_ci_gpu_cmd!r}",
+        )
+        ensure(
+            req_ci_fl_cmd in ci_yml_txt,
+            f".github/workflows/ci.yml missing exact first_light_3d unit-test command: {req_ci_fl_cmd!r}",
+        )
+        emit(
+            "ENGINE_LF_AND_GAME_NAME_HYGIENE=PASS (0 CR, 0 game names, ci.yml mesh3d m2..m5 + first_light_3d wired)"
+        )
 
         # 1. Formatting & Truly Fresh Clippy (native, wasm32-unknown-unknown, wasm32-wasip1)
         run_step("cargo_fmt_check", ["cargo", "fmt", "--all", "--", "--check"], base_env)
@@ -957,8 +981,10 @@ def main() -> None:
             "test_native_engine_mesh_and_out_of_process_memory",
             ["cargo", "test", "--locked", "-p", "engine_mesh", "--", "--nocapture"],
             base_env,
+            compact_show_output_chatter=True,
             require_substrings=[
                 "mikktspace_weld_by_sort_welds_same_handed_seams_and_isolates_mirrored_or_mixed_seams ... ok",
+                "to_uniform_sanitizes_all_nan_and_infinite_public_fields_to_finite_values ... ok",
                 "glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy ... ok",
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
                 "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
@@ -992,8 +1018,10 @@ def main() -> None:
                 "--tests",
             ],
             base_env,
+            compact_show_output_chatter=True,
             require_substrings=[
                 "mikktspace_weld_by_sort_welds_same_handed_seams_and_isolates_mirrored_or_mixed_seams ... ok",
+                "to_uniform_sanitizes_all_nan_and_infinite_public_fields_to_finite_values ... ok",
                 "glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy ... ok",
                 "glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits ... ok",
                 "glb_m3_r3_1_sanitizes_control_and_long_strings_in_post_parse_errors ... ok",
@@ -1057,6 +1085,31 @@ def main() -> None:
             "test_engine_facade_default_and_mesh3d",
             ["cargo", "test", "-q", "--locked", "-p", "engine", "--features", "mesh3d"],
             base_env,
+        )
+
+        # #2169 Item 10: Run `first_light_3d` `smoke_clock` precedence unit tests live in receipt!
+        out_fl_unit = run_step(
+            "test_first_light_3d_smoke_clock_precedence",
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "engine",
+                "--features",
+                "mesh3d",
+                "--example",
+                "first_light_3d",
+                "--",
+                "--show-output",
+            ],
+            base_env,
+            require_substrings=[
+                "smoke_clock_precedence_last_valid_wins_and_invalid_never_clears_valid_fallback ... ok"
+            ],
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "test_first_light_3d_smoke_clock_precedence", out_fl_unit
         )
 
         # 4. Live Fail-Closed & `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` Probes
@@ -1320,6 +1373,15 @@ def main() -> None:
             DEFAULT_10_GPU_BINARIES,
         )
 
+        pre_strip_ts = time.time()
+        for strip_p in (
+            M2_PROOF_STRIP_PNG,
+            M3_PROOF_STRIP_PNG,
+            M4_PROOF_STRIP_PNG,
+            M5_PROOF_STRIP_PNG,
+        ):
+            strip_p.unlink(missing_ok=True)
+
         ci_m3d_vk = run_step(
             "ci_step_mesh3d_show_output_vulkan",
             [
@@ -1533,22 +1595,18 @@ def main() -> None:
             ],
         )
 
-        ensure(
-            M2_PROOF_STRIP_PNG.is_file() and M2_PROOF_STRIP_PNG.stat().st_size > 50_000,
-            f"Missing M2 dawn-to-dusk strip PNG at {M2_PROOF_STRIP_PNG}",
-        )
-        ensure(
-            M3_PROOF_STRIP_PNG.is_file() and M3_PROOF_STRIP_PNG.stat().st_size > 50_000,
-            f"Missing M3 proof strip PNG at {M3_PROOF_STRIP_PNG}",
-        )
-        ensure(
-            M4_PROOF_STRIP_PNG.is_file() and M4_PROOF_STRIP_PNG.stat().st_size > 50_000,
-            f"Missing M4 proof strip PNG at {M4_PROOF_STRIP_PNG}",
-        )
-        ensure(
-            M5_PROOF_STRIP_PNG.is_file() and M5_PROOF_STRIP_PNG.stat().st_size > 50_000,
-            f"Missing M5 proof strip PNG at {M5_PROOF_STRIP_PNG}",
-        )
+        for strip_label, strip_p in (
+            ("M2", M2_PROOF_STRIP_PNG),
+            ("M3", M3_PROOF_STRIP_PNG),
+            ("M4", M4_PROOF_STRIP_PNG),
+            ("M5", M5_PROOF_STRIP_PNG),
+        ):
+            ensure(
+                strip_p.is_file()
+                and strip_p.stat().st_size > 50_000
+                and strip_p.stat().st_mtime >= pre_strip_ts - 1.0,
+                f"Missing or stale {strip_label} proof strip PNG at {strip_p} (pre_strip_ts={pre_strip_ts})",
+            )
         m2_sha = sha256_file(M2_PROOF_STRIP_PNG)
         m3_sha = sha256_file(M3_PROOF_STRIP_PNG)
         m4_sha = sha256_file(M4_PROOF_STRIP_PNG)
@@ -2105,7 +2163,9 @@ def main() -> None:
 </html>
 """
             (web_dir / "index.html").write_bytes(index_html.encode("utf-8"))
-            run_step(
+            pre_webgl_ts = time.time()
+            WEBGL2_SMOKE_PNG.unlink(missing_ok=True)
+            webgl_smoke_out = run_step(
                 "headless_chromium_webgl2_smoke",
                 [
                     "/opt/node24/bin/node",
@@ -2147,9 +2207,16 @@ def main() -> None:
                     "WEBGL2_SMOKE_PASS=1",
                 ],
             )
+            m_halo = re.search(r"bloom_halo_gain=([0-9.]+)", webgl_smoke_out)
             ensure(
-                WEBGL2_SMOKE_PNG.is_file() and WEBGL2_SMOKE_PNG.stat().st_size > 10_000,
-                f"WebGL2 smoke PNG too small at {WEBGL2_SMOKE_PNG}",
+                m_halo is not None and float(m_halo.group(1)) >= 0.015,
+                f"Expected WebGL2 bloom_halo_gain >= 0.015 (>= 2.5x above 0.006 threshold), got:\n{webgl_smoke_out}",
+            )
+            ensure(
+                WEBGL2_SMOKE_PNG.is_file()
+                and WEBGL2_SMOKE_PNG.stat().st_size > 10_000
+                and WEBGL2_SMOKE_PNG.stat().st_mtime >= pre_webgl_ts - 1.0,
+                f"WebGL2 smoke PNG missing, stale, or too small at {WEBGL2_SMOKE_PNG}",
             )
             webgl_png_sha = sha256_file(WEBGL2_SMOKE_PNG)
             w, h, bucket_count = decode_png_distinct_rgb5(WEBGL2_SMOKE_PNG)
@@ -2165,15 +2232,31 @@ def main() -> None:
         finally:
             shutil.rmtree(web_dir, ignore_errors=True)
 
-        # 9. Detached Read-Only Downstream Workspace CI Gate Against Explicit `main` Branch (#2047 Nit 13)
+        # 8b. #2169 Item 11: `xtask size-report --release` 5 MB Brotli Wasm Budget Across All 7 Examples
+        run_step(
+            "xtask_wasm_brotli_size_report_release",
+            ["cargo", "run", "-q", "--locked", "-p", "xtask", "--", "size-report", "--release"],
+            base_env,
+            compact_show_output_chatter=True,
+            require_substrings=[
+                "| `clear` |",
+                "| `editor_e1_workflow` |",
+                "| `first_light_3d` |",
+                "| `multithreaded_jobs_bench` |",
+                "| `overworld` |",
+                "| `sprites` |",
+                "| `ui_audio` |",
+            ],
+            require_regex_counts={r"\|\s*PASS\s*\|": 7},
+        )
+
+        # 9. Strictly Read-Only Local-Clone Downstream Workspace CI Gate Against `main` (#2169 Critical Isolation)
+        #    Uses `git clone --local --no-checkout` + `git checkout --detach <main_sha>` so ZERO writes
+        #    ever touch the downstream repository or its `.git/` directory!
         downstream_repo = find_downstream_repo(WORKDIR)
-        check_root = PATINA_TMPDIR / "m3-downstream-check"
+        check_root = PATINA_TMPDIR / "m5-downstream-readonly-clone"
         downstream_wt = check_root / downstream_repo.name
         if check_root.exists():
-            subprocess.run(
-                ["git", "-C", str(downstream_repo), "worktree", "remove", "--force", str(downstream_wt)],
-                check=False,
-            )
             shutil.rmtree(check_root, ignore_errors=True)
         check_root.mkdir(parents=True, exist_ok=True)
         (check_root / "engine").symlink_to(ROOT)
@@ -2184,17 +2267,21 @@ def main() -> None:
             base_env,
         ).strip()
         run_step(
-            "downstream_worktree_add_detached_main",
+            "downstream_readonly_local_clone",
             [
                 "git",
-                "-C",
+                "clone",
+                "-q",
+                "--local",
+                "--no-checkout",
                 str(downstream_repo),
-                "worktree",
-                "add",
-                "--detach",
                 str(downstream_wt),
-                "main",
             ],
+            base_env,
+        )
+        run_step(
+            "downstream_checkout_detached_main",
+            ["git", "-C", str(downstream_wt), "checkout", "-q", "--detach", ds_main_sha],
             base_env,
         )
         try:
@@ -2206,7 +2293,7 @@ def main() -> None:
             ).strip()
             ensure(
                 ds_head == ds_main_sha,
-                f"Downstream detached worktree HEAD {ds_head} != main {ds_main_sha}",
+                f"Downstream detached clone HEAD {ds_head} != main {ds_main_sha}",
             )
             ds_status = run_step(
                 "downstream_git_status_short",
@@ -2241,7 +2328,7 @@ def main() -> None:
             emit(f"DOWNSTREAM_SIBLING_ENGINE_REV_PARSE={sibling_engine_sha}")
             ensure(
                 ds_status == "",
-                f"Expected clean detached downstream worktree, got:\n{ds_status}",
+                f"Expected clean detached downstream clone, got:\n{ds_status}",
             )
             ensure(
                 Path(resolved_engine) == ROOT.resolve(),
@@ -2312,7 +2399,7 @@ def main() -> None:
                 extra_env=ds_env,
                 compact_show_output_chatter=True,
             )
-            verify_test_results_zero_failed("downstream_test_locked", ds_test_out, min_passed=200)
+            verify_test_results_zero_failed("downstream_test_locked", ds_test_out, min_passed=430)
             if client_pkg:
                 run_step(
                     "downstream_wasm32_check_locked",
@@ -2331,28 +2418,15 @@ def main() -> None:
                     extra_env=ds_env,
                 )
         finally:
-            run_step(
-                "downstream_worktree_remove",
-                [
-                    "git",
-                    "-C",
-                    str(downstream_repo),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    str(downstream_wt),
-                ],
-                base_env,
-            )
             shutil.rmtree(check_root, ignore_errors=True)
             shutil.rmtree(DOWNSTREAM_TARGET_DIR, ignore_errors=True)
 
         emit(
-            f"VERIFY_TOTAL_OUTPUT_BYTES={LOGGED_BYTES} TARGET_R3_RECEIPT_BYTES={TARGET_R3_RECEIPT_BYTES} MAX_RECEIPT_BYTES={MAX_RECEIPT_BYTES}"
+            f"VERIFY_TOTAL_OUTPUT_BYTES={LOGGED_BYTES} TARGET_M5_COMPACT_RECEIPT_BYTES={TARGET_M5_COMPACT_RECEIPT_BYTES} TARGET_R3_RECEIPT_BYTES={TARGET_R3_RECEIPT_BYTES} MAX_RECEIPT_BYTES={MAX_RECEIPT_BYTES}"
         )
         ensure(
-            LOGGED_BYTES < TARGET_R3_RECEIPT_BYTES,
-            f"Verification output {LOGGED_BYTES} B exceeded < 168 KiB ({TARGET_R3_RECEIPT_BYTES} B) M3 R3.1 target!",
+            LOGGED_BYTES <= TARGET_M5_COMPACT_RECEIPT_BYTES,
+            f"Verification output {LOGGED_BYTES} B exceeded <= 148 KiB ({TARGET_M5_COMPACT_RECEIPT_BYTES} B) M5 R2 headroom target!",
         )
         emit(
             f"\nALL_M5_GATES_PASSED=1 ALL_M4_GATES_PASSED=1 ALL_M3_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}"
