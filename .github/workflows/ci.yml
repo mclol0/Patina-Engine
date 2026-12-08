@@ -33,6 +33,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
+      - name: Use the host Rust toolchain (self-hosted runner)
+        if: runner.environment != 'github-hosted'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -132,6 +135,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         if: runner.environment == 'github-hosted'
+      - name: Use the host Rust toolchain (self-hosted runner)
+        if: runner.environment != 'github-hosted'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -158,6 +164,9 @@ jobs:
         with:
           targets: wasm32-wasip1
           components: clippy
+      - name: Use the host Rust toolchain (self-hosted runner)
+        if: runner.environment != 'github-hosted'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@v2
         with:
