@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Committed Patina Phase 2 3D Milestone M2 (`R2.2`) multi-gate verification runner (`ADR-0010` §6)."""
+"""Committed Patina Phase 2 3D Milestone M2 (`R2.3` / `T-176`) multi-gate verification runner (`ADR-0010` §6)."""
 
+import ast
 import hashlib
 import os
 from pathlib import Path
@@ -9,8 +10,21 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
+
+if sys.flags.optimize:
+    raise RuntimeError(
+        "Refusing to run tools/m2_verify/verify_m2_gates.py under python -O / PYTHONOPTIMIZE"
+    )
+
+
+def ensure(condition: object, message: str) -> None:
+    """Fail-closed invariant check immune to `python -O` / `PYTHONOPTIMIZE`."""
+    if not condition:
+        raise RuntimeError(message)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKDIR = Path(os.environ.get("PATINA_WORKDIR", "/home/ubuntu/WorkDIR")).resolve()
@@ -54,6 +68,16 @@ const { instance } = await WebAssembly.instantiate(wasmBytes, wasi.getImportObje
 const code = wasi.start(instance);
 process.exit(code ?? 0);
 """
+
+
+def verify_zero_bare_asserts_in_self() -> None:
+    self_path = Path(__file__).resolve()
+    tree = ast.parse(self_path.read_text(encoding="utf-8"), filename=str(self_path))
+    assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+    ensure(
+        not assert_nodes,
+        f"Found {len(assert_nodes)} bare assert statement(s) in {self_path}; use ensure(...) only",
+    )
 
 
 def format_cmd_line(
@@ -104,7 +128,8 @@ def run_step(
         text=True,
         bufsize=1,
     )
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        raise RuntimeError(f"Failed to capture stdout pipe for step {name}")
     for line in proc.stdout:
         print(line, end="", flush=True)
         collected.append(line)
@@ -170,7 +195,7 @@ def discover_workspace_packages(repo_dir: Path) -> tuple[list[str], str | None, 
 
 def decode_png_distinct_rgb5(png_path: Path) -> tuple[int, int, int]:
     png_raw = png_path.read_bytes()
-    assert png_raw[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {png_path}"
+    ensure(png_raw[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {png_path}")
     pos = 8
     idat = bytearray()
     w = h = color_type = 0
@@ -219,6 +244,9 @@ def decode_png_distinct_rgb5(png_path: Path) -> tuple[int, int, int]:
 
 
 def main() -> None:
+    verify_zero_bare_asserts_in_self()
+    print("VERIFY_RUNNER_ZERO_BARE_ASSERTS=PASS", flush=True)
+
     wasi_runner_fd, wasi_runner_str = tempfile.mkstemp(prefix="patina_wasi_m2_", suffix=".mjs")
     os.close(wasi_runner_fd)
     wasi_runner = Path(wasi_runner_str)
@@ -238,12 +266,11 @@ def main() -> None:
             f"ENGINE_STATUS_LINES={0 if not status_out else len(status_out.splitlines())}",
             flush=True,
         )
-        print(
-            "GITHUB_CI_ACA07B52_STATUS=unknown (private repo mclol0/RustEngine returns 404 without owner GitHub session; predicted SKIP on ubuntu-24.04 noble Mesa 25.2.8 / llvm-20)",
-            flush=True,
-        )
         if os.environ.get("REQUIRE_CLEAN_ENGINE_FOR_RECEIPT") == "1":
-            assert status_out == "", f"Expected clean engine worktree for receipt, got:\n{status_out}"
+            ensure(
+                status_out == "",
+                f"Expected clean engine worktree for receipt, got:\n{status_out}",
+            )
 
         run_step(
             "m2_verify_tool_sha256",
@@ -253,6 +280,17 @@ def main() -> None:
                 "tools/m2_verify/webgl2_smoke_m2.mjs",
             ],
             base_env,
+        )
+
+        # Negative probe for `-O` / `PYTHONOPTIMIZE` guard (#1993 Item 4)
+        run_step(
+            "negative_probe_python_optimize_refused",
+            [sys.executable, "-O", "tools/m2_verify/verify_m2_gates.py"],
+            base_env,
+            expect_exit=None,
+            require_substrings=[
+                "Refusing to run tools/m2_verify/verify_m2_gates.py under python -O / PYTHONOPTIMIZE"
+            ],
         )
 
         # 0. LF & zero-game-name hygiene across M1/M2 crates, ADR-0010, ci.yml, and tools/m2_verify.
@@ -292,11 +330,29 @@ def main() -> None:
                     for b in banned:
                         if b in low:
                             banned_hits.append((rel, b))
-        assert not banned_hits, f"Banned proper nouns found: {banned_hits}"
+        ensure(not banned_hits, f"Banned proper nouns found: {banned_hits}")
         print("ENGINE_LF_AND_GAME_NAME_HYGIENE=PASS (0 CR, 0 game names)", flush=True)
 
-        # 1. Formatting & Fresh Clippy (default 2D + mesh3d, native + wasm32)
+        # 1. Formatting & Truly Fresh Clippy (#1993 Item 2: `cargo clean -p ...` before EVERY clippy
+        #    mode, and verify every clippy run freshly checks `engine_mesh`, `engine_render`, and
+        #    `engine` with zero cache hits; note Cargo prints `"Compiling engine_render v0.1.0"`
+        #    during `cargo clippy --all-targets` / `--examples` because integration tests & examples
+        #    link `clippy-driver`'s `.rlib`, whereas a cache hit prints neither `Checking` nor
+        #    `Compiling`).
         run_step("cargo_fmt_check", ["cargo", "fmt", "--all", "--", "--check"], base_env)
+
+        fresh_clippy_regexes = [
+            r"(Checking|Compiling) engine_mesh v0\.1\.0",
+            r"(Checking|Compiling) engine_render v0\.1\.0",
+            r"(Checking|Compiling) engine v0\.1\.0",
+        ]
+
+        # 1a. Native default clippy
+        run_step(
+            "clean_before_clippy_default_native",
+            ["cargo", "clean", "-p", "engine_mesh", "-p", "engine_render", "-p", "engine"],
+            base_env,
+        )
         run_step(
             "clippy_default_native",
             [
@@ -314,6 +370,14 @@ def main() -> None:
                 "-D",
                 "warnings",
             ],
+            base_env,
+            require_regexes=fresh_clippy_regexes,
+        )
+
+        # 1b. Native `mesh3d` clippy
+        run_step(
+            "clean_before_clippy_mesh3d_native",
+            ["cargo", "clean", "-p", "engine_mesh", "-p", "engine_render", "-p", "engine"],
             base_env,
         )
         run_step(
@@ -336,6 +400,25 @@ def main() -> None:
                 "warnings",
             ],
             base_env,
+            require_regexes=fresh_clippy_regexes,
+        )
+
+        # 1c. Wasm32 default clippy
+        run_step(
+            "clean_before_clippy_default_wasm32",
+            [
+                "cargo",
+                "clean",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "engine_mesh",
+                "-p",
+                "engine_render",
+                "-p",
+                "engine",
+            ],
+            base_env,
         )
         run_step(
             "clippy_default_wasm32",
@@ -356,6 +439,25 @@ def main() -> None:
                 "--",
                 "-D",
                 "warnings",
+            ],
+            base_env,
+            require_regexes=fresh_clippy_regexes,
+        )
+
+        # 1d. Wasm32 `mesh3d` clippy
+        run_step(
+            "clean_before_clippy_mesh3d_wasm32",
+            [
+                "cargo",
+                "clean",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "engine_mesh",
+                "-p",
+                "engine_render",
+                "-p",
+                "engine",
             ],
             base_env,
         )
@@ -382,6 +484,7 @@ def main() -> None:
                 "warnings",
             ],
             base_env,
+            require_regexes=fresh_clippy_regexes,
         )
 
         # 2. Fresh Rustdoc (`$CARGO_TARGET_DIR/doc` deleted first + echoed `RUSTDOCFLAGS="-D warnings"`)
@@ -421,7 +524,6 @@ def main() -> None:
         )
 
         # 4. Live Fail-Closed Negative Probes (#1983 Item 6)
-        # 4a. Pre-compile test binary so negative probes measure runtime panic exit 101 directly.
         run_step(
             "build_gpu_2d_pin_test_binary",
             [
@@ -591,7 +693,9 @@ def main() -> None:
             ],
         )
 
-        # 6. All 6 Targeted `PATINA_REQUIRE_PINNED_SHA256=1` Pin Runs + Full GPU Suites Across BOTH Builds & Backends
+        # 6. All 6 Targeted `PATINA_REQUIRE_PINNED_SHA256=1` Pin Runs + Exact `.github/workflows/ci.yml`
+        #    `gpu-tests` Steps (`default` 4-crate suite + `--features mesh3d` step, with `RUSTFLAGS="-Dwarnings"`)
+        #    + Full `-p engine_render` / `-p engine` Suites Across BOTH Builds & Backends (#1993 Item 1)
         vk_env = {
             "WGPU_BACKEND": "vulkan",
             "PATINA_EXPECT_GPU_BACKEND": "vulkan",
@@ -606,8 +710,22 @@ def main() -> None:
             "EGL_PLATFORM": "surfaceless",
             "LIBGL_ALWAYS_SOFTWARE": "1",
         }
+        ci_vk_env = {
+            "RUSTFLAGS": "-Dwarnings",
+            "ENGINE_GPU_TESTS": "1",
+            "WGPU_BACKEND": "vulkan",
+            "PATINA_EXPECT_GPU_BACKEND": "vulkan",
+        }
+        ci_gl_env = {
+            "RUSTFLAGS": "-Dwarnings",
+            "ENGINE_GPU_TESTS": "1",
+            "WGPU_BACKEND": "gl",
+            "PATINA_EXPECT_GPU_BACKEND": "gl",
+            "EGL_PLATFORM": "surfaceless",
+            "LIBGL_ALWAYS_SOFTWARE": "1",
+        }
 
-        # 6a. Vulkan (Pin Runs 1, 2, 3 + full `--tests` & `-p engine` + CI `--show-output` command)
+        # 6a. Vulkan
         run_step(
             "pin_1_gpu_2d_cross_build_pin_default_vulkan",
             [
@@ -631,19 +749,29 @@ def main() -> None:
             ],
         )
         run_step(
-            "gpu_engine_render_all_tests_default_vulkan",
+            "ci_step_default_4crates_show_output_vulkan",
             [
                 "cargo",
                 "test",
                 "--locked",
                 "-p",
                 "engine_render",
-                "--tests",
+                "-p",
+                "engine_ui",
+                "-p",
+                "engine_text",
+                "-p",
+                "engine_tilemap",
                 "--",
                 "--test-threads=1",
+                "--show-output",
             ],
             base_env,
-            extra_env=vk_env,
+            extra_env=ci_vk_env,
+            require_regexes=[
+                r"\[gpu_backend\] backend=Vulkan ",
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: backend=Vulkan mesh3d=false ",
+            ],
         )
         run_step(
             "pin_2_gpu_2d_cross_build_pin_mesh3d_vulkan",
@@ -693,9 +821,10 @@ def main() -> None:
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Vulkan ",
             ],
         )
-        assert (
-            PROOF_STRIP_PNG.is_file() and PROOF_STRIP_PNG.stat().st_size > 50_000
-        ), f"Missing dawn-to-dusk strip PNG at {PROOF_STRIP_PNG}"
+        ensure(
+            PROOF_STRIP_PNG.is_file() and PROOF_STRIP_PNG.stat().st_size > 50_000,
+            f"Missing dawn-to-dusk strip PNG at {PROOF_STRIP_PNG}",
+        )
         print(
             f"M2_DAWN_TO_DUSK_STRIP={PROOF_STRIP_PNG} ({PROOF_STRIP_PNG.stat().st_size} B)",
             flush=True,
@@ -719,7 +848,7 @@ def main() -> None:
                 "--show-output",
             ],
             base_env,
-            extra_env=vk_env,
+            extra_env=ci_vk_env,
             require_regexes=[
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver:",
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver:",
@@ -765,7 +894,7 @@ def main() -> None:
             extra_env=vk_env,
         )
 
-        # 6b. GL (Pin Runs 4, 5, 6 + full `--tests` & `-p engine` + CI `--show-output` command)
+        # 6b. GL
         run_step(
             "pin_4_gpu_2d_cross_build_pin_default_gl",
             [
@@ -789,19 +918,29 @@ def main() -> None:
             ],
         )
         run_step(
-            "gpu_engine_render_all_tests_default_gl",
+            "ci_step_default_4crates_show_output_gl",
             [
                 "cargo",
                 "test",
                 "--locked",
                 "-p",
                 "engine_render",
-                "--tests",
+                "-p",
+                "engine_ui",
+                "-p",
+                "engine_text",
+                "-p",
+                "engine_tilemap",
                 "--",
                 "--test-threads=1",
+                "--show-output",
             ],
             base_env,
-            extra_env=gl_env,
+            extra_env=ci_gl_env,
+            require_regexes=[
+                r"\[gpu_backend\] backend=Gl ",
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: backend=Gl mesh3d=false ",
+            ],
         )
         run_step(
             "pin_5_gpu_2d_cross_build_pin_mesh3d_gl",
@@ -870,7 +1009,7 @@ def main() -> None:
                 "--show-output",
             ],
             base_env,
-            extra_env=gl_env,
+            extra_env=ci_gl_env,
             require_regexes=[
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver:",
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver:",
@@ -930,9 +1069,10 @@ def main() -> None:
                 base_env,
                 cwd=BASE_ENGINE_REPO,
             ).strip()
-            assert (
-                base_main_status == ""
-            ), f"Expected clean base engine main worktree, got:\n{base_main_status}"
+            ensure(
+                base_main_status == "",
+                f"Expected clean base engine main worktree, got:\n{base_main_status}",
+            )
             run_step(
                 "verify_base_main_is_ancestor_of_head",
                 ["git", "merge-base", "--is-ancestor", base_main_sha, "HEAD"],
@@ -998,9 +1138,10 @@ def main() -> None:
                 flush=True,
             )
             print(f"WASM_2D_DELTA_BYTES={wasm_delta:+d}", flush=True)
-            assert (
-                wasm_delta == 0
-            ), f"Expected +0 B default 2D sprites.wasm delta vs {base_main_sha}, got {wasm_delta:+d}"
+            ensure(
+                wasm_delta == 0,
+                f"Expected +0 B default 2D sprites.wasm delta vs {base_main_sha}, got {wasm_delta:+d}",
+            )
             print("STEP_EXIT[wasm_2d_in_run_size_delta_zero]=0", flush=True)
         finally:
             shutil.rmtree(BASE_WASM_TARGET_DIR, ignore_errors=True)
@@ -1075,18 +1216,20 @@ def main() -> None:
                 base_env,
                 require_substrings=["backend=Some(Gl)", "WEBGL2_SMOKE_PASS=1"],
             )
-            assert (
-                WEBGL2_SMOKE_PNG.is_file() and WEBGL2_SMOKE_PNG.stat().st_size > 10_000
-            ), f"WebGL2 smoke PNG too small at {WEBGL2_SMOKE_PNG}"
+            ensure(
+                WEBGL2_SMOKE_PNG.is_file() and WEBGL2_SMOKE_PNG.stat().st_size > 10_000,
+                f"WebGL2 smoke PNG too small at {WEBGL2_SMOKE_PNG}",
+            )
             w, h, bucket_count = decode_png_distinct_rgb5(WEBGL2_SMOKE_PNG)
             print(
                 f"WEBGL2_PNG_DECODED={w}x{h} DISTINCT_RGB5_BUCKETS={bucket_count}",
                 flush=True,
             )
-            assert (w, h) == (960, 540), f"Unexpected WebGL2 PNG dimensions {w}x{h}"
-            assert (
-                bucket_count >= 25
-            ), f"Expected >= 25 distinct shaded colours in WebGL2 frame, got {bucket_count}"
+            ensure((w, h) == (960, 540), f"Unexpected WebGL2 PNG dimensions {w}x{h}")
+            ensure(
+                bucket_count >= 25,
+                f"Expected >= 25 distinct shaded colours in WebGL2 frame, got {bucket_count}",
+            )
             print("STEP_EXIT[webgl2_nonblank_pixel_verify]=0", flush=True)
         finally:
             shutil.rmtree(web_dir, ignore_errors=True)
@@ -1161,17 +1304,23 @@ def main() -> None:
             )
             print(f"DOWNSTREAM_SIBLING_ENGINE_READLINK={resolved_engine}", flush=True)
             print(f"DOWNSTREAM_SIBLING_ENGINE_REV_PARSE={sibling_engine_sha}", flush=True)
-            assert ds_status == "", f"Expected clean detached downstream worktree, got:\n{ds_status}"
-            assert (
-                Path(resolved_engine) == ROOT.resolve()
-            ), f"readlink ../engine {resolved_engine} != {ROOT.resolve()}"
-            assert (
-                sibling_engine_sha == head_sha
-            ), f"sibling engine SHA {sibling_engine_sha} != {head_sha}"
+            ensure(
+                ds_status == "",
+                f"Expected clean detached downstream worktree, got:\n{ds_status}",
+            )
+            ensure(
+                Path(resolved_engine) == ROOT.resolve(),
+                f"readlink ../engine {resolved_engine} != {ROOT.resolve()}",
+            )
+            ensure(
+                sibling_engine_sha == head_sha,
+                f"sibling engine SHA {sibling_engine_sha} != {head_sha}",
+            )
             if os.environ.get("REQUIRE_CLEAN_ENGINE_FOR_RECEIPT") == "1":
-                assert (
-                    sibling_engine_status == ""
-                ), f"Expected clean sibling ../engine in receipt, got:\n{sibling_engine_status}"
+                ensure(
+                    sibling_engine_status == "",
+                    f"Expected clean sibling ../engine in receipt, got:\n{sibling_engine_status}",
+                )
 
             pkg_names, client_pkg, mute_env = discover_workspace_packages(downstream_wt)
             ds_env = {"CARGO_TARGET_DIR": str(DOWNSTREAM_TARGET_DIR), **mute_env}
@@ -1219,7 +1368,7 @@ def main() -> None:
             shutil.rmtree(check_root, ignore_errors=True)
             shutil.rmtree(DOWNSTREAM_TARGET_DIR, ignore_errors=True)
 
-        print(f"\nALL_M2_R2_2_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}", flush=True)
+        print(f"\nALL_M2_R2_3_GATES_PASSED=1 ENGINE_HEAD_SHA={head_sha}", flush=True)
     finally:
         wasi_runner.unlink(missing_ok=True)
 

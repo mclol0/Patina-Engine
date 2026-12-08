@@ -44,9 +44,10 @@ mod common;
 
 use common::{
     EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256, assert_conformant_canonical_2d_frame,
-    build_canonical_2d_fixture, check_expected_backend, enforce_pinned_sha256_policy, gpu,
-    gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, resolve_expected_backend,
-    resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
+    build_canonical_2d_fixture, check_expected_backend, enforce_pinned_sha256_policy,
+    format_unpinned_2d_sha256_skip_banner, gpu, gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8,
+    resolve_expected_backend, resolve_pinned_sha256_policy_from_env, sample_adapter_info,
+    sha256_hex,
 };
 
 fn small_viewport(clear: Color) -> ViewportConfig {
@@ -287,6 +288,31 @@ fn cpu_fail_closed_backend_and_pinned_llvmpipe_guard_self_test() {
         assert!(!is_pinned_llvmpipe_llvm_21_1_8(&unpinned));
         assert!(enforce_pinned_sha256_policy(&unpinned, Some("1")).is_err());
     }
+
+    let unpinned_ci = sample_adapter_info(
+        "llvmpipe (LLVM 20.1.2, 256 bits)",
+        "llvmpipe",
+        "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
+        wgpu::Backend::Vulkan,
+    );
+    let banner_true = format_unpinned_2d_sha256_skip_banner(
+        "gpu_3d_m2",
+        &unpinned_ci,
+        true,
+        EXPECTED_2D_SCENE_SHA256,
+        EXPECTED_2D_OUTPUT_SHA256,
+        "conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified",
+    );
+    assert!(banner_true.contains("digest_matches_pinned=true"));
+    let banner_false = format_unpinned_2d_sha256_skip_banner(
+        "gpu_3d_m2",
+        &unpinned_ci,
+        true,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        EXPECTED_2D_OUTPUT_SHA256,
+        "conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified",
+    );
+    assert!(banner_false.contains("digest_matches_pinned=false"));
 }
 
 #[test]
@@ -617,8 +643,15 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         );
     } else {
         println!(
-            "[gpu_3d_m2] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} name={:?} driver={:?} driver_info={:?} (conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
-            adapter_info.backend, adapter_info.name, adapter_info.driver, adapter_info.driver_info
+            "{}",
+            format_unpinned_2d_sha256_skip_banner(
+                "gpu_3d_m2",
+                &adapter_info,
+                true,
+                &after_scene_sha,
+                &after_out_sha,
+                "conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified",
+            )
         );
     }
 }

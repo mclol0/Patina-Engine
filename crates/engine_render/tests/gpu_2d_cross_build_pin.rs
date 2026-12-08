@@ -18,9 +18,9 @@ use common::{
     CANONICAL_OUTPUT_SIZE, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
     assert_conformant_canonical_2d_frame, build_canonical_2d_fixture,
     check_conformant_canonical_2d_frame, check_expected_backend, enforce_pinned_sha256_policy,
-    gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, resolve_expected_backend,
-    resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
-    synthesize_canonical_2d_buffers,
+    format_unpinned_2d_sha256_skip_banner, gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8,
+    resolve_expected_backend, resolve_pinned_sha256_policy_from_env, sample_adapter_info,
+    sha256_hex, synthesize_canonical_2d_buffers,
 };
 use engine_core::Resources;
 use engine_render::{
@@ -179,6 +179,44 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         );
     }
     assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("invalid")).is_err());
+
+    // 5. Informative SKIP banner formatting (R2.3 Item 3: both SHA-256 digests + digest_matches_pinned).
+    let skip_matching = format_unpinned_2d_sha256_skip_banner(
+        "gpu_2d_cross_build_pin",
+        &noble_updates_llvm20,
+        false,
+        EXPECTED_2D_SCENE_SHA256,
+        EXPECTED_2D_OUTPUT_SHA256,
+        "conformant texel/overlap/margin-ring pins verified",
+    );
+    assert!(skip_matching.contains(&format!("scene_sha256={EXPECTED_2D_SCENE_SHA256}")));
+    assert!(skip_matching.contains(&format!("output_sha256={EXPECTED_2D_OUTPUT_SHA256}")));
+    assert!(skip_matching.contains("digest_matches_pinned=true"));
+
+    let altered_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    let skip_differing_out = format_unpinned_2d_sha256_skip_banner(
+        "gpu_2d_cross_build_pin",
+        &noble_updates_llvm20,
+        true,
+        EXPECTED_2D_SCENE_SHA256,
+        altered_sha,
+        "conformant texel/overlap/margin-ring pins verified",
+    );
+    assert!(skip_differing_out.contains(&format!("scene_sha256={EXPECTED_2D_SCENE_SHA256}")));
+    assert!(skip_differing_out.contains(&format!("output_sha256={altered_sha}")));
+    assert!(skip_differing_out.contains("digest_matches_pinned=false"));
+
+    let skip_differing_scene = format_unpinned_2d_sha256_skip_banner(
+        "gpu_3d_m2",
+        &noble_updates_llvm20,
+        true,
+        altered_sha,
+        EXPECTED_2D_OUTPUT_SHA256,
+        "conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified",
+    );
+    assert!(skip_differing_scene.contains(&format!("scene_sha256={altered_sha}")));
+    assert!(skip_differing_scene.contains(&format!("output_sha256={EXPECTED_2D_OUTPUT_SHA256}")));
+    assert!(skip_differing_scene.contains("digest_matches_pinned=false"));
 }
 
 #[test]
@@ -265,8 +303,15 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
         );
     } else {
         println!(
-            "[gpu_2d_cross_build_pin] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} mesh3d={mesh3d_enabled} name={:?} driver={:?} driver_info={:?} scene_sha256={scene_sha} output_sha256={out_sha} (conformant texel/overlap/margin-ring pins verified; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
-            adapter_info.backend, adapter_info.name, adapter_info.driver, adapter_info.driver_info
+            "{}",
+            format_unpinned_2d_sha256_skip_banner(
+                "gpu_2d_cross_build_pin",
+                &adapter_info,
+                mesh3d_enabled,
+                &scene_sha,
+                &out_sha,
+                "conformant texel/overlap/margin-ring pins verified",
+            )
         );
     }
 }

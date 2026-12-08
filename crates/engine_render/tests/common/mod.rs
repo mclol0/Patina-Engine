@@ -683,3 +683,22 @@ pub fn sample_adapter_info(
         limit_bucket: None,
     }
 }
+
+/// Formats the centralized informative `SKIP` banner printed on unpinned adapters/drivers
+/// (including GitHub Actions `ubuntu-24.04` software Mesa), always reporting both `scene_sha256`
+/// and `output_sha256` digests alongside `digest_matches_pinned=<bool>`.
+pub fn format_unpinned_2d_sha256_skip_banner(
+    suite_tag: &str,
+    info: &wgpu::AdapterInfo,
+    mesh3d_enabled: bool,
+    scene_sha: &str,
+    out_sha: &str,
+    verified_invariants_note: &str,
+) -> String {
+    let digest_matches_pinned =
+        scene_sha == EXPECTED_2D_SCENE_SHA256 && out_sha == EXPECTED_2D_OUTPUT_SHA256;
+    format!(
+        "[{suite_tag}] SKIP exact SHA-256 digest check on unpinned adapter/driver:          backend={:?} mesh3d={mesh3d_enabled} name={:?} driver={:?} driver_info={:?}          scene_sha256={scene_sha} output_sha256={out_sha}          digest_matches_pinned={digest_matches_pinned}          ({verified_invariants_note}; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
+        info.backend, info.name, info.driver, info.driver_info
+    )
+}

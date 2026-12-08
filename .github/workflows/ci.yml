@@ -125,7 +125,7 @@ jobs:
           key: gpu-${{ matrix.backend }}
 
       - name: GPU suites (readback, look goldens, lighting and camera Off pins, UI, text, tilemap)
-        run: cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap -- --test-threads=2 --show-output
+        run: cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap -- --test-threads=1 --show-output
 
       - name: GPU 3D M2 Route A2 and 2D cross-build pin (--features mesh3d)
         run: cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 -- --test-threads=1 --show-output
