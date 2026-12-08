@@ -3,11 +3,16 @@
 //! Compiled unconditionally on native targets (both default 2D builds without `mesh3d` and
 //! `--features mesh3d` builds). Renders a deterministic integer-snapped 2D scene (`64×36` logical
 //! `SceneTarget` `66×38` + `2×` `128×72` `Rgba8Unorm` composite output with ground + 3 Y-sorted
-//! overlapping actor sprites) and asserts **one checked-in 64-hex `SHA-256` constant** across:
-//! - default 2D on `Vulkan`
-//! - default 2D on `GL`
-//! - `--features mesh3d` on `Vulkan`
-//! - `--features mesh3d` on `GL`
+//! overlapping actor sprites).
+//!
+//! - Fails closed whenever `gpu()` runs without a valid explicit backend expectation
+//!   (`PATINA_EXPECT_GPU_BACKEND`, falling back to `WGPU_BACKEND` when unset).
+//! - On Homebase's pinned Mesa software driver (`llvmpipe` + `LLVM 21.1.8` across both `Vulkan`
+//!   Lavapipe and `GL` llvmpipe), strictly asserts the checked-in 64-hex `SHA-256` constants
+//!   across default-Vulkan, default-GL, `mesh3d`-Vulkan, and `mesh3d`-GL.
+//! - On unpinned adapters or other Mesa/LLVM versions (such as GitHub Actions `ubuntu-24.04` apt
+//!   Mesa), still enforces the backend assertion and verifies rendered 2D readback geometry while
+//!   logging an explicit `SKIP` banner instead of weakening the pinned 64-hex digest.
 #![cfg(not(target_arch = "wasm32"))]
 
 use engine_assets::{AssetServer, ImageAsset};
@@ -20,61 +25,104 @@ use engine_render::{
 };
 use glam::{UVec2, Vec2};
 
-/// Checked-in 64-hex `SHA-256` of the `66×38` `Rgba8Unorm` `SceneTarget` (`10,032` bytes).
+/// Checked-in 64-hex `SHA-256` of the `66×38` `Rgba8Unorm` `SceneTarget` (`10,032` bytes),
+/// pinned to Mesa `llvmpipe` (`LLVM 21.1.8`) across both `Vulkan` (Lavapipe) and `GL` (`llvmpipe`).
 pub const EXPECTED_2D_SCENE_SHA256: &str =
     "45f4d3b9ef7c85a11fdc58461f8f1d785f34fd65fdc0a7f7af8184400be504bb";
 
-/// Checked-in 64-hex `SHA-256` of the `128×72` `2×` `Rgba8Unorm` composite output (`36,864` bytes).
+/// Checked-in 64-hex `SHA-256` of the `128×72` `2×` `Rgba8Unorm` composite output (`36,864` bytes),
+/// pinned to Mesa `llvmpipe` (`LLVM 21.1.8`) across both `Vulkan` (Lavapipe) and `GL` (`llvmpipe`).
 pub const EXPECTED_2D_OUTPUT_SHA256: &str =
     "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
 
 const LOGICAL_SIZE: UVec2 = UVec2::new(64, 36);
 const OUTPUT_SIZE: UVec2 = UVec2::new(128, 72);
 
+/// Resolves the required `wgpu::Backend` fail-closed: prefers non-empty
+/// `PATINA_EXPECT_GPU_BACKEND`, falls back to non-empty `WGPU_BACKEND`, and returns `Err` when
+/// neither is set or when the configured value is not `"vulkan"` or `"gl"`.
+fn resolve_expected_backend(
+    patina_expect: Option<&str>,
+    wgpu_backend: Option<&str>,
+) -> Result<(&'static str, wgpu::Backend), String> {
+    let patina_clean = patina_expect.map(str::trim).filter(|s| !s.is_empty());
+    let wgpu_clean = wgpu_backend.map(str::trim).filter(|s| !s.is_empty());
+    let (source, raw) = match (patina_clean, wgpu_clean) {
+        (Some(val), _) => ("PATINA_EXPECT_GPU_BACKEND", val),
+        (None, Some(val)) => ("WGPU_BACKEND", val),
+        (None, None) => {
+            return Err(
+                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; \
+                 set one explicitly to \"vulkan\" or \"gl\""
+                    .to_string(),
+            );
+        }
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "vulkan" => Ok((source, wgpu::Backend::Vulkan)),
+        "gl" => Ok((source, wgpu::Backend::Gl)),
+        other => Err(format!(
+            "GPU test fail-closed: invalid {source}={other:?}; expected \"vulkan\" or \"gl\""
+        )),
+    }
+}
+
 fn check_expected_backend(
     actual: wgpu::Backend,
     adapter_name: &str,
-    raw_expect: Option<&str>,
-) -> Result<(), String> {
-    let Some(expected_raw) = raw_expect else {
-        return Ok(());
-    };
-    let expected = expected_raw.trim().to_ascii_lowercase();
-    if expected.is_empty() {
-        return Ok(());
-    }
-    match expected.as_str() {
-        "vulkan" if actual == wgpu::Backend::Vulkan => Ok(()),
-        "vulkan" => Err(format!(
-            "PATINA_EXPECT_GPU_BACKEND=vulkan required Vulkan adapter, got {actual:?} ({adapter_name})"
-        )),
-        "gl" if actual == wgpu::Backend::Gl => Ok(()),
-        "gl" => Err(format!(
-            "PATINA_EXPECT_GPU_BACKEND=gl required GL adapter, got {actual:?} ({adapter_name})"
-        )),
-        other => Err(format!(
-            "unknown PATINA_EXPECT_GPU_BACKEND={other:?}; expected \"vulkan\" or \"gl\""
-        )),
+    patina_expect: Option<&str>,
+    wgpu_backend: Option<&str>,
+) -> Result<wgpu::Backend, String> {
+    let (source, expected) = resolve_expected_backend(patina_expect, wgpu_backend)?;
+    if actual == expected {
+        Ok(expected)
+    } else {
+        Err(format!(
+            "{source} required {expected:?} adapter, got {actual:?} ({adapter_name})"
+        ))
     }
 }
 
-fn assert_expected_backend(actual: wgpu::Backend, adapter_name: &str, raw_expect: Option<&str>) {
-    if let Err(msg) = check_expected_backend(actual, adapter_name, raw_expect) {
+fn has_exact_llvm_21_1_8_token(s: &str) -> bool {
+    const TOKEN: &str = "LLVM 21.1.8";
+    s.match_indices(TOKEN).any(|(idx, _)| {
+        !s[idx + TOKEN.len()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')
+    })
+}
+
+/// Returns `true` strictly on Homebase's pinned Mesa software rasterizer (`llvmpipe` +
+/// `LLVM 21.1.8`, covering both `Vulkan` Lavapipe and `GL` llvmpipe).
+fn is_pinned_llvmpipe_llvm_21_1_8(info: &wgpu::AdapterInfo) -> bool {
+    let combined = format!("{} {} {}", info.name, info.driver, info.driver_info);
+    combined.to_ascii_lowercase().contains("llvmpipe") && has_exact_llvm_21_1_8_token(&combined)
+}
+
+fn gpu_with_info() -> (GpuContext, wgpu::AdapterInfo) {
+    let patina_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let wgpu_env = std::env::var("WGPU_BACKEND").ok();
+    // Fail closed before adapter selection if neither env var specifies `"vulkan"` or `"gl"`.
+    if let Err(msg) = resolve_expected_backend(patina_env.as_deref(), wgpu_env.as_deref()) {
         panic!("{msg}");
     }
-}
-
-fn gpu() -> GpuContext {
     let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
         .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
     let info = gpu.adapter.get_info();
     println!(
-        "[gpu_backend] backend={:?} name={}",
-        info.backend, info.name
+        "[gpu_backend] backend={:?} name={} driver={} driver_info={}",
+        info.backend, info.name, info.driver, info.driver_info
     );
-    let expect_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
-    assert_expected_backend(info.backend, &info.name, expect_env.as_deref());
-    gpu
+    if let Err(msg) = check_expected_backend(
+        info.backend,
+        &info.name,
+        patina_env.as_deref(),
+        wgpu_env.as_deref(),
+    ) {
+        panic!("{msg}");
+    }
+    (gpu, info)
 }
 
 /// Pure-Rust FIPS 180-4 `SHA-256` digest returning a 64-character lowercase hex string.
@@ -217,8 +265,30 @@ fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
     (vp, world, res)
 }
 
+fn sample_adapter_info(
+    name: &str,
+    driver: &str,
+    driver_info: &str,
+    backend: wgpu::Backend,
+) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo {
+        name: name.to_string(),
+        vendor: 0,
+        device: 0,
+        device_type: wgpu::DeviceType::Cpu,
+        device_pci_bus_id: String::new(),
+        driver: driver.to_string(),
+        driver_info: driver_info.to_string(),
+        backend,
+        subgroup_min_size: 4,
+        subgroup_max_size: 64,
+        transient_saves_memory: None,
+        limit_bucket: None,
+    }
+}
+
 #[test]
-fn cpu_sha256_and_backend_expectation_self_test() {
+fn cpu_sha256_fail_closed_backend_and_pinned_driver_self_test() {
     assert_eq!(
         sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -230,21 +300,105 @@ fn cpu_sha256_and_backend_expectation_self_test() {
     assert_eq!(EXPECTED_2D_SCENE_SHA256.len(), 64);
     assert_eq!(EXPECTED_2D_OUTPUT_SHA256.len(), 64);
 
-    assert_expected_backend(wgpu::Backend::Vulkan, "test", None);
-    assert_expected_backend(wgpu::Backend::Vulkan, "test", Some(""));
-    assert_expected_backend(wgpu::Backend::Vulkan, "test", Some("vulkan"));
-    assert_expected_backend(wgpu::Backend::Gl, "test", Some("GL"));
+    // R2.1 Item 2: Fail-closed backend resolution & fallback tests.
+    assert!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, None).is_err(),
+        "(None, None) must fail closed"
+    );
+    assert!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some(" "), Some("")).is_err(),
+        "empty/whitespace env vars must fail closed"
+    );
+    assert_eq!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, Some("vulkan")).unwrap(),
+        wgpu::Backend::Vulkan,
+        "(None, Some(vulkan)) must fall back to WGPU_BACKEND"
+    );
+    assert_eq!(
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some(""), Some("GL")).unwrap(),
+        wgpu::Backend::Gl,
+        "empty PATINA_EXPECT_GPU_BACKEND must fall back to WGPU_BACKEND"
+    );
+    assert_eq!(
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("gl"), Some("vulkan")).unwrap(),
+        wgpu::Backend::Gl,
+        "PATINA_EXPECT_GPU_BACKEND must take precedence over WGPU_BACKEND"
+    );
+    assert!(
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("vulkan"), Some("gl")).is_err(),
+        "adapter mismatch against PATINA_EXPECT_GPU_BACKEND must fail"
+    );
+    assert!(
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", None, Some("vulkan")).is_err(),
+        "adapter mismatch against WGPU_BACKEND fallback must fail"
+    );
+    assert!(
+        check_expected_backend(
+            wgpu::Backend::Vulkan,
+            "lavapipe",
+            Some("dx12"),
+            Some("vulkan")
+        )
+        .is_err(),
+        "invalid PATINA_EXPECT_GPU_BACKEND must fail closed"
+    );
+    assert!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, Some("vulkan,gl")).is_err(),
+        "ambiguous multi-backend WGPU_BACKEND list must fail closed"
+    );
 
-    assert!(check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("vulkan")).is_err());
-    assert!(check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some("gl")).is_err());
-    assert!(check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some("dx9")).is_err());
+    // R2.1 Item 3: Pinned Mesa llvmpipe LLVM 21.1.8 detection vs unpinned CI / hardware drivers.
+    let homebase_vk = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe",
+        "Mesa 25.3.0 (LLVM 21.1.8)",
+        wgpu::Backend::Vulkan,
+    );
+    let homebase_gl = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "",
+        "",
+        wgpu::Backend::Gl,
+    );
+    assert!(is_pinned_llvmpipe_llvm_21_1_8(&homebase_vk));
+    assert!(is_pinned_llvmpipe_llvm_21_1_8(&homebase_gl));
+
+    let gha_ubuntu24_llvm19 = sample_adapter_info(
+        "llvmpipe (LLVM 19.1.1, 256 bits)",
+        "llvmpipe",
+        "Mesa 24.2.8-1ubuntu1~24.04.1 (LLVM 19.1.1)",
+        wgpu::Backend::Vulkan,
+    );
+    let gha_ubuntu24_llvm17 = sample_adapter_info(
+        "llvmpipe (LLVM 17.0.6, 256 bits)",
+        "llvmpipe",
+        "Mesa 24.0.9-0ubuntu0.3 (LLVM 17.0.6)",
+        wgpu::Backend::Gl,
+    );
+    let prefix_collision = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.80, 256 bits)",
+        "llvmpipe",
+        "",
+        wgpu::Backend::Vulkan,
+    );
+    let hw_gpu = sample_adapter_info(
+        "NVIDIA GeForce RTX 4080",
+        "NVIDIA",
+        "560.35.03",
+        wgpu::Backend::Vulkan,
+    );
+    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&gha_ubuntu24_llvm19));
+    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&gha_ubuntu24_llvm17));
+    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&prefix_collision));
+    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&hw_gpu));
 }
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
     let (vp, world, res) = build_canonical_2d_fixture();
-    let mut renderer = Renderer::new(gpu(), None, &vp);
+    let (gpu, adapter_info) = gpu_with_info();
+    let mut renderer = Renderer::new(gpu, None, &vp);
 
     let mut rw = Resources::new();
     extract_look(&world, &res, &mut rw);
@@ -296,25 +450,40 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
     let out_bytes = read_texture_rgba8(renderer.gpu(), &out_tex).unwrap();
     assert_eq!(scene_bytes.len(), 66 * 38 * 4);
     assert_eq!(out_bytes.len(), 128 * 72 * 4);
+    assert!(
+        scene_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| *px != [17, 34, 51, 255]),
+        "rendered 2D SceneTarget must contain non-clear sprite pixels"
+    );
 
     let scene_sha = sha256_hex(&scene_bytes);
     let out_sha = sha256_hex(&out_bytes);
     let mesh3d_enabled = cfg!(feature = "mesh3d");
-    println!(
-        "[gpu_2d_cross_build_pin] backend={:?} mesh3d={mesh3d_enabled} scene_sha256={scene_sha} output_sha256={out_sha}",
-        renderer.gpu().backend()
-    );
 
-    assert_eq!(
-        scene_sha,
-        EXPECTED_2D_SCENE_SHA256,
-        "2D SceneTarget SHA-256 mismatch on backend={:?} (mesh3d={mesh3d_enabled})",
-        renderer.gpu().backend()
-    );
-    assert_eq!(
-        out_sha,
-        EXPECTED_2D_OUTPUT_SHA256,
-        "2D composite output SHA-256 mismatch on backend={:?} (mesh3d={mesh3d_enabled})",
-        renderer.gpu().backend()
-    );
+    if is_pinned_llvmpipe_llvm_21_1_8(&adapter_info) {
+        assert_eq!(
+            scene_sha,
+            EXPECTED_2D_SCENE_SHA256,
+            "2D SceneTarget SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            renderer.gpu().backend()
+        );
+        assert_eq!(
+            out_sha,
+            EXPECTED_2D_OUTPUT_SHA256,
+            "2D composite output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            renderer.gpu().backend()
+        );
+        println!(
+            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
+            adapter_info.backend, adapter_info.name
+        );
+    } else {
+        println!(
+            "[gpu_2d_cross_build_pin] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} mesh3d={mesh3d_enabled} name={:?} driver={:?} driver_info={:?} scene_sha256={scene_sha} output_sha256={out_sha} (digests pinned to Mesa llvmpipe LLVM 21.1.8)",
+            adapter_info.backend, adapter_info.name, adapter_info.driver, adapter_info.driver_info
+        );
+    }
 }

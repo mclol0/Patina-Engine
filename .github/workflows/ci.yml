@@ -101,6 +101,7 @@ jobs:
     env:
       ENGINE_GPU_TESTS: "1"
       WGPU_BACKEND: ${{ matrix.backend }}
+      PATINA_EXPECT_GPU_BACKEND: ${{ matrix.backend }}
       EGL_PLATFORM: ${{ matrix.egl_platform }}
       LIBGL_ALWAYS_SOFTWARE: ${{ matrix.gl_software }}
     steps:

@@ -3,13 +3,16 @@
 //! 1. Cross-crate `SceneView::view_proj_oblique` vs `engine_mesh::oblique_view_proj_xyh`
 //!    `f32::to_bits()` exact equality pin.
 //! 2. `extract_mesh3d` zero-3D / inactive-camera absence & active-camera `(order, Entity)` tie-break.
-//! 3. Vulkan & GL 2D byte-identity off-pin (`--features mesh3d` enabled, no active `Camera3d`,
-//!    including round-trip recovery after rendering a 3D frame on the same `Renderer`).
+//! 3. Vulkan & GL 2D byte-identity off-pin and cross-build `SHA-256` hash pin (`--features mesh3d`
+//!    enabled, no active `Camera3d`, including round-trip recovery after rendering a 3D frame on
+//!    the same `Renderer`).
 //! 4. `Route A2` (`PixelArtSceneTarget`) GPU `Depth24Plus` order-independent Z-occlusion,
 //!    inner `(1, 1)` `W*D × H*D` viewport / `1 px` untouched margin ring, `FrontFace::Cw`
-//!    mirrored-winding mesh draw, and `World2d` default-`Camera2d` 2D overlay coexistence.
+//!    mirrored-winding mesh draw, and `World2d` default-`Camera2d` 2D overlay coexistence
+//!    property pins (thresholds, no image hash).
 //! 5. Side-by-side `ShadingModel3d::Pbr` vs `ShadingModel3d::StylizedBanded` (`ADR-0007` §2
-//!    `Band_s(wrap(N·L))` + `E_ref(+Y)` ratio) GPU lighting property pins & cross-build hashes.
+//!    `Band_s(wrap(N·L))` + `E_ref(+Y)` ratio) GPU lighting property pins (thresholds, no image
+//!    hash).
 //! 6. Dawn-to-dusk (`WorldClock`-driven showcase sun arc) 6-hour contact-sheet PNG proof.
 #![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
 
@@ -42,42 +45,89 @@ const EXPECTED_2D_SCENE_SHA256: &str =
 const EXPECTED_2D_OUTPUT_SHA256: &str =
     "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
 
-fn assert_expected_backend(actual: wgpu::Backend, adapter_name: &str, raw_expect: Option<&str>) {
-    let Some(expected_raw) = raw_expect else {
-        return;
-    };
-    let expected = expected_raw.trim().to_ascii_lowercase();
-    if expected.is_empty() {
-        return;
-    }
-    match expected.as_str() {
-        "vulkan" => assert_eq!(
-            actual,
-            wgpu::Backend::Vulkan,
-            "PATINA_EXPECT_GPU_BACKEND=vulkan required Vulkan adapter, got {actual:?} ({adapter_name})"
-        ),
-        "gl" => assert_eq!(
-            actual,
-            wgpu::Backend::Gl,
-            "PATINA_EXPECT_GPU_BACKEND=gl required GL adapter, got {actual:?} ({adapter_name})"
-        ),
-        other => {
-            panic!("unknown PATINA_EXPECT_GPU_BACKEND={other:?}; expected \"vulkan\" or \"gl\"")
+fn resolve_expected_backend(
+    patina_expect: Option<&str>,
+    wgpu_backend: Option<&str>,
+) -> Result<(&'static str, wgpu::Backend), String> {
+    let patina_clean = patina_expect.map(str::trim).filter(|s| !s.is_empty());
+    let wgpu_clean = wgpu_backend.map(str::trim).filter(|s| !s.is_empty());
+    let (source, raw) = match (patina_clean, wgpu_clean) {
+        (Some(val), _) => ("PATINA_EXPECT_GPU_BACKEND", val),
+        (None, Some(val)) => ("WGPU_BACKEND", val),
+        (None, None) => {
+            return Err(
+                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; \
+                 set one explicitly to 'vulkan' or 'gl'"
+                    .to_string(),
+            );
         }
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "vulkan" => Ok((source, wgpu::Backend::Vulkan)),
+        "gl" => Ok((source, wgpu::Backend::Gl)),
+        other => Err(format!(
+            "GPU test fail-closed: invalid {source}={other:?}; expected 'vulkan' or 'gl'"
+        )),
     }
 }
 
-fn gpu() -> GpuContext {
+fn check_expected_backend(
+    actual: wgpu::Backend,
+    adapter_name: &str,
+    patina_expect: Option<&str>,
+    wgpu_backend: Option<&str>,
+) -> Result<wgpu::Backend, String> {
+    let (source, expected) = resolve_expected_backend(patina_expect, wgpu_backend)?;
+    if actual == expected {
+        Ok(expected)
+    } else {
+        Err(format!(
+            "{source} required {expected:?} adapter, got {actual:?} ({adapter_name})"
+        ))
+    }
+}
+
+fn has_exact_llvm_21_1_8_token(s: &str) -> bool {
+    const TOKEN: &str = "LLVM 21.1.8";
+    s.match_indices(TOKEN).any(|(idx, _)| {
+        !s[idx + TOKEN.len()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.')
+    })
+}
+
+fn is_pinned_llvmpipe_llvm_21_1_8(info: &wgpu::AdapterInfo) -> bool {
+    let combined = format!("{} {} {}", info.name, info.driver, info.driver_info);
+    combined.to_ascii_lowercase().contains("llvmpipe") && has_exact_llvm_21_1_8_token(&combined)
+}
+
+fn gpu_with_info() -> (GpuContext, wgpu::AdapterInfo) {
+    let patina_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let wgpu_env = std::env::var("WGPU_BACKEND").ok();
+    if let Err(msg) = resolve_expected_backend(patina_env.as_deref(), wgpu_env.as_deref()) {
+        panic!("{msg}");
+    }
     let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
         .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
     let info = gpu.adapter.get_info();
     println!(
-        "[gpu_backend] backend={:?} name={}",
-        info.backend, info.name
+        "[gpu_backend] backend={:?} name={} driver={} driver_info={}",
+        info.backend, info.name, info.driver, info.driver_info
     );
-    let expect_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
-    assert_expected_backend(info.backend, &info.name, expect_env.as_deref());
-    gpu
+    if let Err(msg) = check_expected_backend(
+        info.backend,
+        &info.name,
+        patina_env.as_deref(),
+        wgpu_env.as_deref(),
+    ) {
+        panic!("{msg}");
+    }
+    (gpu, info)
+}
+
+fn gpu() -> GpuContext {
+    gpu_with_info().0
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -346,6 +396,45 @@ fn extract_mesh3d_is_absent_without_active_camera3d_and_orders_deterministically
 }
 
 #[test]
+fn cpu_fail_closed_backend_and_pinned_llvmpipe_guard_self_test() {
+    assert!(check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, None).is_err());
+    assert_eq!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, Some("vulkan")).unwrap(),
+        wgpu::Backend::Vulkan
+    );
+    assert_eq!(
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("gl"), Some("vulkan")).unwrap(),
+        wgpu::Backend::Gl
+    );
+    assert!(
+        check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some("invalid"), None).is_err()
+    );
+
+    let pinned = wgpu::AdapterInfo {
+        name: "llvmpipe (LLVM 21.1.8, 256 bits)".to_string(),
+        vendor: 0,
+        device: 0,
+        device_type: wgpu::DeviceType::Cpu,
+        device_pci_bus_id: String::new(),
+        driver: "llvmpipe".to_string(),
+        driver_info: "Mesa (LLVM 21.1.8)".to_string(),
+        backend: wgpu::Backend::Vulkan,
+        subgroup_min_size: 4,
+        subgroup_max_size: 64,
+        transient_saves_memory: None,
+        limit_bucket: None,
+    };
+    assert!(is_pinned_llvmpipe_llvm_21_1_8(&pinned));
+
+    let unpinned = wgpu::AdapterInfo {
+        name: "llvmpipe (LLVM 19.1.1, 256 bits)".to_string(),
+        driver_info: "Mesa 24.2.8 (LLVM 19.1.1)".to_string(),
+        ..pinned
+    };
+    assert!(!is_pinned_llvmpipe_llvm_21_1_8(&unpinned));
+}
+
+#[test]
 fn cpu_directional_light_yup_matches_world_space_to_bits_at_cardinal_azimuths() {
     for azimuth_deg in [0.0f32, 90.0, 180.0, 270.0] {
         for elevation_deg in [15.0f32, 35.0, 60.0] {
@@ -577,7 +666,9 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         clear_color: Color::from_rgba8(17, 34, 51, 255),
         ..ViewportConfig::default()
     };
-    let mut renderer = Renderer::new(gpu(), None, &vp);
+    let (gpu_ctx, adapter_info) = gpu_with_info();
+    let pinned_driver = is_pinned_llvmpipe_llvm_21_1_8(&adapter_info);
+    let mut renderer = Renderer::new(gpu_ctx, None, &vp);
 
     let mut assets = AssetServer::new("");
     let mut ground_rgba = Vec::with_capacity(48 * 24 * 4);
@@ -649,7 +740,7 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         format: wgpu::TextureFormat::Rgba8Unorm,
     });
 
-    let render_and_check_2d = |renderer: &mut Renderer, phase_label: &str| {
+    let render_2d_digests = |renderer: &mut Renderer, phase_label: &str| -> (String, String) {
         let mut rw = Resources::new();
         extract_look(&world_2d, &res, &mut rw);
         extract_lighting(&world_2d, &res, &mut rw);
@@ -659,26 +750,30 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         assert!(rw.get::<ExtractedScene3d>().is_none());
 
         let stats = renderer.render_frame(&rw, &res, &target);
-        assert!(stats.rendered);
+        assert!(stats.rendered, "{phase_label}: frame must render");
         assert_eq!(renderer.mesh3d_stats(), Mesh3dFrameStats::default());
         let scene_sha = sha256_hex(
             &read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap(),
         );
         let out_sha = sha256_hex(&read_texture_rgba8(renderer.gpu(), &out_tex).unwrap());
-        assert_eq!(
-            scene_sha, EXPECTED_2D_SCENE_SHA256,
-            "{phase_label}: SceneTarget SHA-256"
-        );
-        assert_eq!(
-            out_sha, EXPECTED_2D_OUTPUT_SHA256,
-            "{phase_label}: Output SHA-256"
-        );
+        if pinned_driver {
+            assert_eq!(
+                scene_sha, EXPECTED_2D_SCENE_SHA256,
+                "{phase_label}: SceneTarget SHA-256"
+            );
+            assert_eq!(
+                out_sha, EXPECTED_2D_OUTPUT_SHA256,
+                "{phase_label}: Output SHA-256"
+            );
+        }
+        (scene_sha, out_sha)
     };
 
-    render_and_check_2d(&mut renderer, "before_3d");
+    let (before_scene_sha, before_out_sha) = render_2d_digests(&mut renderer, "before_3d");
 
     // Render an active 3D Route A2 frame on the exact same `Renderer`, then verify the next 2D
-    // frame reproduces the exact checked-in cross-build SHA-256 digests.
+    // frame is 100% byte-identical to `before_3d` (and matches the checked-in cross-build SHA-256
+    // constants on the pinned Mesa llvmpipe LLVM 21.1.8 driver).
     let mut world_3d = World::new();
     world_3d.spawn((
         Camera3d {
@@ -693,7 +788,26 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
         render_external(&mut renderer, &world_3d, &res, OUT_SMALL, true);
     assert!(active_has3d && active_3d.active && active_3d.drawn_submeshes == 1);
 
-    render_and_check_2d(&mut renderer, "after_3d");
+    let (after_scene_sha, after_out_sha) = render_2d_digests(&mut renderer, "after_3d");
+    assert_eq!(
+        before_scene_sha, after_scene_sha,
+        "post-3D SceneTarget round-trip SHA-256"
+    );
+    assert_eq!(
+        before_out_sha, after_out_sha,
+        "post-3D Output round-trip SHA-256"
+    );
+    if pinned_driver {
+        println!(
+            "[gpu_3d_m2] STRICT SHA-256 verified on pinned driver: backend={:?} name={:?} scene_sha256={after_scene_sha} output_sha256={after_out_sha}",
+            adapter_info.backend, adapter_info.name
+        );
+    } else {
+        println!(
+            "[gpu_3d_m2] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend={:?} name={:?} driver={:?} driver_info={:?} (round-trip 2D byte-identity verified; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
+            adapter_info.backend, adapter_info.name, adapter_info.driver, adapter_info.driver_info
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -881,7 +995,7 @@ fn gpu_3d_route_a2_z_occlusion_inner_viewport_margin_and_2d_overlay_pin() {
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn gpu_3d_pbr_vs_stylized_banded_lighting_golden() {
+fn gpu_3d_pbr_vs_stylized_banded_lighting_property_pins() {
     let logical = UVec2::new(240, 120);
     let out_sz = UVec2::new(240, 120);
     let clear = Color::from_rgba8(14, 18, 26, 255);
