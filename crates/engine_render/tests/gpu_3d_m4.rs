@@ -7,22 +7,33 @@
 //!    upstream `clip.z < -0.25` vertex-pancaking pins across BOTH `vs_shadow_opaque` and
 //!    `vs_shadow_mask` (`depth_padding = 4.0 m` floor), Cascade-0/Cascade-1 `u = 0.5` cross-seam
 //!    PCF bleed immunity pin (`>= 2.0`-texel post-snap guard + `1.5`-texel UV inset), grazing-angle
-//!    (`14°`) zero-hardware-bias normal-offset self-shadow immunity pin, physical-metre
-//!    `receiver_depth_bias_m` pin (`6 cm` low plate @ `depth_padding = 200.0 m`), and smooth
-//!    final-`10%` `max_distance` shadow fade pin.
+//!    (`14°`) 3-step hardware-bias round-trip across BOTH `Opaque` and `AlphaMode3d::Mask`
+//!    pipeline banks + zero-hardware-bias normal-offset self-shadow immunity pin, physical-metre
+//!    `receiver_depth_bias_m` pins across Cascade 0 and Cascade 1 (`6 cm` low plates @
+//!    `depth_padding = 200.0 m` plus `0.30 m` suppression vs `2.6 m` tall-caster retention), and
+//!    smooth final-`10%` `max_distance` shadow fade pin.
 //! 2. `AlphaMode3d::Mask` cutout shadow holes, 5-quad single-sided open-quad (`FrontFace::Cw`
 //!    single-mirror vs `FrontFace::Ccw` unmirrored/double-mirror & front- vs back-facing culling)
-//!    shadow truth table, and `ShadowCaster3d(bool)` overrides (`AlphaMode3d::Blend` opt-in and
-//!    opaque opt-out).
+//!    shadow truth table, and `ShadowCaster3d(bool)` overrides (`AlphaMode3d::Blend` opt-in,
+//!    opaque opt-out, and `Mesh3d { cast_shadows: false }` precedence over `ShadowCaster3d(true)`).
 //! 3. High-sensitivity zero-swimming camera-motion stability pin across 20 sub-texel translations,
 //!    multi-texel grid-step translations, and yaw/pitch rotations tracking 9 world-space probes
-//!    spanning `[-5.0, -2.0, -1.0, -0.5, 0.0, +0.5, +1.0, +2.0, +5.0]` shadow texels around the
+//!    spanning `[-4.0, -2.0, -1.0, -0.5, 0.0, +0.5, +1.0, +2.0, +4.0]` shadow texels around the
 //!    shadow edge (killing XY texel-snap removal under both 1-tap and `3×3` PCF).
 //! 4. True `"Disabled = Zero Work & Zero Resident Atlas"` lifecycle (`0` compiled shadow pipelines
 //!    on unshadowed startup, `0` resident atlas bytes & `0` steady-state UBO writes when disabled,
 //!    `disabled() == absent` byte-identity), `STRICT` 3D shadow `SHA-256` golden on pinned Mesa
 //!    `llvmpipe` (`LLVM 21.1.8`) Vulkan & GL, two-frame 5-digest 2D off-pin round-trip recovery,
 //!    and `M4` 3-panel visual comparison strip (`M4_PROOF_PNG`).
+//! 5. Real `2048`-limit `wgpu::Limits::downlevel_webgl2_defaults()` GPU device clamp pin
+//!    (`2048->1024` 2-cascade & `4096->2048` 1-cascade with `0` `on_uncaptured_error` validation
+//!    errors across clamp, degenerate-camera drop, recovery, and second degenerate transition) plus
+//!    edge-triggered `0 -> 1 -> 2` `unplannable_shadow_warning_count_3d` non-spam pin.
+//! 6. Default `>= 4096`-limit high-resolution `4096×2048` (`33,554,432` B) & `2048×2048`
+//!    (`16,777,216` B `MAX_SHADOW_CASCADE_RESOLUTION` ceiling) atlas allocation pin (`m12c` kill),
+//!    Cascade-1-exclusive (`c > 0`) `FrontFace::Cw` + `AlphaMode3d::Mask` on-demand variant
+//!    compilation pin (`shadow_pipeline_variants_compiled`), and `shadow_bind_group_uses_fallback_3d`
+//!    rebind pin.
 #![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
 
 use std::sync::Arc;
@@ -1011,6 +1022,16 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
             },
             ..StandardMaterial3d::default()
         });
+        let mask_ground_mat = assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(232, 230, 224, 255),
+            alpha_mode: AlphaMode3d::Mask(0.5),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        });
         let cam = Camera3d::default();
         let cam_tf =
             transform_looking_at(Vec3::new(0.0, 3.6, 3.8), Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
@@ -1018,7 +1039,10 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
         let mut world = World::new();
         world.spawn((cam, cam_tf));
         world.spawn((grazing_sun,));
-        world.spawn((Transform::IDENTITY, Mesh3d::single(ground_h, ground_mat)));
+        let ground_entity = world.spawn((
+            Transform::IDENTITY,
+            Mesh3d::single(ground_h.clone(), ground_mat.clone()),
+        ));
 
         let mut res = Resources::new();
         res.insert(vp.clone());
@@ -1092,6 +1116,50 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
             "Reverting hardware depth bias to (0, 0.0) must restore >= 25 LSB grazing self-shadow acne (got {acne_zero_2})"
         );
 
+        // #2147 Should: Repeat the exact `(0, 0.0) -> (16, 12.0) -> (0, 0.0)` hardware-bias
+        // round-trip on an `AlphaMode3d::Mask(0.5)` ground plane (after pre-warming `mask_pipelines`
+        // at `(2, 1.75)`) so a mutant that only resets `opaque_pipelines` fails immediately!
+        {
+            let mut m3d = world.get::<&mut Mesh3d>(ground_entity).unwrap();
+            *m3d = Mesh3d::single(ground_h.clone(), mask_ground_mat);
+        }
+        res.insert(zero_bias_base.with_hardware_depth_bias(2, 1.75));
+        let (_, s3d_mask_warm, _, _, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        assert!(s3d_mask_warm.shadow_pipeline_variants_compiled >= 1);
+
+        res.insert(zero_bias_base.with_hardware_depth_bias(0, 0.0));
+        let (_, _, _, rgba_mask_zero_1, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        let mask_acne_zero_1 = max_ground_acne_diff(&rgba_mask_zero_1);
+        assert!(
+            mask_acne_zero_1 >= 25,
+            "Mask(0.5) zero hardware/normal/receiver bias at 14° grazing angle must exhibit >= 25 LSB self-shadow acne (got {mask_acne_zero_1})"
+        );
+
+        res.insert(zero_bias_base.with_hardware_depth_bias(16, 12.0));
+        let (_, _, _, rgba_mask_high, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        let mask_acne_high = max_ground_acne_diff(&rgba_mask_high);
+        assert!(
+            mask_acne_high <= 3,
+            "Mask(0.5) high hardware depth bias (16, 12.0) must rebuild mask_pipelines and clear grazing self-shadow acne (got {mask_acne_high} LSBs)"
+        );
+
+        res.insert(zero_bias_base.with_hardware_depth_bias(0, 0.0));
+        let (_, _, _, rgba_mask_zero_2, _) =
+            render_external(&mut renderer, &world, &res, vp_size, true);
+        let mask_acne_zero_2 = max_ground_acne_diff(&rgba_mask_zero_2);
+        assert!(
+            mask_acne_zero_2 >= 25,
+            "Mask(0.5) reverting hardware depth bias to (0, 0.0) must rebuild mask_pipelines and restore >= 25 LSB grazing acne (got {mask_acne_zero_2})"
+        );
+
+        {
+            let mut m3d = world.get::<&mut Mesh3d>(ground_entity).unwrap();
+            *m3d = Mesh3d::single(ground_h, ground_mat);
+        }
+
         for (pcf, nbias) in [(false, 1.35f32), (true, 2.75f32)] {
             res.insert(
                 DirectionalShadowSettings3d::one_cascade()
@@ -1134,13 +1202,13 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
         let part_e_size = UVec2::new(640, 360);
         let part_e_vp = viewport_for(part_e_size, Color::from_rgba8(14, 18, 28, 255));
         let low_plate_h = assets.insert(box_mesh(Vec3::new(0.80, 0.01, 1.6)));
-        // Nit 4 (#2129): Second `6 cm` low plate in Cascade 1 (`z in [-10.65, -9.25]`, centered at
-        // `(-2.0, 0.06, -9.95)`, well past Cascade 0's `~4.0 m` split and `< 14.4 m` fade start,
-        // unobstructed by `fade_wall_h` at `x = +0.80, z in [-11, -21]`). From camera `(-2.0, 1.2, 0)`
-        // looking `-Z`, rays hitting ground `z in [-9.76, -9.46]` cross `y = 0.065` at
-        // `z = 0.94583 * z_ground > -9.235 > -9.25` (clearing the plate's South edge!) while landing
-        // `> 21 cm` (`> 3.3` Cascade-1 texels, past the `3x3` PCF penumbra) deep under the plate!
-        let low_plate_c1_h = assets.insert(box_mesh(Vec3::new(2.00, 0.01, 1.40)));
+        // Nit 4 (#2129) + #2147 Pin (a): Second `6 cm` low plate in Cascade 1 (`x in [+2.62, +3.82]`,
+        // `z in [-10.80, -8.40]`, centered at `(+3.22, 0.06, -9.60)`, well past Cascade 0's `~4.0 m`
+        // split and `< 14.4 m` fade start, unobstructed by `fade_wall_h` at `x = +0.80, z in [-21, -11]`).
+        // From camera `(-2.0, 1.2, 0)` looking `-Z`, the ray to `(+2.80, 0.0, -9.60)` passes
+        // `y in [0.055, 0.065]` at `x in [+2.54, +2.58] < +2.62` (completely West of the plate!)
+        // while landing `22.2 cm` (`3.5` Cascade-1 texels, past `3x3` PCF) deep inside its umbra!
+        let low_plate_c1_h = assets.insert(box_mesh(Vec3::new(1.20, 0.01, 2.40)));
         // Long shadow wall along `-Z` (`z in [-11.0, -21.0]`) at `x = 0.8` casting umbra across `x = -0.5`!
         let fade_wall_h = assets.insert(box_mesh(Vec3::new(0.4, 2.6, 10.0)));
         let caster_mat = assets.insert(StandardMaterial3d::default());
@@ -1168,7 +1236,7 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
             Mesh3d::single(low_plate_h, caster_mat.clone()),
         ));
         world.spawn((
-            Transform::from_xyz(-2.0, 0.06, -9.95),
+            Transform::from_xyz(3.22, 0.10, -9.60),
             Mesh3d::single(low_plate_c1_h, caster_mat.clone()),
         ));
         world.spawn((
@@ -1218,28 +1286,20 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
         let p_lit_c1 =
             world_to_pixel(Vec3::new(-4.8, 0.0, -9.6), &cam, &cam_tf, part_e_size).unwrap();
 
-        // Locate the exact pixel centre at `x = -2.0` whose ray clears `y = 0.065` South of `-9.25`
-        // (`z_at_065 > -9.245`) and hits `y = 0.0` at `z_ground < -9.46` (`> 21 cm` inside umbra):
-        let (px_c1, py_rough) =
-            world_to_pixel(Vec3::new(-2.0, 0.0, -9.60), &cam, &cam_tf, part_e_size).unwrap();
-        let mut p_plate_c1_umb = None;
-        for py_try in py_rough.saturating_sub(4)..=(py_rough + 4).min(part_e_size.y - 1) {
+        let p_plate_c1_umb =
+            world_to_pixel(Vec3::new(2.80, 0.0, -9.60), &cam, &cam_tf, part_e_size).unwrap();
+        {
             let ray = cam.screen_to_ray(
                 &cam_tf,
-                Vec2::new(px_c1 as f32 + 0.5, py_try as f32 + 0.5),
+                Vec2::new(p_plate_c1_umb.0 as f32 + 0.5, p_plate_c1_umb.1 as f32 + 0.5),
                 part_e_size.as_vec2(),
             );
-            let t_065 = (0.065 - ray.origin.y) / ray.direction.y;
-            let t_0 = -ray.origin.y / ray.direction.y;
-            let z_065 = ray.point_at(t_065).z;
-            let z_0 = ray.point_at(t_0).z;
-            if z_065 > -9.245 && (-9.78..=-9.46).contains(&z_0) {
-                p_plate_c1_umb = Some((px_c1, py_try));
-                break;
-            }
+            let t_095 = (0.095 - ray.origin.y) / ray.direction.y;
+            assert!(
+                ray.point_at(t_095).x < 2.61,
+                "Camera ray must clear West lip (x=2.62) of Cascade-1 10 cm plate"
+            );
         }
-        let p_plate_c1_umb =
-            p_plate_c1_umb.expect("pixel centre under South lip of Cascade-1 6 cm plate");
 
         let p_fade_full =
             world_to_pixel(Vec3::new(-0.5, 0.0, -12.5), &cam, &cam_tf, part_e_size).unwrap();
@@ -1289,6 +1349,41 @@ fn gpu_m4_one_and_two_cascade_pbr_and_stylized_pcf_and_acne_free_pins() {
         assert!(
             (l_beyond - l_lit).abs() < 0.02,
             "view_depth=17.2 (> max_distance=16.0) must fade cleanly to unoccluded lit: beyond={l_beyond:.4} vs lit={l_lit:.4}"
+        );
+
+        // #2147 Pin (a): Non-golden Cascade-1 `receiver_depth_bias_m` wiring pin:
+        // Raising `receiver_depth_bias_m` from `0.015 m` to `0.30 m` suppresses the `6 cm`
+        // Cascade-1 low-plate shadow (`(l_plate_c1_hi - l_lit_c1_hi).abs() < 0.03`) while the
+        // tall `2.6 m` Cascade-1 caster at `p_fade_full` still casts a full crisp shadow!
+        res.insert(part_e_cfg.with_receiver_depth_bias_m(0.30));
+        let (_, s3d_hi_bias, _, rgba_hi_bias, _) =
+            render_external(&mut renderer, &world, &res, part_e_size, true);
+        assert_eq!(s3d_hi_bias.shadow_passes, 2);
+        let l_lit_c1_hi = luma_linear(pixel_at(
+            &rgba_hi_bias,
+            part_e_size.x,
+            p_lit_c1.0,
+            p_lit_c1.1,
+        ));
+        let l_plate_c1_hi = luma_linear(pixel_at(
+            &rgba_hi_bias,
+            part_e_size.x,
+            p_plate_c1_umb.0,
+            p_plate_c1_umb.1,
+        ));
+        let l_full_hi = luma_linear(pixel_at(
+            &rgba_hi_bias,
+            part_e_size.x,
+            p_fade_full.0,
+            p_fade_full.1,
+        ));
+        assert!(
+            (l_plate_c1_hi - l_lit_c1_hi).abs() < 0.03,
+            "Cascade-1 receiver_depth_bias_m=0.30 must suppress 6 cm plate shadow: plate_hi={l_plate_c1_hi:.4} vs lit_c1_hi={l_lit_c1_hi:.4}"
+        );
+        assert!(
+            l_full_hi < l_lit_c1_hi * 0.45,
+            "Tall 2.6 m Cascade-1 caster must still cast crisp shadow at receiver_depth_bias_m=0.30: full_hi={l_full_hi:.4} vs lit_c1_hi={l_lit_c1_hi:.4}"
         );
     }
 }
@@ -1478,8 +1573,16 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
     ));
     world.spawn((
         Transform::from_xyz(1.6, 0.55, -1.8),
-        Mesh3d::single(small_panel, single_sided_mat),
+        Mesh3d::single(small_panel.clone(), single_sided_mat.clone()),
         ShadowCaster3d(false),
+    ));
+    // #2147 Pin (b): `Mesh3d { cast_shadows: false, .. }` beats `ShadowCaster3d(true)`:
+    let mut non_casting_mesh = Mesh3d::single(small_panel, single_sided_mat);
+    non_casting_mesh.cast_shadows = false;
+    world.spawn((
+        Transform::from_xyz(3.0, 0.55, -1.8),
+        non_casting_mesh,
+        ShadowCaster3d(true),
     ));
 
     let mut res = Resources::new();
@@ -1566,6 +1669,17 @@ fn gpu_m4_alpha_mask_cutout_mirrored_cw_glb_and_shadow_caster_override_pins() {
     );
     assert!(
         luma_linear(pixel_at(&rgba, vp_size.x, p_opaque_off.0, p_opaque_off.1)) > lit_luma * 0.90
+    );
+    let p_cast_false_beats_override =
+        world_to_pixel(Vec3::new(3.0, 0.0, -2.50), &cam, &cam_tf, vp_size).unwrap();
+    assert!(
+        luma_linear(pixel_at(
+            &rgba,
+            vp_size.x,
+            p_cast_false_beats_override.0,
+            p_cast_false_beats_override.1,
+        )) > lit_luma * 0.90,
+        "Mesh3d {{ cast_shadows: false }} must beat ShadowCaster3d(true) and cast zero shadow"
     );
 }
 
@@ -1886,6 +2000,10 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
         assert!(
             !renderer.has_resident_shadow_atlas_3d(),
             "Pure-2D frame must not retain a resident 3D directional shadow atlas"
+        );
+        assert!(
+            renderer.shadow_bind_group_uses_fallback_3d(),
+            "Pure-2D frame must rebind the 1x1 fallback shadow depth view"
         );
         let sb =
             read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap();
@@ -2220,14 +2338,17 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
         !s3d_abs.shadow_pipelines_compiled,
         "Unshadowed 3D startup must NOT compile shadow3d.wgsl pipelines eagerly"
     );
+    assert_eq!(s3d_abs.shadow_pipeline_variants_compiled, 0);
     assert_eq!(s3d_abs.shadow_atlas_bytes, 0);
     assert_eq!(s3d_abs.shadow_ubo_writes, 0);
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
 
     // Explicitly `disabled()` before shadows ever ran -> still `0` pipelines, `0` atlas bytes, `0` UBO writes!
     res_3d.insert(DirectionalShadowSettings3d::disabled());
     let (_, s3d_dis0, _, out_dis0, _) =
         render_external(&mut renderer, &world_3d, &res_3d, panel_logical, true);
     assert!(!s3d_dis0.shadow_pipelines_compiled);
+    assert_eq!(s3d_dis0.shadow_pipeline_variants_compiled, 0);
     assert_eq!(s3d_dis0.shadow_atlas_bytes, 0);
     assert_eq!(s3d_dis0.shadow_ubo_writes, 0);
     assert_eq!(out_dis0, out_absent);
@@ -2243,6 +2364,8 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
     assert_eq!(s3d_p2.shadow_passes, 1);
     assert!(s3d_p2.shadow_caster_draws >= 8);
     assert!(s3d_p2.shadow_pipelines_compiled);
+    assert!(s3d_p2.shadow_pipeline_variants_compiled >= 2);
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
     assert_eq!(s3d_p2.shadow_atlas_bytes, 4 * 512 * 512);
     assert_eq!(s3d_p2.shadow_ubo_writes, 2);
 
@@ -2257,6 +2380,8 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
     assert_eq!(s3d_p3.shadow_passes, 2);
     assert!(s3d_p3.shadow_caster_draws >= 12);
     assert!(s3d_p3.shadow_pipelines_compiled);
+    assert!(s3d_p3.shadow_pipeline_variants_compiled >= 2);
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
     assert_eq!(s3d_p3.shadow_atlas_bytes, 4 * 2048 * 1024);
     assert_eq!(s3d_p3.shadow_ubo_writes, 3);
 
@@ -2272,6 +2397,8 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
         s3d_dis.shadow_atlas_bytes, 0,
         "Disabling shadows must immediately drop resident Depth24Plus atlas VRAM"
     );
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
     assert_eq!(s3d_dis.shadow_ubo_writes, 1);
     assert_eq!(sb_absent, sb_disabled);
     assert_eq!(out_absent, panel_off);
@@ -2549,9 +2676,13 @@ fn gpu_m4_downlevel_webgl2_2048_limit_clamps_without_validation_errors() {
         "Clamped 2048x2048 1-cascade shadow must darken umbra: umb={l_umb_1c:.4} vs lit={l_lit_1c:.4}"
     );
 
-    // (c) Nit 6 (#2129): Unplannable degenerate camera (`near > far`) while shadows are enabled
-    //     with an eligible light drops the resident atlas cleanly (`0` passes, `0` atlas bytes,
-    //     edge-triggered `warned_unplannable_shadows`), and recovers cleanly when valid again.
+    // (c) Nit 6 (#2129) + #2147 Pins (f) & (g): Unplannable degenerate camera (`near > far`) while
+    //     shadows are enabled with an eligible light drops the resident atlas cleanly (`0` passes,
+    //     `0` atlas bytes, rebinds `fallback_shadow_view` with `0` `on_uncaptured_error` validation
+    //     errors), fires `unplannable_shadow_warning_count_3d` edge-triggered (`0 -> 1` without spam
+    //     across consecutive degenerate frames), recovers cleanly (`1`), and re-arms (`1 -> 2`) on a
+    //     second degenerate transition!
+    assert_eq!(renderer.unplannable_shadow_warning_count_3d(), 0);
     {
         let mut c = world.get::<&mut Camera3d>(cam_entity).unwrap();
         c.projection = Projection3d::Perspective {
@@ -2561,17 +2692,325 @@ fn gpu_m4_downlevel_webgl2_2048_limit_clamps_without_validation_errors() {
         };
     }
     let (_, s3d_unplan1, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(renderer.unplannable_shadow_warning_count_3d(), 1);
     let (_, s3d_unplan2, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(
+        renderer.unplannable_shadow_warning_count_3d(),
+        1,
+        "consecutive unplannable shadow frames must not spam warnings"
+    );
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(
+        uncaptured_errors.load(Ordering::SeqCst),
+        0,
+        "degenerate-camera shadow fallback emitted uncaptured wgpu validation errors"
+    );
     assert_eq!(s3d_unplan1.shadow_passes, 0);
     assert_eq!(s3d_unplan1.shadow_atlas_bytes, 0);
     assert_eq!(s3d_unplan2.shadow_passes, 0);
     assert_eq!(s3d_unplan2.shadow_atlas_bytes, 0);
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
 
     {
         let mut c = world.get::<&mut Camera3d>(cam_entity).unwrap();
         c.projection = cam.projection;
     }
     let (_, s3d_recov, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(
+        uncaptured_errors.load(Ordering::SeqCst),
+        0,
+        "shadow atlas re-creation after degenerate camera emitted uncaptured wgpu validation errors"
+    );
     assert_eq!(s3d_recov.shadow_passes, 1);
     assert_eq!(s3d_recov.shadow_atlas_bytes, 2048 * 2048 * 4);
+    assert!(renderer.has_resident_shadow_atlas_3d());
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(renderer.unplannable_shadow_warning_count_3d(), 1);
+
+    // Second degenerate transition after recovery MUST re-arm and increment `1 -> 2` (once):
+    {
+        let mut c = world.get::<&mut Camera3d>(cam_entity).unwrap();
+        c.projection = Projection3d::Perspective {
+            fov_y_radians: 44.0f32.to_radians(),
+            near: 12.0,
+            far: 0.5,
+        };
+    }
+    let (_, s3d_unplan3, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(renderer.unplannable_shadow_warning_count_3d(), 2);
+    let (_, s3d_unplan4, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(renderer.unplannable_shadow_warning_count_3d(), 2);
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(
+        uncaptured_errors.load(Ordering::SeqCst),
+        0,
+        "second degenerate-camera transition emitted uncaptured wgpu validation errors"
+    );
+    assert_eq!(s3d_unplan3.shadow_passes, 0);
+    assert_eq!(s3d_unplan4.shadow_passes, 0);
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+}
+
+// ---------------------------------------------------------------------------
+// 6. #2147 Pins (c), (d), (e): High-Limit `4096` Atlas (`m12c` Kill), Cascade-1 Exclusive
+//    `FrontFace::Cw` + `AlphaMode3d::Mask` Variant Compilation, & Fallback Bind-Group Rebind
+// ---------------------------------------------------------------------------
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m4_high_limit_4096_atlas_cascade1_variant_and_fallback_rebind_pins() {
+    let gpu_ctx = gpu();
+    let max_dim = gpu_ctx.device.limits().max_texture_dimension_2d;
+    assert!(
+        max_dim >= 4096,
+        "Default GPU device must support >= 4096 2D texture dimension, got {max_dim}"
+    );
+
+    let uncaptured_errors = Arc::new(AtomicUsize::new(0));
+    let err_counter = Arc::clone(&uncaptured_errors);
+    gpu_ctx.device.on_uncaptured_error(Arc::new(move |err| {
+        eprintln!("[gpu_3d_m4_high_limit] uncaptured wgpu error: {err}");
+        err_counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let vp_size = UVec2::new(320, 180);
+    let vp = viewport_for(vp_size, Color::from_rgba8(14, 18, 28, 255));
+    let mut renderer = Renderer::new(gpu_ctx, None, &vp);
+
+    // Sun from due East (`azimuth = 90°`, `elevation = 45°` -> `L_yup = (+1/sqrt(2), +1/sqrt(2), 0)`),
+    // aligning light-space `Y_light` purely with world `+Z` so a caster at `z = -12.5` lies strictly
+    // outside Cascade 0's `Z_world` slab (`split_0 ≈ 4.835 m`) and casts West (`-X`) onto `y = 0`.
+    let sun = DirectionalLight::from_angles(90.0, 45.0)
+        .with_color(Vec3::ONE)
+        .with_intensity(1.40);
+    let sky = SkyLight::new(Vec3::new(0.22, 0.30, 0.45), Vec3::new(0.14, 0.13, 0.12))
+        .with_intensity(0.38);
+
+    let mut assets = AssetServer::new("");
+    let mut frame_rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let border = !(8..24).contains(&x) || !(8..24).contains(&y);
+            frame_rgba.extend_from_slice(&if border {
+                [220, 164, 86, 255]
+            } else {
+                [0, 0, 0, 0]
+            });
+        }
+    }
+    let frame_tex = assets.insert(ImageAsset {
+        width: 32,
+        height: 32,
+        rgba8: frame_rgba,
+    });
+
+    let floor_h = assets.insert(plane(Vec2::new(16.0, 32.0)));
+    let mut floor_m3d = Mesh3d::single(
+        floor_h,
+        assets.insert(StandardMaterial3d {
+            base_color: Color::from_rgba8(230, 228, 224, 255),
+            shading_model: ShadingModel3d::StylizedBanded {
+                bands: 3,
+                wrap: 0.0,
+                rim_strength: 0.0,
+            },
+            ..StandardMaterial3d::default()
+        }),
+    );
+    floor_m3d.cast_shadows = false;
+
+    let near_box_h = assets.insert(box_mesh(Vec3::new(0.9, 1.2, 0.4)));
+    let opaque_ccw_mat = assets.insert(StandardMaterial3d {
+        base_color: Color::from_rgba8(204, 118, 88, 255),
+        double_sided: false,
+        ..StandardMaterial3d::default()
+    });
+
+    // Single-sided open quad (`+Z` local normal rotated `+90°` around `+Y` -> `+X` outward world
+    // normal facing the East sun) with `AlphaMode3d::Mask(0.5)` and `double_sided: false`, placed
+    // EXCLUSIVELY in Cascade 1 (`z = -12.5`, well outside Cascade 0's `Z_world` slab!) with
+    // mirrored `scale = (-1, 1, 1)` (`det < 0` -> `FrontFace::Cw`):
+    let c1_mask_quad_h = assets.insert(single_sided_plus_z_open_quad(1.10, 1.10));
+    let c1_mask_mat = assets.insert(StandardMaterial3d {
+        base_color: Color::WHITE,
+        base_color_texture: Some(frame_tex),
+        alpha_mode: AlphaMode3d::Mask(0.5),
+        double_sided: false,
+        ..StandardMaterial3d::default()
+    });
+
+    let cam = Camera3d {
+        projection: Projection3d::Perspective {
+            fov_y_radians: 48.0f32.to_radians(),
+            near: 0.2,
+            far: 40.0,
+        },
+        ..Camera3d::default()
+    };
+    let cam_tf = transform_looking_at(Vec3::new(0.0, 5.2, 2.0), Vec3::new(0.0, 0.0, -9.0), Vec3::Y);
+
+    let mut world = World::new();
+    world.spawn((cam.clone(), cam_tf));
+    world.spawn((sun,));
+    world.spawn((Transform::from_xyz(0.0, 0.0, -10.0), floor_m3d));
+    // Cascade-0-only caster (`z = -1.8`): `Opaque`, `Ccw`, `double_sided: false`
+    world.spawn((
+        Transform::from_xyz(-1.2, 0.6, -1.8),
+        Mesh3d::single(near_box_h, opaque_ccw_mat),
+    ));
+    // Cascade-1-exclusive caster (`z = -12.5`): `Mask(0.5)`, `Cw` (`scale.x = -1`), `double_sided: false`
+    world.spawn((
+        Transform {
+            position: Vec3::new(1.4, 1.10, -12.5),
+            rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::new(-1.0, 1.0, 1.0),
+        },
+        Mesh3d::single(c1_mask_quad_h, c1_mask_mat),
+    ));
+
+    let mut res = Resources::new();
+    res.insert(vp.clone());
+    res.insert(assets);
+    res.insert(sky);
+    res.insert(LookSettings {
+        quality: LookQuality::High,
+        lighting: LightingSettings {
+            enabled: true,
+            ..LightingSettings::default()
+        },
+        ..LookSettings::default()
+    });
+    res.insert(LightReference::new(&sun, sky));
+
+    // (1) Pin (d): Cascade 1 (`ci = 1 > 0`) MUST compile & draw its exclusive `Cw` + `Mask` variant!
+    let c1_variant_cfg = DirectionalShadowSettings3d::two_cascades()
+        .with_resolution(512)
+        .with_max_distance(20.0);
+    let plan_c1 = compute_stabilized_directional_cascades(
+        &cam,
+        &cam_tf,
+        vp_size.x as f32 / vp_size.y as f32,
+        Vec3::new(
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+        ),
+        &c1_variant_cfg.config,
+    )
+    .unwrap();
+    let c1_caster_aabb =
+        engine_mesh::Aabb3d::new(Vec3::new(1.35, 0.0, -13.60), Vec3::new(1.45, 2.20, -11.40));
+    assert!(
+        !plan_c1.cascades[0].intersects_aabb_shadow_caster(&c1_caster_aabb)
+            && plan_c1.cascades[1].intersects_aabb_shadow_caster(&c1_caster_aabb),
+        "Mirrored Mask caster must lie exclusively in Cascade 1 (split_0={})",
+        plan_c1.cascades[0].split_far
+    );
+
+    res.insert(c1_variant_cfg);
+    let (_, s3d_c1, _, rgba_c1, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_c1.shadow_passes, 2);
+    assert_eq!(
+        s3d_c1.shadow_pipeline_variants_compiled, 2,
+        "Expected exactly 2 compiled variants (1 C0 Opaque/Ccw + 1 C1 Mask/Cw), got {}",
+        s3d_c1.shadow_pipeline_variants_compiled
+    );
+    assert!(renderer.has_resident_shadow_atlas_3d());
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
+
+    let p_lit_c1 = world_to_pixel(Vec3::new(-2.2, 0.0, -12.5), &cam, &cam_tf, vp_size).unwrap();
+    // At `45°` East sun (`L_yup = (+s, +s, 0)`), height `y` on `x = 1.4` casts West (`-X`) onto `1.4 - y`:
+    // - Bottom border (`y in [0.0, 0.55]`) casts onto `x in [0.85, 1.40]` -> probe `x = 1.12`
+    // - Open centre hole (`y in [0.55, 1.65]`) casts onto `x in [-0.25, 0.85]` -> probe `x = 0.30`
+    let p_c1_frame = world_to_pixel(Vec3::new(1.12, 0.0, -12.5), &cam, &cam_tf, vp_size).unwrap();
+    let p_c1_hole = world_to_pixel(Vec3::new(0.30, 0.0, -12.5), &cam, &cam_tf, vp_size).unwrap();
+    let l_lit_c1 = luma_linear(pixel_at(&rgba_c1, vp_size.x, p_lit_c1.0, p_lit_c1.1));
+    let l_frame_c1 = luma_linear(pixel_at(&rgba_c1, vp_size.x, p_c1_frame.0, p_c1_frame.1));
+    let l_hole_c1 = luma_linear(pixel_at(&rgba_c1, vp_size.x, p_c1_hole.0, p_c1_hole.1));
+    assert!(
+        l_frame_c1 < l_lit_c1 * 0.45 && l_hole_c1 > l_lit_c1 * 0.90,
+        "Cascade-1-exclusive mirrored Mask(0.5) cutout failed: frame={l_frame_c1:.4}, hole={l_hole_c1:.4}, lit={l_lit_c1:.4}"
+    );
+
+    // (2) Pin (c) (`m12c` kill): On a `>= 4096`-limit device, `two_cascades().with_resolution(2048)`
+    //     MUST allocate the full `4096x2048` (`33,554,432` B) atlas (`atlas_width = 4096 > 2048`,
+    //     killing any `max_tex_dim = 2048` hardcode!), while `one_cascade().with_resolution(4096)`
+    //     clamps per-cascade `S` at `MAX_SHADOW_CASCADE_RESOLUTION = 2048` (`2048x2048` = `16,777,216` B)!
+    res.insert(
+        DirectionalShadowSettings3d::two_cascades()
+            .with_resolution(2048)
+            .with_max_distance(20.0),
+    );
+    let (_, s3d_4096_2c, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_4096_2c.shadow_passes, 2);
+    assert_eq!(
+        s3d_4096_2c.shadow_atlas_bytes,
+        4096 * 2048 * 4,
+        "2-cascade 2048 resolution on >=4096 device must not hardcode-clamp to 2048x1024"
+    );
+
+    res.insert(
+        DirectionalShadowSettings3d::one_cascade()
+            .with_resolution(4096)
+            .with_max_distance(20.0),
+    );
+    let (_, s3d_4096_1c, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_4096_1c.shadow_passes, 1);
+    let max_s = u64::from(engine_mesh::MAX_SHADOW_CASCADE_RESOLUTION);
+    assert_eq!(
+        s3d_4096_1c.shadow_atlas_bytes,
+        max_s * max_s * 4,
+        "1-cascade 4096 request must clamp per-cascade S at MAX_SHADOW_CASCADE_RESOLUTION (2048x2048)"
+    );
+
+    // (3) Pin (e): Disabling shadows AND transitioning to pure-2D frames MUST drop the resident
+    //     atlas (`has_resident_shadow_atlas_3d == false`) AND rebind `fallback_shadow_view`
+    //     (`shadow_bind_group_uses_fallback_3d == true`) with `0` uncaptured validation errors!
+    res.insert(DirectionalShadowSettings3d::disabled());
+    let (_, s3d_off, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(s3d_off.shadow_atlas_bytes, 0);
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
+
+    res.insert(
+        DirectionalShadowSettings3d::two_cascades()
+            .with_resolution(256)
+            .with_max_distance(20.0),
+    );
+    let (_, s3d_rearm, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_rearm.shadow_atlas_bytes, 512 * 256 * 4);
+    assert!(renderer.has_resident_shadow_atlas_3d());
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
+
+    let empty_2d_world = World::new();
+    let mut res_2d_only = Resources::new();
+    res_2d_only.insert(vp);
+    let (_, s3d_pure2d, _, _, has_3d) =
+        render_external(&mut renderer, &empty_2d_world, &res_2d_only, vp_size, true);
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert!(!has_3d);
+    assert_eq!(s3d_pure2d, RenderStats3d::default());
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
 }

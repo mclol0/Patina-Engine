@@ -1034,6 +1034,21 @@ impl Renderer {
             .as_ref()
             .is_some_and(crate::mesh3d::Mesh3dState::has_resident_shadow_atlas)
     }
+
+    #[doc(hidden)]
+    pub fn shadow_bind_group_uses_fallback_3d(&self) -> bool {
+        self.mesh3d
+            .as_ref()
+            .is_none_or(crate::mesh3d::Mesh3dState::shadow_bind_group_uses_fallback)
+    }
+
+    #[doc(hidden)]
+    pub fn unplannable_shadow_warning_count_3d(&self) -> u32 {
+        self.mesh3d.as_ref().map_or(
+            0,
+            crate::mesh3d::Mesh3dState::unplannable_shadow_warning_count,
+        )
+    }
 }
 
 #[cfg(test)]

@@ -575,10 +575,11 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
         }
         let frozen_hour = frozen_secs / 3600.0;
         log::info!(
-            "first_light_3d: clock paused = {}, frozen_hour = {:.4}, frozen_secs = {:.1}",
+            "first_light_3d: clock paused = {}, frozen_hour = {:.4}, frozen_secs = {:.1}, arm_angle = {:.4}",
             state.paused,
             frozen_hour,
             frozen_secs,
+            state.glb_arm_angle,
         );
     }
 
@@ -635,6 +636,37 @@ fn parse_valid_smoke_clock_hour(raw: &str) -> Option<f32> {
         .filter(|h| h.is_finite() && (0.0..24.0).contains(h))
 }
 
+/// Shared `smoke_clock` precedence across `wasm32` query strings and native env/CLI:
+/// - Starts from `env_fallback` if valid (`None` on `wasm32` or if unset/invalid).
+/// - Iterates `overrides` in order; the **last valid** override wins, and an invalid override
+///   never clears an earlier valid `env_fallback` or earlier valid override.
+fn resolve_smoke_clock_from_raw_values<'a, I>(
+    env_fallback: Option<&str>,
+    overrides: I,
+) -> Option<f32>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut hour = env_fallback.and_then(parse_valid_smoke_clock_hour);
+    for raw in overrides {
+        if let Some(valid) = parse_valid_smoke_clock_hour(raw) {
+            hour = Some(valid);
+        }
+    }
+    hour
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_query_smoke_clock_hour(url: &str) -> Option<f32> {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let (_, query) = no_frag.split_once('?')?;
+    let vals = query.split('&').filter_map(|pair| {
+        let (key, val) = pair.split_once('=')?;
+        (key == "smoke_clock").then_some(val)
+    });
+    resolve_smoke_clock_from_raw_values(None, vals)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_doc_url {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -658,34 +690,29 @@ mod wasm_doc_url {
 #[cfg(target_arch = "wasm32")]
 fn parse_smoke_clock_hour() -> Option<f32> {
     let url = wasm_doc_url::current_url()?;
-    let no_frag = url.split('#').next().unwrap_or(&url);
-    let (_, query) = no_frag.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((key, val)) = pair.split_once('=')
-            && key == "smoke_clock"
-        {
-            return parse_valid_smoke_clock_hour(val);
-        }
-    }
-    None
+    parse_query_smoke_clock_hour(&url)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_smoke_clock_hour() -> Option<f32> {
-    let mut hour = std::env::var("FIRST_LIGHT_3D_SMOKE_CLOCK")
-        .ok()
-        .and_then(|s| parse_valid_smoke_clock_hour(&s));
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--smoke-clock"
-            && let Some(val) = args.next()
-        {
-            hour = parse_valid_smoke_clock_hour(&val);
+    let env_raw = std::env::var("FIRST_LIGHT_3D_SMOKE_CLOCK").ok();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cli_vals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if arg == "--smoke-clock" {
+            if let Some(val) = raw_args.get(i + 1) {
+                cli_vals.push(val.as_str());
+                i += 2;
+                continue;
+            }
         } else if let Some(val) = arg.strip_prefix("--smoke-clock=") {
-            hour = parse_valid_smoke_clock_hour(val);
+            cli_vals.push(val);
         }
+        i += 1;
     }
-    hour
+    resolve_smoke_clock_from_raw_values(env_raw.as_deref(), cli_vals)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -913,4 +940,32 @@ fn main() {
     }
 
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_query_smoke_clock_hour, resolve_smoke_clock_from_raw_values};
+
+    #[test]
+    fn smoke_clock_precedence_last_valid_wins_and_invalid_never_clears_valid_fallback() {
+        assert_eq!(resolve_smoke_clock_from_raw_values(None, []), None);
+        assert_eq!(
+            resolve_smoke_clock_from_raw_values(Some("9.75"), []),
+            Some(9.75)
+        );
+        assert_eq!(
+            resolve_smoke_clock_from_raw_values(Some("9.75"), ["bogus", "25.0", "-1.0"]),
+            Some(9.75)
+        );
+        assert_eq!(
+            resolve_smoke_clock_from_raw_values(Some("6.5"), ["8.25", "bogus", "14.5"]),
+            Some(14.5)
+        );
+        assert_eq!(
+            parse_query_smoke_clock_hour(
+                "http://127.0.0.1:8080/?smoke_clock=bad&smoke_clock=6.0&smoke_clock=9.75&smoke_clock=99#hash"
+            ),
+            Some(9.75)
+        );
+    }
 }

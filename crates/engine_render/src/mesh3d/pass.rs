@@ -54,10 +54,16 @@ pub struct Mesh3dFrameStats {
     pub shadow_passes: u32,
     /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
     pub shadow_caster_draws: u32,
-    /// Whether the `shadow3d.wgsl` directional shadow depth module has been lazily initialized
-    /// (with individual `(Ccw/Cw × double_sided × Opaque/Mask)` pipelines compiled on demand).
-    /// Remains `false` on unshadowed 3D startup so apps with shadows off incur `0` shadow pipeline links.
+    /// Whether the `shadow3d.wgsl` directional shadow shader module, bind-group layouts, and
+    /// per-cascade uniform buffers have been lazily initialized (`true` after the first frame
+    /// where directional shadows execute; individual render pipelines compile on demand and are
+    /// counted in [`Self::shadow_pipeline_variants_compiled`]). Remains `false` on unshadowed 3D
+    /// startup so apps with shadows off incur `0` shadow module or pipeline allocations.
     pub shadow_pipelines_compiled: bool,
+    /// Number of currently compiled `(Ccw/Cw × double_sided × Opaque/Mask)` directional shadow
+    /// render pipeline variants (`0..=8`). Resets and re-populates on demand whenever hardware
+    /// depth bias `(constant_depth_bias, slope_depth_bias)` changes.
+    pub shadow_pipeline_variants_compiled: u32,
     /// Resident VRAM bytes of the 2D `Depth24Plus` directional shadow atlas (`4 * width * height`),
     /// dropping immediately to `0` whenever directional shadows are absent or disabled.
     pub shadow_atlas_bytes: u64,
@@ -288,9 +294,15 @@ impl CompiledShadowPipelines3d {
         if self.bias_key == desired_key {
             return;
         }
-        self.opaque_pipelines = [None, None, None, None];
-        self.mask_pipelines = [None, None, None, None];
+        (self.opaque_pipelines, self.mask_pipelines) =
+            ([None, None, None, None], [None, None, None, None]);
         self.bias_key = desired_key;
+    }
+
+    fn compiled_variant_count(&self) -> u32 {
+        let opaque = self.opaque_pipelines.iter().filter(|p| p.is_some()).count();
+        let mask = self.mask_pipelines.iter().filter(|p| p.is_some()).count();
+        (opaque + mask) as u32
     }
 
     fn ensure_variant(&mut self, device: &wgpu::Device, key: ShadowPipelineKey3d) {
@@ -340,6 +352,7 @@ pub struct Mesh3dState {
     pipelines: [wgpu::RenderPipeline; 8],
     shadow_pipelines: Option<CompiledShadowPipelines3d>,
     warned_unplannable_shadows: bool,
+    unplannable_shadow_warnings: u32,
     active_shadow_cascades: usize,
     shadow_viewports: [[u32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
     scratch_shadow: Vec<PreparedShadowDraw3d>,
@@ -620,6 +633,7 @@ impl Mesh3dState {
             pipelines,
             shadow_pipelines: None,
             warned_unplannable_shadows: false,
+            unplannable_shadow_warnings: 0,
             active_shadow_cascades: 0,
             shadow_viewports: [[0; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
             scratch_shadow: Vec::new(),
@@ -675,6 +689,16 @@ impl Mesh3dState {
     /// Returns `true` when a `Depth24Plus` directional shadow atlas texture is currently resident.
     pub fn has_resident_shadow_atlas(&self) -> bool {
         self.shadow_atlas.is_some()
+    }
+
+    /// Returns `true` when `frame_bind_group` currently binds the `1×1` fallback shadow depth view.
+    pub fn shadow_bind_group_uses_fallback(&self) -> bool {
+        self.bound_shadow_atlas_size.is_none()
+    }
+
+    /// Cumulative number of edge-triggered unplannable-directional-shadow `warn` transitions emitted.
+    pub fn unplannable_shadow_warning_count(&self) -> u32 {
+        self.unplannable_shadow_warnings
     }
 
     /// Uploads frame/light/shadow uniforms, frustum-culls visible submeshes & directional shadow
@@ -809,6 +833,8 @@ impl Mesh3dState {
                         None => {
                             if !self.warned_unplannable_shadows {
                                 self.warned_unplannable_shadows = true;
+                                self.unplannable_shadow_warnings =
+                                    self.unplannable_shadow_warnings.saturating_add(1);
                                 log::warn!(
                                     concat!(
                                         "engine_render::mesh3d: directional shadows enabled with an ",
@@ -1208,6 +1234,10 @@ impl Mesh3dState {
             shadow_passes,
             shadow_caster_draws,
             shadow_pipelines_compiled: self.shadow_pipelines.is_some(),
+            shadow_pipeline_variants_compiled: self
+                .shadow_pipelines
+                .as_ref()
+                .map_or(0, CompiledShadowPipelines3d::compiled_variant_count),
             shadow_atlas_bytes,
             shadow_ubo_writes,
         };

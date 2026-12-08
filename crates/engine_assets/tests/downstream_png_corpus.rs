@@ -4,11 +4,15 @@
 //! Verifies that every tracked `*.png` asset under `PATINA_DOWNSTREAM_PNG_ROOT` passes
 //! [`engine_assets::validate_png_chunk_framing`] (`<= 64 KiB` ancillary chunks, `<= 64` ancillary
 //! chunks, `<= 8,256` total chunks, contiguous `IDAT`, exact `IEND` EOF) and decodes cleanly via
-//! [`engine_assets::ImageAsset::from_png_bytes`], failing closed if fewer than `1,000` PNG files
-//! (or `PATINA_DOWNSTREAM_MIN_PNG_FILES`, whichever is greater) are discovered.
+//! [`engine_assets::ImageAsset::from_png_bytes`], failing closed if fewer than
+//! [`MIN_EXPECTED_DOWNSTREAM_PNGS`] (`1,186`) PNG files (or `PATINA_DOWNSTREAM_MIN_PNG_FILES`,
+//! whichever is greater) are discovered.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_EXPECTED_DOWNSTREAM_PNGS: usize = 1_186;
 
 fn build_valid_1x1_rgba_png() -> Vec<u8> {
     // Stored RFC 1950 zlib stream for 1 scanline `[filter=0, R=42, G=128, B=220, A=255]` (5 bytes):
@@ -198,10 +202,10 @@ fn downstream_png_corpus_and_fail_closed_guard() {
         std::fs::write(scratch.join(".git/objects/corrupt.png"), b"not a png")
             .expect("write .git png");
 
-        let too_few_err = validate_png_corpus_dir(&scratch, 1_000)
-            .expect_err("corpus with < 1,000 PNGs must fail closed");
+        let too_few_err = validate_png_corpus_dir(&scratch, MIN_EXPECTED_DOWNSTREAM_PNGS)
+            .expect_err("corpus below MIN_EXPECTED_DOWNSTREAM_PNGS must fail closed");
         assert!(
-            too_few_err.contains("discovered only 2 PNG files (minimum required: 1000)"),
+            too_few_err.contains("discovered only 2 PNG files (minimum required: 1186)"),
             "unexpected min-count error: {too_few_err}"
         );
 
@@ -240,12 +244,12 @@ fn downstream_png_corpus_and_fail_closed_guard() {
                         panic!("invalid PATINA_DOWNSTREAM_MIN_PNG_FILES={v:?}: {e}")
                     });
                     assert!(
-                        parsed >= 1_000,
-                        "PATINA_DOWNSTREAM_MIN_PNG_FILES={parsed} must be >= 1000"
+                        parsed >= MIN_EXPECTED_DOWNSTREAM_PNGS,
+                        "PATINA_DOWNSTREAM_MIN_PNG_FILES={parsed} must be >= {MIN_EXPECTED_DOWNSTREAM_PNGS}"
                     );
                     parsed
                 }
-                Err(_) => 1_000,
+                Err(_) => MIN_EXPECTED_DOWNSTREAM_PNGS,
             };
             let summary = validate_png_corpus_dir(Path::new(&raw_root), min_required)
                 .unwrap_or_else(|e| panic!("DOWNSTREAM_PNG_CORPUS_FAILED: {e}"));

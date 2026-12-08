@@ -244,6 +244,29 @@ def verify_distinct_gpu_binaries_have_backend_banner(
     )
 
 
+def verify_gpu_binary_passed_count(
+    step_name: str,
+    full_out: str,
+    bin_name: str,
+    expected_passed: int,
+) -> None:
+    """Verifies the exact `passed` count (`failed=0, ignored=0`) of a named `Running tests/<bin>.rs` suite."""
+    headers = list(RUNNING_HEADER_RE.finditer(full_out))
+    sec = ""
+    for idx, match in enumerate(headers):
+        if match.group(1) == bin_name:
+            start = match.end()
+            end = headers[idx + 1].start() if (idx + 1) < len(headers) else len(full_out)
+            sec += full_out[start:end]
+    ensure(bool(sec), f"Step {step_name} missing `Running tests/{bin_name}.rs` section")
+    matches = TEST_RESULT_RE.findall(sec)
+    ensure(
+        matches == [(str(expected_passed), "0", "0")],
+        f"Step {step_name} `{bin_name}` expected {expected_passed} passed / 0 failed / 0 ignored, got {matches}",
+    )
+    emit(f"GPU_BINARY_PASSED_COUNT[{step_name}:{bin_name}]={expected_passed}")
+
+
 def read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
     result = 0
     shift = 0
@@ -1305,6 +1328,10 @@ def main() -> None:
                 "M3_PROOF_PNG": str(M3_PROOF_STRIP_PNG),
                 "M4_PROOF_PNG": str(M4_PROOF_STRIP_PNG),
             },
+            require_substrings=[
+                "test gpu_m4_downlevel_webgl2_2048_limit_clamps_without_validation_errors ... ok",
+                "test gpu_m4_high_limit_4096_atlas_cascade1_variant_and_fallback_rebind_pins ... ok",
+            ],
             require_regex_counts={
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=true ": 1,
                 rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
@@ -1323,6 +1350,7 @@ def main() -> None:
             "Vulkan",
             MESH3D_4_GPU_BINARIES,
         )
+        verify_gpu_binary_passed_count("ci_step_mesh3d_show_output_vulkan", ci_m3d_vk, "gpu_3d_m4", 6)
 
         # Nit 9 (#2129): Live-test `gpu_3d_m4`'s 3D shadow-golden `SKIP`-banner path (single-space,
         # exit 0 when `PATINA_REQUIRE_PINNED_SHA256=0`) and fail-closed non-zero exit (`101`) when
@@ -1532,6 +1560,10 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_gl_env,
+            require_substrings=[
+                "test gpu_m4_downlevel_webgl2_2048_limit_clamps_without_validation_errors ... ok",
+                "test gpu_m4_high_limit_4096_atlas_cascade1_variant_and_fallback_rebind_pins ... ok",
+            ],
             require_regex_counts={
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=true ": 1,
                 rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
@@ -1549,6 +1581,83 @@ def main() -> None:
             ci_m3d_gl,
             "Gl",
             MESH3D_4_GPU_BINARIES,
+        )
+        verify_gpu_binary_passed_count("ci_step_mesh3d_show_output_gl", ci_m3d_gl, "gpu_3d_m4", 6)
+
+        sim_m4_gl_out = run_step(
+            "live_probe_simulated_unpinned_m4_shadow_skip_banner_gl",
+            [
+                "cargo",
+                "test",
+                "-q",
+                "--locked",
+                "-p",
+                "engine_render",
+                "--features",
+                "mesh3d",
+                "--test",
+                "gpu_3d_m4",
+                "gpu_m4_deterministic_shadow_golden",
+                "--",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            base_env,
+            extra_env={
+                "WGPU_BACKEND": "gl",
+                "PATINA_EXPECT_GPU_BACKEND": "gl",
+                "PATINA_SIMULATE_UNPINNED_FOR_TEST": "1",
+                "PATINA_REQUIRE_PINNED_SHA256": "0",
+                "ENGINE_GPU_TESTS": "1",
+                "EGL_PLATFORM": "surfaceless",
+                "LIBGL_ALWAYS_SOFTWARE": "1",
+            },
+            require_regex_counts={
+                r"\[gpu_3d_m4\] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend=Gl [^\n]+ shadow_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
+            },
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "live_probe_simulated_unpinned_m4_shadow_skip_banner_gl", sim_m4_gl_out
+        )
+        for line in sim_m4_gl_out.splitlines():
+            if "[gpu_3d_m4] SKIP " in line:
+                ensure(
+                    "  " not in line and "pins verified" not in line,
+                    f"Simulated unpinned GL M4 shadow SKIP banner violated single-space formatting: {line!r}",
+                )
+
+        run_step(
+            "negative_probe_fail_closed_simulated_unpinned_m4_shadow_with_require_gl",
+            [
+                "cargo",
+                "test",
+                "-q",
+                "--locked",
+                "-p",
+                "engine_render",
+                "--features",
+                "mesh3d",
+                "--test",
+                "gpu_3d_m4",
+                "gpu_m4_deterministic_shadow_golden",
+                "--",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            base_env,
+            extra_env={
+                "WGPU_BACKEND": "gl",
+                "PATINA_EXPECT_GPU_BACKEND": "gl",
+                "PATINA_SIMULATE_UNPINNED_FOR_TEST": "1",
+                "PATINA_REQUIRE_PINNED_SHA256": "1",
+                "ENGINE_GPU_TESTS": "1",
+                "EGL_PLATFORM": "surfaceless",
+                "LIBGL_ALWAYS_SOFTWARE": "1",
+            },
+            expect_exit=101,
+            require_substrings=[
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+            ],
         )
 
         all_gl = run_step(
@@ -1807,7 +1916,7 @@ def main() -> None:
                     "WEBGL2_TAB_MODE_2=first_light_3d: shading mode -> All StylizedBanded (ADR-0007)",
                     "WEBGL2_TAB_MODE_3=first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)",
                     "WEBGL2_CLOCK_PAUSE=",
-                    "frozen_hour = 9.7500, frozen_secs = 35100.0",
+                    "frozen_hour = 9.7500, frozen_secs = 35100.0, arm_angle = 0.2500",
                     "WEBGL2_SHADOW_MODE_1=",
                     "[first_light_3d] shadow_mode=One Cascade (3x3 PCF)",
                     "WEBGL2_SHADOW_MODE_2=",
@@ -1947,14 +2056,14 @@ def main() -> None:
                 cwd=ROOT,
                 extra_env={
                     "PATINA_DOWNSTREAM_PNG_ROOT": str(downstream_wt),
-                    "PATINA_DOWNSTREAM_MIN_PNG_FILES": "1156",
+                    "PATINA_DOWNSTREAM_MIN_PNG_FILES": "1186",
                 },
                 require_substrings=["DOWNSTREAM_PNG_CORPUS_PASS=1 PNG_FILES="],
             )
             m_png = re.search(r"DOWNSTREAM_PNG_CORPUS_PASS=1 PNG_FILES=(\d+)", png_corpus_out)
             ensure(
-                m_png is not None and int(m_png.group(1)) >= 1156,
-                f"Expected DOWNSTREAM_PNG_CORPUS_PASS=1 with PNG_FILES >= 1156, got:\n{png_corpus_out}",
+                m_png is not None and int(m_png.group(1)) >= 1186,
+                f"Expected DOWNSTREAM_PNG_CORPUS_PASS=1 with PNG_FILES >= 1186, got:\n{png_corpus_out}",
             )
 
             pkg_names, client_pkg, mute_env = discover_workspace_packages(downstream_wt)

@@ -166,6 +166,7 @@ const server = createServer(async (req, res) => {
 const SMOKE_CLOCK_HOUR = '9.75';
 const EXPECTED_FROZEN_HOUR = '9.7500';
 const EXPECTED_FROZEN_SECS = '35100.0';
+const EXPECTED_FROZEN_ARM_ANGLE = '0.2500';
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
@@ -365,10 +366,11 @@ try {
     if (
       !pauseLine.includes('clock paused = true') ||
       !pauseLine.includes(`frozen_hour = ${EXPECTED_FROZEN_HOUR}`) ||
-      !pauseLine.includes(`frozen_secs = ${EXPECTED_FROZEN_SECS}`)
+      !pauseLine.includes(`frozen_secs = ${EXPECTED_FROZEN_SECS}`) ||
+      !pauseLine.includes(`arm_angle = ${EXPECTED_FROZEN_ARM_ANGLE}`)
     ) {
       console.error(
-        `Expected Space to snap & pause clock at frozen_hour = ${EXPECTED_FROZEN_HOUR}, frozen_secs = ${EXPECTED_FROZEN_SECS}; got: ${pauseLine}`
+        `Expected Space to snap & pause clock at frozen_hour = ${EXPECTED_FROZEN_HOUR}, frozen_secs = ${EXPECTED_FROZEN_SECS}, arm_angle = ${EXPECTED_FROZEN_ARM_ANGLE}; got: ${pauseLine}`
       );
       process.exit(1);
     }
