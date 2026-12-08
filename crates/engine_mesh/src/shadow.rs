@@ -4,10 +4,10 @@
 //! camera rotation by enforcing three invariants in `f64`:
 //! 1. **World-Origin-Anchored Light Basis (`R_light`):** Built solely from the unit directional
 //!    light vector `L` in right-handed Y-up space (`+Z_light = +L` toward the light source, using
-//!    horizontal south `DVec3::Z` as the primary cross-product reference so an east -> zenith `+Y`
-//!    -> west sun/moon arc is `C^∞` continuous with zero noon basis pop, falling back smoothly to
-//!    `DVec3::Y` only near horizontal north/south poles `|L.z| > 0.99`), completely independent of
-//!    camera pose.
+//!    horizontal south `DVec3::Z` as the primary cross-product reference for `C^∞` continuity with
+//!    zero noon/zenith basis pop across the `|L.z| <= 0.99` sky dome, `> 8.1°` from the horizontal
+//!    due-north/south poles, with a `DVec3::Z -> DVec3::Y` reference switch across `|L.z| = 0.99`
+//!    near those poles), completely independent of camera pose.
 //! 2. **Pose-Invariant Frustum-Slice Bounding Sphere (`R`):** Computed analytically in camera view
 //!    space from `(Projection3d, aspect, z_near_slice, z_far_slice)` and quantized upward to an
 //!    exact `1/64 m` binary fraction so
@@ -336,10 +336,11 @@ fn checked_clamp_i32(v: i32, lo: i32, hi: i32) -> Option<i32> {
 /// Builds a deterministic right-handed orthonormal light basis `(x_axis, y_axis, z_axis)` in `f64`
 /// anchored at world origin `(0, 0, 0)` where `z_axis = +L` points **toward** the directional light.
 ///
-/// Uses horizontal south `DVec3::Z` (`(0, 0, 1)`) as the primary reference vector whenever
-/// `|L.z| <= 0.99` (falling back to `DVec3::Y` only when `|L.z| > 0.99` near the due-north/south
-/// horizon poles), guaranteeing smooth `C^∞` continuity with **zero basis pop** as a sun or moon
-/// sweeps east (`+X`) -> overhead zenith (`+Y`) -> west (`-X`).
+/// Uses horizontal south `DVec3::Z` (`(0, 0, 1)`) as the primary reference vector across the
+/// `|L.z| <= 0.99` sky dome (`> 8.1°` from the horizontal due-north/south poles), guaranteeing
+/// `C^∞` continuity with **zero noon/zenith basis pop** as a sun or moon sweeps east (`+X`) ->
+/// overhead zenith (`+Y`) -> west (`-X`), and noting the `DVec3::Z -> DVec3::Y` reference switch
+/// across `|L.z| = 0.99` near the due-north/south horizon poles.
 ///
 /// For non-finite or zero-length inputs, falls back deterministically to zenith `+Y`.
 #[inline]
@@ -368,8 +369,8 @@ fn try_build_world_origin_light_basis(
         return None;
     }
     let z_axis = raw / libm::sqrt(len_sq);
-    // Use `DVec3::Z` across the entire east -> zenith (+Y) -> west hemisphere (`|L.z| <= 0.99`),
-    // switching to `DVec3::Y` only for near-horizontal north/south grazing vectors (`|L.z| > 0.99`).
+    // `C^∞` continuous with zero noon/zenith pop across the `|L.z| <= 0.99` sky dome (`> 8.1°` from
+    // horizontal due-N/S poles); `DVec3::Z -> DVec3::Y` reference switch across `|L.z| = 0.99`.
     let ref_vec = if z_axis.z.abs() <= 0.99 {
         DVec3::Z
     } else {
@@ -1148,7 +1149,7 @@ mod tests {
             }
         }
 
-        // 2. Item 2: > 2,000-combination adversarial & degenerate cartesian grid across Perspective
+        // 2. Item 2: >= 4,500-combination adversarial & degenerate cartesian grid across Perspective
         //    & Orthographic, One & Two cascades, NaN, +/-inf, 0, -0, 1e-38, 2^23, 2^24, 1e30, f32::MAX!
         let weird_floats: &[f32] = &[
             f32::NAN,

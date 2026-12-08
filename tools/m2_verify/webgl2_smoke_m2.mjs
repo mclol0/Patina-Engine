@@ -163,9 +163,13 @@ const server = createServer(async (req, res) => {
   }
 });
 
+const SMOKE_CLOCK_HOUR = '9.75';
+const EXPECTED_FROZEN_HOUR = '9.7500';
+const EXPECTED_FROZEN_SECS = '35100.0';
+
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
-const url = `http://127.0.0.1:${port}/`;
+const url = `http://127.0.0.1:${port}/?smoke_clock=${SMOKE_CLOCK_HOUR}`;
 
 async function waitRenderedAnimationFrames(page, count) {
   await page.evaluate(
@@ -346,8 +350,8 @@ try {
     }
   }
 
-  // Pause the diurnal sun clock (`Space`) so `Shadows Off` and `Two Cascades` share an identical
-  // frozen sun angle for pixel-exact cast-shadow darkening assertions.
+  // Pause the diurnal sun clock (`Space`), snapping via `?smoke_clock=9.75` (`35100.0` s) so
+  // `Shadows Off` and `Two Cascades` share an exact wall-clock-jitter-immune sun & astrolabe pose!
   {
     const prevPauses = pauseLines.length;
     await page.keyboard.press('Space');
@@ -355,10 +359,17 @@ try {
     while (pauseLines.length <= prevPauses && errors.length === 0 && Date.now() < pauseDeadline) {
       await waitRenderedAnimationFrames(page, 1);
     }
-    await waitRenderedAnimationFrames(page, 2);
+    await waitRenderedAnimationFrames(page, 3);
     const pauseLine = pauseLines[pauseLines.length - 1] || '<missing>';
-    if (!pauseLine.includes('clock paused = true')) {
-      console.error(`Expected Space to pause clock, got: ${pauseLine}`);
+    console.log(`WEBGL2_CLOCK_PAUSE=${pauseLine}`);
+    if (
+      !pauseLine.includes('clock paused = true') ||
+      !pauseLine.includes(`frozen_hour = ${EXPECTED_FROZEN_HOUR}`) ||
+      !pauseLine.includes(`frozen_secs = ${EXPECTED_FROZEN_SECS}`)
+    ) {
+      console.error(
+        `Expected Space to snap & pause clock at frozen_hour = ${EXPECTED_FROZEN_HOUR}, frozen_secs = ${EXPECTED_FROZEN_SECS}; got: ${pauseLine}`
+      );
       process.exit(1);
     }
   }

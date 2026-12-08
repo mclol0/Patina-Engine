@@ -1324,6 +1324,81 @@ def main() -> None:
             MESH3D_4_GPU_BINARIES,
         )
 
+        # Nit 9 (#2129): Live-test `gpu_3d_m4`'s 3D shadow-golden `SKIP`-banner path (single-space,
+        # exit 0 when `PATINA_REQUIRE_PINNED_SHA256=0`) and fail-closed non-zero exit (`101`) when
+        # `PATINA_REQUIRE_PINNED_SHA256=1` under `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`!
+        sim_m4_out = run_step(
+            "live_probe_simulated_unpinned_m4_shadow_skip_banner",
+            [
+                "cargo",
+                "test",
+                "-q",
+                "--locked",
+                "-p",
+                "engine_render",
+                "--features",
+                "mesh3d",
+                "--test",
+                "gpu_3d_m4",
+                "gpu_m4_deterministic_shadow_golden",
+                "--",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            base_env,
+            extra_env={
+                "WGPU_BACKEND": "vulkan",
+                "PATINA_EXPECT_GPU_BACKEND": "vulkan",
+                "PATINA_SIMULATE_UNPINNED_FOR_TEST": "1",
+                "PATINA_REQUIRE_PINNED_SHA256": "0",
+                "ENGINE_GPU_TESTS": "1",
+            },
+            require_regex_counts={
+                r"\[gpu_3d_m4\] SKIP exact SHA-256 digest check on unpinned adapter/driver: [^\n]+ shadow_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
+            },
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "live_probe_simulated_unpinned_m4_shadow_skip_banner", sim_m4_out
+        )
+        for line in sim_m4_out.splitlines():
+            if "[gpu_3d_m4] SKIP " in line:
+                ensure(
+                    "  " not in line and "pins verified" not in line,
+                    f"Simulated unpinned M4 shadow SKIP banner violated single-space formatting: {line!r}",
+                )
+
+        run_step(
+            "negative_probe_fail_closed_simulated_unpinned_m4_shadow_with_require",
+            [
+                "cargo",
+                "test",
+                "-q",
+                "--locked",
+                "-p",
+                "engine_render",
+                "--features",
+                "mesh3d",
+                "--test",
+                "gpu_3d_m4",
+                "gpu_m4_deterministic_shadow_golden",
+                "--",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            base_env,
+            extra_env={
+                "WGPU_BACKEND": "vulkan",
+                "PATINA_EXPECT_GPU_BACKEND": "vulkan",
+                "PATINA_SIMULATE_UNPINNED_FOR_TEST": "1",
+                "PATINA_REQUIRE_PINNED_SHA256": "1",
+                "ENGINE_GPU_TESTS": "1",
+            },
+            expect_exit=101,
+            require_substrings=[
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+            ],
+        )
+
         ensure(
             M2_PROOF_STRIP_PNG.is_file() and M2_PROOF_STRIP_PNG.stat().st_size > 50_000,
             f"Missing M2 dawn-to-dusk strip PNG at {M2_PROOF_STRIP_PNG}",
@@ -1731,6 +1806,8 @@ def main() -> None:
                     "WEBGL2_TAB_MODE_1=first_light_3d: shading mode -> All PBR (Cook-Torrance GGX)",
                     "WEBGL2_TAB_MODE_2=first_light_3d: shading mode -> All StylizedBanded (ADR-0007)",
                     "WEBGL2_TAB_MODE_3=first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)",
+                    "WEBGL2_CLOCK_PAUSE=",
+                    "frozen_hour = 9.7500, frozen_secs = 35100.0",
                     "WEBGL2_SHADOW_MODE_1=",
                     "[first_light_3d] shadow_mode=One Cascade (3x3 PCF)",
                     "WEBGL2_SHADOW_MODE_2=",

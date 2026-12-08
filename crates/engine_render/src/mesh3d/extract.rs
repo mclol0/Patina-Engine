@@ -114,7 +114,7 @@ impl DirectionalShadowSettings3d {
         self
     }
 
-    /// Overrides physical receiver depth bias in world metres (`0.0..=1.0`, default `0.006`).
+    /// Overrides physical receiver depth bias in world metres (`0.0..=1.0`, default `0.015`).
     #[inline]
     pub fn with_receiver_depth_bias_m(mut self, meters: f32) -> Self {
         self.config.receiver_depth_bias_m = meters;

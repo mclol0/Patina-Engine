@@ -54,7 +54,8 @@ pub struct Mesh3dFrameStats {
     pub shadow_passes: u32,
     /// Indexed instanced shadow-caster draw calls recorded across all active shadow cascades.
     pub shadow_caster_draws: u32,
-    /// Whether the 8 `shadow3d.wgsl` directional shadow depth pipelines have been lazily compiled.
+    /// Whether the `shadow3d.wgsl` directional shadow depth module has been lazily initialized
+    /// (with individual `(Ccw/Cw × double_sided × Opaque/Mask)` pipelines compiled on demand).
     /// Remains `false` on unshadowed 3D startup so apps with shadows off incur `0` shadow pipeline links.
     pub shadow_pipelines_compiled: bool,
     /// Resident VRAM bytes of the 2D `Depth24Plus` directional shadow atlas (`4 * width * height`),
@@ -143,14 +144,6 @@ impl ShadowPipelineKey3d {
     fn variant_index(self) -> usize {
         (usize::from(self.double_sided) << 1) | usize::from(self.mirrored_cw)
     }
-
-    fn from_variant_index(idx: usize, alpha_mask: bool) -> Self {
-        Self {
-            mirrored_cw: (idx & 1) != 0,
-            double_sided: (idx & 2) != 0,
-            alpha_mask,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,15 +193,16 @@ struct ShadowAtlasGpu3d {
     size: UVec2,
 }
 
-/// Lazily compiled directional shadow depth-prepass pipelines and per-cascade uniform bindings,
+/// Lazily initialized directional shadow depth-prepass shader/layouts, per-cascade uniform
+/// bindings, and on-demand per-variant `(Ccw/Cw × double_sided × Opaque/Mask)` render pipelines,
 /// allocated only on the first frame where directional shadows actually execute (`ADR-0010` `M4`).
 struct CompiledShadowPipelines3d {
     shader: wgpu::ShaderModule,
     opaque_layout: wgpu::PipelineLayout,
     mask_layout: wgpu::PipelineLayout,
     bias_key: (i32, u32),
-    opaque_pipelines: [wgpu::RenderPipeline; 4],
-    mask_pipelines: [wgpu::RenderPipeline; 4],
+    opaque_pipelines: [Option<wgpu::RenderPipeline>; 4],
+    mask_pipelines: [Option<wgpu::RenderPipeline>; 4],
     cascade_buffers: [wgpu::Buffer; MAX_DIRECTIONAL_SHADOW_CASCADES],
     cascade_bgs: [wgpu::BindGroup; MAX_DIRECTIONAL_SHADOW_CASCADES],
 }
@@ -277,56 +271,54 @@ impl CompiledShadowPipelines3d {
             immediate_size: 0,
         });
 
-        let bias_state = wgpu::DepthBiasState {
-            constant: constant_bias,
-            slope_scale: slope_bias,
-            clamp: 0.0,
-        };
-        let opaque_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
-            create_shadow3d_pipeline(device, &shader, &opaque_layout, key, bias_state)
-        });
-        let mask_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
-            create_shadow3d_pipeline(device, &shader, &mask_layout, key, bias_state)
-        });
-
         Self {
             shader,
             opaque_layout,
             mask_layout,
             bias_key: (constant_bias, slope_bias.to_bits()),
-            opaque_pipelines,
-            mask_pipelines,
+            opaque_pipelines: [None, None, None, None],
+            mask_pipelines: [None, None, None, None],
             cascade_buffers,
             cascade_bgs,
         }
     }
 
-    fn ensure_hardware_depth_bias(
-        &mut self,
-        device: &wgpu::Device,
-        constant_bias: i32,
-        slope_bias: f32,
-    ) {
+    fn ensure_hardware_depth_bias(&mut self, constant_bias: i32, slope_bias: f32) {
         let desired_key = (constant_bias, slope_bias.to_bits());
         if self.bias_key == desired_key {
             return;
         }
-        let bias_state = wgpu::DepthBiasState {
-            constant: constant_bias,
-            slope_scale: slope_bias,
-            clamp: 0.0,
-        };
-        self.opaque_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, false);
-            create_shadow3d_pipeline(device, &self.shader, &self.opaque_layout, key, bias_state)
-        });
-        self.mask_pipelines = std::array::from_fn(|idx| {
-            let key = ShadowPipelineKey3d::from_variant_index(idx, true);
-            create_shadow3d_pipeline(device, &self.shader, &self.mask_layout, key, bias_state)
-        });
+        self.opaque_pipelines = [None, None, None, None];
+        self.mask_pipelines = [None, None, None, None];
         self.bias_key = desired_key;
+    }
+
+    fn ensure_variant(&mut self, device: &wgpu::Device, key: ShadowPipelineKey3d) {
+        let idx = key.variant_index();
+        let slot = if key.alpha_mask {
+            &mut self.mask_pipelines[idx]
+        } else {
+            &mut self.opaque_pipelines[idx]
+        };
+        if slot.is_none() {
+            let bias_state = wgpu::DepthBiasState {
+                constant: self.bias_key.0,
+                slope_scale: f32::from_bits(self.bias_key.1),
+                clamp: 0.0,
+            };
+            let layout = if key.alpha_mask {
+                &self.mask_layout
+            } else {
+                &self.opaque_layout
+            };
+            *slot = Some(create_shadow3d_pipeline(
+                device,
+                &self.shader,
+                layout,
+                key,
+                bias_state,
+            ));
+        }
     }
 }
 
@@ -347,6 +339,7 @@ pub struct Mesh3dState {
     frame_bind_group: wgpu::BindGroup,
     pipelines: [wgpu::RenderPipeline; 8],
     shadow_pipelines: Option<CompiledShadowPipelines3d>,
+    warned_unplannable_shadows: bool,
     active_shadow_cascades: usize,
     shadow_viewports: [[u32; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
     scratch_shadow: Vec<PreparedShadowDraw3d>,
@@ -626,6 +619,7 @@ impl Mesh3dState {
             frame_bind_group,
             pipelines,
             shadow_pipelines: None,
+            warned_unplannable_shadows: false,
             active_shadow_cascades: 0,
             shadow_viewports: [[0; 4]; MAX_DIRECTIONAL_SHADOW_CASCADES],
             scratch_shadow: Vec::new(),
@@ -657,10 +651,30 @@ impl Mesh3dState {
         self.stats
     }
 
-    /// Resets per-frame stats when a frame renders pure 2D after an earlier 3D frame.
-    pub fn reset_inactive_frame(&mut self) {
+    /// Resets per-frame stats and immediately drops any resident `Depth24Plus` shadow atlas
+    /// (rebinding the `1×1` fallback depth view) when a frame renders pure 2D after an earlier 3D frame.
+    pub fn reset_inactive_frame(&mut self, device: &wgpu::Device) {
         self.active_shadow_cascades = 0;
+        self.warned_unplannable_shadows = false;
+        if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
+            self.shadow_atlas = None;
+            self.frame_bind_group = create_frame_bind_group(
+                device,
+                &self.frame_layout,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.fallback_shadow_view,
+                &self.shadow_comp_sampler,
+                &self.shadow_buffer,
+            );
+            self.bound_shadow_atlas_size = None;
+        }
         self.stats = Mesh3dFrameStats::default();
+    }
+
+    /// Returns `true` when a `Depth24Plus` directional shadow atlas texture is currently resident.
+    pub fn has_resident_shadow_atlas(&self) -> bool {
+        self.shadow_atlas.is_some()
     }
 
     /// Uploads frame/light/shadow uniforms, frustum-culls visible submeshes & directional shadow
@@ -768,32 +782,57 @@ impl Mesh3dState {
         // deterministic ascending `Entity::to_bits()`, since `rig.directionals` is sorted by
         // `stable_id`) ONLY when `DirectionalShadowSettings3d` is present and `enabled`.
         let max_tex_dim = gpu.device.limits().max_texture_dimension_2d;
-        let shadow_selection =
-            extracted
-                .shadow_settings
-                .filter(|s| s.enabled)
-                .and_then(|settings| {
-                    let mut best: Option<(usize, f32)> = None;
-                    for (k, d) in rig.directionals.iter().take(dir_count).enumerate() {
-                        if !d.shadows || d.intensity <= 0.0 || !d.intensity.is_finite() {
-                            continue;
-                        }
-                        if best.is_none_or(|(_, best_int)| d.intensity > best_int) {
-                            best = Some((k, d.intensity));
-                        }
+        let shadow_selection = match extracted.shadow_settings.filter(|s| s.enabled) {
+            Some(settings) => {
+                let mut best: Option<(usize, f32)> = None;
+                for (k, d) in rig.directionals.iter().take(dir_count).enumerate() {
+                    if !d.shadows || d.intensity <= 0.0 || !d.intensity.is_finite() {
+                        continue;
                     }
-                    best.and_then(|(k, _)| {
-                        compute_stabilized_directional_cascades_with_limit(
-                            cam,
-                            cam_tr,
-                            aspect,
-                            rig.directionals[k].direction_yup,
-                            &settings.config,
-                            max_tex_dim,
-                        )
-                        .map(|plan| (k, plan))
-                    })
-                });
+                    if best.is_none_or(|(_, best_int)| d.intensity > best_int) {
+                        best = Some((k, d.intensity));
+                    }
+                }
+                match best {
+                    Some((k, _)) => match compute_stabilized_directional_cascades_with_limit(
+                        cam,
+                        cam_tr,
+                        aspect,
+                        rig.directionals[k].direction_yup,
+                        &settings.config,
+                        max_tex_dim,
+                    ) {
+                        Some(plan) => {
+                            self.warned_unplannable_shadows = false;
+                            Some((k, plan))
+                        }
+                        None => {
+                            if !self.warned_unplannable_shadows {
+                                self.warned_unplannable_shadows = true;
+                                log::warn!(
+                                    concat!(
+                                        "engine_render::mesh3d: directional shadows enabled with an ",
+                                        "eligible DirectionalLight, but cascade planning returned None ",
+                                        "(degenerate camera/config or max_texture_dimension_2d={} too small); ",
+                                        "rendering unshadowed frame"
+                                    ),
+                                    max_tex_dim
+                                );
+                            }
+                            None
+                        }
+                    },
+                    None => {
+                        self.warned_unplannable_shadows = false;
+                        None
+                    }
+                }
+            }
+            None => {
+                self.warned_unplannable_shadows = false;
+                None
+            }
+        };
 
         // Pre-upload any uncached mesh / material assets once so both the main pass and per-cascade
         // shadow loops borrow `&[GpuSubMesh3d]` in-place with zero per-frame `Vec` cloning.
@@ -944,16 +983,13 @@ impl Mesh3dState {
                 self.bound_shadow_atlas_size = Some(plan.atlas_size);
             }
 
-            // Lazily compile `shadow3d.wgsl` pipelines on the first shadowed frame; only rebuild
-            // hardware pipelines when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
-            // (receiver & normal-offset biases live purely in `Shadow3dUniform`).
+            // Lazily initialize `shadow3d.wgsl` on the first shadowed frame; invalidate cached
+            // pipeline slots only when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
+            // (receiver & normal-offset biases live purely in `Shadow3dUniform`), compiling only
+            // the variants actually present in `self.shadow_batches` on demand.
             let sp = match self.shadow_pipelines {
                 Some(ref mut sp) => {
-                    sp.ensure_hardware_depth_bias(
-                        &gpu.device,
-                        plan.constant_depth_bias,
-                        plan.slope_depth_bias,
-                    );
+                    sp.ensure_hardware_depth_bias(plan.constant_depth_bias, plan.slope_depth_bias);
                     sp
                 }
                 None => {
@@ -1115,6 +1151,9 @@ impl Mesh3dState {
                         });
                     }
                 }
+                for sbatch in &self.shadow_batches[ci] {
+                    sp.ensure_variant(&gpu.device, sbatch.pipeline);
+                }
                 shadow_caster_draws += self.shadow_batches[ci].len() as u32;
             }
         } else {
@@ -1219,10 +1258,12 @@ impl Mesh3dState {
                         continue;
                     };
                     if bound_spipeline != Some(sbatch.pipeline) {
-                        let pipe = if sbatch.pipeline.alpha_mask {
-                            &sp.mask_pipelines[sbatch.pipeline.variant_index()]
+                        let Some(pipe) = (if sbatch.pipeline.alpha_mask {
+                            sp.mask_pipelines[sbatch.pipeline.variant_index()].as_ref()
                         } else {
-                            &sp.opaque_pipelines[sbatch.pipeline.variant_index()]
+                            sp.opaque_pipelines[sbatch.pipeline.variant_index()].as_ref()
+                        }) else {
+                            continue;
                         };
                         spass.set_pipeline(pipe);
                         spass.set_bind_group(0, &sp.cascade_bgs[ci], &[]);

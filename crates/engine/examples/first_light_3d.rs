@@ -97,6 +97,7 @@ struct ShowcaseState {
     camera_entity: Entity,
     glb_arm_entity: Option<Entity>,
     glb_arm_angle: f32,
+    smoke_clock_hour: Option<f32>,
     orbit: OrbitFlyCameraController,
     paused: bool,
     mode: ShadingShowcaseMode,
@@ -448,6 +449,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         camera_entity,
         glb_arm_entity,
         glb_arm_angle: 0.25,
+        smoke_clock_hour: parse_smoke_clock_hour(),
         orbit,
         paused: false,
         mode: ShadingShowcaseMode::SideBySide,
@@ -545,10 +547,39 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
 
     if toggle_pause {
         state.paused = !state.paused;
+        let mut frozen_secs = 0.0f64;
         if let Some(clock) = res.get_mut::<WorldClock>() {
+            if state.paused
+                && let Some(hour) = state.smoke_clock_hour
+            {
+                clock.set_time(WorldTime::from_hour(0, f64::from(hour)));
+            }
             clock.set_paused(state.paused);
+            frozen_secs = clock.seconds_of_day();
         }
-        log::info!("first_light_3d: clock paused = {}", state.paused);
+        if state.paused && state.smoke_clock_hour.is_some() {
+            state.glb_arm_angle = 0.25;
+            let snapped_rot = Quat::from_rotation_y(0.25);
+            if let Some(arm) = state.glb_arm_entity {
+                let mut snapped_tf = None;
+                if let Ok(mut tr) = world.get::<&mut Transform>(arm) {
+                    tr.rotation = snapped_rot;
+                    snapped_tf = Some(*tr);
+                }
+                if let (Some(tf), Ok(mut prev)) =
+                    (snapped_tf, world.get::<&mut PreviousTransform>(arm))
+                {
+                    prev.0 = tf;
+                }
+            }
+        }
+        let frozen_hour = frozen_secs / 3600.0;
+        log::info!(
+            "first_light_3d: clock paused = {}, frozen_hour = {:.4}, frozen_secs = {:.1}",
+            state.paused,
+            frozen_hour,
+            frozen_secs,
+        );
     }
 
     if scrub_back || scrub_fwd {
@@ -595,6 +626,66 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
     }
     res.insert(rig.sky);
     res.insert(state);
+}
+
+fn parse_valid_smoke_clock_hour(raw: &str) -> Option<f32> {
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|h| h.is_finite() && (0.0..24.0).contains(h))
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_doc_url {
+    use wasm_bindgen::prelude::wasm_bindgen;
+
+    #[wasm_bindgen]
+    extern "C" {
+        type BrowserDocument;
+
+        #[wasm_bindgen(js_name = document, thread_local_v2)]
+        static DOCUMENT: Option<BrowserDocument>;
+
+        #[wasm_bindgen(method, getter, js_name = URL, catch)]
+        fn url(this: &BrowserDocument) -> Result<String, wasm_bindgen::JsValue>;
+    }
+
+    pub(super) fn current_url() -> Option<String> {
+        DOCUMENT.with(|doc| doc.as_ref().and_then(|d| d.url().ok()))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_smoke_clock_hour() -> Option<f32> {
+    let url = wasm_doc_url::current_url()?;
+    let no_frag = url.split('#').next().unwrap_or(&url);
+    let (_, query) = no_frag.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((key, val)) = pair.split_once('=')
+            && key == "smoke_clock"
+        {
+            return parse_valid_smoke_clock_hour(val);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_smoke_clock_hour() -> Option<f32> {
+    let mut hour = std::env::var("FIRST_LIGHT_3D_SMOKE_CLOCK")
+        .ok()
+        .and_then(|s| parse_valid_smoke_clock_hour(&s));
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--smoke-clock"
+            && let Some(val) = args.next()
+        {
+            hour = parse_valid_smoke_clock_hour(&val);
+        } else if let Some(val) = arg.strip_prefix("--smoke-clock=") {
+            hour = parse_valid_smoke_clock_hour(val);
+        }
+    }
+    hour
 }
 
 #[cfg(not(target_arch = "wasm32"))]

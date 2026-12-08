@@ -653,7 +653,7 @@ impl Renderer {
                 assets,
             );
         } else if let Some(state) = self.mesh3d.as_mut() {
-            state.reset_inactive_frame();
+            state.reset_inactive_frame(&self.gpu.device);
         }
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
@@ -1024,6 +1024,16 @@ fn encode_world_2d_overlay_pass_split(
     let mut draws = sprites.draw_batches(&mut pass, 0..split);
     draws += between(&mut pass);
     draws + sprites.draw_batches(&mut pass, split..usize::MAX)
+}
+
+#[cfg(feature = "mesh3d")]
+impl Renderer {
+    #[doc(hidden)]
+    pub fn has_resident_shadow_atlas_3d(&self) -> bool {
+        self.mesh3d
+            .as_ref()
+            .is_some_and(crate::mesh3d::Mesh3dState::has_resident_shadow_atlas)
+    }
 }
 
 #[cfg(test)]
