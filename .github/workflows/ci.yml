@@ -63,7 +63,7 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
 
       - name: Run unit & integration tests
-        run: cargo test --locked --workspace --exclude xtask
+        run: cargo test --locked --workspace
 
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
         run: |
