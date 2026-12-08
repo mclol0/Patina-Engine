@@ -14,7 +14,8 @@ use engine_mesh::{
 };
 use glam::{Mat4, Vec3};
 
-use crate::lighting::cpu::shade::{band, wrap};
+use crate::lighting::cpu::UP;
+use crate::lighting::cpu::shade::{CpuDirectional, CpuReference, CpuSky, e_ref};
 use crate::lighting::{DirectionalLight, LightReference, LightingSettings, SkyLight};
 use crate::look::LookSettings;
 
@@ -337,14 +338,24 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
 
     if let Some(reference) = res.get::<LightReference>().copied() {
         let ref_dir_xyh = reference.sun_direction.try_normalize().unwrap_or(Vec3::Z);
-        let b_up = band(
-            wrap(ref_dir_xyh.z, scene.lights.ref_wrap),
+        let cpu_ref = CpuReference {
+            lights: vec![CpuDirectional {
+                l: ref_dir_xyh.to_array(),
+                d: [0.0, 0.0],
+                ci: (reference.sun_color * reference.sun_intensity).to_array(),
+            }],
+            sky: CpuSky {
+                sky: (reference.sky.sky * reference.sky.intensity).to_array(),
+                bounce: (reference.sky.ground_bounce * reference.sky.intensity).to_array(),
+            },
+        };
+        let e_up = Vec3::from_array(e_ref(
+            &cpu_ref,
+            UP,
+            scene.lights.ref_wrap,
             scene.lights.ref_sun_bands,
-        );
-        // At N_ref = +Y (`UP`, `N.h = 1.0`), `0.5 + 0.5 * 1.0 = 1.0`, so `Sky_ref(UP) = sky * intensity`.
-        let sky_up = reference.sky.sky * reference.sky.intensity;
-        let sun_up = reference.sun_color * (reference.sun_intensity * b_up);
-        scene.lights.stylized_e_ref_up = (sky_up + sun_up).max(Vec3::splat(1e-4));
+        ));
+        scene.lights.stylized_e_ref_up = e_up.max(Vec3::splat(1e-4));
         scene.lights.rig_exposure = lighting_settings.exposure.max(1e-4);
         scene.lights.has_reference = true;
     } else {

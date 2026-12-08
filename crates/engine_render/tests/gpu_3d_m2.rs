@@ -9,7 +9,7 @@
 //!    inner `(1, 1)` `W*D × H*D` viewport / `1 px` untouched margin ring, `FrontFace::Cw`
 //!    mirrored-winding mesh draw, and `World2d` default-`Camera2d` 2D overlay coexistence.
 //! 5. Side-by-side `ShadingModel3d::Pbr` vs `ShadingModel3d::StylizedBanded` (`ADR-0007` §2
-//!    `Band_s(wrap(N·L))` + `E_ref(+Y)` ratio) GPU lighting golden.
+//!    `Band_s(wrap(N·L))` + `E_ref(+Y)` ratio) GPU lighting property pins & cross-build hashes.
 //! 6. Dawn-to-dusk (`WorldClock`-driven showcase sun arc) 6-hour contact-sheet PNG proof.
 #![cfg(all(not(target_arch = "wasm32"), feature = "mesh3d"))]
 
@@ -17,7 +17,7 @@ use engine_assets::{AssetServer, ImageAsset};
 use engine_core::world_space::PixelsPerMeter;
 use engine_core::{
     Color, RenderLayer, Resources, ScalingMode, Transform, ViewportConfig, Visibility, World,
-    WorldClock, WorldTime,
+    WorldClock, WorldTime, YSort,
 };
 use engine_mesh::{
     Camera3d, Mesh3d, OrbitFlyCameraController, Projection3d, RenderResolution3d, SkyMode3d,
@@ -37,12 +37,123 @@ const LOGICAL_SMALL: UVec2 = UVec2::new(64, 36);
 const OUT_SMALL: UVec2 = UVec2::new(128, 72);
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+const EXPECTED_2D_SCENE_SHA256: &str =
+    "45f4d3b9ef7c85a11fdc58461f8f1d785f34fd65fdc0a7f7af8184400be504bb";
+const EXPECTED_2D_OUTPUT_SHA256: &str =
+    "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
+
+fn assert_expected_backend(actual: wgpu::Backend, adapter_name: &str, raw_expect: Option<&str>) {
+    let Some(expected_raw) = raw_expect else {
+        return;
+    };
+    let expected = expected_raw.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return;
+    }
+    match expected.as_str() {
+        "vulkan" => assert_eq!(
+            actual,
+            wgpu::Backend::Vulkan,
+            "PATINA_EXPECT_GPU_BACKEND=vulkan required Vulkan adapter, got {actual:?} ({adapter_name})"
+        ),
+        "gl" => assert_eq!(
+            actual,
+            wgpu::Backend::Gl,
+            "PATINA_EXPECT_GPU_BACKEND=gl required GL adapter, got {actual:?} ({adapter_name})"
+        ),
+        other => {
+            panic!("unknown PATINA_EXPECT_GPU_BACKEND={other:?}; expected \"vulkan\" or \"gl\"")
+        }
+    }
+}
+
 fn gpu() -> GpuContext {
     let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
         .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
     let info = gpu.adapter.get_info();
-    eprintln!("gpu_3d_m2 on {:?}: {}", info.backend, info.name);
+    println!(
+        "[gpu_backend] backend={:?} name={}",
+        info.backend, info.name
+    );
+    let expect_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    assert_expected_backend(info.backend, &info.name, expect_env.as_deref());
     gpu
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (word, bytes) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
 }
 
 fn small_viewport(clear: Color) -> ViewportConfig {
@@ -234,8 +345,110 @@ fn extract_mesh3d_is_absent_without_active_camera3d_and_orders_deterministically
     assert!(rw.get::<ExtractedScene3d>().is_none());
 }
 
+#[test]
+fn cpu_directional_light_yup_matches_world_space_to_bits_at_cardinal_azimuths() {
+    for azimuth_deg in [0.0f32, 90.0, 180.0, 270.0] {
+        for elevation_deg in [15.0f32, 35.0, 60.0] {
+            for scale in [1.0f32, 2.75] {
+                let base_light = DirectionalLight::from_angles(azimuth_deg, elevation_deg);
+                let dir = base_light.direction * scale;
+
+                let mut world = World::new();
+                world.spawn((Camera3d::default(), Transform::from_xyz(0.0, 2.0, 5.0)));
+                world.spawn((DirectionalLight {
+                    direction: dir,
+                    ..base_light
+                },));
+
+                let res = Resources::new();
+                let mut rw = Resources::new();
+                extract_mesh3d(&world, &res, &mut rw);
+                let scene = rw
+                    .get::<ExtractedScene3d>()
+                    .expect("active Camera3d extracts scene");
+                assert_eq!(scene.lights.directionals.len(), 1);
+
+                let got = scene.lights.directionals[0].direction_yup;
+                let expected = engine_core::world_space::xyh_to_yup(dir).normalize();
+                assert_eq!(
+                    got.to_array().map(f32::to_bits),
+                    expected.to_array().map(f32::to_bits),
+                    "direction_yup to_bits mismatch at azimuth={azimuth_deg} deg, elevation={elevation_deg} deg, scale={scale}: got={got:?}, expected={expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_stylized_e_ref_up_matches_adr0007_cpu_shade_e_ref_to_bits() {
+    use engine_render::lighting::cpu::UP;
+    use engine_render::lighting::cpu::shade::{CpuDirectional, CpuReference, CpuSky, e_ref};
+
+    for (azimuth_deg, elevation_deg, wrap_w, sun_bands, sun_intensity, sky_intensity) in [
+        (0.0f32, 42.0f32, 0.35f32, 3u32, 1.0f32, 1.0f32),
+        (90.0, 25.0, 0.5, 4, 0.85, 0.65),
+        (180.0, 58.0, 0.2, 2, 1.35, 0.9),
+        (270.0, 12.0, 0.65, 5, 0.6, 0.45),
+    ] {
+        let ref_sun = DirectionalLight::from_angles(azimuth_deg, elevation_deg);
+        let sun_color = Vec3::new(0.96, 0.91, 0.83);
+        let sky = SkyLight {
+            sky: Vec3::new(0.38, 0.46, 0.68),
+            ground_bounce: Vec3::new(0.19, 0.17, 0.14),
+            intensity: sky_intensity,
+        };
+        let light_ref = LightReference {
+            sun_direction: ref_sun.direction * 1.5,
+            sun_color,
+            sun_intensity,
+            sky,
+        };
+        let mut look = LookSettings::default();
+        look.lighting.wrap = wrap_w;
+        look.lighting.sun_bands = sun_bands;
+        look.lighting.exposure = 1.15;
+        look.lighting.max_gain = 3.5;
+
+        let mut world = World::new();
+        world.spawn((Camera3d::default(), Transform::from_xyz(0.0, 2.0, 5.0)));
+        let mut res = Resources::new();
+        res.insert(light_ref);
+        res.insert(look);
+
+        let mut rw = Resources::new();
+        extract_mesh3d(&world, &res, &mut rw);
+        let extracted = rw
+            .get::<ExtractedScene3d>()
+            .expect("active Camera3d extracts scene");
+
+        let unit_dir = light_ref.sun_direction.normalize();
+        let cpu_ref = CpuReference {
+            lights: vec![CpuDirectional {
+                l: unit_dir.to_array(),
+                d: [0.0, 0.0],
+                ci: (sun_color * sun_intensity).to_array(),
+            }],
+            sky: CpuSky {
+                sky: (sky.sky * sky.intensity).to_array(),
+                bounce: (sky.ground_bounce * sky.intensity).to_array(),
+            },
+        };
+        let cpu_shade_e_ref = e_ref(&cpu_ref, UP, wrap_w, sun_bands);
+        assert_eq!(
+            extracted
+                .lights
+                .stylized_e_ref_up
+                .to_array()
+                .map(f32::to_bits),
+            cpu_shade_e_ref.map(f32::to_bits),
+            "stylized_e_ref_up to_bits mismatch at az={azimuth_deg}, el={elevation_deg}, wrap={wrap_w}, bands={sun_bands}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
-// 2. Vulkan & GL 2D Byte-Identity Off-Pin
+// 2. Vulkan & GL 2D Byte-Identity Off-Pin & Cross-Build SHA-256 Match
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -352,6 +565,135 @@ fn mesh3d_off_pin_2d_frame_is_byte_identical() {
     assert_eq!(after_stats.shift, base_stats.shift);
     assert_eq!(after_scene, base_scene, "post-3D 2D recovery SceneTarget");
     assert_eq!(after_out, base_out, "post-3D 2D recovery Output");
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
+    let vp = ViewportConfig {
+        internal_size: LOGICAL_SMALL,
+        scaling_mode: ScalingMode::Letterbox,
+        scene_density: 1,
+        clear_color: Color::from_rgba8(17, 34, 51, 255),
+        ..ViewportConfig::default()
+    };
+    let mut renderer = Renderer::new(gpu(), None, &vp);
+
+    let mut assets = AssetServer::new("");
+    let mut ground_rgba = Vec::with_capacity(48 * 24 * 4);
+    for gy in 0..24u32 {
+        for gx in 0..48u32 {
+            ground_rgba.extend_from_slice(&[
+                (17 * (2 + ((gx * 3 + gy * 5) % 6))) as u8,
+                (17 * (5 + ((gx + gy * 2) % 6))) as u8,
+                (17 * (3 + ((gx ^ gy) % 5))) as u8,
+                255,
+            ]);
+        }
+    }
+    let ground_img = assets.insert(ImageAsset {
+        width: 48,
+        height: 24,
+        rgba8: ground_rgba,
+    });
+    let coral_img = assets.insert(ImageAsset::solid(8, 12, [221, 85, 51, 255]));
+    let gold_img = assets.insert(ImageAsset::solid(8, 12, [238, 187, 34, 255]));
+    let azure_img = assets.insert(ImageAsset::solid(8, 12, [51, 153, 238, 255]));
+    let cube_mesh = assets.insert(box_mesh(Vec3::ONE));
+    let cube_mat = assets.insert(StandardMaterial3d::pbr(Color::rgb(0.75, 0.35, 0.2), 0.45));
+
+    let mut world_2d = World::new();
+    world_2d.spawn((
+        Sprite::new(ground_img).with_pivot(Vec2::ZERO),
+        Transform::from_xy(8.0, 6.0),
+        RenderLayer::GROUND,
+    ));
+    for (img, x, y) in [
+        (gold_img, 25.0, 26.0),
+        (coral_img, 22.0, 22.0),
+        (azure_img, 44.0, 24.0),
+    ] {
+        world_2d.spawn((
+            Sprite::new(img).with_pivot(Vec2::new(4.0, 12.0)),
+            Transform::from_xy(x, y),
+            RenderLayer::ACTORS,
+            YSort::default(),
+        ));
+    }
+
+    let mut res = Resources::new();
+    res.insert(vp);
+    res.insert(Camera2d::new(Vec2::new(32.0, 18.0)));
+    res.insert(assets);
+
+    let out_tex = renderer
+        .gpu()
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_3d_m2_cross_build_2d_out"),
+            size: wgpu::Extent3d {
+                width: OUT_SMALL.x,
+                height: OUT_SMALL.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let target = RenderTarget::External(ExternalTarget {
+        view: out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: OUT_SMALL,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+    });
+
+    let render_and_check_2d = |renderer: &mut Renderer, phase_label: &str| {
+        let mut rw = Resources::new();
+        extract_look(&world_2d, &res, &mut rw);
+        extract_lighting(&world_2d, &res, &mut rw);
+        extract_sprites(&world_2d, &res, &mut rw);
+        extract_view_zoom(&world_2d, &res, &mut rw);
+        extract_mesh3d(&world_2d, &res, &mut rw);
+        assert!(rw.get::<ExtractedScene3d>().is_none());
+
+        let stats = renderer.render_frame(&rw, &res, &target);
+        assert!(stats.rendered);
+        assert_eq!(renderer.mesh3d_stats(), Mesh3dFrameStats::default());
+        let scene_sha = sha256_hex(
+            &read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap(),
+        );
+        let out_sha = sha256_hex(&read_texture_rgba8(renderer.gpu(), &out_tex).unwrap());
+        assert_eq!(
+            scene_sha, EXPECTED_2D_SCENE_SHA256,
+            "{phase_label}: SceneTarget SHA-256"
+        );
+        assert_eq!(
+            out_sha, EXPECTED_2D_OUTPUT_SHA256,
+            "{phase_label}: Output SHA-256"
+        );
+    };
+
+    render_and_check_2d(&mut renderer, "before_3d");
+
+    // Render an active 3D Route A2 frame on the exact same `Renderer`, then verify the next 2D
+    // frame reproduces the exact checked-in cross-build SHA-256 digests.
+    let mut world_3d = World::new();
+    world_3d.spawn((
+        Camera3d {
+            sky_mode: SkyMode3d::SolidColor(Color::from_rgba8(30, 45, 70, 255)),
+            ..Camera3d::default()
+        },
+        Transform::from_xyz(0.0, 0.0, 3.0),
+    ));
+    world_3d.spawn((DirectionalLight::from_angles(130.0, 45.0),));
+    world_3d.spawn((Mesh3d::single(cube_mesh, cube_mat), Transform::IDENTITY));
+    let (_, active_3d, _, _, active_has3d) =
+        render_external(&mut renderer, &world_3d, &res, OUT_SMALL, true);
+    assert!(active_has3d && active_3d.active && active_3d.drawn_submeshes == 1);
+
+    render_and_check_2d(&mut renderer, "after_3d");
 }
 
 // ---------------------------------------------------------------------------
