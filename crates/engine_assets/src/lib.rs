@@ -188,7 +188,8 @@ impl ImageAsset {
         }
     }
 
-    /// Decodes a PNG byte slice into straight-alpha `RGBA8` (ignoring `iCCP`/text bombs).
+    /// Decodes a PNG byte slice into straight-alpha `RGBA8` (ignoring `iCCP`/text metadata).
+    /// Ancillary chunks `> 64 KiB` (`eXIf`, `iCCP`, text, etc.) fail decode by design (`ADR-0010`).
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, AssetDecodeError> {
         let mut decoder = new_bounded_png_decoder(bytes, 4)?;
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -202,27 +203,26 @@ impl ImageAsset {
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| AssetDecodeError::Png(e.to_string()))?;
-        let slice = &buf[..info.buffer_size()];
-
+        buf.truncate(info.buffer_size());
         let rgba8 = match info.color_type {
-            png::ColorType::Rgba => slice.to_vec(),
+            png::ColorType::Rgba => buf,
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in slice.as_chunks::<3>().0 {
+                for px in buf.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
             }
             png::ColorType::Grayscale => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for &g in slice {
+                for &g in &buf {
                     out.extend_from_slice(&[g, g, g, 255]);
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for px in slice.as_chunks::<2>().0 {
+                for px in buf.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
@@ -259,6 +259,7 @@ impl Asset for IndexedImageAsset {}
 
 impl IndexedImageAsset {
     /// Decodes an indexed (`ColorType::Indexed`, 1/2/4/8-bit) or grayscale PNG into `1 byte/px` `R8` indices.
+    /// Ancillary chunks `> 64 KiB` (`eXIf`, `iCCP`, text, etc.) fail decode by design (`ADR-0010`).
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, AssetDecodeError> {
         let mut decoder = new_bounded_png_decoder(bytes, 1)?;
         // Keep `Transformations::IDENTITY` so `png` does NOT expand indexed palettes into RGB!
@@ -293,8 +294,7 @@ impl IndexedImageAsset {
         let out_info = reader
             .next_frame(&mut buf)
             .map_err(|e| AssetDecodeError::Png(e.to_string()))?;
-        let raw = &buf[..out_info.buffer_size()];
-
+        buf.truncate(out_info.buffer_size());
         if !matches!(
             out_info.color_type,
             png::ColorType::Indexed | png::ColorType::Grayscale
@@ -308,10 +308,10 @@ impl IndexedImageAsset {
         let w = out_info.width as usize;
         let h = out_info.height as usize;
         let indices_r8 = match out_info.bit_depth {
-            png::BitDepth::Eight => raw.to_vec(),
-            png::BitDepth::Four => unpack_subbyte_rows(raw, w, h, 4),
-            png::BitDepth::Two => unpack_subbyte_rows(raw, w, h, 2),
-            png::BitDepth::One => unpack_subbyte_rows(raw, w, h, 1),
+            png::BitDepth::Eight => buf,
+            png::BitDepth::Four => unpack_subbyte_rows(&buf, w, h, 4),
+            png::BitDepth::Two => unpack_subbyte_rows(&buf, w, h, 2),
+            png::BitDepth::One => unpack_subbyte_rows(&buf, w, h, 1),
             other => {
                 return Err(AssetDecodeError::Png(format!(
                     "Unsupported bit depth {other:?} for IndexedImageAsset"
@@ -1018,33 +1018,232 @@ impl Plugin for AssetPlugin {
     }
 }
 
-/// Inspects the 8-byte PNG signature and 13-byte `IHDR` header to bound `png::Decoder` auxiliary
-/// memory to `width * height * bytes_per_pixel + 64 KiB` and ignore `iCCP` and text metadata bombs.
-fn new_bounded_png_decoder(
-    bytes: &[u8],
-    bytes_per_pixel: u64,
-) -> Result<png::Decoder<std::io::Cursor<&[u8]>>, AssetDecodeError> {
+/// Maximum byte length of any single ancillary PNG chunk (`eXIf`, `iCCP`, text, etc.: `64 KiB`).
+///
+/// Enforced pre-decode by [`validate_png_chunk_framing`] so `png::Decoder` never streams or
+/// CRC-checks multi-megabyte skipped metadata payloads (`ADR-0010` §3.2).
+pub const MAX_PNG_ANCILLARY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of ancillary PNG chunks permitted in a single PNG container (`64`).
+pub const MAX_PNG_ANCILLARY_CHUNKS: usize = 64;
+
+/// Maximum total PNG chunks (`IHDR` + `PLTE` + `IDAT`s + ancillary + `IEND`: `8,256`), sized to
+/// admit a maximum-budget `4096×4096` uncompressible `RGBA8` PNG chunked at `libpng`'s `8 KiB`
+/// default (`8,192` `IDAT` chunks) while rejecting chunk-spam containers in microseconds.
+pub const MAX_PNG_TOTAL_CHUNKS: usize = 8_256;
+
+/// Pre-validated PNG container framing metadata returned by [`validate_png_chunk_framing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngFramingInfo {
+    /// Non-zero `IHDR` image width in pixels.
+    pub width: u32,
+    /// Non-zero `IHDR` image height in pixels.
+    pub height: u32,
+    /// Total chunk count including `IHDR` and `IEND`.
+    pub total_chunks: usize,
+    /// Ancillary chunk count (`(chunk_type[0] & 0x20) != 0`).
+    pub ancillary_chunks: usize,
+    /// `IDAT` chunk count (`>= 1`).
+    pub idat_chunks: usize,
+    /// Sum of `IDAT` payload bytes (`>= 1`).
+    pub total_idat_bytes: usize,
+}
+
+/// Walks the 8-byte PNG signature and `(u32 len, [u8; 4] type, len data, u32 crc)` chunk framing
+/// in `O(chunks)` **before** `png::Decoder` runs (`ADR-0010` §3.2):
+///
+/// - Verifies chunk 0 is a 13-byte non-zero-dimension `IHDR` and the final chunk is a 0-byte `IEND`
+///   at exact EOF (zero truncation and zero trailing bytes).
+/// - Rejects unknown critical chunks (`(type[0] & 0x20) == 0` outside `IHDR`/`PLTE`/`IDAT`/`IEND`),
+///   ancillary chunks exceeding [`MAX_PNG_ANCILLARY_CHUNK_BYTES`] (`64 KiB`), ancillary counts
+///   exceeding [`MAX_PNG_ANCILLARY_CHUNKS`] (`64`), total chunks exceeding [`MAX_PNG_TOTAL_CHUNKS`]
+///   (`8,256`), empty/non-contiguous `IDAT` chunks, and degenerate micro-chunk `IDAT` spam.
+pub fn validate_png_chunk_framing(bytes: &[u8]) -> Result<PngFramingInfo, AssetDecodeError> {
     const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
         return Err(AssetDecodeError::Png(
             "invalid or truncated PNG signature".into(),
         ));
     }
-    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if &bytes[12..16] != b"IHDR" || ihdr_len != 13 {
+
+    let mut pos: usize = 8;
+    let mut total_chunks: usize = 0;
+    let mut ancillary_chunks: usize = 0;
+    let mut idat_chunks: usize = 0;
+    let mut total_idat_bytes: usize = 0;
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut saw_plte = false;
+    let mut saw_idat = false;
+    let mut after_idat = false;
+    let mut saw_iend = false;
+
+    while pos < bytes.len() {
+        total_chunks = total_chunks.saturating_add(1);
+        if total_chunks > MAX_PNG_TOTAL_CHUNKS {
+            return Err(AssetDecodeError::Png(format!(
+                "PNG chunk count {total_chunks} exceeds maximum {MAX_PNG_TOTAL_CHUNKS}"
+            )));
+        }
+        let header_end = pos
+            .checked_add(8)
+            .ok_or_else(|| AssetDecodeError::Png("PNG chunk header offset overflow".into()))?;
+        if header_end > bytes.len() {
+            return Err(AssetDecodeError::Png("truncated PNG chunk header".into()));
+        }
+        let len_u32 =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let len = usize::try_from(len_u32)
+            .map_err(|_| AssetDecodeError::Png("PNG chunk length overflows usize".into()))?;
+        let chunk_type: [u8; 4] = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return Err(AssetDecodeError::Png(
+                "invalid non-ASCII PNG chunk type".into(),
+            ));
+        }
+        let data_end = header_end
+            .checked_add(len)
+            .ok_or_else(|| AssetDecodeError::Png("PNG chunk payload length overflow".into()))?;
+        let chunk_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| AssetDecodeError::Png("PNG chunk CRC offset overflow".into()))?;
+        if chunk_end > bytes.len() {
+            return Err(AssetDecodeError::Png(
+                "truncated PNG chunk payload or CRC".into(),
+            ));
+        }
+
+        if total_chunks == 1 {
+            if &chunk_type != b"IHDR" || len != 13 {
+                return Err(AssetDecodeError::Png(
+                    "missing or invalid 13-byte PNG IHDR chunk".into(),
+                ));
+            }
+            width = u32::from_be_bytes([
+                bytes[header_end],
+                bytes[header_end + 1],
+                bytes[header_end + 2],
+                bytes[header_end + 3],
+            ]);
+            height = u32::from_be_bytes([
+                bytes[header_end + 4],
+                bytes[header_end + 5],
+                bytes[header_end + 6],
+                bytes[header_end + 7],
+            ]);
+            if width == 0 || height == 0 {
+                return Err(AssetDecodeError::Png(format!(
+                    "zero-dimension PNG ({width}x{height})"
+                )));
+            }
+        } else {
+            match &chunk_type {
+                b"IHDR" => {
+                    return Err(AssetDecodeError::Png("duplicate PNG IHDR chunk".into()));
+                }
+                b"PLTE" => {
+                    if saw_plte || saw_idat || len == 0 || len > 768 || !len.is_multiple_of(3) {
+                        return Err(AssetDecodeError::Png(
+                            "invalid or misplaced PNG PLTE chunk".into(),
+                        ));
+                    }
+                    saw_plte = true;
+                }
+                b"IDAT" => {
+                    if len == 0 {
+                        return Err(AssetDecodeError::Png("empty PNG IDAT chunk".into()));
+                    }
+                    if after_idat {
+                        return Err(AssetDecodeError::Png(
+                            "non-contiguous PNG IDAT chunk".into(),
+                        ));
+                    }
+                    saw_idat = true;
+                    idat_chunks = idat_chunks.saturating_add(1);
+                    total_idat_bytes = total_idat_bytes
+                        .checked_add(len)
+                        .ok_or_else(|| AssetDecodeError::Png("PNG IDAT size overflow".into()))?;
+                }
+                b"IEND" => {
+                    if len != 0 {
+                        return Err(AssetDecodeError::Png("non-empty PNG IEND chunk".into()));
+                    }
+                    if !saw_idat {
+                        return Err(AssetDecodeError::Png(
+                            "PNG IEND encountered before any IDAT chunk".into(),
+                        ));
+                    }
+                    if chunk_end != bytes.len() {
+                        return Err(AssetDecodeError::Png(
+                            "trailing bytes after PNG IEND chunk".into(),
+                        ));
+                    }
+                    saw_iend = true;
+                    pos = chunk_end;
+                    break;
+                }
+                _ => {
+                    if saw_idat {
+                        after_idat = true;
+                    }
+                    if (chunk_type[0] & 0x20) == 0 {
+                        return Err(AssetDecodeError::Png(
+                            "unknown critical PNG chunk rejected".into(),
+                        ));
+                    }
+                    ancillary_chunks = ancillary_chunks.saturating_add(1);
+                    if ancillary_chunks > MAX_PNG_ANCILLARY_CHUNKS {
+                        return Err(AssetDecodeError::Png(format!(
+                            "PNG ancillary chunk count {ancillary_chunks} exceeds maximum {MAX_PNG_ANCILLARY_CHUNKS}"
+                        )));
+                    }
+                    if len > MAX_PNG_ANCILLARY_CHUNK_BYTES {
+                        return Err(AssetDecodeError::Png(format!(
+                            "PNG ancillary chunk length {len} exceeds maximum {MAX_PNG_ANCILLARY_CHUNK_BYTES}"
+                        )));
+                    }
+                }
+            }
+        }
+        pos = chunk_end;
+    }
+
+    if !saw_iend || pos != bytes.len() {
         return Err(AssetDecodeError::Png(
-            "missing or invalid 13-byte PNG IHDR chunk".into(),
+            "missing PNG IEND terminator chunk".into(),
         ));
     }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0 || height == 0 {
+    let max_reasonable_idat_chunks = (total_idat_bytes / 1024).saturating_add(16);
+    if idat_chunks > max_reasonable_idat_chunks {
         return Err(AssetDecodeError::Png(format!(
-            "zero-dimension PNG ({width}x{height})"
+            "degenerate PNG IDAT fragmentation ({idat_chunks} chunks for {total_idat_bytes} bytes exceeds maximum {max_reasonable_idat_chunks})"
         )));
     }
-    let expected_bytes = u64::from(width)
-        .checked_mul(u64::from(height))
+
+    Ok(PngFramingInfo {
+        width,
+        height,
+        total_chunks,
+        ancillary_chunks,
+        idat_chunks,
+        total_idat_bytes,
+    })
+}
+
+/// Pre-validates PNG chunk framing via [`validate_png_chunk_framing`] and bounds `png::Decoder`
+/// auxiliary memory to `width * height * bytes_per_pixel + 64 KiB` while ignoring `iCCP`/text.
+fn new_bounded_png_decoder(
+    bytes: &[u8],
+    bytes_per_pixel: u64,
+) -> Result<png::Decoder<std::io::Cursor<&[u8]>>, AssetDecodeError> {
+    let framing = validate_png_chunk_framing(bytes)?;
+    let expected_bytes = u64::from(framing.width)
+        .checked_mul(u64::from(framing.height))
         .and_then(|px| px.checked_mul(bytes_per_pixel))
         .and_then(|b| usize::try_from(b).ok())
         .ok_or_else(|| AssetDecodeError::Png("PNG output buffer size overflow".into()))?;
@@ -1060,6 +1259,33 @@ fn new_bounded_png_decoder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny_rgba_png() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 255, 100, 110, 120, 64,
+            ])
+            .unwrap();
+        drop(writer);
+        png_bytes
+    }
+
+    fn splice_chunk_after_ihdr(base_png: &[u8], chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len_u32 = u32::try_from(payload.len()).unwrap();
+        let mut out = Vec::with_capacity(base_png.len() + 12 + payload.len());
+        out.extend_from_slice(&base_png[..33]);
+        out.extend_from_slice(&len_u32.to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&base_png[33..]);
+        out
+    }
 
     #[test]
     fn procedural_image_insert_emits_loaded_event() {
@@ -1095,5 +1321,57 @@ mod tests {
         assert_eq!(indexed.embedded_palette.len(), 4);
         assert_eq!(indexed.embedded_palette[0], [0, 0, 0, 0]);
         assert_eq!(indexed.embedded_palette[3], [20, 40, 60, 128]);
+    }
+
+    #[test]
+    fn png_framing_rejects_oversized_ancillary_unknown_chunks_spam_and_trailing_bytes() {
+        let base = tiny_rgba_png();
+        let ok_img = ImageAsset::from_png_bytes(&base).expect("valid RGBA8 PNG decodes");
+        assert_eq!((ok_img.width, ok_img.height), (2, 2));
+        assert_eq!(&ok_img.rgba8[0..4], &[10, 20, 30, 255]);
+
+        // 1. Oversized ancillary (`iCCP`, `eXIf`, unknown `foOb`) > 64 KiB rejected pre-decode:
+        let big_payload = vec![0u8; MAX_PNG_ANCILLARY_CHUNK_BYTES + 1];
+        for tag in [b"iCCP", b"eXIf", b"foOb"] {
+            let bad = splice_chunk_after_ihdr(&base, tag, &big_payload);
+            assert!(ImageAsset::from_png_bytes(&bad).is_err());
+            assert!(IndexedImageAsset::from_png_bytes(&bad).is_err());
+        }
+
+        // 2. Unknown critical chunk (`FOOB`, uppercase first byte) rejected even when 4 bytes:
+        let bad_crit = splice_chunk_after_ihdr(&base, b"FOOB", &[1, 2, 3, 4]);
+        assert!(ImageAsset::from_png_bytes(&bad_crit).is_err());
+
+        // 3. Ancillary chunk spam (> 64 ancillary chunks) rejected pre-decode:
+        let mut spam = Vec::with_capacity(base.len() + 80 * 16);
+        spam.extend_from_slice(&base[..33]);
+        for _ in 0..(MAX_PNG_ANCILLARY_CHUNKS + 1) {
+            spam.extend_from_slice(&4u32.to_be_bytes());
+            spam.extend_from_slice(b"foOb");
+            spam.extend_from_slice(&[0, 0, 0, 0]);
+            spam.extend_from_slice(&0u32.to_be_bytes());
+        }
+        spam.extend_from_slice(&base[33..]);
+        assert!(ImageAsset::from_png_bytes(&spam).is_err());
+
+        // 4. Micro-IDAT chunk spam (64 x 1-byte IDAT chunks) rejected pre-decode:
+        let mut idat_spam = Vec::new();
+        idat_spam.extend_from_slice(&base[..33]);
+        for _ in 0..64 {
+            idat_spam.extend_from_slice(&1u32.to_be_bytes());
+            idat_spam.extend_from_slice(b"IDAT");
+            idat_spam.push(0x78);
+            idat_spam.extend_from_slice(&0u32.to_be_bytes());
+        }
+        idat_spam.extend_from_slice(&0u32.to_be_bytes());
+        idat_spam.extend_from_slice(b"IEND");
+        idat_spam.extend_from_slice(&0u32.to_be_bytes());
+        assert!(validate_png_chunk_framing(&idat_spam).is_err());
+
+        // 5. Missing IEND (truncated) and trailing garbage after IEND rejected:
+        assert!(ImageAsset::from_png_bytes(&base[..base.len() - 4]).is_err());
+        let mut trailing = base.clone();
+        trailing.push(0);
+        assert!(ImageAsset::from_png_bytes(&trailing).is_err());
     }
 }

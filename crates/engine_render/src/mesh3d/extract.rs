@@ -129,8 +129,9 @@ pub struct ExtractedScene3d {
     pub lights: ExtractedLightRig3d,
     /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
     pub meshes: Vec<ExtractedMeshItem3d>,
-    /// Per-frame memoization table reused across frames to avoid per-frame `HashMap` reallocations.
-    pub(crate) interp_cache: HashMap<u64, Mat4>,
+    /// Per-frame memoization table `(world_matrix, root_depth)` reused across frames to avoid
+    /// per-frame `HashMap` reallocations while keeping `MAX_HIERARCHY_DEPTH_3D` order-independent.
+    pub(crate) interp_cache: HashMap<u64, (Mat4, usize)>,
     /// Scratch ancestor walk buffer reused across frames.
     pub(crate) scratch_chain: Vec<Entity>,
 }
@@ -317,24 +318,40 @@ fn resolve_interpolated_world_matrix_3d(
     entity: Entity,
     world: &World,
     alpha: f32,
-    cache: &mut HashMap<u64, Mat4>,
+    cache: &mut HashMap<u64, (Mat4, usize)>,
     scratch_chain: &mut Vec<Entity>,
 ) -> Option<Mat4> {
     let leaf_bits = entity.to_bits().get();
-    if let Some(&cached) = cache.get(&leaf_bits) {
-        return Some(cached);
+    if let Some(&(cached_mat, _depth)) = cache.get(&leaf_bits) {
+        return Some(cached_mat);
     }
 
     scratch_chain.clear();
     let mut cur = entity;
     let mut anchor_world = Mat4::IDENTITY;
-    let mut hit_cached_ancestor = false;
+    let mut anchor_depth: usize = 0;
 
     loop {
         let cur_bits = cur.to_bits().get();
-        if let Some(&cached) = cache.get(&cur_bits) {
-            anchor_world = cached;
-            hit_cached_ancestor = true;
+        if let Some(&(cached_mat, cached_depth)) = cache.get(&cur_bits) {
+            let total_depth = cached_depth.saturating_add(scratch_chain.len());
+            if total_depth > MAX_HIERARCHY_DEPTH_3D {
+                if !WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        concat!(
+                            "engine_render::mesh3d: Parent hierarchy depth exceeds MAX_HIERARCHY_DEPTH_3D ({}) ",
+                            "via cached ancestor (depth={}) at entity bits {}; skipping overflowed 3D entity ",
+                            "without caching partial matrices"
+                        ),
+                        MAX_HIERARCHY_DEPTH_3D,
+                        total_depth,
+                        leaf_bits
+                    );
+                }
+                return None;
+            }
+            anchor_world = cached_mat;
+            anchor_depth = cached_depth;
             break;
         }
         if scratch_chain.contains(&cur) {
@@ -370,10 +387,12 @@ fn resolve_interpolated_world_matrix_3d(
     }
 
     for (i, &node) in scratch_chain.iter().rev().enumerate() {
-        let is_root = i == 0 && !hit_cached_ancestor;
+        let is_root = i == 0 && anchor_depth == 0;
         let local_mat = local_interpolated_matrix_3d(node, world, alpha, is_root);
         anchor_world *= local_mat;
-        cache.insert(node.to_bits().get(), anchor_world);
+        anchor_depth += 1;
+        debug_assert!(anchor_depth <= MAX_HIERARCHY_DEPTH_3D);
+        cache.insert(node.to_bits().get(), (anchor_world, anchor_depth));
     }
 
     Some(anchor_world)
@@ -410,7 +429,7 @@ fn interpolate_camera_transform_3d(
     entity: Entity,
     world: &World,
     alpha: f32,
-    cache: &mut HashMap<u64, Mat4>,
+    cache: &mut HashMap<u64, (Mat4, usize)>,
     scratch_chain: &mut Vec<Entity>,
 ) -> Transform {
     if world.get::<&Parent>(entity).is_err() {
@@ -616,4 +635,102 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     scene.meshes.sort_unstable_by_key(|m| m.entity_bits);
 
     render_world.insert(scene);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_assets::AssetServer;
+    use engine_mesh::box_mesh;
+
+    #[test]
+    fn hierarchy_depth_cap_is_order_independent_for_ancestor_first_and_leaf_first() {
+        let mut assets = AssetServer::default();
+        let mesh_h = assets.insert(box_mesh(Vec3::ONE));
+        let mat_h = assets.insert(StandardMaterial3d::default());
+
+        let run_with_order = |ancestor_first: bool| -> (bool, bool, Vec<u64>) {
+            let mut world = World::new();
+            let res = Resources::new();
+            let mut rw = Resources::new();
+
+            let _cam = world.spawn((
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 2.0, 6.0),
+                Visibility::VISIBLE,
+            ));
+
+            // Spawn 273 entities (`depth 1` root .. `depth 272` valid .. `depth 273` overflow!).
+            // Spawn order controls `Entity::to_bits()` iteration order so we exercise BOTH:
+            // - `ancestor_first = true`: `d=1`..`d=273` spawned root->leaf (`d=272` cached BEFORE `d=273`!),
+            // - `ancestor_first = false`: `d=273`..`d=1` spawned leaf->root (`d=273` evaluated BEFORE `d=272`!).
+            let total = MAX_HIERARCHY_DEPTH_3D + 1; // 273
+            let mut chain = Vec::with_capacity(total);
+            for _ in 0..total {
+                chain.push(world.spawn((
+                    Transform::from_xyz(1.0, 0.0, 0.0),
+                    PreviousTransform(Transform::from_xyz(1.0, 0.0, 0.0)),
+                    Visibility::VISIBLE,
+                    InheritedVisibility(true),
+                )));
+            }
+            if !ancestor_first {
+                chain.reverse(); // Now `chain[272]` (leaf at depth 273) has the LOWEST entity bits!
+            }
+            for depth_idx in 1..total {
+                let parent_e = chain[depth_idx - 1];
+                let child_e = chain[depth_idx];
+                world.insert_one(child_e, Parent(parent_e)).unwrap();
+            }
+
+            let e_mid = chain[100]; // depth 101
+            let e_272 = chain[MAX_HIERARCHY_DEPTH_3D - 1]; // depth 272 (must succeed)
+            let e_273 = chain[MAX_HIERARCHY_DEPTH_3D]; // depth 273 (must be rejected)
+            for &e in &[e_mid, e_272, e_273] {
+                world
+                    .insert_one(
+                        e,
+                        Mesh3d {
+                            mesh: mesh_h.clone(),
+                            materials: vec![mat_h.clone()],
+                            tint: engine_core::Color::WHITE,
+                            cast_shadows: true,
+                            receive_shadows: true,
+                        },
+                    )
+                    .unwrap();
+            }
+
+            extract_mesh3d(&world, &res, &mut rw);
+            let extracted = rw.get::<ExtractedScene3d>().expect("ExtractedScene3d");
+            let bits: Vec<u64> = extracted.meshes.iter().map(|m| m.entity_bits).collect();
+            let has_272 = bits.contains(&e_272.to_bits().get());
+            let has_273 = bits.contains(&e_273.to_bits().get());
+            if let Some(item_272) = extracted
+                .meshes
+                .iter()
+                .find(|m| m.entity_bits == e_272.to_bits().get())
+            {
+                let x = item_272.world_matrix.w_axis.x;
+                assert!(
+                    (x - 272.0).abs() < 1e-3,
+                    "depth-272 entity world X should accumulate 272.0m, got {x}"
+                );
+            }
+            (has_272, has_273, bits)
+        };
+
+        let (anc_has_272, anc_has_273, anc_bits) = run_with_order(true);
+        let (leaf_has_272, leaf_has_273, leaf_bits) = run_with_order(false);
+
+        assert!(anc_has_272, "ancestor-first must accept depth 272");
+        assert!(
+            !anc_has_273,
+            "ancestor-first must reject depth 273 even when depth 272 is cached"
+        );
+        assert!(leaf_has_272, "leaf-first must accept depth 272");
+        assert!(!leaf_has_273, "leaf-first must reject depth 273");
+        assert_eq!(anc_bits.len(), 2);
+        assert_eq!(leaf_bits.len(), 2);
+    }
 }

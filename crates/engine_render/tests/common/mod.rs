@@ -941,6 +941,11 @@ pub fn sample_adapter_info(
 /// (including GitHub Actions `ubuntu-24.04` software Mesa and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`
 /// probes), using single-space separators (`concat!`) and reporting both `scene_sha256` and
 /// `output_sha256` alongside `digest_matches_pinned=<bool>`.
+fn sanitize_unpinned_invariants_note(note: &str) -> String {
+    note.replace("pins verified", "invariants verified")
+        .replace("pins +", "invariants +")
+}
+
 pub fn format_unpinned_2d_sha256_skip_banner_expected(
     suite_tag: &str,
     info: &wgpu::AdapterInfo,
@@ -950,13 +955,14 @@ pub fn format_unpinned_2d_sha256_skip_banner_expected(
     verified_invariants_note: &str,
 ) -> String {
     let digest_matches_pinned = scene_sha == expected_scene_sha && out_sha == expected_out_sha;
+    let clean_note = sanitize_unpinned_invariants_note(verified_invariants_note);
     format!(
         concat!(
             "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
             "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
             "scene_sha256={} output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; digests pinned to Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
         ),
         suite_tag,
         info.backend,
@@ -967,7 +973,7 @@ pub fn format_unpinned_2d_sha256_skip_banner_expected(
         scene_sha,
         out_sha,
         digest_matches_pinned,
-        verified_invariants_note,
+        clean_note,
     )
 }
 
@@ -991,7 +997,7 @@ pub fn format_unpinned_2d_sha256_skip_banner(
 
 /// Formats the single-space `SKIP` banner for Frame 2 (`frac_d2`), reporting all three digests
 /// (`scene_sha256`, `output_sha256`, and `filt_output_sha256`) and requiring all three to match
-/// for `digest_matches_pinned=true`.
+/// for `digest_matches_pinned=true`, without ever claiming `"pins verified"` on unpinned adapters.
 pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
     suite_tag: &str,
     info: &wgpu::AdapterInfo,
@@ -1002,13 +1008,14 @@ pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
     let digest_matches_pinned = scene_sha == EXPECTED_2D_FRAC_D2_SCENE_SHA256
         && int_out_sha == EXPECTED_2D_FRAC_D2_OUTPUT_SHA256
         && filt_out_sha == EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256;
+    let clean_note = sanitize_unpinned_invariants_note(verified_invariants_note);
     format!(
         concat!(
             "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
             "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
             "scene_sha256={} output_sha256={} filt_output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; digests pinned to Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
         ),
         suite_tag,
         info.backend,
@@ -1020,6 +1027,6 @@ pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
         int_out_sha,
         filt_out_sha,
         digest_matches_pinned,
-        verified_invariants_note,
+        clean_note,
     )
 }

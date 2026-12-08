@@ -1,10 +1,11 @@
 // Headless Chromium WebGL2 runtime smoke test for Patina Phase 2 3D M2/M3 (`first_light_3d`).
 // Serves the wasm-bindgen web bundle on an ephemeral localhost port, forces WebGL2
 // (disabling WebGPU so wgpu's WebGL2/glow backend + `#version 300 es` shaders execute in real
-// Chromium), logs Playwright package provenance, waits for `[first_light_3d_ready]`, asserts
-// `backend=Some(Gl)` + `submeshes >= 10` + `0` console/page/WebGL errors or `GL_INVALID` warnings,
-// awaits real post-input `requestAnimationFrame` rendered frames across all 3 `Tab` shading-mode
-// switches, and prints the saved PNG's byte length and 64-hex `SHA-256`.
+// Chromium), logs Playwright package provenance AND `browser.version()`, waits for
+// `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10` + `0` console/page/WebGL
+// errors or `GL_INVALID` warnings, focuses the canvas and exercises all 3 `Tab` shading-mode
+// transitions while requiring all three `first_light_3d: shading mode -> ...` console lines and
+// real post-input `requestAnimationFrame` rendered frames, and prints the saved PNG's SHA-256.
 
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -24,8 +25,6 @@ if (!webDir) {
   process.exit(2);
 }
 
-console.log(`PLAYWRIGHT_PROVENANCE pkg=${playwrightPkg} version=${pwMeta.version}`);
-
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -38,31 +37,36 @@ const server = createServer(async (req, res) => {
   try {
     const cleanUrl = (req.url || '/').split('?')[0];
     const rel = cleanUrl === '/' ? 'index.html' : cleanUrl.replace(/^\/+/, '');
-    const full = join(webDir, rel);
-    const st = await stat(full);
+    if (rel.includes('..')) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    const filePath = join(webDir, rel);
+    const st = await stat(filePath);
     if (!st.isFile()) {
       res.writeHead(404);
       res.end('Not found');
       return;
     }
-    const body = await readFile(full);
+    const body = await readFile(filePath);
     res.writeHead(200, {
-      'Content-Type': MIME[extname(full)] || 'application/octet-stream',
+      'Content-Type': MIME[extname(filePath)] || 'application/octet-stream',
       'Cache-Control': 'no-store',
     });
     res.end(body);
-  } catch (err) {
+  } catch {
     res.writeHead(404);
-    res.end(String(err));
+    res.end('Not found');
   }
 });
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-const addr = server.address();
-const url = `http://127.0.0.1:${addr.port}/`;
+const { port } = server.address();
+const url = `http://127.0.0.1:${port}/`;
 
 async function waitRenderedAnimationFrames(page, count) {
-  return await page.evaluate(
+  await page.evaluate(
     (n) =>
       new Promise((resolve) => {
         let rem = n;
@@ -80,6 +84,12 @@ async function waitRenderedAnimationFrames(page, count) {
   );
 }
 
+const EXPECTED_TAB_MODE_LINES = [
+  'first_light_3d: shading mode -> All PBR (Cook-Torrance GGX)',
+  'first_light_3d: shading mode -> All StylizedBanded (ADR-0007)',
+  'first_light_3d: shading mode -> Side-by-Side (Left=PBR, Right=StylizedBanded)',
+];
+
 let browser;
 try {
   browser = await chromium.launch({
@@ -93,6 +103,11 @@ try {
       '--mute-audio',
     ],
   });
+  const browserVersion = browser.version();
+  console.log(
+    `PLAYWRIGHT_PROVENANCE pkg=${playwrightPkg} version=${pwMeta.version} browser_version=${browserVersion}`
+  );
+
   const context = await browser.newContext({
     viewport: { width: 960, height: 540 },
     deviceScaleFactor: 1,
@@ -100,15 +115,26 @@ try {
   const page = await context.newPage();
 
   // Explicitly mask `navigator.gpu` before any module executes so `wgpu` unconditionally takes the
-  // WebGL2 (`Backend::Gl` / `glow`) browser codepath (`ADR-0010` §4.3 & §6).
+  // WebGL2 (`Backend::Gl` / `glow`) browser codepath (`ADR-0010` §4.3 & §6), and prevent browser
+  // default focus-traversal on `Tab` from blurring the Winit canvas during the 3-mode cycle.
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'gpu', {
       get: () => undefined,
       configurable: true,
     });
+    window.addEventListener(
+      'keydown',
+      (ev) => {
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+        }
+      },
+      { capture: false }
+    );
   });
 
   const consoleLogs = [];
+  const tabModeLines = [];
   const errors = [];
   let readyLine = null;
   const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
@@ -121,6 +147,9 @@ try {
     }
     if (text.includes('[first_light_3d_ready]')) {
       readyLine = text;
+    }
+    if (text.includes('first_light_3d: shading mode ->')) {
+      tabModeLines.push(text.trim());
     }
   });
   page.on('pageerror', (err) => {
@@ -156,12 +185,36 @@ try {
     process.exit(1);
   }
 
-  // Exercise Tab shading toggle (`Side-by-Side` -> `All PBR` -> `All StylizedBanded` -> `Side-by-Side`)
-  // and explicitly await 3 browser `requestAnimationFrame` render ticks after EACH press so WebGL2
-  // executes real post-input frames across every shader branch before checking console/GL warnings.
-  for (let press = 1; press <= 3; press += 1) {
+  // Focus the Winit canvas explicitly, then exercise all 3 `Tab` shading-mode switches
+  // (`Side-by-Side` -> `All PBR` -> `All StylizedBanded` -> `Side-by-Side`), awaiting 3 rendered
+  // `requestAnimationFrame` frames after each press and verifying each expected mode console line!
+  await page.evaluate(() => {
+    const c = document.querySelector('canvas');
+    if (c) {
+      if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
+      c.focus();
+    }
+  });
+  await page.click('canvas');
+
+  for (let press = 0; press < EXPECTED_TAB_MODE_LINES.length; press += 1) {
+    const prevCount = tabModeLines.length;
     await page.keyboard.press('Tab');
+    const modeDeadline = Date.now() + 5000;
+    while (tabModeLines.length <= prevCount && errors.length === 0 && Date.now() < modeDeadline) {
+      await waitRenderedAnimationFrames(page, 1);
+    }
     await waitRenderedAnimationFrames(page, 3);
+    const expectedSub = EXPECTED_TAB_MODE_LINES[press];
+    const observed = tabModeLines[press] || '<missing>';
+    console.log(`WEBGL2_TAB_MODE_${press + 1}=${observed}`);
+    if (!observed.includes(expectedSub)) {
+      console.error(
+        `Expected Tab press ${press + 1} to log "${expectedSub}", got "${observed}".\nCONSOLE_TRANSCRIPT:\n` +
+          consoleLogs.join('\n')
+      );
+      process.exit(1);
+    }
   }
 
   if (errors.length > 0) {
@@ -188,7 +241,7 @@ try {
   }
   const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
   console.log(
-    `WEBGL2_SMOKE_PASS=1 CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
+    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
   );
 } finally {
   if (browser) await browser.close();

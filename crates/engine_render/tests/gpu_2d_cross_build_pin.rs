@@ -303,7 +303,7 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
         false,
         EXPECTED_2D_SCENE_SHA256,
         EXPECTED_2D_OUTPUT_SHA256,
-        "conformant texel/overlap/margin-ring pins verified",
+        "conformant texel/overlap/margin-ring invariants verified",
     );
     assert!(
         !skip_matching.contains("  "),
@@ -320,7 +320,7 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
         true,
         EXPECTED_2D_SCENE_SHA256,
         altered_sha,
-        "conformant texel/overlap/margin-ring pins verified",
+        "conformant texel/overlap/margin-ring invariants verified",
     );
     assert!(!skip_differing_out.contains("  "));
     assert!(skip_differing_out.contains("digest_matches_pinned=false"));
@@ -346,7 +346,7 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
             EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
             EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256,
         ),
-        "frame=frac_d2 conformant pins verified",
+        "frame=frac_d2 conformant invariants verified",
     );
     assert!(!skip_d2_ok.contains("  "));
     assert!(skip_d2_ok.contains(&format!(
@@ -363,10 +363,22 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
             EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
             altered_sha,
         ),
-        "frame=frac_d2 conformant pins verified",
+        "frame=frac_d2 conformant invariants verified",
     );
     assert!(!skip_d2_bad_filt.contains("  "));
     assert!(skip_d2_bad_filt.contains("digest_matches_pinned=false"));
+    for banner in [
+        &skip_matching,
+        &skip_differing_out,
+        &skip_d2_ok,
+        &skip_d2_bad_filt,
+    ] {
+        assert!(
+            !banner.contains("pins verified"),
+            "unpinned SKIP banner must never claim `pins verified`, got: {banner:?}"
+        );
+        assert!(banner.contains("exact SHA-256 pins not enforced on unpinned adapter"));
+    }
 }
 
 #[test]
@@ -459,7 +471,7 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
                 mesh3d_enabled,
                 &scene_sha,
                 &out_sha,
-                "frame=canonical_d1 conformant texel/overlap/margin-ring pins verified",
+                "frame=canonical_d1 conformant texel/overlap/margin-ring invariants verified",
             )
         );
     }
@@ -636,7 +648,7 @@ fn cross_build_2d_fractional_camera_density2_matches_sha256_and_shift_on_vulkan_
                 &adapter_info,
                 mesh3d_enabled,
                 (&scene_sha, &int_out_sha, &filt_out_sha),
-                "frame=frac_d2 conformant density-2 shift=(1,2) & sub_texel_frac=(0.5,0.75) pins verified",
+                "frame=frac_d2 conformant density-2 shift=(1,2) & sub_texel_frac=(0.5,0.75) invariants verified",
             )
         );
     }

@@ -1,32 +1,38 @@
 //! Pure-Rust `#![forbid(unsafe_code)]` binary glTF 2.0 (`.glb`) loader & `.glb` fixture builder
 //! (`ADR-0010` §3.2 Milestones `M1` & `M3` untrusted-input defense).
 //!
-//! ### Untrusted-Input Architecture (`M3` R2)
-//! 1. **Zero `serde_json::Value` DOM:** Deserializes directly into compact typed structs using
-//!    `serde::de::IgnoredAny` for `extras`, `extensions`, and unknown keys plus bounded
-//!    `SeqAccess` visitors (`MAX_GLTF_*`) that abort mid-stream before allocating excess items,
-//!    preceded by a fast `O(N)` quote-aware JSON nesting-depth scan (`<= MAX_GLTF_JSON_DEPTH`).
+//! ### Untrusted-Input Architecture (`M3` R3)
+//! 1. **Zero `serde_json::Value` DOM & Shared Mid-Stream `DeserializeSeed` Budgets:** Deserializes
+//!    directly into compact typed structs using `serde::de::IgnoredAny` for `extras`, `extensions`,
+//!    and unknown keys, per-array `BoundedSeqSeed` caps, and document-wide shared counters
+//!    (`ParseBudget`: `scenes[*].nodes + nodes[*].children <= MAX_GLTF_NODES`,
+//!    `meshes[*].primitives <= MAX_GLTF_TOTAL_PRIMITIVES`) that abort mid-stream before allocating
+//!    excess elements, preceded by an `O(N)` quote-aware JSON nesting-depth scan.
 //! 2. **Zero `u64 -> usize` Truncation on `wasm32`:** Every JSON index, count, byte offset, byte
 //!    length, and byte stride converts via `usize::try_from(v: u64)` so `> u32::MAX` values fail
 //!    identically on 32-bit `wasm32` and 64-bit native targets.
-//! 3. **Zero-Copy BIN & Single Hoisted Count-Only Pre-Pass:** Borrows the `.glb` `BIN` chunk
-//!    without copying, rejects `accessor.sparse`, and validates **all** container, bufferView,
-//!    accessor, material, cumulative primitive/vertex/index/submesh-instance, scene/node tree,
-//!    and PNG `IHDR` image budgets in one count-only pre-pass **before** decoding any PNG or
-//!    allocating any vertex/index buffer.
-//! 4. **PNG `iCCP`/Text Bomb Immunity & `bufferView` Deduplication:** Ignores ancillary `iCCP`
-//!    and text chunks (`tEXt`/`zTXt`/`iTXt`), enforces tight `png::Limits`, and decodes each
-//!    unique `bufferView` PNG source at most once.
+//! 3. **Zero-Copy BIN, Exact `byteLength` Slicing & Single Hoisted Count-Only Pre-Pass:** Borrows
+//!    `&bin[..buffers[0].byteLength]` without copying, rejects `"sparse"` (including `"sparse": null`),
+//!    distinguishes `NodeCycle` from `MultipleParents` DAGs, and validates all bufferView, accessor,
+//!    material, cumulative primitive/vertex/index/submesh-instance/instanced-draw-work, and PNG
+//!    chunk-framing + `MAX_GLTF_TOTAL_PNG_INPUT_BYTES` (`32 MiB`) budgets in Stage 1 **before**
+//!    decoding any PNG pixels or allocating vertex/index buffers.
+//! 4. **Span-Keyed PNG Deduplication, Pre-Decode Chunk-Header Walk & Direct Geometry Streaming:**
+//!    Validates PNG chunk framing via [`engine_assets::validate_png_chunk_framing`] (`<= 64 KiB`
+//!    ancillary chunks, `<= 64` ancillary chunks, `<= 8,256` total chunks), deduplicates Stage 1 &
+//!    Stage 2 PNG work by `(buffer, byteOffset, byteLength)` span, returns RGBA8 buffers zero-copy,
+//!    and streams geometry directly into exact-capacity `merged_vertices` / `merged_indices` `Vec`s.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use engine_assets::{Asset, AssetServer, Handle, ImageAsset};
+use engine_assets::{Asset, AssetDecodeError, AssetServer, Handle, ImageAsset};
 use engine_core::{Color, Transform};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
-use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 
 use super::material::{
@@ -72,7 +78,7 @@ pub const MAX_GLTF_TEXTURES: usize = 2_048;
 pub const MAX_GLTF_SAMPLERS: usize = 512;
 /// Maximum material definitions per `.glb` (`2,048`).
 pub const MAX_GLTF_MATERIALS: usize = 2_048;
-/// Maximum scene-graph node count (`4,096`).
+/// Maximum scene-graph node count and cumulative `scenes[*].nodes + nodes[*].children` links (`4,096`).
 pub const MAX_GLTF_NODES: usize = 4_096;
 /// Maximum scene-graph parent-to-leaf nesting depth (`256`, evaluated iteratively on the heap).
 pub const MAX_GLTF_HIERARCHY_DEPTH: usize = 256;
@@ -92,14 +98,24 @@ pub const MAX_GLTF_INDICES_PER_PRIMITIVE: usize = 3_000_000;
 pub const MAX_GLTF_TOTAL_INDICES: usize = 6_000_000;
 /// Maximum cumulative submesh draw instances across all scene-graph nodes (`16,384`).
 pub const MAX_GLTF_SCENE_SUBMESH_INSTANCES: usize = 16_384;
+/// Maximum cumulative instanced vertex work across all mesh-bearing scene nodes (`4,000,000`).
+pub const MAX_GLTF_SCENE_INSTANCED_VERTICES: usize = 4_000_000;
+/// Maximum cumulative instanced triangle-index draw work across all mesh-bearing scene nodes (`12,000,000`).
+pub const MAX_GLTF_SCENE_INSTANCED_INDICES: usize = 12_000_000;
 /// Maximum PNG width or height in texels (`4,096`), checked via `IHDR` before decoding.
 pub const MAX_GLTF_IMAGE_DIMENSION: u32 = 4_096;
 /// Maximum decoded RGBA8 byte footprint for a single image (`64 MiB`).
 pub const MAX_GLTF_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum cumulative decoded RGBA8 byte footprint across all images in one `.glb` (`128 MiB`).
 pub const MAX_GLTF_TOTAL_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum cumulative raw PNG input bytes charged across all `images[]` entries before deduplication (`32 MiB`).
+pub const MAX_GLTF_TOTAL_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum cumulative PNG container chunks charged across all `images[]` entries (`16,384`).
+pub const MAX_GLTF_TOTAL_PNG_CHUNKS: usize = 16_384;
 /// Maximum byte length of a single identifier/label string (`name`, `mimeType`, `version`).
 const MAX_GLTF_SHORT_STRING_BYTES: usize = 4_096;
+/// Maximum byte length of sanitized error diagnostics (`<= 200 B` for serde errors).
+const MAX_SERDE_ERROR_MESSAGE_BYTES: usize = 180;
 
 /// Typed errors raised while decoding a `.glb` asset (`ADR-0010` §3.2).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -107,7 +123,7 @@ pub enum GltfError {
     /// Truncated or invalid `.glb` binary container header or chunk.
     #[error("invalid GLB binary container: {0}")]
     InvalidGlbHeader(String),
-    /// Malformed JSON chunk.
+    /// Malformed JSON chunk or unexpected JSON field type.
     #[error("glTF JSON syntax error: {0}")]
     JsonSyntax(String),
     /// Unsupported or missing glTF `asset.version` (expected `"2.0"` / `2.x`).
@@ -134,9 +150,12 @@ pub enum GltfError {
     /// Embedded PNG failed to decode.
     #[error("glTF PNG image decode failed: {0}")]
     ImageDecode(String),
-    /// Node hierarchy contains a cycle or multiple parents.
+    /// Node hierarchy contains a directed cycle.
     #[error("glTF node hierarchy contains a cycle involving node {0}")]
     NodeCycle(usize),
+    /// Node hierarchy is a multi-parent DAG rather than a strict forest/tree (`ADR-0010` §3.2).
+    #[error("glTF node hierarchy assigns multiple parents to node {0} (must be a strict tree)")]
+    MultipleParents(usize),
     /// Asset exceeds a safety / memory / hierarchy-depth cap (`MAX_GLTF_*`).
     #[error("glTF resource limit exceeded: {0}")]
     LimitExceeded(String),
@@ -144,6 +163,19 @@ pub enum GltfError {
 
 /// Backwards-compatible alias for [`GltfError`].
 pub type GltfLoadError = GltfError;
+
+/// Deterministic work counters recorded during [`decode_glb_bytes_with_stats`] (`ADR-0010` §3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GltfDecodeStats {
+    /// Number of unique PNG streams actually decoded by `png::Decoder` after span deduplication.
+    pub unique_png_decodes: usize,
+    /// Cumulative raw PNG input bytes charged across all `images[]` entries pre-deduplication.
+    pub total_png_input_bytes: usize,
+    /// Cumulative instanced vertex work across all mesh-bearing scene nodes.
+    pub scene_instanced_vertices: usize,
+    /// Cumulative instanced index work across all mesh-bearing scene nodes.
+    pub scene_instanced_indices: usize,
+}
 
 /// Decoded material parameters and image-table indices prior to [`AssetServer`] registration.
 #[derive(Debug, Clone)]
@@ -225,40 +257,38 @@ impl Asset for GltfSceneAsset {}
 impl DecodedGltfDocument {
     /// Registers all decoded images, materials, and meshes into `assets`.
     pub fn register(self, assets: &mut AssetServer) -> GltfSceneAsset {
-        let images: Vec<Handle<ImageAsset>> = self
-            .images
-            .into_iter()
-            .map(|img| assets.insert(img))
-            .collect();
-        let materials: Vec<Handle<StandardMaterial3d>> = self
-            .materials
-            .into_iter()
-            .map(|mut dm| {
-                dm.material.base_color_texture =
-                    dm.base_color_image.and_then(|i| images.get(i).cloned());
-                dm.material.metallic_roughness_texture = dm
-                    .metallic_roughness_image
-                    .and_then(|i| images.get(i).cloned());
-                dm.material.normal_texture = dm.normal_image.and_then(|i| images.get(i).cloned());
-                dm.material.occlusion_texture =
-                    dm.occlusion_image.and_then(|i| images.get(i).cloned());
-                dm.material.emissive_texture =
-                    dm.emissive_image.and_then(|i| images.get(i).cloned());
-                assets.insert(dm.material)
-            })
-            .collect();
-        let meshes: Vec<Handle<MeshAsset>> =
-            self.meshes.into_iter().map(|m| assets.insert(m)).collect();
-        let mesh_materials: Vec<Vec<Handle<StandardMaterial3d>>> = self
-            .mesh_material_indices
-            .into_iter()
-            .map(|slots| {
-                slots
-                    .into_iter()
-                    .filter_map(|mi| materials.get(mi).cloned())
-                    .collect()
-            })
-            .collect();
+        let mut images: Vec<Handle<ImageAsset>> = Vec::with_capacity(self.images.len());
+        for img in self.images {
+            images.push(assets.insert(img));
+        }
+        let mut materials: Vec<Handle<StandardMaterial3d>> =
+            Vec::with_capacity(self.materials.len());
+        for mut dm in self.materials {
+            dm.material.base_color_texture =
+                dm.base_color_image.and_then(|i| images.get(i).cloned());
+            dm.material.metallic_roughness_texture = dm
+                .metallic_roughness_image
+                .and_then(|i| images.get(i).cloned());
+            dm.material.normal_texture = dm.normal_image.and_then(|i| images.get(i).cloned());
+            dm.material.occlusion_texture = dm.occlusion_image.and_then(|i| images.get(i).cloned());
+            dm.material.emissive_texture = dm.emissive_image.and_then(|i| images.get(i).cloned());
+            materials.push(assets.insert(dm.material));
+        }
+        let mut meshes: Vec<Handle<MeshAsset>> = Vec::with_capacity(self.meshes.len());
+        for m in self.meshes {
+            meshes.push(assets.insert(m));
+        }
+        let mut mesh_materials: Vec<Vec<Handle<StandardMaterial3d>>> =
+            Vec::with_capacity(self.mesh_material_indices.len());
+        for slots in self.mesh_material_indices {
+            let mut resolved = Vec::with_capacity(slots.len());
+            for mi in slots {
+                if let Some(h) = materials.get(mi).cloned() {
+                    resolved.push(h);
+                }
+            }
+            mesh_materials.push(resolved);
+        }
         GltfSceneAsset {
             images,
             materials,
@@ -271,8 +301,15 @@ impl DecodedGltfDocument {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Typed `serde::Deserialize` Schema (Zero `serde_json::Value`, Zero Truncating Casts)
+// Bounded Typed `serde::Deserialize` + `DeserializeSeed` Schema
+// (Zero `serde_json::Value` DOM, Zero Truncating Casts, Shared Mid-Stream Budgets)
 // ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ParseBudget {
+    total_children_and_scene_nodes: usize,
+    total_primitives: usize,
+}
 
 struct UsizeFromJsonVisitor;
 
@@ -335,6 +372,23 @@ impl<'de> Deserialize<'de> for CheckedUsize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OptCheckedUsize(Option<usize>);
+
+impl<'de> Deserialize<'de> for OptCheckedUsize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        de_opt_usize(d).map(Self)
+    }
+}
+
+/// Custom field-presence deserializer (`#2047` Nit 2): returns `true` for **any** JSON value
+/// when the key is present in the object — including `"sparse": null`! — and defaults to `false`
+/// via `#[serde(default)]` only when the key is completely absent.
+fn de_present_even_if_null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let _ = IgnoredAny::deserialize(d)?;
+    Ok(true)
+}
+
 fn de_short_opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let opt = Option::<String>::deserialize(d)?;
     if let Some(ref s) = opt
@@ -348,13 +402,39 @@ fn de_short_opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>
     Ok(opt)
 }
 
-struct BoundedSeqVisitor<T> {
+struct ShortOptString(Option<String>);
+
+impl<'de> Deserialize<'de> for ShortOptString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        de_short_opt_string(d).map(Self)
+    }
+}
+
+struct BoundedSeqSeed<T> {
     max: usize,
     label: &'static str,
     _marker: PhantomData<T>,
 }
 
-impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqVisitor<T> {
+impl<T> BoundedSeqSeed<T> {
+    fn new(max: usize, label: &'static str) -> Self {
+        Self {
+            max,
+            label,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSeqSeed<T> {
+    type Value = Vec<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqSeed<T> {
     type Value = Vec<T>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -366,7 +446,6 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqVisitor<T> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        // Never pre-allocate untrusted `size_hint` directly!
         let init_cap = seq.size_hint().unwrap_or(0).min(self.max).min(64);
         let mut out = Vec::with_capacity(init_cap);
         while out.len() < self.max {
@@ -375,7 +454,6 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqVisitor<T> {
                 None => return Ok(out),
             }
         }
-        // If one more element exists beyond `self.max`, abort immediately mid-stream!
         if seq.next_element::<IgnoredAny>()?.is_some() {
             return Err(de::Error::custom(format!(
                 "{LIMIT_ERR_TAG}{} exceeds maximum {}",
@@ -386,100 +464,147 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqVisitor<T> {
     }
 }
 
-fn de_bounded_vec<'de, D, T>(d: D, max: usize, label: &'static str) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    d.deserialize_seq(BoundedSeqVisitor {
-        max,
-        label,
-        _marker: PhantomData,
-    })
+struct SharedBudgetUsizeSeqSeed<'b> {
+    max_local: usize,
+    shared_counter: &'b mut usize,
+    max_shared: usize,
+    local_label: &'static str,
+    shared_label: &'static str,
 }
 
-fn de_usize_bounded_vec<'de, D: Deserializer<'de>>(
-    d: D,
-    max: usize,
-    label: &'static str,
-) -> Result<Vec<usize>, D::Error> {
-    let wrapped: Vec<CheckedUsize> = de_bounded_vec(d, max, label)?;
-    Ok(wrapped.into_iter().map(|c| c.0).collect())
-}
+impl<'de> DeserializeSeed<'de> for SharedBudgetUsizeSeqSeed<'_> {
+    type Value = Vec<usize>;
 
-fn de_vec_scenes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawScene>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_SCENES, "scenes.len()")
-}
-fn de_vec_scene_nodes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<usize>, D::Error> {
-    de_usize_bounded_vec(d, MAX_GLTF_NODES, "scene.nodes.len()")
-}
-fn de_vec_buffers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawBuffer>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_BUFFERS, "buffers.len()")
-}
-fn de_vec_views<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawBufferView>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_BUFFER_VIEWS, "bufferViews.len()")
-}
-fn de_vec_accessors<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawAccessor>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_ACCESSORS, "accessors.len()")
-}
-fn de_vec_images<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawImage>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_IMAGES, "images.len()")
-}
-fn de_vec_textures<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawTexture>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_TEXTURES, "textures.len()")
-}
-fn de_vec_samplers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<IgnoredAny>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_SAMPLERS, "samplers.len()")
-}
-fn de_vec_materials<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawMaterial>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_MATERIALS, "materials.len()")
-}
-fn de_vec_meshes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawMesh>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_MESHES, "meshes.len()")
-}
-fn de_vec_prims<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawPrimitive>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_PRIMITIVES_PER_MESH, "mesh.primitives.len()")
-}
-fn de_vec_nodes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RawNode>, D::Error> {
-    de_bounded_vec(d, MAX_GLTF_NODES, "nodes.len()")
-}
-fn de_vec_children<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<usize>, D::Error> {
-    de_usize_bounded_vec(d, MAX_GLTF_NODES, "node.children.len()")
-}
-
-struct RawBoundedScenes(Vec<RawScene>);
-
-impl<'de> Deserialize<'de> for RawBoundedScenes {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        de_vec_scenes(d).map(Self)
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
     }
 }
 
-#[derive(Deserialize)]
+impl<'de> Visitor<'de> for SharedBudgetUsizeSeqSeed<'_> {
+    type Value = Vec<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "JSON integer array `{}` bounded by {} (shared <= {})",
+            self.local_label, self.max_local, self.max_shared
+        )
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let remaining_shared = self.max_shared.saturating_sub(*self.shared_counter);
+        let init_cap = seq
+            .size_hint()
+            .unwrap_or(0)
+            .min(self.max_local)
+            .min(remaining_shared)
+            .min(64);
+        let mut out = Vec::with_capacity(init_cap);
+        loop {
+            if out.len() >= self.max_local {
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(format!(
+                        "{LIMIT_ERR_TAG}{} exceeds maximum {}",
+                        self.local_label, self.max_local
+                    )));
+                }
+                return Ok(out);
+            }
+            if *self.shared_counter >= self.max_shared {
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(format!(
+                        "{LIMIT_ERR_TAG}{} exceeds maximum {}",
+                        self.shared_label, self.max_shared
+                    )));
+                }
+                return Ok(out);
+            }
+            match seq.next_element::<CheckedUsize>()? {
+                Some(CheckedUsize(v)) => {
+                    *self.shared_counter += 1;
+                    out.push(v);
+                }
+                None => return Ok(out),
+            }
+        }
+    }
+}
+
+struct SharedBudgetPrimSeqSeed<'b> {
+    max_local: usize,
+    shared_counter: &'b mut usize,
+    max_shared: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SharedBudgetPrimSeqSeed<'_> {
+    type Value = Vec<RawPrimitive>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SharedBudgetPrimSeqSeed<'_> {
+    type Value = Vec<RawPrimitive>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "mesh.primitives array with <= {} local and <= {} document-wide primitives",
+            self.max_local, self.max_shared
+        )
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let remaining_shared = self.max_shared.saturating_sub(*self.shared_counter);
+        let init_cap = seq
+            .size_hint()
+            .unwrap_or(0)
+            .min(self.max_local)
+            .min(remaining_shared)
+            .min(32);
+        let mut out = Vec::with_capacity(init_cap);
+        loop {
+            if out.len() >= self.max_local {
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(format!(
+                        "{LIMIT_ERR_TAG}mesh.primitives.len() exceeds maximum {}",
+                        self.max_local
+                    )));
+                }
+                return Ok(out);
+            }
+            if *self.shared_counter >= self.max_shared {
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(format!(
+                        "{LIMIT_ERR_TAG}cumulative primitive count exceeds maximum {}",
+                        self.max_shared
+                    )));
+                }
+                return Ok(out);
+            }
+            match seq.next_element::<RawPrimitive>()? {
+                Some(prim) => {
+                    *self.shared_counter += 1;
+                    out.push(prim);
+                }
+                None => return Ok(out),
+            }
+        }
+    }
+}
+
 struct RawGltfRoot {
     asset: Option<RawAssetHeader>,
-    #[serde(default, deserialize_with = "de_opt_usize")]
     scene: Option<usize>,
-    #[serde(default)]
-    scenes: Option<RawBoundedScenes>,
-    #[serde(default, deserialize_with = "de_vec_buffers")]
+    scenes: Option<Vec<RawScene>>,
     buffers: Vec<RawBuffer>,
-    #[serde(default, rename = "bufferViews", deserialize_with = "de_vec_views")]
     buffer_views: Vec<RawBufferView>,
-    #[serde(default, deserialize_with = "de_vec_accessors")]
     accessors: Vec<RawAccessor>,
-    #[serde(default, deserialize_with = "de_vec_images")]
     images: Vec<RawImage>,
-    #[serde(default, deserialize_with = "de_vec_textures")]
     textures: Vec<RawTexture>,
-    #[serde(default, deserialize_with = "de_vec_samplers")]
-    #[allow(dead_code)]
-    samplers: Vec<IgnoredAny>,
-    #[serde(default, deserialize_with = "de_vec_materials")]
     materials: Vec<RawMaterial>,
-    #[serde(default, deserialize_with = "de_vec_meshes")]
     meshes: Vec<RawMesh>,
-    #[serde(default, deserialize_with = "de_vec_nodes")]
     nodes: Vec<RawNode>,
 }
 
@@ -489,9 +614,7 @@ struct RawAssetHeader {
     version: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct RawScene {
-    #[serde(default, deserialize_with = "de_vec_scene_nodes")]
     nodes: Vec<usize>,
 }
 
@@ -528,8 +651,12 @@ struct RawAccessor {
     kind: Option<String>,
     #[serde(default)]
     normalized: bool,
-    #[serde(default)]
-    sparse: Option<IgnoredAny>,
+    #[serde(
+        default,
+        rename = "sparse",
+        deserialize_with = "de_present_even_if_null"
+    )]
+    has_sparse: bool,
 }
 
 #[derive(Deserialize)]
@@ -583,8 +710,12 @@ struct RawPbrMetallicRoughness {
 
 #[derive(Deserialize)]
 struct RawMaterialExtensions {
-    #[serde(default, rename = "KHR_materials_unlit")]
-    khr_materials_unlit: Option<IgnoredAny>,
+    #[serde(
+        default,
+        rename = "KHR_materials_unlit",
+        deserialize_with = "de_present_even_if_null"
+    )]
+    khr_materials_unlit: bool,
 }
 
 #[derive(Deserialize)]
@@ -614,20 +745,9 @@ struct RawMaterial {
     extensions: Option<RawMaterialExtensions>,
 }
 
-#[derive(Deserialize)]
 struct RawMesh {
-    #[serde(default, deserialize_with = "de_short_opt_string")]
     name: Option<String>,
-    #[serde(default)]
-    primitives: Option<RawBoundedPrimitives>,
-}
-
-struct RawBoundedPrimitives(Vec<RawPrimitive>);
-
-impl<'de> Deserialize<'de> for RawBoundedPrimitives {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        de_vec_prims(d).map(Self)
-    }
+    primitives: Option<Vec<RawPrimitive>>,
 }
 
 #[derive(Deserialize)]
@@ -654,18 +774,587 @@ struct RawPrimitive {
     mode: Option<u64>,
 }
 
-#[derive(Deserialize)]
 struct RawNode {
-    #[serde(default, deserialize_with = "de_short_opt_string")]
     name: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_usize")]
     mesh: Option<usize>,
-    #[serde(default, deserialize_with = "de_vec_children")]
     children: Vec<usize>,
     matrix: Option<[f32; 16]>,
     translation: Option<[f32; 3]>,
     rotation: Option<[f32; 4]>,
     scale: Option<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum SceneField {
+    #[serde(rename = "nodes")]
+    Nodes,
+    #[serde(other)]
+    Other,
+}
+
+struct RawSceneSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for RawSceneSeed<'_> {
+    type Value = RawScene;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RawSceneSeed<'_> {
+    type Value = RawScene;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("glTF scene object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut nodes: Option<Vec<usize>> = None;
+        while let Some(field) = map.next_key::<SceneField>()? {
+            match field {
+                SceneField::Nodes => {
+                    if nodes.is_some() {
+                        return Err(de::Error::duplicate_field("nodes"));
+                    }
+                    nodes = Some(map.next_value_seed(SharedBudgetUsizeSeqSeed {
+                        max_local: MAX_GLTF_NODES,
+                        shared_counter: &mut self.0.total_children_and_scene_nodes,
+                        max_shared: MAX_GLTF_NODES,
+                        local_label: "scene.nodes.len()",
+                        shared_label: "cumulative scenes[*].nodes + nodes[*].children",
+                    })?);
+                }
+                SceneField::Other => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(RawScene {
+            nodes: nodes.unwrap_or_default(),
+        })
+    }
+}
+
+struct ScenesSeqSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for ScenesSeqSeed<'_> {
+    type Value = Vec<RawScene>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ScenesSeqSeed<'_> {
+    type Value = Vec<RawScene>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "scenes array with <= {MAX_GLTF_SCENES} entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let init_cap = seq.size_hint().unwrap_or(0).min(MAX_GLTF_SCENES).min(32);
+        let mut out = Vec::with_capacity(init_cap);
+        while out.len() < MAX_GLTF_SCENES {
+            match seq.next_element_seed(RawSceneSeed(&mut *self.0))? {
+                Some(elem) => out.push(elem),
+                None => return Ok(out),
+            }
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom(format!(
+                "{LIMIT_ERR_TAG}scenes.len() exceeds maximum {MAX_GLTF_SCENES}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+struct ScenesOptSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for ScenesOptSeed<'_> {
+    type Value = Option<Vec<RawScene>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ScenesOptSeed<'_> {
+    type Value = Option<Vec<RawScene>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("optional glTF scenes array")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> {
+        ScenesSeqSeed(self.0).deserialize(d2).map(Some)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum MeshField {
+    #[serde(rename = "name")]
+    Name,
+    #[serde(rename = "primitives")]
+    Primitives,
+    #[serde(other)]
+    Other,
+}
+
+struct PrimsOptSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for PrimsOptSeed<'_> {
+    type Value = Option<Vec<RawPrimitive>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PrimsOptSeed<'_> {
+    type Value = Option<Vec<RawPrimitive>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("optional glTF mesh.primitives array")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> {
+        SharedBudgetPrimSeqSeed {
+            max_local: MAX_GLTF_PRIMITIVES_PER_MESH,
+            shared_counter: &mut self.0.total_primitives,
+            max_shared: MAX_GLTF_TOTAL_PRIMITIVES,
+        }
+        .deserialize(d2)
+        .map(Some)
+    }
+}
+
+struct RawMeshSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for RawMeshSeed<'_> {
+    type Value = RawMesh;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RawMeshSeed<'_> {
+    type Value = RawMesh;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("glTF mesh object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name: Option<Option<String>> = None;
+        let mut primitives: Option<Option<Vec<RawPrimitive>>> = None;
+        while let Some(field) = map.next_key::<MeshField>()? {
+            match field {
+                MeshField::Name => {
+                    if name.is_some() {
+                        return Err(de::Error::duplicate_field("name"));
+                    }
+                    name = Some(map.next_value::<ShortOptString>()?.0);
+                }
+                MeshField::Primitives => {
+                    if primitives.is_some() {
+                        return Err(de::Error::duplicate_field("primitives"));
+                    }
+                    primitives = Some(map.next_value_seed(PrimsOptSeed(&mut *self.0))?);
+                }
+                MeshField::Other => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(RawMesh {
+            name: name.flatten(),
+            primitives: primitives.flatten(),
+        })
+    }
+}
+
+struct MeshesSeqSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for MeshesSeqSeed<'_> {
+    type Value = Vec<RawMesh>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MeshesSeqSeed<'_> {
+    type Value = Vec<RawMesh>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "meshes array with <= {MAX_GLTF_MESHES} entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let init_cap = seq.size_hint().unwrap_or(0).min(MAX_GLTF_MESHES).min(64);
+        let mut out = Vec::with_capacity(init_cap);
+        while out.len() < MAX_GLTF_MESHES {
+            match seq.next_element_seed(RawMeshSeed(&mut *self.0))? {
+                Some(elem) => out.push(elem),
+                None => return Ok(out),
+            }
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom(format!(
+                "{LIMIT_ERR_TAG}meshes.len() exceeds maximum {MAX_GLTF_MESHES}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum NodeField {
+    #[serde(rename = "name")]
+    Name,
+    #[serde(rename = "mesh")]
+    Mesh,
+    #[serde(rename = "children")]
+    Children,
+    #[serde(rename = "matrix")]
+    Matrix,
+    #[serde(rename = "translation")]
+    Translation,
+    #[serde(rename = "rotation")]
+    Rotation,
+    #[serde(rename = "scale")]
+    Scale,
+    #[serde(other)]
+    Other,
+}
+
+struct RawNodeSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for RawNodeSeed<'_> {
+    type Value = RawNode;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RawNodeSeed<'_> {
+    type Value = RawNode;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("glTF node object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name: Option<Option<String>> = None;
+        let mut mesh: Option<Option<usize>> = None;
+        let mut children: Option<Vec<usize>> = None;
+        let mut matrix: Option<Option<[f32; 16]>> = None;
+        let mut translation: Option<Option<[f32; 3]>> = None;
+        let mut rotation: Option<Option<[f32; 4]>> = None;
+        let mut scale: Option<Option<[f32; 3]>> = None;
+
+        while let Some(field) = map.next_key::<NodeField>()? {
+            match field {
+                NodeField::Name => {
+                    if name.is_some() {
+                        return Err(de::Error::duplicate_field("name"));
+                    }
+                    name = Some(map.next_value::<ShortOptString>()?.0);
+                }
+                NodeField::Mesh => {
+                    if mesh.is_some() {
+                        return Err(de::Error::duplicate_field("mesh"));
+                    }
+                    mesh = Some(map.next_value::<OptCheckedUsize>()?.0);
+                }
+                NodeField::Children => {
+                    if children.is_some() {
+                        return Err(de::Error::duplicate_field("children"));
+                    }
+                    children = Some(map.next_value_seed(SharedBudgetUsizeSeqSeed {
+                        max_local: MAX_GLTF_NODES,
+                        shared_counter: &mut self.0.total_children_and_scene_nodes,
+                        max_shared: MAX_GLTF_NODES,
+                        local_label: "node.children.len()",
+                        shared_label: "cumulative scenes[*].nodes + nodes[*].children",
+                    })?);
+                }
+                NodeField::Matrix => {
+                    if matrix.is_some() {
+                        return Err(de::Error::duplicate_field("matrix"));
+                    }
+                    matrix = Some(map.next_value()?);
+                }
+                NodeField::Translation => {
+                    if translation.is_some() {
+                        return Err(de::Error::duplicate_field("translation"));
+                    }
+                    translation = Some(map.next_value()?);
+                }
+                NodeField::Rotation => {
+                    if rotation.is_some() {
+                        return Err(de::Error::duplicate_field("rotation"));
+                    }
+                    rotation = Some(map.next_value()?);
+                }
+                NodeField::Scale => {
+                    if scale.is_some() {
+                        return Err(de::Error::duplicate_field("scale"));
+                    }
+                    scale = Some(map.next_value()?);
+                }
+                NodeField::Other => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(RawNode {
+            name: name.flatten(),
+            mesh: mesh.flatten(),
+            children: children.unwrap_or_default(),
+            matrix: matrix.flatten(),
+            translation: translation.flatten(),
+            rotation: rotation.flatten(),
+            scale: scale.flatten(),
+        })
+    }
+}
+
+struct NodesSeqSeed<'b>(&'b mut ParseBudget);
+
+impl<'de> DeserializeSeed<'de> for NodesSeqSeed<'_> {
+    type Value = Vec<RawNode>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodesSeqSeed<'_> {
+    type Value = Vec<RawNode>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "nodes array with <= {MAX_GLTF_NODES} entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let init_cap = seq.size_hint().unwrap_or(0).min(MAX_GLTF_NODES).min(64);
+        let mut out = Vec::with_capacity(init_cap);
+        while out.len() < MAX_GLTF_NODES {
+            match seq.next_element_seed(RawNodeSeed(&mut *self.0))? {
+                Some(elem) => out.push(elem),
+                None => return Ok(out),
+            }
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom(format!(
+                "{LIMIT_ERR_TAG}nodes.len() exceeds maximum {MAX_GLTF_NODES}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum RootField {
+    #[serde(rename = "asset")]
+    Asset,
+    #[serde(rename = "scene")]
+    Scene,
+    #[serde(rename = "scenes")]
+    Scenes,
+    #[serde(rename = "buffers")]
+    Buffers,
+    #[serde(rename = "bufferViews")]
+    BufferViews,
+    #[serde(rename = "accessors")]
+    Accessors,
+    #[serde(rename = "images")]
+    Images,
+    #[serde(rename = "textures")]
+    Textures,
+    #[serde(rename = "samplers")]
+    Samplers,
+    #[serde(rename = "materials")]
+    Materials,
+    #[serde(rename = "meshes")]
+    Meshes,
+    #[serde(rename = "nodes")]
+    Nodes,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut ParseBudget {
+    type Value = RawGltfRoot;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut ParseBudget {
+    type Value = RawGltfRoot;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("root glTF 2.0 JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut asset: Option<Option<RawAssetHeader>> = None;
+        let mut scene: Option<Option<usize>> = None;
+        let mut scenes: Option<Option<Vec<RawScene>>> = None;
+        let mut buffers: Option<Vec<RawBuffer>> = None;
+        let mut buffer_views: Option<Vec<RawBufferView>> = None;
+        let mut accessors: Option<Vec<RawAccessor>> = None;
+        let mut images: Option<Vec<RawImage>> = None;
+        let mut textures: Option<Vec<RawTexture>> = None;
+        let mut seen_samplers = false;
+        let mut materials: Option<Vec<RawMaterial>> = None;
+        let mut meshes: Option<Vec<RawMesh>> = None;
+        let mut nodes: Option<Vec<RawNode>> = None;
+
+        while let Some(field) = map.next_key::<RootField>()? {
+            match field {
+                RootField::Asset => {
+                    if asset.is_some() {
+                        return Err(de::Error::duplicate_field("asset"));
+                    }
+                    asset = Some(map.next_value()?);
+                }
+                RootField::Scene => {
+                    if scene.is_some() {
+                        return Err(de::Error::duplicate_field("scene"));
+                    }
+                    scene = Some(map.next_value::<OptCheckedUsize>()?.0);
+                }
+                RootField::Scenes => {
+                    if scenes.is_some() {
+                        return Err(de::Error::duplicate_field("scenes"));
+                    }
+                    scenes = Some(map.next_value_seed(ScenesOptSeed(&mut *self))?);
+                }
+                RootField::Buffers => {
+                    if buffers.is_some() {
+                        return Err(de::Error::duplicate_field("buffers"));
+                    }
+                    buffers =
+                        Some(map.next_value_seed(BoundedSeqSeed::new(
+                            MAX_GLTF_BUFFERS,
+                            "buffers.len()",
+                        ))?);
+                }
+                RootField::BufferViews => {
+                    if buffer_views.is_some() {
+                        return Err(de::Error::duplicate_field("bufferViews"));
+                    }
+                    buffer_views = Some(map.next_value_seed(BoundedSeqSeed::new(
+                        MAX_GLTF_BUFFER_VIEWS,
+                        "bufferViews.len()",
+                    ))?);
+                }
+                RootField::Accessors => {
+                    if accessors.is_some() {
+                        return Err(de::Error::duplicate_field("accessors"));
+                    }
+                    accessors = Some(map.next_value_seed(BoundedSeqSeed::new(
+                        MAX_GLTF_ACCESSORS,
+                        "accessors.len()",
+                    ))?);
+                }
+                RootField::Images => {
+                    if images.is_some() {
+                        return Err(de::Error::duplicate_field("images"));
+                    }
+                    images = Some(
+                        map.next_value_seed(BoundedSeqSeed::new(MAX_GLTF_IMAGES, "images.len()"))?,
+                    );
+                }
+                RootField::Textures => {
+                    if textures.is_some() {
+                        return Err(de::Error::duplicate_field("textures"));
+                    }
+                    textures = Some(map.next_value_seed(BoundedSeqSeed::new(
+                        MAX_GLTF_TEXTURES,
+                        "textures.len()",
+                    ))?);
+                }
+                RootField::Samplers => {
+                    if seen_samplers {
+                        return Err(de::Error::duplicate_field("samplers"));
+                    }
+                    seen_samplers = true;
+                    let _: Vec<IgnoredAny> = map.next_value_seed(BoundedSeqSeed::new(
+                        MAX_GLTF_SAMPLERS,
+                        "samplers.len()",
+                    ))?;
+                }
+                RootField::Materials => {
+                    if materials.is_some() {
+                        return Err(de::Error::duplicate_field("materials"));
+                    }
+                    materials = Some(map.next_value_seed(BoundedSeqSeed::new(
+                        MAX_GLTF_MATERIALS,
+                        "materials.len()",
+                    ))?);
+                }
+                RootField::Meshes => {
+                    if meshes.is_some() {
+                        return Err(de::Error::duplicate_field("meshes"));
+                    }
+                    meshes = Some(map.next_value_seed(MeshesSeqSeed(&mut *self))?);
+                }
+                RootField::Nodes => {
+                    if nodes.is_some() {
+                        return Err(de::Error::duplicate_field("nodes"));
+                    }
+                    nodes = Some(map.next_value_seed(NodesSeqSeed(&mut *self))?);
+                }
+                RootField::Other => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(RawGltfRoot {
+            asset: asset.flatten(),
+            scene: scene.flatten(),
+            scenes: scenes.flatten(),
+            buffers: buffers.unwrap_or_default(),
+            buffer_views: buffer_views.unwrap_or_default(),
+            accessors: accessors.unwrap_or_default(),
+            images: images.unwrap_or_default(),
+            textures: textures.unwrap_or_default(),
+            materials: materials.unwrap_or_default(),
+            meshes: meshes.unwrap_or_default(),
+            nodes: nodes.unwrap_or_default(),
+        })
+    }
 }
 
 /// Fast `O(N)` quote-aware JSON bracket/brace nesting-depth check (`<= MAX_GLTF_JSON_DEPTH`).
@@ -705,33 +1394,74 @@ fn validate_json_nesting_depth(json_bytes: &[u8]) -> Result<(), GltfError> {
     Ok(())
 }
 
-/// Checks whether the JSON chunk explicitly contains a top-level `"scenes"` key (distinguishing
-/// omitted `"scenes"` from `"scenes": []` without keeping a `serde_json::Value` DOM).
+fn truncate_str_safe(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn summarize_uri_for_error(uri: &str) -> String {
+    const MAX_PREVIEW_BYTES: usize = 48;
+    let preview_src = truncate_str_safe(uri, MAX_PREVIEW_BYTES);
+    let mut sanitized = String::with_capacity(preview_src.len() + 24);
+    for ch in preview_src.chars() {
+        if ch.is_control() {
+            sanitized.push('?');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    if uri.len() > preview_src.len() {
+        sanitized.push_str(&format!("... (len={} B)", uri.len()));
+    }
+    sanitized
+}
+
+/// Maps `serde_json::Error` into [`GltfError`] while checking internal limit/reference prefixes
+/// strictly at byte offset `0` (`starts_with`) and formatting all other serde diagnostics from
+/// static error classification + `(line, column)` (`<= 200 B`, never echoing untrusted JSON strings).
 fn map_serde_gltf_error(err: serde_json::Error) -> GltfError {
     let msg = err.to_string();
-    if let Some((_, rest)) = msg.split_once(LIMIT_ERR_TAG) {
-        let clean = rest
-            .split(" at line ")
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .to_owned();
-        return GltfError::LimitExceeded(clean);
+    if let Some(rest) = msg.strip_prefix(LIMIT_ERR_TAG) {
+        let clean = rest.split(" at line ").next().unwrap_or(rest).trim();
+        return GltfError::LimitExceeded(
+            truncate_str_safe(clean, MAX_SERDE_ERROR_MESSAGE_BYTES).to_owned(),
+        );
     }
-    if let Some((_, rest)) = msg.split_once(REF_ERR_TAG) {
-        let clean = rest
-            .split(" at line ")
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .to_owned();
-        return GltfError::InvalidReference(clean);
+    if let Some(rest) = msg.strip_prefix(REF_ERR_TAG) {
+        let clean = rest.split(" at line ").next().unwrap_or(rest).trim();
+        return GltfError::InvalidReference(
+            truncate_str_safe(clean, MAX_SERDE_ERROR_MESSAGE_BYTES).to_owned(),
+        );
     }
-    GltfError::JsonSyntax(msg)
+    let kind = match err.classify() {
+        serde_json::error::Category::Io => "I/O error reading JSON chunk",
+        serde_json::error::Category::Syntax => "JSON syntax error",
+        serde_json::error::Category::Data => "invalid glTF JSON field type or duplicate key",
+        serde_json::error::Category::Eof => "unexpected end of JSON chunk",
+    };
+    GltfError::JsonSyntax(format!(
+        "{kind} at line {} column {}",
+        err.line(),
+        err.column()
+    ))
 }
 
 /// Decodes a binary glTF 2.0 (`.glb`) byte slice without touching the GPU or filesystem.
 pub fn decode_glb_bytes(bytes: &[u8]) -> Result<DecodedGltfDocument, GltfError> {
+    decode_glb_bytes_with_stats(bytes).map(|(doc, _)| doc)
+}
+
+/// Decodes a binary glTF 2.0 (`.glb`) byte slice and returns deterministic work counters
+/// ([`GltfDecodeStats`]) alongside the [`DecodedGltfDocument`].
+pub fn decode_glb_bytes_with_stats(
+    bytes: &[u8],
+) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
     if bytes.len() < 20 {
         return Err(GltfError::InvalidGlbHeader(format!(
             "file too short ({} bytes, minimum 20)",
@@ -814,8 +1544,13 @@ pub fn decode_glb_bytes(bytes: &[u8]) -> Result<DecodedGltfDocument, GltfError> 
     }
 
     validate_json_nesting_depth(json_bytes)?;
-    let raw: RawGltfRoot = serde_json::from_slice(json_bytes).map_err(map_serde_gltf_error)?;
-    parse_gltf_document(&raw, bin_chunk)
+    let mut budget = ParseBudget::default();
+    let mut deserializer = serde_json::Deserializer::from_slice(json_bytes);
+    let raw = (&mut budget)
+        .deserialize(&mut deserializer)
+        .map_err(map_serde_gltf_error)?;
+    deserializer.end().map_err(map_serde_gltf_error)?;
+    parse_gltf_document(raw, bin_chunk)
 }
 
 /// Decodes a `.glb` byte slice and registers all images, materials, and meshes in `assets`.
@@ -849,34 +1584,54 @@ struct BufferViewDesc {
     byte_stride: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct AccessorDesc<'a> {
+#[derive(Clone)]
+struct AccessorDesc {
     buffer_view: Option<usize>,
     byte_offset: usize,
     component_type: u64,
     count: usize,
-    kind: &'a str,
+    kind: String,
     normalized: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BufferSpanKey {
+    buffer: usize,
+    byte_offset: usize,
+    byte_length: usize,
+}
+
 enum ValidatedImageSource {
-    BufferView {
-        view_index: usize,
+    BufferSpan {
+        span: BufferSpanKey,
         expected_rgba_bytes: usize,
     },
     DataUri {
         bytes: Vec<u8>,
+        content_hash: u64,
         expected_rgba_bytes: usize,
     },
 }
 
+struct MeshPrePlan {
+    total_vertices: usize,
+    total_indices: usize,
+    prim_count: usize,
+}
+
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 fn parse_gltf_document<'a>(
-    raw: &'a RawGltfRoot,
+    raw: RawGltfRoot,
     glb_bin: Option<&'a [u8]>,
-) -> Result<DecodedGltfDocument, GltfError> {
+) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
     // =========================================================================
     // STAGE 1: Single Hoisted Count-Only Document Validation & Budget Pre-Pass
-    //          (Zero PNG decodes, zero vertex/index `Vec` allocations, zero BIN copy!)
+    //          (Zero PNG pixel decodes, zero vertex/index `Vec`s, zero BIN copy!)
     // =========================================================================
     let version = raw
         .asset
@@ -887,7 +1642,7 @@ fn parse_gltf_document<'a>(
         return Err(GltfError::UnsupportedVersion(version.to_string()));
     }
 
-    // 1. Buffers (zero-copy borrow for `buffers[0]` BIN chunk; pre-capped Base64 for `data:` URIs).
+    // 1. Buffers (zero-copy borrow sliced strictly to `buffers[0].byteLength` — `#2047` Nit 8!).
     let mut buffers: Vec<BufferBacking<'a>> = Vec::with_capacity(raw.buffers.len());
     let mut total_buffer_bytes: usize = 0;
     for (bi, b) in raw.buffers.iter().enumerate() {
@@ -900,13 +1655,15 @@ fn parse_gltf_document<'a>(
             )));
         }
         let backing = if let Some(ref uri) = b.uri {
-            let (_mime, decoded) = decode_data_uri_or_reject_external(uri, MAX_GLTF_BUFFER_BYTES)?;
+            let (_mime, mut decoded) =
+                decode_data_uri_or_reject_external(uri, MAX_GLTF_BUFFER_BYTES)?;
             if decoded.len() < declared_len {
                 return Err(GltfError::InvalidReference(format!(
                     "buffers[{bi}] has {} bytes < byteLength {declared_len}",
                     decoded.len()
                 )));
             }
+            decoded.truncate(declared_len);
             BufferBacking::Owned(decoded)
         } else if bi == 0 {
             let bin = glb_bin.ok_or_else(|| {
@@ -914,11 +1671,11 @@ fn parse_gltf_document<'a>(
             })?;
             if bin.len() < declared_len {
                 return Err(GltfError::InvalidReference(format!(
-                    "buffers[0] has {} bytes < byteLength {declared_len}",
+                    "buffers[0] BIN length {} < declared byteLength {declared_len}",
                     bin.len()
                 )));
             }
-            BufferBacking::Borrowed(bin)
+            BufferBacking::Borrowed(&bin[..declared_len])
         } else {
             return Err(GltfError::InvalidReference(format!(
                 "buffers[{bi}] omits uri outside buffer 0"
@@ -936,7 +1693,7 @@ fn parse_gltf_document<'a>(
         buffers.push(backing);
     }
 
-    // 2. BufferViews.
+    // 2. BufferViews (validated against `buffers[view.buffer].byteLength`, never padded BIN len!).
     let mut views: Vec<BufferViewDesc> = Vec::with_capacity(raw.buffer_views.len());
     for (vi, v) in raw.buffer_views.iter().enumerate() {
         let buffer = v
@@ -953,7 +1710,7 @@ fn parse_gltf_document<'a>(
         })?;
         if end > buf.as_slice().len() {
             return Err(GltfError::InvalidReference(format!(
-                "bufferViews[{vi}] range {}..{end} exceeds buffer length {}",
+                "bufferViews[{vi}] range {}..{end} exceeds buffers[{buffer}].byteLength {}",
                 v.byte_offset,
                 buf.as_slice().len()
             )));
@@ -966,10 +1723,10 @@ fn parse_gltf_document<'a>(
         });
     }
 
-    // 3. Accessors (reject `sparse` explicitly in the hoisted pre-pass!).
-    let mut accessors: Vec<AccessorDesc<'a>> = Vec::with_capacity(raw.accessors.len());
-    for (ai, a) in raw.accessors.iter().enumerate() {
-        if a.sparse.is_some() {
+    // 3. Accessors (reject `"sparse"` — including `"sparse": null` — explicitly in Stage 1!).
+    let mut accessors: Vec<AccessorDesc> = Vec::with_capacity(raw.accessors.len());
+    for (ai, a) in raw.accessors.into_iter().enumerate() {
+        if a.has_sparse {
             return Err(GltfError::UnsupportedAccessorFormat(format!(
                 "sparse accessor {ai} unsupported"
             )));
@@ -982,7 +1739,6 @@ fn parse_gltf_document<'a>(
             .ok_or_else(|| GltfError::InvalidReference(format!("accessors[{ai}].count")))?;
         let kind = a
             .kind
-            .as_deref()
             .ok_or_else(|| GltfError::InvalidReference(format!("accessors[{ai}].type")))?;
         accessors.push(AccessorDesc {
             buffer_view: a.buffer_view,
@@ -994,26 +1750,52 @@ fn parse_gltf_document<'a>(
         });
     }
 
-    // 4. Pre-validate all Images via PNG `IHDR` headers (zero pixel decoding yet!).
+    // 4. Pre-validate all Images via pre-decode PNG chunk-header walk + per-document PNG input
+    //    byte budget (`MAX_GLTF_TOTAL_PNG_INPUT_BYTES = 32 MiB`, charged BEFORE deduplication!)
+    //    and span-keyed deduplication (`BufferSpanKey`, `#2047` Blocker Fixes A, B & C).
     let mut pending_images: Vec<ValidatedImageSource> = Vec::with_capacity(raw.images.len());
+    let mut validated_spans: HashMap<BufferSpanKey, (usize, usize)> = HashMap::new();
+    let mut total_png_input_bytes: usize = 0;
+    let mut total_png_chunks: usize = 0;
     let mut total_decoded_image_bytes: usize = 0;
-    for (ii, img) in raw.images.iter().enumerate() {
+
+    for (ii, img) in raw.images.into_iter().enumerate() {
         if let Some(ref mime) = img.mime_type
             && !mime.eq_ignore_ascii_case("image/png")
         {
-            return Err(GltfError::UnsupportedImageMime(mime.clone()));
+            return Err(GltfError::UnsupportedImageMime(summarize_uri_for_error(
+                mime,
+            )));
         }
         if let Some(ref uri) = img.uri {
             let (uri_mime, raw_bytes) =
-                decode_data_uri_or_reject_external(uri, MAX_GLTF_IMAGE_RGBA_BYTES)?;
+                decode_data_uri_or_reject_external(uri, MAX_GLTF_TOTAL_PNG_INPUT_BYTES)?;
             if let Some(m) = uri_mime
                 && !m.is_empty()
                 && !m.eq_ignore_ascii_case("image/png")
             {
-                return Err(GltfError::UnsupportedImageMime(m));
+                return Err(GltfError::UnsupportedImageMime(summarize_uri_for_error(&m)));
+            }
+            total_png_input_bytes = total_png_input_bytes
+                .checked_add(raw_bytes.len())
+                .ok_or_else(|| {
+                    GltfError::LimitExceeded("cumulative PNG input byte overflow".into())
+                })?;
+            if total_png_input_bytes > MAX_GLTF_TOTAL_PNG_INPUT_BYTES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "images[{ii}] brings cumulative PNG input bytes to {total_png_input_bytes} (max {MAX_GLTF_TOTAL_PNG_INPUT_BYTES})"
+                )));
             }
             sniff_non_png_magic(&raw_bytes)?;
-            let rgba_estimate = validate_png_ihdr_limits(ii, &raw_bytes)?;
+            let (rgba_estimate, chunk_count) = validate_png_framing_and_limits(ii, &raw_bytes)?;
+            total_png_chunks = total_png_chunks.checked_add(chunk_count).ok_or_else(|| {
+                GltfError::LimitExceeded("cumulative PNG chunk count overflow".into())
+            })?;
+            if total_png_chunks > MAX_GLTF_TOTAL_PNG_CHUNKS {
+                return Err(GltfError::LimitExceeded(format!(
+                    "images[{ii}] brings cumulative PNG chunk count to {total_png_chunks} (max {MAX_GLTF_TOTAL_PNG_CHUNKS})"
+                )));
+            }
             total_decoded_image_bytes = total_decoded_image_bytes
                 .checked_add(rgba_estimate)
                 .ok_or_else(|| {
@@ -1024,18 +1806,49 @@ fn parse_gltf_document<'a>(
                     "images[{ii}] brings cumulative decoded RGBA size to {total_decoded_image_bytes} bytes (max {MAX_GLTF_TOTAL_IMAGE_BYTES})"
                 )));
             }
+            let content_hash = hash_bytes_fnv1a(&raw_bytes);
             pending_images.push(ValidatedImageSource::DataUri {
                 bytes: raw_bytes,
+                content_hash,
                 expected_rgba_bytes: rgba_estimate,
             });
         } else if let Some(bvi) = img.buffer_view {
             let bv = views.get(bvi).ok_or_else(|| {
                 GltfError::InvalidReference(format!("images[{ii}] -> bufferView {bvi}"))
             })?;
-            let slice =
-                &buffers[bv.buffer].as_slice()[bv.byte_offset..(bv.byte_offset + bv.byte_length)];
-            sniff_non_png_magic(slice)?;
-            let rgba_estimate = validate_png_ihdr_limits(ii, slice)?;
+            total_png_input_bytes = total_png_input_bytes
+                .checked_add(bv.byte_length)
+                .ok_or_else(|| {
+                    GltfError::LimitExceeded("cumulative PNG input byte overflow".into())
+                })?;
+            if total_png_input_bytes > MAX_GLTF_TOTAL_PNG_INPUT_BYTES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "images[{ii}] brings cumulative PNG input bytes to {total_png_input_bytes} (max {MAX_GLTF_TOTAL_PNG_INPUT_BYTES})"
+                )));
+            }
+            let span = BufferSpanKey {
+                buffer: bv.buffer,
+                byte_offset: bv.byte_offset,
+                byte_length: bv.byte_length,
+            };
+            let (rgba_estimate, chunk_count) = if let Some(&cached) = validated_spans.get(&span) {
+                cached
+            } else {
+                let slice = &buffers[span.buffer].as_slice()
+                    [span.byte_offset..(span.byte_offset + span.byte_length)];
+                sniff_non_png_magic(slice)?;
+                let validated = validate_png_framing_and_limits(ii, slice)?;
+                validated_spans.insert(span, validated);
+                validated
+            };
+            total_png_chunks = total_png_chunks.checked_add(chunk_count).ok_or_else(|| {
+                GltfError::LimitExceeded("cumulative PNG chunk count overflow".into())
+            })?;
+            if total_png_chunks > MAX_GLTF_TOTAL_PNG_CHUNKS {
+                return Err(GltfError::LimitExceeded(format!(
+                    "images[{ii}] brings cumulative PNG chunk count to {total_png_chunks} (max {MAX_GLTF_TOTAL_PNG_CHUNKS})"
+                )));
+            }
             total_decoded_image_bytes = total_decoded_image_bytes
                 .checked_add(rgba_estimate)
                 .ok_or_else(|| {
@@ -1046,8 +1859,8 @@ fn parse_gltf_document<'a>(
                     "images[{ii}] brings cumulative decoded RGBA size to {total_decoded_image_bytes} bytes (max {MAX_GLTF_TOTAL_IMAGE_BYTES})"
                 )));
             }
-            pending_images.push(ValidatedImageSource::BufferView {
-                view_index: bvi,
+            pending_images.push(ValidatedImageSource::BufferSpan {
+                span,
                 expected_rgba_bytes: rgba_estimate,
             });
         } else {
@@ -1081,8 +1894,14 @@ fn parse_gltf_document<'a>(
     };
 
     // 6. Materials validation (check all texture indices pre-pass).
-    let mut materials: Vec<DecodedGltfMaterial> = Vec::with_capacity(raw.materials.len());
-    for m in &raw.materials {
+    let needs_fallback_mat = raw.meshes.iter().any(|m| {
+        m.primitives
+            .as_ref()
+            .is_some_and(|ps| ps.iter().any(|p| p.material.is_none()))
+    });
+    let mut materials: Vec<DecodedGltfMaterial> =
+        Vec::with_capacity(raw.materials.len() + usize::from(needs_fallback_mat));
+    for m in raw.materials {
         let alpha_cutoff = m.alpha_cutoff.unwrap_or(0.5);
         let alpha_mode = match m.alpha_mode.as_deref().unwrap_or("OPAQUE") {
             "MASK" => AlphaMode3d::Mask(alpha_cutoff),
@@ -1090,7 +1909,7 @@ fn parse_gltf_document<'a>(
             _ => AlphaMode3d::Opaque,
         };
         let mut mat = StandardMaterial3d {
-            label: m.name.clone(),
+            label: m.name,
             double_sided: m.double_sided,
             alpha_mode,
             ..StandardMaterial3d::default()
@@ -1139,11 +1958,7 @@ fn parse_gltf_document<'a>(
                 1.0,
             );
         }
-        if m.extensions
-            .as_ref()
-            .and_then(|e| e.khr_materials_unlit.as_ref())
-            .is_some()
-        {
+        if m.extensions.as_ref().is_some_and(|e| e.khr_materials_unlit) {
             mat.unlit = true;
         }
 
@@ -1157,138 +1972,151 @@ fn parse_gltf_document<'a>(
         });
     }
 
-    // 7. Meshes & primitives count-only budget validation (cumulative primitives, vertices,
-    //    indices, accessor types/bounds, and material indices checked BEFORE reading buffers!).
-    validate_meshes_pre_read(&raw.meshes, &accessors, &views, &buffers, materials.len())?;
+    // 7. Meshes & primitives count-only budget validation, producing exact per-mesh pre-reserve plans!
+    let mesh_plans =
+        validate_meshes_pre_read(&raw.meshes, &accessors, &views, &buffers, materials.len())?;
 
-    // 8. Nodes & Scenes count-only validation (`MAX_GLTF_SCENE_SUBMESH_INSTANCES`, duplicate
-    //    children, cycles, `MAX_GLTF_HIERARCHY_DEPTH`, `scene` range, and `scene.nodes` true-root
-    //    & duplicate validation — ALL BEFORE decoding any PNG or vertex buffer!).
-    let (nodes, scene_roots) = validate_and_propagate_nodes_and_scenes(raw)?;
+    // 8. Nodes & Scenes count-only validation (`MAX_GLTF_SCENE_SUBMESH_INSTANCES`,
+    //    `MAX_GLTF_SCENE_INSTANCED_VERTICES`, `MAX_GLTF_SCENE_INSTANCED_INDICES`, duplicate
+    //    children, `NodeCycle` vs `MultipleParents`, `MAX_GLTF_HIERARCHY_DEPTH`, `scene` range,
+    //    and `scene.nodes` true-root & duplicate validation — moving child vectors in place!).
+    let (nodes, scene_roots, scene_instanced_vertices, scene_instanced_indices) =
+        validate_and_propagate_nodes_and_scenes(raw.nodes, raw.scenes, raw.scene, &mesh_plans)?;
 
     // =========================================================================
     // STAGE 2: Materialization (Runs ONLY after 100% of Stage 1 succeeded!)
     // =========================================================================
 
-    // 2a. Decode unique PNGs (deduplicating `bufferView` sources + ignoring `iCCP`/text chunks).
+    // 2a. Decode unique PNGs keyed by `(buffer, byteOffset, byteLength)` span (`#2047` Blocker Fix B)
+    //     and content-verified data URIs.
     let mut images: Vec<ImageAsset> = Vec::with_capacity(pending_images.len());
-    let mut decoded_by_view: HashMap<usize, usize> = HashMap::new();
+    let mut decoded_by_span: HashMap<BufferSpanKey, usize> = HashMap::new();
+    let mut decoded_data_uris: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut unique_png_decodes: usize = 0;
+
     for (ii, src) in pending_images.iter().enumerate() {
         match src {
-            ValidatedImageSource::BufferView {
-                view_index,
+            ValidatedImageSource::BufferSpan {
+                span,
                 expected_rgba_bytes,
             } => {
-                if let Some(&first_img_idx) = decoded_by_view.get(view_index) {
+                if let Some(&first_img_idx) = decoded_by_span.get(span) {
                     images.push(images[first_img_idx].clone());
                 } else {
-                    let bv = views[*view_index];
-                    let bytes = &buffers[bv.buffer].as_slice()
-                        [bv.byte_offset..(bv.byte_offset + bv.byte_length)];
-                    let decoded = decode_png_ignoring_metadata(ii, bytes, *expected_rgba_bytes)?;
-                    decoded_by_view.insert(*view_index, ii);
+                    let bytes = &buffers[span.buffer].as_slice()
+                        [span.byte_offset..(span.byte_offset + span.byte_length)];
+                    let decoded =
+                        decode_png_with_known_rgba_cap(ii, bytes, *expected_rgba_bytes, true)?;
+                    unique_png_decodes += 1;
+                    decoded_by_span.insert(*span, ii);
                     images.push(decoded);
                 }
             }
             ValidatedImageSource::DataUri {
                 bytes,
+                content_hash,
                 expected_rgba_bytes,
             } => {
-                let decoded = decode_png_ignoring_metadata(ii, bytes, *expected_rgba_bytes)?;
-                images.push(decoded);
+                let matched_idx = decoded_data_uris.get(content_hash).and_then(|candidates| {
+                    candidates.iter().copied().find(|&cand_ii| {
+                        matches!(
+                            &pending_images[cand_ii],
+                            ValidatedImageSource::DataUri { bytes: prev_bytes, .. }
+                                if prev_bytes.as_slice() == bytes.as_slice()
+                        )
+                    })
+                });
+                if let Some(first_img_idx) = matched_idx {
+                    images.push(images[first_img_idx].clone());
+                } else {
+                    let decoded =
+                        decode_png_with_known_rgba_cap(ii, bytes, *expected_rgba_bytes, true)?;
+                    unique_png_decodes += 1;
+                    decoded_data_uris.entry(*content_hash).or_default().push(ii);
+                    images.push(decoded);
+                }
             }
         }
     }
 
-    // 2b. Materialize validated mesh primitives & synthesize smooth normals / MikkTSpace tangents.
+    // 2b. Stream validated mesh primitives directly into exact-capacity `merged_vertices` and
+    //     `merged_indices` buffers (zero transient attribute/vertex/index `Vec`s, zero doubling!).
     let mut meshes: Vec<MeshAsset> = Vec::with_capacity(raw.meshes.len());
     let mut mesh_material_indices: Vec<Vec<usize>> = Vec::with_capacity(raw.meshes.len());
     let mut fallback_mat_idx: Option<usize> = None;
 
-    for raw_mesh in &raw.meshes {
-        let prims = &raw_mesh
+    for (raw_mesh, plan) in raw.meshes.into_iter().zip(mesh_plans.iter()) {
+        let prims = raw_mesh
             .primitives
-            .as_ref()
-            .expect("validated non-empty primitives in Stage 1")
-            .0;
-        let mut merged_vertices: Vec<Vertex3d> = Vec::new();
-        let mut merged_indices: Vec<u32> = Vec::new();
-        let mut submeshes: Vec<SubMesh3d> = Vec::with_capacity(prims.len());
-        let mut mat_slots: Vec<usize> = Vec::new();
+            .expect("validated non-empty primitives in Stage 1");
+        let mut merged_vertices: Vec<Vertex3d> = Vec::with_capacity(plan.total_vertices);
+        let mut merged_indices: Vec<u32> = Vec::with_capacity(plan.total_indices);
+        let mut submeshes: Vec<SubMesh3d> = Vec::with_capacity(plan.prim_count);
+        let mut mat_slots: Vec<usize> = Vec::with_capacity(plan.prim_count);
 
-        for (pi, prim) in prims.iter().enumerate() {
-            let attrs = prim
-                .attributes
-                .as_ref()
-                .expect("validated attributes in Stage 1");
+        for (pi, prim) in prims.into_iter().enumerate() {
+            let attrs = prim.attributes.expect("validated attributes in Stage 1");
             let pos_acc = attrs.position.expect("validated POSITION in Stage 1");
-            let positions = read_vec3_f32(pos_acc, &accessors, &views, &buffers)?;
-            let vert_count = positions.len();
 
-            let normals_opt = match attrs.normal {
-                Some(na) => Some(read_vec3_f32(na, &accessors, &views, &buffers)?),
-                None => None,
-            };
-            let uvs_opt = match attrs.texcoord_0 {
-                Some(ua) => Some(read_uv2(ua, &accessors, &views, &buffers)?),
-                None => None,
-            };
-            let tangents_opt = match attrs.tangent {
-                Some(ta) => Some(read_vec4_f32(ta, &accessors, &views, &buffers)?),
-                None => None,
-            };
-            let colors_opt = match attrs.color_0 {
-                Some(ca) => Some(read_color4(ca, &accessors, &views, &buffers)?),
-                None => None,
-            };
+            let base_v = u32::try_from(merged_vertices.len()).map_err(|_| {
+                GltfError::LimitExceeded("merged mesh vertex count overflows u32".into())
+            })?;
+            let vert_start = merged_vertices.len();
+            let vert_count = stream_primitive_vertices(
+                &attrs,
+                pos_acc,
+                &accessors,
+                &views,
+                &buffers,
+                &mut merged_vertices,
+            )?;
+            let vert_end = merged_vertices.len();
 
             let vert_count_u32 = u32::try_from(vert_count).map_err(|_| {
                 GltfError::LimitExceeded(format!("vertex count {vert_count} overflows u32"))
             })?;
-            let local_indices: Vec<u32> = match prim.indices {
-                Some(ia) => read_indices_u32(ia, &accessors, &views, &buffers)?,
-                None => (0..vert_count_u32).collect(),
-            };
-            for &idx in &local_indices {
-                if idx >= vert_count_u32 {
-                    return Err(GltfError::InvalidReference(format!(
-                        "primitive {pi} index {idx} >= vertex count {vert_count}"
-                    )));
+            let first_index = u32::try_from(merged_indices.len()).map_err(|_| {
+                GltfError::LimitExceeded("merged mesh index count overflows u32".into())
+            })?;
+            let idx_start = merged_indices.len();
+            stream_primitive_local_indices(
+                pi,
+                prim.indices,
+                vert_count,
+                vert_count_u32,
+                &accessors,
+                &views,
+                &buffers,
+                &mut merged_indices,
+            )?;
+            let idx_end = merged_indices.len();
+            let index_count = u32::try_from(idx_end - idx_start).map_err(|_| {
+                GltfError::LimitExceeded("primitive index count overflows u32".into())
+            })?;
+
+            if attrs.normal.is_none() {
+                compute_smooth_normals(
+                    &mut merged_vertices[vert_start..vert_end],
+                    &merged_indices[idx_start..idx_end],
+                );
+            }
+            if attrs.tangent.is_none() {
+                compute_mikktspace_tangents(
+                    &mut merged_vertices[vert_start..vert_end],
+                    &merged_indices[idx_start..idx_end],
+                );
+            }
+
+            let sub_aabb =
+                Aabb3d::from_points(merged_indices[idx_start..idx_end].iter().map(|&local_i| {
+                    let vi = vert_start + usize::try_from(local_i).unwrap_or(0);
+                    Vec3::from_array(merged_vertices[vi].position)
+                }));
+
+            if base_v > 0 {
+                for idx in &mut merged_indices[idx_start..idx_end] {
+                    *idx += base_v;
                 }
-            }
-
-            let mut local_verts = Vec::with_capacity(vert_count);
-            for (i, &p) in positions.iter().enumerate() {
-                let n = normals_opt
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or([0.0, 1.0, 0.0]);
-                let uv = uvs_opt
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or([0.0, 0.0]);
-                let t = tangents_opt
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or([1.0, 0.0, 0.0, 1.0]);
-                let c = colors_opt
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                local_verts.push(Vertex3d {
-                    position: p,
-                    normal: n,
-                    uv0: uv,
-                    tangent: t,
-                    color0: c,
-                });
-            }
-
-            if normals_opt.is_none() {
-                compute_smooth_normals(&mut local_verts, &local_indices);
-            }
-            if tangents_opt.is_none() {
-                compute_mikktspace_tangents(&mut local_verts, &local_indices);
             }
 
             let doc_mat_idx = match prim.material {
@@ -1316,21 +2144,6 @@ fn parse_gltf_document<'a>(
                     slot
                 });
 
-            let sub_aabb = Aabb3d::from_points(local_indices.iter().map(|&i| {
-                let vi = usize::try_from(i).unwrap_or(0);
-                Vec3::from_array(local_verts[vi].position)
-            }));
-            let base_v = u32::try_from(merged_vertices.len()).map_err(|_| {
-                GltfError::LimitExceeded("merged mesh vertex count overflows u32".into())
-            })?;
-            let first_index = u32::try_from(merged_indices.len()).map_err(|_| {
-                GltfError::LimitExceeded("merged mesh index count overflows u32".into())
-            })?;
-            let index_count = u32::try_from(local_indices.len()).map_err(|_| {
-                GltfError::LimitExceeded("primitive index count overflows u32".into())
-            })?;
-            merged_vertices.extend_from_slice(&local_verts);
-            merged_indices.extend(local_indices.into_iter().map(|i| base_v + i));
             submeshes.push(SubMesh3d {
                 first_index,
                 index_count,
@@ -1340,23 +2153,57 @@ fn parse_gltf_document<'a>(
             });
         }
 
+        debug_assert_eq!(merged_vertices.capacity(), plan.total_vertices);
+        debug_assert_eq!(merged_indices.capacity(), plan.total_indices);
+
         meshes.push(MeshAsset::from_submeshes(
             merged_vertices,
             merged_indices,
             submeshes,
-            raw_mesh.name.clone(),
+            raw_mesh.name,
         ));
         mesh_material_indices.push(mat_slots);
     }
 
-    Ok(DecodedGltfDocument {
-        images,
-        materials,
-        meshes,
-        mesh_material_indices,
-        nodes,
-        scene_roots,
-    })
+    let stats = GltfDecodeStats {
+        unique_png_decodes,
+        total_png_input_bytes,
+        scene_instanced_vertices,
+        scene_instanced_indices,
+    };
+
+    Ok((
+        DecodedGltfDocument {
+            images,
+            materials,
+            meshes,
+            mesh_material_indices,
+            nodes,
+            scene_roots,
+        },
+        stats,
+    ))
+}
+
+fn png_contains_ancillary_chunk(png_bytes: &[u8], target: &[u8; 4]) -> bool {
+    let mut pos = 8usize;
+    while pos.saturating_add(12) <= png_bytes.len() {
+        let len = usize::try_from(u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]))
+        .unwrap_or(0);
+        if &png_bytes[pos + 4..pos + 8] == target {
+            return true;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(len)) else {
+            break;
+        };
+        pos = next;
+    }
+    false
 }
 
 fn sniff_non_png_magic(bytes: &[u8]) -> Result<(), GltfError> {
@@ -1372,23 +2219,100 @@ fn sniff_non_png_magic(bytes: &[u8]) -> Result<(), GltfError> {
     Ok(())
 }
 
-/// Decodes an embedded PNG while explicitly ignoring `iCCP` and text chunks (`tEXt`/`zTXt`/`iTXt`)
-/// and bounding `png::Decoder` auxiliary memory to `expected_rgba_bytes + 64 KiB`.
-fn decode_png_ignoring_metadata(
+/// Validates PNG `IHDR` dimensions (`<= 4,096` and `<= 64 MiB` RGBA) immediately on chunk 0, then
+/// walks full PNG chunk framing via [`engine_assets::validate_png_chunk_framing`] before any
+/// `png::Decoder` instance runs. Returns `(expected_rgba_bytes, total_chunks)`.
+fn validate_png_framing_and_limits(
+    image_index: usize,
+    png_bytes: &[u8],
+) -> Result<(usize, usize), GltfError> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png_bytes.len() >= 24
+        && png_bytes[0..8] == PNG_SIG
+        && &png_bytes[12..16] == b"IHDR"
+        && u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]) == 13
+    {
+        let width =
+            u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+        let height =
+            u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+        if width > MAX_GLTF_IMAGE_DIMENSION || height > MAX_GLTF_IMAGE_DIMENSION {
+            return Err(GltfError::LimitExceeded(format!(
+                "images[{image_index}] PNG dimensions {width}x{height} exceed maximum {MAX_GLTF_IMAGE_DIMENSION}x{MAX_GLTF_IMAGE_DIMENSION}"
+            )));
+        }
+    }
+    let framing =
+        engine_assets::validate_png_chunk_framing(png_bytes).map_err(|err| match err {
+            AssetDecodeError::Png(msg) if msg.contains("exceeds maximum") => {
+                GltfError::LimitExceeded(format!("images[{image_index}]: {msg}"))
+            }
+            AssetDecodeError::Png(msg) => {
+                GltfError::ImageDecode(format!("images[{image_index}]: {msg}"))
+            }
+            other => GltfError::ImageDecode(format!("images[{image_index}]: {other}")),
+        })?;
+    let (width, height) = (framing.width, framing.height);
+    if width > MAX_GLTF_IMAGE_DIMENSION || height > MAX_GLTF_IMAGE_DIMENSION {
+        return Err(GltfError::LimitExceeded(format!(
+            "images[{image_index}] PNG dimensions {width}x{height} exceed maximum {MAX_GLTF_IMAGE_DIMENSION}x{MAX_GLTF_IMAGE_DIMENSION}"
+        )));
+    }
+    let rgba_bytes_u64 = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    let max_u64 = u64::try_from(MAX_GLTF_IMAGE_RGBA_BYTES).unwrap_or(u64::MAX);
+    if rgba_bytes_u64 > max_u64 {
+        return Err(GltfError::LimitExceeded(format!(
+            "images[{image_index}] decoded RGBA size {rgba_bytes_u64} exceeds maximum {MAX_GLTF_IMAGE_RGBA_BYTES}"
+        )));
+    }
+    let expected_rgba = usize::try_from(rgba_bytes_u64).map_err(|_| {
+        GltfError::LimitExceeded(format!(
+            "images[{image_index}] decoded RGBA size {rgba_bytes_u64} overflows usize"
+        ))
+    })?;
+    Ok((expected_rgba, framing.total_chunks))
+}
+
+/// Internal/test entrypoint decoding a standalone PNG byte slice with explicit control over
+/// `png::Decoder`'s `iCCP` / text ignore flags (`#2047` Blocker Fix D(v)), always running the
+/// pre-decode [`validate_png_framing_and_limits`] chunk-header walk and `png::Limits` cap first.
+#[doc(hidden)]
+pub fn decode_png_bytes_with_metadata_policy(
+    image_index: usize,
+    png_bytes: &[u8],
+    ignore_metadata: bool,
+) -> Result<ImageAsset, GltfError> {
+    sniff_non_png_magic(png_bytes)?;
+    let (expected_rgba_bytes, _chunks) = validate_png_framing_and_limits(image_index, png_bytes)?;
+    decode_png_with_known_rgba_cap(image_index, png_bytes, expected_rgba_bytes, ignore_metadata)
+}
+
+fn decode_png_with_known_rgba_cap(
     image_index: usize,
     png_bytes: &[u8],
     expected_rgba_bytes: usize,
+    ignore_metadata: bool,
 ) -> Result<ImageAsset, GltfError> {
     let limits = png::Limits {
         bytes: expected_rgba_bytes.saturating_add(64 * 1024),
     };
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png_bytes), limits);
-    decoder.set_ignore_iccp_chunk(true);
-    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(ignore_metadata);
+    decoder.set_ignore_text_chunk(ignore_metadata);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| GltfError::ImageDecode(format!("images[{image_index}]: {e}")))?;
+    if !ignore_metadata
+        && png_contains_ancillary_chunk(png_bytes, b"iCCP")
+        && reader.info().icc_profile.is_none()
+    {
+        return Err(GltfError::ImageDecode(format!(
+            "images[{image_index}]: iCCP profile decompression failed or exceeded png::Limits"
+        )));
+    }
     let buf_len = reader.output_buffer_size().ok_or_else(|| {
         GltfError::ImageDecode(format!("images[{image_index}]: PNG output buffer overflow"))
     })?;
@@ -1401,26 +2325,26 @@ fn decode_png_ignoring_metadata(
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| GltfError::ImageDecode(format!("images[{image_index}]: {e}")))?;
-    let slice = &buf[..info.buffer_size()];
+    buf.truncate(info.buffer_size());
     let rgba8 = match info.color_type {
-        png::ColorType::Rgba => slice.to_vec(),
+        png::ColorType::Rgba => buf,
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(expected_rgba_bytes);
-            for px in slice.as_chunks::<3>().0 {
+            for px in buf.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
         }
         png::ColorType::Grayscale => {
             let mut out = Vec::with_capacity(expected_rgba_bytes);
-            for &g in slice {
+            for &g in &buf {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(expected_rgba_bytes);
-            for px in slice.as_chunks::<2>().0 {
+            for px in buf.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
@@ -1439,24 +2363,24 @@ fn decode_png_ignoring_metadata(
 }
 
 /// Validates all mesh primitives, cumulative vertex/index/primitive caps, material references, and
-/// accessor formats/ranges **before** reading or allocating any vertex/index buffers.
+/// accessor formats/ranges **before** reading or allocating any vertex/index buffers, returning
+/// exact per-mesh pre-allocation totals (`MeshPrePlan`).
 fn validate_meshes_pre_read(
     meshes: &[RawMesh],
-    accessors: &[AccessorDesc<'_>],
+    accessors: &[AccessorDesc],
     views: &[BufferViewDesc],
     buffers: &[BufferBacking<'_>],
     materials_len: usize,
-) -> Result<(), GltfError> {
+) -> Result<Vec<MeshPrePlan>, GltfError> {
     let mut total_primitives: usize = 0;
     let mut total_vertices: usize = 0;
     let mut total_indices: usize = 0;
+    let mut plans: Vec<MeshPrePlan> = Vec::with_capacity(meshes.len());
 
     for (mi, mesh_val) in meshes.iter().enumerate() {
-        let prims = &mesh_val
-            .primitives
-            .as_ref()
-            .ok_or_else(|| GltfError::InvalidReference(format!("meshes[{mi}].primitives missing")))?
-            .0;
+        let prims = mesh_val.primitives.as_ref().ok_or_else(|| {
+            GltfError::InvalidReference(format!("meshes[{mi}].primitives missing"))
+        })?;
         if prims.is_empty() {
             return Err(GltfError::InvalidReference(format!(
                 "meshes[{mi}].primitives is empty"
@@ -1470,6 +2394,9 @@ fn validate_meshes_pre_read(
                 "meshes[{mi}] brings cumulative primitive count to {total_primitives} (max {MAX_GLTF_TOTAL_PRIMITIVES})"
             )));
         }
+
+        let mut mesh_vertices: usize = 0;
+        let mut mesh_indices: usize = 0;
 
         for (pi, prim) in prims.iter().enumerate() {
             let mode = prim.mode.unwrap_or(MODE_TRIANGLES);
@@ -1523,6 +2450,9 @@ fn validate_meshes_pre_read(
                     "meshes[{mi}].primitives[{pi}] brings cumulative vertex count to {total_vertices} (max {MAX_GLTF_TOTAL_VERTICES})"
                 )));
             }
+            mesh_vertices = mesh_vertices
+                .checked_add(pos_acc.count)
+                .ok_or_else(|| GltfError::LimitExceeded("mesh vertex count overflow".into()))?;
 
             if let Some(na) = attrs.normal {
                 let acc = accessors
@@ -1599,7 +2529,7 @@ fn validate_meshes_pre_read(
                         acc.count, pos_acc.count
                     )));
                 }
-                let comps = match acc.kind {
+                let comps = match acc.kind.as_str() {
                     "VEC3" => 3usize,
                     "VEC4" => 4usize,
                     _ => {
@@ -1668,57 +2598,146 @@ fn validate_meshes_pre_read(
                     "meshes[{mi}].primitives[{pi}] brings cumulative index count to {total_indices} (max {MAX_GLTF_TOTAL_INDICES})"
                 )));
             }
+            mesh_indices = mesh_indices
+                .checked_add(prim_indices)
+                .ok_or_else(|| GltfError::LimitExceeded("mesh index count overflow".into()))?;
+        }
+
+        plans.push(MeshPrePlan {
+            total_vertices: mesh_vertices,
+            total_indices: mesh_indices,
+            prim_count: prims.len(),
+        });
+    }
+    Ok(plans)
+}
+
+enum CycleDfsOp {
+    Enter(usize),
+    Exit(usize),
+}
+
+/// Iterative 3-colour DFS cycle detector across all nodes (`0..nodes.len()`), executed **before**
+/// parent-pointer assignment so any directed cycle (including stem-into-cycle `0 -> 1 -> 2 -> 1`)
+/// reliably reports [`GltfError::NodeCycle`] while acyclic diamond DAGs report
+/// [`GltfError::MultipleParents`] (`#2047` Nit 10).
+fn detect_node_cycles_iterative(nodes: &[GltfNode]) -> Result<(), GltfError> {
+    let mut color = vec![0u8; nodes.len()]; // 0=white, 1=gray (active stack), 2=black (acyclic)
+    let mut stack: Vec<CycleDfsOp> = Vec::with_capacity(nodes.len().min(64));
+
+    for start in 0..nodes.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        stack.push(CycleDfsOp::Enter(start));
+        while let Some(op) = stack.pop() {
+            match op {
+                CycleDfsOp::Enter(u) => {
+                    if color[u] == 1 {
+                        return Err(GltfError::NodeCycle(u));
+                    }
+                    if color[u] == 2 {
+                        continue;
+                    }
+                    color[u] = 1;
+                    stack.push(CycleDfsOp::Exit(u));
+                    for &v in nodes[u].children.iter().rev() {
+                        if color[v] == 1 {
+                            return Err(GltfError::NodeCycle(v));
+                        }
+                        if color[v] == 0 {
+                            stack.push(CycleDfsOp::Enter(v));
+                        }
+                    }
+                }
+                CycleDfsOp::Exit(u) => {
+                    color[u] = 2;
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Validates node mesh links, `MAX_GLTF_SCENE_SUBMESH_INSTANCES`, duplicate `node.children`,
-/// single-parent & cycle/depth invariants, active `scene` range, and `scenes[*].nodes`
-/// duplicate/non-root invariants in the hoisted Stage 1 pre-pass.
+/// Validates node mesh links, `MAX_GLTF_SCENE_SUBMESH_INSTANCES`,
+/// `MAX_GLTF_SCENE_INSTANCED_VERTICES`, `MAX_GLTF_SCENE_INSTANCED_INDICES`, duplicate
+/// `node.children`, `NodeCycle` vs `MultipleParents`, `MAX_GLTF_HIERARCHY_DEPTH`, active `scene`
+/// range, and `scenes[*].nodes` duplicate/non-root invariants in Stage 1 — moving `children` and
+/// `scene.nodes` without cloning any child vector.
 fn validate_and_propagate_nodes_and_scenes(
-    raw: &RawGltfRoot,
-) -> Result<(Vec<GltfNode>, Vec<usize>), GltfError> {
-    let mut nodes: Vec<GltfNode> = Vec::with_capacity(raw.nodes.len());
+    raw_nodes: Vec<RawNode>,
+    raw_scenes: Option<Vec<RawScene>>,
+    active_scene: Option<usize>,
+    mesh_plans: &[MeshPrePlan],
+) -> Result<(Vec<GltfNode>, Vec<usize>, usize, usize), GltfError> {
+    let mut nodes: Vec<GltfNode> = Vec::with_capacity(raw_nodes.len());
     let mut total_scene_submesh_instances: usize = 0;
+    let mut total_instanced_vertices: usize = 0;
+    let mut total_instanced_indices: usize = 0;
 
-    for (ni, n) in raw.nodes.iter().enumerate() {
+    for (ni, n) in raw_nodes.into_iter().enumerate() {
         if let Some(mi) = n.mesh {
-            let Some(raw_mesh) = raw.meshes.get(mi) else {
+            let Some(plan) = mesh_plans.get(mi) else {
                 return Err(GltfError::InvalidReference(format!(
                     "nodes[{ni}].mesh {mi} >= meshes.len() {}",
-                    raw.meshes.len()
+                    mesh_plans.len()
                 )));
             };
-            let prim_count = raw_mesh.primitives.as_ref().map_or(0, |p| p.0.len());
             total_scene_submesh_instances = total_scene_submesh_instances
-                .checked_add(prim_count)
+                .checked_add(plan.prim_count)
                 .ok_or_else(|| {
-                GltfError::LimitExceeded("cumulative scene submesh instance count overflow".into())
-            })?;
+                    GltfError::LimitExceeded(
+                        "cumulative scene submesh instance count overflow".into(),
+                    )
+                })?;
             if total_scene_submesh_instances > MAX_GLTF_SCENE_SUBMESH_INSTANCES {
                 return Err(GltfError::LimitExceeded(format!(
                     "nodes[{ni}] brings cumulative scene submesh instances to {total_scene_submesh_instances} (max {MAX_GLTF_SCENE_SUBMESH_INSTANCES})"
                 )));
             }
+            total_instanced_vertices = total_instanced_vertices
+                .checked_add(plan.total_vertices)
+                .ok_or_else(|| {
+                    GltfError::LimitExceeded(
+                        "cumulative scene instanced vertex count overflow".into(),
+                    )
+                })?;
+            if total_instanced_vertices > MAX_GLTF_SCENE_INSTANCED_VERTICES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "nodes[{ni}] brings cumulative instanced vertices to {total_instanced_vertices} (max {MAX_GLTF_SCENE_INSTANCED_VERTICES})"
+                )));
+            }
+            total_instanced_indices = total_instanced_indices
+                .checked_add(plan.total_indices)
+                .ok_or_else(|| {
+                    GltfError::LimitExceeded(
+                        "cumulative scene instanced index count overflow".into(),
+                    )
+                })?;
+            if total_instanced_indices > MAX_GLTF_SCENE_INSTANCED_INDICES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "nodes[{ni}] brings cumulative instanced triangle indices to {total_instanced_indices} (max {MAX_GLTF_SCENE_INSTANCED_INDICES})"
+                )));
+            }
         }
-        let (local_transform, local_matrix) = parse_node_transform(n);
+        let (local_transform, local_matrix) =
+            parse_node_transform(n.matrix, n.translation, n.rotation, n.scale);
         nodes.push(GltfNode {
-            name: n.name.clone(),
+            name: n.name,
             local_transform,
             local_matrix,
             world_matrix: local_matrix,
             mirrored_winding: is_mirrored_winding(local_matrix),
             parent: None,
-            children: n.children.clone(),
+            children: n.children,
             mesh_index: n.mesh,
         });
     }
 
     let node_count = nodes.len();
     let mut seen_in_node = vec![false; node_count];
-    for parent_idx in 0..node_count {
-        for &child_idx in &nodes[parent_idx].children {
+    for (parent_idx, parent_node) in nodes.iter().enumerate() {
+        for &child_idx in &parent_node.children {
             if child_idx >= node_count {
                 return Err(GltfError::InvalidReference(format!(
                     "node {parent_idx} child {child_idx} >= nodes.len() {node_count}"
@@ -1731,19 +2750,27 @@ fn validate_and_propagate_nodes_and_scenes(
             }
             seen_in_node[child_idx] = true;
         }
-        for &child_idx in &nodes[parent_idx].children {
+        for &child_idx in &parent_node.children {
             seen_in_node[child_idx] = false;
         }
-        let children = nodes[parent_idx].children.clone();
-        for child_idx in children {
-            if nodes[child_idx].parent.is_some() || child_idx == parent_idx {
-                return Err(GltfError::NodeCycle(child_idx));
+    }
+
+    // Detect directed cycles FIRST (`NodeCycle`), then enforce single-parent tree (`MultipleParents`)
+    // by index without cloning `nodes[parent_idx].children`!
+    detect_node_cycles_iterative(&nodes)?;
+
+    for parent_idx in 0..node_count {
+        let child_len = nodes[parent_idx].children.len();
+        for ci in 0..child_len {
+            let child_idx = nodes[parent_idx].children[ci];
+            if nodes[child_idx].parent.is_some() {
+                return Err(GltfError::MultipleParents(child_idx));
             }
             nodes[child_idx].parent = Some(parent_idx);
         }
     }
 
-    let mut state = vec![0u8; node_count]; // 0=unvisited, 1=visiting, 2=done
+    let mut state = vec![0u8; node_count];
     for start in 0..node_count {
         if nodes[start].parent.is_none() {
             propagate_nodes_iterative(start, &mut nodes, &mut state)?;
@@ -1753,8 +2780,8 @@ fn validate_and_propagate_nodes_and_scenes(
         return Err(GltfError::NodeCycle(unreached));
     }
 
-    let scenes_slice: &[RawScene] = raw.scenes.as_ref().map_or(&[], |s| s.0.as_slice());
-    if let Some(active_idx) = raw.scene
+    let scenes_slice: &[RawScene] = raw_scenes.as_deref().unwrap_or(&[]);
+    if let Some(active_idx) = active_scene
         && (scenes_slice.is_empty() || active_idx >= scenes_slice.len())
     {
         return Err(GltfError::InvalidReference(format!(
@@ -1763,7 +2790,6 @@ fn validate_and_propagate_nodes_and_scenes(
         )));
     }
 
-    // Validate EVERY scene entry in `scenes[]` for out-of-range, duplicate, or non-root nodes!
     let mut seen_root = vec![false; node_count];
     for (si, scene) in scenes_slice.iter().enumerate() {
         for &root_idx in &scene.nodes {
@@ -1789,62 +2815,26 @@ fn validate_and_propagate_nodes_and_scenes(
         }
     }
 
-    let scene_roots: Vec<usize> = if raw.scenes.is_some() {
-        let active = raw.scene.unwrap_or(0);
-        scenes_slice
-            .get(active)
-            .map(|s| s.nodes.clone())
-            .unwrap_or_default()
-    } else {
-        (0..node_count)
+    let scene_roots: Vec<usize> = match raw_scenes {
+        Some(mut scenes_vec) => {
+            let active = active_scene.unwrap_or(0);
+            if active < scenes_vec.len() {
+                std::mem::take(&mut scenes_vec[active].nodes)
+            } else {
+                Vec::new()
+            }
+        }
+        None => (0..node_count)
             .filter(|&i| nodes[i].parent.is_none())
-            .collect()
+            .collect(),
     };
 
-    Ok((nodes, scene_roots))
-}
-
-/// Inspects the 8-byte PNG signature and 13-byte `IHDR` header before invoking `png::Decoder`,
-/// rejecting oversized images (`> 4096×4096` or `> 64 MiB` RGBA) before any pixel buffer allocates.
-fn validate_png_ihdr_limits(image_index: usize, png_bytes: &[u8]) -> Result<usize, GltfError> {
-    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    if png_bytes.len() < 33 || png_bytes[0..8] != PNG_SIG {
-        return Err(GltfError::ImageDecode(format!(
-            "images[{image_index}]: invalid or truncated PNG signature"
-        )));
-    }
-    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
-    if &png_bytes[12..16] != b"IHDR" || ihdr_len != 13 {
-        return Err(GltfError::ImageDecode(format!(
-            "images[{image_index}]: missing or invalid 13-byte PNG IHDR chunk"
-        )));
-    }
-    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
-    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
-    if width == 0 || height == 0 {
-        return Err(GltfError::ImageDecode(format!(
-            "images[{image_index}]: zero-dimension PNG ({width}x{height})"
-        )));
-    }
-    if width > MAX_GLTF_IMAGE_DIMENSION || height > MAX_GLTF_IMAGE_DIMENSION {
-        return Err(GltfError::LimitExceeded(format!(
-            "images[{image_index}] PNG dimensions {width}x{height} exceed maximum {MAX_GLTF_IMAGE_DIMENSION}x{MAX_GLTF_IMAGE_DIMENSION}"
-        )));
-    }
-    let rgba_bytes_u64 = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(4);
-    let max_u64 = u64::try_from(MAX_GLTF_IMAGE_RGBA_BYTES).unwrap_or(u64::MAX);
-    if rgba_bytes_u64 > max_u64 {
-        return Err(GltfError::LimitExceeded(format!(
-            "images[{image_index}] decoded RGBA size {rgba_bytes_u64} exceeds maximum {MAX_GLTF_IMAGE_RGBA_BYTES}"
-        )));
-    }
-    usize::try_from(rgba_bytes_u64).map_err(|_| {
-        GltfError::LimitExceeded(format!(
-            "images[{image_index}] decoded RGBA size {rgba_bytes_u64} overflows usize"
-        ))
-    })
+    Ok((
+        nodes,
+        scene_roots,
+        total_instanced_vertices,
+        total_instanced_indices,
+    ))
 }
 
 enum NodeVisitOp {
@@ -1911,37 +2901,42 @@ fn propagate_nodes_iterative(
     Ok(())
 }
 
-fn parse_node_transform(n: &RawNode) -> (Transform, Mat4) {
-    if let Some(cols) = n.matrix {
+fn parse_node_transform(
+    matrix: Option<[f32; 16]>,
+    translation: Option<[f32; 3]>,
+    rotation: Option<[f32; 4]>,
+    scale: Option<[f32; 3]>,
+) -> (Transform, Mat4) {
+    if let Some(cols) = matrix {
         let mat = Mat4::from_cols_array(&cols);
-        let (scale, rotation, position) = mat.to_scale_rotation_translation();
+        let (s, r, p) = mat.to_scale_rotation_translation();
         return (
             Transform {
-                position,
-                rotation,
-                scale,
+                position: p,
+                rotation: r,
+                scale: s,
             },
             mat,
         );
     }
-    let position = n.translation.map_or(Vec3::ZERO, Vec3::from_array);
-    let rotation = n.rotation.map_or(Quat::IDENTITY, |[x, y, z, w]| {
+    let position = translation.map_or(Vec3::ZERO, Vec3::from_array);
+    let rot = rotation.map_or(Quat::IDENTITY, |[x, y, z, w]| {
         Quat::from_xyzw(x, y, z, w).normalize()
     });
-    let scale = n.scale.map_or(Vec3::ONE, Vec3::from_array);
+    let sc = scale.map_or(Vec3::ONE, Vec3::from_array);
     let tf = Transform {
         position,
-        rotation,
-        scale,
+        rotation: rot,
+        scale: sc,
     };
-    let mat = Mat4::from_scale_rotation_translation(scale, rotation, position);
+    let mat = Mat4::from_scale_rotation_translation(sc, rot, position);
     (tf, mat)
 }
 
 fn accessor_slice<'a>(
     acc_idx: usize,
     elem_bytes: usize,
-    accessors: &[AccessorDesc<'_>],
+    accessors: &[AccessorDesc],
     views: &[BufferViewDesc],
     buffers: &'a [BufferBacking<'_>],
 ) -> Result<(&'a [u8], usize, usize), GltfError> {
@@ -1998,320 +2993,347 @@ fn accessor_slice<'a>(
     ))
 }
 
-fn read_vec3_f32(
-    acc_idx: usize,
-    accessors: &[AccessorDesc<'_>],
-    views: &[BufferViewDesc],
-    buffers: &[BufferBacking<'_>],
-) -> Result<Vec<[f32; 3]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
-    if acc.kind != "VEC3" || acc.component_type != COMP_F32 {
-        return Err(GltfError::UnsupportedAccessorFormat(format!(
-            "expected VEC3/FLOAT on accessor {acc_idx}, got {}/{}",
-            acc.kind, acc.component_type
-        )));
-    }
-    let (slice, stride, count) = accessor_slice(acc_idx, 12, accessors, views, buffers)?;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = i * stride;
-        out.push([
-            f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]),
-            f32::from_le_bytes([
-                slice[off + 4],
-                slice[off + 5],
-                slice[off + 6],
-                slice[off + 7],
-            ]),
-            f32::from_le_bytes([
-                slice[off + 8],
-                slice[off + 9],
-                slice[off + 10],
-                slice[off + 11],
-            ]),
-        ]);
-    }
-    Ok(out)
+#[derive(Clone, Copy)]
+enum UvStream<'a> {
+    None,
+    F32 { slice: &'a [u8], stride: usize },
+    U8Norm { slice: &'a [u8], stride: usize },
+    U16Norm { slice: &'a [u8], stride: usize },
 }
 
-fn read_vec4_f32(
-    acc_idx: usize,
-    accessors: &[AccessorDesc<'_>],
-    views: &[BufferViewDesc],
-    buffers: &[BufferBacking<'_>],
-) -> Result<Vec<[f32; 4]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
-    if acc.kind != "VEC4" || acc.component_type != COMP_F32 {
-        return Err(GltfError::UnsupportedAccessorFormat(format!(
-            "expected VEC4/FLOAT on accessor {acc_idx}, got {}/{}",
-            acc.kind, acc.component_type
-        )));
-    }
-    let (slice, stride, count) = accessor_slice(acc_idx, 16, accessors, views, buffers)?;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = i * stride;
-        out.push([
-            f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]),
-            f32::from_le_bytes([
-                slice[off + 4],
-                slice[off + 5],
-                slice[off + 6],
-                slice[off + 7],
-            ]),
-            f32::from_le_bytes([
-                slice[off + 8],
-                slice[off + 9],
-                slice[off + 10],
-                slice[off + 11],
-            ]),
-            f32::from_le_bytes([
-                slice[off + 12],
-                slice[off + 13],
-                slice[off + 14],
-                slice[off + 15],
-            ]),
-        ]);
-    }
-    Ok(out)
+#[derive(Clone, Copy)]
+enum ColorStream<'a> {
+    None,
+    F32 {
+        slice: &'a [u8],
+        stride: usize,
+        comps: usize,
+    },
+    U8Norm {
+        slice: &'a [u8],
+        stride: usize,
+        comps: usize,
+    },
+    U16Norm {
+        slice: &'a [u8],
+        stride: usize,
+        comps: usize,
+    },
 }
 
-fn read_uv2(
-    acc_idx: usize,
-    accessors: &[AccessorDesc<'_>],
-    views: &[BufferViewDesc],
-    buffers: &[BufferBacking<'_>],
-) -> Result<Vec<[f32; 2]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
-    if acc.kind != "VEC2" {
-        return Err(GltfError::UnsupportedAccessorFormat(format!(
-            "expected VEC2 UV on accessor {acc_idx}, got {}",
-            acc.kind
-        )));
-    }
-    match (acc.component_type, acc.normalized) {
-        (COMP_F32, _) => {
-            let (slice, stride, count) = accessor_slice(acc_idx, 8, accessors, views, buffers)?;
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = i * stride;
-                out.push([
-                    f32::from_le_bytes([
-                        slice[off],
-                        slice[off + 1],
-                        slice[off + 2],
-                        slice[off + 3],
-                    ]),
-                    f32::from_le_bytes([
-                        slice[off + 4],
-                        slice[off + 5],
-                        slice[off + 6],
-                        slice[off + 7],
-                    ]),
-                ]);
-            }
-            Ok(out)
-        }
-        (COMP_U8, true) => {
-            let (slice, stride, count) = accessor_slice(acc_idx, 2, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    [
-                        f32::from(slice[off]) / 255.0,
-                        f32::from(slice[off + 1]) / 255.0,
-                    ]
-                })
-                .collect())
-        }
-        (COMP_U16, true) => {
-            let (slice, stride, count) = accessor_slice(acc_idx, 4, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    let u = u16::from_le_bytes([slice[off], slice[off + 1]]);
-                    let v = u16::from_le_bytes([slice[off + 2], slice[off + 3]]);
-                    [f32::from(u) / 65535.0, f32::from(v) / 65535.0]
-                })
-                .collect())
-        }
-        _ => Err(GltfError::UnsupportedAccessorFormat(format!(
-            "unsupported UV componentType {} (normalized={})",
-            acc.component_type, acc.normalized
-        ))),
-    }
+#[inline]
+fn decode_f32_le(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn read_color4(
-    acc_idx: usize,
-    accessors: &[AccessorDesc<'_>],
+/// Streams a primitive's vertex attributes directly from borrowed `BIN` / `bufferView` slices into
+/// `merged_vertices` without allocating any intermediate `Vec`s (`#2047` Should-Fix 2).
+fn stream_primitive_vertices(
+    attrs: &RawAttributes,
+    pos_acc: usize,
+    accessors: &[AccessorDesc],
     views: &[BufferViewDesc],
     buffers: &[BufferBacking<'_>],
-) -> Result<Vec<[f32; 4]>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
-    let comps = match acc.kind {
-        "VEC3" => 3usize,
-        "VEC4" => 4usize,
-        _ => {
-            return Err(GltfError::UnsupportedAccessorFormat(format!(
-                "expected VEC3/VEC4 COLOR_0, got {}",
-                acc.kind
-            )));
+    merged_vertices: &mut Vec<Vertex3d>,
+) -> Result<usize, GltfError> {
+    let (pos_slice, pos_stride, count) = accessor_slice(pos_acc, 12, accessors, views, buffers)?;
+
+    let nrm_stream = match attrs.normal {
+        Some(na) => {
+            let (s, st, _) = accessor_slice(na, 12, accessors, views, buffers)?;
+            Some((s, st))
         }
+        None => None,
     };
-    match (acc.component_type, acc.normalized) {
-        (COMP_F32, _) => {
-            let (slice, stride, count) =
-                accessor_slice(acc_idx, comps * 4, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    let r = f32::from_le_bytes([
-                        slice[off],
-                        slice[off + 1],
-                        slice[off + 2],
-                        slice[off + 3],
-                    ]);
-                    let g = f32::from_le_bytes([
-                        slice[off + 4],
-                        slice[off + 5],
-                        slice[off + 6],
-                        slice[off + 7],
-                    ]);
-                    let b = f32::from_le_bytes([
-                        slice[off + 8],
-                        slice[off + 9],
-                        slice[off + 10],
-                        slice[off + 11],
-                    ]);
-                    let a = if comps == 4 {
-                        f32::from_le_bytes([
-                            slice[off + 12],
-                            slice[off + 13],
-                            slice[off + 14],
-                            slice[off + 15],
-                        ])
+    let uv_stream = match attrs.texcoord_0 {
+        Some(ua) => {
+            let acc = &accessors[ua];
+            match (acc.component_type, acc.normalized) {
+                (COMP_F32, _) => {
+                    let (slice, stride, _) = accessor_slice(ua, 8, accessors, views, buffers)?;
+                    UvStream::F32 { slice, stride }
+                }
+                (COMP_U8, true) => {
+                    let (slice, stride, _) = accessor_slice(ua, 2, accessors, views, buffers)?;
+                    UvStream::U8Norm { slice, stride }
+                }
+                (COMP_U16, true) => {
+                    let (slice, stride, _) = accessor_slice(ua, 4, accessors, views, buffers)?;
+                    UvStream::U16Norm { slice, stride }
+                }
+                _ => {
+                    return Err(GltfError::UnsupportedAccessorFormat(format!(
+                        "unsupported UV componentType {} (normalized={})",
+                        acc.component_type, acc.normalized
+                    )));
+                }
+            }
+        }
+        None => UvStream::None,
+    };
+    let tan_stream = match attrs.tangent {
+        Some(ta) => {
+            let (s, st, _) = accessor_slice(ta, 16, accessors, views, buffers)?;
+            Some((s, st))
+        }
+        None => None,
+    };
+    let col_stream = match attrs.color_0 {
+        Some(ca) => {
+            let acc = &accessors[ca];
+            let comps = if acc.kind == "VEC3" { 3usize } else { 4usize };
+            match (acc.component_type, acc.normalized) {
+                (COMP_F32, _) => {
+                    let (slice, stride, _) =
+                        accessor_slice(ca, comps * 4, accessors, views, buffers)?;
+                    ColorStream::F32 {
+                        slice,
+                        stride,
+                        comps,
+                    }
+                }
+                (COMP_U8, true) => {
+                    let (slice, stride, _) = accessor_slice(ca, comps, accessors, views, buffers)?;
+                    ColorStream::U8Norm {
+                        slice,
+                        stride,
+                        comps,
+                    }
+                }
+                (COMP_U16, true) => {
+                    let (slice, stride, _) =
+                        accessor_slice(ca, comps * 2, accessors, views, buffers)?;
+                    ColorStream::U16Norm {
+                        slice,
+                        stride,
+                        comps,
+                    }
+                }
+                _ => {
+                    return Err(GltfError::UnsupportedAccessorFormat(format!(
+                        "unsupported COLOR_0 componentType {}",
+                        acc.component_type
+                    )));
+                }
+            }
+        }
+        None => ColorStream::None,
+    };
+
+    for i in 0..count {
+        let po = i * pos_stride;
+        let position = [
+            decode_f32_le(&pos_slice[po..po + 4]),
+            decode_f32_le(&pos_slice[po + 4..po + 8]),
+            decode_f32_le(&pos_slice[po + 8..po + 12]),
+        ];
+        let normal = match nrm_stream {
+            Some((ns, nst)) => {
+                let no = i * nst;
+                [
+                    decode_f32_le(&ns[no..no + 4]),
+                    decode_f32_le(&ns[no + 4..no + 8]),
+                    decode_f32_le(&ns[no + 8..no + 12]),
+                ]
+            }
+            None => [0.0, 1.0, 0.0],
+        };
+        let uv0 = match uv_stream {
+            UvStream::None => [0.0, 0.0],
+            UvStream::F32 { slice, stride } => {
+                let uo = i * stride;
+                [
+                    decode_f32_le(&slice[uo..uo + 4]),
+                    decode_f32_le(&slice[uo + 4..uo + 8]),
+                ]
+            }
+            UvStream::U8Norm { slice, stride } => {
+                let uo = i * stride;
+                [
+                    f32::from(slice[uo]) / 255.0,
+                    f32::from(slice[uo + 1]) / 255.0,
+                ]
+            }
+            UvStream::U16Norm { slice, stride } => {
+                let uo = i * stride;
+                let u = u16::from_le_bytes([slice[uo], slice[uo + 1]]);
+                let v = u16::from_le_bytes([slice[uo + 2], slice[uo + 3]]);
+                [f32::from(u) / 65535.0, f32::from(v) / 65535.0]
+            }
+        };
+        let tangent = match tan_stream {
+            Some((ts, tst)) => {
+                let to = i * tst;
+                [
+                    decode_f32_le(&ts[to..to + 4]),
+                    decode_f32_le(&ts[to + 4..to + 8]),
+                    decode_f32_le(&ts[to + 8..to + 12]),
+                    decode_f32_le(&ts[to + 12..to + 16]),
+                ]
+            }
+            None => [1.0, 0.0, 0.0, 1.0],
+        };
+        let color0 = match col_stream {
+            ColorStream::None => [1.0, 1.0, 1.0, 1.0],
+            ColorStream::F32 {
+                slice,
+                stride,
+                comps,
+            } => {
+                let co = i * stride;
+                [
+                    decode_f32_le(&slice[co..co + 4]),
+                    decode_f32_le(&slice[co + 4..co + 8]),
+                    decode_f32_le(&slice[co + 8..co + 12]),
+                    if comps == 4 {
+                        decode_f32_le(&slice[co + 12..co + 16])
                     } else {
                         1.0
-                    };
-                    [r, g, b, a]
-                })
-                .collect())
-        }
-        (COMP_U8, true) => {
-            let (slice, stride, count) = accessor_slice(acc_idx, comps, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    [
-                        f32::from(slice[off]) / 255.0,
-                        f32::from(slice[off + 1]) / 255.0,
-                        f32::from(slice[off + 2]) / 255.0,
-                        if comps == 4 {
-                            f32::from(slice[off + 3]) / 255.0
-                        } else {
-                            1.0
-                        },
-                    ]
-                })
-                .collect())
-        }
-        (COMP_U16, true) => {
-            let (slice, stride, count) =
-                accessor_slice(acc_idx, comps * 2, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    let r = u16::from_le_bytes([slice[off], slice[off + 1]]);
-                    let g = u16::from_le_bytes([slice[off + 2], slice[off + 3]]);
-                    let b = u16::from_le_bytes([slice[off + 4], slice[off + 5]]);
-                    let a = if comps == 4 {
-                        f32::from(u16::from_le_bytes([slice[off + 6], slice[off + 7]])) / 65535.0
+                    },
+                ]
+            }
+            ColorStream::U8Norm {
+                slice,
+                stride,
+                comps,
+            } => {
+                let co = i * stride;
+                [
+                    f32::from(slice[co]) / 255.0,
+                    f32::from(slice[co + 1]) / 255.0,
+                    f32::from(slice[co + 2]) / 255.0,
+                    if comps == 4 {
+                        f32::from(slice[co + 3]) / 255.0
                     } else {
                         1.0
-                    };
-                    [
-                        f32::from(r) / 65535.0,
-                        f32::from(g) / 65535.0,
-                        f32::from(b) / 65535.0,
-                        a,
-                    ]
-                })
-                .collect())
-        }
-        _ => Err(GltfError::UnsupportedAccessorFormat(format!(
-            "unsupported COLOR_0 componentType {}",
-            acc.component_type
-        ))),
+                    },
+                ]
+            }
+            ColorStream::U16Norm {
+                slice,
+                stride,
+                comps,
+            } => {
+                let co = i * stride;
+                let r = u16::from_le_bytes([slice[co], slice[co + 1]]);
+                let g = u16::from_le_bytes([slice[co + 2], slice[co + 3]]);
+                let b = u16::from_le_bytes([slice[co + 4], slice[co + 5]]);
+                let a = if comps == 4 {
+                    f32::from(u16::from_le_bytes([slice[co + 6], slice[co + 7]])) / 65535.0
+                } else {
+                    1.0
+                };
+                [
+                    f32::from(r) / 65535.0,
+                    f32::from(g) / 65535.0,
+                    f32::from(b) / 65535.0,
+                    a,
+                ]
+            }
+        };
+
+        merged_vertices.push(Vertex3d {
+            position,
+            normal,
+            uv0,
+            tangent,
+            color0,
+        });
     }
+    Ok(count)
 }
 
-fn read_indices_u32(
-    acc_idx: usize,
-    accessors: &[AccessorDesc<'_>],
+/// Streams a primitive's `0..vert_count_u32` local triangle indices directly into `merged_indices`
+/// without allocating a temporary `local_indices: Vec<u32>`.
+#[allow(clippy::too_many_arguments)]
+fn stream_primitive_local_indices(
+    prim_index: usize,
+    indices_acc_opt: Option<usize>,
+    vert_count: usize,
+    vert_count_u32: u32,
+    accessors: &[AccessorDesc],
     views: &[BufferViewDesc],
     buffers: &[BufferBacking<'_>],
-) -> Result<Vec<u32>, GltfError> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {acc_idx}")))?;
-    if acc.kind != "SCALAR" {
-        return Err(GltfError::UnsupportedAccessorFormat(format!(
-            "index accessor {acc_idx} must be SCALAR, got {}",
-            acc.kind
-        )));
-    }
+    merged_indices: &mut Vec<u32>,
+) -> Result<(), GltfError> {
+    let Some(acc_idx) = indices_acc_opt else {
+        merged_indices.extend(0..vert_count_u32);
+        return Ok(());
+    };
+    let acc = &accessors[acc_idx];
     match acc.component_type {
         COMP_U8 => {
             let (slice, stride, count) = accessor_slice(acc_idx, 1, accessors, views, buffers)?;
-            Ok((0..count).map(|i| u32::from(slice[i * stride])).collect())
+            for i in 0..count {
+                let idx = u32::from(slice[i * stride]);
+                if idx >= vert_count_u32 {
+                    return Err(GltfError::InvalidReference(format!(
+                        "primitive {prim_index} index {idx} >= vertex count {vert_count}"
+                    )));
+                }
+                merged_indices.push(idx);
+            }
         }
         COMP_U16 => {
             let (slice, stride, count) = accessor_slice(acc_idx, 2, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    u32::from(u16::from_le_bytes([slice[off], slice[off + 1]]))
-                })
-                .collect())
+            for i in 0..count {
+                let off = i * stride;
+                let idx = u32::from(u16::from_le_bytes([slice[off], slice[off + 1]]));
+                if idx >= vert_count_u32 {
+                    return Err(GltfError::InvalidReference(format!(
+                        "primitive {prim_index} index {idx} >= vertex count {vert_count}"
+                    )));
+                }
+                merged_indices.push(idx);
+            }
         }
         COMP_U32 => {
             let (slice, stride, count) = accessor_slice(acc_idx, 4, accessors, views, buffers)?;
-            Ok((0..count)
-                .map(|i| {
-                    let off = i * stride;
-                    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
-                })
-                .collect())
+            for i in 0..count {
+                let off = i * stride;
+                let idx = u32::from_le_bytes([
+                    slice[off],
+                    slice[off + 1],
+                    slice[off + 2],
+                    slice[off + 3],
+                ]);
+                if idx >= vert_count_u32 {
+                    return Err(GltfError::InvalidReference(format!(
+                        "primitive {prim_index} index {idx} >= vertex count {vert_count}"
+                    )));
+                }
+                merged_indices.push(idx);
+            }
         }
-        other => Err(GltfError::UnsupportedAccessorFormat(format!(
-            "unsupported index componentType {other}"
-        ))),
+        other => {
+            return Err(GltfError::UnsupportedAccessorFormat(format!(
+                "unsupported index componentType {other}"
+            )));
+        }
     }
+    Ok(())
 }
 
-/// Decodes an embedded `data:[<mime>];base64,<payload>` URI (enforcing `max_decoded_bytes` pre-alloc)
-/// or rejects external file/HTTP URIs with [`GltfError::ExternalUriUnsupported`].
 fn decode_data_uri_or_reject_external(
     uri: &str,
     max_decoded_bytes: usize,
 ) -> Result<(Option<String>, Vec<u8>), GltfError> {
     let Some(rest) = uri.strip_prefix("data:") else {
-        return Err(GltfError::ExternalUriUnsupported(uri.to_string()));
+        return Err(GltfError::ExternalUriUnsupported(summarize_uri_for_error(
+            uri,
+        )));
     };
     let Some((meta, payload)) = rest.split_once(',') else {
         return Err(GltfError::Base64Decode(
             "data URI missing comma separator".into(),
         ));
     };
+    if meta.len() > 256 {
+        return Err(GltfError::Base64Decode(format!(
+            "data URI metadata header length {} exceeds 256 B",
+            meta.len()
+        )));
+    }
     let mut parts = meta.split(';');
     let mime = parts.next().map(|s| s.trim().to_string());
     let is_b64 = meta
@@ -3090,6 +4112,13 @@ mod tests {
         fake_16mib_ihdr.extend_from_slice(&2_048u32.to_be_bytes());
         fake_16mib_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
         fake_16mib_ihdr.extend_from_slice(&0u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(&1u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(b"IDAT");
+        fake_16mib_ihdr.push(0);
+        fake_16mib_ihdr.extend_from_slice(&0u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(&0u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(b"IEND");
+        fake_16mib_ihdr.extend_from_slice(&0u32.to_be_bytes());
         let imgs: Vec<Value> = (0..9)
             .map(|_| serde_json::json!({ "bufferView": 0, "mimeType": "image/png" }))
             .collect();
@@ -3313,5 +4342,431 @@ mod tests {
         let leaf3_pos = scene.nodes[3].world_matrix.w_axis.truncate();
         assert!((leaf2_pos - Vec3::new(3.0, 3.0, -3.0)).length() < 1e-5);
         assert!((leaf3_pos - Vec3::new(3.0, 0.0, -3.0)).length() < 1e-5);
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = if (crc & 1) != 0 { 0xEDB8_8320 } else { 0 };
+                crc = (crc >> 1) ^ mask;
+            }
+        }
+        !crc
+    }
+
+    fn splice_png_chunk_with_valid_crc(
+        base_png: &[u8],
+        chunk_type: &[u8; 4],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let len_u32 = u32::try_from(payload.len()).unwrap();
+        let crc = png_crc32(chunk_type, payload);
+        let mut out = Vec::with_capacity(base_png.len() + 12 + payload.len());
+        out.extend_from_slice(&base_png[..33]);
+        out.extend_from_slice(&len_u32.to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&base_png[33..]);
+        out
+    }
+
+    /// Builds a 100% RFC 1950/1951 spec-valid zlib stream whose compressed representation is
+    /// `~26.6 KiB` (`<= 64 KiB` ancillary cap!) while inflating to `1 + repeats * 258` zero bytes
+    /// (`> 4 MiB` when `repeats = 16_384`), exercising `png::Decoder` `iCCP` decompression with
+    /// ignore flags both ON and OFF (`#2047` Blocker Fix D(v)).
+    fn build_valid_zlib_zero_bomb(repeats_258: usize) -> Vec<u8> {
+        struct LsBitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bit_pos: u8,
+        }
+        impl LsBitWriter {
+            fn push_bit(&mut self, bit: u8) {
+                self.cur |= (bit & 1) << self.bit_pos;
+                self.bit_pos += 1;
+                if self.bit_pos == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bit_pos = 0;
+                }
+            }
+            fn push_lsb(&mut self, val: u8, count: u8) {
+                for i in 0..count {
+                    self.push_bit((val >> i) & 1);
+                }
+            }
+            fn push_huff_msb(&mut self, code: u16, count: u8) {
+                for i in (0..count).rev() {
+                    let b = u8::try_from((code >> i) & 1).unwrap_or(0);
+                    self.push_bit(b);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bit_pos > 0 {
+                    self.bytes.push(self.cur);
+                }
+                self.bytes
+            }
+        }
+
+        let mut bw = LsBitWriter {
+            bytes: vec![0x78, 0x01], // RFC 1950 zlib header (CMF=0x78, FLG=0x01)
+            cur: 0,
+            bit_pos: 0,
+        };
+        bw.push_lsb(1, 1); // BFINAL = 1
+        bw.push_lsb(0b01, 2); // BTYPE = 01 (fixed Huffman)
+        bw.push_huff_msb(0b0011_0000, 8); // Literal 0x00 (1 byte)
+        for _ in 0..repeats_258 {
+            bw.push_huff_msb(0b1100_0101, 8); // Symbol 285 -> length 258 (0 extra bits)
+            bw.push_huff_msb(0b0_0000, 5); // Distance code 0 -> distance 1 (0 extra bits)
+        }
+        bw.push_huff_msb(0b000_0000, 7); // End-of-block symbol 256
+        let mut out = bw.finish();
+
+        // Adler-32 of `N` zero bytes: s1 = 1, s2 = N % 65521.
+        let total_inflated = 1usize + repeats_258 * 258;
+        let s2 = u32::try_from(total_inflated % 65_521).unwrap();
+        let adler32 = (s2 << 16) | 1u32;
+        out.extend_from_slice(&adler32.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn glb_m3_r3_blocker_png_span_dedup_input_budget_framing_and_iccp_policy() {
+        let small_png = make_tiny_2x2_png();
+        assert!(small_png.len() < 512);
+
+        // (i-a) 1,024 distinct `bufferViews` aliasing the exact same `(buffer, byteOffset, byteLength)`
+        //       span of a small valid PNG (`<= 32 MiB` cumulative raw input) must decode AT MOST ONCE!
+        let views_1024: Vec<Value> = (0..MAX_GLTF_IMAGES)
+            .map(|_| serde_json::json!({ "buffer": 0, "byteOffset": 0, "byteLength": small_png.len() }))
+            .collect();
+        let imgs_1024: Vec<Value> = (0..MAX_GLTF_IMAGES)
+            .map(|vi| serde_json::json!({ "bufferView": vi, "mimeType": "image/png" }))
+            .collect();
+        let aliased_ok_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": small_png.len() }],
+            "bufferViews": views_1024,
+            "images": imgs_1024
+        });
+        let (aliased_doc, aliased_stats) =
+            decode_glb_bytes_with_stats(&pack_custom_json_glb(&aliased_ok_json, &small_png))
+                .expect("1,024 aliased bufferViews over one small valid PNG must succeed");
+        assert_eq!(aliased_doc.images.len(), MAX_GLTF_IMAGES);
+        assert_eq!(
+            aliased_stats.unique_png_decodes, 1,
+            "span-keyed deduplication must run png::Decoder exactly once across 1,024 aliased bufferViews"
+        );
+        assert_eq!(
+            aliased_stats.total_png_input_bytes,
+            MAX_GLTF_IMAGES * small_png.len()
+        );
+
+        // (i-b) 1,024 distinct `bufferViews` aliasing a 40 KiB PNG (`40 MiB > 32 MiB` cumulative PNG input)
+        //       must be rejected in Stage 1 by `MAX_GLTF_TOTAL_PNG_INPUT_BYTES` BEFORE any PNG decode!
+        let valid_40k_anc = vec![0u8; 40 * 1024];
+        let png_40k = splice_png_chunk_with_valid_crc(&small_png, b"zTXt", &valid_40k_anc);
+        assert!(png_40k.len() > 40 * 1024 && png_40k.len() < 64 * 1024);
+        let views_over: Vec<Value> = (0..MAX_GLTF_IMAGES)
+            .map(|_| serde_json::json!({ "buffer": 0, "byteOffset": 0, "byteLength": png_40k.len() }))
+            .collect();
+        let imgs_over: Vec<Value> = (0..MAX_GLTF_IMAGES)
+            .map(|vi| serde_json::json!({ "bufferView": vi, "mimeType": "image/png" }))
+            .collect();
+        let aliased_over_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": png_40k.len() }],
+            "bufferViews": views_over,
+            "images": imgs_over
+        });
+        let over_err = decode_glb_bytes(&pack_custom_json_glb(&aliased_over_json, &png_40k))
+            .expect_err(
+                "1,024 x 40 KiB PNG input (> 32 MiB) must be rejected by Stage 1 PNG input budget",
+            );
+        assert!(matches!(over_err, GltfError::LimitExceeded(_)));
+
+        // (ii) Overlapping PNG spans:
+        //      - 1,024 overlapping 40 KiB spans -> rejected by `MAX_GLTF_TOTAL_PNG_INPUT_BYTES`!
+        //      - Small count of overlapping spans (`[0..len+16]` trailing garbage / `[4..len+4]` bad sig)
+        //        -> rejected pre-decode by `validate_png_chunk_framing`!
+        let mut padded_bin = small_png.clone();
+        padded_bin.extend_from_slice(&[0u8; 4096]);
+        let overlap_small_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": padded_bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": small_png.len() + 16 },
+                { "buffer": 0, "byteOffset": 4, "byteLength": small_png.len() }
+            ],
+            "images": [
+                { "bufferView": 0, "mimeType": "image/png" },
+                { "bufferView": 1, "mimeType": "image/png" }
+            ]
+        });
+        let overlap_err = decode_glb_bytes(&pack_custom_json_glb(&overlap_small_json, &padded_bin))
+            .expect_err("overlapping PNG span with trailing bytes must fail pre-decode framing");
+        assert!(matches!(overlap_err, GltfError::ImageDecode(_)));
+
+        // (iii) Unknown ancillary chunk (`foOb` > 64 KiB) & unknown critical chunk (`FOOB` 8 B):
+        let big_unknown =
+            splice_png_chunk_with_valid_crc(&small_png, b"foOb", &vec![0u8; 64 * 1024 + 1]);
+        let unk_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": big_unknown.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": big_unknown.len() }],
+            "images": [{ "bufferView": 0, "mimeType": "image/png" }]
+        });
+        let unk_err = decode_glb_bytes(&pack_custom_json_glb(&unk_json, &big_unknown))
+            .expect_err("foOb > 64 KiB must be rejected pre-decode");
+        assert!(matches!(unk_err, GltfError::LimitExceeded(_)));
+
+        let crit_unknown = splice_png_chunk_with_valid_crc(&small_png, b"FOOB", &[1, 2, 3, 4]);
+        assert!(matches!(
+            decode_png_bytes_with_metadata_policy(0, &crit_unknown, true),
+            Err(GltfError::ImageDecode(_))
+        ));
+
+        // (iv) Chunk spam (2,000 tiny ancillary chunks & 2,000 1-byte IDAT chunks) rejected pre-decode:
+        let mut anc_spam = Vec::with_capacity(small_png.len() + 2_000 * 12);
+        anc_spam.extend_from_slice(&small_png[..33]);
+        for _ in 0..2_000 {
+            anc_spam.extend_from_slice(&0u32.to_be_bytes());
+            anc_spam.extend_from_slice(b"foOb");
+            anc_spam.extend_from_slice(&0u32.to_be_bytes());
+        }
+        anc_spam.extend_from_slice(&small_png[33..]);
+        let spam_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": anc_spam.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": anc_spam.len() }],
+            "images": [{ "bufferView": 0, "mimeType": "image/png" }]
+        });
+        assert!(matches!(
+            decode_glb_bytes(&pack_custom_json_glb(&spam_json, &anc_spam)),
+            Err(GltfError::LimitExceeded(_))
+        ));
+
+        // (v) Compressed `iCCP` tested with ignore flags BOTH ON and OFF:
+        //     - `> 64 KiB` compressed `iCCP` is rejected pre-decode even when `ignore_metadata = false`!
+        let oversized_iccp_png =
+            splice_png_chunk_with_valid_crc(&small_png, b"iCCP", &vec![0u8; 70 * 1024]);
+        assert!(matches!(
+            decode_png_bytes_with_metadata_policy(0, &oversized_iccp_png, true),
+            Err(GltfError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            decode_png_bytes_with_metadata_policy(0, &oversized_iccp_png, false),
+            Err(GltfError::LimitExceeded(_))
+        ));
+
+        //     - `<= 64 KiB` valid RFC 1950 zlib `iCCP` inflating to ~4.03 MiB (`16,384 * 258 + 1` B):
+        //       succeeds cleanly when `ignore_metadata = true` AND fails closed via `png::Limits`
+        //       (`expected_rgba + 64 KiB = 65,552 B << 4 MiB`) when `ignore_metadata = false`!
+        let zlib_stream = build_valid_zlib_zero_bomb(16_384);
+        assert!(zlib_stream.len() < 32 * 1024);
+        let mut iccp_payload = b"sRGB\0\0".to_vec(); // NUL-terminated profile name + compression method 0
+        iccp_payload.extend_from_slice(&zlib_stream);
+        assert!(iccp_payload.len() <= engine_assets::MAX_PNG_ANCILLARY_CHUNK_BYTES);
+        let bomb_iccp_png = splice_png_chunk_with_valid_crc(&small_png, b"iCCP", &iccp_payload);
+
+        let img_ignored = decode_png_bytes_with_metadata_policy(0, &bomb_iccp_png, true)
+            .expect("<= 64 KiB compressed iCCP must decode cleanly when ignore_metadata=true");
+        assert_eq!((img_ignored.width, img_ignored.height), (2, 2));
+
+        let err_unignored = decode_png_bytes_with_metadata_policy(0, &bomb_iccp_png, false)
+            .expect_err(
+                "<= 64 KiB iCCP inflating to 4 MiB must hit png::Limits when ignore_metadata=false",
+            );
+        assert!(matches!(err_unignored, GltfError::ImageDecode(_)));
+    }
+
+    #[test]
+    fn glb_m3_r3_shared_deser_budgets_instanced_draw_budget_and_all_nits() {
+        // 1. Should-Fix 1a: `4,079` nodes x `2,049` children -> aborted mid-stream at cumulative entry 4,097!
+        let children_row: Vec<usize> = (1..=2049).collect();
+        let mut raw_children_json = Vec::from(&b"{\"asset\":{\"version\":\"2.0\"},\"nodes\":["[..]);
+        let row_bytes =
+            serde_json::to_vec(&serde_json::json!({ "children": children_row })).unwrap();
+        for i in 0..16 {
+            if i > 0 {
+                raw_children_json.push(b',');
+            }
+            raw_children_json.extend_from_slice(&row_bytes);
+        }
+        raw_children_json.extend_from_slice(b"]}");
+        let err_children = decode_glb_bytes(&pack_raw_bytes_glb(&raw_children_json, &[]))
+            .expect_err("cumulative node.children > MAX_GLTF_NODES must abort mid-stream");
+        assert!(matches!(err_children, GltfError::LimitExceeded(_)));
+
+        // 2. Should-Fix 1b: `1,024` meshes x `256` `{}` primitives -> aborted mid-stream at primitive 2,049!
+        let mut mesh_256 = Vec::from(&b"{\"primitives\":["[..]);
+        for p in 0..256 {
+            if p > 0 {
+                mesh_256.push(b',');
+            }
+            mesh_256.extend_from_slice(b"{}");
+        }
+        mesh_256.extend_from_slice(b"]}");
+        let mut raw_prims_json = Vec::from(&b"{\"asset\":{\"version\":\"2.0\"},\"meshes\":["[..]);
+        for m in 0..16 {
+            if m > 0 {
+                raw_prims_json.push(b',');
+            }
+            raw_prims_json.extend_from_slice(&mesh_256);
+        }
+        raw_prims_json.extend_from_slice(b"]}");
+        let err_prims = decode_glb_bytes(&pack_raw_bytes_glb(&raw_prims_json, &[]))
+            .expect_err("cumulative meshes[*].primitives > 2,048 must abort mid-stream");
+        assert!(matches!(err_prims, GltfError::LimitExceeded(_)));
+
+        // 3. Should-Fix 3: Stage 1 instanced draw-work budget (`MAX_GLTF_SCENE_INSTANCED_INDICES = 12,000,000`):
+        //    One 3,000-triangle (9,000-index) mesh instanced across 1,400 nodes = 12,600,000 > 12,000,000!
+        let mut tri_bin = vec![0u8; 36]; // 3 vertices (12 B each)
+        tri_bin[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        tri_bin[28..32].copy_from_slice(&1.0f32.to_le_bytes());
+        let idx_count = 9_000usize;
+        for k in 0..idx_count {
+            let v = u16::try_from(k % 3).unwrap();
+            tri_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let inst_nodes: Vec<Value> = (0..1_400)
+            .map(|_| serde_json::json!({ "mesh": 0 }))
+            .collect();
+        let inst_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": tri_bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": idx_count * 2 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": idx_count, "type": "SCALAR" }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "nodes": inst_nodes
+        });
+        let err_inst = decode_glb_bytes(&pack_custom_json_glb(&inst_json, &tri_bin)).expect_err(
+            "1,400 x 9,000 = 12.6M instanced indices must exceed MAX_GLTF_SCENE_INSTANCED_INDICES",
+        );
+        assert!(matches!(err_inst, GltfError::LimitExceeded(_)));
+
+        // 4. Nit 2: `"sparse": null` MUST be rejected just like `"sparse": { ... }`!
+        let sparse_null_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "sparse": null
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [{ "mesh": 0 }]
+        });
+        let err_sparse_null =
+            decode_glb_bytes(&pack_custom_json_glb(&sparse_null_json, &tri_bin[..36]))
+                .expect_err("`\"sparse\": null` must be rejected");
+        assert!(matches!(
+            err_sparse_null,
+            GltfError::UnsupportedAccessorFormat(_)
+        ));
+
+        // 5. Nit 3: 1 MiB attacker string (containing spoofed `__PATINA_GLTF_LIMIT__:`) in an integer
+        //    field must NOT misclassify as `LimitExceeded` and must NOT echo attacker bytes (`<= 200 B`)!
+        let mut attacker_str = String::from("__PATINA_GLTF_LIMIT__:spoof_");
+        attacker_str.push_str(&"A".repeat(1024 * 1024));
+        let bad_int_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": attacker_str
+        });
+        let err_bad_int = decode_glb_bytes(&pack_custom_json_glb(&bad_int_json, &[]))
+            .expect_err("1 MiB string in `scene` integer field must fail");
+        assert!(
+            matches!(err_bad_int, GltfError::JsonSyntax(_)),
+            "spoofed LIMIT_ERR_TAG inside JSON string must stay JsonSyntax, got {err_bad_int:?}"
+        );
+        let rendered_bad_int = err_bad_int.to_string();
+        assert!(
+            rendered_bad_int.len() <= 200 && !rendered_bad_int.contains("AAAA"),
+            "serde error must be <= 200 B with zero echoed attacker string, got len={}: {rendered_bad_int}",
+            rendered_bad_int.len()
+        );
+
+        // 6. Nit 4: Multi-megabyte external `uri` must be truncated (`err.to_string().len() < 256`)!
+        let huge_uri = format!(
+            "https://example.invalid/{}.bin",
+            "x".repeat(2 * 1024 * 1024)
+        );
+        let huge_uri_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 16, "uri": huge_uri }]
+        });
+        let err_uri = decode_glb_bytes(&pack_custom_json_glb(&huge_uri_json, &[]))
+            .expect_err("external URI must fail");
+        assert!(matches!(err_uri, GltfError::ExternalUriUnsupported(_)));
+        assert!(
+            err_uri.to_string().len() < 256,
+            "redacted URI error must be < 256 B, got {} B",
+            err_uri.to_string().len()
+        );
+
+        // 7. Nit 8: `buffers[0].byteLength = 16` inside a `64`-byte `BIN` chunk must reject a
+        //    `bufferView` reading `0..32` past `buffers[0].byteLength`!
+        let bin_64 = vec![0u8; 64];
+        let short_buf_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 16 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 32 }]
+        });
+        let err_short_buf = decode_glb_bytes(&pack_custom_json_glb(&short_buf_json, &bin_64))
+            .expect_err(
+                "bufferView exceeding buffers[0].byteLength=16 inside 64-byte BIN must fail",
+            );
+        assert!(matches!(err_short_buf, GltfError::InvalidReference(_)));
+
+        // 8. Nit 10: Distinguish diamond DAG (`MultipleParents(3)`) from true cycles (`NodeCycle`)!
+        let diamond_dag_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "nodes": [
+                { "children": [1, 2] },
+                { "children": [3] },
+                { "children": [3] },
+                {}
+            ]
+        });
+        let err_dag = decode_glb_bytes(&pack_custom_json_glb(&diamond_dag_json, &[]))
+            .expect_err("diamond DAG must fail");
+        assert_eq!(err_dag, GltfError::MultipleParents(3));
+
+        let cycle_2_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "nodes": [
+                { "children": [1] },
+                { "children": [0] }
+            ]
+        });
+        let err_cyc2 = decode_glb_bytes(&pack_custom_json_glb(&cycle_2_json, &[]))
+            .expect_err("0 <-> 1 cycle must fail");
+        assert!(matches!(err_cyc2, GltfError::NodeCycle(_)));
+
+        let stem_cycle_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "nodes": [
+                { "children": [1] },
+                { "children": [2] },
+                { "children": [1] }
+            ]
+        });
+        let err_stem_cyc = decode_glb_bytes(&pack_custom_json_glb(&stem_cycle_json, &[]))
+            .expect_err("0 -> 1 -> 2 -> 1 stem cycle must report NodeCycle, not MultipleParents");
+        assert_eq!(err_stem_cyc, GltfError::NodeCycle(1));
     }
 }

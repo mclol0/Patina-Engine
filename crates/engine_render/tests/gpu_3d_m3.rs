@@ -1375,11 +1375,31 @@ fn gpu_m3_2d_off_pin_round_trip_and_visual_proof_strip() {
     let d2_out_sha = sha256_hex(&post_d2_int);
     let d2_filt_sha = sha256_hex(&post_d2_filt);
     if strict_pinned {
-        assert_eq!(scene_sha, EXPECTED_2D_SCENE_SHA256);
-        assert_eq!(out_sha, EXPECTED_2D_OUTPUT_SHA256);
-        assert_eq!(d2_scene_sha, EXPECTED_2D_FRAC_D2_SCENE_SHA256);
-        assert_eq!(d2_out_sha, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256);
-        assert_eq!(d2_filt_sha, EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256);
+        assert_eq!(
+            scene_sha, EXPECTED_2D_SCENE_SHA256,
+            "gpu_3d_m3 post-3D Frame 1 (canonical_d1) SceneTarget SHA-256 mismatch on pinned driver backend={:?}",
+            adapter_info.backend
+        );
+        assert_eq!(
+            out_sha, EXPECTED_2D_OUTPUT_SHA256,
+            "gpu_3d_m3 post-3D Frame 1 (canonical_d1) 128x72 composite SHA-256 mismatch on pinned driver backend={:?}",
+            adapter_info.backend
+        );
+        assert_eq!(
+            d2_scene_sha, EXPECTED_2D_FRAC_D2_SCENE_SHA256,
+            "gpu_3d_m3 post-3D Frame 2 (frac_d2) SceneTarget SHA-256 mismatch on pinned driver backend={:?}",
+            adapter_info.backend
+        );
+        assert_eq!(
+            d2_out_sha, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+            "gpu_3d_m3 post-3D Frame 2 (frac_d2) 256x144 shift=(1,2) output SHA-256 mismatch on pinned driver backend={:?}",
+            adapter_info.backend
+        );
+        assert_eq!(
+            d2_filt_sha, EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256,
+            "gpu_3d_m3 post-3D Frame 2 (frac_d2) 192x108 sharp-bilinear sub_texel_frac output SHA-256 mismatch on pinned driver backend={:?}",
+            adapter_info.backend
+        );
         println!(
             "[gpu_3d_m3] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend={:?} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
             adapter_info.backend, adapter_info.name
@@ -1397,7 +1417,7 @@ fn gpu_m3_2d_off_pin_round_trip_and_visual_proof_strip() {
                 true,
                 &scene_sha,
                 &out_sha,
-                "frame=canonical_d1 conformant pins + M3->2D round-trip byte-identity verified",
+                "frame=canonical_d1 conformant invariants + M3->2D round-trip byte-identity verified",
             )
         );
         println!(
@@ -1407,7 +1427,7 @@ fn gpu_m3_2d_off_pin_round_trip_and_visual_proof_strip() {
                 &adapter_info,
                 true,
                 (&d2_scene_sha, &d2_out_sha, &d2_filt_sha),
-                "frame=frac_d2 conformant shift/sub_texel_frac pins + M3->2D round-trip byte-identity verified",
+                "frame=frac_d2 conformant shift/sub_texel_frac invariants + M3->2D round-trip byte-identity verified",
             )
         );
     }
