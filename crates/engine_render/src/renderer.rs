@@ -1080,6 +1080,14 @@ impl Renderer {
             crate::mesh3d::Mesh3dState::unplannable_shadow_warning_count,
         )
     }
+
+    #[doc(hidden)]
+    pub fn shadow_frame_bind_group_generation_3d(&self) -> u64 {
+        self.mesh3d.as_ref().map_or(
+            0,
+            crate::mesh3d::Mesh3dState::shadow_frame_bind_group_generation,
+        )
+    }
 }
 
 #[cfg(test)]

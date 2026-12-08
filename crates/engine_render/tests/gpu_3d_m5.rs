@@ -1657,6 +1657,42 @@ fn gpu_m5_emissive_post_bloom_halo_and_zero_2d_post_lights_or_post_fog_bleed() {
                 "g = 0.0 must extinguish {label} 3D emissive core to exact black"
             );
         }
+
+        // #2175 #2 / #2176 #2 (`g = 0.5` emissive linear-scaling pin killing quadratic `e * g * g`!):
+        // Standalone untextured `unlit: true` quad (`base_color: Color::BLACK`, `emissive: Color::WHITE`,
+        // `emissive_intensity: 0.5`) at `LookSettings::lights.intensity = 0.5` (`bloom.enabled = false`):
+        // True linear `e_3d = emissive_linear * g = 0.5 * 0.5 = 0.25` -> `137 ± 3` sRGB byte,
+        // whereas quadratic `e * g * g = 0.125` gives `~99` sRGB byte and unscaled `e = 0.5` gives `~188`!
+        let mut g05_assets = z_res.remove::<AssetServer>().unwrap();
+        let g05_quad = g05_assets.insert(single_sided_plus_z_quad(0.60, 0.60));
+        let g05_mat = g05_assets.insert(StandardMaterial3d {
+            base_color: Color::BLACK,
+            emissive: Color::WHITE,
+            emissive_intensity: 0.5,
+            unlit: true,
+            ..StandardMaterial3d::default()
+        });
+        let mut g05_world = World::new();
+        g05_world.spawn((cam.clone(), cam_tf));
+        g05_world.spawn((Transform::IDENTITY, Mesh3d::single(g05_quad, g05_mat)));
+        let mut g05_res = Resources::new();
+        g05_res.insert(viewport_for(logical_size, Color::BLACK));
+        g05_res.insert(g05_assets);
+        let mut look_g05 = mk_look(false);
+        look_g05.lights.intensity = 0.5;
+        g05_res.insert(look_g05);
+        let (_, _, _, out_g05, _) =
+            render_external(&mut renderer, &g05_world, &g05_res, out_size, true);
+        let (px0, py0) = world_to_pixel(Vec3::ZERO, &cam, &cam_tf, out_size).unwrap();
+        let px_g05 = pixel_at(&out_g05, out_size.x, px0, py0);
+        assert!(
+            (134..=140).contains(&px_g05[0])
+                && (134..=140).contains(&px_g05[1])
+                && (134..=140).contains(&px_g05[2])
+                && (luma_linear(px_g05) - 0.25).abs() < 0.015,
+            "g = 0.5 * emissive_intensity = 0.5 must yield linear 0.25 -> sRGB 137±3 (vs ~99 for e*g*g): got {px_g05:?} luma={:.4}",
+            luma_linear(px_g05)
+        );
     }
 }
 
@@ -2125,10 +2161,16 @@ fn gpu_m5_strict_golden_visual_proof_strip_and_2d_post_stack_round_trip() {
             }
         }
         let png = encode_rgba8_png(total_w as u32, ph as u32, &strip);
+        let backend_tag = match adapter_info.backend {
+            wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Gl => "gl",
+            other => panic!("unexpected GPU backend {other:?}"),
+        };
         std::fs::write(&strip_path, &png).expect("write M5_PROOF_PNG");
         println!(
-            "[gpu_3d_m5] wrote 3-panel M5 proof strip {} ({}x{}, {} bytes)",
+            "[gpu_3d_m5] wrote 3-panel M5 proof strip {} (backend={}, {}x{}, {} bytes)",
             strip_path,
+            backend_tag,
             total_w,
             ph,
             png.len()

@@ -1423,6 +1423,9 @@ def main() -> None:
                 "test gpu_m5_mikktspace_normal_map_directionality_scale_zero_and_mirrored_cw_parity ... ok",
                 "test gpu_m5_emissive_post_bloom_halo_and_zero_2d_post_lights_or_post_fog_bleed ... ok",
                 "test gpu_m5_strict_golden_visual_proof_strip_and_2d_post_stack_round_trip ... ok",
+                "[gpu_3d_m4] wrote M4 3-panel cascaded shadow proof strip",
+                "(backend=vulkan,",
+                "[gpu_3d_m5] wrote 3-panel M5 proof strip",
             ],
             require_regex_counts={
                 r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=true ": 1,
@@ -1448,15 +1451,14 @@ def main() -> None:
         verify_gpu_binary_passed_count("ci_step_mesh3d_show_output_vulkan", ci_m3d_vk, "gpu_3d_m4", 6)
         verify_gpu_binary_passed_count("ci_step_mesh3d_show_output_vulkan", ci_m3d_vk, "gpu_3d_m5", 5)
 
-        # Nit 9 (#2129): Live-test `gpu_3d_m4`'s 3D shadow-golden `SKIP`-banner path (single-space,
-        # exit 0 when `PATINA_REQUIRE_PINNED_SHA256=0`) and fail-closed non-zero exit (`101`) when
-        # `PATINA_REQUIRE_PINNED_SHA256=1` under `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`!
+        # Nit 9 (#2129) + #2175 Nit: Live-test the FULL `gpu_3d_m4` (6/6) and FULL `gpu_3d_m5` (5/5)
+        # suites under `PATINA_SIMULATE_UNPINNED_FOR_TEST=1 PATINA_REQUIRE_PINNED_SHA256=0` (verifying
+        # every non-golden test & single-space `SKIP` banner) plus fail-closed `101` with `REQUIRE=1`!
         sim_m4_out = run_step(
-            "live_probe_simulated_unpinned_m4_shadow_skip_banner",
+            "live_probe_simulated_unpinned_m4_full_suite_vulkan",
             [
                 "cargo",
                 "test",
-                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1464,7 +1466,6 @@ def main() -> None:
                 "mesh3d",
                 "--test",
                 "gpu_3d_m4",
-                "gpu_m4_deterministic_shadow_golden",
                 "--",
                 "--nocapture",
                 "--test-threads=1",
@@ -1477,12 +1478,16 @@ def main() -> None:
                 "PATINA_REQUIRE_PINNED_SHA256": "0",
                 "ENGINE_GPU_TESTS": "1",
             },
+            compact_show_output_chatter=True,
             require_regex_counts={
                 r"\[gpu_3d_m4\] SKIP exact SHA-256 digest check on unpinned adapter/driver: [^\n]+ shadow_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored(
-            "live_probe_simulated_unpinned_m4_shadow_skip_banner", sim_m4_out
+            "live_probe_simulated_unpinned_m4_full_suite_vulkan", sim_m4_out
+        )
+        verify_gpu_binary_passed_count(
+            "live_probe_simulated_unpinned_m4_full_suite_vulkan", sim_m4_out, "gpu_3d_m4", 6
         )
         for line in sim_m4_out.splitlines():
             if "[gpu_3d_m4] SKIP " in line:
@@ -1524,11 +1529,10 @@ def main() -> None:
         )
 
         sim_m5_vk_out = run_step(
-            "live_probe_simulated_unpinned_m5_golden_skip_banner_vulkan",
+            "live_probe_simulated_unpinned_m5_full_suite_vulkan",
             [
                 "cargo",
                 "test",
-                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1536,7 +1540,6 @@ def main() -> None:
                 "mesh3d",
                 "--test",
                 "gpu_3d_m5",
-                "gpu_m5_strict_golden",
                 "--",
                 "--nocapture",
                 "--test-threads=1",
@@ -1549,12 +1552,16 @@ def main() -> None:
                 "PATINA_REQUIRE_PINNED_SHA256": "0",
                 "ENGINE_GPU_TESTS": "1",
             },
+            compact_show_output_chatter=True,
             require_regex_counts={
                 r"\[gpu_3d_m5\] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend=Vulkan [^\n]+ m5_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored(
-            "live_probe_simulated_unpinned_m5_golden_skip_banner_vulkan", sim_m5_vk_out
+            "live_probe_simulated_unpinned_m5_full_suite_vulkan", sim_m5_vk_out
+        )
+        verify_gpu_binary_passed_count(
+            "live_probe_simulated_unpinned_m5_full_suite_vulkan", sim_m5_vk_out, "gpu_3d_m5", 5
         )
         for line in sim_m5_vk_out.splitlines():
             if "[gpu_3d_m5] SKIP " in line:
@@ -1615,16 +1622,16 @@ def main() -> None:
         m4w, m4h, m4buckets = decode_png_distinct_rgb5(M4_PROOF_STRIP_PNG)
         m5w, m5h, m5buckets = decode_png_distinct_rgb5(M5_PROOF_STRIP_PNG)
         emit(
-            f"M2_PROOF_STRIP={M2_PROOF_STRIP_PNG} BYTES={M2_PROOF_STRIP_PNG.stat().st_size} SHA256={m2_sha}"
+            f"M2_PROOF_STRIP={M2_PROOF_STRIP_PNG} BACKEND=vulkan BYTES={M2_PROOF_STRIP_PNG.stat().st_size} SHA256={m2_sha}"
         )
         emit(
-            f"M3_PROOF_STRIP={M3_PROOF_STRIP_PNG} BYTES={M3_PROOF_STRIP_PNG.stat().st_size} DIM={mw}x{mh} RGB5_BUCKETS={mbuckets} SHA256={m3_sha}"
+            f"M3_PROOF_STRIP={M3_PROOF_STRIP_PNG} BACKEND=vulkan BYTES={M3_PROOF_STRIP_PNG.stat().st_size} DIM={mw}x{mh} RGB5_BUCKETS={mbuckets} SHA256={m3_sha}"
         )
         emit(
-            f"M4_PROOF_STRIP={M4_PROOF_STRIP_PNG} BYTES={M4_PROOF_STRIP_PNG.stat().st_size} DIM={m4w}x{m4h} RGB5_BUCKETS={m4buckets} SHA256={m4_sha}"
+            f"M4_PROOF_STRIP={M4_PROOF_STRIP_PNG} BACKEND=vulkan BYTES={M4_PROOF_STRIP_PNG.stat().st_size} DIM={m4w}x{m4h} RGB5_BUCKETS={m4buckets} SHA256={m4_sha}"
         )
         emit(
-            f"M5_PROOF_STRIP={M5_PROOF_STRIP_PNG} BYTES={M5_PROOF_STRIP_PNG.stat().st_size} DIM={m5w}x{m5h} RGB5_BUCKETS={m5buckets} SHA256={m5_sha}"
+            f"M5_PROOF_STRIP={M5_PROOF_STRIP_PNG} BACKEND=vulkan BYTES={M5_PROOF_STRIP_PNG.stat().st_size} DIM={m5w}x{m5h} RGB5_BUCKETS={m5buckets} SHA256={m5_sha}"
         )
         ensure(
             (mw, mh) == (1928, 360) and mbuckets >= 30,
@@ -1774,11 +1781,10 @@ def main() -> None:
         verify_gpu_binary_passed_count("ci_step_mesh3d_show_output_gl", ci_m3d_gl, "gpu_3d_m5", 5)
 
         sim_m4_gl_out = run_step(
-            "live_probe_simulated_unpinned_m4_shadow_skip_banner_gl",
+            "live_probe_simulated_unpinned_m4_full_suite_gl",
             [
                 "cargo",
                 "test",
-                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1786,7 +1792,6 @@ def main() -> None:
                 "mesh3d",
                 "--test",
                 "gpu_3d_m4",
-                "gpu_m4_deterministic_shadow_golden",
                 "--",
                 "--nocapture",
                 "--test-threads=1",
@@ -1801,12 +1806,16 @@ def main() -> None:
                 "EGL_PLATFORM": "surfaceless",
                 "LIBGL_ALWAYS_SOFTWARE": "1",
             },
+            compact_show_output_chatter=True,
             require_regex_counts={
                 r"\[gpu_3d_m4\] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend=Gl [^\n]+ shadow_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored(
-            "live_probe_simulated_unpinned_m4_shadow_skip_banner_gl", sim_m4_gl_out
+            "live_probe_simulated_unpinned_m4_full_suite_gl", sim_m4_gl_out
+        )
+        verify_gpu_binary_passed_count(
+            "live_probe_simulated_unpinned_m4_full_suite_gl", sim_m4_gl_out, "gpu_3d_m4", 6
         )
         for line in sim_m4_gl_out.splitlines():
             if "[gpu_3d_m4] SKIP " in line:
@@ -1850,11 +1859,10 @@ def main() -> None:
         )
 
         sim_m5_gl_out = run_step(
-            "live_probe_simulated_unpinned_m5_golden_skip_banner_gl",
+            "live_probe_simulated_unpinned_m5_full_suite_gl",
             [
                 "cargo",
                 "test",
-                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1862,7 +1870,6 @@ def main() -> None:
                 "mesh3d",
                 "--test",
                 "gpu_3d_m5",
-                "gpu_m5_strict_golden",
                 "--",
                 "--nocapture",
                 "--test-threads=1",
@@ -1877,12 +1884,16 @@ def main() -> None:
                 "EGL_PLATFORM": "surfaceless",
                 "LIBGL_ALWAYS_SOFTWARE": "1",
             },
+            compact_show_output_chatter=True,
             require_regex_counts={
                 r"\[gpu_3d_m5\] SKIP exact SHA-256 digest check on unpinned adapter/driver: backend=Gl [^\n]+ m5_3d_output_sha256=[0-9a-f]{64} digest_matches_pinned=true \([^\n]+ exact SHA-256 pins not enforced on unpinned adapter": 1,
             },
         )
         verify_test_results_zero_unexpected_ignored(
-            "live_probe_simulated_unpinned_m5_golden_skip_banner_gl", sim_m5_gl_out
+            "live_probe_simulated_unpinned_m5_full_suite_gl", sim_m5_gl_out
+        )
+        verify_gpu_binary_passed_count(
+            "live_probe_simulated_unpinned_m5_full_suite_gl", sim_m5_gl_out, "gpu_3d_m5", 5
         )
         for line in sim_m5_gl_out.splitlines():
             if "[gpu_3d_m5] SKIP " in line:
@@ -2232,8 +2243,9 @@ def main() -> None:
         finally:
             shutil.rmtree(web_dir, ignore_errors=True)
 
-        # 8b. #2169 Item 11: `xtask size-report --release` 5 MB Brotli Wasm Budget Across All 7 Examples
-        run_step(
+        # 8b. #2169 Item 11 + #2175/#2176 #4: `xtask size-report --release` 5 MB Brotli Wasm Budget
+        #     Across All 7 Examples (emitting all 7 `SIZE_REPORT_ROW` lines into the receipt!)
+        size_report_out = run_step(
             "xtask_wasm_brotli_size_report_release",
             ["cargo", "run", "-q", "--locked", "-p", "xtask", "--", "size-report", "--release"],
             base_env,
@@ -2249,12 +2261,33 @@ def main() -> None:
             ],
             require_regex_counts={r"\|\s*PASS\s*\|": 7},
         )
+        size_table_rows = [
+            ln.strip()
+            for ln in size_report_out.splitlines()
+            if ln.strip().startswith("|")
+        ]
+        size_pass_rows = [ln for ln in size_table_rows if "| `"+"" in ln and "PASS" in ln]
+        for row_ln in size_table_rows:
+            emit(f"SIZE_REPORT_ROW {row_ln}")
+        ensure(
+            len(size_pass_rows) == 7,
+            f"Expected 7 PASS rows in xtask size-report table, got {len(size_pass_rows)}: {size_table_rows}",
+        )
 
-        # 9. Strictly Read-Only Local-Clone Downstream Workspace CI Gate Against `main` (#2169 Critical Isolation)
-        #    Uses `git clone --local --no-checkout` + `git checkout --detach <main_sha>` so ZERO writes
-        #    ever touch the downstream repository or its `.git/` directory!
+        # 9. Strictly Read-Only `--no-local` Clone Downstream Workspace CI Gate Against `main`
+        #    (`#2175` #1 / `#2176` #1: `git clone -q --no-local --no-checkout` + `git checkout --detach`
+        #    so ZERO hardlinks, `nlink`, or `ctime` modifications ever touch `<downstream>/.git/objects/**`!)
         downstream_repo = find_downstream_repo(WORKDIR)
-        check_root = PATINA_TMPDIR / "m5-downstream-readonly-clone"
+        ds_git_objects = downstream_repo / ".git" / "objects"
+        pre_objects_stat: dict[str, tuple[int, int]] = {}
+        if ds_git_objects.is_dir():
+            for obj_p in sorted(ds_git_objects.rglob("*")):
+                st = obj_p.lstat()
+                pre_objects_stat[str(obj_p.relative_to(ds_git_objects))] = (
+                    st.st_nlink,
+                    st.st_ctime_ns,
+                )
+        check_root = PATINA_TMPDIR / "m6-downstream-readonly-clone"
         downstream_wt = check_root / downstream_repo.name
         if check_root.exists():
             shutil.rmtree(check_root, ignore_errors=True)
@@ -2267,12 +2300,12 @@ def main() -> None:
             base_env,
         ).strip()
         run_step(
-            "downstream_readonly_local_clone",
+            "downstream_readonly_no_local_clone",
             [
                 "git",
                 "clone",
                 "-q",
-                "--local",
+                "--no-local",
                 "--no-checkout",
                 str(downstream_repo),
                 str(downstream_wt),
@@ -2322,7 +2355,7 @@ def main() -> None:
 
             emit(f"DOWNSTREAM_MAIN_SHA={ds_main_sha} DOWNSTREAM_CHECK_HEAD_SHA={ds_head}")
             emit(
-                f"DOWNSTREAM_WORKTREE_STATUS_LINES={0 if not ds_status else len(ds_status.splitlines())}"
+                f"DOWNSTREAM_CLONE_STATUS_LINES={0 if not ds_status else len(ds_status.splitlines())}"
             )
             emit(f"DOWNSTREAM_SIBLING_ENGINE_READLINK={resolved_engine}")
             emit(f"DOWNSTREAM_SIBLING_ENGINE_REV_PARSE={sibling_engine_sha}")
@@ -2399,7 +2432,7 @@ def main() -> None:
                 extra_env=ds_env,
                 compact_show_output_chatter=True,
             )
-            verify_test_results_zero_failed("downstream_test_locked", ds_test_out, min_passed=430)
+            verify_test_results_zero_failed("downstream_test_locked", ds_test_out, min_passed=438)
             if client_pkg:
                 run_step(
                     "downstream_wasm32_check_locked",
@@ -2420,6 +2453,22 @@ def main() -> None:
         finally:
             shutil.rmtree(check_root, ignore_errors=True)
             shutil.rmtree(DOWNSTREAM_TARGET_DIR, ignore_errors=True)
+
+        if ds_git_objects.is_dir():
+            post_objects_stat: dict[str, tuple[int, int]] = {}
+            for obj_p in sorted(ds_git_objects.rglob("*")):
+                st = obj_p.lstat()
+                post_objects_stat[str(obj_p.relative_to(ds_git_objects))] = (
+                    st.st_nlink,
+                    st.st_ctime_ns,
+                )
+            ensure(
+                post_objects_stat == pre_objects_stat,
+                "Downstream `.git/objects/**` nlink or ctime changed during --no-local clone verification!",
+            )
+            emit(
+                f"DOWNSTREAM_GIT_OBJECTS_ZERO_NLINK_CTIME_TOUCH=1 OBJECT_ENTRIES={len(post_objects_stat)}"
+            )
 
         emit(
             f"VERIFY_TOTAL_OUTPUT_BYTES={LOGGED_BYTES} TARGET_M5_COMPACT_RECEIPT_BYTES={TARGET_M5_COMPACT_RECEIPT_BYTES} TARGET_R3_RECEIPT_BYTES={TARGET_R3_RECEIPT_BYTES} MAX_RECEIPT_BYTES={MAX_RECEIPT_BYTES}"

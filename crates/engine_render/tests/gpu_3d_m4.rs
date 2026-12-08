@@ -2496,8 +2496,20 @@ fn gpu_m4_deterministic_shadow_golden_disabled_lifecycle_and_2d_round_trip() {
             }
         }
         let png_bytes = encode_rgba8_png(total_w as u32, ph as u32, &strip);
-        std::fs::write(&strip_path, png_bytes).expect("write M4_PROOF_PNG");
-        println!("[gpu_3d_m4] wrote M4 3-panel cascaded shadow proof strip to {strip_path}");
+        let backend_tag = match adapter_info.backend {
+            wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Gl => "gl",
+            other => panic!("unexpected GPU backend {other:?}"),
+        };
+        std::fs::write(&strip_path, &png_bytes).expect("write M4_PROOF_PNG");
+        println!(
+            "[gpu_3d_m4] wrote M4 3-panel cascaded shadow proof strip to {} (backend={}, {}x{}, {} bytes)",
+            strip_path,
+            backend_tag,
+            total_w,
+            ph,
+            png_bytes.len()
+        );
     }
 
     // Nit 5 (#2129): Re-activate a live `1024x512` shadow atlas right before transitioning to pure
@@ -3015,6 +3027,141 @@ fn gpu_m4_high_limit_4096_atlas_cascade1_variant_and_fallback_rebind_pins() {
     });
     res.insert(LightReference::new(&sun, sky));
 
+    // (0) #2175 #3 / #2176 #3 + #2169 Item 9 (`no-rebind` kill on BOTH Vulkan AND GL):
+    //     Verify exact backend-neutral `FrameShadowBinding3d` `wgpu::BindGroup` constructor
+    //     generation transitions `0 -> 1 (steady 1) -> 2 (disable) -> 3 (re-enable) -> 4 (pure-2D reset)`
+    //     on a fresh `Renderer` alongside Vulkan's `generate_allocator_report()` `>= 12 MiB`
+    //     physical `2048x2048` `Depth24Plus` deallocation proof!
+    assert_eq!(renderer.shadow_frame_bind_group_generation_3d(), 0);
+    res.insert(DirectionalShadowSettings3d::disabled());
+    let (_, s3d_off0, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    let _ = renderer
+        .gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(s3d_off0.shadow_atlas_bytes, 0);
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        0,
+        "Initial fallback bind group before any shadow atlas bind must remain at generation 0"
+    );
+    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
+
+    if adapter_info.backend == wgpu::Backend::Vulkan {
+        assert!(
+            renderer.gpu().device.generate_allocator_report().is_some(),
+            "Vulkan backend must expose wgpu::Device::generate_allocator_report() for physical shadow-atlas release proof"
+        );
+    }
+    let alloc_bytes = |r: &Renderer| -> Option<u64> {
+        let _ = r.gpu().device.poll(wgpu::PollType::wait_indefinitely());
+        r.gpu()
+            .device
+            .generate_allocator_report()
+            .map(|rep| rep.total_allocated_bytes)
+    };
+    let bytes_base_disabled = alloc_bytes(&renderer);
+
+    // Use `with_hardware_depth_bias(1, 1.0)` here so step (1) below (default `(2, 1.75)`)
+    // cleanly invalidates and re-counts its exact 2 active `(C0 Opaque/Ccw + C1 Mask/Cw)` variants.
+    let rebind_2048_cfg = DirectionalShadowSettings3d::one_cascade()
+        .with_resolution(2048)
+        .with_max_distance(20.0)
+        .with_hardware_depth_bias(1, 1.0);
+    res.insert(rebind_2048_cfg);
+    let (_, s3d_2048_on, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_2048_on.shadow_atlas_bytes, 2048 * 2048 * 4);
+    assert!(renderer.has_resident_shadow_atlas_3d());
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        1,
+        "First 2048x2048 shadow atlas bind must increment generation 0 -> 1"
+    );
+    // Steady-state frame at the same `2048x2048` atlas size MUST NOT rebuild `frame_bind_group`:
+    let (_, s3d_2048_steady, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_2048_steady.shadow_atlas_bytes, 2048 * 2048 * 4);
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        1,
+        "Steady-state 2048x2048 shadow frame must keep generation steady at 1"
+    );
+    let bytes_with_2048_atlas = alloc_bytes(&renderer);
+    if let (Some(base_b), Some(active_b)) = (bytes_base_disabled, bytes_with_2048_atlas) {
+        assert!(
+            active_b >= base_b + 12_000_000,
+            "Allocating 2048x2048 Depth24Plus shadow atlas must raise Vulkan total_allocated_bytes by >= 12 MB (base={base_b}, active={active_b})"
+        );
+    }
+
+    res.insert(DirectionalShadowSettings3d::disabled());
+    let (_, s3d_off, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_off.shadow_atlas_bytes, 0);
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        2,
+        "Disabling shadows must invoke create_frame_bind_group(fallback_view) and advance generation 1 -> 2 (no-rebind kill on Vulkan & GL)"
+    );
+    // Steady-state disabled frame MUST keep generation at `2`:
+    let (_, _, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(renderer.shadow_frame_bind_group_generation_3d(), 2);
+    let bytes_after_disable = alloc_bytes(&renderer);
+    if let (Some(active_b), Some(after_off_b)) = (bytes_with_2048_atlas, bytes_after_disable) {
+        assert!(
+            active_b.saturating_sub(after_off_b) >= 12_000_000,
+            "Disabling shadows must rebind fallback_shadow_view and free >= 12 MB of Vulkan shadow-atlas memory (active={active_b}, after_disable={after_off_b})"
+        );
+    }
+    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
+
+    res.insert(rebind_2048_cfg);
+    let (_, s3d_rearm, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
+    assert_eq!(s3d_rearm.shadow_atlas_bytes, 2048 * 2048 * 4);
+    assert!(renderer.has_resident_shadow_atlas_3d());
+    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        3,
+        "Re-enabling shadows must rebuild frame_bind_group and advance generation 2 -> 3"
+    );
+    let bytes_rearmed = alloc_bytes(&renderer);
+    if let (Some(after_off_b), Some(rearm_b)) = (bytes_after_disable, bytes_rearmed) {
+        assert!(
+            rearm_b >= after_off_b + 12_000_000,
+            "Re-arming 2048x2048 shadow atlas must re-allocate >= 12 MB on Vulkan (before={after_off_b}, rearmed={rearm_b})"
+        );
+    }
+
+    let empty_2d_world = World::new();
+    let mut res_2d_only = Resources::new();
+    res_2d_only.insert(vp.clone());
+    let (_, s3d_pure2d, _, _, has_3d) =
+        render_external(&mut renderer, &empty_2d_world, &res_2d_only, vp_size, true);
+    assert!(!has_3d);
+    assert_eq!(s3d_pure2d, RenderStats3d::default());
+    assert!(!renderer.has_resident_shadow_atlas_3d());
+    assert!(renderer.shadow_bind_group_uses_fallback_3d());
+    assert_eq!(
+        renderer.shadow_frame_bind_group_generation_3d(),
+        4,
+        "Pure-2D reset_inactive_frame must invoke create_frame_bind_group(fallback_view) and advance generation 3 -> 4 (no-rebind kill on Vulkan & GL)"
+    );
+    let (_, _, _, _, _) =
+        render_external(&mut renderer, &empty_2d_world, &res_2d_only, vp_size, true);
+    assert_eq!(renderer.shadow_frame_bind_group_generation_3d(), 4);
+    let bytes_after_pure2d = alloc_bytes(&renderer);
+    if let (Some(rearm_b), Some(pure2d_b)) = (bytes_rearmed, bytes_after_pure2d) {
+        assert!(
+            rearm_b.saturating_sub(pure2d_b) >= 12_000_000,
+            "Pure-2D reset_inactive_frame must rebind fallback_shadow_view and free >= 12 MB of Vulkan shadow-atlas memory (rearmed={rearm_b}, pure2d={pure2d_b})"
+        );
+    }
+    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
+
     // (1) Pin (d): Cascade 1 (`ci = 1 > 0`) MUST compile & draw its exclusive `Cw` + `Mask` variant!
     let c1_variant_cfg = DirectionalShadowSettings3d::two_cascades()
         .with_resolution(512)
@@ -3095,101 +3242,5 @@ fn gpu_m4_high_limit_4096_atlas_cascade1_variant_and_fallback_rebind_pins() {
         max_s * max_s * 4,
         "1-cascade 4096 request must clamp per-cascade S at MAX_SHADOW_CASCADE_RESOLUTION (2048x2048)"
     );
-
-    // (3) Pin (e) + #2169 Item 9 (`no-rebind` kill via Vulkan `generate_allocator_report()`):
-    //     First establish the zero-atlas baseline, allocate a `2048x2048` `Depth24Plus` (`16,777,216 B`)
-    //     atlas (`>= 12,000,000 B` rise in `total_allocated_bytes` on Vulkan), then prove BOTH
-    //     `DirectionalShadowSettings3d::disabled()` AND pure-2D `reset_inactive_frame` drop
-    //     `total_allocated_bytes` by `>= 12,000,000 B` immediately upon `device.poll`!
-    res.insert(DirectionalShadowSettings3d::disabled());
-    let (_, s3d_off0, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
-    let _ = renderer
-        .gpu()
-        .device
-        .poll(wgpu::PollType::wait_indefinitely());
-    assert_eq!(s3d_off0.shadow_atlas_bytes, 0);
-    assert!(!renderer.has_resident_shadow_atlas_3d());
-    assert!(renderer.shadow_bind_group_uses_fallback_3d());
-    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
-
-    if adapter_info.backend == wgpu::Backend::Vulkan {
-        assert!(
-            renderer.gpu().device.generate_allocator_report().is_some(),
-            "Vulkan backend must expose wgpu::Device::generate_allocator_report() for physical shadow-atlas release proof"
-        );
-    }
-    let alloc_bytes = |r: &Renderer| -> Option<u64> {
-        let _ = r.gpu().device.poll(wgpu::PollType::wait_indefinitely());
-        r.gpu()
-            .device
-            .generate_allocator_report()
-            .map(|rep| rep.total_allocated_bytes)
-    };
-    let bytes_base_disabled = alloc_bytes(&renderer);
-
-    res.insert(
-        DirectionalShadowSettings3d::one_cascade()
-            .with_resolution(2048)
-            .with_max_distance(20.0),
-    );
-    let (_, s3d_2048_on, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_2048_on.shadow_atlas_bytes, 2048 * 2048 * 4);
-    assert!(renderer.has_resident_shadow_atlas_3d());
-    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
-    let bytes_with_2048_atlas = alloc_bytes(&renderer);
-    if let (Some(base_b), Some(active_b)) = (bytes_base_disabled, bytes_with_2048_atlas) {
-        assert!(
-            active_b >= base_b + 12_000_000,
-            "Allocating 2048x2048 Depth24Plus shadow atlas must raise Vulkan total_allocated_bytes by >= 12 MB (base={base_b}, active={active_b})"
-        );
-    }
-
-    res.insert(DirectionalShadowSettings3d::disabled());
-    let (_, s3d_off, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_off.shadow_atlas_bytes, 0);
-    assert!(!renderer.has_resident_shadow_atlas_3d());
-    assert!(renderer.shadow_bind_group_uses_fallback_3d());
-    let bytes_after_disable = alloc_bytes(&renderer);
-    if let (Some(active_b), Some(after_off_b)) = (bytes_with_2048_atlas, bytes_after_disable) {
-        assert!(
-            active_b.saturating_sub(after_off_b) >= 12_000_000,
-            "Disabling shadows must rebind fallback_shadow_view and free >= 12 MB of Vulkan shadow-atlas memory (active={active_b}, after_disable={after_off_b})"
-        );
-    }
-    assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
-
-    res.insert(
-        DirectionalShadowSettings3d::one_cascade()
-            .with_resolution(2048)
-            .with_max_distance(20.0),
-    );
-    let (_, s3d_rearm, _, _, _) = render_external(&mut renderer, &world, &res, vp_size, true);
-    assert_eq!(s3d_rearm.shadow_atlas_bytes, 2048 * 2048 * 4);
-    assert!(renderer.has_resident_shadow_atlas_3d());
-    assert!(!renderer.shadow_bind_group_uses_fallback_3d());
-    let bytes_rearmed = alloc_bytes(&renderer);
-    if let (Some(after_off_b), Some(rearm_b)) = (bytes_after_disable, bytes_rearmed) {
-        assert!(
-            rearm_b >= after_off_b + 12_000_000,
-            "Re-arming 2048x2048 shadow atlas must re-allocate >= 12 MB on Vulkan (before={after_off_b}, rearmed={rearm_b})"
-        );
-    }
-
-    let empty_2d_world = World::new();
-    let mut res_2d_only = Resources::new();
-    res_2d_only.insert(vp);
-    let (_, s3d_pure2d, _, _, has_3d) =
-        render_external(&mut renderer, &empty_2d_world, &res_2d_only, vp_size, true);
-    assert!(!has_3d);
-    assert_eq!(s3d_pure2d, RenderStats3d::default());
-    assert!(!renderer.has_resident_shadow_atlas_3d());
-    assert!(renderer.shadow_bind_group_uses_fallback_3d());
-    let bytes_after_pure2d = alloc_bytes(&renderer);
-    if let (Some(rearm_b), Some(pure2d_b)) = (bytes_rearmed, bytes_after_pure2d) {
-        assert!(
-            rearm_b.saturating_sub(pure2d_b) >= 12_000_000,
-            "Pure-2D reset_inactive_frame must rebind fallback_shadow_view and free >= 12 MB of Vulkan shadow-atlas memory (rearmed={rearm_b}, pure2d={pure2d_b})"
-        );
-    }
     assert_eq!(uncaptured_errors.load(Ordering::SeqCst), 0);
 }

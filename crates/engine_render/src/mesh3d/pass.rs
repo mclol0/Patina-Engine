@@ -231,6 +231,7 @@ mod shadow_binding {
         shadow_atlas: Option<ShadowAtlasGpu3d>,
         frame_bind_group: wgpu::BindGroup,
         bound_shadow_atlas_size: Option<UVec2>,
+        rebind_generation: u64,
     }
 
     impl FrameShadowBinding3d {
@@ -253,8 +254,10 @@ mod shadow_binding {
                     fallback_view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    None,
                 ),
                 bound_shadow_atlas_size: None,
+                rebind_generation: 0,
             }
         }
 
@@ -297,6 +300,7 @@ mod shadow_binding {
                     &atlas.view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    Some(&mut self.rebind_generation),
                 );
                 self.bound_shadow_atlas_size = Some(desired_size);
             }
@@ -323,6 +327,7 @@ mod shadow_binding {
                     fallback_view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    Some(&mut self.rebind_generation),
                 );
                 self.bound_shadow_atlas_size = None;
             }
@@ -342,6 +347,10 @@ mod shadow_binding {
 
         pub(super) fn uses_fallback(&self) -> bool {
             self.bound_shadow_atlas_size.is_none()
+        }
+
+        pub(super) fn rebind_generation(&self) -> u64 {
+            self.rebind_generation
         }
 
         pub(super) fn resident_atlas_bytes(&self) -> u64 {
@@ -841,6 +850,12 @@ impl Mesh3dState {
     /// Returns `true` when `frame_bind_group` currently binds the `1×1` fallback shadow depth view.
     pub fn shadow_bind_group_uses_fallback(&self) -> bool {
         self.shadow_binding.uses_fallback()
+    }
+
+    /// Returns the cumulative number of post-init `wgpu::BindGroup` rebuilds executed inside
+    /// `create_frame_bind_group` for `(shadow_atlas <-> fallback_shadow_view)` transitions.
+    pub fn shadow_frame_bind_group_generation(&self) -> u64 {
+        self.shadow_binding.rebind_generation()
     }
 
     /// Cumulative number of edge-triggered unplannable-directional-shadow `warn` transitions emitted.
@@ -1609,6 +1624,7 @@ fn create_shadow_depth_texture(
     (texture, view)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_frame_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1617,7 +1633,11 @@ fn create_frame_bind_group(
     shadow_view: &wgpu::TextureView,
     shadow_comp_sampler: &wgpu::Sampler,
     shadow_buffer: &wgpu::Buffer,
+    rebind_generation: Option<&mut u64>,
 ) -> wgpu::BindGroup {
+    if let Some(gen_counter) = rebind_generation {
+        *gen_counter = gen_counter.saturating_add(1);
+    }
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mesh3d_frame_bg"),
         layout,
