@@ -7,22 +7,19 @@ use engine_render::palette::encode_test_png;
 use engine_render::{
     ExternalTarget, ExtractedCamera, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters,
     ExtractedSprite, ExtractedSprites, ExtractedView, FrameGlobals, GpuContext, LookQuality,
-    LookSettings, RenderSettings, RenderTarget, Renderer, SceneView, ShadowCaster,
-    ShadowResolveUniform, ShadowSettings, SpritePalette, SpriteRect, SpriteSortKey, caster_shadow,
-    decode_indexed_png, opaque_bounds, read_texture_r8, read_texture_rgba8, shadow_mask_cpu,
-    shadow_resolve_cpu,
+    LookSettings, RenderTarget, Renderer, SceneView, ShadowCaster, ShadowResolveUniform,
+    ShadowSettings, SpritePalette, SpriteRect, SpriteSortKey, caster_shadow, decode_indexed_png,
+    opaque_bounds, read_texture_r8, read_texture_rgba8, shadow_mask_cpu, shadow_resolve_cpu,
 };
 use glam::{Mat2, UVec2, Vec2, Vec3};
 
 const LOGICAL: UVec2 = UVec2::new(64, 36);
 const CAMERA: Vec2 = Vec2::new(32.0, 18.0);
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_look_shadow on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn output_texture(gpu: &GpuContext, size: UVec2, format: wgpu::TextureFormat) -> wgpu::Texture {

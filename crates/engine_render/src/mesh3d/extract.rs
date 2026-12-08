@@ -25,9 +25,14 @@ pub const MAX_DIR_LIGHTS_3D: usize = 4;
 
 /// Maximum parent-to-child ancestor chain depth evaluated during `Mesh3d`-scoped root-first
 /// `PreviousTransform` hierarchy interpolation (`ADR-0010` §1 & `M3`).
-pub const MAX_HIERARCHY_DEPTH_3D: usize = MAX_GLTF_HIERARCHY_DEPTH;
+///
+/// Includes `+ 16` headroom above [`MAX_GLTF_HIERARCHY_DEPTH`] (`256 + 16 = 272`) so a maximum-depth
+/// `256`-node `.glb` chain spawned under [`spawn_gltf_scene`]'s `scene_root` (plus outer game
+/// container entities) preserves its full ancestor chain cleanly.
+pub const MAX_HIERARCHY_DEPTH_3D: usize = MAX_GLTF_HIERARCHY_DEPTH + 16;
 
 static WARNED_NATIVE_RESOLUTION_PRE_M7: AtomicBool = AtomicBool::new(false);
+static WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D: AtomicBool = AtomicBool::new(false);
 
 /// Extracted active 3D camera for the current frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +129,10 @@ pub struct ExtractedScene3d {
     pub lights: ExtractedLightRig3d,
     /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
     pub meshes: Vec<ExtractedMeshItem3d>,
+    /// Per-frame memoization table reused across frames to avoid per-frame `HashMap` reallocations.
+    pub(crate) interp_cache: HashMap<u64, Mat4>,
+    /// Scratch ancestor walk buffer reused across frames.
+    pub(crate) scratch_chain: Vec<Entity>,
 }
 
 impl ExtractedScene3d {
@@ -310,10 +319,10 @@ fn resolve_interpolated_world_matrix_3d(
     alpha: f32,
     cache: &mut HashMap<u64, Mat4>,
     scratch_chain: &mut Vec<Entity>,
-) -> Mat4 {
+) -> Option<Mat4> {
     let leaf_bits = entity.to_bits().get();
     if let Some(&cached) = cache.get(&leaf_bits) {
-        return cached;
+        return Some(cached);
     }
 
     scratch_chain.clear();
@@ -328,8 +337,30 @@ fn resolve_interpolated_world_matrix_3d(
             hit_cached_ancestor = true;
             break;
         }
-        if scratch_chain.len() >= MAX_HIERARCHY_DEPTH_3D || scratch_chain.contains(&cur) {
-            break;
+        if scratch_chain.contains(&cur) {
+            if !WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    concat!(
+                        "engine_render::mesh3d: Parent hierarchy cycle detected at entity bits {}; ",
+                        "skipping cyclic 3D entity without caching partial matrices"
+                    ),
+                    leaf_bits
+                );
+            }
+            return None;
+        }
+        if scratch_chain.len() >= MAX_HIERARCHY_DEPTH_3D {
+            if !WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    concat!(
+                        "engine_render::mesh3d: Parent hierarchy depth exceeds MAX_HIERARCHY_DEPTH_3D ({}) ",
+                        "at entity bits {}; skipping overflowed 3D entity without caching partial matrices"
+                    ),
+                    MAX_HIERARCHY_DEPTH_3D,
+                    leaf_bits
+                );
+            }
+            return None;
         }
         scratch_chain.push(cur);
         match world.get::<&Parent>(cur) {
@@ -345,7 +376,34 @@ fn resolve_interpolated_world_matrix_3d(
         cache.insert(node.to_bits().get(), anchor_world);
     }
 
-    anchor_world
+    Some(anchor_world)
+}
+
+fn unparented_or_fallback_transform_3d(entity: Entity, world: &World, alpha: f32) -> Transform {
+    let tr = world.get::<&Transform>(entity).ok();
+    let prev = world.get::<&PreviousTransform>(entity).ok();
+    let glob = world.get::<&GlobalTransform>(entity).ok();
+    match (tr.as_deref(), prev.as_deref(), glob.as_deref()) {
+        (_, _, Some(g)) if world.get::<&Parent>(entity).is_ok() => {
+            let (scale, rotation, position) = g.0.to_scale_rotation_translation();
+            Transform {
+                position,
+                rotation: rotation.normalize(),
+                scale,
+            }
+        }
+        (Some(t), Some(p), _) => Transform::interpolate(&p.0, t, alpha),
+        (Some(t), None, _) => *t,
+        (None, _, Some(g)) => {
+            let (scale, rotation, position) = g.0.to_scale_rotation_translation();
+            Transform {
+                position,
+                rotation: rotation.normalize(),
+                scale,
+            }
+        }
+        _ => Transform::IDENTITY,
+    }
 }
 
 fn interpolate_camera_transform_3d(
@@ -356,25 +414,13 @@ fn interpolate_camera_transform_3d(
     scratch_chain: &mut Vec<Entity>,
 ) -> Transform {
     if world.get::<&Parent>(entity).is_err() {
-        let tr = world.get::<&Transform>(entity).ok();
-        let prev = world.get::<&PreviousTransform>(entity).ok();
-        let glob = world.get::<&GlobalTransform>(entity).ok();
-        return match (tr.as_deref(), prev.as_deref(), glob.as_deref()) {
-            (Some(t), Some(p), _) => Transform::interpolate(&p.0, t, alpha),
-            (Some(t), None, _) => *t,
-            (None, _, Some(g)) => {
-                let (scale, rotation, position) = g.0.to_scale_rotation_translation();
-                Transform {
-                    position,
-                    rotation: rotation.normalize(),
-                    scale,
-                }
-            }
-            _ => Transform::IDENTITY,
-        };
+        return unparented_or_fallback_transform_3d(entity, world, alpha);
     }
-    let world_mat =
-        resolve_interpolated_world_matrix_3d(entity, world, alpha, cache, scratch_chain);
+    let Some(world_mat) =
+        resolve_interpolated_world_matrix_3d(entity, world, alpha, cache, scratch_chain)
+    else {
+        return unparented_or_fallback_transform_3d(entity, world, alpha);
+    };
     let (scale, rotation, position) = world_mat.to_scale_rotation_translation();
     Transform {
         position,
@@ -417,39 +463,41 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         return;
     };
 
-    let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
-    let mut interp_cache: HashMap<u64, Mat4> = HashMap::new();
-    let mut scratch_chain: Vec<Entity> = Vec::with_capacity(8);
-
-    let cam_transform = interpolate_camera_transform_3d(
-        cam_entity,
-        world,
-        alpha,
-        &mut interp_cache,
-        &mut scratch_chain,
-    );
-
     if matches!(camera.resolution, RenderResolution3d::Native { .. }) {
         if !WARNED_NATIVE_RESOLUTION_PRE_M7.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                "engine_render::mesh3d: RenderResolution3d::Native lands in M7; falling back to                  Route A2 (PixelArtSceneTarget) until M7"
-            );
+            log::warn!(concat!(
+                "engine_render::mesh3d: RenderResolution3d::Native lands in M7; falling back to ",
+                "Route A2 (PixelArtSceneTarget) until M7"
+            ));
         }
         camera.resolution = RenderResolution3d::PixelArtSceneTarget;
     }
 
-    // Reuse previous frame's vectors when already active to avoid per-frame reallocations.
+    // Reuse previous frame's vectors & interpolation memoization allocations when already active.
     let mut scene = render_world
         .remove::<ExtractedScene3d>()
         .unwrap_or_else(|| ExtractedScene3d {
             camera: ExtractedCamera3d {
                 entity_bits: cam_bits,
                 camera: camera.clone(),
-                transform: cam_transform,
+                transform: Transform::IDENTITY,
             },
             lights: ExtractedLightRig3d::default(),
             meshes: Vec::new(),
+            interp_cache: HashMap::new(),
+            scratch_chain: Vec::with_capacity(16),
         });
+    scene.interp_cache.clear();
+    scene.scratch_chain.clear();
+
+    let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
+    let cam_transform = interpolate_camera_transform_3d(
+        cam_entity,
+        world,
+        alpha,
+        &mut scene.interp_cache,
+        &mut scene.scratch_chain,
+    );
     scene.camera = ExtractedCamera3d {
         entity_bits: cam_bits,
         camera,
@@ -541,13 +589,15 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             if hidden(vis, inh) {
                 continue;
             }
-            let world_matrix = resolve_interpolated_world_matrix_3d(
+            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
                 entity,
                 world,
                 alpha,
-                &mut interp_cache,
-                &mut scratch_chain,
-            );
+                &mut scene.interp_cache,
+                &mut scene.scratch_chain,
+            ) else {
+                continue;
+            };
             if !world_matrix.is_finite() {
                 continue;
             }

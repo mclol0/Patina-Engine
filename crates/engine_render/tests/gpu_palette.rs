@@ -10,10 +10,11 @@ use std::collections::HashMap;
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use engine_core::{Color, RenderLayer};
 use engine_render::palette::encode_test_png;
+mod common;
+
 use engine_render::{
-    ExtractedSprite, GpuContext, RenderSettings, SceneTarget, SceneView, SpriteBatcher,
-    SpritePalette, SpriteSortKey, decode_indexed_png, encode_world_2d_pass, index_texels,
-    palette_lookup, read_texture_rgba8,
+    ExtractedSprite, SceneTarget, SceneView, SpriteBatcher, SpritePalette, SpriteSortKey,
+    decode_indexed_png, encode_world_2d_pass, index_texels, palette_lookup, read_texture_rgba8,
 };
 use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
 
@@ -77,10 +78,7 @@ fn sprite(
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn palette_remap_renders_exact_pixels_with_per_instance_rows() {
-    let gpu = GpuContext::new_headless_blocking(&RenderSettings::default())
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_palette on {:?}: {}", info.backend, info.name);
+    let gpu = common::gpu();
 
     // A 3x2 PNG-8 (odd width: exercises unaligned R8 rows) whose own PLTE is irrelevant.
     let indices = [0u8, 1, 2, 3, 2, 1];

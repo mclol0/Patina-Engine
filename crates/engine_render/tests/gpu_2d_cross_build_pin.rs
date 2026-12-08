@@ -13,14 +13,15 @@ mod common;
 
 use common::{
     AZURE_RGBA, CANONICAL_CLEAR_RGBA, CANONICAL_OUTPUT_SIZE, CORAL_RGBA,
-    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256,
-    EXPECTED_2D_SCENE_SHA256, FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE,
-    FRAC_D2_INT_OUTPUT_SIZE, GOLD_RGBA, assert_conformant_canonical_2d_frame,
-    assert_conformant_fractional_density2_2d_frame, build_canonical_2d_fixture,
+    EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+    EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
+    FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE, FRAC_D2_INT_OUTPUT_SIZE, GOLD_RGBA,
+    assert_conformant_canonical_2d_frame, assert_conformant_fractional_density2_2d_frame,
+    build_2d_fixture_with_camera_and_density, build_canonical_2d_fixture,
     build_fractional_density2_2d_fixture, canonical_ground_texel,
     check_conformant_canonical_2d_frame, check_conformant_fractional_density2_2d_frame,
     check_expected_backend, enforce_pinned_sha256_policy, enforce_pinned_sha256_policy_with_sim,
-    format_unpinned_2d_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner_expected,
+    format_unpinned_2d_frac_d2_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner,
     gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, parse_require_pinned_sha256,
     parse_simulate_unpinned_for_test, resolve_expected_backend,
     resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
@@ -31,7 +32,7 @@ use engine_render::{
     ExternalTarget, RenderTarget, Renderer, extract_lighting, extract_look, extract_sprites,
     extract_view_zoom, read_texture_rgba8, wgpu,
 };
-use glam::IVec2;
+use glam::{IVec2, Vec2};
 
 fn make_valid_synthetic_filt_192x108() -> Vec<u8> {
     let mut buf = vec![0u8; (192 * 108 * 4) as usize];
@@ -323,6 +324,49 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
     );
     assert!(!skip_differing_out.contains("  "));
     assert!(skip_differing_out.contains("digest_matches_pinned=false"));
+
+    // Verify zero multi-space runs across ALL fail-closed error strings + 3-digest frac_d2 SKIP banner:
+    for err_msg in [
+        resolve_expected_backend(None, None).unwrap_err(),
+        resolve_expected_backend(Some("vk"), None).unwrap_err(),
+        resolve_expected_backend(None, Some("dx12")).unwrap_err(),
+        enforce_pinned_sha256_policy_with_sim(&real_homebase_vk, Some("1"), Some("1")).unwrap_err(),
+    ] {
+        assert!(
+            !err_msg.contains("  "),
+            "fail-closed error string must contain zero multi-space runs, got: {err_msg:?}"
+        );
+    }
+    let skip_d2_ok = format_unpinned_2d_frac_d2_sha256_skip_banner(
+        "gpu_2d_cross_build_pin",
+        &noble_updates_llvm20,
+        false,
+        (
+            EXPECTED_2D_FRAC_D2_SCENE_SHA256,
+            EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+            EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256,
+        ),
+        "frame=frac_d2 conformant pins verified",
+    );
+    assert!(!skip_d2_ok.contains("  "));
+    assert!(skip_d2_ok.contains(&format!(
+        "filt_output_sha256={EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256}"
+    )));
+    assert!(skip_d2_ok.contains("digest_matches_pinned=true"));
+
+    let skip_d2_bad_filt = format_unpinned_2d_frac_d2_sha256_skip_banner(
+        "gpu_2d_cross_build_pin",
+        &noble_updates_llvm20,
+        true,
+        (
+            EXPECTED_2D_FRAC_D2_SCENE_SHA256,
+            EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+            altered_sha,
+        ),
+        "frame=frac_d2 conformant pins verified",
+    );
+    assert!(!skip_d2_bad_filt.contains("  "));
+    assert!(skip_d2_bad_filt.contains("digest_matches_pinned=false"));
 }
 
 #[test]
@@ -516,7 +560,50 @@ fn cross_build_2d_fractional_camera_density2_matches_sha256_and_shift_on_vulkan_
 
     let scene_sha = sha256_hex(&scene_bytes);
     let int_out_sha = sha256_hex(&int_out_bytes);
+    let filt_out_sha = sha256_hex(&filt_out_bytes);
     let mesh3d_enabled = cfg!(feature = "mesh3d");
+
+    // Live GPU sensitivity pin for `sub_texel_frac`: nudging `Camera2d.x` from `32.25` to `32.255`
+    // at `scene_density: 2` shifts `frac.x` by `+0.01` (`0.50 -> 0.51`), leaving `texel_origin = (0, 0)`
+    // (`SceneTarget`) AND `shift = (1, 2)` (`256x144` integer output) 100% unchanged while altering
+    // the `192x108` sharp-bilinear composite (`nudged_filt_bytes != filt_out_bytes`)!
+    {
+        let (_vp_nudge, world_nudge, res_nudge) =
+            build_2d_fixture_with_camera_and_density(Vec2::new(32.255, 18.375), 2);
+        let mut rw_nudge = Resources::new();
+        extract_look(&world_nudge, &res_nudge, &mut rw_nudge);
+        extract_lighting(&world_nudge, &res_nudge, &mut rw_nudge);
+        extract_sprites(&world_nudge, &res_nudge, &mut rw_nudge);
+        extract_view_zoom(&world_nudge, &res_nudge, &mut rw_nudge);
+        #[cfg(feature = "mesh3d")]
+        engine_render::mesh3d::extract_mesh3d(&world_nudge, &res_nudge, &mut rw_nudge);
+
+        let nudged_int_stats = renderer.render_frame(&rw_nudge, &res_nudge, &int_target);
+        assert_eq!(nudged_int_stats.shift, FRAC_D2_EXPECTED_SHIFT);
+        let nudged_scene_bytes =
+            read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap();
+        let nudged_int_bytes = read_texture_rgba8(renderer.gpu(), &int_out_tex).unwrap();
+        assert_eq!(
+            nudged_scene_bytes, scene_bytes,
+            "+0.01 sub_texel_frac nudge must leave SceneTarget byte-identical"
+        );
+        assert_eq!(
+            nudged_int_bytes, int_out_bytes,
+            "+0.01 sub_texel_frac nudge must leave 256x144 shift=(1,2) output byte-identical"
+        );
+
+        let _ = renderer.render_frame(&rw_nudge, &res_nudge, &filt_target);
+        let nudged_filt_bytes = read_texture_rgba8(renderer.gpu(), &filt_out_tex).unwrap();
+        assert_ne!(
+            nudged_filt_bytes, filt_out_bytes,
+            "+0.01 sub_texel_frac nudge must change 192x108 sharp-bilinear output bytes"
+        );
+        assert_ne!(
+            sha256_hex(&nudged_filt_bytes),
+            filt_out_sha,
+            "+0.01 sub_texel_frac nudge must change 192x108 sharp-bilinear SHA-256"
+        );
+    }
 
     if strict_pinned {
         assert_eq!(
@@ -531,22 +618,24 @@ fn cross_build_2d_fractional_camera_density2_matches_sha256_and_shift_on_vulkan_
             "Frame 2 (frac_d2) 256x144 shifted output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
             renderer.gpu().backend()
         );
+        assert_eq!(
+            filt_out_sha,
+            EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256,
+            "Frame 2 (frac_d2) 192x108 sharp-bilinear sub_texel_frac output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            renderer.gpu().backend()
+        );
         println!(
-            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={int_out_sha}",
+            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={int_out_sha} filt_output_sha256={filt_out_sha}",
             adapter_info.backend, adapter_info.name
         );
     } else {
         println!(
             "{}",
-            format_unpinned_2d_sha256_skip_banner_expected(
+            format_unpinned_2d_frac_d2_sha256_skip_banner(
                 "gpu_2d_cross_build_pin",
                 &adapter_info,
                 mesh3d_enabled,
-                (&scene_sha, &int_out_sha),
-                (
-                    EXPECTED_2D_FRAC_D2_SCENE_SHA256,
-                    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
-                ),
+                (&scene_sha, &int_out_sha, &filt_out_sha),
                 "frame=frac_d2 conformant density-2 shift=(1,2) & sub_texel_frac=(0.5,0.75) pins verified",
             )
         );

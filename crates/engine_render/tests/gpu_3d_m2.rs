@@ -3,9 +3,10 @@
 //! 1. Cross-crate `SceneView::view_proj_oblique` vs `engine_mesh::oblique_view_proj_xyh`
 //!    `f32::to_bits()` exact equality pin.
 //! 2. `extract_mesh3d` zero-3D / inactive-camera absence & active-camera `(order, Entity)` tie-break.
-//! 3. Vulkan & GL 2D byte-identity off-pin and cross-build `SHA-256` hash pin (`--features mesh3d`
-//!    enabled, no active `Camera3d`, including round-trip recovery after rendering a 3D frame on
-//!    the same `Renderer`).
+//! 3. Vulkan & GL 2D byte-identity off-pin (`--features mesh3d` enabled, no active `Camera3d`,
+//!    conformant-rasterizer texel/overlap/margin-ring pins + same-driver 3D->2D round-trip
+//!    byte-identity on every backend; checked-in 64-hex `SHA-256` `STRICT` on Homebase Mesa
+//!    `llvmpipe` `LLVM 21.1.8` Vulkan + GL and centralized `SKIP` banner elsewhere).
 //! 4. `Route A2` (`PixelArtSceneTarget`) GPU `Depth24Plus` order-independent Z-occlusion,
 //!    inner `(1, 1)` `W*D × H*D` viewport / `1 px` untouched margin ring, `FrontFace::Cw`
 //!    mirrored-winding mesh draw, and `World2d` default-`Camera2d` 2D overlay coexistence
@@ -392,7 +393,7 @@ fn cpu_stylized_e_ref_up_matches_adr0007_cpu_shade_e_ref_to_bits() {
             .get::<ExtractedScene3d>()
             .expect("active Camera3d extracts scene");
 
-        let unit_dir = light_ref.sun_direction.normalize();
+        let unit_dir = light_ref.sun_direction.try_normalize().unwrap_or(Vec3::Z);
         let cpu_ref = CpuReference {
             lights: vec![CpuDirectional {
                 l: unit_dir.to_array(),

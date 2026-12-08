@@ -3,10 +3,12 @@
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Color, Resources, ScalingMode, Transform, ViewportConfig, World};
+mod common;
+
 use engine_render::{
-    Camera2d, ExternalTarget, ExtractedLook, FrameGlobals, GpuContext, LookQuality, LookSettings,
-    RenderSettings, RenderTarget, Renderer, Sprite, SpriteSway, WindSettings, extract_sprites,
-    read_texture_rgba8, sway_row_shift_texels,
+    Camera2d, ExternalTarget, ExtractedLook, FrameGlobals, LookQuality, LookSettings, RenderTarget,
+    Renderer, Sprite, SpriteSway, WindSettings, extract_sprites, read_texture_rgba8,
+    sway_row_shift_texels,
 };
 use glam::{UVec2, Vec2};
 
@@ -37,10 +39,7 @@ fn striped_image(w: u32, h: u32) -> ImageAsset {
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn sway_shears_whole_texel_rows_and_pins_the_foot() {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_look_sway on {:?}: {}", info.backend, info.name);
+    let gpu = common::gpu();
 
     let vp = ViewportConfig {
         internal_size: LOGICAL,

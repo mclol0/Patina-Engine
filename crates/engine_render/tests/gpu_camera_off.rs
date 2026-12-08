@@ -17,21 +17,19 @@ use engine_core::{
 };
 use engine_render::{
     BloomSettings, Camera2d, CameraCommandQueue, CameraFollow, CameraRigComponent, CameraRigPlugin,
-    CameraZoom, ExternalTarget, GpuContext, GradeSettings, LookSettings, RenderSettings,
-    RenderTarget, Renderer, ShadowCaster, ShadowSettings, Sprite, SpriteSway, VignetteSettings,
-    WindSettings, extract_lighting, extract_look, extract_sprites, extract_view_zoom,
-    grade_lut_identity, read_texture_rgba8,
+    CameraZoom, ExternalTarget, GpuContext, GradeSettings, LookSettings, RenderTarget, Renderer,
+    ShadowCaster, ShadowSettings, Sprite, SpriteSway, VignetteSettings, WindSettings,
+    extract_lighting, extract_look, extract_sprites, extract_view_zoom, grade_lut_identity,
+    read_texture_rgba8,
 };
 use glam::{UVec2, Vec2};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_camera_off on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn viewport(density: u32) -> ViewportConfig {

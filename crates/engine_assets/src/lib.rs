@@ -188,9 +188,9 @@ impl ImageAsset {
         }
     }
 
-    /// Decodes a PNG byte slice into straight-alpha `RGBA8`.
+    /// Decodes a PNG byte slice into straight-alpha `RGBA8` (ignoring `iCCP`/text bombs).
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, AssetDecodeError> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut decoder = new_bounded_png_decoder(bytes, 4)?;
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder
             .read_info()
@@ -260,7 +260,7 @@ impl Asset for IndexedImageAsset {}
 impl IndexedImageAsset {
     /// Decodes an indexed (`ColorType::Indexed`, 1/2/4/8-bit) or grayscale PNG into `1 byte/px` `R8` indices.
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, AssetDecodeError> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut decoder = new_bounded_png_decoder(bytes, 1)?;
         // Keep `Transformations::IDENTITY` so `png` does NOT expand indexed palettes into RGB!
         decoder.set_transformations(png::Transformations::IDENTITY);
         let mut reader = decoder
@@ -1016,6 +1016,45 @@ impl Plugin for AssetPlugin {
             }
         });
     }
+}
+
+/// Inspects the 8-byte PNG signature and 13-byte `IHDR` header to bound `png::Decoder` auxiliary
+/// memory to `width * height * bytes_per_pixel + 64 KiB` and ignore `iCCP` and text metadata bombs.
+fn new_bounded_png_decoder(
+    bytes: &[u8],
+    bytes_per_pixel: u64,
+) -> Result<png::Decoder<std::io::Cursor<&[u8]>>, AssetDecodeError> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
+        return Err(AssetDecodeError::Png(
+            "invalid or truncated PNG signature".into(),
+        ));
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if &bytes[12..16] != b"IHDR" || ihdr_len != 13 {
+        return Err(AssetDecodeError::Png(
+            "missing or invalid 13-byte PNG IHDR chunk".into(),
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err(AssetDecodeError::Png(format!(
+            "zero-dimension PNG ({width}x{height})"
+        )));
+    }
+    let expected_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(bytes_per_pixel))
+        .and_then(|b| usize::try_from(b).ok())
+        .ok_or_else(|| AssetDecodeError::Png("PNG output buffer size overflow".into()))?;
+    let limits = png::Limits {
+        bytes: expected_bytes.saturating_add(64 * 1024),
+    };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_ignore_text_chunk(true);
+    Ok(decoder)
 }
 
 #[cfg(test)]

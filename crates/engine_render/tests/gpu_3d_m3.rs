@@ -22,14 +22,15 @@ use engine_core::{
 };
 use engine_ecs::Parent;
 use engine_mesh::{
-    Camera3d, GlbMeshEntry, GlbNodeEntry, GltfError, MAX_GLTF_TOTAL_INDICES,
-    MAX_GLTF_TOTAL_VERTICES, Mesh3d, MeshAsset, OrbitFlyCameraController, Projection3d,
-    RenderResolution3d, ShadingModel3d, SkyMode3d, StandardMaterial3d, Vertex3d, box_mesh,
-    cylinder, decode_glb_bytes, encode_multi_node_glb, load_glb_from_bytes, plane,
+    Camera3d, GlbMeshEntry, GlbNodeEntry, GltfError, MAX_GLTF_HIERARCHY_DEPTH,
+    MAX_GLTF_TOTAL_INDICES, MAX_GLTF_TOTAL_VERTICES, Mesh3d, MeshAsset, OrbitFlyCameraController,
+    Projection3d, RenderResolution3d, ShadingModel3d, SkyMode3d, StandardMaterial3d, Vertex3d,
+    box_mesh, cylinder, decode_glb_bytes, encode_multi_node_glb, load_glb_from_bytes, plane,
     srgb_channel_to_linear, torus, uv_sphere,
 };
 use engine_render::mesh3d::{
-    ExtractedScene3d, Mesh3dFrameStats, build_cpu_mipmap_chain, extract_mesh3d, spawn_gltf_scene,
+    ExtractedScene3d, MAX_HIERARCHY_DEPTH_3D, Mesh3dFrameStats, build_cpu_mipmap_chain,
+    extract_mesh3d, spawn_gltf_scene,
 };
 use engine_render::{
     DirectionalLight, ExternalTarget, RenderFrameStats, RenderTarget, Renderer, SkyLight,
@@ -40,13 +41,13 @@ use glam::{Quat, UVec2, Vec2, Vec3};
 mod common;
 
 use common::{
-    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256,
-    EXPECTED_2D_SCENE_SHA256, FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE,
-    FRAC_D2_INT_OUTPUT_SIZE, assert_conformant_canonical_2d_frame,
-    assert_conformant_fractional_density2_2d_frame, build_canonical_2d_fixture,
-    build_fractional_density2_2d_fixture, format_unpinned_2d_sha256_skip_banner,
-    format_unpinned_2d_sha256_skip_banner_expected, gpu, gpu_with_info,
-    resolve_pinned_sha256_policy_from_env, sha256_hex,
+    EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+    EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
+    FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE, FRAC_D2_INT_OUTPUT_SIZE,
+    assert_conformant_canonical_2d_frame, assert_conformant_fractional_density2_2d_frame,
+    build_canonical_2d_fixture, build_fractional_density2_2d_fixture,
+    format_unpinned_2d_frac_d2_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner, gpu,
+    gpu_with_info, resolve_pinned_sha256_policy_from_env, sha256_hex,
 };
 
 const LOGICAL_SMALL: UVec2 = UVec2::new(64, 36);
@@ -270,7 +271,7 @@ fn time_with_alpha(alpha_millis_of_100: u64) -> Time {
 #[test]
 fn cpu_reused_accessor_glb_negative_mipmap_and_hierarchy_interpolation_pins() {
     // (a) Reused-accessor amplification bomb (> MAX_GLTF_TOTAL_VERTICES & > MAX_GLTF_TOTAL_INDICES):
-    let shared_verts = 2_500usize;
+    let shared_verts = 2_502usize; // divisible by 3 for valid TRIANGLES
     let bin_v = vec![0u8; shared_verts * 12];
     let prim_copies = (MAX_GLTF_TOTAL_VERTICES / shared_verts) + 1; // 801 primitives -> 2,002,500 > 2,000,000
     let mut meshes_v = Vec::new();
@@ -461,16 +462,122 @@ fn cpu_reused_accessor_glb_negative_mipmap_and_hierarchy_interpolation_pins() {
         );
     }
 
-    // Malformed cycle guard (`cyc_a -> cyc_b -> cyc_a`): must terminate without hanging!
+    // Malformed cycle guard (`cyc_a -> cyc_b -> cyc_a`): must terminate without hanging and skip
+    // cyclic `cyc_a` cleanly without polluting `interp_cache`!
     let cyc_a = world.spawn((
         Transform::from_xyz(1.0, 0.0, 0.0),
-        Mesh3d::single(mesh_h, mat_h),
+        Mesh3d::single(mesh_h.clone(), mat_h.clone()),
     ));
     let cyc_b = world.spawn((Parent(cyc_a), Transform::from_xyz(1.0, 0.0, 0.0)));
     let _ = world.insert_one(cyc_a, Parent(cyc_b));
     let mut rw_cyc = Resources::new();
     extract_mesh3d(&world, &Resources::new(), &mut rw_cyc);
-    assert_eq!(rw_cyc.get::<ExtractedScene3d>().unwrap().meshes.len(), 2);
+    let cyc_scene = rw_cyc.get::<ExtractedScene3d>().unwrap();
+    assert_eq!(cyc_scene.meshes.len(), 1);
+    assert_eq!(cyc_scene.meshes[0].entity_bits, leaf.to_bits().get());
+
+    // (d) Legal 256-deep `.glb` chain spawned under `spawn_gltf_scene`'s `scene_root` (257 ECS
+    //     entities total <= MAX_HIERARCHY_DEPTH_3D = 272) preserves full `root_transform`, while
+    //     chains exceeding `MAX_HIERARCHY_DEPTH_3D` (> 272) skip cleanly without truncated renders!
+    assert_eq!(MAX_HIERARCHY_DEPTH_3D, MAX_GLTF_HIERARCHY_DEPTH + 16);
+    {
+        let mut chain_assets = AssetServer::new("");
+        let unit_cube = box_mesh(Vec3::ONE);
+        let chain_meshes = [GlbMeshEntry::pbr(&unit_cube, Color::WHITE, 0.5, None)];
+        let mut chain_nodes = Vec::with_capacity(MAX_GLTF_HIERARCHY_DEPTH);
+        for i in 0..MAX_GLTF_HIERARCHY_DEPTH {
+            let is_leaf = i + 1 == MAX_GLTF_HIERARCHY_DEPTH;
+            chain_nodes.push(GlbNodeEntry::trs(
+                format!("ChainNode{i}"),
+                is_leaf.then_some(0),
+                Transform::from_xyz(1.0, 0.0, 0.0),
+                if is_leaf { vec![] } else { vec![i + 1] },
+            ));
+        }
+        let chain_glb = encode_multi_node_glb(&chain_meshes, &chain_nodes, &[0]);
+        let chain_scene =
+            load_glb_from_bytes(&chain_glb, &mut chain_assets).expect("load 256-deep .glb");
+
+        let mut w256 = World::new();
+        w256.spawn((Camera3d::default(), Transform::from_xyz(0.0, 0.0, 10.0)));
+        let root_tf = Transform::from_xyz(100.0, 20.0, -5.0);
+        let spawned_256 = spawn_gltf_scene(&mut w256, &chain_scene, root_tf);
+        assert_eq!(spawned_256.mesh_entities.len(), 1);
+
+        let mut rw256 = Resources::new();
+        extract_mesh3d(&w256, &Resources::new(), &mut rw256);
+        let ext256 = rw256.get::<ExtractedScene3d>().unwrap();
+        assert_eq!(ext256.meshes.len(), 1);
+        let leaf_pos = ext256.meshes[0].world_matrix.w_axis.truncate();
+        assert!(
+            (leaf_pos - Vec3::new(356.0, 20.0, -5.0)).length() < 1e-3,
+            "256-deep .glb under scene_root (257 entities) must include root_transform (100+256, 20, -5), got {leaf_pos:?}"
+        );
+
+        // Wrap `scene_root` under 17 more `Parent` entities (257 + 17 = 274 > 272) -> clean skip!
+        let mut top = spawned_256.scene_root;
+        for _ in 0..17 {
+            let next_p = w256.spawn((
+                Transform::from_xyz(10.0, 0.0, 0.0),
+                Visibility::VISIBLE,
+                InheritedVisibility(true),
+            ));
+            let _ = w256.insert_one(top, Parent(next_p));
+            top = next_p;
+        }
+        extract_mesh3d(&w256, &Resources::new(), &mut rw256);
+        assert!(
+            rw256.get::<ExtractedScene3d>().unwrap().meshes.is_empty(),
+            "> MAX_HIERARCHY_DEPTH_3D (274 > 272) entity must skip cleanly instead of rendering truncated"
+        );
+    }
+
+    // (e) Alpha-weighted sRGB mipmap cutout fringe immunity + LUT performance (< 400 ms on 2048x2048):
+    {
+        let cutout_2x2 = ImageAsset {
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                0, 255, 0, 255, // opaque green leaf texel
+                0, 0, 0, 0, // transparent black empty texel
+                0, 0, 0, 0, // transparent black empty texel
+                0, 0, 0, 0, // transparent black empty texel
+            ],
+        };
+        let cutout_mips = build_cpu_mipmap_chain(&cutout_2x2, true).unwrap();
+        assert_eq!(
+            cutout_mips[1].rgba8,
+            vec![0, 255, 0, 64],
+            "alpha-weighted sRGB mip must preserve pure green RGB [0, 255, 0] with zero black fringe bleed"
+        );
+
+        let fully_transparent_2x2 = ImageAsset {
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                255, 0, 0, 0, //
+                255, 0, 0, 0, //
+                0, 0, 0, 0, //
+                0, 0, 0, 0, //
+            ],
+        };
+        let zero_alpha_mips = build_cpu_mipmap_chain(&fully_transparent_2x2, true).unwrap();
+        assert_eq!(zero_alpha_mips[1].rgba8, vec![188, 0, 0, 0]);
+
+        let big_2048 = ImageAsset {
+            width: 2048,
+            height: 2048,
+            rgba8: vec![180u8; 2048 * 2048 * 4],
+        };
+        let t0 = std::time::Instant::now();
+        let big_mips = build_cpu_mipmap_chain(&big_2048, true).unwrap();
+        let mip_elapsed = t0.elapsed();
+        assert_eq!(big_mips.len(), 12);
+        assert!(
+            mip_elapsed < Duration::from_millis(400),
+            "2048x2048 12-level LUT sRGB mipmap chain must complete in < 400 ms, took {mip_elapsed:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,17 +1373,19 @@ fn gpu_m3_2d_off_pin_round_trip_and_visual_proof_strip() {
     let out_sha = sha256_hex(&post_out);
     let d2_scene_sha = sha256_hex(&post_d2_scene);
     let d2_out_sha = sha256_hex(&post_d2_int);
+    let d2_filt_sha = sha256_hex(&post_d2_filt);
     if strict_pinned {
         assert_eq!(scene_sha, EXPECTED_2D_SCENE_SHA256);
         assert_eq!(out_sha, EXPECTED_2D_OUTPUT_SHA256);
         assert_eq!(d2_scene_sha, EXPECTED_2D_FRAC_D2_SCENE_SHA256);
         assert_eq!(d2_out_sha, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256);
+        assert_eq!(d2_filt_sha, EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256);
         println!(
             "[gpu_3d_m3] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend={:?} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
             adapter_info.backend, adapter_info.name
         );
         println!(
-            "[gpu_3d_m3] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend={:?} name={:?} scene_sha256={d2_scene_sha} output_sha256={d2_out_sha}",
+            "[gpu_3d_m3] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend={:?} name={:?} scene_sha256={d2_scene_sha} output_sha256={d2_out_sha} filt_output_sha256={d2_filt_sha}",
             adapter_info.backend, adapter_info.name
         );
     } else {
@@ -1293,15 +1402,11 @@ fn gpu_m3_2d_off_pin_round_trip_and_visual_proof_strip() {
         );
         println!(
             "{}",
-            format_unpinned_2d_sha256_skip_banner_expected(
+            format_unpinned_2d_frac_d2_sha256_skip_banner(
                 "gpu_3d_m3",
                 &adapter_info,
                 true,
-                (&d2_scene_sha, &d2_out_sha),
-                (
-                    EXPECTED_2D_FRAC_D2_SCENE_SHA256,
-                    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
-                ),
+                (&d2_scene_sha, &d2_out_sha, &d2_filt_sha),
                 "frame=frac_d2 conformant shift/sub_texel_frac pins + M3->2D round-trip byte-identity verified",
             )
         );

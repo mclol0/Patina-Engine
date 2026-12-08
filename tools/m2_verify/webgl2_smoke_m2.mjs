@@ -1,9 +1,12 @@
-// Headless Chromium WebGL2 runtime smoke test for Patina Phase 2 3D M2 (`first_light_3d`).
+// Headless Chromium WebGL2 runtime smoke test for Patina Phase 2 3D M2/M3 (`first_light_3d`).
 // Serves the wasm-bindgen web bundle on an ephemeral localhost port, forces WebGL2
 // (disabling WebGPU so wgpu's WebGL2/glow backend + `#version 300 es` shaders execute in real
-// Chromium), waits for `[first_light_3d_ready]`, asserts `backend=Some(Gl)` + `submeshes >= 10`
-// + `0` console/page/WebGL errors, and saves a full-viewport PNG screenshot.
+// Chromium), logs Playwright package provenance, waits for `[first_light_3d_ready]`, asserts
+// `backend=Some(Gl)` + `submeshes >= 10` + `0` console/page/WebGL errors or `GL_INVALID` warnings,
+// awaits real post-input `requestAnimationFrame` rendered frames across all 3 `Tab` shading-mode
+// switches, and prints the saved PNG's byte length and 64-hex `SHA-256`.
 
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
@@ -12,13 +15,16 @@ import { createRequire } from 'node:module';
 const playwrightPkg = process.env.PATINA_PLAYWRIGHT_PKG || '/home/ubuntu/dbzfe-gfx/gfx/package.json';
 const require = createRequire(playwrightPkg);
 const { chromium } = require('playwright');
+const pwMeta = require('playwright/package.json');
 
 const webDir = process.argv[2];
-const screenshotOut = process.argv[3] || '/tmp/m2_webgl2_chromium_smoke.png';
+const screenshotOut = process.argv[3] || '/home/ubuntu/WorkDIR/engine-wt/m2_webgl2_chromium_smoke.png';
 if (!webDir) {
   console.error('Usage: node tools/m2_verify/webgl2_smoke_m2.mjs <web_bundle_dir> [screenshot_out]');
   process.exit(2);
 }
+
+console.log(`PLAYWRIGHT_PROVENANCE pkg=${playwrightPkg} version=${pwMeta.version}`);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -55,6 +61,25 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const addr = server.address();
 const url = `http://127.0.0.1:${addr.port}/`;
 
+async function waitRenderedAnimationFrames(page, count) {
+  return await page.evaluate(
+    (n) =>
+      new Promise((resolve) => {
+        let rem = n;
+        const step = (ts) => {
+          rem -= 1;
+          if (rem <= 0) {
+            resolve(ts);
+          } else {
+            requestAnimationFrame(step);
+          }
+        };
+        requestAnimationFrame(step);
+      }),
+    count
+  );
+}
+
 let browser;
 try {
   browser = await chromium.launch({
@@ -86,12 +111,13 @@ try {
   const consoleLogs = [];
   const errors = [];
   let readyLine = null;
+  const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
 
   page.on('console', (msg) => {
     const text = msg.text();
     consoleLogs.push(`[${msg.type()}] ${text}`);
-    if (msg.type() === 'error') {
-      errors.push(`console.error: ${text}`);
+    if (msg.type() === 'error' || webglWarnPattern.test(text)) {
+      errors.push(`console.${msg.type()}: ${text}`);
     }
     if (text.includes('[first_light_3d_ready]')) {
       readyLine = text;
@@ -131,16 +157,16 @@ try {
   }
 
   // Exercise Tab shading toggle (`Side-by-Side` -> `All PBR` -> `All StylizedBanded` -> `Side-by-Side`)
-  // inside live headless WebGL2 to prove UBO updates and both shader branches run error-free.
-  await page.keyboard.press('Tab');
-  await page.waitForTimeout(120);
-  await page.keyboard.press('Tab');
-  await page.waitForTimeout(120);
-  await page.keyboard.press('Tab');
-  await page.waitForTimeout(150);
+  // and explicitly await 3 browser `requestAnimationFrame` render ticks after EACH press so WebGL2
+  // executes real post-input frames across every shader branch before checking console/GL warnings.
+  for (let press = 1; press <= 3; press += 1) {
+    await page.keyboard.press('Tab');
+    await waitRenderedAnimationFrames(page, 3);
+  }
 
   if (errors.length > 0) {
     console.error('WEBGL2_POST_INPUT_ERRORS:\n' + errors.join('\n'));
+    console.error('CONSOLE_TRANSCRIPT:\n' + consoleLogs.join('\n'));
     process.exit(1);
   }
 
@@ -160,8 +186,9 @@ try {
     console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) — possible blank canvas`);
     process.exit(1);
   }
+  const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
   console.log(
-    `WEBGL2_SMOKE_PASS=1 CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} (${pngBytes.length} B)`
+    `WEBGL2_SMOKE_PASS=1 CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
   );
 } finally {
   if (browser) await browser.close();

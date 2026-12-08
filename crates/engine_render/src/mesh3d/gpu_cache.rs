@@ -2,6 +2,7 @@
 //! (`ADR-0010` §3.1 & §5.2).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use engine_assets::{AssetEvent, AssetServer, Handle, ImageAsset};
 use engine_core::{EventReader, Resources};
@@ -675,6 +676,36 @@ fn upload_mipmapped_texture(
     })
 }
 
+struct SrgbMipLuts {
+    srgb_to_lin: [f32; 256],
+    lin_to_srgb: [u8; 16_385],
+}
+
+fn srgb_mip_luts() -> &'static SrgbMipLuts {
+    static LUTS: OnceLock<SrgbMipLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut srgb_to_lin = [0.0f32; 256];
+        for (b, slot) in srgb_to_lin.iter_mut().enumerate() {
+            *slot = srgb_channel_to_linear(b as f32 / 255.0);
+        }
+        let mut lin_to_srgb = [0u8; 16_385];
+        for (i, slot) in lin_to_srgb.iter_mut().enumerate() {
+            let lin = i as f32 / 16_384.0;
+            *slot = (linear_channel_to_srgb(lin) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        SrgbMipLuts {
+            srgb_to_lin,
+            lin_to_srgb,
+        }
+    })
+}
+
+#[inline]
+fn encode_linear_to_srgb_u8(luts: &SrgbMipLuts, lin: f32) -> u8 {
+    let idx = (lin.clamp(0.0, 1.0) * 16_384.0 + 0.5) as usize;
+    luts.lin_to_srgb[idx.min(16_384)]
+}
+
 fn downsample_box_rgba8(
     src: &[u8],
     src_w: u32,
@@ -684,6 +715,116 @@ fn downsample_box_rgba8(
     srgb: bool,
 ) -> Vec<u8> {
     let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+    // Fast exact 2x2 path for even power-of-two / halved dimensions (eliminates per-pixel u64 div
+    // and per-tap `powf` so a 4096x4096 13-level sRGB mip chain builds in tens of milliseconds).
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        let src_row_bytes = (src_w as usize) * 4;
+        let dst_row_bytes = (dst_w as usize) * 4;
+        if srgb {
+            let luts = srgb_mip_luts();
+            let s2l = &luts.srgb_to_lin;
+            for dy in 0..(dst_h as usize) {
+                let r0 = &src[(dy * 2) * src_row_bytes..(dy * 2 + 1) * src_row_bytes];
+                let r1 = &src[(dy * 2 + 1) * src_row_bytes..(dy * 2 + 2) * src_row_bytes];
+                let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+                for dx in 0..(dst_w as usize) {
+                    let s_off = dx * 8;
+                    let d_off = dx * 4;
+                    let p00 = &r0[s_off..s_off + 4];
+                    let p10 = &r0[s_off + 4..s_off + 8];
+                    let p01 = &r1[s_off..s_off + 4];
+                    let p11 = &r1[s_off + 4..s_off + 8];
+
+                    let a00 = u32::from(p00[3]);
+                    let a10 = u32::from(p10[3]);
+                    let a01 = u32::from(p01[3]);
+                    let a11 = u32::from(p11[3]);
+                    let sum_a = a00 + a10 + a01 + a11;
+
+                    let (lr, lg, lb) = if sum_a == 1020 {
+                        (
+                            0.25 * (s2l[p00[0] as usize]
+                                + s2l[p10[0] as usize]
+                                + s2l[p01[0] as usize]
+                                + s2l[p11[0] as usize]),
+                            0.25 * (s2l[p00[1] as usize]
+                                + s2l[p10[1] as usize]
+                                + s2l[p01[1] as usize]
+                                + s2l[p11[1] as usize]),
+                            0.25 * (s2l[p00[2] as usize]
+                                + s2l[p10[2] as usize]
+                                + s2l[p01[2] as usize]
+                                + s2l[p11[2] as usize]),
+                        )
+                    } else if sum_a > 0 {
+                        let w00 = a00 as f32;
+                        let w10 = a10 as f32;
+                        let w01 = a01 as f32;
+                        let w11 = a11 as f32;
+                        let inv_a = 1.0 / (sum_a as f32);
+                        (
+                            (s2l[p00[0] as usize] * w00
+                                + s2l[p10[0] as usize] * w10
+                                + s2l[p01[0] as usize] * w01
+                                + s2l[p11[0] as usize] * w11)
+                                * inv_a,
+                            (s2l[p00[1] as usize] * w00
+                                + s2l[p10[1] as usize] * w10
+                                + s2l[p01[1] as usize] * w01
+                                + s2l[p11[1] as usize] * w11)
+                                * inv_a,
+                            (s2l[p00[2] as usize] * w00
+                                + s2l[p10[2] as usize] * w10
+                                + s2l[p01[2] as usize] * w01
+                                + s2l[p11[2] as usize] * w11)
+                                * inv_a,
+                        )
+                    } else {
+                        (
+                            0.25 * (s2l[p00[0] as usize]
+                                + s2l[p10[0] as usize]
+                                + s2l[p01[0] as usize]
+                                + s2l[p11[0] as usize]),
+                            0.25 * (s2l[p00[1] as usize]
+                                + s2l[p10[1] as usize]
+                                + s2l[p01[1] as usize]
+                                + s2l[p11[1] as usize]),
+                            0.25 * (s2l[p00[2] as usize]
+                                + s2l[p10[2] as usize]
+                                + s2l[p01[2] as usize]
+                                + s2l[p11[2] as usize]),
+                        )
+                    };
+                    out_row[d_off] = encode_linear_to_srgb_u8(luts, lr);
+                    out_row[d_off + 1] = encode_linear_to_srgb_u8(luts, lg);
+                    out_row[d_off + 2] = encode_linear_to_srgb_u8(luts, lb);
+                    out_row[d_off + 3] = ((sum_a + 2) / 4) as u8;
+                }
+            }
+        } else {
+            for dy in 0..(dst_h as usize) {
+                let r0 = &src[(dy * 2) * src_row_bytes..(dy * 2 + 1) * src_row_bytes];
+                let r1 = &src[(dy * 2 + 1) * src_row_bytes..(dy * 2 + 2) * src_row_bytes];
+                let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+                for dx in 0..(dst_w as usize) {
+                    let s_off = dx * 8;
+                    let d_off = dx * 4;
+                    for c in 0..4 {
+                        let sum = u32::from(r0[s_off + c])
+                            + u32::from(r0[s_off + 4 + c])
+                            + u32::from(r1[s_off + c])
+                            + u32::from(r1[s_off + 4 + c]);
+                        out_row[d_off + c] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+        }
+        return dst;
+    }
+
+    // General NPOT / odd-dimension fallback (also LUT-accelerated + alpha-weighted for `srgb`).
+    let luts_opt = srgb.then(srgb_mip_luts);
     let sw = u64::from(src_w);
     let sh = u64::from(src_h);
     let dw = u64::from(dst_w.max(1));
@@ -699,46 +840,70 @@ fn downsample_box_rgba8(
             let x_end = ((((u64::from(dx) + 1) * sw) / dw) as u32)
                 .max(x_start + 1)
                 .min(src_w);
-            let mut acc = [0.0f32; 4];
-            let mut count = 0u32;
-            for ty in y_start..y_end {
-                for tx in x_start..x_end {
-                    let idx = ((ty * src_w + tx) * 4) as usize;
-                    let r = src[idx] as f32 / 255.0;
-                    let g = src[idx + 1] as f32 / 255.0;
-                    let b = src[idx + 2] as f32 / 255.0;
-                    let a = src[idx + 3] as f32 / 255.0;
-                    if srgb {
-                        acc[0] += srgb_channel_to_linear(r);
-                        acc[1] += srgb_channel_to_linear(g);
-                        acc[2] += srgb_channel_to_linear(b);
-                    } else {
-                        acc[0] += r;
-                        acc[1] += g;
-                        acc[2] += b;
+            let out_idx = ((dy * dst_w + dx) * 4) as usize;
+
+            if let Some(luts) = luts_opt {
+                let s2l = &luts.srgb_to_lin;
+                let mut weighted_rgb = [0.0f32; 3];
+                let mut unweighted_rgb = [0.0f32; 3];
+                let mut sum_a = 0u32;
+                let mut count = 0u32;
+                for ty in y_start..y_end {
+                    for tx in x_start..x_end {
+                        let idx = ((ty * src_w + tx) * 4) as usize;
+                        let lr = s2l[src[idx] as usize];
+                        let lg = s2l[src[idx + 1] as usize];
+                        let lb = s2l[src[idx + 2] as usize];
+                        let a_u8 = u32::from(src[idx + 3]);
+                        let w = a_u8 as f32;
+                        weighted_rgb[0] += lr * w;
+                        weighted_rgb[1] += lg * w;
+                        weighted_rgb[2] += lb * w;
+                        unweighted_rgb[0] += lr;
+                        unweighted_rgb[1] += lg;
+                        unweighted_rgb[2] += lb;
+                        sum_a += a_u8;
+                        count += 1;
                     }
-                    acc[3] += a;
-                    count += 1;
+                }
+                let denom_count = count.max(1);
+                let (avg_r, avg_g, avg_b) = if sum_a > 0 {
+                    let inv_a = 1.0 / (sum_a as f32);
+                    (
+                        weighted_rgb[0] * inv_a,
+                        weighted_rgb[1] * inv_a,
+                        weighted_rgb[2] * inv_a,
+                    )
+                } else {
+                    let inv_c = 1.0 / (denom_count as f32);
+                    (
+                        unweighted_rgb[0] * inv_c,
+                        unweighted_rgb[1] * inv_c,
+                        unweighted_rgb[2] * inv_c,
+                    )
+                };
+                dst[out_idx] = encode_linear_to_srgb_u8(luts, avg_r);
+                dst[out_idx + 1] = encode_linear_to_srgb_u8(luts, avg_g);
+                dst[out_idx + 2] = encode_linear_to_srgb_u8(luts, avg_b);
+                dst[out_idx + 3] = ((sum_a + denom_count / 2) / denom_count) as u8;
+            } else {
+                let mut sum_rgba = [0u32; 4];
+                let mut count = 0u32;
+                for ty in y_start..y_end {
+                    for tx in x_start..x_end {
+                        let idx = ((ty * src_w + tx) * 4) as usize;
+                        sum_rgba[0] += u32::from(src[idx]);
+                        sum_rgba[1] += u32::from(src[idx + 1]);
+                        sum_rgba[2] += u32::from(src[idx + 2]);
+                        sum_rgba[3] += u32::from(src[idx + 3]);
+                        count += 1;
+                    }
+                }
+                let denom = count.max(1);
+                for c in 0..4 {
+                    dst[out_idx + c] = ((sum_rgba[c] + denom / 2) / denom) as u8;
                 }
             }
-            let inv = 1.0 / (count.max(1) as f32);
-            for c in &mut acc {
-                *c *= inv;
-            }
-            let out_idx = ((dy * dst_w + dx) * 4) as usize;
-            if srgb {
-                dst[out_idx] =
-                    (linear_channel_to_srgb(acc[0]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] =
-                    (linear_channel_to_srgb(acc[1]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] =
-                    (linear_channel_to_srgb(acc[2]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            } else {
-                dst[out_idx] = (acc[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] = (acc[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] = (acc[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-            dst[out_idx + 3] = (acc[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
     dst

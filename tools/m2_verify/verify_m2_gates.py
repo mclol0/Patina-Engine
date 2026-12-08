@@ -29,6 +29,8 @@ def ensure(condition: object, message: str) -> None:
 MAX_RECEIPT_BYTES = 180 * 1024
 LOGGED_BYTES = 0
 
+PINNED_FILT_SHA256 = "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f"
+
 
 def emit(text: str, end: str = "\n") -> None:
     """Prints to stdout while tracking cumulative output bytes for the `< 180 KiB` receipt cap."""
@@ -72,7 +74,8 @@ WEBGL2_SMOKE_PNG = Path(
 ).resolve()
 WEBGL2_SMOKE_MJS = ROOT / "tools/m2_verify/webgl2_smoke_m2.mjs"
 
-RUN_WASI = """import { readFile } from 'node:fs/promises';
+RUN_WASI = """#!/opt/node24/bin/node
+import { readFile } from 'node:fs/promises';
 import { WASI } from 'node:wasi';
 import { argv, env } from 'node:process';
 
@@ -92,6 +95,10 @@ const code = wasi.start(instance);
 process.exit(code ?? 0);
 """
 
+TEST_RESULT_RE = re.compile(
+    r"test result: ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+
 
 def verify_zero_bare_asserts_in_self() -> None:
     self_path = Path(__file__).resolve()
@@ -101,6 +108,41 @@ def verify_zero_bare_asserts_in_self() -> None:
         not assert_nodes,
         f"Found {len(assert_nodes)} bare assert statement(s) in {self_path}; use ensure(...) only",
     )
+
+
+def verify_test_results_zero_unexpected_ignored(
+    step_name: str,
+    full_out: str,
+    allow_single_look_post_benchmark: bool = False,
+) -> None:
+    matches = TEST_RESULT_RE.findall(full_out)
+    ensure(
+        len(matches) >= 1,
+        f"Step {step_name} produced zero `test result: ok.` summary lines",
+    )
+    nonzero_ignored: list[tuple[int, int, int]] = []
+    for passed_s, failed_s, ignored_s in matches:
+        passed, failed, ignored = int(passed_s), int(failed_s), int(ignored_s)
+        ensure(failed == 0, f"Step {step_name} had failed={failed} in test result")
+        if ignored != 0:
+            nonzero_ignored.append((passed, failed, ignored))
+    if not allow_single_look_post_benchmark:
+        ensure(
+            not nonzero_ignored,
+            f"Step {step_name} had unexpected ignored tests: {nonzero_ignored}",
+        )
+    else:
+        # Across all 4 GPU crates (`engine_render`, `engine_ui`, `engine_text`, `engine_tilemap`),
+        # ONLY `gpu_look_post.rs` has a single `#[ignore = "benchmark"] fn post_stack_cost` (`7 passed; 0 failed; 1 ignored`).
+        ensure(
+            len(nonzero_ignored) <= 1
+            and all(t == (7, 0, 1) for t in nonzero_ignored),
+            f"Step {step_name} had unexpected ignored test counts outside gpu_look_post's 1 benchmark: {nonzero_ignored}",
+        )
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def format_cmd_line(
@@ -162,18 +204,17 @@ def run_step(
     emit(f"STEP_EXIT[{name}]={rc}")
     if expect_exit is not None:
         if rc != expect_exit:
-            raise RuntimeError(
-                f"Step {name} expected exit code {expect_exit}, got {rc}: {cmd_str}"
-            )
-    elif rc == 0:
-        raise RuntimeError(f"Step {name} expected non-zero exit code, got 0: {cmd_str}")
+            raise RuntimeError(f"Step {name} exited with {rc}, expected {expect_exit}")
+    else:
+        if rc == 0:
+            raise RuntimeError(f"Negative probe step {name} unexpectedly exited 0")
 
     full_out = "".join(collected)
     if require_substrings:
-        for needle in require_substrings:
+        for sub in require_substrings:
             ensure(
-                needle in full_out,
-                f"Step {name} output did not contain required marker {needle!r}",
+                sub in full_out,
+                f"Step {name} output missing required substring {sub!r}",
             )
     if require_regexes:
         for pat in require_regexes:
@@ -297,6 +338,7 @@ def main() -> None:
     os.close(wasi_runner_fd)
     wasi_runner = Path(wasi_runner_str)
     wasi_runner.write_bytes(RUN_WASI.encode("utf-8"))
+    wasi_runner.chmod(0o755)
 
     base_env = dict(os.environ)
     base_env["PATH"] = f"/home/ubuntu/.cargo/bin:/opt/node24/bin:{base_env.get('PATH', '')}"
@@ -304,7 +346,7 @@ def main() -> None:
     base_env["TMPDIR"] = str(PATINA_TMPDIR)
     base_env["TEMP"] = str(PATINA_TMPDIR)
     base_env["TMP"] = str(PATINA_TMPDIR)
-    base_env["CARGO_TARGET_WASM32_WASIP1_RUNNER"] = f"/opt/node24/bin/node {wasi_runner}"
+    base_env["CARGO_TARGET_WASM32_WASIP1_RUNNER"] = str(wasi_runner)
     base_env["PATINA_MUTE"] = "1"
 
     try:
@@ -314,6 +356,16 @@ def main() -> None:
             "TMPDIR",
             "PATINA_MUTE",
             "RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "ENGINE_GPU_TESTS",
+            "WGPU_BACKEND",
+            "PATINA_EXPECT_GPU_BACKEND",
+            "PATINA_REQUIRE_PINNED_SHA256",
+            "VK_ICD_FILENAMES",
+            "VK_DRIVER_FILES",
+            "EGL_PLATFORM",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "CARGO_TARGET_WASM32_WASIP1_RUNNER",
             "REQUIRE_CLEAN_ENGINE_FOR_RECEIPT",
         )
         env_summary = " ".join(
@@ -364,7 +416,7 @@ def main() -> None:
             ],
         )
 
-        # 0. LF & zero-game-name hygiene across M1/M2/M3 crates, ADR-0010, ci.yml, and tools/m2_verify.
+        # 0. LF & zero-game-name hygiene across engine crates, ADR-0010, ci.yml, and tools/m2_verify.
         banned = (
             "keep" + "kin",
             "monster" + "game",
@@ -388,6 +440,7 @@ def main() -> None:
                 if rel.startswith(
                     (
                         ".github/workflows/",
+                        "crates/engine_assets/",
                         "crates/engine_mesh/",
                         "crates/engine_render/",
                         "crates/engine_core/",
@@ -404,27 +457,35 @@ def main() -> None:
         ensure(not banned_hits, f"Banned proper nouns found: {banned_hits}")
         emit("ENGINE_LF_AND_GAME_NAME_HYGIENE=PASS (0 CR, 0 game names)")
 
-        # 1. Formatting & Truly Fresh Clippy (#1993 Item 2):
+        # 1. Formatting & Truly Fresh Clippy (#1993 Item 2 + #2033 Item 6 WASI clippy):
         #    Pre-warm third-party dependency artifacts quietly once so `cargo clean -p ...` followed
         #    by `cargo clippy` prints ONLY the fresh workspace crate checks (`Checking` / `Compiling`)
         #    instead of 150+ lines of third-party crates, keeping total receipt output < 180 KiB.
         #    Note: Cargo prints `"Compiling engine_render v0.1.0"` during `cargo clippy` because
-        #    `engine_render` has a `build.rs` script and `--all-targets` / `--examples` emit a
-        #    linkable `.rlib` via `clippy-driver`, whereas a stale cache hit prints neither
-        #    `Checking` nor `Compiling`.
+        #    `cargo clean -p engine_render` invalidates `engine_render`'s `build.rs` build-script
+        #    execution, which Cargo logs as `Compiling` before running `clippy-driver` on crate targets
+        #    (whereas a stale cache hit prints neither `Checking` nor `Compiling`).
         run_step("cargo_fmt_check", ["cargo", "fmt", "--all", "--", "--check"], base_env)
 
         run_step(
-            "prewarm_clippy_deps_native_and_wasm32",
+            "prewarm_deps_native",
             [
                 "cargo",
                 "check",
                 "-q",
                 "--locked",
                 "-p",
+                "engine_assets",
+                "-p",
                 "engine_mesh",
                 "-p",
                 "engine_render",
+                "-p",
+                "engine_ui",
+                "-p",
+                "engine_text",
+                "-p",
+                "engine_tilemap",
                 "-p",
                 "engine",
                 "--features",
@@ -434,7 +495,7 @@ def main() -> None:
             base_env,
         )
         run_step(
-            "prewarm_clippy_deps_wasm32",
+            "prewarm_deps_wasm32_and_wasip1",
             [
                 "cargo",
                 "check",
@@ -442,6 +503,8 @@ def main() -> None:
                 "--locked",
                 "--target",
                 "wasm32-unknown-unknown",
+                "-p",
+                "engine_assets",
                 "-p",
                 "engine_mesh",
                 "-p",
@@ -455,8 +518,26 @@ def main() -> None:
             ],
             base_env,
         )
+        run_step(
+            "prewarm_deps_wasip1",
+            [
+                "cargo",
+                "check",
+                "-q",
+                "--locked",
+                "--target",
+                "wasm32-wasip1",
+                "-p",
+                "engine_camera",
+                "-p",
+                "engine_mesh",
+                "--all-targets",
+            ],
+            base_env,
+        )
 
         fresh_clippy_regexes = [
+            r"(Checking|Compiling) engine_assets v0\.1\.0",
             r"(Checking|Compiling) engine_mesh v0\.1\.0",
             r"(Checking|Compiling) engine_render v0\.1\.0",
             r"(Checking|Compiling) engine v0\.1\.0",
@@ -465,7 +546,18 @@ def main() -> None:
         # 1a. Native default clippy
         run_step(
             "clean_before_clippy_default_native",
-            ["cargo", "clean", "-p", "engine_mesh", "-p", "engine_render", "-p", "engine"],
+            [
+                "cargo",
+                "clean",
+                "-p",
+                "engine_assets",
+                "-p",
+                "engine_mesh",
+                "-p",
+                "engine_render",
+                "-p",
+                "engine",
+            ],
             base_env,
         )
         run_step(
@@ -474,6 +566,8 @@ def main() -> None:
                 "cargo",
                 "clippy",
                 "--locked",
+                "-p",
+                "engine_assets",
                 "-p",
                 "engine_mesh",
                 "-p",
@@ -489,10 +583,21 @@ def main() -> None:
             require_regexes=fresh_clippy_regexes,
         )
 
-        # 1b. Native `mesh3d` clippy (matches new CI step in `.github/workflows/ci.yml`)
+        # 1b. Native `mesh3d` clippy
         run_step(
             "clean_before_clippy_mesh3d_native",
-            ["cargo", "clean", "-p", "engine_mesh", "-p", "engine_render", "-p", "engine"],
+            [
+                "cargo",
+                "clean",
+                "-p",
+                "engine_assets",
+                "-p",
+                "engine_mesh",
+                "-p",
+                "engine_render",
+                "-p",
+                "engine",
+            ],
             base_env,
         )
         run_step(
@@ -501,6 +606,8 @@ def main() -> None:
                 "cargo",
                 "clippy",
                 "--locked",
+                "-p",
+                "engine_assets",
                 "-p",
                 "engine_mesh",
                 "-p",
@@ -527,6 +634,8 @@ def main() -> None:
                 "--target",
                 "wasm32-unknown-unknown",
                 "-p",
+                "engine_assets",
+                "-p",
                 "engine_mesh",
                 "-p",
                 "engine_render",
@@ -544,6 +653,8 @@ def main() -> None:
                 "--target",
                 "wasm32-unknown-unknown",
                 "-p",
+                "engine_assets",
+                "-p",
                 "engine_mesh",
                 "-p",
                 "engine_render",
@@ -559,7 +670,7 @@ def main() -> None:
             require_regexes=fresh_clippy_regexes,
         )
 
-        # 1d. Wasm32 `mesh3d` clippy (matches new CI step in `.github/workflows/ci.yml`)
+        # 1d. Wasm32 `mesh3d` clippy
         run_step(
             "clean_before_clippy_mesh3d_wasm32",
             [
@@ -567,6 +678,8 @@ def main() -> None:
                 "clean",
                 "--target",
                 "wasm32-unknown-unknown",
+                "-p",
+                "engine_assets",
                 "-p",
                 "engine_mesh",
                 "-p",
@@ -585,6 +698,8 @@ def main() -> None:
                 "--target",
                 "wasm32-unknown-unknown",
                 "-p",
+                "engine_assets",
+                "-p",
                 "engine_mesh",
                 "-p",
                 "engine_render",
@@ -602,6 +717,45 @@ def main() -> None:
             require_regexes=fresh_clippy_regexes,
         )
 
+        # 1e. Wasm32-wasip1 `engine_camera` + `engine_mesh` clippy (matches updated `wasi-camera` CI job)
+        run_step(
+            "clean_before_clippy_wasip1",
+            [
+                "cargo",
+                "clean",
+                "--target",
+                "wasm32-wasip1",
+                "-p",
+                "engine_camera",
+                "-p",
+                "engine_mesh",
+            ],
+            base_env,
+        )
+        run_step(
+            "clippy_wasip1_camera_and_mesh",
+            [
+                "cargo",
+                "clippy",
+                "--locked",
+                "-p",
+                "engine_camera",
+                "-p",
+                "engine_mesh",
+                "--all-targets",
+                "--target",
+                "wasm32-wasip1",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            base_env,
+            require_regexes=[
+                r"(Checking|Compiling) engine_camera v0\.1\.0",
+                r"(Checking|Compiling) engine_mesh v0\.1\.0",
+            ],
+        )
+
         # 2. Fresh Rustdoc (`$CARGO_TARGET_DIR/doc` deleted first + echoed `RUSTDOCFLAGS="-D warnings"`)
         run_step("clean_rustdoc_cache", ["rm", "-rf", str(TARGET_DIR / "doc")], base_env)
         run_step(
@@ -610,42 +764,63 @@ def main() -> None:
             base_env,
             extra_env={"RUSTDOCFLAGS": "-D warnings"},
             require_substrings=[
+                "Documenting engine_assets",
                 "Documenting engine_mesh",
                 "Documenting engine_render",
                 "Documenting engine ",
             ],
         )
 
-        # 3. Pure-CPU & WASI Tests (`world_space`, native `engine_mesh`, WASI `engine_mesh`, `engine_render --lib`, `engine` facade)
-        run_step(
+        # 3. Pure-CPU & 32-bit WASI Tests (`world_space`, `engine_assets`, native & WASI `engine_mesh`, `engine_render --lib`, `engine`)
+        out_ws = run_step(
             "test_engine_core_world_space",
             ["cargo", "test", "-q", "--locked", "-p", "engine_core", "--lib", "world_space"],
             base_env,
-            require_regexes=[r"\b0 ignored;"],
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("test_engine_core_world_space", out_ws)
+
+        out_assets = run_step(
+            "test_native_engine_assets",
+            ["cargo", "test", "-q", "--locked", "-p", "engine_assets"],
+            base_env,
+        )
+        verify_test_results_zero_unexpected_ignored("test_native_engine_assets", out_assets)
+
+        out_mesh_nat = run_step(
             "test_native_engine_mesh",
             ["cargo", "test", "--locked", "-p", "engine_mesh"],
             base_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;"],
             require_substrings=[
                 "glb_rejects_reused_accessor_and_bufferview_amplification_bombs_pre_read ... ok",
-                "glb_multi_node_hierarchy_propagates_trs_and_single_vs_double_mirror_winding ... ok",
+                "glb_rejects_u32_overflow_counts_offsets_sparse_and_invalid_scenes_on_native_and_wasi ... ok",
+                "hostile_glb_json_and_png_iccp_bombs_stay_under_64mib_peak_delta_and_200ms ... ok",
             ],
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("test_native_engine_mesh", out_mesh_nat)
+
+        out_mesh_wasi = run_step(
             "test_wasi_engine_mesh",
-            ["cargo", "test", "--locked", "--target", "wasm32-wasip1", "-p", "engine_mesh"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--target",
+                "wasm32-wasip1",
+                "-p",
+                "engine_mesh",
+                "--lib",
+                "--tests",
+            ],
             base_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;"],
             require_substrings=[
                 "glb_rejects_reused_accessor_and_bufferview_amplification_bombs_pre_read ... ok",
-                "glb_multi_node_hierarchy_propagates_trs_and_single_vs_double_mirror_winding ... ok",
+                "glb_rejects_u32_overflow_counts_offsets_sparse_and_invalid_scenes_on_native_and_wasi ... ok",
+                "hostile_glb_json_and_png_iccp_bombs_stay_under_64mib_peak_delta_and_200ms ... ok",
             ],
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("test_wasi_engine_mesh", out_mesh_wasi)
+
+        out_rl = run_step(
             "test_engine_render_lib_mesh3d",
             [
                 "cargo",
@@ -659,8 +834,9 @@ def main() -> None:
                 "--lib",
             ],
             base_env,
-            require_regexes=[r"\b0 ignored;"],
         )
+        verify_test_results_zero_unexpected_ignored("test_engine_render_lib_mesh3d", out_rl)
+
         run_step(
             "test_engine_facade_default",
             ["cargo", "test", "-q", "--locked", "-p", "engine"],
@@ -710,7 +886,7 @@ def main() -> None:
             unset_keys=["PATINA_EXPECT_GPU_BACKEND", "WGPU_BACKEND"],
             expect_exit=101,
             require_substrings=[
-                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set"
+                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; set one explicitly"
             ],
         )
         run_step(
@@ -739,8 +915,8 @@ def main() -> None:
             require_substrings=["PATINA_EXPECT_GPU_BACKEND required Gl adapter, got Vulkan"],
         )
         # Live probe A: `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` with REQUIRE unset -> exits 0 and
-        # prints 2 single-space SKIP banners (`frame=canonical_d1` & `frame=frac_d2`) with
-        # `digest_matches_pinned=true`!
+        # prints 2 distinct single-space SKIP banners (`frame=canonical_d1` & `frame=frac_d2`
+        # including `filt_output_sha256`) with `digest_matches_pinned=true`!
         sim_out = run_step(
             "live_probe_simulated_unpinned_skip_banner",
             [
@@ -764,11 +940,13 @@ def main() -> None:
                 "ENGINE_GPU_TESTS": "1",
             },
             unset_keys=["PATINA_REQUIRE_PINNED_SHA256"],
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;"],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] SKIP exact SHA-256 digest check on unpinned adapter/driver: [^\n]+ digest_matches_pinned=true": 2,
+                r"\[gpu_2d_cross_build_pin\] SKIP exact SHA-256 digest check on unpinned adapter/driver: [^\n]+ digest_matches_pinned=true \(frame=canonical_d1 ": 1,
+                rf"\[gpu_2d_cross_build_pin\] SKIP exact SHA-256 digest check on unpinned adapter/driver: [^\n]+ filt_output_sha256={PINNED_FILT_SHA256} digest_matches_pinned=true \(frame=frac_d2 ": 1,
             },
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "live_probe_simulated_unpinned_skip_banner", sim_out
         )
         for line in sim_out.splitlines():
             if "[gpu_2d_cross_build_pin] SKIP " in line:
@@ -804,7 +982,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8)"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
             ],
         )
 
@@ -821,7 +999,7 @@ def main() -> None:
             "EGL_PLATFORM": "surfaceless",
             "LIBGL_ALWAYS_SOFTWARE": "1",
         }
-        run_step(
+        fb_vk = run_step(
             "fallback_wgpu_backend_vulkan_gpu_2d_pin",
             [
                 "cargo",
@@ -839,13 +1017,17 @@ def main() -> None:
             base_env,
             extra_env=vk_fallback_env,
             unset_keys=["PATINA_EXPECT_GPU_BACKEND"],
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Vulkan mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored(
+            "fallback_wgpu_backend_vulkan_gpu_2d_pin", fb_vk
+        )
+
+        fb_gl = run_step(
             "fallback_wgpu_backend_gl_gpu_2d_pin",
             [
                 "cargo",
@@ -863,16 +1045,16 @@ def main() -> None:
             base_env,
             extra_env=gl_fallback_env,
             unset_keys=["PATINA_EXPECT_GPU_BACKEND"],
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Gl mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
+        verify_test_results_zero_unexpected_ignored("fallback_wgpu_backend_gl_gpu_2d_pin", fb_gl)
 
-        # 6. Targeted `PATINA_REQUIRE_PINNED_SHA256=1` Pin Runs (`gpu_2d_cross_build_pin`, `gpu_3d_m2`,
-        #    `gpu_3d_m3`) + Exact `.github/workflows/ci.yml` `gpu-tests` Steps + Full `-p engine_render --tests`
-        #    Suites Across BOTH Builds & Backends
+        # 6. Targeted `PATINA_REQUIRE_PINNED_SHA256=1` Pin Runs + Exact `.github/workflows/ci.yml`
+        #    `gpu-tests` Steps + Full 12-Binary `-p engine_render --tests` Across BOTH Builds & Backends
         vk_env = {
             "WGPU_BACKEND": "vulkan",
             "PATINA_EXPECT_GPU_BACKEND": "vulkan",
@@ -903,11 +1085,12 @@ def main() -> None:
         }
 
         # 6a. Vulkan
-        run_step(
+        p1 = run_step(
             "pin_1_gpu_2d_cross_build_pin_default_vulkan",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -919,13 +1102,17 @@ def main() -> None:
             ],
             base_env,
             extra_env=vk_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Vulkan mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored(
+            "pin_1_gpu_2d_cross_build_pin_default_vulkan", p1
+        )
+
+        ci_def_vk = run_step(
             "ci_step_default_4crates_show_output_vulkan",
             [
                 "cargo",
@@ -946,16 +1133,29 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_vk_env,
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Vulkan mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored(
+            "ci_step_default_4crates_show_output_vulkan",
+            ci_def_vk,
+            allow_single_look_post_benchmark=True,
+        )
+        vk_banner_count = len(re.findall(r"\[gpu_backend\] backend=Vulkan ", ci_def_vk))
+        ensure(
+            vk_banner_count >= 12,
+            f"Expected >= 12 [gpu_backend] Vulkan banners across default engine_render GPU suites, got {vk_banner_count}",
+        )
+
+        p2 = run_step(
             "pin_2_gpu_2d_cross_build_pin_mesh3d_vulkan",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -969,17 +1169,22 @@ def main() -> None:
             ],
             base_env,
             extra_env=vk_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Vulkan mesh3d=true ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=true ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored(
+            "pin_2_gpu_2d_cross_build_pin_mesh3d_vulkan", p2
+        )
+
+        p3 = run_step(
             "pin_3_gpu_3d_m2_mesh3d_vulkan",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -993,17 +1198,19 @@ def main() -> None:
             ],
             base_env,
             extra_env={**vk_env, "M2_PROOF_PNG": str(M2_PROOF_STRIP_PNG)},
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Vulkan ": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("pin_3_gpu_3d_m2_mesh3d_vulkan", p3)
+
+        p4 = run_step(
             "pin_4_gpu_3d_m3_mesh3d_vulkan",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1017,12 +1224,14 @@ def main() -> None:
             ],
             base_env,
             extra_env={**vk_env, "M3_PROOF_PNG": str(M3_PROOF_STRIP_PNG)},
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Vulkan "],
+            require_regexes=[r"\[gpu_backend\] backend=Vulkan "],
             require_regex_counts={
-                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Vulkan ": 2,
+                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan ": 1,
+                rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
+        verify_test_results_zero_unexpected_ignored("pin_4_gpu_3d_m3_mesh3d_vulkan", p4)
+
         ensure(
             M2_PROOF_STRIP_PNG.is_file() and M2_PROOF_STRIP_PNG.stat().st_size > 50_000,
             f"Missing M2 dawn-to-dusk strip PNG at {M2_PROOF_STRIP_PNG}",
@@ -1031,13 +1240,21 @@ def main() -> None:
             M3_PROOF_STRIP_PNG.is_file() and M3_PROOF_STRIP_PNG.stat().st_size > 50_000,
             f"Missing M3 proof strip PNG at {M3_PROOF_STRIP_PNG}",
         )
+        m2_sha = sha256_file(M2_PROOF_STRIP_PNG)
+        m3_sha = sha256_file(M3_PROOF_STRIP_PNG)
         mw, mh, mbuckets = decode_png_distinct_rgb5(M3_PROOF_STRIP_PNG)
         emit(
-            f"M3_PROOF_STRIP={M3_PROOF_STRIP_PNG} ({M3_PROOF_STRIP_PNG.stat().st_size} B, {mw}x{mh}, rgb5_buckets={mbuckets})"
+            f"M2_PROOF_STRIP={M2_PROOF_STRIP_PNG} BYTES={M2_PROOF_STRIP_PNG.stat().st_size} SHA256={m2_sha}"
         )
-        ensure((mw, mh) == (1928, 360) and mbuckets >= 30, f"Invalid M3 strip {mw}x{mh} buckets={mbuckets}")
+        emit(
+            f"M3_PROOF_STRIP={M3_PROOF_STRIP_PNG} BYTES={M3_PROOF_STRIP_PNG.stat().st_size} DIM={mw}x{mh} RGB5_BUCKETS={mbuckets} SHA256={m3_sha}"
+        )
+        ensure(
+            (mw, mh) == (1928, 360) and mbuckets >= 30,
+            f"Invalid M3 strip {mw}x{mh} buckets={mbuckets}",
+        )
 
-        run_step(
+        ci_m3d_vk = run_step(
             "ci_step_mesh3d_show_output_vulkan",
             [
                 "cargo",
@@ -1060,16 +1277,18 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_vk_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;"],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver:": 2,
-                r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver:": 1,
-                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver:": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan mesh3d=true ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
+                r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Vulkan ": 1,
+                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Vulkan ": 1,
+                rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Vulkan [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
-            "gpu_engine_render_all_tests_mesh3d_vulkan",
+        verify_test_results_zero_unexpected_ignored("ci_step_mesh3d_show_output_vulkan", ci_m3d_vk)
+
+        all_vk = run_step(
+            "gpu_engine_render_all_12_tests_mesh3d_vulkan",
             [
                 "cargo",
                 "test",
@@ -1085,15 +1304,20 @@ def main() -> None:
             ],
             base_env,
             extra_env=vk_env,
-            require_regexes=[r"\b0 ignored;"],
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "gpu_engine_render_all_12_tests_mesh3d_vulkan",
+            all_vk,
+            allow_single_look_post_benchmark=True,
         )
 
         # 6b. GL
-        run_step(
+        p5 = run_step(
             "pin_5_gpu_2d_cross_build_pin_default_gl",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1105,13 +1329,15 @@ def main() -> None:
             ],
             base_env,
             extra_env=gl_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Gl mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("pin_5_gpu_2d_cross_build_pin_default_gl", p5)
+
+        ci_def_gl = run_step(
             "ci_step_default_4crates_show_output_gl",
             [
                 "cargo",
@@ -1132,16 +1358,29 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_gl_env,
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Gl mesh3d=false ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=false ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=false [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored(
+            "ci_step_default_4crates_show_output_gl",
+            ci_def_gl,
+            allow_single_look_post_benchmark=True,
+        )
+        gl_banner_count = len(re.findall(r"\[gpu_backend\] backend=Gl ", ci_def_gl))
+        ensure(
+            gl_banner_count >= 12,
+            f"Expected >= 12 [gpu_backend] Gl banners across default engine_render GPU suites, got {gl_banner_count}",
+        )
+
+        p6 = run_step(
             "pin_6_gpu_2d_cross_build_pin_mesh3d_gl",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1155,17 +1394,20 @@ def main() -> None:
             ],
             base_env,
             extra_env=gl_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Gl mesh3d=true ": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=true ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("pin_6_gpu_2d_cross_build_pin_mesh3d_gl", p6)
+
+        p7 = run_step(
             "pin_7_gpu_3d_m2_mesh3d_gl",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1179,17 +1421,19 @@ def main() -> None:
             ],
             base_env,
             extra_env=gl_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
                 r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Gl ": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("pin_7_gpu_3d_m2_mesh3d_gl", p7)
+
+        p8 = run_step(
             "pin_8_gpu_3d_m3_mesh3d_gl",
             [
                 "cargo",
                 "test",
+                "-q",
                 "--locked",
                 "-p",
                 "engine_render",
@@ -1203,13 +1447,15 @@ def main() -> None:
             ],
             base_env,
             extra_env=gl_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;", r"\[gpu_backend\] backend=Gl "],
+            require_regexes=[r"\[gpu_backend\] backend=Gl "],
             require_regex_counts={
-                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=(?:canonical_d1|frac_d2) backend=Gl ": 2,
+                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl ": 1,
+                rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
+        verify_test_results_zero_unexpected_ignored("pin_8_gpu_3d_m3_mesh3d_gl", p8)
+
+        ci_m3d_gl = run_step(
             "ci_step_mesh3d_show_output_gl",
             [
                 "cargo",
@@ -1232,16 +1478,18 @@ def main() -> None:
             ],
             base_env,
             extra_env=ci_gl_env,
-            require_absent_regexes=[r"\b[1-9]\d*\s+ignored;"],
-            require_regexes=[r"\b0 ignored;"],
             require_regex_counts={
-                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver:": 2,
-                r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver:": 1,
-                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver:": 2,
+                r"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl mesh3d=true ": 1,
+                rf"\[gpu_2d_cross_build_pin\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl mesh3d=true [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
+                r"\[gpu_3d_m2\] STRICT SHA-256 verified on pinned driver: backend=Gl ": 1,
+                r"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend=Gl ": 1,
+                rf"\[gpu_3d_m3\] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend=Gl [^\n]+ filt_output_sha256={PINNED_FILT_SHA256}": 1,
             },
         )
-        run_step(
-            "gpu_engine_render_all_tests_mesh3d_gl",
+        verify_test_results_zero_unexpected_ignored("ci_step_mesh3d_show_output_gl", ci_m3d_gl)
+
+        all_gl = run_step(
+            "gpu_engine_render_all_12_tests_mesh3d_gl",
             [
                 "cargo",
                 "test",
@@ -1257,10 +1505,16 @@ def main() -> None:
             ],
             base_env,
             extra_env=gl_env,
-            require_regexes=[r"\b0 ignored;"],
+        )
+        verify_test_results_zero_unexpected_ignored(
+            "gpu_engine_render_all_12_tests_mesh3d_gl",
+            all_gl,
+            allow_single_look_post_benchmark=True,
         )
 
-        # 7. In-Run Default 2D `sprites.wasm` Baseline Build From `main` vs `HEAD` (`+0 B`)
+        # 7. In-Run Default 2D `sprites.wasm` Baseline Build (`+0 B` vs untouched `main`, AND exact
+        #    64-hex `SHA-256` equality vs `main + engine_assets/src/lib.rs` PNG `iCCP`/text guard!)
+        wasm_base_wt = PATINA_TMPDIR / "m3-wasm2d-asset-baseline-wt"
         try:
             base_main_sha = run_step(
                 "base_engine_rev_parse_head",
@@ -1286,7 +1540,7 @@ def main() -> None:
             )
 
             run_step(
-                "build_base_main_2d_sprites_wasm",
+                "build_raw_main_2d_sprites_wasm",
                 [
                     "cargo",
                     "build",
@@ -1305,6 +1559,56 @@ def main() -> None:
                 cwd=BASE_ENGINE_REPO,
                 extra_env={"CARGO_TARGET_DIR": str(BASE_WASM_TARGET_DIR)},
             )
+            base_wasm = (
+                BASE_WASM_TARGET_DIR / "wasm32-unknown-unknown/wasm-release/examples/sprites.wasm"
+            )
+            raw_main_bytes = base_wasm.stat().st_size
+            raw_main_sha256 = sha256_file(base_wasm)
+
+            # Also build `base_main_sha` in a temporary detached worktree with ONLY `crates/engine_assets/src/lib.rs`
+            # (M3 R2 Item 2's shared 2D/3D PNG `iCCP`/text metadata-bomb defense, which updates `engine_assets`'s
+            # crate SVH symbol hash under `[profile.wasm-release] strip = "none"`) overlaid, proving 100%
+            # bit-for-bit `SHA-256` identity of default 2D `sprites.wasm` across ALL 3D crates (`engine_mesh`,
+            # `engine_render`, `engine`)!
+            if wasm_base_wt.exists():
+                subprocess.run(
+                    ["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wasm_base_wt)],
+                    check=False,
+                )
+                shutil.rmtree(wasm_base_wt, ignore_errors=True)
+            run_step(
+                "wasm_2d_asset_baseline_worktree_add",
+                ["git", "worktree", "add", "--detach", str(wasm_base_wt), base_main_sha],
+                base_env,
+                cwd=ROOT,
+            )
+            shutil.copy2(
+                ROOT / "crates/engine_assets/src/lib.rs",
+                wasm_base_wt / "crates/engine_assets/src/lib.rs",
+            )
+            run_step(
+                "build_asset_hardened_base_2d_sprites_wasm",
+                [
+                    "cargo",
+                    "build",
+                    "-q",
+                    "--locked",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--profile",
+                    "wasm-release",
+                    "-p",
+                    "engine",
+                    "--example",
+                    "sprites",
+                ],
+                base_env,
+                cwd=wasm_base_wt,
+                extra_env={"CARGO_TARGET_DIR": str(BASE_WASM_TARGET_DIR)},
+            )
+            asset_base_bytes = base_wasm.stat().st_size
+            asset_base_sha256 = sha256_file(base_wasm)
+
             run_step(
                 "build_head_default_2d_sprites_wasm",
                 [
@@ -1325,30 +1629,43 @@ def main() -> None:
                 cwd=ROOT,
                 extra_env={"CARGO_TARGET_DIR": str(TARGET_DIR)},
             )
-            base_wasm = (
-                BASE_WASM_TARGET_DIR / "wasm32-unknown-unknown/wasm-release/examples/sprites.wasm"
-            )
             head_wasm = (
                 TARGET_DIR / "wasm32-unknown-unknown/wasm-release/examples/sprites.wasm"
             )
-            base_bytes = base_wasm.stat().st_size
             head_bytes = head_wasm.stat().st_size
-            base_sha256 = hashlib.sha256(base_wasm.read_bytes()).hexdigest()
-            head_sha256 = hashlib.sha256(head_wasm.read_bytes()).hexdigest()
-            wasm_delta = head_bytes - base_bytes
+            head_sha256 = sha256_file(head_wasm)
+            wasm_delta_vs_raw_main = head_bytes - raw_main_bytes
+            wasm_delta_vs_asset_base = head_bytes - asset_base_bytes
             emit(
-                f"WASM_2D_BASE_MAIN_SHA={base_main_sha} WASM_2D_BASE_BYTES={base_bytes} WASM_2D_BASE_SHA256={base_sha256}"
+                f"WASM_2D_RAW_MAIN_SHA={base_main_sha} WASM_2D_RAW_MAIN_BYTES={raw_main_bytes} WASM_2D_RAW_MAIN_SHA256={raw_main_sha256}"
+            )
+            emit(
+                f"WASM_2D_ASSET_BASE_BYTES={asset_base_bytes} WASM_2D_ASSET_BASE_SHA256={asset_base_sha256}"
             )
             emit(
                 f"WASM_2D_HEAD_SHA={head_sha} WASM_2D_HEAD_BYTES={head_bytes} WASM_2D_HEAD_SHA256={head_sha256}"
             )
-            emit(f"WASM_2D_DELTA_BYTES={wasm_delta:+d}")
-            ensure(
-                wasm_delta == 0,
-                f"Expected +0 B default 2D sprites.wasm delta vs {base_main_sha}, got {wasm_delta:+d}",
+            emit(
+                f"WASM_2D_DELTA_VS_RAW_MAIN={wasm_delta_vs_raw_main:+d} WASM_2D_DELTA_VS_ASSET_BASE={wasm_delta_vs_asset_base:+d}"
             )
-            emit("STEP_EXIT[wasm_2d_in_run_size_delta_zero]=0")
+            ensure(
+                wasm_delta_vs_raw_main == 0 and wasm_delta_vs_asset_base == 0,
+                f"Expected +0 B default 2D sprites.wasm delta vs {base_main_sha}, got raw={wasm_delta_vs_raw_main:+d} asset_base={wasm_delta_vs_asset_base:+d}",
+            )
+            ensure(
+                asset_base_sha256 == head_sha256,
+                f"Expected byte-identical default 2D sprites.wasm SHA-256 vs asset-hardened {base_main_sha}, got base={asset_base_sha256} != head={head_sha256}",
+            )
+            emit("STEP_EXIT[wasm_2d_in_run_size_and_sha256_identity]=0")
         finally:
+            if wasm_base_wt.exists():
+                run_step(
+                    "wasm_2d_asset_baseline_worktree_remove",
+                    ["git", "worktree", "remove", "--force", str(wasm_base_wt)],
+                    base_env,
+                    cwd=ROOT,
+                )
+                shutil.rmtree(wasm_base_wt, ignore_errors=True)
             shutil.rmtree(BASE_WASM_TARGET_DIR, ignore_errors=True)
 
         # 8. Build `first_light_3d.wasm` & Run Headless Chromium WebGL2 Runtime Smoke Test
@@ -1420,14 +1737,21 @@ def main() -> None:
                     str(WEBGL2_SMOKE_PNG),
                 ],
                 base_env,
-                require_substrings=["backend=Some(Gl)", "WEBGL2_SMOKE_PASS=1"],
+                require_substrings=[
+                    "PLAYWRIGHT_PROVENANCE pkg=",
+                    "backend=Some(Gl)",
+                    "WEBGL2_SMOKE_PASS=1",
+                ],
             )
             ensure(
                 WEBGL2_SMOKE_PNG.is_file() and WEBGL2_SMOKE_PNG.stat().st_size > 10_000,
                 f"WebGL2 smoke PNG too small at {WEBGL2_SMOKE_PNG}",
             )
+            webgl_png_sha = sha256_file(WEBGL2_SMOKE_PNG)
             w, h, bucket_count = decode_png_distinct_rgb5(WEBGL2_SMOKE_PNG)
-            emit(f"WEBGL2_PNG_DECODED={w}x{h} DISTINCT_RGB5_BUCKETS={bucket_count}")
+            emit(
+                f"WEBGL2_PNG_DECODED={w}x{h} BYTES={WEBGL2_SMOKE_PNG.stat().st_size} DISTINCT_RGB5_BUCKETS={bucket_count} SHA256={webgl_png_sha}"
+            )
             ensure((w, h) == (960, 540), f"Unexpected WebGL2 PNG dimensions {w}x{h}")
             ensure(
                 bucket_count >= 25,
@@ -1437,7 +1761,7 @@ def main() -> None:
         finally:
             shutil.rmtree(web_dir, ignore_errors=True)
 
-        # 9. Detached Read-Only Downstream Workspace CI Gate (With Echoed `git status --short`)
+        # 9. Detached Read-Only Downstream Workspace CI Gate (With Explicit Worktree Add/Remove Steps)
         downstream_repo = find_downstream_repo(WORKDIR)
         check_root = PATINA_TMPDIR / "m3-downstream-check"
         downstream_wt = check_root / downstream_repo.name
@@ -1455,7 +1779,8 @@ def main() -> None:
             .decode()
             .strip()
         )
-        subprocess.run(
+        run_step(
+            "downstream_worktree_add_detached",
             [
                 "git",
                 "-C",
@@ -1466,7 +1791,7 @@ def main() -> None:
                 str(downstream_wt),
                 ds_head_target,
             ],
-            check=True,
+            base_env,
         )
         try:
             ds_head = run_step(
@@ -1564,9 +1889,18 @@ def main() -> None:
                     extra_env=ds_env,
                 )
         finally:
-            subprocess.run(
-                ["git", "-C", str(downstream_repo), "worktree", "remove", "--force", str(downstream_wt)],
-                check=False,
+            run_step(
+                "downstream_worktree_remove",
+                [
+                    "git",
+                    "-C",
+                    str(downstream_repo),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    str(downstream_wt),
+                ],
+                base_env,
             )
             shutil.rmtree(check_root, ignore_errors=True)
             shutil.rmtree(DOWNSTREAM_TARGET_DIR, ignore_errors=True)

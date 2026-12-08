@@ -33,6 +33,12 @@ pub const EXPECTED_2D_FRAC_D2_SCENE_SHA256: &str =
 pub const EXPECTED_2D_FRAC_D2_OUTPUT_SHA256: &str =
     "5db01419dd22726de236b01b22c79e87aaaebdaa13144d1dd2317566d0dd97c5";
 
+/// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`,
+/// `sub_texel_frac = (0.5, 0.75)`) `192×108` `1.5×` sharp-bilinear `Rgba8Unorm` composite output
+/// (`82,944` bytes), `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` and `GL`.
+pub const EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256: &str =
+    "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f";
+
 pub const CANONICAL_LOGICAL_SIZE: UVec2 = UVec2::new(64, 36);
 pub const CANONICAL_SCENE_SIZE: UVec2 = UVec2::new(66, 38);
 pub const CANONICAL_OUTPUT_SIZE: UVec2 = UVec2::new(128, 72);
@@ -73,17 +79,22 @@ pub fn resolve_expected_backend(
         (Some(raw), _) => ("PATINA_EXPECT_GPU_BACKEND", raw),
         (None, Some(raw)) => ("WGPU_BACKEND", raw),
         (None, None) => {
-            return Err(
-                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set;                  set one explicitly to \"vulkan\" or \"gl\""
-                    .to_string(),
-            );
+            return Err(concat!(
+                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; ",
+                "set one explicitly to \"vulkan\" or \"gl\""
+            )
+            .to_string());
         }
     };
     match raw_untrimmed.trim().to_ascii_lowercase().as_str() {
         "vulkan" => Ok((source, wgpu::Backend::Vulkan)),
         "gl" => Ok((source, wgpu::Backend::Gl)),
         "vk" | "gles" | "opengl" => Err(format!(
-            "GPU test fail-closed: unsupported backend alias {source}={raw_untrimmed:?};              aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
+            concat!(
+                "GPU test fail-closed: unsupported backend alias {}={:?}; ",
+                "aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
+            ),
+            source, raw_untrimmed
         )),
         _ => Err(format!(
             "GPU test fail-closed: invalid {source}={raw_untrimmed:?}; expected exact \"vulkan\" or \"gl\""
@@ -169,8 +180,12 @@ pub fn enforce_pinned_sha256_policy_with_sim(
     let is_pinned = !simulated_unpinned && is_pinned_llvmpipe_llvm_21_1_8(info);
     if require_pinned && !is_pinned {
         return Err(format!(
-            "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8),              got unpinned adapter (simulated_unpinned={simulated_unpinned}):              backend={:?} name={:?} driver={:?} driver_info={:?}",
-            info.backend, info.name, info.driver, info.driver_info
+            concat!(
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), ",
+                "got unpinned adapter (simulated_unpinned={}): ",
+                "backend={:?} name={:?} driver={:?} driver_info={:?}"
+            ),
+            simulated_unpinned, info.backend, info.name, info.driver, info.driver_info
         ));
     }
     Ok(is_pinned)
@@ -313,7 +328,7 @@ pub fn canonical_ground_texel(gx: u32, gy: u32) -> [u8; 4] {
     ]
 }
 
-fn build_2d_fixture_with_camera_and_density(
+pub fn build_2d_fixture_with_camera_and_density(
     camera_pos: Vec2,
     scene_density: u32,
 ) -> (ViewportConfig, World, Resources) {
@@ -970,6 +985,41 @@ pub fn format_unpinned_2d_sha256_skip_banner(
         mesh3d_enabled,
         (scene_sha, out_sha),
         (EXPECTED_2D_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256),
+        verified_invariants_note,
+    )
+}
+
+/// Formats the single-space `SKIP` banner for Frame 2 (`frac_d2`), reporting all three digests
+/// (`scene_sha256`, `output_sha256`, and `filt_output_sha256`) and requiring all three to match
+/// for `digest_matches_pinned=true`.
+pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
+    suite_tag: &str,
+    info: &wgpu::AdapterInfo,
+    mesh3d_enabled: bool,
+    (scene_sha, int_out_sha, filt_out_sha): (&str, &str, &str),
+    verified_invariants_note: &str,
+) -> String {
+    let digest_matches_pinned = scene_sha == EXPECTED_2D_FRAC_D2_SCENE_SHA256
+        && int_out_sha == EXPECTED_2D_FRAC_D2_OUTPUT_SHA256
+        && filt_out_sha == EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256;
+    format!(
+        concat!(
+            "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
+            "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
+            "scene_sha256={} output_sha256={} filt_output_sha256={} ",
+            "digest_matches_pinned={} ",
+            "({}; digests pinned to Mesa llvmpipe LLVM 21.1.8)"
+        ),
+        suite_tag,
+        info.backend,
+        mesh3d_enabled,
+        info.name,
+        info.driver,
+        info.driver_info,
+        scene_sha,
+        int_out_sha,
+        filt_out_sha,
+        digest_matches_pinned,
         verified_invariants_note,
     )
 }

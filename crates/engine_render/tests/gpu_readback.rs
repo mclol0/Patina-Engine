@@ -11,8 +11,8 @@ use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};
 use engine_render::{
     CompositePass, CompositeUniform, ExternalTarget, ExtractedCamera, ExtractedSprite,
-    ExtractedSprites, ExtractedView, GpuContext, OutputPlan, RenderSettings, Renderer, SceneTarget,
-    SceneView, SpriteBatcher, SpriteRect, SpriteSortKey, composite_sharp_bilinear_sample,
+    ExtractedSprites, ExtractedView, GpuContext, OutputPlan, Renderer, SceneTarget, SceneView,
+    SpriteBatcher, SpriteRect, SpriteSortKey, composite_sharp_bilinear_sample,
     composite_source_texel, encode_world_2d_pass, read_texture_rgba8, sub_pixel_shift,
 };
 use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
@@ -36,12 +36,10 @@ const LOGICAL: UVec2 = UVec2::new(640, 360);
 /// frac (0.5, 0.25).
 const CAMERA: Vec2 = Vec2::new(320.5, 180.25);
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_readback on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn image(width: u32, height: u32, texels: &[Rgba]) -> ImageAsset {

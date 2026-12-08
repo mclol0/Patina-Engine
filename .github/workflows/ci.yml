@@ -136,11 +136,11 @@ jobs:
         run: cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 -- --test-threads=1 --show-output
 
   wasi-camera:
-    # T-137 P1a: `engine_camera` (glam, serde and libm only) on wasm32-wasip1 under wasmtime. Its
-    # tests compare the spring coefficients, scenario traces and replays with the same checked-in
-    # fixtures the native jobs use, so a pass here means native == wasm. `--lib --tests` skips
-    # doctests: wasip1 has no filesystem and aborts on panic.
-    name: engine_camera on wasm32-wasip1 (wasmtime)
+    # T-137 P1a & P2-3D M3: `engine_camera` and GPU-free `engine_mesh` (32-bit `usize` glTF
+    # untrusted-input bounds, hostile peak-allocation caps, and geometry math) on `wasm32-wasip1`
+    # under `wasmtime`. `--lib --tests` skips doctests: wasip1 has no host filesystem by default
+    # and aborts on panic.
+    name: engine_camera & engine_mesh on wasm32-wasip1 (wasmtime)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -156,10 +156,10 @@ jobs:
 
       - uses: bytecodealliance/actions/wasmtime/setup@v1
 
-      - name: Clippy (engine_camera, wasm32-wasip1)
-        run: cargo clippy --locked -p engine_camera --all-targets --target wasm32-wasip1 -- -D warnings
+      - name: Clippy (engine_camera & engine_mesh, wasm32-wasip1)
+        run: cargo clippy --locked -p engine_camera -p engine_mesh --all-targets --target wasm32-wasip1 -- -D warnings
 
-      - name: engine_camera tests under wasmtime (coefficients, traces and replays vs the native fixtures)
+      - name: engine_camera & engine_mesh tests under wasmtime
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-        run: cargo test --locked -p engine_camera --target wasm32-wasip1 --lib --tests
+        run: cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests

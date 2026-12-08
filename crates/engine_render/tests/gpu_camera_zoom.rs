@@ -23,8 +23,8 @@ use engine_render::{
     ExtractedLight, ExtractedLights, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters,
     ExtractedSprite, ExtractedSprites, ExtractedUi, ExtractedView, ExtractedViewZoom, FogSettings,
     FrameGlobals, GpuContext, GradeSettings, LightSettings, LookQuality, LookSettings, OutputPlan,
-    PostViewUniform, RenderFrameStats, RenderSettings, RenderTarget, Renderer, SceneTarget,
-    SceneView, ShadowCaster, ShadowSettings, SpriteRect, SpriteSortKey, UiQuad, ViewportLayout,
+    PostViewUniform, RenderFrameStats, RenderTarget, Renderer, SceneTarget, SceneView,
+    ShadowCaster, ShadowSettings, SpriteRect, SpriteSortKey, UiQuad, ViewportLayout,
     VignetteSettings, camera_view_info_for_mode, composite_source_texel, grade_lut_identity,
     post_logical_px_from_edge, read_texture_rgba8, sub_pixel_shift, vignette_alpha,
     vignette_width_for_zoom,
@@ -39,12 +39,10 @@ const BAR: Rgba = [12, 37, 91, 255];
 const SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const UNORM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_camera_zoom on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 /// A second context on the same device (a fresh renderer with no cache history).

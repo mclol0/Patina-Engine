@@ -15,8 +15,8 @@ use engine_render::{
     ExtractedLitSprites, GpuContext, LightGlow, LightGroup, LightHeight, LightProxy,
     LightReference, LightingFrameStats, LightingTier, LitMode, LitSurface, LookFrameStats,
     LookQuality, LookSettings, PartShape, PointLight2d, ProxyPart, ReceiverMask, RenderFrameStats,
-    RenderSettings, RenderTarget, Renderer, ShadowCaster, ShadowSettings, SkyLight, SpotLight,
-    Sprite, SpriteEmissive, extract_lighting, extract_look, extract_sprites, grade_lut_identity,
+    RenderTarget, Renderer, ShadowCaster, ShadowSettings, SkyLight, SpotLight, Sprite,
+    SpriteEmissive, extract_lighting, extract_look, extract_sprites, grade_lut_identity,
     read_texture_rgba8,
 };
 use glam::{IVec2, UVec2, Vec2, Vec3};
@@ -25,12 +25,10 @@ const LOGICAL: UVec2 = UVec2::new(64, 36);
 const OUT: UVec2 = UVec2::new(128, 72);
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_lighting_off on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn viewport() -> ViewportConfig {

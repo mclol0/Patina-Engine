@@ -6,9 +6,8 @@ use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};
 use engine_render::{
     ExternalTarget, ExtractedCamera, ExtractedLook, ExtractedSprite, ExtractedSprites,
     ExtractedView, FrameGlobals, GpuContext, GradeSettings, LookSettings, OutputPlan,
-    RenderFrameStats, RenderSettings, RenderTarget, Renderer, SceneView, SpriteSortKey,
-    composite_source_texel, grade_apply, grade_lut_from_fn, grade_lut_identity, read_texture_rgba8,
-    sub_pixel_shift,
+    RenderFrameStats, RenderTarget, Renderer, SceneView, SpriteSortKey, composite_source_texel,
+    grade_apply, grade_lut_from_fn, grade_lut_identity, read_texture_rgba8, sub_pixel_shift,
 };
 use glam::{IVec2, Mat2, UVec2, Vec2, Vec3};
 
@@ -26,12 +25,10 @@ const FORMATS: [wgpu::TextureFormat; 4] = [
     wgpu::TextureFormat::Bgra8UnormSrgb,
 ];
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_look_grade on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn sprite(

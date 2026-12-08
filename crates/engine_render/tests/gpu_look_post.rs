@@ -11,8 +11,8 @@ use engine_render::{
     BloomSettings, ExternalTarget, ExtractedCamera, ExtractedLight, ExtractedLights, ExtractedLook,
     ExtractedSprite, ExtractedSprites, ExtractedUi, ExtractedView, FogSettings, FrameGlobals,
     GpuContext, LightSettings, LookQuality, LookSettings, OutputPlan, PostViewUniform,
-    RenderFrameStats, RenderSettings, RenderTarget, Renderer, SceneView, SpriteRect, SpriteSortKey,
-    UiQuad, VignetteSettings, bloom_anchor, bloom_blur_cpu, bloom_bright_cpu, bloom_level_sizes,
+    RenderFrameStats, RenderTarget, Renderer, SceneView, SpriteRect, SpriteSortKey, UiQuad,
+    VignetteSettings, bloom_anchor, bloom_blur_cpu, bloom_bright_cpu, bloom_level_sizes,
     bloom_sample_cpu, fog_density_cpu, fog_noise_value, light_band, post_logical_px_from_edge,
     post_scene_texel, post_texel_to_pixel, post_texel_to_world, post_visible_rect,
     read_texture_rgba8, sub_pixel_shift, vignette_alpha,
@@ -45,12 +45,10 @@ const FORMATS: [wgpu::TextureFormat; 4] = [
     wgpu::TextureFormat::Bgra8UnormSrgb,
 ];
 
+mod common;
+
 fn gpu() -> GpuContext {
-    let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    let info = gpu.adapter.get_info();
-    eprintln!("gpu_look_post on {:?}: {}", info.backend, info.name);
-    gpu
+    common::gpu()
 }
 
 fn image(width: u32, height: u32, texels: &[Rgba]) -> ImageAsset {
