@@ -22,11 +22,12 @@
 use engine::glam::{Quat, UVec2, Vec2, Vec3};
 use engine::input::{InputPlugin, InputState, KeyCode};
 use engine::mesh::{
-    Camera3d, Mesh3d, OrbitFlyCameraController, Projection3d, RenderResolution3d, ShadingModel3d,
-    SkyMode3d, StandardMaterial3d, box_mesh, capsule, cylinder, icosphere, plane, torus, uv_sphere,
+    Camera3d, GlbMeshEntry, GlbNodeEntry, Mesh3d, OrbitFlyCameraController, Projection3d,
+    RenderResolution3d, ShadingModel3d, SkyMode3d, StandardMaterial3d, box_mesh, capsule, cylinder,
+    encode_multi_node_glb, icosphere, load_glb_from_bytes, plane, torus, uv_sphere,
 };
 use engine::prelude::*;
-use engine::render::mesh3d::Mesh3dFrameStats;
+use engine::render::mesh3d::{Mesh3dFrameStats, spawn_gltf_scene};
 use engine::render::{DirectionalLight, RenderFrameStats, RenderPlugin, SkyLight};
 
 const INTERNAL_3D: UVec2 = UVec2::new(320, 180);
@@ -60,6 +61,8 @@ struct ShowcaseState {
     sun_entity: Entity,
     moon_entity: Entity,
     camera_entity: Entity,
+    glb_arm_entity: Option<Entity>,
+    glb_arm_angle: f32,
     orbit: OrbitFlyCameraController,
     paused: bool,
     mode: ShadingShowcaseMode,
@@ -326,11 +329,89 @@ fn setup(world: &mut World, res: &mut Resources) {
         ));
     }
 
+    // M3 multi-node `.glb` central courtyard astrolabe with embedded 16x16 mipmapped PNG texture,
+    // animated parent->child arm (`FixedUpdate` -> `PreviousTransform` root-first interpolation),
+    // single-mirrored wing (`FrontFace::Cw`), and double-mirrored finial (`FrontFace::Ccw`).
+    let mut astrolabe_tex_rgba = vec![0u8; 16 * 16 * 4];
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let brass = ((x / 2) + (y / 2)).is_multiple_of(2);
+            let c = if brass {
+                [232, 186, 96, 255]
+            } else {
+                [84, 146, 178, 255]
+            };
+            let off = ((y * 16 + x) * 4) as usize;
+            astrolabe_tex_rgba[off..off + 4].copy_from_slice(&c);
+        }
+    }
+    let astrolabe_png = encode_rgba8_png(16, 16, &astrolabe_tex_rgba);
+    let hub_mesh = cylinder(0.32, 0.36, 16);
+    let arm_mesh = box_mesh(Vec3::new(1.15, 0.10, 0.14));
+    let vane_mesh = box_mesh(Vec3::new(0.24, 0.42, 0.12));
+    let glb_meshes = [
+        GlbMeshEntry::pbr(&hub_mesh, Color::WHITE, 0.38, Some(&astrolabe_png)),
+        GlbMeshEntry::pbr(&arm_mesh, Color::from_rgba8(228, 178, 92, 255), 0.32, None),
+        GlbMeshEntry::pbr(
+            &vane_mesh,
+            Color::from_rgba8(116, 192, 164, 255),
+            0.36,
+            None,
+        ),
+    ];
+    let glb_nodes = [
+        GlbNodeEntry::trs(
+            "AstrolabePedestal",
+            Some(0),
+            Transform::from_xyz(0.0, 0.18, -0.15),
+            vec![1],
+        ),
+        GlbNodeEntry::trs(
+            "AstrolabeArm",
+            Some(1),
+            Transform::from_xyz(0.0, 0.32, 0.0),
+            vec![2],
+        ),
+        GlbNodeEntry::trs(
+            "SingleMirrorWing",
+            Some(2),
+            Transform {
+                position: Vec3::new(0.54, 0.20, 0.0),
+                rotation: Quat::from_rotation_z(0.18),
+                scale: Vec3::new(-1.0, 1.0, 1.0),
+            },
+            vec![3],
+        ),
+        GlbNodeEntry::trs(
+            "DoubleMirrorFinial",
+            Some(2),
+            Transform {
+                position: Vec3::new(0.96, 0.04, 0.0),
+                rotation: Quat::from_rotation_z(-0.18),
+                scale: Vec3::new(-1.0, 0.85, 0.85),
+            },
+            vec![],
+        ),
+    ];
+    let glb_bytes = encode_multi_node_glb(&glb_meshes, &glb_nodes, &[0]);
+    let glb_arm_entity = match load_glb_from_bytes(&glb_bytes, assets) {
+        Ok(glb_scene) => {
+            let spawned = spawn_gltf_scene(world, &glb_scene, Transform::IDENTITY);
+            spawned.node_entities.get(1).and_then(|e| *e)
+        }
+        Err(e) => {
+            log::error!("first_light_3d: failed to decode in-memory astrolabe .glb: {e}");
+            None
+        }
+    };
+
     res.insert(initial_rig.sky);
     res.insert(ShowcaseState {
         sun_entity,
         moon_entity,
         camera_entity,
+        glb_arm_entity,
+        glb_arm_angle: 0.25,
         orbit,
         paused: false,
         mode: ShadingShowcaseMode::SideBySide,
@@ -367,6 +448,23 @@ fn apply_shading_mode(state: &ShowcaseState, assets: &mut AssetServer) {
                 ShadingModel3d::Pbr
             };
         }
+    }
+}
+
+fn fixed_step_astrolabe(world: &mut World, res: &mut Resources) {
+    let dt = res.get::<Time>().map_or(1.0 / 60.0, Time::fixed_delta_secs);
+    let Some(state) = res.get_mut::<ShowcaseState>() else {
+        return;
+    };
+    if state.paused {
+        return;
+    }
+    state.glb_arm_angle += 0.85 * dt;
+    let angle = state.glb_arm_angle;
+    if let Some(arm) = state.glb_arm_entity
+        && let Ok(mut tr) = world.get::<&mut Transform>(arm)
+    {
+        tr.rotation = Quat::from_rotation_y(angle);
     }
 }
 
@@ -471,7 +569,6 @@ fn parse_capture_path() -> Option<String> {
     capture
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let crc32 = |bytes: &[u8]| -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
@@ -613,6 +710,7 @@ fn main() {
         .add_plugin(RenderPlugin::default());
 
     app.add_system(Stage::Startup, setup);
+    app.add_system(Stage::FixedUpdate, fixed_step_astrolabe);
     app.add_system(Stage::Update, update_showcase);
 
     let mut rendered_frames: u64 = 0;

@@ -1,5 +1,7 @@
 //! Shared fail-closed GPU backend verification, pinned-driver `SHA-256` policy, and
-//! conformant-rasterizer 2D fixture/texel assertions for `gpu_2d_cross_build_pin` and `gpu_3d_m2`.
+//! conformant-rasterizer two-frame 2D fixture/texel assertions (`scene_density: 1` integer camera
+//! and `scene_density: 2` fractional camera exercising `shift` & `sub_texel_frac`) for
+//! `gpu_2d_cross_build_pin`, `gpu_3d_m2`, and `gpu_3d_m3`.
 #![allow(dead_code)]
 
 use engine_assets::{AssetServer, ImageAsset};
@@ -9,30 +11,58 @@ use engine_core::{
 use engine_render::{Camera2d, GpuContext, RenderSettings, Sprite, wgpu};
 use glam::{IVec2, UVec2, Vec2};
 
-/// Checked-in 64-hex `SHA-256` of the `66×38` `Rgba8Unorm` `SceneTarget` (`10,032` bytes),
+/// Checked-in 64-hex `SHA-256` of Frame 1's `66×38` `Rgba8Unorm` `SceneTarget` (`10,032` bytes),
 /// `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
 pub const EXPECTED_2D_SCENE_SHA256: &str =
     "45f4d3b9ef7c85a11fdc58461f8f1d785f34fd65fdc0a7f7af8184400be504bb";
 
-/// Checked-in 64-hex `SHA-256` of the `128×72` `2×` `Rgba8Unorm` composite output (`36,864` bytes),
+/// Checked-in 64-hex `SHA-256` of Frame 1's `128×72` `2×` `Rgba8Unorm` composite output (`36,864` bytes),
 /// `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
 pub const EXPECTED_2D_OUTPUT_SHA256: &str =
     "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
 
+/// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`)
+/// `130×74` `Rgba8Unorm` `SceneTarget` (`38,480` bytes), `STRICT` on Homebase Mesa `llvmpipe`
+/// (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+pub const EXPECTED_2D_FRAC_D2_SCENE_SHA256: &str =
+    "43dd6fc9f3cd4e141fbe3cbeab9124b5427b5212b348e6999af5db1e3aa24b85";
+
+/// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`,
+/// `shift = (1, 2)`) `256×144` `Rgba8Unorm` composite output (`147,456` bytes), `STRICT` on
+/// Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+pub const EXPECTED_2D_FRAC_D2_OUTPUT_SHA256: &str =
+    "5db01419dd22726de236b01b22c79e87aaaebdaa13144d1dd2317566d0dd97c5";
+
 pub const CANONICAL_LOGICAL_SIZE: UVec2 = UVec2::new(64, 36);
 pub const CANONICAL_SCENE_SIZE: UVec2 = UVec2::new(66, 38);
 pub const CANONICAL_OUTPUT_SIZE: UVec2 = UVec2::new(128, 72);
+
+pub const FRAC_D2_CAMERA_POS: Vec2 = Vec2::new(32.25, 18.375);
+pub const FRAC_D2_SCENE_SIZE: UVec2 = UVec2::new(130, 74);
+pub const FRAC_D2_INT_OUTPUT_SIZE: UVec2 = UVec2::new(256, 144);
+pub const FRAC_D2_FILT_OUTPUT_SIZE: UVec2 = UVec2::new(192, 108);
+pub const FRAC_D2_EXPECTED_SHIFT: IVec2 = IVec2::new(1, 2);
 
 pub const CANONICAL_CLEAR_RGBA: [u8; 4] = [17, 34, 51, 255];
 pub const CORAL_RGBA: [u8; 4] = [221, 85, 51, 255];
 pub const GOLD_RGBA: [u8; 4] = [238, 187, 34, 255];
 pub const AZURE_RGBA: [u8; 4] = [51, 153, 238, 255];
 
+/// Single authoritative actor table `(foot_x, foot_y, solid_rgba8)` shared across both ECS fixture
+/// construction and CPU analytical buffer synthesis. Ordered with `GOLD` (`y=26`) before `CORAL`
+/// (`y=22`) so ECS spawn order differs from `YSort` draw order.
+pub const CANONICAL_ACTORS: [(i32, i32, [u8; 4]); 3] = [
+    (25, 26, GOLD_RGBA),
+    (22, 22, CORAL_RGBA),
+    (44, 24, AZURE_RGBA),
+];
+
 /// Resolves the required `wgpu::Backend` fail-closed:
 /// - Prefers non-empty `PATINA_EXPECT_GPU_BACKEND`; falls back to non-empty `WGPU_BACKEND`.
 /// - Fails closed when neither is set.
-/// - Explicitly rejects shorthand/API aliases (`"vk"`, `"gles"`, `"opengl"`) with a clear error
-///   naming `"vulkan"` or `"gl"` and echoing the raw un-lowercased environment value.
+/// - Explicitly rejects shorthand/API aliases (`"vk"`, `"gles"`, `"opengl"`) and multi/other
+///   backends (`"dx12"`, `"vulkan,gl"`) with a clear error naming `"vulkan"` or `"gl"` and echoing
+///   the raw un-lowercased environment value.
 pub fn resolve_expected_backend(
     patina_expect: Option<&str>,
     wgpu_backend: Option<&str>,
@@ -44,8 +74,7 @@ pub fn resolve_expected_backend(
         (None, Some(raw)) => ("WGPU_BACKEND", raw),
         (None, None) => {
             return Err(
-                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set; \
-                 set one explicitly to \"vulkan\" or \"gl\""
+                "GPU test fail-closed: neither PATINA_EXPECT_GPU_BACKEND nor WGPU_BACKEND is set;                  set one explicitly to \"vulkan\" or \"gl\""
                     .to_string(),
             );
         }
@@ -54,8 +83,7 @@ pub fn resolve_expected_backend(
         "vulkan" => Ok((source, wgpu::Backend::Vulkan)),
         "gl" => Ok((source, wgpu::Backend::Gl)),
         "vk" | "gles" | "opengl" => Err(format!(
-            "GPU test fail-closed: unsupported backend alias {source}={raw_untrimmed:?}; \
-             aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
+            "GPU test fail-closed: unsupported backend alias {source}={raw_untrimmed:?};              aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
         )),
         _ => Err(format!(
             "GPU test fail-closed: invalid {source}={raw_untrimmed:?}; expected exact \"vulkan\" or \"gl\""
@@ -115,28 +143,50 @@ pub fn parse_require_pinned_sha256(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// Evaluates whether strict 64-hex `SHA-256` verification runs for `info`, failing closed if
-/// `PATINA_REQUIRE_PINNED_SHA256=1` is set on an unpinned driver (protecting Homebase against
-/// silent `STRICT -> SKIP` downgrade after an `apt` Mesa/LLVM upgrade).
-pub fn enforce_pinned_sha256_policy(
+pub fn parse_simulate_unpinned_for_test(raw: Option<&str>) -> Result<bool, String> {
+    let Some(val) = raw else {
+        return Ok(false);
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(format!(
+            "GPU test fail-closed: invalid PATINA_SIMULATE_UNPINNED_FOR_TEST={val:?}; expected \"1\" or \"0\""
+        )),
+    }
+}
+
+/// Evaluates whether strict 64-hex `SHA-256` verification runs for `info`, honouring test-only
+/// `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` so Homebase gate scripts can exercise **both** the live
+/// `SKIP` banner path and `PATINA_REQUIRE_PINNED_SHA256=1` fail-closed rejection on real GPU runs.
+pub fn enforce_pinned_sha256_policy_with_sim(
     info: &wgpu::AdapterInfo,
     raw_require: Option<&str>,
+    raw_simulate_unpinned: Option<&str>,
 ) -> Result<bool, String> {
     let require_pinned = parse_require_pinned_sha256(raw_require)?;
-    let is_pinned = is_pinned_llvmpipe_llvm_21_1_8(info);
+    let simulated_unpinned = parse_simulate_unpinned_for_test(raw_simulate_unpinned)?;
+    let is_pinned = !simulated_unpinned && is_pinned_llvmpipe_llvm_21_1_8(info);
     if require_pinned && !is_pinned {
         return Err(format!(
-            "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), \
-             got unpinned adapter: backend={:?} name={:?} driver={:?} driver_info={:?}",
+            "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8),              got unpinned adapter (simulated_unpinned={simulated_unpinned}):              backend={:?} name={:?} driver={:?} driver_info={:?}",
             info.backend, info.name, info.driver, info.driver_info
         ));
     }
     Ok(is_pinned)
 }
 
+pub fn enforce_pinned_sha256_policy(
+    info: &wgpu::AdapterInfo,
+    raw_require: Option<&str>,
+) -> Result<bool, String> {
+    enforce_pinned_sha256_policy_with_sim(info, raw_require, None)
+}
+
 pub fn resolve_pinned_sha256_policy_from_env(info: &wgpu::AdapterInfo) -> bool {
-    let raw = std::env::var("PATINA_REQUIRE_PINNED_SHA256").ok();
-    match enforce_pinned_sha256_policy(info, raw.as_deref()) {
+    let raw_req = std::env::var("PATINA_REQUIRE_PINNED_SHA256").ok();
+    let raw_sim = std::env::var("PATINA_SIMULATE_UNPINNED_FOR_TEST").ok();
+    match enforce_pinned_sha256_policy_with_sim(info, raw_req.as_deref(), raw_sim.as_deref()) {
         Ok(pinned) => pinned,
         Err(msg) => panic!("{msg}"),
     }
@@ -263,11 +313,14 @@ pub fn canonical_ground_texel(gx: u32, gy: u32) -> [u8; 4] {
     ]
 }
 
-pub fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
+fn build_2d_fixture_with_camera_and_density(
+    camera_pos: Vec2,
+    scene_density: u32,
+) -> (ViewportConfig, World, Resources) {
     let vp = ViewportConfig {
         internal_size: CANONICAL_LOGICAL_SIZE,
         scaling_mode: ScalingMode::Letterbox,
-        scene_density: 1,
+        scene_density,
         clear_color: Color::from_rgba8(
             CANONICAL_CLEAR_RGBA[0],
             CANONICAL_CLEAR_RGBA[1],
@@ -289,9 +342,6 @@ pub fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
         height: 24,
         rgba8: ground_rgba,
     });
-    let coral_img = assets.insert(ImageAsset::solid(8, 12, CORAL_RGBA));
-    let gold_img = assets.insert(ImageAsset::solid(8, 12, GOLD_RGBA));
-    let azure_img = assets.insert(ImageAsset::solid(8, 12, AZURE_RGBA));
 
     let mut world = World::new();
     world.spawn((
@@ -299,15 +349,11 @@ pub fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
         Transform::from_xy(8.0, 6.0),
         RenderLayer::GROUND,
     ));
-    // Spawn out-of-order in Y so YSort ordering (gold y=26 in front of coral y=22) is exercised.
-    for (img, x, y) in [
-        (gold_img, 25.0, 26.0),
-        (coral_img, 22.0, 22.0),
-        (azure_img, 44.0, 24.0),
-    ] {
+    for (fx, fy, rgba) in CANONICAL_ACTORS {
+        let img = assets.insert(ImageAsset::solid(8, 12, rgba));
         world.spawn((
             Sprite::new(img).with_pivot(Vec2::new(4.0, 12.0)),
-            Transform::from_xy(x, y),
+            Transform::from_xy(fx as f32, fy as f32),
             RenderLayer::ACTORS,
             YSort::default(),
         ));
@@ -315,9 +361,22 @@ pub fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
 
     let mut res = Resources::new();
     res.insert(vp.clone());
-    res.insert(Camera2d::new(Vec2::new(32.0, 18.0)));
+    res.insert(Camera2d::new(camera_pos));
     res.insert(assets);
     (vp, world, res)
+}
+
+pub fn build_canonical_2d_fixture() -> (ViewportConfig, World, Resources) {
+    build_2d_fixture_with_camera_and_density(Vec2::new(32.0, 18.0), 1)
+}
+
+/// Builds the second pinned 2D fixture (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`)
+/// so `SceneView` snaps to `texel_origin = (0, 0)` with non-zero `frac = (0.5, 0.75)` on both axes,
+/// directly exercising the `#[cfg]`-split `shift = (1, 2)` (`256×144` integer `2×` texel upscale)
+/// and `sub_texel_frac = (0.5, 0.75)` (`192×108` `1.5×` sharp-bilinear composite) paths in
+/// `crates/engine_render/src/renderer.rs`.
+pub fn build_fractional_density2_2d_fixture() -> (ViewportConfig, World, Resources) {
+    build_2d_fixture_with_camera_and_density(FRAC_D2_CAMERA_POS, 2)
 }
 
 #[inline]
@@ -355,15 +414,8 @@ fn check_world_texel_in_scene_and_out(
     Ok(())
 }
 
-/// Validates concrete conformant-rasterizer pixel invariants on **both** `scene_bytes` (`66×38`)
-/// and `out_bytes` (`128×72` `2×` nearest upscale) unconditionally before any driver-specific
-/// `SHA-256` check:
-/// 1. Entire `1 px` outer clear margin ring on `scene_bytes` (`x in {0, 65}` or `y in {0, 37}`).
-/// 2. Inner clear backdrop outside the `48×24` ground sprite + `1 px` ground boundary transitions.
-/// 3. Exact Y-sort overlap texels (`gold` foot `y=26` winning over `coral` foot `y=22` on
-///    `wx in 21..26, wy in 14..22`, while non-overlapped `coral` at `(20, 18)` stays `CORAL`).
-/// 4. Tight `1 px` interior-vs-exterior pivot edge transitions around `coral`, `gold`, and `azure`
-///    so any `±1 px` X or Y shift fails immediately in both `scene_bytes` and `out_bytes`.
+/// Validates concrete conformant-rasterizer pixel invariants on Frame 1 (`66×38` `SceneTarget`
+/// and `128×72` `2×` nearest upscale) unconditionally before any driver-specific `SHA-256` check.
 pub fn check_conformant_canonical_2d_frame(
     scene_bytes: &[u8],
     out_bytes: &[u8],
@@ -372,16 +424,14 @@ pub fn check_conformant_canonical_2d_frame(
     let expected_out_len = (CANONICAL_OUTPUT_SIZE.x * CANONICAL_OUTPUT_SIZE.y * 4) as usize;
     if scene_bytes.len() != expected_scene_len {
         return Err(format!(
-            "SceneTarget byte length {} != expected {}",
-            scene_bytes.len(),
-            expected_scene_len
+            "SceneTarget byte length {} != expected {expected_scene_len}",
+            scene_bytes.len()
         ));
     }
     if out_bytes.len() != expected_out_len {
         return Err(format!(
-            "Output byte length {} != expected {}",
-            out_bytes.len(),
-            expected_out_len
+            "Output byte length {} != expected {expected_out_len}",
+            out_bytes.len()
         ));
     }
 
@@ -408,167 +458,104 @@ pub fn check_conformant_canonical_2d_frame(
     }
 
     // 2. Inner clear backdrop & 1 px ground sprite boundary transitions (ground at world 8..56 x 6..30).
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        0,
-        0,
-        CANONICAL_CLEAR_RGBA,
-        "backdrop_top_left_corner",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        63,
-        35,
-        CANONICAL_CLEAR_RGBA,
-        "backdrop_bottom_right_corner",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        7,
-        6,
-        CANONICAL_CLEAR_RGBA,
-        "ground_left_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        8,
-        5,
-        CANONICAL_CLEAR_RGBA,
-        "ground_top_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        8,
-        6,
-        canonical_ground_texel(0, 0),
-        "ground_top_left_interior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        55,
-        29,
-        canonical_ground_texel(47, 23),
-        "ground_bottom_right_interior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        56,
-        29,
-        CANONICAL_CLEAR_RGBA,
-        "ground_right_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        55,
-        30,
-        CANONICAL_CLEAR_RGBA,
-        "ground_bottom_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        33,
-        16,
-        canonical_ground_texel(25, 10),
-        "ground_open_interior_sample",
-    )?;
+    for (wx, wy, expected, label) in [
+        (0, 0, CANONICAL_CLEAR_RGBA, "backdrop_top_left_corner"),
+        (63, 35, CANONICAL_CLEAR_RGBA, "backdrop_bottom_right_corner"),
+        (7, 6, CANONICAL_CLEAR_RGBA, "ground_left_exterior"),
+        (8, 5, CANONICAL_CLEAR_RGBA, "ground_top_exterior"),
+        (
+            8,
+            6,
+            canonical_ground_texel(0, 0),
+            "ground_top_left_interior",
+        ),
+        (
+            55,
+            29,
+            canonical_ground_texel(47, 23),
+            "ground_bottom_right_interior",
+        ),
+        (56, 29, CANONICAL_CLEAR_RGBA, "ground_right_exterior"),
+        (55, 30, CANONICAL_CLEAR_RGBA, "ground_bottom_exterior"),
+        (
+            33,
+            16,
+            canonical_ground_texel(25, 10),
+            "ground_open_interior_sample",
+        ),
+    ] {
+        check_world_texel_in_scene_and_out(scene_bytes, out_bytes, wx, wy, expected, label)?;
+    }
 
     // 3. Y-sort overlap: gold (foot 25,26 -> 21..29 x 14..26) MUST occlude coral (foot 22,22 -> 18..26 x 10..22).
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        23,
-        18,
-        GOLD_RGBA,
-        "ysort_overlap_center_gold_wins_over_coral",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        21,
-        14,
-        GOLD_RGBA,
-        "ysort_overlap_top_left_gold_edge",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        20,
-        18,
-        CORAL_RGBA,
-        "coral_visible_1px_left_of_gold_overlap",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        23,
-        13,
-        CORAL_RGBA,
-        "coral_visible_1px_above_gold_overlap",
-    )?;
+    for (wx, wy, expected, label) in [
+        (
+            23,
+            18,
+            GOLD_RGBA,
+            "ysort_overlap_center_gold_wins_over_coral",
+        ),
+        (21, 14, GOLD_RGBA, "ysort_overlap_top_left_gold_edge"),
+        (20, 18, CORAL_RGBA, "coral_visible_1px_left_of_gold_overlap"),
+        (23, 13, CORAL_RGBA, "coral_visible_1px_above_gold_overlap"),
+    ] {
+        check_world_texel_in_scene_and_out(scene_bytes, out_bytes, wx, wy, expected, label)?;
+    }
 
-    // 4. Tight 1 px interior vs exterior transitions around actor pivots (any 1 px shift fails).
-    // Coral: world [18..26, 10..22]
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        18,
-        10,
-        CORAL_RGBA,
-        "coral_top_left_interior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        17,
-        10,
-        canonical_ground_texel(9, 4),
-        "coral_left_1px_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        18,
-        9,
-        canonical_ground_texel(10, 3),
-        "coral_top_1px_exterior",
-    )?;
+    // 4. Tight 1 px interior vs exterior transitions on ALL FOUR edges of coral, gold, and azure!
+    // Coral: world [18..26, 10..22] (right edge above gold at y=11; bottom edge left of gold at x=19)
+    for (wx, wy, expected, label) in [
+        (18, 10, CORAL_RGBA, "coral_top_left_interior"),
+        (
+            17,
+            10,
+            canonical_ground_texel(9, 4),
+            "coral_left_1px_exterior",
+        ),
+        (
+            18,
+            9,
+            canonical_ground_texel(10, 3),
+            "coral_top_1px_exterior",
+        ),
+        (25, 11, CORAL_RGBA, "coral_right_interior_above_gold"),
+        (
+            26,
+            11,
+            canonical_ground_texel(18, 5),
+            "coral_right_1px_exterior",
+        ),
+        (19, 21, CORAL_RGBA, "coral_bottom_interior_left_of_gold"),
+        (
+            19,
+            22,
+            canonical_ground_texel(11, 16),
+            "coral_bottom_1px_exterior",
+        ),
+    ] {
+        check_world_texel_in_scene_and_out(scene_bytes, out_bytes, wx, wy, expected, label)?;
+    }
 
     // Gold: world [21..29, 14..26]
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        28,
-        25,
-        GOLD_RGBA,
-        "gold_bottom_right_interior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        29,
-        25,
-        canonical_ground_texel(21, 19),
-        "gold_right_1px_exterior",
-    )?;
-    check_world_texel_in_scene_and_out(
-        scene_bytes,
-        out_bytes,
-        28,
-        26,
-        canonical_ground_texel(20, 20),
-        "gold_bottom_1px_exterior",
-    )?;
+    for (wx, wy, expected, label) in [
+        (28, 25, GOLD_RGBA, "gold_bottom_right_interior"),
+        (
+            29,
+            25,
+            canonical_ground_texel(21, 19),
+            "gold_right_1px_exterior",
+        ),
+        (
+            28,
+            26,
+            canonical_ground_texel(20, 20),
+            "gold_bottom_1px_exterior",
+        ),
+    ] {
+        check_world_texel_in_scene_and_out(scene_bytes, out_bytes, wx, wy, expected, label)?;
+    }
 
-    // Azure: foot (44, 24), pivot (4, 12), size 8x12 -> world [40..48, 12..24]
+    // Azure: world [40..48, 12..24]
     for (wx, wy, label) in [
         (40, 12, "azure_top_left_interior"),
         (47, 12, "azure_top_right_interior"),
@@ -602,8 +589,203 @@ pub fn assert_conformant_canonical_2d_frame(scene_bytes: &[u8], out_bytes: &[u8]
     }
 }
 
-/// CPU analytical synthesis of the canonical 2D `SceneTarget` (`66×38`) and `Output` (`128×72`)
-/// buffers with configurable `actor_shift` and `reverse_ysort` for unit/mutation testing.
+/// Validates conformant-rasterizer pixel invariants on Frame 2 (`scene_density: 2`, fractional
+/// `Camera2d(32.25, 18.375)`):
+/// 1. `130×74` `SceneTarget` `1 px` outer clear margin ring + `2×`-density actor/Y-sort/coral-edge texels.
+/// 2. `256×144` integer `2×` composite output shifted by exact `shift = (1, 2)` physical pixels
+///    (proving `shift != (0, 0)` on both X and Y axes!).
+/// 3. `192×108` (`3×` logical, `1.5×` `SceneTarget`) sharp-bilinear composite output driven by
+///    `sub_texel_frac = (0.5, 0.75)` (proving pixel `(55, 29)` shifts onto `CORAL_RGBA` whereas
+///    `sub_texel_frac = (0, 0)` would sample pure ground at `(55, 29)`!).
+pub fn check_conformant_fractional_density2_2d_frame(
+    scene_bytes: &[u8],
+    int_out_bytes: &[u8],
+    filt_out_bytes: &[u8],
+) -> Result<(), String> {
+    let exp_scene = (FRAC_D2_SCENE_SIZE.x * FRAC_D2_SCENE_SIZE.y * 4) as usize;
+    let exp_int = (FRAC_D2_INT_OUTPUT_SIZE.x * FRAC_D2_INT_OUTPUT_SIZE.y * 4) as usize;
+    let exp_filt = (FRAC_D2_FILT_OUTPUT_SIZE.x * FRAC_D2_FILT_OUTPUT_SIZE.y * 4) as usize;
+    if scene_bytes.len() != exp_scene {
+        return Err(format!(
+            "FRAC_D2 SceneTarget len {} != {exp_scene}",
+            scene_bytes.len()
+        ));
+    }
+    if int_out_bytes.len() != exp_int {
+        return Err(format!(
+            "FRAC_D2 256x144 output len {} != {exp_int}",
+            int_out_bytes.len()
+        ));
+    }
+    if filt_out_bytes.len() != exp_filt {
+        return Err(format!(
+            "FRAC_D2 192x108 output len {} != {exp_filt}",
+            filt_out_bytes.len()
+        ));
+    }
+
+    // 1. 1 px outer clear margin ring on 130x74 SceneTarget.
+    for sx in 0..FRAC_D2_SCENE_SIZE.x {
+        for sy in [0u32, FRAC_D2_SCENE_SIZE.y - 1] {
+            let got = rgba_at(scene_bytes, FRAC_D2_SCENE_SIZE.x, sx, sy);
+            if got != CANONICAL_CLEAR_RGBA {
+                return Err(format!(
+                    "FRAC_D2 margin ring dirty at ({sx}, {sy}): {got:?}"
+                ));
+            }
+        }
+    }
+    for sy in 0..FRAC_D2_SCENE_SIZE.y {
+        for sx in [0u32, FRAC_D2_SCENE_SIZE.x - 1] {
+            let got = rgba_at(scene_bytes, FRAC_D2_SCENE_SIZE.x, sx, sy);
+            if got != CANONICAL_CLEAR_RGBA {
+                return Err(format!(
+                    "FRAC_D2 margin ring dirty at ({sx}, {sy}): {got:?}"
+                ));
+            }
+        }
+    }
+
+    // 2. SceneTarget 2x-density texels (coral [37..53, 21..45], gold [43..59, 29..53], azure [81..97, 25..49]).
+    for (sx, sy, expected, label) in [
+        (37, 21, CORAL_RGBA, "d2_coral_top_left_in"),
+        (
+            36,
+            21,
+            canonical_ground_texel(9, 4),
+            "d2_coral_left_1px_out",
+        ),
+        (
+            37,
+            20,
+            canonical_ground_texel(10, 3),
+            "d2_coral_top_1px_out",
+        ),
+        (52, 23, CORAL_RGBA, "d2_coral_right_in"),
+        (
+            53,
+            23,
+            canonical_ground_texel(18, 5),
+            "d2_coral_right_1px_out",
+        ),
+        (39, 44, CORAL_RGBA, "d2_coral_bottom_in"),
+        (
+            39,
+            45,
+            canonical_ground_texel(11, 16),
+            "d2_coral_bottom_1px_out",
+        ),
+        (45, 35, GOLD_RGBA, "d2_ysort_gold_wins_over_coral"),
+        (81, 25, AZURE_RGBA, "d2_azure_top_left_in"),
+        (96, 48, AZURE_RGBA, "d2_azure_bottom_right_in"),
+    ] {
+        let got = rgba_at(scene_bytes, FRAC_D2_SCENE_SIZE.x, sx, sy);
+        if got != expected {
+            return Err(format!(
+                "{label} at SceneTarget({sx}, {sy}): expected {expected:?}, got {got:?}"
+            ));
+        }
+    }
+
+    // 3. 256x144 integer composite `shift = (1, 2)` 1-physical-pixel edge bracket:
+    //    `texel = ((ox, oy) + (1, 2)) / 2 + (1, 1)`:
+    //    - Coral top-left SceneTarget(37, 21) lands at Output(71, 38), whereas Output(70, 38) samples
+    //      SceneTarget(36, 21) = ground(9, 4) and Output(71, 37) samples SceneTarget(37, 20) = ground(10, 3)!
+    //    - Coral bottom-right-above-gold SceneTarget(52, 23) ends at Output(102, 42), while Output(103, 42)
+    //      samples SceneTarget(53, 23) = ground(18, 5)!
+    //    - Gold bottom-right SceneTarget(58, 52) ends at Output(114, 100), while Output(115, 100) samples
+    //      SceneTarget(59, 52) = ground(21, 19) and Output(114, 101) samples SceneTarget(58, 53) = ground(20, 20)!
+    for (ox, oy, expected, label) in [
+        (71, 38, CORAL_RGBA, "d2_int_shifted_coral_top_left_in"),
+        (
+            70,
+            38,
+            canonical_ground_texel(9, 4),
+            "d2_int_shifted_coral_left_1px_out",
+        ),
+        (
+            71,
+            37,
+            canonical_ground_texel(10, 3),
+            "d2_int_shifted_coral_top_1px_out",
+        ),
+        (102, 42, CORAL_RGBA, "d2_int_shifted_coral_right_in"),
+        (
+            103,
+            42,
+            canonical_ground_texel(18, 5),
+            "d2_int_shifted_coral_right_1px_out",
+        ),
+        (114, 101, GOLD_RGBA, "d2_int_shifted_gold_bottom_right_in"),
+        (
+            115,
+            101,
+            canonical_ground_texel(21, 19),
+            "d2_int_shifted_gold_right_1px_out",
+        ),
+        (
+            114,
+            102,
+            canonical_ground_texel(20, 20),
+            "d2_int_shifted_gold_bottom_1px_out",
+        ),
+    ] {
+        let got = rgba_at(int_out_bytes, FRAC_D2_INT_OUTPUT_SIZE.x, ox, oy);
+        if got != expected {
+            return Err(format!(
+                "{label} at Output256x144({ox}, {oy}): expected {expected:?}, got {got:?}"
+            ));
+        }
+    }
+
+    // 4. 192x108 sharp-bilinear `sub_texel_frac = (0.5, 0.75)` pin:
+    //    At (55, 29), `sub_texel_frac = (0.5, 0.75)` shifts sampling onto SceneTarget y=21 (CORAL_RGBA),
+    //    whereas `sub_texel_frac = (0, 0)` would sample SceneTarget y=20 (`canonical_ground_texel(10, 3)`).
+    for (ox, oy, expected, label) in [
+        (0, 0, CANONICAL_CLEAR_RGBA, "d2_filt_clear_corner"),
+        (
+            55,
+            27,
+            canonical_ground_texel(10, 3),
+            "d2_filt_ground_above_shifted_coral",
+        ),
+        (
+            55,
+            29,
+            CORAL_RGBA,
+            "d2_filt_sub_texel_frac_shifted_coral_top_edge",
+        ),
+        (70, 52, GOLD_RGBA, "d2_filt_gold_interior"),
+        (130, 52, AZURE_RGBA, "d2_filt_azure_interior"),
+    ] {
+        let got = rgba_at(filt_out_bytes, FRAC_D2_FILT_OUTPUT_SIZE.x, ox, oy);
+        let max_channel_diff = (0..4)
+            .map(|c| got[c].abs_diff(expected[c]))
+            .max()
+            .unwrap_or(0);
+        if max_channel_diff > 1 {
+            return Err(format!(
+                "{label} at Output192x108({ox}, {oy}): expected {expected:?} (±1), got {got:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+pub fn assert_conformant_fractional_density2_2d_frame(
+    scene_bytes: &[u8],
+    int_out_bytes: &[u8],
+    filt_out_bytes: &[u8],
+) {
+    if let Err(msg) =
+        check_conformant_fractional_density2_2d_frame(scene_bytes, int_out_bytes, filt_out_bytes)
+    {
+        panic!("conformant fractional-camera density-2 2D assertion failed: {msg}");
+    }
+}
+
+/// CPU analytical synthesis of Frame 1 (`66×38` `SceneTarget` and `128×72` `Output`).
 pub fn synthesize_canonical_2d_buffers(
     actor_shift: IVec2,
     reverse_ysort: bool,
@@ -622,11 +804,7 @@ pub fn synthesize_canonical_2d_buffers(
         }
     }
 
-    let mut actors = [
-        (22i32, 22i32, CORAL_RGBA),
-        (44i32, 24i32, AZURE_RGBA),
-        (25i32, 26i32, GOLD_RGBA),
-    ];
+    let mut actors = CANONICAL_ACTORS;
     actors.sort_by_key(|a| if reverse_ysort { -a.1 } else { a.1 });
     for (fx, fy, rgba) in actors {
         for ay in 0..12i32 {
@@ -662,6 +840,66 @@ pub fn synthesize_canonical_2d_buffers(
     (scene_bytes, out_bytes)
 }
 
+/// CPU analytical synthesis of Frame 2 (`130×74` `SceneTarget` and `256×144` shifted `Output`).
+pub fn synthesize_fractional_density2_2d_buffers(
+    actor_shift: IVec2,
+    composite_shift: IVec2,
+    reverse_ysort: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let (sw, sh) = (FRAC_D2_SCENE_SIZE.x as usize, FRAC_D2_SCENE_SIZE.y as usize);
+    let mut scene = vec![CANONICAL_CLEAR_RGBA; sw * sh];
+
+    for gy in 0..24u32 {
+        for gx in 0..48u32 {
+            let c = canonical_ground_texel(gx, gy);
+            let sx0 = (1 + 2 * (8 + gx)) as usize;
+            let sy0 = (1 + 2 * (6 + gy)) as usize;
+            for dy in 0..2usize {
+                for dx in 0..2usize {
+                    scene[(sy0 + dy) * sw + (sx0 + dx)] = c;
+                }
+            }
+        }
+    }
+
+    let mut actors = CANONICAL_ACTORS;
+    actors.sort_by_key(|a| if reverse_ysort { -a.1 } else { a.1 });
+    for (fx, fy, rgba) in actors {
+        let sx0 = 1 + 2 * (fx - 4) + actor_shift.x;
+        let sy0 = 1 + 2 * (fy - 12) + actor_shift.y;
+        for ay in 0..24i32 {
+            for ax in 0..16i32 {
+                let sx = sx0 + ax;
+                let sy = sy0 + ay;
+                if (1..129).contains(&sx) && (1..73).contains(&sy) {
+                    scene[(sy as usize) * sw + (sx as usize)] = rgba;
+                }
+            }
+        }
+    }
+
+    let mut scene_bytes = Vec::with_capacity(sw * sh * 4);
+    for px in &scene {
+        scene_bytes.extend_from_slice(px);
+    }
+
+    let (ow, oh) = (
+        FRAC_D2_INT_OUTPUT_SIZE.x as usize,
+        FRAC_D2_INT_OUTPUT_SIZE.y as usize,
+    );
+    let mut out_bytes = Vec::with_capacity(ow * oh * 4);
+    for oy in 0..oh {
+        let sy =
+            ((oy as i32 + composite_shift.y).div_euclid(2) + 1).clamp(0, sh as i32 - 1) as usize;
+        for ox in 0..ow {
+            let sx = ((ox as i32 + composite_shift.x).div_euclid(2) + 1).clamp(0, sw as i32 - 1)
+                as usize;
+            out_bytes.extend_from_slice(&scene[sy * sw + sx]);
+        }
+    }
+    (scene_bytes, out_bytes)
+}
+
 pub fn sample_adapter_info(
     name: &str,
     driver: &str,
@@ -685,8 +923,39 @@ pub fn sample_adapter_info(
 }
 
 /// Formats the centralized informative `SKIP` banner printed on unpinned adapters/drivers
-/// (including GitHub Actions `ubuntu-24.04` software Mesa), always reporting both `scene_sha256`
-/// and `output_sha256` digests alongside `digest_matches_pinned=<bool>`.
+/// (including GitHub Actions `ubuntu-24.04` software Mesa and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`
+/// probes), using single-space separators (`concat!`) and reporting both `scene_sha256` and
+/// `output_sha256` alongside `digest_matches_pinned=<bool>`.
+pub fn format_unpinned_2d_sha256_skip_banner_expected(
+    suite_tag: &str,
+    info: &wgpu::AdapterInfo,
+    mesh3d_enabled: bool,
+    (scene_sha, out_sha): (&str, &str),
+    (expected_scene_sha, expected_out_sha): (&str, &str),
+    verified_invariants_note: &str,
+) -> String {
+    let digest_matches_pinned = scene_sha == expected_scene_sha && out_sha == expected_out_sha;
+    format!(
+        concat!(
+            "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
+            "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
+            "scene_sha256={} output_sha256={} ",
+            "digest_matches_pinned={} ",
+            "({}; digests pinned to Mesa llvmpipe LLVM 21.1.8)"
+        ),
+        suite_tag,
+        info.backend,
+        mesh3d_enabled,
+        info.name,
+        info.driver,
+        info.driver_info,
+        scene_sha,
+        out_sha,
+        digest_matches_pinned,
+        verified_invariants_note,
+    )
+}
+
 pub fn format_unpinned_2d_sha256_skip_banner(
     suite_tag: &str,
     info: &wgpu::AdapterInfo,
@@ -695,10 +964,12 @@ pub fn format_unpinned_2d_sha256_skip_banner(
     out_sha: &str,
     verified_invariants_note: &str,
 ) -> String {
-    let digest_matches_pinned =
-        scene_sha == EXPECTED_2D_SCENE_SHA256 && out_sha == EXPECTED_2D_OUTPUT_SHA256;
-    format!(
-        "[{suite_tag}] SKIP exact SHA-256 digest check on unpinned adapter/driver:          backend={:?} mesh3d={mesh3d_enabled} name={:?} driver={:?} driver_info={:?}          scene_sha256={scene_sha} output_sha256={out_sha}          digest_matches_pinned={digest_matches_pinned}          ({verified_invariants_note}; digests pinned to Mesa llvmpipe LLVM 21.1.8)",
-        info.backend, info.name, info.driver, info.driver_info
+    format_unpinned_2d_sha256_skip_banner_expected(
+        suite_tag,
+        info,
+        mesh3d_enabled,
+        (scene_sha, out_sha),
+        (EXPECTED_2D_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256),
+        verified_invariants_note,
     )
 }

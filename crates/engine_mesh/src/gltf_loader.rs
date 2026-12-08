@@ -1,5 +1,5 @@
 //! Pure-Rust `#![forbid(unsafe_code)]` binary glTF 2.0 (`.glb`) loader & `.glb` fixture builder
-//! (`ADR-0010` §3.2 Milestone `M1`).
+//! (`ADR-0010` §3.2 Milestones `M1` & `M3` untrusted-input cumulative pre-read caps).
 //!
 //! Targets self-contained `.glb` assets with embedded `image/png` bufferViews (plus in-crate
 //! RFC 4648 Base64 `data:image/png;base64,` / `data:application/octet-stream;base64,` URIs).
@@ -38,19 +38,34 @@ pub const MAX_GLTF_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_GLTF_NODES: usize = 4_096;
 /// Maximum scene-graph parent-to-leaf nesting depth (`256`, evaluated iteratively on the heap).
 pub const MAX_GLTF_HIERARCHY_DEPTH: usize = 256;
+/// Maximum image definitions per `.glb` (`1,024`).
+pub const MAX_GLTF_IMAGES: usize = 1_024;
+/// Maximum material definitions per `.glb` (`2,048`).
+pub const MAX_GLTF_MATERIALS: usize = 2_048;
 /// Maximum mesh definitions per `.glb` (`1,024`).
 pub const MAX_GLTF_MESHES: usize = 1_024;
 /// Maximum primitives per mesh (`256`).
 pub const MAX_GLTF_PRIMITIVES_PER_MESH: usize = 256;
+/// Maximum cumulative primitives across all meshes in one `.glb` (`2,048`), checked pre-read (`M3`).
+pub const MAX_GLTF_TOTAL_PRIMITIVES: usize = 2_048;
 /// Maximum vertices in a single glTF primitive (`1,000,000`).
 pub const MAX_GLTF_VERTICES_PER_PRIMITIVE: usize = 1_000_000;
+/// Maximum cumulative decoded vertices across all primitives in one `.glb` (`2,000,000`),
+/// checked before reading or allocating any accessor buffer (`M3` reused-accessor defense).
+pub const MAX_GLTF_TOTAL_VERTICES: usize = 2_000_000;
 /// Maximum triangle indices in a single glTF primitive (`3,000,000`).
 pub const MAX_GLTF_INDICES_PER_PRIMITIVE: usize = 3_000_000;
+/// Maximum cumulative decoded triangle indices across all primitives in one `.glb` (`6,000,000`),
+/// checked before reading or allocating any accessor buffer (`M3` reused-accessor defense).
+pub const MAX_GLTF_TOTAL_INDICES: usize = 6_000_000;
+/// Maximum cumulative submesh draw instances across all scene-graph nodes (`16,384`, `M3`).
+pub const MAX_GLTF_SCENE_SUBMESH_INSTANCES: usize = 16_384;
 /// Maximum PNG width or height in texels (`4,096`), checked via `IHDR` before decoding.
 pub const MAX_GLTF_IMAGE_DIMENSION: u32 = 4_096;
 /// Maximum decoded RGBA8 byte footprint for a single image (`64 MiB`).
 pub const MAX_GLTF_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum cumulative decoded RGBA8 byte footprint across all images in one `.glb` (`128 MiB`).
+/// Maximum cumulative decoded RGBA8 byte footprint across all images in one `.glb` (`128 MiB`),
+/// checked via PNG `IHDR` headers across all images before decoding any pixel buffer.
 pub const MAX_GLTF_TOTAL_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Typed errors raised while decoding a `.glb` asset (`ADR-0010` §3.2).
@@ -457,10 +472,31 @@ fn parse_gltf_document(
         }
     }
 
-    // 4. Images (PNG only; explicit GltfError::UnsupportedImageMime & ExternalUriUnsupported).
+    // 4. Images (PNG only; pre-decode IHDR cumulative budget pass across ALL images before any
+    //    `png::Decoder` pixel allocation so reused-bufferView image bombs fail with 0 pixel allocs).
     let mut images: Vec<ImageAsset> = Vec::new();
-    let mut total_decoded_image_bytes: usize = 0;
     if let Some(arr) = root.get("images").and_then(Value::as_array) {
+        if arr.len() > MAX_GLTF_IMAGES {
+            return Err(GltfError::LimitExceeded(format!(
+                "images.len() {} exceeds maximum {MAX_GLTF_IMAGES}",
+                arr.len()
+            )));
+        }
+        enum ImageSource<'a> {
+            Slice(&'a [u8]),
+            Owned(Vec<u8>),
+        }
+        impl ImageSource<'_> {
+            fn as_bytes(&self) -> &[u8] {
+                match self {
+                    Self::Slice(s) => s,
+                    Self::Owned(v) => v.as_slice(),
+                }
+            }
+        }
+        let mut pending_pngs: Vec<ImageSource<'_>> = Vec::with_capacity(arr.len());
+        let mut total_decoded_image_bytes: usize = 0;
+
         for (ii, img) in arr.iter().enumerate() {
             let declared_mime = img.get("mimeType").and_then(Value::as_str);
             if let Some(mime) = declared_mime
@@ -468,7 +504,7 @@ fn parse_gltf_document(
             {
                 return Err(GltfError::UnsupportedImageMime(mime.to_string()));
             }
-            let png_bytes: Vec<u8> = if let Some(uri) = img.get("uri").and_then(Value::as_str) {
+            let src = if let Some(uri) = img.get("uri").and_then(Value::as_str) {
                 let (uri_mime, raw) = decode_data_uri_or_reject_external(uri)?;
                 if let Some(m) = uri_mime
                     && !m.is_empty()
@@ -476,18 +512,21 @@ fn parse_gltf_document(
                 {
                     return Err(GltfError::UnsupportedImageMime(m));
                 }
-                raw
+                ImageSource::Owned(raw)
             } else if let Some(bvi) = img.get("bufferView").and_then(Value::as_u64) {
                 let bv = views.get(bvi as usize).ok_or_else(|| {
                     GltfError::InvalidReference(format!("images[{ii}] -> bufferView {bvi}"))
                 })?;
-                buffers[bv.buffer][bv.byte_offset..(bv.byte_offset + bv.byte_length)].to_vec()
+                ImageSource::Slice(
+                    &buffers[bv.buffer][bv.byte_offset..(bv.byte_offset + bv.byte_length)],
+                )
             } else {
                 return Err(GltfError::InvalidReference(format!(
                     "images[{ii}] specifies neither bufferView nor data URI"
                 )));
             };
 
+            let png_bytes = src.as_bytes();
             // Sniff magic bytes when mimeType was omitted so raw JPEG/WebP/KTX2 bufferViews report
             // UnsupportedImageMime cleanly instead of a generic PNG decode failure.
             if png_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -501,21 +540,24 @@ fn parse_gltf_document(
                 return Err(GltfError::UnsupportedImageMime("image/ktx2".into()));
             }
 
-            let rgba_estimate = validate_png_ihdr_limits(ii, &png_bytes)?;
-            let next_total = total_decoded_image_bytes
+            let rgba_estimate = validate_png_ihdr_limits(ii, png_bytes)?;
+            total_decoded_image_bytes = total_decoded_image_bytes
                 .checked_add(rgba_estimate)
                 .ok_or_else(|| {
                     GltfError::LimitExceeded("cumulative PNG image size overflow".into())
                 })?;
-            if next_total > MAX_GLTF_TOTAL_IMAGE_BYTES {
+            if total_decoded_image_bytes > MAX_GLTF_TOTAL_IMAGE_BYTES {
                 return Err(GltfError::LimitExceeded(format!(
-                    "images[{ii}] brings cumulative decoded RGBA size to {next_total} bytes (max {MAX_GLTF_TOTAL_IMAGE_BYTES})"
+                    "images[{ii}] brings cumulative decoded RGBA size to {total_decoded_image_bytes} bytes (max {MAX_GLTF_TOTAL_IMAGE_BYTES})"
                 )));
             }
+            pending_pngs.push(src);
+        }
 
-            let decoded = ImageAsset::from_png_bytes(&png_bytes)
+        images.reserve(pending_pngs.len());
+        for (ii, src) in pending_pngs.iter().enumerate() {
+            let decoded = ImageAsset::from_png_bytes(src.as_bytes())
                 .map_err(|e| GltfError::ImageDecode(format!("images[{ii}]: {e}")))?;
-            total_decoded_image_bytes = next_total;
             images.push(decoded);
         }
     }
@@ -553,6 +595,12 @@ fn parse_gltf_document(
     // 6. Materials.
     let mut materials: Vec<DecodedGltfMaterial> = Vec::new();
     if let Some(arr) = root.get("materials").and_then(Value::as_array) {
+        if arr.len() > MAX_GLTF_MATERIALS {
+            return Err(GltfError::LimitExceeded(format!(
+                "materials.len() {} exceeds maximum {MAX_GLTF_MATERIALS}",
+                arr.len()
+            )));
+        }
         for m in arr {
             let alpha_cutoff = m.get("alphaCutoff").and_then(Value::as_f64).unwrap_or(0.5) as f32;
             let alpha_mode = match m
@@ -666,6 +714,11 @@ fn parse_gltf_document(
                 arr.len()
             )));
         }
+        // M3 pre-read document-wide cumulative budget pass (`ADR-0010` §3.2): validate cumulative
+        // primitive, vertex, and index counts across ALL meshes/primitives BEFORE reading or
+        // allocating a single accessor buffer, defeating reused-accessor amplification bombs.
+        validate_mesh_cumulative_budgets_pre_read(arr, &accessors)?;
+
         for (mi, mesh_val) in arr.iter().enumerate() {
             let label = mesh_val
                 .get("name")
@@ -866,6 +919,7 @@ fn parse_gltf_document(
 
     // 8. Nodes & iterative cycle- and depth-checked hierarchy propagation + `mirrored_winding`.
     let mut nodes: Vec<GltfNode> = Vec::new();
+    let mut total_scene_submesh_instances: usize = 0;
     if let Some(arr) = root.get("nodes").and_then(Value::as_array) {
         if arr.len() > MAX_GLTF_NODES {
             return Err(GltfError::LimitExceeded(format!(
@@ -876,13 +930,25 @@ fn parse_gltf_document(
         for (ni, n) in arr.iter().enumerate() {
             let name = n.get("name").and_then(Value::as_str).map(str::to_owned);
             let mesh_index = n.get("mesh").and_then(Value::as_u64).map(|m| m as usize);
-            if let Some(mi) = mesh_index
-                && mi >= meshes.len()
-            {
-                return Err(GltfError::InvalidReference(format!(
-                    "nodes[{ni}].mesh {mi} >= meshes.len() {}",
-                    meshes.len()
-                )));
+            if let Some(mi) = mesh_index {
+                let Some(mesh_asset) = meshes.get(mi) else {
+                    return Err(GltfError::InvalidReference(format!(
+                        "nodes[{ni}].mesh {mi} >= meshes.len() {}",
+                        meshes.len()
+                    )));
+                };
+                total_scene_submesh_instances = total_scene_submesh_instances
+                    .checked_add(mesh_asset.submeshes.len())
+                    .ok_or_else(|| {
+                        GltfError::LimitExceeded(
+                            "cumulative scene submesh instance count overflow".into(),
+                        )
+                    })?;
+                if total_scene_submesh_instances > MAX_GLTF_SCENE_SUBMESH_INSTANCES {
+                    return Err(GltfError::LimitExceeded(format!(
+                        "nodes[{ni}] brings cumulative scene submesh instances to {total_scene_submesh_instances} (max {MAX_GLTF_SCENE_SUBMESH_INSTANCES})"
+                    )));
+                }
             }
             let children: Vec<usize> = n
                 .get("children")
@@ -964,6 +1030,126 @@ fn parse_gltf_document(
         nodes,
         scene_roots,
     })
+}
+
+/// Validates per-primitive AND document-wide cumulative primitive, vertex, and index budgets across
+/// all `meshes[*].primitives[*]` **before** any accessor slice is read or decoded into `Vec`s.
+fn validate_mesh_cumulative_budgets_pre_read(
+    meshes_arr: &[Value],
+    accessors: &[AccessorDesc<'_>],
+) -> Result<(), GltfError> {
+    let mut total_primitives: usize = 0;
+    let mut total_vertices: usize = 0;
+    let mut total_indices: usize = 0;
+
+    for (mi, mesh_val) in meshes_arr.iter().enumerate() {
+        let prims = mesh_val
+            .get("primitives")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                GltfError::InvalidReference(format!("meshes[{mi}].primitives missing"))
+            })?;
+        if prims.is_empty() {
+            return Err(GltfError::InvalidReference(format!(
+                "meshes[{mi}].primitives is empty"
+            )));
+        }
+        if prims.len() > MAX_GLTF_PRIMITIVES_PER_MESH {
+            return Err(GltfError::LimitExceeded(format!(
+                "meshes[{mi}].primitives.len() {} exceeds maximum {MAX_GLTF_PRIMITIVES_PER_MESH}",
+                prims.len()
+            )));
+        }
+        total_primitives = total_primitives.checked_add(prims.len()).ok_or_else(|| {
+            GltfError::LimitExceeded("cumulative primitive count overflow".into())
+        })?;
+        if total_primitives > MAX_GLTF_TOTAL_PRIMITIVES {
+            return Err(GltfError::LimitExceeded(format!(
+                "meshes[{mi}] brings cumulative primitive count to {total_primitives} (max {MAX_GLTF_TOTAL_PRIMITIVES})"
+            )));
+        }
+
+        for (pi, prim) in prims.iter().enumerate() {
+            let mode = prim
+                .get("mode")
+                .and_then(Value::as_u64)
+                .unwrap_or(MODE_TRIANGLES);
+            if mode != MODE_TRIANGLES {
+                return Err(GltfError::UnsupportedPrimitiveMode(mode));
+            }
+            let attrs = prim.get("attributes").ok_or_else(|| {
+                GltfError::InvalidReference(format!(
+                    "meshes[{mi}].primitives[{pi}].attributes missing"
+                ))
+            })?;
+            let pos_acc_idx = attrs
+                .get("POSITION")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    GltfError::InvalidReference(format!(
+                        "meshes[{mi}].primitives[{pi}] missing POSITION"
+                    ))
+                })? as usize;
+            let pos_acc = accessors
+                .get(pos_acc_idx)
+                .ok_or_else(|| GltfError::InvalidReference(format!("accessor {pos_acc_idx}")))?;
+            if pos_acc.count > MAX_GLTF_VERTICES_PER_PRIMITIVE {
+                return Err(GltfError::LimitExceeded(format!(
+                    "meshes[{mi}].primitives[{pi}] vertex count {} exceeds maximum {MAX_GLTF_VERTICES_PER_PRIMITIVE}",
+                    pos_acc.count
+                )));
+            }
+            total_vertices = total_vertices.checked_add(pos_acc.count).ok_or_else(|| {
+                GltfError::LimitExceeded("cumulative vertex count overflow".into())
+            })?;
+            if total_vertices > MAX_GLTF_TOTAL_VERTICES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "meshes[{mi}].primitives[{pi}] brings cumulative vertex count to {total_vertices} (max {MAX_GLTF_TOTAL_VERTICES})"
+                )));
+            }
+
+            // Ensure secondary vertex-attribute accessors match `POSITION` count pre-read so a
+            // mismatched secondary attribute cannot over-allocate before primitive assembly.
+            for attr_key in ["NORMAL", "TEXCOORD_0", "TANGENT", "COLOR_0"] {
+                if let Some(attr_idx) = attrs.get(attr_key).and_then(Value::as_u64) {
+                    let attr_acc = accessors.get(attr_idx as usize).ok_or_else(|| {
+                        GltfError::InvalidReference(format!("accessor {attr_idx}"))
+                    })?;
+                    if attr_acc.count != pos_acc.count {
+                        return Err(GltfError::InvalidReference(format!(
+                            "meshes[{mi}].primitives[{pi}] attribute {attr_key} count {} != POSITION count {}",
+                            attr_acc.count, pos_acc.count
+                        )));
+                    }
+                }
+            }
+
+            let prim_indices = match prim.get("indices").and_then(Value::as_u64) {
+                Some(ia) => {
+                    let idx_acc = accessors
+                        .get(ia as usize)
+                        .ok_or_else(|| GltfError::InvalidReference(format!("accessor {ia}")))?;
+                    if idx_acc.count > MAX_GLTF_INDICES_PER_PRIMITIVE {
+                        return Err(GltfError::LimitExceeded(format!(
+                            "meshes[{mi}].primitives[{pi}] index count {} exceeds maximum {MAX_GLTF_INDICES_PER_PRIMITIVE}",
+                            idx_acc.count
+                        )));
+                    }
+                    idx_acc.count
+                }
+                None => pos_acc.count,
+            };
+            total_indices = total_indices.checked_add(prim_indices).ok_or_else(|| {
+                GltfError::LimitExceeded("cumulative index count overflow".into())
+            })?;
+            if total_indices > MAX_GLTF_TOTAL_INDICES {
+                return Err(GltfError::LimitExceeded(format!(
+                    "meshes[{mi}].primitives[{pi}] brings cumulative index count to {total_indices} (max {MAX_GLTF_TOTAL_INDICES})"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Inspects the 8-byte PNG signature and 13-byte `IHDR` header before invoking `png::Decoder`,
@@ -1725,6 +1911,313 @@ pub fn encode_mesh_glb_with_node_matrix(
     out
 }
 
+/// One mesh + PBR material entry for [`encode_multi_node_glb`] (`ADR-0010` `M3`).
+#[derive(Debug, Clone, Copy)]
+pub struct GlbMeshEntry<'a> {
+    /// Source geometry asset.
+    pub mesh: &'a MeshAsset,
+    /// Material base colour in sRGB.
+    pub base_color_srgb: Color,
+    /// Optional embedded `image/png` base-colour texture bytes.
+    pub embedded_png: Option<&'a [u8]>,
+    /// Metallic factor in `[0, 1]`.
+    pub metallic: f32,
+    /// Roughness factor in `[0, 1]`.
+    pub roughness: f32,
+}
+
+impl<'a> GlbMeshEntry<'a> {
+    /// Creates a dielectric PBR entry with optional embedded PNG texture.
+    pub fn pbr(
+        mesh: &'a MeshAsset,
+        base_color_srgb: Color,
+        roughness: f32,
+        embedded_png: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            mesh,
+            base_color_srgb,
+            embedded_png,
+            metallic: 0.08,
+            roughness,
+        }
+    }
+}
+
+/// One scene-graph node entry for [`encode_multi_node_glb`] (`ADR-0010` `M3`).
+#[derive(Debug, Clone)]
+pub struct GlbNodeEntry {
+    /// Optional authored node name.
+    pub name: Option<String>,
+    /// Optional index into the `meshes` slice passed to [`encode_multi_node_glb`].
+    pub mesh_index: Option<usize>,
+    /// Local TRS transform (serialized as `"translation"`, `"rotation"`, `"scale"` unless
+    /// [`Self::matrix_override`] is set).
+    pub transform: Transform,
+    /// Optional explicit 4×4 column-major `"matrix"` override.
+    pub matrix_override: Option<Mat4>,
+    /// Child node indices into the `nodes` slice passed to [`encode_multi_node_glb`].
+    pub children: Vec<usize>,
+}
+
+impl GlbNodeEntry {
+    /// Creates a TRS node with optional mesh attachment and child node indices.
+    pub fn trs(
+        name: impl Into<String>,
+        mesh_index: Option<usize>,
+        transform: Transform,
+        children: Vec<usize>,
+    ) -> Self {
+        Self {
+            name: Some(name.into()),
+            mesh_index,
+            transform,
+            matrix_override: None,
+            children,
+        }
+    }
+}
+
+/// Encodes a multi-mesh, multi-material, multi-node binary glTF 2.0 (`.glb`) container with
+/// optional embedded `image/png` textures and parent-child node hierarchies (`ADR-0010` `M3`).
+pub fn encode_multi_node_glb(
+    meshes: &[GlbMeshEntry<'_>],
+    nodes: &[GlbNodeEntry],
+    scene_roots: &[usize],
+) -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    let pad4 = |b: &mut Vec<u8>| {
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+    };
+
+    let mut buffer_views: Vec<Value> = Vec::new();
+    let mut accessors: Vec<Value> = Vec::new();
+    let mut images_json: Vec<Value> = Vec::new();
+    let mut textures_json: Vec<Value> = Vec::new();
+    let mut materials_json: Vec<Value> = Vec::new();
+    let mut meshes_json: Vec<Value> = Vec::new();
+
+    for (mi, entry) in meshes.iter().enumerate() {
+        let mesh = entry.mesh;
+        let v_count = mesh.vertices.len();
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+
+        pad4(&mut bin);
+        let pos_off = bin.len();
+        for v in &mesh.vertices {
+            let p = Vec3::from_array(v.position);
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+            for c in v.position {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_off;
+
+        let nrm_off = bin.len();
+        for v in &mesh.vertices {
+            for c in v.normal {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let nrm_len = bin.len() - nrm_off;
+
+        let uv_off = bin.len();
+        for v in &mesh.vertices {
+            for c in v.uv0 {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_len = bin.len() - uv_off;
+
+        let tan_off = bin.len();
+        for v in &mesh.vertices {
+            for c in v.tangent {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let tan_len = bin.len() - tan_off;
+
+        let indices_u32 = mesh.indices.to_u32_vec();
+        let idx_off = bin.len();
+        for &idx in &indices_u32 {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_off;
+
+        if !min_p.is_finite() {
+            min_p = Vec3::ZERO;
+            max_p = Vec3::ZERO;
+        }
+
+        let bv_base = buffer_views.len();
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_len }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": tan_off, "byteLength": tan_len }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len }));
+
+        let acc_base = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": bv_base,
+            "componentType": COMP_F32,
+            "count": v_count,
+            "type": "VEC3",
+            "min": [min_p.x, min_p.y, min_p.z],
+            "max": [max_p.x, max_p.y, max_p.z]
+        }));
+        accessors.push(serde_json::json!({
+            "bufferView": bv_base + 1,
+            "componentType": COMP_F32,
+            "count": v_count,
+            "type": "VEC3"
+        }));
+        accessors.push(serde_json::json!({
+            "bufferView": bv_base + 2,
+            "componentType": COMP_F32,
+            "count": v_count,
+            "type": "VEC2"
+        }));
+        accessors.push(serde_json::json!({
+            "bufferView": bv_base + 3,
+            "componentType": COMP_F32,
+            "count": v_count,
+            "type": "VEC4"
+        }));
+        accessors.push(serde_json::json!({
+            "bufferView": bv_base + 4,
+            "componentType": COMP_U32,
+            "count": indices_u32.len(),
+            "type": "SCALAR"
+        }));
+
+        let lin = [
+            srgb_channel_to_linear(entry.base_color_srgb.r),
+            srgb_channel_to_linear(entry.base_color_srgb.g),
+            srgb_channel_to_linear(entry.base_color_srgb.b),
+            entry.base_color_srgb.a.clamp(0.0, 1.0),
+        ];
+        let mut pbr = serde_json::json!({
+            "baseColorFactor": [lin[0], lin[1], lin[2], lin[3]],
+            "metallicFactor": entry.metallic.clamp(0.0, 1.0),
+            "roughnessFactor": entry.roughness.clamp(0.0, 1.0)
+        });
+
+        if let Some(png) = entry.embedded_png {
+            pad4(&mut bin);
+            let p_off = bin.len();
+            bin.extend_from_slice(png);
+            let p_bv = buffer_views.len();
+            buffer_views.push(serde_json::json!({
+                "buffer": 0,
+                "byteOffset": p_off,
+                "byteLength": png.len()
+            }));
+            let img_idx = images_json.len();
+            images_json.push(serde_json::json!({
+                "bufferView": p_bv,
+                "mimeType": "image/png"
+            }));
+            let tex_idx = textures_json.len();
+            textures_json.push(serde_json::json!({ "source": img_idx }));
+            pbr["baseColorTexture"] = serde_json::json!({ "index": tex_idx });
+        }
+
+        let mat_idx = materials_json.len();
+        materials_json.push(serde_json::json!({
+            "name": format!("Mat{mi}"),
+            "pbrMetallicRoughness": pbr
+        }));
+
+        meshes_json.push(serde_json::json!({
+            "name": mesh.label.clone().unwrap_or_else(|| format!("Mesh{mi}")),
+            "primitives": [{
+                "attributes": {
+                    "POSITION": acc_base,
+                    "NORMAL": acc_base + 1,
+                    "TEXCOORD_0": acc_base + 2,
+                    "TANGENT": acc_base + 3
+                },
+                "indices": acc_base + 4,
+                "material": mat_idx,
+                "mode": MODE_TRIANGLES
+            }]
+        }));
+    }
+
+    let nodes_json: Vec<Value> = nodes
+        .iter()
+        .enumerate()
+        .map(|(ni, node)| {
+            let mut obj = serde_json::json!({
+                "name": node.name.clone().unwrap_or_else(|| format!("Node{ni}"))
+            });
+            if let Some(mi) = node.mesh_index {
+                obj["mesh"] = serde_json::json!(mi);
+            }
+            if !node.children.is_empty() {
+                obj["children"] = serde_json::json!(node.children);
+            }
+            if let Some(mat) = node.matrix_override {
+                obj["matrix"] = serde_json::json!(mat.to_cols_array());
+            } else {
+                let p = node.transform.position;
+                let r = node.transform.rotation.normalize();
+                let s = node.transform.scale;
+                obj["translation"] = serde_json::json!([p.x, p.y, p.z]);
+                obj["rotation"] = serde_json::json!([r.x, r.y, r.z, r.w]);
+                obj["scale"] = serde_json::json!([s.x, s.y, s.z]);
+            }
+            obj
+        })
+        .collect();
+
+    let total_bin_unpadded = bin.len();
+    pad4(&mut bin);
+
+    let mut doc = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "Patina engine_mesh M3" },
+        "scene": 0,
+        "scenes": [{ "nodes": scene_roots }],
+        "nodes": nodes_json,
+        "buffers": [{ "byteLength": total_bin_unpadded }],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+        "materials": materials_json,
+        "meshes": meshes_json
+    });
+    if !images_json.is_empty() {
+        doc["images"] = Value::Array(images_json);
+        doc["textures"] = Value::Array(textures_json);
+    }
+
+    let mut json_bytes = serde_json::to_vec(&doc).expect("serialize multi-node glTF JSON");
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+    out.extend_from_slice(&bin);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2000,5 +2493,257 @@ mod tests {
         {
             check_all();
         }
+    }
+
+    #[test]
+    fn glb_rejects_reused_accessor_and_bufferview_amplification_bombs_pre_read() {
+        // 1. Reused POSITION vertex accessor amplification bomb:
+        //    Single 2,000-vertex buffer (24 KiB BIN) referenced across 1,001 primitives in 10 meshes
+        //    -> 2,002,000 cumulative vertices > MAX_GLTF_TOTAL_VERTICES (2,000,000).
+        let vert_count = 2_000usize;
+        let mut small_vert_bin = vec![0u8; vert_count * 12];
+        // Write valid finite floats (all 0.0f32 is valid IEEE-754).
+        small_vert_bin[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+
+        let mut vertex_bomb_meshes = Vec::new();
+        let mut remaining_prims = 1_001usize;
+        while remaining_prims > 0 {
+            let chunk = remaining_prims.min(128);
+            remaining_prims -= chunk;
+            let prims: Vec<Value> = (0..chunk)
+                .map(|_| serde_json::json!({ "attributes": { "POSITION": 0 } }))
+                .collect();
+            vertex_bomb_meshes.push(serde_json::json!({ "primitives": prims }));
+        }
+        let vertex_bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": small_vert_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": small_vert_bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": COMP_F32,
+                "count": vert_count,
+                "type": "VEC3"
+            }],
+            "meshes": vertex_bomb_meshes
+        });
+        let vertex_bomb_glb = pack_custom_json_glb(&vertex_bomb_json, &small_vert_bin);
+        assert!(
+            vertex_bomb_glb.len() < 96 * 1024,
+            "reused-accessor vertex bomb fixture must stay tiny (< 96 KiB), got {} B",
+            vertex_bomb_glb.len()
+        );
+        let err_v = decode_glb_bytes(&vertex_bomb_glb).expect_err(
+            "reused POSITION accessor exceeding MAX_GLTF_TOTAL_VERTICES must fail pre-read",
+        );
+        match &err_v {
+            GltfError::LimitExceeded(msg) => assert!(
+                msg.contains("cumulative vertex count"),
+                "expected cumulative vertex count LimitExceeded, got: {msg}"
+            ),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+
+        // 2. Reused index accessor amplification bomb:
+        //    3 vertices (36 B) + single 4,500-index U16 buffer (9,000 B) referenced across 1,334
+        //    primitives -> 6,003,000 cumulative indices > MAX_GLTF_TOTAL_INDICES (6,000,000).
+        let idx_count = 4_500usize;
+        let mut small_idx_bin = vec![0u8; 36 + idx_count * 2];
+        small_idx_bin[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        small_idx_bin[28..32].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut idx_bomb_meshes = Vec::new();
+        let mut rem_idx_prims = 1_334usize;
+        while rem_idx_prims > 0 {
+            let chunk = rem_idx_prims.min(128);
+            rem_idx_prims -= chunk;
+            let prims: Vec<Value> = (0..chunk)
+                .map(|_| serde_json::json!({ "attributes": { "POSITION": 0 }, "indices": 1 }))
+                .collect();
+            idx_bomb_meshes.push(serde_json::json!({ "primitives": prims }));
+        }
+        let idx_bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": small_idx_bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": idx_count * 2 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": COMP_F32, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": COMP_U16, "count": idx_count, "type": "SCALAR" }
+            ],
+            "meshes": idx_bomb_meshes
+        });
+        let idx_bomb_glb = pack_custom_json_glb(&idx_bomb_json, &small_idx_bin);
+        let err_i = decode_glb_bytes(&idx_bomb_glb).expect_err(
+            "reused index accessor exceeding MAX_GLTF_TOTAL_INDICES must fail pre-read",
+        );
+        match &err_i {
+            GltfError::LimitExceeded(msg) => assert!(
+                msg.contains("cumulative index count"),
+                "expected cumulative index count LimitExceeded, got: {msg}"
+            ),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+
+        // 3. Cumulative primitive count cap (> MAX_GLTF_TOTAL_PRIMITIVES = 2,048):
+        let mut prim_bomb_meshes = Vec::new();
+        let mut rem_prims = MAX_GLTF_TOTAL_PRIMITIVES + 1;
+        while rem_prims > 0 {
+            let chunk = rem_prims.min(256);
+            rem_prims -= chunk;
+            let prims: Vec<Value> = (0..chunk)
+                .map(|_| serde_json::json!({ "attributes": { "POSITION": 0 } }))
+                .collect();
+            prim_bomb_meshes.push(serde_json::json!({ "primitives": prims }));
+        }
+        let prim_bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": COMP_F32, "count": 3, "type": "VEC3" }],
+            "meshes": prim_bomb_meshes
+        });
+        let err_p = decode_glb_bytes(&pack_custom_json_glb(&prim_bomb_json, &[0u8; 36]))
+            .expect_err("cumulative primitives > MAX_GLTF_TOTAL_PRIMITIVES must fail pre-read");
+        match &err_p {
+            GltfError::LimitExceeded(msg) => assert!(
+                msg.contains("cumulative primitive count"),
+                "expected cumulative primitive count LimitExceeded, got: {msg}"
+            ),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+
+        // 4. Reused PNG bufferView image amplification bomb:
+        //    37-byte truncated PNG header claiming 2048x2048 RGBA (16 MiB, valid per-image) reused
+        //    across 9 `images` entries -> 144 MiB > MAX_GLTF_TOTAL_IMAGE_BYTES (128 MiB).
+        //    Because the cumulative IHDR pre-pass runs BEFORE `png::Decoder`, it must return
+        //    `LimitExceeded` (NOT `ImageDecode` on image 0's truncated body!).
+        let mut fake_16mib_ihdr = Vec::with_capacity(40);
+        fake_16mib_ihdr.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        fake_16mib_ihdr.extend_from_slice(&13u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(b"IHDR");
+        fake_16mib_ihdr.extend_from_slice(&2_048u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(&2_048u32.to_be_bytes());
+        fake_16mib_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fake_16mib_ihdr.extend_from_slice(&0u32.to_be_bytes());
+        let imgs: Vec<Value> = (0..9)
+            .map(|_| serde_json::json!({ "bufferView": 0, "mimeType": "image/png" }))
+            .collect();
+        let img_bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": fake_16mib_ihdr.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": fake_16mib_ihdr.len() }],
+            "images": imgs
+        });
+        let err_img = decode_glb_bytes(&pack_custom_json_glb(&img_bomb_json, &fake_16mib_ihdr))
+            .expect_err("9x reused 16 MiB PNG IHDR must hit MAX_GLTF_TOTAL_IMAGE_BYTES pre-decode");
+        match &err_img {
+            GltfError::LimitExceeded(msg) => assert!(
+                msg.contains("cumulative decoded RGBA size"),
+                "expected cumulative RGBA LimitExceeded before decoding image 0, got: {msg}"
+            ),
+            other => panic!("expected LimitExceeded pre-decode, got {other:?}"),
+        }
+
+        // 5. Scene-graph submesh-instance amplification bomb (> MAX_GLTF_SCENE_SUBMESH_INSTANCES = 16,384):
+        let mut tri36 = [0u8; 36];
+        tri36[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        tri36[28..32].copy_from_slice(&1.0f32.to_le_bytes());
+        let prims_64: Vec<Value> = (0..64)
+            .map(|_| serde_json::json!({ "attributes": { "POSITION": 0 } }))
+            .collect();
+        let nodes_257: Vec<Value> = (0..257).map(|_| serde_json::json!({ "mesh": 0 })).collect();
+        let inst_bomb_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": COMP_F32, "count": 3, "type": "VEC3" }],
+            "meshes": [{ "primitives": prims_64 }],
+            "nodes": nodes_257
+        });
+        let err_inst = decode_glb_bytes(&pack_custom_json_glb(&inst_bomb_json, &tri36)).expect_err(
+            "257 nodes x 64 submeshes = 16,448 > MAX_GLTF_SCENE_SUBMESH_INSTANCES must fail",
+        );
+        assert!(
+            matches!(err_inst, GltfError::LimitExceeded(_)),
+            "expected LimitExceeded on scene submesh instances, got {err_inst:?}"
+        );
+    }
+
+    #[test]
+    fn glb_multi_node_hierarchy_propagates_trs_and_single_vs_double_mirror_winding() {
+        let cube = box_mesh(Vec3::new(0.8, 1.0, 0.6));
+        let png = make_tiny_2x2_png();
+        let meshes = [
+            GlbMeshEntry::pbr(&cube, Color::rgba(0.9, 0.4, 0.25, 1.0), 0.5, Some(&png)),
+            GlbMeshEntry::pbr(&cube, Color::rgba(0.3, 0.75, 0.95, 1.0), 0.35, None),
+        ];
+        // Node 0: Root (+2, +1, -3), det = +1 -> Ccw (`mirrored_winding == false`)
+        // Node 1: MirroredParent (child of 0, offset +1.5 X, scale.x = -1), det = -1 -> Cw (`true`)
+        // Node 2: SingleMirroredLeaf (child of 1, offset +0.5 X, +2.0 Y, scale = +1), world X = 2 + 1.5 - 0.5 = 3.0, det = -1 -> Cw (`true`)
+        // Node 3: DoubleMirroredLeaf (child of 1, offset +0.5 X, -1.0 Y, scale.x = -1), world X = 3.0, det = (-1)*(-1) = +1 -> Ccw (`false`)!
+        let nodes = [
+            GlbNodeEntry::trs(
+                "Root",
+                Some(0),
+                Transform::from_xyz(2.0, 1.0, -3.0),
+                vec![1],
+            ),
+            GlbNodeEntry::trs(
+                "MirroredParent",
+                Some(0),
+                Transform {
+                    position: Vec3::new(1.5, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(-1.0, 1.0, 1.0),
+                },
+                vec![2, 3],
+            ),
+            GlbNodeEntry::trs(
+                "SingleMirroredLeaf",
+                Some(1),
+                Transform::from_xyz(0.5, 2.0, 0.0),
+                vec![],
+            ),
+            GlbNodeEntry::trs(
+                "DoubleMirroredLeaf",
+                Some(1),
+                Transform {
+                    position: Vec3::new(0.5, -1.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(-1.0, 1.0, 1.0),
+                },
+                vec![],
+            ),
+        ];
+        let glb = encode_multi_node_glb(&meshes, &nodes, &[0]);
+        let mut assets = AssetServer::default();
+        let scene = load_glb_from_bytes(&glb, &mut assets).expect("decode multi-node .glb");
+
+        assert_eq!(scene.images.len(), 1);
+        assert_eq!(scene.materials.len(), 2);
+        assert_eq!(scene.meshes.len(), 2);
+        assert_eq!(scene.nodes.len(), 4);
+        assert_eq!(scene.scene_roots, vec![0]);
+
+        assert!(!scene.nodes[0].mirrored_winding, "root must stay Ccw");
+        assert!(
+            scene.nodes[1].mirrored_winding,
+            "single-mirrored parent must use Cw"
+        );
+        assert!(
+            scene.nodes[2].mirrored_winding,
+            "unmirrored child under mirrored parent inherits odd reflection (Cw)"
+        );
+        assert!(
+            !scene.nodes[3].mirrored_winding,
+            "double-mirrored child (-1 * -1 = +1) must restore even parity (Ccw)"
+        );
+
+        let leaf2_pos = scene.nodes[2].world_matrix.w_axis.truncate();
+        let leaf3_pos = scene.nodes[3].world_matrix.w_axis.truncate();
+        assert!((leaf2_pos - Vec3::new(3.0, 3.0, -3.0)).length() < 1e-5);
+        assert!((leaf3_pos - Vec3::new(3.0, 0.0, -3.0)).length() < 1e-5);
     }
 }

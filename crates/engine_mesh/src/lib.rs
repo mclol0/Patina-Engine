@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! GPU-free 3D mesh data model, MikkTSpace procedural primitives, material assets,
 //! right-handed Y-up `[0, 1]`-depth projections, 6-plane Gribb-Hartmann frustum culling, and
-//! self-contained binary glTF 2.0 (`.glb`) loading (`ADR-0010` Milestone `M1`).
+//! self-contained binary glTF 2.0 (`.glb`) loading (`ADR-0010` Milestones `M1` & `M3`).
 //!
 //! All geometry, surface normals, and MikkTSpace tangent frames (`B = (N × T.xyz) * T.w`) live
 //! exclusively in glTF 2.0 right-handed Y-up coordinates (`+X` east/right, `+Y` up/height,
@@ -15,12 +15,15 @@ pub mod projection;
 pub mod vertex;
 
 pub use gltf_loader::{
-    DecodedGltfDocument, DecodedGltfMaterial, GltfError, GltfLoadError, GltfNode, GltfSceneAsset,
-    MAX_GLTF_BUFFER_BYTES, MAX_GLTF_HIERARCHY_DEPTH, MAX_GLTF_IMAGE_DIMENSION,
-    MAX_GLTF_IMAGE_RGBA_BYTES, MAX_GLTF_INDICES_PER_PRIMITIVE, MAX_GLTF_JSON_BYTES,
-    MAX_GLTF_MESHES, MAX_GLTF_NODES, MAX_GLTF_PRIMITIVES_PER_MESH, MAX_GLTF_TOTAL_IMAGE_BYTES,
-    MAX_GLTF_VERTICES_PER_PRIMITIVE, decode_glb_bytes, encode_mesh_glb_with_node_matrix,
-    encode_single_mesh_glb, load_glb_from_bytes,
+    DecodedGltfDocument, DecodedGltfMaterial, GlbMeshEntry, GlbNodeEntry, GltfError, GltfLoadError,
+    GltfNode, GltfSceneAsset, MAX_GLTF_BUFFER_BYTES, MAX_GLTF_HIERARCHY_DEPTH,
+    MAX_GLTF_IMAGE_DIMENSION, MAX_GLTF_IMAGE_RGBA_BYTES, MAX_GLTF_IMAGES,
+    MAX_GLTF_INDICES_PER_PRIMITIVE, MAX_GLTF_JSON_BYTES, MAX_GLTF_MATERIALS, MAX_GLTF_MESHES,
+    MAX_GLTF_NODES, MAX_GLTF_PRIMITIVES_PER_MESH, MAX_GLTF_SCENE_SUBMESH_INSTANCES,
+    MAX_GLTF_TOTAL_IMAGE_BYTES, MAX_GLTF_TOTAL_INDICES, MAX_GLTF_TOTAL_PRIMITIVES,
+    MAX_GLTF_TOTAL_VERTICES, MAX_GLTF_VERTICES_PER_PRIMITIVE, decode_glb_bytes,
+    encode_mesh_glb_with_node_matrix, encode_multi_node_glb, encode_single_mesh_glb,
+    load_glb_from_bytes,
 };
 pub use material::{
     AlphaMode3d, MAT_TEX_BASE_COLOR, MAT_TEX_EMISSIVE, MAT_TEX_METALLIC_ROUGHNESS, MAT_TEX_NORMAL,

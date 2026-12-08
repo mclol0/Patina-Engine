@@ -1,5 +1,6 @@
 //! 3D scene and unified light-rig extraction (`ADR-0010` §4.0, §4.1.2 & §5.1).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_assets::Handle;
@@ -7,10 +8,10 @@ use engine_core::{
     Entity, GlobalTransform, InheritedVisibility, PreviousTransform, Resources, Time, Transform,
     Visibility, World, world_space,
 };
-use engine_ecs::Parent;
+use engine_ecs::{Children, Name, Parent};
 use engine_mesh::{
-    Camera3d, Mesh3d, MeshAsset, MeshInstanceGpu, RenderResolution3d, SkyMode3d,
-    StandardMaterial3d, is_mirrored_winding,
+    Camera3d, GltfSceneAsset, MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu,
+    RenderResolution3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
 };
 use glam::{Mat4, Vec3};
 
@@ -21,6 +22,10 @@ use crate::look::LookSettings;
 
 /// Maximum directional lights packed into `LightRig3dUniform` (`mesh3d.wgsl`).
 pub const MAX_DIR_LIGHTS_3D: usize = 4;
+
+/// Maximum parent-to-child ancestor chain depth evaluated during `Mesh3d`-scoped root-first
+/// `PreviousTransform` hierarchy interpolation (`ADR-0010` §1 & `M3`).
+pub const MAX_HIERARCHY_DEPTH_3D: usize = MAX_GLTF_HIERARCHY_DEPTH;
 
 static WARNED_NATIVE_RESOLUTION_PRE_M7: AtomicBool = AtomicBool::new(false);
 
@@ -155,120 +160,279 @@ fn hidden(vis: Option<&Visibility>, inherited: Option<&InheritedVisibility>) -> 
     vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0)
 }
 
-fn interpolate_transform_3d(
-    transform: Option<&Transform>,
-    previous: Option<&PreviousTransform>,
-    global: Option<&GlobalTransform>,
-    parent: Option<&Parent>,
-    alpha: f32,
-) -> Transform {
-    let local = match (transform, previous) {
-        (Some(t), Some(p)) => Some(Transform::interpolate(&p.0, t, alpha)),
-        (Some(t), None) => Some(*t),
-        _ => None,
-    };
-    match (parent, global, local) {
-        (None, _, Some(l)) => l,
-        (Some(_), Some(g), local_opt) => {
-            // M3 adds full root-first multi-node hierarchy interpolation; in M2, compose root/child
-            // global matrix cleanly and preserve rigid TRS decomposition.
-            let mut m = g.0;
-            if let (Some(l), Some(t)) = (local_opt, transform) {
-                let delta = l.position - t.position;
-                m.w_axis += delta.extend(0.0);
-            }
-            let (scale, rotation, position) = m.to_scale_rotation_translation();
-            Transform {
-                position,
-                rotation: rotation.normalize(),
-                scale,
+/// ECS entities spawned by [`spawn_gltf_scene`] (`ADR-0010` `M3`).
+#[derive(Debug, Clone)]
+pub struct SpawnedGltfScene {
+    /// Umbrella root entity holding `root_transform` (and `PreviousTransform(root_transform)`).
+    /// Animating or moving `scene_root` moves and interpolates the entire `.glb` hierarchy.
+    pub scene_root: Entity,
+    /// Spawned entity per index in [`GltfSceneAsset::nodes`] (`Some(entity)` for every node
+    /// reachable from [`GltfSceneAsset::scene_roots`]).
+    pub node_entities: Vec<Option<Entity>>,
+    /// Subset of spawned entities carrying a [`Mesh3d`] component, in deterministic DFS order.
+    pub mesh_entities: Vec<Entity>,
+}
+
+/// Instantiates a multi-node [`GltfSceneAsset`] hierarchy into `world` under a single umbrella
+/// `scene_root` entity at `root_transform`, wiring `Parent`, `Children`, `Name`, `Transform`,
+/// `PreviousTransform`, `GlobalTransform`, `Visibility`, `InheritedVisibility`, and `Mesh3d`
+/// iteratively on the heap (`O(1)` OS call-stack usage regardless of hierarchy depth).
+pub fn spawn_gltf_scene(
+    world: &mut World,
+    scene: &GltfSceneAsset,
+    root_transform: Transform,
+) -> SpawnedGltfScene {
+    let root_mat = root_transform.compute_matrix();
+    let scene_root = world.spawn((
+        Name::new("GltfSceneRoot"),
+        root_transform,
+        PreviousTransform(root_transform),
+        GlobalTransform(root_mat),
+        Visibility::VISIBLE,
+        InheritedVisibility(true),
+    ));
+
+    let mut node_entities: Vec<Option<Entity>> = vec![None; scene.nodes.len()];
+    let mut mesh_entities: Vec<Entity> = Vec::new();
+    let mut root_children: Vec<Entity> = Vec::new();
+    let mut stack: Vec<(usize, Entity, bool)> = Vec::new();
+
+    for &root_idx in scene.scene_roots.iter().rev() {
+        stack.push((root_idx, scene_root, true));
+    }
+
+    let mut pending_children_links: Vec<(Entity, Vec<usize>)> = Vec::new();
+
+    while let Some((node_idx, parent_entity, is_direct_root_child)) = stack.pop() {
+        let Some(node) = scene.nodes.get(node_idx) else {
+            continue;
+        };
+        if node_entities[node_idx].is_some() {
+            continue;
+        }
+        let local_tf = node.local_transform;
+        let world_mat = root_mat * node.world_matrix;
+        let label = node
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("GltfNode{node_idx}"));
+
+        let entity = if let Some(mi) = node.mesh_index
+            && let Some(mesh_handle) = scene.meshes.get(mi)
+        {
+            let mats = scene.mesh_materials.get(mi).cloned().unwrap_or_default();
+            let e = world.spawn((
+                Name::new(label),
+                Parent(parent_entity),
+                local_tf,
+                PreviousTransform(local_tf),
+                GlobalTransform(world_mat),
+                Visibility::VISIBLE,
+                InheritedVisibility(true),
+                Mesh3d {
+                    mesh: mesh_handle.clone(),
+                    materials: mats,
+                    tint: engine_core::Color::WHITE,
+                    cast_shadows: true,
+                    receive_shadows: true,
+                },
+            ));
+            mesh_entities.push(e);
+            e
+        } else {
+            world.spawn((
+                Name::new(label),
+                Parent(parent_entity),
+                local_tf,
+                PreviousTransform(local_tf),
+                GlobalTransform(world_mat),
+                Visibility::VISIBLE,
+                InheritedVisibility(true),
+            ))
+        };
+
+        node_entities[node_idx] = Some(entity);
+        if is_direct_root_child {
+            root_children.push(entity);
+        }
+        if !node.children.is_empty() {
+            pending_children_links.push((entity, node.children.clone()));
+            for &child_idx in node.children.iter().rev() {
+                stack.push((child_idx, entity, false));
             }
         }
-        (_, Some(g), None) => {
-            let (scale, rotation, position) = g.0.to_scale_rotation_translation();
-            Transform {
-                position,
-                rotation: rotation.normalize(),
-                scale,
-            }
+    }
+
+    if !root_children.is_empty() {
+        let _ = world.insert_one(scene_root, Children(root_children));
+    }
+    for (parent_e, child_indices) in pending_children_links {
+        let child_ents: Vec<Entity> = child_indices
+            .into_iter()
+            .filter_map(|ci| node_entities.get(ci).and_then(|opt| *opt))
+            .collect();
+        if !child_ents.is_empty() {
+            let _ = world.insert_one(parent_e, Children(child_ents));
         }
-        (_, None, Some(l)) => l,
-        (_, None, None) => Transform::IDENTITY,
+    }
+
+    SpawnedGltfScene {
+        scene_root,
+        node_entities,
+        mesh_entities,
     }
 }
 
-fn interpolate_matrix_3d(
-    transform: Option<&Transform>,
-    previous: Option<&PreviousTransform>,
-    global: Option<&GlobalTransform>,
-    parent: Option<&Parent>,
-    alpha: f32,
-) -> Mat4 {
-    let local = match (transform, previous) {
-        (Some(t), Some(p)) => Some(Transform::interpolate(&p.0, t, alpha)),
-        (Some(t), None) => Some(*t),
-        _ => None,
-    };
-    match (parent, global, local) {
-        (None, _, Some(l)) => l.compute_matrix(),
-        (Some(_), Some(g), local_opt) => {
-            let mut m = g.0;
-            if let (Some(l), Some(t)) = (local_opt, transform) {
-                let delta = l.position - t.position;
-                m.w_axis += delta.extend(0.0);
-            }
-            m
-        }
-        (_, Some(g), None) => g.0,
-        (_, None, Some(l)) => l.compute_matrix(),
-        (_, None, None) => Mat4::IDENTITY,
+#[inline]
+fn local_interpolated_matrix_3d(entity: Entity, world: &World, alpha: f32, is_root: bool) -> Mat4 {
+    let tr = world.get::<&Transform>(entity).ok();
+    let prev = world.get::<&PreviousTransform>(entity).ok();
+    match (tr.as_deref(), prev.as_deref()) {
+        (Some(t), Some(p)) => Transform::interpolate(&p.0, t, alpha).compute_matrix(),
+        (Some(t), None) => t.compute_matrix(),
+        (None, _) if is_root => world
+            .get::<&GlobalTransform>(entity)
+            .map_or(Mat4::IDENTITY, |g| g.0),
+        (None, _) => Mat4::IDENTITY,
     }
 }
 
-/// Extract system registered by [`crate::RenderPlugin`] when the `mesh3d` feature is enabled.
+/// Evaluates `Mesh3d` / `Camera3d` world matrices **root-first** along `Parent` chains at
+/// fixed-step interpolation factor `alpha` (`ADR-0010` §1 & `M3`), leaving 2D `extract_sprites`
+/// (`crates/engine_render/src/extract.rs:274-296`) completely untouched.
 ///
-/// Early-returns with **zero heap allocations** when no active visible [`Camera3d`] exists in
-/// `world`, removing any stale [`ExtractedScene3d`] so pure 2D frames remain byte-identical.
+/// - Memoizes resolved ancestor matrices in `cache` so multi-node `.glb` hierarchies share parent
+///   products in `O(nodes)` matrix multiplications per frame.
+/// - Iterative (`O(1)` OS stack) with cycle and `MAX_HIERARCHY_DEPTH_3D` guards.
+fn resolve_interpolated_world_matrix_3d(
+    entity: Entity,
+    world: &World,
+    alpha: f32,
+    cache: &mut HashMap<u64, Mat4>,
+    scratch_chain: &mut Vec<Entity>,
+) -> Mat4 {
+    let leaf_bits = entity.to_bits().get();
+    if let Some(&cached) = cache.get(&leaf_bits) {
+        return cached;
+    }
+
+    scratch_chain.clear();
+    let mut cur = entity;
+    let mut anchor_world = Mat4::IDENTITY;
+    let mut hit_cached_ancestor = false;
+
+    loop {
+        let cur_bits = cur.to_bits().get();
+        if let Some(&cached) = cache.get(&cur_bits) {
+            anchor_world = cached;
+            hit_cached_ancestor = true;
+            break;
+        }
+        if scratch_chain.len() >= MAX_HIERARCHY_DEPTH_3D || scratch_chain.contains(&cur) {
+            break;
+        }
+        scratch_chain.push(cur);
+        match world.get::<&Parent>(cur) {
+            Ok(p) if world.contains(p.0) => cur = p.0,
+            _ => break,
+        }
+    }
+
+    for (i, &node) in scratch_chain.iter().rev().enumerate() {
+        let is_root = i == 0 && !hit_cached_ancestor;
+        let local_mat = local_interpolated_matrix_3d(node, world, alpha, is_root);
+        anchor_world *= local_mat;
+        cache.insert(node.to_bits().get(), anchor_world);
+    }
+
+    anchor_world
+}
+
+fn interpolate_camera_transform_3d(
+    entity: Entity,
+    world: &World,
+    alpha: f32,
+    cache: &mut HashMap<u64, Mat4>,
+    scratch_chain: &mut Vec<Entity>,
+) -> Transform {
+    if world.get::<&Parent>(entity).is_err() {
+        let tr = world.get::<&Transform>(entity).ok();
+        let prev = world.get::<&PreviousTransform>(entity).ok();
+        let glob = world.get::<&GlobalTransform>(entity).ok();
+        return match (tr.as_deref(), prev.as_deref(), glob.as_deref()) {
+            (Some(t), Some(p), _) => Transform::interpolate(&p.0, t, alpha),
+            (Some(t), None, _) => *t,
+            (None, _, Some(g)) => {
+                let (scale, rotation, position) = g.0.to_scale_rotation_translation();
+                Transform {
+                    position,
+                    rotation: rotation.normalize(),
+                    scale,
+                }
+            }
+            _ => Transform::IDENTITY,
+        };
+    }
+    let world_mat =
+        resolve_interpolated_world_matrix_3d(entity, world, alpha, cache, scratch_chain);
+    let (scale, rotation, position) = world_mat.to_scale_rotation_translation();
+    Transform {
+        position,
+        rotation: rotation.normalize(),
+        scale,
+    }
+}
+
+/// Extracts the active [`Camera3d`], visible [`Mesh3d`] entities, and unified 3D light rig into
+/// `render_world` as [`ExtractedScene3d`].
+///
+/// ### Zero-Regression 2D Guarantee (`ADR-0010` §4.0 & §6)
+/// When no active visible `Camera3d` exists in `world`, this function removes any stale
+/// `ExtractedScene3d` and returns **immediately** without querying lights or meshes or allocating
+/// heap memory.
 pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resources) {
-    // Zero-allocation stack scan for the winning active `Camera3d` (`ADR-0010` §4.0:
-    // lowest `(order, Entity::to_bits())`).
-    let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
-    let winning_camera = {
+    let winning_camera_entity = {
         let mut q = world.query::<(
             Entity,
             &Camera3d,
-            Option<&Transform>,
-            Option<&PreviousTransform>,
-            Option<&GlobalTransform>,
-            Option<&Parent>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        let mut best: Option<(i32, u64, Camera3d, Transform)> = None;
-        for (entity, cam, tr, prev, glob, parent, vis, inh) in q.iter() {
+        let mut best: Option<(i32, u64, Entity, Camera3d)> = None;
+        for (entity, cam, vis, inh) in q.iter() {
             if !cam.active || hidden(vis, inh) {
                 continue;
             }
             let bits = entity.to_bits().get();
             let key = (cam.order, bits);
             if best.as_ref().is_none_or(|(bo, bb, _, _)| key < (*bo, *bb)) {
-                let world_tr = interpolate_transform_3d(tr, prev, glob, parent, alpha);
-                best = Some((cam.order, bits, cam.clone(), world_tr));
+                best = Some((cam.order, bits, entity, cam.clone()));
             }
         }
         best
     };
 
-    let Some((_, cam_bits, mut camera, cam_transform)) = winning_camera else {
+    let Some((_, cam_bits, cam_entity, mut camera)) = winning_camera_entity else {
         render_world.remove::<ExtractedScene3d>();
         return;
     };
 
+    let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
+    let mut interp_cache: HashMap<u64, Mat4> = HashMap::new();
+    let mut scratch_chain: Vec<Entity> = Vec::with_capacity(8);
+
+    let cam_transform = interpolate_camera_transform_3d(
+        cam_entity,
+        world,
+        alpha,
+        &mut interp_cache,
+        &mut scratch_chain,
+    );
+
     if matches!(camera.resolution, RenderResolution3d::Native { .. }) {
         if !WARNED_NATIVE_RESOLUTION_PRE_M7.swap(true, Ordering::Relaxed) {
             log::warn!(
-                "engine_render::mesh3d: RenderResolution3d::Native lands in M7; falling back to \
-                 Route A2 (PixelArtSceneTarget) in M2"
+                "engine_render::mesh3d: RenderResolution3d::Native lands in M7; falling back to                  Route A2 (PixelArtSceneTarget) until M7"
             );
         }
         camera.resolution = RenderResolution3d::PixelArtSceneTarget;
@@ -364,23 +528,26 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         scene.lights.has_reference = false;
     }
 
-    // Extract visible `Mesh3d` entities.
+    // Extract visible `Mesh3d` entities using `Mesh3d`-scoped root-first `PreviousTransform`
+    // hierarchy interpolation (`ADR-0010` §1 & `M3`).
     {
         let mut q = world.query::<(
             Entity,
             &Mesh3d,
-            Option<&Transform>,
-            Option<&PreviousTransform>,
-            Option<&GlobalTransform>,
-            Option<&Parent>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        for (entity, mesh3d, tr, prev, glob, parent, vis, inh) in q.iter() {
+        for (entity, mesh3d, vis, inh) in q.iter() {
             if hidden(vis, inh) {
                 continue;
             }
-            let world_matrix = interpolate_matrix_3d(tr, prev, glob, parent, alpha);
+            let world_matrix = resolve_interpolated_world_matrix_3d(
+                entity,
+                world,
+                alpha,
+                &mut interp_cache,
+                &mut scratch_chain,
+            );
             if !world_matrix.is_finite() {
                 continue;
             }

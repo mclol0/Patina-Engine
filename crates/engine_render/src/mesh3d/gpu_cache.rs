@@ -548,6 +548,59 @@ fn upload_1x1_texture(
     }
 }
 
+/// One level in a CPU-generated RGBA8 mipmap chain (`ADR-0010` §5.2 `M3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuMipLevel {
+    /// Mip level width in texels (`>= 1`).
+    pub width: u32,
+    /// Mip level height in texels (`>= 1`).
+    pub height: u32,
+    /// Tightly packed `width * height * 4` RGBA8 bytes (sRGB-encoded when `srgb == true`, linear
+    /// otherwise).
+    pub rgba8: Vec<u8>,
+}
+
+/// Builds a full `1 + max(width, height).ilog2()` CPU box-filter mipmap chain down to `1×1`:
+/// - `srgb == true` (`Rgba8UnormSrgb` base-colour and emissive textures): converts each RGB tap
+///   sRGB -> linear before averaging, then re-encodes linear -> sRGB (`alpha` stays linear).
+/// - `srgb == false` (`Rgba8Unorm` metallic-roughness, normal, and occlusion maps): averages all
+///   four channels directly in linear space.
+/// - Handles both power-of-two (`2×2` exact taps) and non-power-of-two / odd dimensions without
+///   dropping trailing edge texels (`WebGL2`-safe, zero compute/render-to-mip dependency).
+pub fn build_cpu_mipmap_chain(asset: &ImageAsset, srgb: bool) -> Option<Vec<CpuMipLevel>> {
+    if asset.width == 0 || asset.height == 0 {
+        return None;
+    }
+    let expected = (asset.width as usize)
+        .checked_mul(asset.height as usize)?
+        .checked_mul(4)?;
+    if asset.rgba8.len() != expected {
+        return None;
+    }
+
+    let mip_level_count = (1 + asset.width.max(asset.height).ilog2()) as usize;
+    let mut chain = Vec::with_capacity(mip_level_count);
+    chain.push(CpuMipLevel {
+        width: asset.width,
+        height: asset.height,
+        rgba8: asset.rgba8.clone(),
+    });
+
+    for _ in 1..mip_level_count {
+        let prev = chain.last()?;
+        let next_w = (prev.width / 2).max(1);
+        let next_h = (prev.height / 2).max(1);
+        let next_bytes =
+            downsample_box_rgba8(&prev.rgba8, prev.width, prev.height, next_w, next_h, srgb);
+        chain.push(CpuMipLevel {
+            width: next_w,
+            height: next_h,
+            rgba8: next_bytes,
+        });
+    }
+    Some(chain)
+}
+
 fn upload_mipmapped_texture(
     gpu: &GpuContext,
     asset: &ImageAsset,
@@ -563,18 +616,17 @@ fn upload_mipmapped_texture(
         );
         return None;
     }
-    let expected = (asset.width as usize)
-        .checked_mul(asset.height as usize)?
-        .checked_mul(4)?;
-    if asset.rgba8.len() != expected {
+    let Some(chain) = build_cpu_mipmap_chain(asset, srgb) else {
         log::warn!(
-            "engine_render::mesh3d: texture byte length {} != expected {expected}",
-            asset.rgba8.len()
+            "engine_render::mesh3d: invalid RGBA8 byte length {} for {}x{} texture",
+            asset.rgba8.len(),
+            asset.width,
+            asset.height
         );
         return None;
-    }
+    };
 
-    let mip_level_count = 1 + asset.width.max(asset.height).ilog2();
+    let mip_level_count = chain.len() as u32;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(if srgb {
             "mesh3d_tex_srgb"
@@ -594,37 +646,26 @@ fn upload_mipmapped_texture(
         view_formats: &[],
     });
 
-    let mut cur_w = asset.width;
-    let mut cur_h = asset.height;
-    let mut cur_bytes: Vec<u8> = asset.rgba8.clone();
-
-    for mip in 0..mip_level_count {
+    for (mip_idx, level) in chain.iter().enumerate() {
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
-                mip_level: mip,
+                mip_level: mip_idx as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &cur_bytes,
+            &level.rgba8,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(cur_w * 4),
-                rows_per_image: Some(cur_h),
+                bytes_per_row: Some(level.width * 4),
+                rows_per_image: Some(level.height),
             },
             wgpu::Extent3d {
-                width: cur_w,
-                height: cur_h,
+                width: level.width,
+                height: level.height,
                 depth_or_array_layers: 1,
             },
         );
-        if mip + 1 < mip_level_count {
-            let next_w = (cur_w / 2).max(1);
-            let next_h = (cur_h / 2).max(1);
-            cur_bytes = downsample_2x_rgba8(&cur_bytes, cur_w, cur_h, next_w, next_h, srgb);
-            cur_w = next_w;
-            cur_h = next_h;
-        }
     }
 
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -634,7 +675,7 @@ fn upload_mipmapped_texture(
     })
 }
 
-fn downsample_2x_rgba8(
+fn downsample_box_rgba8(
     src: &[u8],
     src_w: u32,
     src_h: u32,
@@ -643,33 +684,46 @@ fn downsample_2x_rgba8(
     srgb: bool,
 ) -> Vec<u8> {
     let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let sw = u64::from(src_w);
+    let sh = u64::from(src_h);
+    let dw = u64::from(dst_w.max(1));
+    let dh = u64::from(dst_h.max(1));
+
     for dy in 0..dst_h {
+        let y_start = ((u64::from(dy) * sh) / dh) as u32;
+        let y_end = ((((u64::from(dy) + 1) * sh) / dh) as u32)
+            .max(y_start + 1)
+            .min(src_h);
         for dx in 0..dst_w {
-            let x0 = (dx * 2).min(src_w - 1);
-            let x1 = (dx * 2 + 1).min(src_w - 1);
-            let y0 = (dy * 2).min(src_h - 1);
-            let y1 = (dy * 2 + 1).min(src_h - 1);
-            let taps = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+            let x_start = ((u64::from(dx) * sw) / dw) as u32;
+            let x_end = ((((u64::from(dx) + 1) * sw) / dw) as u32)
+                .max(x_start + 1)
+                .min(src_w);
             let mut acc = [0.0f32; 4];
-            for (tx, ty) in taps {
-                let idx = ((ty * src_w + tx) * 4) as usize;
-                let r = src[idx] as f32 / 255.0;
-                let g = src[idx + 1] as f32 / 255.0;
-                let b = src[idx + 2] as f32 / 255.0;
-                let a = src[idx + 3] as f32 / 255.0;
-                if srgb {
-                    acc[0] += srgb_channel_to_linear(r);
-                    acc[1] += srgb_channel_to_linear(g);
-                    acc[2] += srgb_channel_to_linear(b);
-                } else {
-                    acc[0] += r;
-                    acc[1] += g;
-                    acc[2] += b;
+            let mut count = 0u32;
+            for ty in y_start..y_end {
+                for tx in x_start..x_end {
+                    let idx = ((ty * src_w + tx) * 4) as usize;
+                    let r = src[idx] as f32 / 255.0;
+                    let g = src[idx + 1] as f32 / 255.0;
+                    let b = src[idx + 2] as f32 / 255.0;
+                    let a = src[idx + 3] as f32 / 255.0;
+                    if srgb {
+                        acc[0] += srgb_channel_to_linear(r);
+                        acc[1] += srgb_channel_to_linear(g);
+                        acc[2] += srgb_channel_to_linear(b);
+                    } else {
+                        acc[0] += r;
+                        acc[1] += g;
+                        acc[2] += b;
+                    }
+                    acc[3] += a;
+                    count += 1;
                 }
-                acc[3] += a;
             }
+            let inv = 1.0 / (count.max(1) as f32);
             for c in &mut acc {
-                *c *= 0.25;
+                *c *= inv;
             }
             let out_idx = ((dy * dst_w + dx) * 4) as usize;
             if srgb {

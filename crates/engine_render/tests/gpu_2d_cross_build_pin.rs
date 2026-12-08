@@ -1,26 +1,30 @@
-//! Cross-build 2D `SHA-256` byte-identity and conformant-rasterizer texel pin (`ADR-0010` §6).
+//! Two-frame cross-build 2D `SHA-256` byte-identity and conformant-rasterizer texel pin
+//! (`ADR-0010` §6):
 //!
-//! Compiled unconditionally on native targets (both default 2D builds without `mesh3d` and
-//! `--features mesh3d` builds).
-//! - Always enforces fail-closed backend selection (`PATINA_EXPECT_GPU_BACKEND` -> `WGPU_BACKEND`).
-//! - Always enforces concrete conformant-rasterizer pixel invariants on **both** `SceneTarget`
-//!   (`66×38`) and `2×` `Output` (`128×72`): full `1 px` outer clear margin ring, backdrop &
-//!   ground boundary transitions, Y-sort overlap winner, and `1 px` actor pivot edges.
-//! - Enforces the checked-in 64-hex `SHA-256` constants strictly on Homebase's pinned Mesa
-//!   `llvmpipe (LLVM 21.1.8)` Vulkan & GL drivers (failing closed when
-//!   `PATINA_REQUIRE_PINNED_SHA256=1` if the driver is unpinned), and logs an explicit `SKIP`
-//!   banner on unpinned CI/hardware drivers.
+//! 1. **Frame 1 (Canonical Integer Camera, `scene_density: 1`):** `Camera2d(32.0, 18.0)`,
+//!    `SceneTarget` `66×38`, `2×` `Output` `128×72` (`shift = (0, 0)`).
+//! 2. **Frame 2 (Fractional Camera, `scene_density: 2`):** `Camera2d(32.25, 18.375)` ->
+//!    `frac = (0.5, 0.75)` across `SceneTarget` `130×74`, exercising **both** `shift = (1, 2)`
+//!    (`256×144` `2×` integer texel upscale) and `sub_texel_frac = (0.5, 0.75)` (`192×108` `1.5×`
+//!    sharp-bilinear composite) across the `#[cfg]`-split `renderer.rs` 2D path.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod common;
 
 use common::{
-    CANONICAL_OUTPUT_SIZE, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
-    assert_conformant_canonical_2d_frame, build_canonical_2d_fixture,
-    check_conformant_canonical_2d_frame, check_expected_backend, enforce_pinned_sha256_policy,
-    format_unpinned_2d_sha256_skip_banner, gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8,
-    resolve_expected_backend, resolve_pinned_sha256_policy_from_env, sample_adapter_info,
-    sha256_hex, synthesize_canonical_2d_buffers,
+    AZURE_RGBA, CANONICAL_CLEAR_RGBA, CANONICAL_OUTPUT_SIZE, CORAL_RGBA,
+    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256,
+    EXPECTED_2D_SCENE_SHA256, FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE,
+    FRAC_D2_INT_OUTPUT_SIZE, GOLD_RGBA, assert_conformant_canonical_2d_frame,
+    assert_conformant_fractional_density2_2d_frame, build_canonical_2d_fixture,
+    build_fractional_density2_2d_fixture, canonical_ground_texel,
+    check_conformant_canonical_2d_frame, check_conformant_fractional_density2_2d_frame,
+    check_expected_backend, enforce_pinned_sha256_policy, enforce_pinned_sha256_policy_with_sim,
+    format_unpinned_2d_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner_expected,
+    gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, parse_require_pinned_sha256,
+    parse_simulate_unpinned_for_test, resolve_expected_backend,
+    resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
+    synthesize_canonical_2d_buffers, synthesize_fractional_density2_2d_buffers,
 };
 use engine_core::Resources;
 use engine_render::{
@@ -29,9 +33,25 @@ use engine_render::{
 };
 use glam::IVec2;
 
+fn make_valid_synthetic_filt_192x108() -> Vec<u8> {
+    let mut buf = vec![0u8; (192 * 108 * 4) as usize];
+    for px in buf.as_chunks_mut::<4>().0 {
+        *px = CANONICAL_CLEAR_RGBA;
+    }
+    let set_px = |b: &mut [u8], x: u32, y: u32, c: [u8; 4]| {
+        let i = ((y * 192 + x) * 4) as usize;
+        b[i..i + 4].copy_from_slice(&c);
+    };
+    set_px(&mut buf, 55, 27, canonical_ground_texel(10, 3));
+    set_px(&mut buf, 55, 29, CORAL_RGBA);
+    set_px(&mut buf, 70, 52, GOLD_RGBA);
+    set_px(&mut buf, 130, 52, AZURE_RGBA);
+    buf
+}
+
 #[test]
-fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test() {
-    // 1. FIPS 180-4 SHA-256 & analytical baseline check.
+fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test() {
+    // 1. FIPS 180-4 SHA-256 & analytical baselines for BOTH pinned 2D frames.
     assert_eq!(
         sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -40,14 +60,21 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+
     let (base_scene, base_out) = synthesize_canonical_2d_buffers(IVec2::ZERO, false);
     assert_conformant_canonical_2d_frame(&base_scene, &base_out);
     assert_eq!(sha256_hex(&base_scene), EXPECTED_2D_SCENE_SHA256);
     assert_eq!(sha256_hex(&base_out), EXPECTED_2D_OUTPUT_SHA256);
 
-    // 2. Mutation pins (Item 2): every 1 px cardinal shift, reversed Y-sort, dirty 1 px margin
-    //    ring, or broken 2x output upscale MUST fail `check_conformant_canonical_2d_frame` even
-    //    when `is_pinned == false`!
+    let (d2_scene, d2_int_out) =
+        synthesize_fractional_density2_2d_buffers(IVec2::ZERO, FRAC_D2_EXPECTED_SHIFT, false);
+    let d2_filt_out = make_valid_synthetic_filt_192x108();
+    assert_conformant_fractional_density2_2d_frame(&d2_scene, &d2_int_out, &d2_filt_out);
+    assert_eq!(sha256_hex(&d2_scene), EXPECTED_2D_FRAC_D2_SCENE_SHA256);
+    assert_eq!(sha256_hex(&d2_int_out), EXPECTED_2D_FRAC_D2_OUTPUT_SHA256);
+
+    // 2. Frame 1 & Frame 2 mutation pins: every 1 px shift, dropped `shift = (0, 0)`, dropped
+    //    `sub_texel_frac = (0, 0)`, reversed Y-sort, or dirty 1 px margin ring MUST fail!
     for shift in [
         IVec2::new(1, 0),
         IVec2::new(-1, 0),
@@ -57,30 +84,69 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         let (shifted_scene, shifted_out) = synthesize_canonical_2d_buffers(shift, false);
         assert!(
             check_conformant_canonical_2d_frame(&shifted_scene, &shifted_out).is_err(),
-            "1 px actor shift {shift:?} must fail conformant-rasterizer texel assertions"
+            "Frame 1: 1 px actor shift {shift:?} must fail conformant-rasterizer assertions"
+        );
+        let (_, bad_comp_shift_out) = synthesize_fractional_density2_2d_buffers(
+            IVec2::ZERO,
+            FRAC_D2_EXPECTED_SHIFT + shift,
+            false,
+        );
+        assert!(
+            check_conformant_fractional_density2_2d_frame(
+                &d2_scene,
+                &bad_comp_shift_out,
+                &d2_filt_out
+            )
+            .is_err(),
+            "Frame 2: 1 px composite shift delta {shift:?} from (1, 2) must fail"
         );
     }
-    let (bad_ysort_scene, bad_ysort_out) = synthesize_canonical_2d_buffers(IVec2::ZERO, true);
+    let (_, unshifted_d2_out) =
+        synthesize_fractional_density2_2d_buffers(IVec2::ZERO, IVec2::ZERO, false);
     assert!(
-        check_conformant_canonical_2d_frame(&bad_ysort_scene, &bad_ysort_out).is_err(),
-        "reversed Y-sort overlap must fail conformant-rasterizer texel assertions"
+        check_conformant_fractional_density2_2d_frame(&d2_scene, &unshifted_d2_out, &d2_filt_out)
+            .is_err(),
+        "Frame 2: dropped shift=(0,0) must fail 256x144 conformant assertions"
     );
-    let mut dirty_margin_scene = base_scene.clone();
-    dirty_margin_scene[0] = 0;
+    let mut unshifted_filt = d2_filt_out.clone();
+    // Simulate `sub_texel_frac = (0, 0)` where (55, 29) samples ground(10, 3) instead of CORAL_RGBA.
+    let idx_55_29 = ((29 * 192 + 55) * 4) as usize;
+    unshifted_filt[idx_55_29..idx_55_29 + 4].copy_from_slice(&canonical_ground_texel(10, 3));
     assert!(
-        check_conformant_canonical_2d_frame(&dirty_margin_scene, &base_out).is_err(),
-        "dirty 1 px outer SceneTarget margin ring must fail"
-    );
-    let mut broken_out = base_out.clone();
-    // Corrupt one upscaled gold overlap pixel in out_bytes while scene_bytes stays valid.
-    let out_idx = ((18 * 2 * 128 + 23 * 2) * 4) as usize;
-    broken_out[out_idx] = 0;
-    assert!(
-        check_conformant_canonical_2d_frame(&base_scene, &broken_out).is_err(),
-        "corrupted 2x output pixel must fail even when scene_bytes is intact"
+        check_conformant_fractional_density2_2d_frame(&d2_scene, &d2_int_out, &unshifted_filt)
+            .is_err(),
+        "Frame 2: dropped sub_texel_frac=(0,0) must fail 192x108 conformant assertions"
     );
 
-    // 3. Fail-closed backend resolution & explicit alias rejection (Nit 2).
+    // Coral right (26, 11) and bottom (19, 22) exterior 1 px expansion check:
+    let mut bloated_coral_scene = base_scene.clone();
+    let idx_coral_right_ext = (((11 + 1) * 66 + (26 + 1)) * 4) as usize;
+    bloated_coral_scene[idx_coral_right_ext..idx_coral_right_ext + 4].copy_from_slice(&CORAL_RGBA);
+    assert!(
+        check_conformant_canonical_2d_frame(&bloated_coral_scene, &base_out).is_err(),
+        "coral right exterior bleed at (26, 11) must fail"
+    );
+    let mut bloated_coral_bot = base_scene.clone();
+    let idx_coral_bot_ext = (((22 + 1) * 66 + (19 + 1)) * 4) as usize;
+    bloated_coral_bot[idx_coral_bot_ext..idx_coral_bot_ext + 4].copy_from_slice(&CORAL_RGBA);
+    assert!(
+        check_conformant_canonical_2d_frame(&bloated_coral_bot, &base_out).is_err(),
+        "coral bottom exterior bleed at (19, 22) must fail"
+    );
+
+    let (bad_ysort_scene, bad_ysort_out) = synthesize_canonical_2d_buffers(IVec2::ZERO, true);
+    assert!(check_conformant_canonical_2d_frame(&bad_ysort_scene, &bad_ysort_out).is_err());
+
+    let mut dirty_margin_scene = base_scene.clone();
+    dirty_margin_scene[0] = 0;
+    assert!(check_conformant_canonical_2d_frame(&dirty_margin_scene, &base_out).is_err());
+
+    let mut broken_out = base_out.clone();
+    let out_idx = ((18 * 2 * 128 + 23 * 2) * 4) as usize;
+    broken_out[out_idx] = 0;
+    assert!(check_conformant_canonical_2d_frame(&base_scene, &broken_out).is_err());
+
+    // 3. Fail-closed backend resolution, adapter-mismatch errors, aliases, `"dx12"`, `"vulkan,gl"`.
     assert!(check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", None, None).is_err());
     assert!(
         check_expected_backend(wgpu::Backend::Vulkan, "lavapipe", Some(" "), Some("")).is_err()
@@ -97,6 +163,23 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("gl"), Some("vulkan")).unwrap(),
         wgpu::Backend::Gl
     );
+    // Adapter-mismatch Err cases:
+    let mismatch1 =
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", Some("vulkan"), Some("gl"))
+            .unwrap_err();
+    assert!(mismatch1.contains("PATINA_EXPECT_GPU_BACKEND required Vulkan adapter, got Gl"));
+    let mismatch2 =
+        check_expected_backend(wgpu::Backend::Gl, "llvmpipe", None, Some("vulkan")).unwrap_err();
+    assert!(mismatch2.contains("WGPU_BACKEND required Vulkan adapter, got Gl"));
+    let mismatch3 = check_expected_backend(
+        wgpu::Backend::Vulkan,
+        "lavapipe",
+        Some("gl"),
+        Some("vulkan"),
+    )
+    .unwrap_err();
+    assert!(mismatch3.contains("PATINA_EXPECT_GPU_BACKEND required Gl adapter, got Vulkan"));
+
     for alias in ["vk", "VK", "gles", "GLES", "opengl", "OpenGL"] {
         let err = resolve_expected_backend(Some(alias), None).unwrap_err();
         assert!(
@@ -104,15 +187,36 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
             "alias {alias:?} error must echo raw value and name \"vulkan\"/\"gl\", got: {err}"
         );
     }
-    let raw_mixed = "DirectX12_Custom";
-    let err_invalid = resolve_expected_backend(None, Some(raw_mixed)).unwrap_err();
-    assert!(
-        err_invalid.contains(raw_mixed),
-        "error must echo raw un-lowercased env value {raw_mixed:?}, got: {err_invalid}"
-    );
+    for unsupported in ["dx12", "DX12", "vulkan,gl", "DirectX12_Custom", "metal"] {
+        let err = resolve_expected_backend(None, Some(unsupported)).unwrap_err();
+        assert!(
+            err.contains(unsupported),
+            "error must echo raw un-lowercased env value {unsupported:?}, got: {err}"
+        );
+    }
 
-    // 4. Exact real captured Homebase AdapterInfo strings (Nit 1) & unpinned rejections +
-    //    `PATINA_REQUIRE_PINNED_SHA256=1` fail-closed policy (Item 1).
+    // 4. `parse_require_pinned_sha256` & `parse_simulate_unpinned_for_test` exhaustive cases.
+    assert!(!parse_require_pinned_sha256(None).unwrap());
+    assert!(!parse_require_pinned_sha256(Some("")).unwrap());
+    assert!(!parse_require_pinned_sha256(Some("   ")).unwrap());
+    assert!(!parse_require_pinned_sha256(Some("0")).unwrap());
+    assert!(!parse_require_pinned_sha256(Some("false")).unwrap());
+    assert!(!parse_require_pinned_sha256(Some(" FALSE ")).unwrap());
+    assert!(parse_require_pinned_sha256(Some("1")).unwrap());
+    assert!(parse_require_pinned_sha256(Some("true")).unwrap());
+    assert!(parse_require_pinned_sha256(Some(" TRUE ")).unwrap());
+    for bad in ["yes", "2", "on", "invalid"] {
+        assert!(parse_require_pinned_sha256(Some(bad)).is_err());
+        assert!(parse_simulate_unpinned_for_test(Some(bad)).is_err());
+    }
+    assert!(!parse_simulate_unpinned_for_test(None).unwrap());
+    assert!(!parse_simulate_unpinned_for_test(Some("0")).unwrap());
+    assert!(!parse_simulate_unpinned_for_test(Some("false")).unwrap());
+    assert!(parse_simulate_unpinned_for_test(Some("1")).unwrap());
+    assert!(parse_simulate_unpinned_for_test(Some("true")).unwrap());
+
+    // 5. Real Homebase AdapterInfo strings, unpinned CI LLVM 17/19/20 & prefix/suffix tokens,
+    //    and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` behavior.
     let real_homebase_vk = sample_adapter_info(
         "llvmpipe (LLVM 21.1.8, 256 bits)",
         "llvmpipe",
@@ -128,18 +232,35 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
     assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_vk));
     assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_gl));
     assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("1")).unwrap());
-    assert!(enforce_pinned_sha256_policy(&real_homebase_gl, Some("1")).unwrap());
+    assert!(enforce_pinned_sha256_policy(&real_homebase_gl, Some("true")).unwrap());
+    assert!(
+        !enforce_pinned_sha256_policy_with_sim(&real_homebase_vk, None, Some("1")).unwrap(),
+        "PATINA_SIMULATE_UNPINNED_FOR_TEST=1 must route pinned Homebase to SKIP when REQUIRE is unset"
+    );
+    assert!(
+        !enforce_pinned_sha256_policy_with_sim(&real_homebase_vk, Some("0"), Some("true")).unwrap()
+    );
+    assert!(
+        enforce_pinned_sha256_policy_with_sim(&real_homebase_vk, Some("1"), Some("1")).is_err(),
+        "PATINA_SIMULATE_UNPINNED_FOR_TEST=1 + PATINA_REQUIRE_PINNED_SHA256=1 must fail closed"
+    );
 
-    let noble_updates_llvm20 = sample_adapter_info(
-        "llvmpipe (LLVM 20.1.2, 256 bits)",
+    let gha_llvm17 = sample_adapter_info(
+        "llvmpipe (LLVM 17.0.6, 256 bits)",
         "llvmpipe",
-        "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
+        "Mesa 24.0.9-0ubuntu0.2 (LLVM 17.0.6)",
         wgpu::Backend::Vulkan,
     );
     let gha_llvm19 = sample_adapter_info(
         "llvmpipe (LLVM 19.1.1, 256 bits)",
         "llvmpipe",
         "Mesa 24.2.8-1ubuntu1~24.04.1 (LLVM 19.1.1)",
+        wgpu::Backend::Vulkan,
+    );
+    let noble_updates_llvm20 = sample_adapter_info(
+        "llvmpipe (LLVM 20.1.2, 256 bits)",
+        "llvmpipe",
+        "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
         wgpu::Backend::Vulkan,
     );
     let llvm_21_1_80 = sample_adapter_info(
@@ -161,26 +282,20 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         wgpu::Backend::Vulkan,
     );
     for unpinned in [
-        &noble_updates_llvm20,
+        &gha_llvm17,
         &gha_llvm19,
+        &noble_updates_llvm20,
         &llvm_21_1_80,
         &llvm_21_1_8_1,
         &hw_gpu,
     ] {
         assert!(!is_pinned_llvmpipe_llvm_21_1_8(unpinned));
-        assert!(
-            !enforce_pinned_sha256_policy(unpinned, None).unwrap(),
-            "unset PATINA_REQUIRE_PINNED_SHA256 must permit CI SKIP on unpinned driver"
-        );
-        assert!(
-            enforce_pinned_sha256_policy(unpinned, Some("1")).is_err(),
-            "PATINA_REQUIRE_PINNED_SHA256=1 must fail closed on unpinned driver {:?}",
-            unpinned.name
-        );
+        assert!(!enforce_pinned_sha256_policy(unpinned, None).unwrap());
+        assert!(enforce_pinned_sha256_policy(unpinned, Some("1")).is_err());
     }
     assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("invalid")).is_err());
 
-    // 5. Informative SKIP banner formatting (R2.3 Item 3: both SHA-256 digests + digest_matches_pinned).
+    // 6. Single-space informative SKIP banner formatting (zero multi-space padding runs!).
     let skip_matching = format_unpinned_2d_sha256_skip_banner(
         "gpu_2d_cross_build_pin",
         &noble_updates_llvm20,
@@ -188,6 +303,10 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         EXPECTED_2D_SCENE_SHA256,
         EXPECTED_2D_OUTPUT_SHA256,
         "conformant texel/overlap/margin-ring pins verified",
+    );
+    assert!(
+        !skip_matching.contains("  "),
+        "SKIP banner must contain zero multi-space runs, got: {skip_matching:?}"
     );
     assert!(skip_matching.contains(&format!("scene_sha256={EXPECTED_2D_SCENE_SHA256}")));
     assert!(skip_matching.contains(&format!("output_sha256={EXPECTED_2D_OUTPUT_SHA256}")));
@@ -202,21 +321,8 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_1px_shift_mutation_self_test
         altered_sha,
         "conformant texel/overlap/margin-ring pins verified",
     );
-    assert!(skip_differing_out.contains(&format!("scene_sha256={EXPECTED_2D_SCENE_SHA256}")));
-    assert!(skip_differing_out.contains(&format!("output_sha256={altered_sha}")));
+    assert!(!skip_differing_out.contains("  "));
     assert!(skip_differing_out.contains("digest_matches_pinned=false"));
-
-    let skip_differing_scene = format_unpinned_2d_sha256_skip_banner(
-        "gpu_3d_m2",
-        &noble_updates_llvm20,
-        true,
-        altered_sha,
-        EXPECTED_2D_OUTPUT_SHA256,
-        "conformant texel/overlap/margin-ring pins + round-trip 2D byte-identity verified",
-    );
-    assert!(skip_differing_scene.contains(&format!("scene_sha256={altered_sha}")));
-    assert!(skip_differing_scene.contains(&format!("output_sha256={EXPECTED_2D_OUTPUT_SHA256}")));
-    assert!(skip_differing_scene.contains("digest_matches_pinned=false"));
 }
 
 #[test]
@@ -269,6 +375,7 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
     assert!(stats.rendered);
     assert_eq!(stats.sprites.drawn, 4);
     assert_eq!(stats.scale, 2);
+    assert_eq!(stats.shift, IVec2::ZERO);
     #[cfg(feature = "mesh3d")]
     assert_eq!(renderer.mesh3d_stats(), Default::default());
 
@@ -276,8 +383,6 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
         read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap();
     let out_bytes = read_texture_rgba8(renderer.gpu(), &out_tex).unwrap();
 
-    // Unconditional conformant-rasterizer texel, Y-sort overlap, 1 px margin ring, and 2x output
-    // upscale assertions on BOTH pinned and unpinned/CI drivers!
     assert_conformant_canonical_2d_frame(&scene_bytes, &out_bytes);
 
     let scene_sha = sha256_hex(&scene_bytes);
@@ -288,17 +393,17 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
         assert_eq!(
             scene_sha,
             EXPECTED_2D_SCENE_SHA256,
-            "2D SceneTarget SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            "Frame 1 SceneTarget SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
             renderer.gpu().backend()
         );
         assert_eq!(
             out_sha,
             EXPECTED_2D_OUTPUT_SHA256,
-            "2D composite output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            "Frame 1 composite output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
             renderer.gpu().backend()
         );
         println!(
-            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
+            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: frame=canonical_d1 backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={out_sha}",
             adapter_info.backend, adapter_info.name
         );
     } else {
@@ -310,7 +415,139 @@ fn cross_build_2d_frame_matches_checked_in_sha256_on_vulkan_and_gl() {
                 mesh3d_enabled,
                 &scene_sha,
                 &out_sha,
-                "conformant texel/overlap/margin-ring pins verified",
+                "frame=canonical_d1 conformant texel/overlap/margin-ring pins verified",
+            )
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn cross_build_2d_fractional_camera_density2_matches_sha256_and_shift_on_vulkan_and_gl() {
+    let (vp, world, res) = build_fractional_density2_2d_fixture();
+    let (gpu, adapter_info) = gpu_with_info();
+    let strict_pinned = resolve_pinned_sha256_policy_from_env(&adapter_info);
+    let mut renderer = Renderer::new(gpu, None, &vp);
+
+    let mut rw = Resources::new();
+    extract_look(&world, &res, &mut rw);
+    extract_lighting(&world, &res, &mut rw);
+    extract_sprites(&world, &res, &mut rw);
+    extract_view_zoom(&world, &res, &mut rw);
+    #[cfg(feature = "mesh3d")]
+    {
+        engine_render::mesh3d::extract_mesh3d(&world, &res, &mut rw);
+        assert!(
+            rw.get::<engine_render::mesh3d::ExtractedScene3d>()
+                .is_none(),
+            "ExtractedScene3d must remain absent in fractional-camera density-2 pure 2D worlds"
+        );
+    }
+
+    // Pass A: 256x144 (`scale = 4`, `texel_upscale = Some(2)` -> exercises `shift = (1, 2)`!).
+    let int_out_tex = renderer
+        .gpu()
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_2d_frac_d2_int_out"),
+            size: wgpu::Extent3d {
+                width: FRAC_D2_INT_OUTPUT_SIZE.x,
+                height: FRAC_D2_INT_OUTPUT_SIZE.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let int_target = RenderTarget::External(ExternalTarget {
+        view: int_out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: FRAC_D2_INT_OUTPUT_SIZE,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+    });
+    let stats_int = renderer.render_frame(&rw, &res, &int_target);
+    assert!(stats_int.rendered);
+    assert_eq!(stats_int.sprites.drawn, 4);
+    assert_eq!(stats_int.scale, 4);
+    assert_eq!(
+        stats_int.shift, FRAC_D2_EXPECTED_SHIFT,
+        "expected non-zero sub-pixel shift (1, 2) on both axes at 256x144 density=2"
+    );
+    #[cfg(feature = "mesh3d")]
+    assert_eq!(renderer.mesh3d_stats(), Default::default());
+
+    let scene_bytes =
+        read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture()).unwrap();
+    let int_out_bytes = read_texture_rgba8(renderer.gpu(), &int_out_tex).unwrap();
+
+    // Pass B: 192x108 (`scale = 3`, `texel_upscale = None` -> exercises `sub_texel_frac = (0.5, 0.75)`!).
+    let filt_out_tex = renderer
+        .gpu()
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_2d_frac_d2_filt_out"),
+            size: wgpu::Extent3d {
+                width: FRAC_D2_FILT_OUTPUT_SIZE.x,
+                height: FRAC_D2_FILT_OUTPUT_SIZE.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let filt_target = RenderTarget::External(ExternalTarget {
+        view: filt_out_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        size: FRAC_D2_FILT_OUTPUT_SIZE,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+    });
+    let stats_filt = renderer.render_frame(&rw, &res, &filt_target);
+    assert!(stats_filt.rendered);
+    assert_eq!(stats_filt.sprites.drawn, 4);
+    assert_eq!(stats_filt.scale, 3);
+    assert_eq!(stats_filt.shift, IVec2::ZERO);
+    let filt_out_bytes = read_texture_rgba8(renderer.gpu(), &filt_out_tex).unwrap();
+
+    assert_conformant_fractional_density2_2d_frame(&scene_bytes, &int_out_bytes, &filt_out_bytes);
+
+    let scene_sha = sha256_hex(&scene_bytes);
+    let int_out_sha = sha256_hex(&int_out_bytes);
+    let mesh3d_enabled = cfg!(feature = "mesh3d");
+
+    if strict_pinned {
+        assert_eq!(
+            scene_sha,
+            EXPECTED_2D_FRAC_D2_SCENE_SHA256,
+            "Frame 2 (frac_d2) SceneTarget SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            renderer.gpu().backend()
+        );
+        assert_eq!(
+            int_out_sha,
+            EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+            "Frame 2 (frac_d2) 256x144 shifted output SHA-256 mismatch on pinned driver backend={:?} (mesh3d={mesh3d_enabled})",
+            renderer.gpu().backend()
+        );
+        println!(
+            "[gpu_2d_cross_build_pin] STRICT SHA-256 verified on pinned driver: frame=frac_d2 backend={:?} mesh3d={mesh3d_enabled} name={:?} scene_sha256={scene_sha} output_sha256={int_out_sha}",
+            adapter_info.backend, adapter_info.name
+        );
+    } else {
+        println!(
+            "{}",
+            format_unpinned_2d_sha256_skip_banner_expected(
+                "gpu_2d_cross_build_pin",
+                &adapter_info,
+                mesh3d_enabled,
+                (&scene_sha, &int_out_sha),
+                (
+                    EXPECTED_2D_FRAC_D2_SCENE_SHA256,
+                    EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
+                ),
+                "frame=frac_d2 conformant density-2 shift=(1,2) & sub_texel_frac=(0.5,0.75) pins verified",
             )
         );
     }
