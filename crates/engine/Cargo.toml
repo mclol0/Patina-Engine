@@ -30,6 +30,7 @@ net = ["dep:engine_net"]
 debug = ["dep:engine_debug"]
 debug_overlay = ["debug", "engine_debug/egui_overlay"]
 steam = ["dep:engine_steam"]
+mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
 
 [dependencies]
 engine_core.workspace = true
@@ -49,6 +50,7 @@ engine_scene = { workspace = true, optional = true }
 engine_script = { workspace = true, optional = true }
 engine_debug = { workspace = true, optional = true }
 engine_steam = { workspace = true, optional = true }
+engine_mesh = { workspace = true, optional = true }
 glam.workspace = true
 log.workspace = true
 
@@ -60,3 +62,7 @@ serde_json.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+
+[[example]]
+name = "first_light_3d"
+required-features = ["mesh3d"]

@@ -48,6 +48,20 @@ fn check(name: &str, source: &str, entry_points: &[(naga::ShaderStage, &str)]) {
                     line_no + 1
                 );
             }
+            // ADR-0007 §11 GLSL ES 3.00 deny-list: desktop GLSL 330+ bitfield builtins rejected by WebGL2.
+            for forbidden in [
+                "findLSB(",
+                "findMSB(",
+                "bitCount(",
+                "bitfieldExtract(",
+                "bitfieldInsert(",
+            ] {
+                assert!(
+                    !line.contains(forbidden),
+                    "{name}:{entry}: forbidden WebGL2 GLSL ES 3.00 builtin `{forbidden}` on line {}: {line}",
+                    line_no + 1
+                );
+            }
         }
     }
 }
@@ -170,6 +184,19 @@ fn post_resolve_shader_is_valid_and_webgl2_translatable() {
         &[
             (naga::ShaderStage::Vertex, "vs_fullscreen"),
             (naga::ShaderStage::Fragment, "fs_post_resolve"),
+        ],
+    );
+}
+
+#[cfg(feature = "mesh3d")]
+#[test]
+fn mesh3d_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "MESH3D_WGSL",
+        crate::mesh3d::MESH3D_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_main"),
+            (naga::ShaderStage::Fragment, "fs_main"),
         ],
     );
 }

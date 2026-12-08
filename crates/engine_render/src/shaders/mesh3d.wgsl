@@ -1,0 +1,382 @@
+// Phase 2 3D Route A2 First-Light Surface Shader (ADR-0010 Milestone M2):
+// - Matches `engine_mesh::Vertex3d` (64 B, @location(0..4)) and `engine_mesh::MeshInstanceGpu`
+//   (128 B, @location(5..12): 5 + 8 = 13 <= 16 WebGL2 vertex attributes, 0 storage buffers).
+// - Matches `engine_mesh::MaterialUniform3d` (96 B) bit-for-bit.
+// - Supports both `ShadingModel3d::Pbr` (punctual-calibrated Cook-Torrance GGX + Schlick Fresnel
+//   + hemispherical `SkyLight`) and `ShadingModel3d::StylizedBanded` (`ADR-0007` §2 wrapped
+//   ceiling bands `Band_s(wrap(N·L))`, `Sky(N)`, `E_ref(+Y)` ratio, and view-grazing rim lift).
+// - 100% WebGL2 / GLSL ES 3.00 compatible (uniform control-flow texture sampling, 0 storage
+//   buffers, 0 deny-listed bitfield builtins, 0 integer vector `mix`).
+
+const PI: f32 = 3.141592653589793;
+const MAX_DIR_LIGHTS: u32 = 4u;
+
+const MAT_TEX_BASE_COLOR: u32 = 1u;
+const MAT_TEX_METALLIC_ROUGHNESS: u32 = 2u;
+const MAT_TEX_NORMAL: u32 = 4u;
+const MAT_TEX_OCCLUSION: u32 = 8u;
+const MAT_TEX_EMISSIVE: u32 = 16u;
+
+struct Frame3dUniform {
+    view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    // xyz: camera world position (Y-up metres), w: camera exposure (> 0)
+    camera_pos_exposure: vec4<f32>,
+    // x: viewport width, y: viewport height, z: near, w: far
+    viewport_near_far: vec4<f32>,
+    // x: tonemap_mode (0=None, 1=PbrNeutral, 2=AcesFitted), y: encode_srgb (1=raw sRGB target), zw: reserved
+    flags: vec4<u32>,
+};
+
+struct LightRig3dUniform {
+    // xyz: SkyLight.sky linear RGB, w: SkyLight.intensity
+    sky_color_intensity: vec4<f32>,
+    // xyz: SkyLight.ground_bounce linear RGB, w: global lamp scale g (`LookSettings::lights.intensity`)
+    ground_bounce_lamp_scale: vec4<f32>,
+    // xyz: precomputed ADR-0007 `E_ref(+Y)` linear RGB (or vec3(1.0) without LightReference), w: max_gain
+    stylized_ref_e_up: vec4<f32>,
+    // x: rig_exposure (`LightingSettings::exposure`), y: has_reference (1.0 or 0.0), z: ref_wrap, w: ref_sun_bands
+    stylized_ref_exposure: vec4<f32>,
+    // x: dir_count (0..=4), yzw: reserved
+    counts: vec4<u32>,
+    // [k].xyz: unit vector TOWARD directional light k in right-handed Y-up (`xyh_to_yup(dir)`), [k].w: shadows flag
+    dir_directions: array<vec4<f32>, 4>,
+    // [k].xyz: linear RGB `color * intensity`, [k].w: intensity
+    dir_colors: array<vec4<f32>, 4>,
+};
+
+// Exact 96-byte mirror of `engine_mesh::MaterialUniform3d`.
+struct MaterialUniform3d {
+    base_color_linear: vec4<f32>,
+    // xyz: linear HDR emissive RGB (`emissive * intensity`), w: alpha_cutoff
+    emissive_and_cutoff: vec4<f32>,
+    // x: metallic, y: roughness, z: normal_scale, w: occlusion_strength
+    pbr_params: vec4<f32>,
+    // xy: uv_scale, zw: uv_offset
+    uv_scale_offset: vec4<f32>,
+    // x: stylized_wrap, y: rim_strength, zw: reserved (M8 weather deferred)
+    stylized_params: vec4<f32>,
+    // x: tex_presence_mask, y: alpha_mode_id (0=Opaque, 1=Mask, 2=Blend),
+    // z: shading_model_id | (unlit << 8), w: f32::to_bits(bands)
+    flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame3dUniform;
+@group(0) @binding(1) var<uniform> lights: LightRig3dUniform;
+
+@group(1) @binding(0) var<uniform> material: MaterialUniform3d;
+@group(1) @binding(1) var base_color_tex: texture_2d<f32>;
+@group(1) @binding(2) var metallic_roughness_tex: texture_2d<f32>;
+@group(1) @binding(3) var normal_tex: texture_2d<f32>;
+@group(1) @binding(4) var occlusion_tex: texture_2d<f32>;
+@group(1) @binding(5) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(6) var material_sampler: sampler;
+
+struct MeshVertexInput {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv0: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) color0: vec4<f32>,
+    @location(5) model_col0: vec4<f32>,
+    @location(6) model_col1: vec4<f32>,
+    @location(7) model_col2: vec4<f32>,
+    @location(8) model_col3: vec4<f32>,
+    @location(9) normal_col0: vec4<f32>,
+    @location(10) normal_col1: vec4<f32>,
+    @location(11) normal_col2: vec4<f32>,
+    @location(12) tint_rgba: vec4<f32>,
+};
+
+struct MeshVaryings {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: MeshVertexInput) -> MeshVaryings {
+    let model = mat4x4<f32>(in.model_col0, in.model_col1, in.model_col2, in.model_col3);
+    let world_p4 = model * vec4<f32>(in.pos, 1.0);
+    let world_pos = world_p4.xyz;
+
+    // `normal_col0..2` already holds `(M_3x3^-1)^T`, which preserves outward normal orientation
+    // even under negative-determinant mirrored transforms (`det_sign` stored in `normal_col0.w`).
+    let normal_mat = mat3x3<f32>(
+        in.normal_col0.xyz,
+        in.normal_col1.xyz,
+        in.normal_col2.xyz,
+    );
+    let det_sign = select(1.0, -1.0, in.normal_col0.w < 0.0);
+    let raw_n = normal_mat * in.normal;
+    let world_n = raw_n / max(length(raw_n), 1e-6);
+
+    let raw_t = (model * vec4<f32>(in.tangent.xyz, 0.0)).xyz;
+    let world_t = raw_t / max(length(raw_t), 1e-6);
+
+    var out: MeshVaryings;
+    out.clip_position = frame.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
+    out.world_tangent = vec4<f32>(world_t, in.tangent.w * det_sign);
+    out.uv = in.uv0 * material.uv_scale_offset.xy + material.uv_scale_offset.zw;
+    out.color = in.color0 * in.tint_rgba;
+    return out;
+}
+
+fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let gv = n_dot_l * sqrt(max(n_dot_v * n_dot_v * (1.0 - a2) + a2, 1e-6));
+    let gl = n_dot_v * sqrt(max(n_dot_l * n_dot_l * (1.0 - a2) + a2, 1e-6));
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m2 = m * m;
+    let m5 = m2 * m2 * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+
+fn f_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m2 = m * m;
+    let m5 = m2 * m2 * m;
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * m5;
+}
+
+// ADR-0007 §2 `wrap(x) = clamp((x + w) / (1 + w), 0, 1)`.
+fn adr0007_wrap(x: f32, w: f32) -> f32 {
+    return clamp((x + w) / (1.0 + max(w, 0.0)), 0.0, 1.0);
+}
+
+// ADR-0007 §2 `Band_s(x) = ceil(x * s) / s`.
+fn adr0007_band(x: f32, s: f32) -> f32 {
+    let steps = max(s, 1.0);
+    return ceil(x * steps) / steps;
+}
+
+// ADR-0007 §2 `Sky(N) = mix(ground_bounce, sky, 0.5 + 0.5 * N.y) * sky_intensity`.
+fn evaluate_sky_irradiance(n_y: f32) -> vec3<f32> {
+    let t = clamp(0.5 + 0.5 * n_y, 0.0, 1.0);
+    return mix(
+        lights.ground_bounce_lamp_scale.xyz,
+        lights.sky_color_intensity.xyz,
+        t,
+    ) * lights.sky_color_intensity.w;
+}
+
+fn evaluate_pbr_directional(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    light_color_intensity: vec3<f32>,
+    albedo: vec3<f32>,
+    f0: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+) -> vec3<f32> {
+    let n_dot_l = max(dot(n, l), 0.0);
+    if (n_dot_l <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let h_raw = v + l;
+    let h_len = length(h_raw);
+    let h = select(n, h_raw / max(h_len, 1e-5), h_len > 1e-4);
+    let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    let v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    let alpha = max(roughness * roughness, 0.0016);
+
+    let d = d_ggx(n_dot_h, alpha);
+    let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, alpha);
+    let f = f_schlick(v_dot_h, f0);
+
+    // Punctual light calibration (`E_punctual = PI * C * I`): a unit-intensity directional light
+    // produces unit diffuse response on a white dielectric Lambertian receiver (`1/PI` cancels `PI`),
+    // keeping PBR and StylizedBanded exposure-matched under one shared `DirectionalLight` rig.
+    let specular = (PI * d * vis) * f;
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diffuse = kd * albedo;
+    return (diffuse + specular) * light_color_intensity * n_dot_l;
+}
+
+fn tonemap_pbr_neutral(color: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color.r, min(color.g, color.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var c = max(color - vec3<f32>(offset), vec3<f32>(0.0));
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start_compression) {
+        return c;
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    c = c * (new_peak / max(peak, 1e-6));
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+fn tonemap_aces_fitted(color: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp(
+        (color * (a * color + b)) / (color * (c * color + d) + e),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(max(clamped, vec3<f32>(1e-5)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    // 1. Sample all 5 material slots unconditionally in uniform control flow for WebGL2 safety.
+    let base_sample = textureSample(base_color_tex, material_sampler, in.uv);
+    let mr_sample = textureSample(metallic_roughness_tex, material_sampler, in.uv);
+    let normal_sample = textureSample(normal_tex, material_sampler, in.uv);
+    let occ_sample = textureSample(occlusion_tex, material_sampler, in.uv);
+    let emissive_sample = textureSample(emissive_tex, material_sampler, in.uv);
+
+    let tex_mask = material.flags.x;
+    let alpha_mode = material.flags.y;
+    let shading_mode = material.flags.z & 0xFFu;
+    let is_unlit = (material.flags.z & 0x100u) != 0u;
+
+    let raw_alpha = clamp(base_sample.a * material.base_color_linear.a * in.color.a, 0.0, 1.0);
+    if (alpha_mode == 1u && raw_alpha < material.emissive_and_cutoff.w) {
+        discard;
+    }
+    let out_alpha = select(raw_alpha, 1.0, alpha_mode == 0u);
+
+    let albedo = base_sample.rgb * material.base_color_linear.rgb * in.color.rgb;
+    let emissive = emissive_sample.rgb * material.emissive_and_cutoff.xyz;
+
+    if (is_unlit) {
+        var unlit_rgb = max(albedo + emissive, vec3<f32>(0.0));
+        if (frame.flags.y != 0u) {
+            unlit_rgb = linear_to_srgb(unlit_rgb);
+        }
+        return vec4<f32>(unlit_rgb, out_alpha);
+    }
+
+    var n_geom = normalize(in.world_normal);
+    if (!front_facing) {
+        n_geom = -n_geom;
+    }
+
+    // 2. Apply MikkTSpace tangent-space normal map only when `MAT_TEX_NORMAL` is bound so
+    // untextured geometric normals suffer zero 8-bit `128/255` quantization drift.
+    var n = n_geom;
+    if ((tex_mask & MAT_TEX_NORMAL) != 0u) {
+        let t_ortho = in.world_tangent.xyz - n_geom * dot(n_geom, in.world_tangent.xyz);
+        let t_len = length(t_ortho);
+        let t = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / max(t_len, 1e-5), t_len > 1e-4);
+        let b = cross(n_geom, t) * in.world_tangent.w;
+        let n_ts = vec3<f32>(
+            (normal_sample.xy * 2.0 - vec2<f32>(1.0)) * material.pbr_params.z,
+            max(normal_sample.z * 2.0 - 1.0, 1e-3),
+        );
+        n = normalize(t * n_ts.x + b * n_ts.y + n_geom * n_ts.z);
+    }
+
+    let roughness = clamp(material.pbr_params.y * mr_sample.g, 0.04, 1.0);
+    let metallic = clamp(material.pbr_params.x * mr_sample.b, 0.0, 1.0);
+    let ao_strength = clamp(material.pbr_params.w, 0.0, 1.0);
+    let ao = select(1.0, mix(1.0, occ_sample.r, ao_strength), (tex_mask & MAT_TEX_OCCLUSION) != 0u);
+
+    let to_cam = frame.camera_pos_exposure.xyz - in.world_pos;
+    let v = to_cam / max(length(to_cam), 1e-5);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let dir_count = min(lights.counts.x, MAX_DIR_LIGHTS);
+    let sky_irradiance = evaluate_sky_irradiance(n.y);
+    let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
+
+    var out_linear = vec3<f32>(0.0);
+
+    if (shading_mode == 1u) {
+        // --- ADR-0007 §2 / ADR-0010 §3.3 `ShadingModel3d::StylizedBanded` ---
+        let wrap_w = clamp(material.stylized_params.x, 0.0, 1.0);
+        let rim_strength = max(material.stylized_params.y, 0.0);
+        let bands = max(bitcast<f32>(material.flags.w), 1.0);
+
+        var e_dir = vec3<f32>(0.0);
+        for (var k: u32 = 0u; k < dir_count; k = k + 1u) {
+            let l_dir = normalize(lights.dir_directions[k].xyz);
+            let ndl = dot(n, l_dir);
+            let b_val = adr0007_band(adr0007_wrap(ndl, wrap_w), bands);
+            e_dir = e_dir + lights.dir_colors[k].xyz * b_val;
+        }
+        var e_total = e_dir + sky_irradiance * ao;
+
+        if (rim_strength > 0.0) {
+            let rim = rim_strength * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0);
+            let primary_sun = select(vec3<f32>(0.0), lights.dir_colors[0].xyz, dir_count >= 1u);
+            let rim_tint = sky_irradiance * 0.5 + primary_sun * 0.35;
+            e_total = e_total + rim * rim_tint * clamp(0.5 + 0.5 * n.y, 0.15, 1.0);
+        }
+
+        let rig_exposure = max(lights.stylized_ref_exposure.x, 1e-4);
+        let denom = max(lights.stylized_ref_e_up.xyz * rig_exposure, vec3<f32>(1e-4));
+        let max_gain = max(lights.stylized_ref_e_up.w, 1.0);
+        let ratio = min((e_total / denom) * cam_exposure, vec3<f32>(max_gain));
+        out_linear = albedo * ratio + emissive;
+    } else {
+        // --- `ShadingModel3d::Pbr` (Cook-Torrance GGX + Hemisphere SkyLight) ---
+        let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+        var direct_sum = vec3<f32>(0.0);
+        for (var k: u32 = 0u; k < dir_count; k = k + 1u) {
+            let l_dir = normalize(lights.dir_directions[k].xyz);
+            direct_sum = direct_sum + evaluate_pbr_directional(
+                n,
+                v,
+                l_dir,
+                lights.dir_colors[k].xyz,
+                albedo,
+                f0,
+                metallic,
+                roughness,
+            );
+        }
+
+        let f_env = f_schlick_roughness(n_dot_v, f0, roughness);
+        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        let ambient_diffuse = kd_env * albedo * sky_irradiance * ao;
+
+        let r_dir = reflect(-v, n);
+        let env_refl = evaluate_sky_irradiance(r_dir.y);
+        let ambient_spec = f_env * env_refl * (1.0 - 0.75 * roughness) * ao;
+
+        out_linear = (direct_sum + ambient_diffuse + ambient_spec) * cam_exposure + emissive;
+        if (frame.flags.x == 1u) {
+            out_linear = tonemap_pbr_neutral(out_linear);
+        } else if (frame.flags.x == 2u) {
+            out_linear = tonemap_aces_fitted(out_linear);
+        }
+    }
+
+    var out_rgb = max(out_linear, vec3<f32>(0.0));
+    if (frame.flags.y != 0u) {
+        out_rgb = linear_to_srgb(out_rgb);
+    }
+    return vec4<f32>(out_rgb, out_alpha);
+}

@@ -195,6 +195,8 @@ pub struct Renderer {
     ui_target: Option<UiTarget>,
     ui_layer: Option<UiLayer>,
     overlay_pass: Option<Box<dyn OverlayPass>>,
+    #[cfg(feature = "mesh3d")]
+    mesh3d: Option<crate::mesh3d::Mesh3dState>,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
     palette_reader: EventReader<AssetEvent<PaletteAsset>>,
@@ -244,6 +246,8 @@ impl Renderer {
             ui_target: None,
             ui_layer: None,
             overlay_pass: None,
+            #[cfg(feature = "mesh3d")]
+            mesh3d: None,
             lifecycle_reader: EventReader::default(),
             image_reader: EventReader::default(),
             palette_reader: EventReader::default(),
@@ -327,8 +331,20 @@ impl Renderer {
         self.overlay_pass.is_some()
     }
 
-    /// Consumes window resize / scale-factor events and image / palette change events.
+    /// Per-frame 3D counters of the last frame (`default` when `Route A2` was inactive).
+    #[cfg(feature = "mesh3d")]
+    pub fn mesh3d_stats(&self) -> crate::mesh3d::Mesh3dFrameStats {
+        self.mesh3d
+            .as_ref()
+            .map_or_else(Default::default, crate::mesh3d::Mesh3dState::stats)
+    }
+
+    /// Consumes window resize / scale-factor events and image / palette / 3D change events.
     pub fn handle_events(&mut self, res: &Resources) {
+        #[cfg(feature = "mesh3d")]
+        if let Some(mesh3d) = self.mesh3d.as_mut() {
+            mesh3d.handle_events(res);
+        }
         if let Some(events) = res.events::<WindowLifecycleEvent>() {
             for event in self.lifecycle_reader.read(events) {
                 match event {
@@ -351,6 +367,10 @@ impl Renderer {
                             &mut self.look,
                             handle.id().raw(),
                         );
+                        #[cfg(feature = "mesh3d")]
+                        if let Some(mesh3d) = self.mesh3d.as_mut() {
+                            mesh3d.invalidate_image(handle.id().raw());
+                        }
                     }
                     AssetEvent::Unloaded(id) => {
                         invalidate_image(
@@ -359,6 +379,10 @@ impl Renderer {
                             &mut self.look,
                             id.raw(),
                         );
+                        #[cfg(feature = "mesh3d")]
+                        if let Some(mesh3d) = self.mesh3d.as_mut() {
+                            mesh3d.invalidate_image(id.raw());
+                        }
                     }
                     AssetEvent::Failed { .. } => {}
                 }
@@ -546,11 +570,28 @@ impl Renderer {
             }
             self.look.evict_slots(evicted);
         }
+        #[cfg(feature = "mesh3d")]
+        let scene3d = render_world.get::<crate::mesh3d::ExtractedScene3d>();
+        #[cfg(feature = "mesh3d")]
+        let route_a2 = scene3d.is_some();
+
         let view = SceneView::new(
             camera.position,
             camera.zoom.saturating_mul(density),
             scene_size,
         );
+        #[cfg(feature = "mesh3d")]
+        let (shift, sub_texel_frac) = if route_a2 {
+            (IVec2::ZERO, glam::Vec2::ZERO)
+        } else {
+            (
+                plan.layout
+                    .texel_upscale()
+                    .map_or(IVec2::ZERO, |ts| sub_pixel_shift(view.snap.frac, ts)),
+                view.snap.frac,
+            )
+        };
+        #[cfg(not(feature = "mesh3d"))]
         let shift = plan
             .layout
             .texel_upscale()
@@ -599,6 +640,21 @@ impl Renderer {
             &self.sprites,
             self.scene.current(),
         );
+        #[cfg(feature = "mesh3d")]
+        if let Some(extracted_3d) = scene3d {
+            let state = self
+                .mesh3d
+                .get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(&self.gpu));
+            state.prepare(
+                &self.gpu,
+                extracted_3d,
+                self.scene.current(),
+                viewport.clear_color,
+                assets,
+            );
+        } else if let Some(state) = self.mesh3d.as_mut() {
+            state.reset_inactive_frame();
+        }
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
         // Into the PostTarget the composite writes raw bytes and the raw bar colour (ADR-0006).
@@ -620,8 +676,11 @@ impl Renderer {
             shift,
             composite_plan.srgb_output,
             viewport.clear_color,
-        )
-        .with_sub_texel_frac(view.snap.frac);
+        );
+        #[cfg(feature = "mesh3d")]
+        let uniform = uniform.with_sub_texel_frac(sub_texel_frac);
+        #[cfg(not(feature = "mesh3d"))]
+        let uniform = uniform.with_sub_texel_frac(view.snap.frac);
         // Under a zoom step the bars outside the unzoomed aperture are the pass clear (the
         // draw is scissored to the aperture), so the clear is the bar colour the shader writes.
         let composite_clear = match zoom_frame {
@@ -647,6 +706,37 @@ impl Renderer {
         let mut ui_stats = SpritePrepareStats::default();
         for phase in RenderPhase::ORDERED {
             match phase {
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::Opaque3d if route_a2 => {
+                    if let Some(state) = self.mesh3d.as_ref() {
+                        draw_calls += state.encode_route_a2(&mut encoder, self.scene.current());
+                    }
+                }
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::World2d if route_a2 => {
+                    // ADR-0010 §4.1.2: skip World2d completely when no 2D overlay sprites exist;
+                    // otherwise composite 2D overlay sprites over Opaque3d with LoadOp::Load.
+                    if sprite_stats.drawn > 0 {
+                        draw_calls += match self.look.shadow.as_ref().filter(|s| s.has_work()) {
+                            Some(shadow) => {
+                                let mask = shadow.encode_mask(&mut encoder, &self.sprites);
+                                self.look.stats.shadow_draws = mask + 1;
+                                self.look.stats.extra_passes += 1;
+                                mask + encode_world_2d_overlay_pass_split(
+                                    &mut encoder,
+                                    self.scene.current(),
+                                    &self.sprites,
+                                    |pass| shadow.encode_resolve(pass),
+                                )
+                            }
+                            None => encode_world_2d_overlay_pass(
+                                &mut encoder,
+                                self.scene.current(),
+                                &self.sprites,
+                            ),
+                        };
+                    }
+                }
                 RenderPhase::World2d => {
                     let clear = viewport.clear_color;
                     draw_calls += match self.look.shadow.as_ref().filter(|s| s.has_work()) {
@@ -874,8 +964,66 @@ pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut
     }
     let stats = renderer.render_frame(render_world, res, &target);
     let look_stats = renderer.look_stats();
+    #[cfg(feature = "mesh3d")]
+    let mesh3d_stats = renderer.mesh3d_stats();
     render_res.insert(stats);
     render_res.insert(look_stats);
+    #[cfg(feature = "mesh3d")]
+    render_res.insert(mesh3d_stats);
+}
+
+#[cfg(feature = "mesh3d")]
+fn begin_world_2d_overlay_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("world_2d_overlay_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: scene.color_view(),
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: scene.depth_view(),
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+#[cfg(feature = "mesh3d")]
+fn encode_world_2d_overlay_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+    sprites: &SpriteBatcher,
+) -> u32 {
+    let mut pass = begin_world_2d_overlay_pass(encoder, scene);
+    sprites.draw(&mut pass)
+}
+
+#[cfg(feature = "mesh3d")]
+fn encode_world_2d_overlay_pass_split(
+    encoder: &mut wgpu::CommandEncoder,
+    scene: &SceneTarget,
+    sprites: &SpriteBatcher,
+    between: impl FnOnce(&mut wgpu::RenderPass<'_>) -> u32,
+) -> u32 {
+    let mut pass = begin_world_2d_overlay_pass(encoder, scene);
+    let split = sprites.split_batch();
+    let mut draws = sprites.draw_batches(&mut pass, 0..split);
+    draws += between(&mut pass);
+    draws + sprites.draw_batches(&mut pass, split..usize::MAX)
 }
 
 #[cfg(test)]

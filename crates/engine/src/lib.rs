@@ -23,6 +23,9 @@ pub use engine_input as input;
 #[cfg(feature = "render")]
 pub use engine_render as render;
 
+#[cfg(feature = "mesh3d")]
+pub use engine_mesh as mesh;
+
 /// Deterministic camera rig (ADR-0009): `engine::camera::CameraRig` and its types. The ECS
 /// adapter (`CameraRigPlugin`, `CameraFollow`, `CameraZoom`, ...) is in `engine::render`.
 #[cfg(feature = "camera")]

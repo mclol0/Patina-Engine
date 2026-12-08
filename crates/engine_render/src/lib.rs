@@ -103,6 +103,8 @@ mod lights;
 mod look;
 mod look_passes;
 mod math;
+#[cfg(feature = "mesh3d")]
+pub mod mesh3d;
 mod overlay;
 pub mod palette;
 mod phases;
@@ -223,6 +225,8 @@ impl Plugin for RenderPlugin {
         app.add_extract_system(extract_lighting);
         app.add_extract_system(extract_sprites);
         app.add_extract_system(extract_view_zoom);
+        #[cfg(feature = "mesh3d")]
+        app.add_extract_system(mesh3d::extract_mesh3d);
         app.add_render_system(render_system);
     }
 }

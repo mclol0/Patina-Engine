@@ -21,8 +21,8 @@ pub enum PhaseResolution {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RenderPhase {
-    /// Light-space prepasses (lighting v1 occlusion maps, planned; ADR-0007 §8). Meshes are drawn
-    /// inside `World2d` after the ground batches (ADR-0007, amending ADR-0002 §4). Reserved.
+    /// Primary 3D geometry pass when an active `Camera3d` owns the frame (`ADR-0010` §4.1.2 Route
+    /// A2 under `mesh3d`), or light-space prepasses in 2.5D hybrid mode (`ADR-0007` §8).
     Opaque3d,
     /// Sprites and tiles into the `SceneTarget`; casters' shadows are resolved between receiver and caster batches.
     World2d,
@@ -110,8 +110,12 @@ impl RenderPhase {
         }
     }
 
-    /// Whether the phase records GPU work in this version.
+    /// Whether the phase records GPU work in this build configuration.
     pub const fn is_implemented(self) -> bool {
+        #[cfg(feature = "mesh3d")]
+        if matches!(self, Self::Opaque3d) {
+            return true;
+        }
         matches!(
             self,
             Self::World2d
@@ -218,5 +222,15 @@ mod tests {
         );
         assert!(RenderPhase::LightingAndGrade.is_implemented());
         assert_eq!(RenderPhase::LightingAndGrade.name(), "lighting_and_grade");
+    }
+
+    #[cfg(feature = "mesh3d")]
+    #[test]
+    fn opaque_3d_is_implemented_under_mesh3d() {
+        assert!(RenderPhase::Opaque3d.is_implemented());
+        assert_eq!(
+            RenderPhase::Opaque3d.resolution(),
+            PhaseResolution::Internal
+        );
     }
 }

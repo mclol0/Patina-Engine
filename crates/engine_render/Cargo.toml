@@ -9,8 +9,12 @@ description = "Pixel-perfect wgpu 2D/2.5D renderer, integer scaling, camera, spr
 [lints]
 workspace = true
 
+[features]
+mesh3d = ["dep:engine_mesh"]
+
 [dependencies]
 engine_core.workspace = true
+engine_mesh = { workspace = true, optional = true }
 engine_ecs.workspace = true
 engine_platform.workspace = true
 engine_assets.workspace = true
