@@ -234,6 +234,21 @@ const EXPECTED_LAMP_BLOOM_MODES = [
   },
 ];
 
+const EXPECTED_FOG_MODES = [
+  {
+    label: '[first_light_3d] fog_mode=Morning Mist (fog_density=0.35)',
+    expectedDensity: '0.35',
+  },
+  {
+    label: '[first_light_3d] fog_mode=Dense Valley Fog (fog_density=0.80)',
+    expectedDensity: '0.80',
+  },
+  {
+    label: '[first_light_3d] fog_mode=Clear (fog_density=0.00)',
+    expectedDensity: '0.00',
+  },
+];
+
 const webglWarnPattern = /GL_INVALID|WebGL:\s*INVALID_|CONTEXT_LOST|WEBGL_lose_context|shader compile|link failed/i;
 
 function attachWebgl2InitScript(page) {
@@ -283,6 +298,7 @@ try {
   const tabModeLines = [];
   const shadowModeLines = [];
   const lampModeLines = [];
+  const fogModeLines = [];
   const pauseLines = [];
   const errors = [];
   let readyLine = null;
@@ -304,6 +320,9 @@ try {
     }
     if (text.includes('[first_light_3d] lamp_bloom_mode=')) {
       lampModeLines.push(text.trim());
+    }
+    if (text.includes('[first_light_3d] fog_mode=')) {
+      fogModeLines.push(text.trim());
     }
     if (text.includes('first_light_3d: clock paused =')) {
       pauseLines.push(text.trim());
@@ -331,8 +350,8 @@ try {
   }
 
   console.log(`WEBGL2_READY_LOG=${readyLine}`);
-  if (!readyLine.includes('backend=Some(Gl)')) {
-    console.error(`Expected WebGL2 Backend::Gl, got: ${readyLine}`);
+  if (!readyLine.includes('backend=Some(Gl)') || !readyLine.includes('sky_drawn=true')) {
+    console.error(`Expected WebGL2 Backend::Gl with sky_drawn=true, got: ${readyLine}`);
     process.exit(1);
   }
   const readyStats = readyLine.match(
@@ -490,6 +509,36 @@ try {
     }
   }
 
+  // Exercise all 3 `KeyF` `Environment` weather height-fog modes (`Morning Mist` -> `Dense Valley Fog` -> `Clear`),
+  // verifying `sky_drawn=true`, `post_fog_active=false` (`PostResolve` 2D fog disabled!), and capturing `Dense Valley Fog`!
+  let denseValleyFogPng = null;
+  for (let press = 0; press < EXPECTED_FOG_MODES.length; press += 1) {
+    const spec = EXPECTED_FOG_MODES[press];
+    const prevCount = fogModeLines.length;
+    await page.keyboard.press('KeyF');
+    const fogDeadline = Date.now() + 5000;
+    while (fogModeLines.length <= prevCount && errors.length === 0 && Date.now() < fogDeadline) {
+      await waitRenderedAnimationFrames(page, 1);
+    }
+    await waitRenderedAnimationFrames(page, 3);
+    const observed = fogModeLines[press] || '<missing>';
+    console.log(`WEBGL2_FOG_MODE_${press + 1}=${observed}`);
+    if (
+      !observed.includes(spec.label) ||
+      !observed.includes(`fog_density=${spec.expectedDensity}`) ||
+      !observed.includes('sky_drawn=true') ||
+      !observed.includes('post_fog_active=false')
+    ) {
+      console.error(
+        `Expected KeyF press ${press + 1} to match "${spec.label}" (fog_density=${spec.expectedDensity}, sky_drawn=true, post_fog_active=false), got "${observed}"`
+      );
+      process.exit(1);
+    }
+    if (press === 1) {
+      denseValleyFogPng = await page.screenshot({ type: 'png' });
+    }
+  }
+
   if (errors.length > 0) {
     console.error('WEBGL2_POST_INPUT_ERRORS:\n' + errors.join('\n'));
     console.error('CONSOLE_TRANSCRIPT:\n' + consoleLogs.join('\n'));
@@ -509,7 +558,7 @@ try {
   await waitRenderedAnimationFrames(page, 3);
   await page.screenshot({ path: screenshotOut });
   const pngBytes = await readFile(screenshotOut);
-  if (pngBytes.length < 2500 || !shadowsOffPng || !lampsOnlyBloomOffPng || !lampsAndBloomOffPng) {
+  if (pngBytes.length < 2500 || !shadowsOffPng || !lampsOnlyBloomOffPng || !lampsAndBloomOffPng || !denseValleyFogPng) {
     console.error(`WebGL2 screenshot suspiciously small (${pngBytes.length} B) or missing intermediate mode frames`);
     process.exit(1);
   }
@@ -587,6 +636,40 @@ try {
     process.exit(1);
   }
 
+  // 2b) Milestone M6 procedural sky-dome gradient & `Dense Valley Fog` distant-vs-foreground depth/height fog shift:
+  const decDenseFog = decodePngRgba8(denseValleyFogPng);
+  const skyZenithLuma = 0.5 * (patchLinearLuma(decOn, 150, 20, 2) + patchLinearLuma(decOn, 810, 20, 2));
+  const skyHorizonLuma = 0.5 * (patchLinearLuma(decOn, 60, 204, 2) + patchLinearLuma(decOn, 900, 204, 2));
+  const skyGradientDelta = Math.abs(skyZenithLuma - skyHorizonLuma);
+
+  // Distant valley monoliths (`(-4.6, 1.65, -13.5)` -> `(318, 84)` and `(+4.6, 1.65, -13.5)` -> `(642, 84)`)
+  // vs foreground courtyard plaza (`(480, 462)`):
+  const distClearLuma = 0.5 * (patchLinearLuma(decOn, 318, 84, 2) + patchLinearLuma(decOn, 642, 84, 2));
+  const distFogLuma = 0.5 * (patchLinearLuma(decDenseFog, 318, 84, 2) + patchLinearLuma(decDenseFog, 642, 84, 2));
+  const nearClearLuma = patchLinearLuma(decOn, 480, 462, 3);
+  const nearFogLuma = patchLinearLuma(decDenseFog, 480, 462, 3);
+  const distantFogLift = distFogLuma - distClearLuma;
+  const nearFogShift = Math.abs(nearFogLuma - nearClearLuma);
+
+  console.log(
+    `WEBGL2_PIXEL_M6_SKY_FOG_VERIFY sky_zenith=${skyZenithLuma.toFixed(4)} sky_horizon=${skyHorizonLuma.toFixed(4)} ` +
+      `sky_grad_delta=${skyGradientDelta.toFixed(4)} dist_clear=${distClearLuma.toFixed(4)} ` +
+      `dist_fog=${distFogLuma.toFixed(4)} dist_fog_lift=${distantFogLift.toFixed(4)} near_fog_shift=${nearFogShift.toFixed(4)}`
+  );
+
+  if (!(skyZenithLuma > 0.04 && skyGradientDelta >= 0.012)) {
+    console.error(
+      `WebGL2 M6 procedural sky-dome gradient too flat: zenith=${skyZenithLuma.toFixed(4)} horizon=${skyHorizonLuma.toFixed(4)} delta=${skyGradientDelta.toFixed(4)}`
+    );
+    process.exit(1);
+  }
+  if (!(distantFogLift >= 0.05 && distantFogLift > nearFogShift + 0.025)) {
+    console.error(
+      `WebGL2 M6 Dense Valley Fog distant-vs-foreground height-fog shift insufficient: dist_lift=${distantFogLift.toFixed(4)} near_shift=${nearFogShift.toFixed(4)}`
+    );
+    process.exit(1);
+  }
+
   const pngSha256 = createHash('sha256').update(pngBytes).digest('hex');
 
   // 3) Second independent fresh page load (`/?smoke_clock=9.75` + `Space` freeze) MUST match
@@ -639,7 +722,7 @@ try {
   await page2.close();
 
   console.log(
-    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} LAMP_MODES=${lampModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
+    `WEBGL2_SMOKE_PASS=1 BROWSER_VERSION=${browserVersion} TAB_MODES=${tabModeLines.length} SHADOW_MODES=${shadowModeLines.length} LAMP_MODES=${lampModeLines.length} FOG_MODES=${fogModeLines.length} CANVAS=${canvasInfo.width}x${canvasInfo.height} SUBMESHES=${subCount} SCREENSHOT=${screenshotOut} BYTES=${pngBytes.length} SHA256=${pngSha256}`
   );
 } finally {
   if (browser) await browser.close();

@@ -60,6 +60,18 @@ pub const EXPECTED_3D_M5_VULKAN_SHA256: &str =
 pub const EXPECTED_3D_M5_GL_SHA256: &str =
     "a4615269343641639872ff72ebdf5eb86f88345020f7f5062190218a9bb1955e";
 
+/// Checked-in 64-hex `SHA-256` of Milestone `M6`'s deterministic `320×180` procedural sky-dome +
+/// analytical 3D exponential height-fog (`Environment::weather().fog_density`) courtyard output
+/// on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `Vulkan` (Lavapipe).
+pub const EXPECTED_3D_M6_VULKAN_SHA256: &str =
+    "3bc44f797350a5ed0dcd363f8f1b7bab327b13fbad76b0a81b16d544b0122395";
+
+/// Checked-in 64-hex `SHA-256` of Milestone `M6`'s deterministic `320×180` procedural sky-dome +
+/// analytical 3D exponential height-fog (`Environment::weather().fog_density`) courtyard output
+/// on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `GL`.
+pub const EXPECTED_3D_M6_GL_SHA256: &str =
+    "0cd09549cb7d4a0534f75bcfa9f0b2a680aa49d8e1692645c9781f0a3aa02b90";
+
 pub const CANONICAL_LOGICAL_SIZE: UVec2 = UVec2::new(64, 36);
 pub const CANONICAL_SCENE_SIZE: UVec2 = UVec2::new(66, 38);
 pub const CANONICAL_OUTPUT_SIZE: UVec2 = UVec2::new(128, 72);
@@ -1112,6 +1124,39 @@ pub fn format_unpinned_3d_m5_sha256_skip_banner(
         info.driver,
         info.driver_info,
         m5_out_sha,
+        digest_matches_pinned,
+        clean_note,
+    )
+}
+
+/// Formats the single-space `SKIP` banner for Milestone `M6`'s 3D procedural sky-dome +
+/// analytical exponential height-fog golden on unpinned adapters.
+pub fn format_unpinned_3d_m6_sha256_skip_banner(
+    suite_tag: &str,
+    info: &wgpu::AdapterInfo,
+    m6_out_sha: &str,
+    verified_invariants_note: &str,
+) -> String {
+    let expected = match info.backend {
+        wgpu::Backend::Gl => EXPECTED_3D_M6_GL_SHA256,
+        _ => EXPECTED_3D_M6_VULKAN_SHA256,
+    };
+    let digest_matches_pinned = m6_out_sha == expected;
+    let clean_note = sanitize_unpinned_invariants_note(verified_invariants_note);
+    format!(
+        concat!(
+            "[{}] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
+            "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
+            "m6_3d_output_sha256={} ",
+            "digest_matches_pinned={} ",
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+        ),
+        suite_tag,
+        info.backend,
+        info.name,
+        info.driver,
+        info.driver_info,
+        m6_out_sha,
         digest_matches_pinned,
         clean_note,
     )

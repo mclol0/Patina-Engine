@@ -8,7 +8,7 @@
 //!   part through [`Environment::set_weather`]. Until then the weather stays clear and calm.
 //! - The weather here is the summary at the view's location; per-region state stays inside the
 //!   atmosphere system.
-//! - Nothing in the engine reads it yet, so adding the plugin changes no pixel.
+//! - 2D passes do not read it yet; from ADR-0010 M6 on, 3D atmosphere (`mesh3d`) reads `fog_density`, `cloud_cover`, and `clock()`, so without an active `Camera3d` adding the plugin changes no pixel.
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};

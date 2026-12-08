@@ -82,6 +82,25 @@ struct Shadow3dUniform {
     flags: vec4<u32>,
 };
 
+struct Atmosphere3dUniform {
+    // x: sigma_0 (effective_fog_density * density_scale, >= 0), y: base_height_m, z: height_falloff_per_m (>= 0), w: start_distance_m (>= 0)
+    fog_geometry: vec4<f32>,
+    // xyz: linear RGB base horizon fog inscattering radiance (pre-exposure), w: max_opacity (0..=1)
+    fog_inscatter_and_max_opacity: vec4<f32>,
+    // xyz: primary directional light linear RGB `color * intensity`, w: sun_inscatter_strength (>= 0)
+    fog_sun_color_and_strength: vec4<f32>,
+    // xyz: primary directional light unit direction `L_sun` in Y-up, w: sun_inscatter_power (>= 1)
+    fog_sun_dir_and_power: vec4<f32>,
+    // x: sky_horizon_power, y: sky_horizon_glow_strength, z: sun_disc_cos_inner, w: sun_disc_cos_outer
+    sky_curve_and_sun_disc: vec4<f32>,
+    // x: sun_disc_intensity, y: star_intensity_effective, z: cloud_cover, w: cloud_desaturation
+    sky_radiance_and_weather: vec4<f32>,
+    // x: clock_phase_radians, y: sky_horizon_fog_blend, z: effective_fog_density, w: reserved
+    sky_clock_and_fog_blend: vec4<f32>,
+    // x: fog_enabled (0/1), y: sky_enabled (0/1), z: has_primary_sun (0/1), w: reserved
+    flags: vec4<u32>,
+};
+
 // Exact 96-byte mirror of `engine_mesh::MaterialUniform3d`.
 struct MaterialUniform3d {
     base_color_linear: vec4<f32>,
@@ -103,6 +122,7 @@ struct MaterialUniform3d {
 @group(0) @binding(2) var shadow_atlas_tex: texture_depth_2d;
 @group(0) @binding(3) var shadow_comp_sampler: sampler_comparison;
 @group(0) @binding(4) var<uniform> shadows: Shadow3dUniform;
+@group(0) @binding(5) var<uniform> atmosphere: Atmosphere3dUniform;
 
 @group(1) @binding(0) var<uniform> material: MaterialUniform3d;
 @group(1) @binding(1) var base_color_tex: texture_2d<f32>;
@@ -449,6 +469,60 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, clamped <= vec3<f32>(0.0031308));
 }
 
+// Singularity-free `(1 - exp(-abs_u)) / abs_u` for `abs_u >= 0` (`ADR-0010` M6):
+// 4-term Horner Taylor `1 - u/2 + u^2/6 - u^3/24` for `abs_u <= 0.05` eliminates both `0 / 0` on
+// horizontal rays and `f32` `1 - exp(-u)` catastrophic cancellation (`< 1` `f32` ULP truncation).
+fn expm1_neg_abs_over_abs(abs_u: f32) -> f32 {
+    if (abs_u <= 0.05) {
+        return 1.0 - abs_u * (0.5 - abs_u * ((1.0 / 6.0) - abs_u * (1.0 / 24.0)));
+    }
+    return (1.0 - exp(-min(abs_u, 80.0))) / abs_u;
+}
+
+// Analytical closed-form 3D exponential height-fog factor `f_fog in [0, max_opacity]` along
+// `P(t) = cam_pos + t * D` over `t in [t_start, dist]` (`ADR-0010` M6, exact mirror of
+// `engine_mesh::evaluate_exponential_height_fog_cpu`).
+fn evaluate_height_fog_factor(cam_pos: vec3<f32>, frag_pos: vec3<f32>) -> f32 {
+    if (atmosphere.flags.x == 0u) {
+        return 0.0;
+    }
+    let sigma_0 = atmosphere.fog_geometry.x;
+    if (sigma_0 <= 0.0) {
+        return 0.0;
+    }
+    let delta = frag_pos - cam_pos;
+    let dist = length(delta);
+    let t_start = atmosphere.fog_geometry.w;
+    if (dist <= t_start) {
+        return 0.0;
+    }
+    let dt = dist - t_start;
+    let dir_y = delta.y / max(dist, 1e-6);
+    let y_base = atmosphere.fog_geometry.y;
+    let k_h = atmosphere.fog_geometry.z;
+    let y0 = cam_pos.y + t_start * dir_y;
+    let y1 = frag_pos.y;
+    let a0 = k_h * (y0 - y_base);
+    let a1 = k_h * (y1 - y_base);
+    let a_min = clamp(min(a0, a1), -40.0, 80.0);
+    let abs_u = abs(a1 - a0);
+    let tau = min(sigma_0 * dt * exp(-a_min) * expm1_neg_abs_over_abs(abs_u), 80.0);
+    let max_opacity = clamp(atmosphere.fog_inscatter_and_max_opacity.w, 0.0, 1.0);
+    return clamp(1.0 - exp(-tau), 0.0, max_opacity);
+}
+
+fn evaluate_fog_inscatter(view_ray_dir: vec3<f32>) -> vec3<f32> {
+    var col = atmosphere.fog_inscatter_and_max_opacity.xyz;
+    let sun_strength = atmosphere.fog_sun_color_and_strength.w;
+    if (atmosphere.flags.z != 0u && sun_strength > 0.0) {
+        let sun_dir = normalize(atmosphere.fog_sun_dir_and_power.xyz);
+        let sun_pow = max(atmosphere.fog_sun_dir_and_power.w, 1.0);
+        let align = max(dot(view_ray_dir, sun_dir), 0.0);
+        col = col + atmosphere.fog_sun_color_and_strength.xyz * (sun_strength * pow(align, sun_pow));
+    }
+    return max(col, vec3<f32>(0.0));
+}
+
 @fragment
 fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // 1. Sample all 5 material slots unconditionally in uniform control flow for WebGL2 safety.
@@ -475,9 +549,16 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     // so 3D lantern cores turn off at `g = 0` by day alongside 2D `SpriteEmissive` sprites.
     let lamp_scale = max(lights.ground_bounce_lamp_scale.w, 0.0);
     let emissive = emissive_sample.rgb * material.emissive_and_cutoff.xyz * lamp_scale;
+    let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
+    let f_fog = evaluate_height_fog_factor(frame.camera_pos_exposure.xyz, in.world_pos);
+    let from_cam = in.world_pos - frame.camera_pos_exposure.xyz;
+    let view_ray_dir = from_cam / max(length(from_cam), 1e-5);
 
     if (is_unlit) {
         var unlit_rgb = max(albedo + emissive, vec3<f32>(0.0));
+        if (f_fog > 0.0) {
+            unlit_rgb = mix(unlit_rgb, evaluate_fog_inscatter(view_ray_dir) * cam_exposure, f_fog);
+        }
         if (frame.flags.y != 0u) {
             unlit_rgb = linear_to_srgb(unlit_rgb);
         }
@@ -519,7 +600,6 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
     let dir_count = min(lights.counts.x, MAX_DIR_LIGHTS);
     let local_count = min(lights.counts.y, MAX_LOCAL_LIGHTS);
     let sky_irradiance = evaluate_sky_irradiance(n.y);
-    let cam_exposure = max(frame.camera_pos_exposure.w, 1e-4);
 
     let receive_shadows = in.receive_shadow > 0.5 && shadows.flags.x != 0u;
 
@@ -595,6 +675,9 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
         let max_gain = max(lights.stylized_ref_e_up.w, 1.0);
         let ratio = min((e_total / denom) * cam_exposure, vec3<f32>(max_gain));
         out_linear = albedo * ratio + emissive;
+        if (f_fog > 0.0) {
+            out_linear = mix(out_linear, evaluate_fog_inscatter(view_ray_dir) * cam_exposure, f_fog);
+        }
     } else {
         // --- `ShadingModel3d::Pbr` (Cook-Torrance GGX + Hemisphere SkyLight + `g * light_band` Local Lamps) ---
         let f0 = mix(vec3<f32>(0.04), albedo, metallic);
@@ -665,6 +748,9 @@ fn fs_main(in: MeshVaryings, @builtin(front_facing) front_facing: bool) -> @loca
         let ambient_spec = f_env * env_refl * (1.0 - 0.75 * roughness) * ao;
 
         out_linear = (direct_sum + ambient_diffuse + ambient_spec) * cam_exposure + emissive;
+        if (f_fog > 0.0) {
+            out_linear = mix(out_linear, evaluate_fog_inscatter(view_ray_dir) * cam_exposure, f_fog);
+        }
         if (frame.flags.x == 1u) {
             out_linear = tonemap_pbr_neutral(out_linear);
         } else if (frame.flags.x == 2u) {

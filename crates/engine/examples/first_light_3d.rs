@@ -19,18 +19,21 @@
 //! - `Tab`: Cycle surface shading mode (`Side-by-Side` -> `All PBR` -> `All StylizedBanded`).
 //! - `C`: Cycle directional shadow mode (`Two Cascades (3x3 PCF)` -> `One Cascade (3x3 PCF)` -> `Shadows Off`).
 //! - `L`: Cycle local lamps & `PostBloom` (`Local Lamps + Bloom On` -> `Local Lamps Only (Bloom Off)` -> `Local Lamps & Bloom Off`).
+//! - `F`: Cycle `Environment` weather height fog (`Clear (fog_density=0.00)` -> `Morning Mist (fog_density=0.35)` -> `Dense Valley Fog (fog_density=0.80)`).
 //! - `Arrow Keys` / `WASD` + `Q` / `E`: Orbit and dolly `OrbitFlyCameraController`.
 //!
 //! Runs natively (`cargo run -p engine --features mesh3d --example first_light_3d`) and in the
 //! browser on `wasm32-unknown-unknown` (WebGPU and WebGL2). Completely silent (no audio plugin).
 
+use engine::core::WeatherState;
 use engine::core::world_space::{self, PixelsPerMeter};
 use engine::glam::{Quat, UVec2, Vec2, Vec3};
 use engine::input::{InputPlugin, InputState, KeyCode};
 use engine::mesh::{
-    Camera3d, GlbMeshEntry, GlbNodeEntry, Mesh3d, OrbitFlyCameraController, Projection3d,
-    RenderResolution3d, ShadingModel3d, SkyMode3d, StandardMaterial3d, box_mesh, capsule, cylinder,
-    encode_multi_node_glb, icosphere, load_glb_from_bytes, plane, torus, uv_sphere,
+    Camera3d, GlbMeshEntry, GlbNodeEntry, HeightFogSettings3d, Mesh3d, OrbitFlyCameraController,
+    Projection3d, RenderResolution3d, ShadingModel3d, SkyDomeSettings3d, SkyMode3d,
+    StandardMaterial3d, box_mesh, capsule, cylinder, encode_multi_node_glb, icosphere,
+    load_glb_from_bytes, plane, torus, uv_sphere,
 };
 use engine::prelude::*;
 use engine::render::mesh3d::{
@@ -134,6 +137,47 @@ impl LampBloomShowcaseMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WeatherFogShowcaseMode {
+    Clear,
+    MorningMist,
+    DenseValleyFog,
+}
+
+impl WeatherFogShowcaseMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::MorningMist,
+            Self::MorningMist => Self::DenseValleyFog,
+            Self::DenseValleyFog => Self::Clear,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear (fog_density=0.00)",
+            Self::MorningMist => "Morning Mist (fog_density=0.35)",
+            Self::DenseValleyFog => "Dense Valley Fog (fog_density=0.80)",
+        }
+    }
+
+    fn to_weather(self) -> WeatherState {
+        let mut w = WeatherState::CLEAR;
+        match self {
+            Self::Clear => {}
+            Self::MorningMist => {
+                w.fog_density = 0.35;
+                w.cloud_cover = 0.15;
+            }
+            Self::DenseValleyFog => {
+                w.fog_density = 0.80;
+                w.cloud_cover = 0.38;
+            }
+        }
+        w
+    }
+}
+
 fn look_settings_for(mode: LampBloomShowcaseMode) -> LookSettings {
     let (lamp_scale, bloom_enabled) = mode.params();
     LookSettings {
@@ -165,6 +209,7 @@ struct ShowcaseState {
     mode: ShadingShowcaseMode,
     shadow_mode: ShadowShowcaseMode,
     lamp_bloom_mode: LampBloomShowcaseMode,
+    fog_mode: WeatherFogShowcaseMode,
     left_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
     right_materials: Vec<(Handle<StandardMaterial3d>, ShadingModel3d)>,
 }
@@ -535,7 +580,19 @@ fn setup(world: &mut World, res: &mut Resources) {
         ));
     }
 
-    // M5 dark basalt rear beacon shrine + glowing HDR emissive lantern cores (`cast_shadows = false`):
+    // M5 dark basalt rear beacon shrine + M6 distant valley monoliths + glowing HDR emissive lantern cores:
+    let distant_monolith_mesh = assets.insert(box_mesh(Vec3::new(1.35, 3.40, 0.90)));
+    let distant_monolith_mat = assets.insert(StandardMaterial3d::pbr(
+        Color::from_rgba8(28, 32, 44, 255),
+        0.88,
+    ));
+    for mx in [-4.6f32, 4.6f32] {
+        let mut mono_m3d =
+            Mesh3d::single(distant_monolith_mesh.clone(), distant_monolith_mat.clone());
+        mono_m3d.cast_shadows = false;
+        world.spawn((Transform::from_xyz(mx, 0.65, -13.5), mono_m3d));
+    }
+
     let mut shrine_m3d = Mesh3d::single(shrine_mesh, shrine_mat);
     shrine_m3d.cast_shadows = false;
     world.spawn((Transform::from_xyz(0.0, 2.25, -1.72), shrine_m3d));
@@ -665,8 +722,20 @@ fn setup(world: &mut World, res: &mut Resources) {
     };
 
     let initial_lamp_mode = LampBloomShowcaseMode::BothOn;
+    let initial_fog_mode = WeatherFogShowcaseMode::Clear;
+    if let Some(env) = res.get_mut::<Environment>() {
+        env.set_weather(initial_fog_mode.to_weather());
+    }
     res.insert(initial_rig.sky);
     res.insert(DirectionalShadowSettings3d::default());
+    res.insert(SkyDomeSettings3d::default());
+    res.insert(
+        HeightFogSettings3d::default()
+            .with_max_extinction(0.095)
+            .with_base_height_m(0.8)
+            .with_height_falloff_per_m(0.16)
+            .with_start_distance_m(3.8),
+    );
     res.insert(look_settings_for(initial_lamp_mode));
     res.insert(ShowcaseState {
         sun_entity,
@@ -680,6 +749,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         mode: ShadingShowcaseMode::SideBySide,
         shadow_mode: ShadowShowcaseMode::TwoCascadesPcf,
         lamp_bloom_mode: initial_lamp_mode,
+        fog_mode: initial_fog_mode,
         left_materials,
         right_materials,
     });
@@ -741,38 +811,40 @@ fn fixed_step_astrolabe(world: &mut World, res: &mut Resources) {
 fn update_showcase(world: &mut World, res: &mut Resources) {
     let dt = res.get::<Time>().map_or(1.0 / 60.0, Time::delta_secs);
 
-    let (
+    let [
         scrub_back,
         scrub_fwd,
         toggle_pause,
         toggle_mode,
         toggle_shadows,
         toggle_lamps_bloom,
+        toggle_fog,
         orbit_left,
         orbit_right,
         orbit_up,
         orbit_down,
         dolly_in,
         dolly_out,
-    ) = res
+    ] = res
         .get::<InputState>()
         .map(|i| {
-            (
+            [
                 i.key_pressed(KeyCode::BracketLeft),
                 i.key_pressed(KeyCode::BracketRight),
                 i.key_just_pressed(KeyCode::Space),
                 i.key_just_pressed(KeyCode::Tab),
                 i.key_just_pressed(KeyCode::KeyC),
                 i.key_just_pressed(KeyCode::KeyL),
+                i.key_just_pressed(KeyCode::KeyF),
                 i.key_pressed(KeyCode::ArrowLeft) || i.key_pressed(KeyCode::KeyA),
                 i.key_pressed(KeyCode::ArrowRight) || i.key_pressed(KeyCode::KeyD),
                 i.key_pressed(KeyCode::ArrowUp) || i.key_pressed(KeyCode::KeyW),
                 i.key_pressed(KeyCode::ArrowDown) || i.key_pressed(KeyCode::KeyS),
                 i.key_pressed(KeyCode::KeyE),
                 i.key_pressed(KeyCode::KeyQ),
-            )
+            ]
         })
-        .unwrap_or_default();
+        .unwrap_or([false; 13]);
 
     let Some(mut state) = res.remove::<ShowcaseState>() else {
         return;
@@ -849,6 +921,13 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
     if toggle_lamps_bloom {
         state.lamp_bloom_mode = state.lamp_bloom_mode.next();
         res.insert(look_settings_for(state.lamp_bloom_mode));
+    }
+
+    if toggle_fog {
+        state.fog_mode = state.fog_mode.next();
+        if let Some(env) = res.get_mut::<Environment>() {
+            env.set_weather(state.fog_mode.to_weather());
+        }
     }
 
     let yaw_delta = (f32::from(u8::from(orbit_right)) - f32::from(u8::from(orbit_left))) * 1.4 * dt;
@@ -1099,7 +1178,7 @@ fn main() {
     let capture_path = parse_capture_path();
 
     let mut app = App::new(AppConfig {
-        title: "Patina Phase 2 3D M5 — First Light (Route A2)".to_owned(),
+        title: "Patina Phase 2 3D M6 — First Light (Route A2)".to_owned(),
         viewport: ViewportConfig {
             internal_size: INTERNAL_3D,
             scaling_mode: ScalingMode::Letterbox,
@@ -1126,6 +1205,8 @@ fn main() {
     let mut last_logged_shadow_key: Option<(bool, usize)> = Some((true, 2));
     let mut last_logged_lamp_mode: Option<LampBloomShowcaseMode> =
         Some(LampBloomShowcaseMode::BothOn);
+    let mut last_logged_fog_mode: Option<WeatherFogShowcaseMode> =
+        Some(WeatherFogShowcaseMode::Clear);
     app.add_render_system(move |_render_world, res, render_res| {
         let Some(stats) = render_res.get::<RenderFrameStats>() else {
             return;
@@ -1186,9 +1267,22 @@ fn main() {
             );
         }
 
+        if let Some(cur_fog_mode) = res.get::<ShowcaseState>().map(|s| s.fog_mode)
+            && last_logged_fog_mode != Some(cur_fog_mode)
+        {
+            last_logged_fog_mode = Some(cur_fog_mode);
+            log::info!(
+                "[first_light_3d] fog_mode={} fog_density={:.2} sky_drawn={} post_fog_active={}",
+                cur_fog_mode.label(),
+                s3d.active_fog_density,
+                s3d.sky_drawn,
+                look_stats.active.fog,
+            );
+        }
+
         if rendered_frames == 3 || rendered_frames.is_multiple_of(120) {
             log::info!(
-                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} local_lights={} shadow_passes={} shadow_draws={} atlas_bytes={} bloom_levels={} total_draws={}",
+                "[first_light_3d_ready] frame={} backend={:?} scene={}x{}x{} submeshes={} draws_3d={} local_lights={} shadow_passes={} shadow_draws={} atlas_bytes={} bloom_levels={} sky_drawn={} fog_density={:.2} total_draws={}",
                 rendered_frames,
                 stats.backend,
                 stats.logical_size.x,
@@ -1201,6 +1295,8 @@ fn main() {
                 s3d.shadow_caster_draws,
                 s3d.shadow_atlas_bytes,
                 look_stats.bloom_levels,
+                s3d.sky_drawn,
+                s3d.active_fog_density,
                 stats.draw_calls,
             );
         }

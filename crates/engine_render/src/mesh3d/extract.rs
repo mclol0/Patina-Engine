@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_assets::Handle;
 use engine_core::{
-    Entity, GlobalTransform, InheritedVisibility, PreviousTransform, Resources, Time, Transform,
-    Visibility, World, world_space,
+    Entity, Environment, GlobalTransform, InheritedVisibility, PreviousTransform, Resources, Time,
+    Transform, Visibility, World, WorldClock, world_space,
 };
 use engine_ecs::{Children, Name, Parent};
 use engine_mesh::{
-    Camera3d, DirectionalShadowConfig3d, GltfSceneAsset, MAX_GLTF_HIERARCHY_DEPTH, Mesh3d,
-    MeshAsset, MeshInstanceGpu, RenderResolution3d, ShadowCascadeCount3d, SkyMode3d,
-    StandardMaterial3d, is_mirrored_winding,
+    Camera3d, DirectionalShadowConfig3d, GltfSceneAsset, HeightFogSettings3d,
+    MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu, RenderResolution3d,
+    ShadowCascadeCount3d, SkyDomeSettings3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
 };
 use glam::{Mat4, Vec2, Vec3};
 
@@ -345,6 +345,22 @@ pub struct ExtractedMeshItem3d {
     pub blend_shadow_opted_in: bool,
 }
 
+/// Extracted Milestone `M6` procedural sky-dome, 3D height-fog, and `Environment` snapshot
+/// (`WorldClock` phase + `WeatherState::{fog_density, cloud_cover}`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ExtractedAtmosphere3d {
+    /// Opt-in procedural sky-dome resource (`None` when absent from `Resources`).
+    pub sky_dome: Option<SkyDomeSettings3d>,
+    /// Opt-in analytical 3D exponential height-fog resource (`None` when absent from `Resources`).
+    pub height_fog: Option<HeightFogSettings3d>,
+    /// `Environment::weather().fog_density` (`None` when `Environment` is absent).
+    pub env_fog_density: Option<f32>,
+    /// `Environment::weather().cloud_cover` (`None` when `Environment` is absent).
+    pub env_cloud_cover: Option<f32>,
+    /// Diurnal `[0, 2π)` phase derived from `Environment::clock().day_fraction` (or `WorldClock`).
+    pub clock_phase_radians: f32,
+}
+
 /// Render-world 3D frame payload written by [`extract_mesh3d`].
 ///
 /// Absent (`None` in `RenderWorld`) whenever no active visible [`Camera3d`] exists, guaranteeing
@@ -357,6 +373,8 @@ pub struct ExtractedScene3d {
     pub lights: ExtractedLightRig3d,
     /// Optional stabilized directional shadow configuration extracted from `Resources`.
     pub shadow_settings: Option<DirectionalShadowSettings3d>,
+    /// Optional Milestone `M6` procedural sky-dome & analytical 3D height-fog snapshot.
+    pub atmosphere: ExtractedAtmosphere3d,
     /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
     pub meshes: Vec<ExtractedMeshItem3d>,
     /// Per-frame memoization table `(world_matrix, root_depth)` reused across frames to avoid
@@ -733,6 +751,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             },
             lights: ExtractedLightRig3d::default(),
             shadow_settings: None,
+            atmosphere: ExtractedAtmosphere3d::default(),
             meshes: Vec::new(),
             interp_cache: HashMap::new(),
             scratch_chain: Vec::with_capacity(16),
@@ -756,6 +775,23 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     scene.lights.directionals.clear();
     scene.lights.locals.clear();
     scene.shadow_settings = res.get::<DirectionalShadowSettings3d>().copied();
+    let env_res = res.get::<Environment>();
+    let raw_day_frac = env_res
+        .map(|e| e.clock().day_fraction)
+        .or_else(|| res.get::<WorldClock>().map(|c| c.snapshot().day_fraction))
+        .unwrap_or(0.0);
+    let clock_phase_radians = if raw_day_frac.is_finite() {
+        (raw_day_frac.rem_euclid(1.0) * std::f64::consts::TAU) as f32
+    } else {
+        0.0
+    };
+    scene.atmosphere = ExtractedAtmosphere3d {
+        sky_dome: res.get::<SkyDomeSettings3d>().copied(),
+        height_fog: res.get::<HeightFogSettings3d>().copied(),
+        env_fog_density: env_res.map(|e| e.weather().fog_density),
+        env_cloud_cover: env_res.map(|e| e.weather().cloud_cover),
+        clock_phase_radians,
+    };
     scene.meshes.clear();
 
     // Extract 3D light rig independently of 2D `LookSettings::lighting.enabled` (`ADR-0010` §5.1).
@@ -945,9 +981,34 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     } else {
         0.0
     };
-    scene.lights.sky = res.get::<SkyLight>().copied().unwrap_or_default();
-    scene.lights.max_gain = lighting_settings.max_gain.max(1.0);
-    scene.lights.ref_wrap = lighting_settings.wrap.clamp(0.0, 1.0);
+    let raw_sky = res.get::<SkyLight>().copied().unwrap_or_default();
+    scene.lights.sky = SkyLight {
+        sky: if raw_sky.sky.is_finite() {
+            raw_sky.sky.max(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        },
+        ground_bounce: if raw_sky.ground_bounce.is_finite() {
+            raw_sky.ground_bounce.max(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        },
+        intensity: if raw_sky.intensity.is_finite() && raw_sky.intensity > 0.0 {
+            raw_sky.intensity
+        } else {
+            0.0
+        },
+    };
+    scene.lights.max_gain = if lighting_settings.max_gain.is_finite() {
+        lighting_settings.max_gain.max(1.0)
+    } else {
+        4.0
+    };
+    scene.lights.ref_wrap = if lighting_settings.wrap.is_finite() {
+        lighting_settings.wrap.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     scene.lights.ref_sun_bands = lighting_settings.sun_bands.max(1);
 
     if let Some(reference) = res.get::<LightReference>().copied() {

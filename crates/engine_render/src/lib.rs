@@ -235,3 +235,9 @@ impl Plugin for RenderPlugin {
         app.add_render_system(render_system);
     }
 }
+
+#[cfg(feature = "mesh3d")]
+pub use mesh3d::{
+    HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d, SKY3D_WGSL, SkyDomeSettings3d,
+    evaluate_exponential_height_fog_cpu,
+};

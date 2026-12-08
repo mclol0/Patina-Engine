@@ -8,10 +8,11 @@ use bytemuck::{Pod, Zeroable};
 use engine_assets::AssetServer;
 use engine_core::{Color, Resources};
 use engine_mesh::{
-    AlphaMode3d, BoundingSphere3d, Camera3d, Frustum3d, MAX_DIRECTIONAL_SHADOW_CASCADES,
-    MeshInstanceGpu, Vertex3d, compute_stabilized_directional_cascades_with_limit,
+    AlphaMode3d, BoundingSphere3d, Camera3d, Frustum3d, HeightFogSettings3d,
+    MAX_DIRECTIONAL_SHADOW_CASCADES, MeshInstanceGpu, SkyDomeSettings3d, SkyMode3d, Vertex3d,
+    compute_base_fog_inscatter_linear, compute_stabilized_directional_cascades_with_limit,
 };
-use glam::{Mat4, UVec2};
+use glam::{Mat4, UVec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use super::extract::{
@@ -21,11 +22,14 @@ use super::gpu_cache::Mesh3dGpuCache;
 use crate::gpu::GpuContext;
 use crate::scene_target::SceneTarget;
 
-/// WGSL source of the 3D surface & stabilized `3×3` PCF shadow-receiver shader (`mesh3d.wgsl`).
+/// WGSL source of the 3D surface, stabilized `3×3` PCF shadow-receiver, & analytical height-fog shader (`mesh3d.wgsl`).
 pub const MESH3D_WGSL: &str = include_str!("../shaders/mesh3d.wgsl");
 
 /// WGSL source of the Milestone `M4` directional shadow depth-prepass shader (`shadow3d.wgsl`).
 pub const SHADOW3D_WGSL: &str = include_str!("shadow3d.wgsl");
+
+/// WGSL source of the Milestone `M6` procedural Rayleigh/Mie sky-dome & starfield shader (`sky3d.wgsl`).
+pub const SKY3D_WGSL: &str = include_str!("sky3d.wgsl");
 
 /// Tone-mapping operator applied to `ShadingModel3d::Pbr` linear radiance before `sRGB` encode.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +44,7 @@ pub enum Tonemap3d {
 }
 
 /// Per-frame 3D counters stored in `RenderResources` when `mesh3d` is enabled.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Mesh3dFrameStats {
     /// Whether `Route A2` (`Opaque3d` into `SceneTarget`) executed this frame.
     pub active: bool,
@@ -79,6 +83,18 @@ pub struct Mesh3dFrameStats {
     /// Shadow uniform buffer `queue.write_buffer` calls executed this frame (`0` on steady-state
     /// disabled/absent frames, `1` on an enabled -> disabled transition, `1 + shadow_passes` when active).
     pub shadow_ubo_writes: u32,
+    /// Whether the procedural Rayleigh/Mie sky-dome fullscreen triangle (`sky3d.wgsl`) drew this frame (`M6`).
+    pub sky_drawn: bool,
+    /// Whether `sky3d.wgsl` and its render pipeline have been lazily compiled (`false` until a frame
+    /// actually enables [`SkyDomeSettings3d`], `M6`).
+    pub sky_pipeline_compiled: bool,
+    /// Resolved finite normalized `[0.0..=1.0]` 3D height-fog density active this frame (`0.0` when
+    /// [`HeightFogSettings3d`] is absent, disabled, or `WeatherState::CLEAR`, `M6`).
+    pub active_fog_density: f32,
+    /// Atmosphere (`SkyDomeSettings3d` + `HeightFogSettings3d`) uniform buffer `queue.write_buffer`
+    /// calls executed this frame (`0` on steady-state disabled/absent frames, `1` on an enabled ->
+    /// disabled zeroing transition, `1` when sky or height fog is active, `M6`).
+    pub atmosphere_ubo_writes: u32,
 }
 
 /// Alias exposing 3D frame & directional shadow statistics (`ADR-0010` Milestone `M4`).
@@ -133,6 +149,148 @@ struct Shadow3dUniform {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ShadowCascadeUniform {
     view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Atmosphere3dUniform {
+    fog_geometry: [f32; 4],
+    fog_inscatter_and_max_opacity: [f32; 4],
+    fog_sun_color_and_strength: [f32; 4],
+    fog_sun_dir_and_power: [f32; 4],
+    sky_curve_and_sun_disc: [f32; 4],
+    sky_radiance_and_weather: [f32; 4],
+    sky_clock_and_fog_blend: [f32; 4],
+    flags: [u32; 4],
+}
+
+struct CompiledSkyPipeline3d {
+    _layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl CompiledSkyPipeline3d {
+    fn new(
+        device: &wgpu::Device,
+        frame_buffer: &wgpu::Buffer,
+        lights_buffer: &wgpu::Buffer,
+        atmosphere_buffer: &wgpu::Buffer,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh3d_sky_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            Frame3dUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            LightRig3dUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            Atmosphere3dUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh3d_sky_bg"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: atmosphere_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sky3d.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SKY3D_WGSL.into()),
+        });
+        let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh3d_sky_pipeline_layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh3d_sky_dome_pipeline"),
+            layout: Some(&pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SceneTarget::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SceneTarget::COLOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            _layout: layout,
+            bind_group,
+            pipeline,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -235,6 +393,7 @@ mod shadow_binding {
     }
 
     impl FrameShadowBinding3d {
+        #[allow(clippy::too_many_arguments)]
         pub(super) fn new_fallback(
             device: &wgpu::Device,
             layout: &wgpu::BindGroupLayout,
@@ -243,6 +402,7 @@ mod shadow_binding {
             fallback_view: &wgpu::TextureView,
             shadow_comp_sampler: &wgpu::Sampler,
             shadow_buffer: &wgpu::Buffer,
+            atmosphere_buffer: &wgpu::Buffer,
         ) -> Self {
             Self {
                 shadow_atlas: None,
@@ -254,6 +414,7 @@ mod shadow_binding {
                     fallback_view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    atmosphere_buffer,
                     None,
                 ),
                 bound_shadow_atlas_size: None,
@@ -270,6 +431,7 @@ mod shadow_binding {
             lights_buffer: &wgpu::Buffer,
             shadow_comp_sampler: &wgpu::Sampler,
             shadow_buffer: &wgpu::Buffer,
+            atmosphere_buffer: &wgpu::Buffer,
             desired_size: UVec2,
         ) {
             let needs_atlas = self
@@ -300,6 +462,7 @@ mod shadow_binding {
                     &atlas.view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    atmosphere_buffer,
                     Some(&mut self.rebind_generation),
                 );
                 self.bound_shadow_atlas_size = Some(desired_size);
@@ -316,6 +479,7 @@ mod shadow_binding {
             fallback_view: &wgpu::TextureView,
             shadow_comp_sampler: &wgpu::Sampler,
             shadow_buffer: &wgpu::Buffer,
+            atmosphere_buffer: &wgpu::Buffer,
         ) {
             if self.shadow_atlas.is_some() || self.bound_shadow_atlas_size.is_some() {
                 self.shadow_atlas = None;
@@ -327,6 +491,7 @@ mod shadow_binding {
                     fallback_view,
                     shadow_comp_sampler,
                     shadow_buffer,
+                    atmosphere_buffer,
                     Some(&mut self.rebind_generation),
                 );
                 self.bound_shadow_atlas_size = None;
@@ -505,12 +670,17 @@ pub struct Mesh3dState {
     lights_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
     shadow_ubo_is_disabled: bool,
+    atmosphere_buffer: wgpu::Buffer,
+    atmosphere_ubo_is_disabled: bool,
     shadow_comp_sampler: wgpu::Sampler,
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
     shadow_binding: shadow_binding::FrameShadowBinding3d,
     pipelines: [wgpu::RenderPipeline; 8],
     shadow_pipelines: Option<CompiledShadowPipelines3d>,
+    sky_pipeline: Option<CompiledSkyPipeline3d>,
+    sky_active: bool,
+    opaque_batch_count: usize,
     warned_unplannable_shadows: bool,
     unplannable_shadow_warnings: u32,
     active_shadow_cascades: usize,
@@ -682,6 +852,20 @@ impl Mesh3dState {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                Atmosphere3dUniform,
+                            >(
+                            )
+                                as u64),
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -702,6 +886,13 @@ impl Mesh3dState {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("mesh3d_shadow_ubo"),
                 contents: bytemuck::bytes_of(&Shadow3dUniform::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let atmosphere_buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh3d_atmosphere_ubo"),
+                contents: bytemuck::bytes_of(&Atmosphere3dUniform::zeroed()),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
@@ -754,6 +945,7 @@ impl Mesh3dState {
             &fallback_shadow_view,
             &shadow_comp_sampler,
             &shadow_buffer,
+            &atmosphere_buffer,
         );
 
         let shader = gpu
@@ -785,12 +977,17 @@ impl Mesh3dState {
             lights_buffer,
             shadow_buffer,
             shadow_ubo_is_disabled: true,
+            atmosphere_buffer,
+            atmosphere_ubo_is_disabled: true,
             shadow_comp_sampler,
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
             shadow_binding,
             pipelines,
             shadow_pipelines: None,
+            sky_pipeline: None,
+            sky_active: false,
+            opaque_batch_count: 0,
             warned_unplannable_shadows: false,
             unplannable_shadow_warnings: 0,
             active_shadow_cascades: 0,
@@ -829,6 +1026,8 @@ impl Mesh3dState {
     /// (rebinding the `1×1` fallback depth view) when a frame renders pure 2D after an earlier 3D frame.
     pub fn reset_inactive_frame(&mut self, device: &wgpu::Device) {
         self.active_shadow_cascades = 0;
+        self.sky_active = false;
+        self.opaque_batch_count = 0;
         self.warned_unplannable_shadows = false;
         self.shadow_binding.rebind_fallback(
             device,
@@ -838,6 +1037,7 @@ impl Mesh3dState {
             &self.fallback_shadow_view,
             &self.shadow_comp_sampler,
             &self.shadow_buffer,
+            &self.atmosphere_buffer,
         );
         self.stats = Mesh3dFrameStats::default();
     }
@@ -881,6 +1081,8 @@ impl Mesh3dState {
             sb.clear();
         }
         self.active_shadow_cascades = 0;
+        self.sky_active = false;
+        self.opaque_batch_count = 0;
         self.clear_color = extracted.resolve_clear_color(viewport_clear);
 
         let inner = scene_target.logical_size().max(UVec2::ONE);
@@ -1194,6 +1396,149 @@ impl Mesh3dState {
                 });
             }
         }
+        self.opaque_batch_count = self
+            .batches
+            .partition_point(|batch| !batch.pipeline.alpha_blend);
+
+        // Milestone M6 opt-in procedural sky dome (`SkyDomeSettings3d`) & analytical 3D exponential
+        // height fog (`HeightFogSettings3d` coupled to `Environment::weather().fog_density`):
+        let sky_cfg_opt = extracted
+            .atmosphere
+            .sky_dome
+            .map(SkyDomeSettings3d::sanitized);
+        let sky_enabled = sky_cfg_opt.is_some_and(|s| s.enabled)
+            && !matches!(cam.sky_mode, SkyMode3d::Transparent);
+        if sky_enabled && self.sky_pipeline.is_none() {
+            self.sky_pipeline = Some(CompiledSkyPipeline3d::new(
+                &gpu.device,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.atmosphere_buffer,
+            ));
+        }
+        self.sky_active = sky_enabled;
+
+        let fog_cfg_opt = extracted
+            .atmosphere
+            .height_fog
+            .map(HeightFogSettings3d::sanitized);
+        let active_fog_density = fog_cfg_opt.map_or(0.0, |f| {
+            f.resolve_effective_fog_density(extracted.atmosphere.env_fog_density)
+        });
+        let fog_enabled = fog_cfg_opt.is_some_and(|f| f.enabled && f.max_extinction > 0.0)
+            && active_fog_density > 0.0;
+        let mut atmosphere_ubo_writes = 0u32;
+
+        if sky_enabled || fog_enabled {
+            let sky_cfg = sky_cfg_opt.unwrap_or_else(SkyDomeSettings3d::disabled);
+            let fog_cfg = fog_cfg_opt.unwrap_or_else(HeightFogSettings3d::disabled);
+            let cloud_cover = sky_cfg.resolve_cloud_cover(extracted.atmosphere.env_cloud_cover);
+            let sigma_0 = if fog_enabled {
+                active_fog_density * fog_cfg.max_extinction
+            } else {
+                0.0
+            };
+            let base_inscatter = compute_base_fog_inscatter_linear(
+                &fog_cfg,
+                rig.sky.sky,
+                rig.sky.ground_bounce,
+                rig.sky.intensity,
+            );
+            // Select highest-intensity directional light (`directionals` is sorted by `stable_id`)
+            // as primary sun/moon for Mie forward fog inscattering & diurnal starfield glare:
+            let primary_dir = rig.directionals.iter().max_by(|a, b| {
+                a.intensity
+                    .total_cmp(&b.intensity)
+                    .then_with(|| b.stable_id.cmp(&a.stable_id))
+            });
+            let (has_primary_sun, sun_dir_yup, sun_col_lin) = match primary_dir {
+                Some(d) => (1u32, d.direction_yup, d.color_times_intensity),
+                None => (0u32, Vec3::Y, Vec3::ZERO),
+            };
+            // Physical sky/solar glare attenuates night stars automatically:
+            // bright Rayleigh daylight sky (`luma >= 0.10`) or an above-horizon sun (`dir.y > 0.02`,
+            // `luma >= 0.45`) reduces star visibility to exact `0.0` at Noon while preserving
+            // full stars on moonless or moonlit (`moon_luma < 0.35`, `sky_luma < 0.08`) nights.
+            let sky_zenith_lin = rig.sky.sky * rig.sky.intensity.max(0.0);
+            let sky_luma = sky_zenith_lin.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+            let mut max_above_horizon_luma = 0.0f32;
+            for d in &rig.directionals {
+                if d.direction_yup.y > 0.02 {
+                    let dl = d
+                        .color_times_intensity
+                        .dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    let elev_w = (d.direction_yup.y * 4.0).clamp(0.0, 1.0);
+                    max_above_horizon_luma = max_above_horizon_luma.max(dl * elev_w);
+                }
+            }
+            let daylight_glare = (sky_luma / 0.10).max(max_above_horizon_luma / 0.45);
+            let night_star_vis = (1.0 - daylight_glare).clamp(0.0, 1.0);
+            let star_intensity_eff = sky_cfg.star_intensity * night_star_vis;
+
+            let atmo_u = Atmosphere3dUniform {
+                fog_geometry: [
+                    sigma_0,
+                    fog_cfg.base_height_m,
+                    fog_cfg.height_falloff_per_m,
+                    fog_cfg.start_distance_m,
+                ],
+                fog_inscatter_and_max_opacity: [
+                    base_inscatter.x,
+                    base_inscatter.y,
+                    base_inscatter.z,
+                    fog_cfg.max_opacity,
+                ],
+                fog_sun_color_and_strength: [
+                    sun_col_lin.x,
+                    sun_col_lin.y,
+                    sun_col_lin.z,
+                    fog_cfg.inscatter_sun_strength,
+                ],
+                fog_sun_dir_and_power: [
+                    sun_dir_yup.x,
+                    sun_dir_yup.y,
+                    sun_dir_yup.z,
+                    fog_cfg.inscatter_sun_power,
+                ],
+                sky_curve_and_sun_disc: [
+                    sky_cfg.horizon_blend_power,
+                    sky_cfg.horizon_glow_strength,
+                    sky_cfg.sun_disc_cos_inner,
+                    sky_cfg.sun_disc_cos_outer,
+                ],
+                sky_radiance_and_weather: [
+                    sky_cfg.sun_disc_intensity,
+                    star_intensity_eff,
+                    cloud_cover,
+                    sky_cfg.cloud_desaturation,
+                ],
+                sky_clock_and_fog_blend: [
+                    extracted.atmosphere.clock_phase_radians,
+                    sky_cfg.horizon_fog_blend,
+                    active_fog_density,
+                    0.0,
+                ],
+                flags: [
+                    u32::from(fog_enabled),
+                    u32::from(sky_enabled),
+                    has_primary_sun,
+                    0,
+                ],
+            };
+            gpu.queue
+                .write_buffer(&self.atmosphere_buffer, 0, bytemuck::bytes_of(&atmo_u));
+            self.atmosphere_ubo_is_disabled = false;
+            atmosphere_ubo_writes += 1;
+        } else if !self.atmosphere_ubo_is_disabled {
+            let disabled_atmo = Atmosphere3dUniform::zeroed();
+            gpu.queue.write_buffer(
+                &self.atmosphere_buffer,
+                0,
+                bytemuck::bytes_of(&disabled_atmo),
+            );
+            self.atmosphere_ubo_is_disabled = true;
+            atmosphere_ubo_writes += 1;
+        }
 
         let drawn_main_submeshes = self.instances.len() as u32;
         let mut shadow_passes = 0u32;
@@ -1210,6 +1555,7 @@ impl Mesh3dState {
                 &self.lights_buffer,
                 &self.shadow_comp_sampler,
                 &self.shadow_buffer,
+                &self.atmosphere_buffer,
                 plan.atlas_size,
             );
 
@@ -1398,6 +1744,7 @@ impl Mesh3dState {
                 &self.fallback_shadow_view,
                 &self.shadow_comp_sampler,
                 &self.shadow_buffer,
+                &self.atmosphere_buffer,
             );
             if !self.shadow_ubo_is_disabled {
                 let disabled_u = Shadow3dUniform::zeroed();
@@ -1422,11 +1769,13 @@ impl Mesh3dState {
 
         let shadow_atlas_bytes = self.shadow_binding.resident_atlas_bytes();
 
+        let sky_drawn = self.sky_active && self.sky_pipeline.is_some();
+
         self.stats = Mesh3dFrameStats {
             active: true,
             drawn_submeshes: drawn_main_submeshes,
             culled_submeshes,
-            draw_calls: self.batches.len() as u32,
+            draw_calls: self.batches.len() as u32 + u32::from(sky_drawn),
             directional_lights: dir_count as u32,
             local_lights: local_count as u32,
             culled_local_lights,
@@ -1440,6 +1789,10 @@ impl Mesh3dState {
                 .map_or(0, CompiledShadowPipelines3d::compiled_variant_count),
             shadow_atlas_bytes,
             shadow_ubo_writes,
+            sky_drawn,
+            sky_pipeline_compiled: self.sky_pipeline.is_some(),
+            active_fog_density,
+            atmosphere_ubo_writes,
         };
         self.stats
     }
@@ -1565,7 +1918,57 @@ impl Mesh3dState {
         let mut bound_material: Option<Option<u64>> = None;
         let mut bound_mesh: Option<u64> = None;
 
-        for batch in &self.batches {
+        let split = self.opaque_batch_count.min(self.batches.len());
+
+        // 1) Draw all `Opaque` and `AlphaMode3d::Mask` 3D batches first (`depth_write_enabled: true`),
+        //    populating `SceneTarget` depth (`< 1.0`) for early-Z occlusion against the sky dome.
+        for batch in &self.batches[..split] {
+            let Some(gpu_mesh) = self.cache.get_mesh(batch.mesh_id) else {
+                continue;
+            };
+            if bound_pipeline != Some(batch.pipeline) {
+                pass.set_pipeline(&self.pipelines[batch.pipeline.index()]);
+                pass.set_bind_group(0, self.shadow_binding.frame_bind_group(), &[]);
+                bound_pipeline = Some(batch.pipeline);
+            }
+            if bound_material != Some(batch.material_id) {
+                let gpu_mat = self.cache.get_material(batch.material_id);
+                pass.set_bind_group(1, &gpu_mat.bind_group, &[]);
+                bound_material = Some(batch.material_id);
+            }
+            if bound_mesh != Some(batch.mesh_id) {
+                pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(gpu_mesh.index_buffer.slice(..), gpu_mesh.index_format);
+                bound_mesh = Some(batch.mesh_id);
+            }
+            let inst_start = u64::from(batch.instances.start) * stride;
+            let inst_end = u64::from(batch.instances.end) * stride;
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(inst_start..inst_end));
+            pass.draw_indexed(
+                batch.first_index..(batch.first_index + batch.index_count),
+                0,
+                0..(batch.instances.end - batch.instances.start),
+            );
+            total_draws += 1;
+        }
+
+        // 2) Draw procedural sky dome (`sky3d.wgsl`, `z_ndc = 1.0`, `LessEqual`, `depth_write = false`)
+        //    AFTER `Opaque`/`Mask` (early-Z skips covered pixels) and BEFORE `AlphaMode3d::Blend`
+        //    (so transparent 3D glass alpha-composites over the procedural sky dome!).
+        if self.sky_active
+            && let Some(ref sky_pipe) = self.sky_pipeline
+        {
+            pass.set_pipeline(&sky_pipe.pipeline);
+            pass.set_bind_group(0, &sky_pipe.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            total_draws += 1;
+            bound_pipeline = None;
+            bound_material = None;
+            bound_mesh = None;
+        }
+
+        // 3) Draw back-to-front `AlphaMode3d::Blend` batches over both opaque geometry and sky dome.
+        for batch in &self.batches[split..] {
             let Some(gpu_mesh) = self.cache.get_mesh(batch.mesh_id) else {
                 continue;
             };
@@ -1633,6 +2036,7 @@ fn create_frame_bind_group(
     shadow_view: &wgpu::TextureView,
     shadow_comp_sampler: &wgpu::Sampler,
     shadow_buffer: &wgpu::Buffer,
+    atmosphere_buffer: &wgpu::Buffer,
     rebind_generation: Option<&mut u64>,
 ) -> wgpu::BindGroup {
     if let Some(gen_counter) = rebind_generation {
@@ -1661,6 +2065,10 @@ fn create_frame_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: shadow_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: atmosphere_buffer.as_entire_binding(),
             },
         ],
     })
@@ -1853,6 +2261,11 @@ mod tests {
             std::mem::size_of::<ShadowCascadeUniform>() % std::mem::size_of::<Vec4>(),
             0
         );
+        assert_eq!(std::mem::size_of::<Atmosphere3dUniform>(), 128);
+        assert_eq!(
+            std::mem::size_of::<Atmosphere3dUniform>() % std::mem::size_of::<Vec4>(),
+            0
+        );
         assert_eq!(VERTEX3D_ATTRIBUTES.len() + INSTANCE3D_ATTRIBUTES.len(), 13);
         let code_only: String = MESH3D_WGSL
             .lines()
@@ -1894,6 +2307,14 @@ mod tests {
                     (naga::ShaderStage::Fragment, "fs_shadow_mask"),
                 ][..],
             ),
+            (
+                "SKY3D_WGSL",
+                SKY3D_WGSL,
+                &[
+                    (naga::ShaderStage::Vertex, "vs_sky"),
+                    (naga::ShaderStage::Fragment, "fs_sky"),
+                ][..],
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{label} parse error: {}", e.emit_to_string(src)));
@@ -1921,6 +2342,29 @@ mod tests {
                 .and_then(|mut w| w.write())
                 .unwrap_or_else(|e| panic!("{label}:{entry} GLSL ES 300 failed: {e:?}"));
                 assert!(glsl.starts_with("#version 300 es"), "{label}:{entry}");
+                for (line_no, line) in glsl.lines().enumerate() {
+                    if let Some(rest) = line.split("mix(").nth(1) {
+                        assert!(
+                            !rest.trim_start().starts_with("ivec")
+                                && !rest.trim_start().starts_with("uvec"),
+                            "{label}:{entry}: invalid WebGL2 integer vector mix on GLSL line {}: {line}",
+                            line_no + 1
+                        );
+                    }
+                    for forbidden in [
+                        "findLSB(",
+                        "findMSB(",
+                        "bitCount(",
+                        "bitfieldExtract(",
+                        "bitfieldInsert(",
+                    ] {
+                        assert!(
+                            !line.contains(forbidden),
+                            "{label}:{entry}: forbidden WebGL2 GLSL ES 3.00 builtin `{forbidden}` on line {}: {line}",
+                            line_no + 1
+                        );
+                    }
+                }
             }
         }
     }
