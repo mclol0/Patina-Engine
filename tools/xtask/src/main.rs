@@ -11,6 +11,14 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const ENGINE_PACKAGE_NAME: &str = "engine";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExampleTarget {
+    name: String,
+    required_features: Vec<String>,
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -34,11 +42,14 @@ fn main() {
             );
         }
         "size-report" => {
-            let examples = discover_examples();
+            let root = workspace_root();
+            let examples = query_package_examples(&root, ENGINE_PACKAGE_NAME)
+                .expect("size-report metadata query failed");
             println!("| Example | Raw .wasm | Brotli .wasm | Under 5 MB Target |");
             println!("|---|---:|---:|---|");
-            for ex in examples {
-                let stats = build_web_example(&ex, release).expect("size-report build failed");
+            for ex in &examples {
+                let stats =
+                    build_web_example_target(&root, ex, release).expect("size-report build failed");
                 let ok = stats.brotli_bytes < 5 * 1024 * 1024;
                 println!(
                     "| `{}` | {:.1} KB | {:.1} KB ({:.3} MB) | {} |",
@@ -77,6 +88,11 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn cargo_command() -> Command {
+    let bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    Command::new(bin)
+}
+
 fn resolve_target_dir(root: &Path) -> PathBuf {
     if let Ok(env_dir) = env::var("CARGO_TARGET_DIR") {
         let p = PathBuf::from(env_dir);
@@ -85,35 +101,31 @@ fn resolve_target_dir(root: &Path) -> PathBuf {
     root.join("../../../.cargo-target/engine")
 }
 
-fn discover_examples() -> Vec<String> {
-    let dir = workspace_root().join("crates/engine/examples");
-    let mut names = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("rs")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            {
-                names.push(stem.to_owned());
-            }
-        }
-    }
-    names.sort();
-    names
-}
-
 fn build_web_example(example: &str, release: bool) -> Result<BuildStats, String> {
     let root = workspace_root();
-    let target_dir = resolve_target_dir(&root);
+    let required_features = required_features_for_example(&root, ENGINE_PACKAGE_NAME, example)?;
+    let target = ExampleTarget {
+        name: example.to_owned(),
+        required_features,
+    };
+    build_web_example_target(&root, &target, release)
+}
+
+fn build_web_example_target(
+    root: &Path,
+    target: &ExampleTarget,
+    release: bool,
+) -> Result<BuildStats, String> {
+    let example = target.name.as_str();
+    let target_dir = resolve_target_dir(root);
     let profile_arg = if release { "wasm-release" } else { "dev" };
     let profile_dir = if release { "wasm-release" } else { "debug" };
-    let required_features = required_features_for_example(&root, example)?;
 
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(&root).args([
+    let mut cmd = cargo_command();
+    cmd.current_dir(root).args([
         "build",
         "--package",
-        "engine",
+        ENGINE_PACKAGE_NAME,
         "--example",
         example,
         "--target",
@@ -121,8 +133,8 @@ fn build_web_example(example: &str, release: bool) -> Result<BuildStats, String>
         "--profile",
         profile_arg,
     ]);
-    if !required_features.is_empty() {
-        cmd.args(["--features", &required_features.join(",")]);
+    if !target.required_features.is_empty() {
+        cmd.args(["--features", &target.required_features.join(",")]);
     }
 
     let status = cmd
@@ -306,496 +318,422 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-fn required_features_for_example(root: &Path, example: &str) -> Result<Vec<String>, String> {
-    let manifest_path = root.join("crates/engine/Cargo.toml");
-    let manifest = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
-    parse_required_features_from_manifest(&manifest, example)
+fn query_package_examples(
+    manifest_root: &Path,
+    package_name: &str,
+) -> Result<Vec<ExampleTarget>, String> {
+    let manifest_path = manifest_root.join("Cargo.toml");
+    let output = cargo_command()
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .output()
+        .map_err(|e| {
+            format!(
+                "Failed to invoke `cargo metadata` for {}: {e}",
+                manifest_path.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`cargo metadata` failed for {} ({}): {}",
+            manifest_path.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|e| {
+        format!(
+            "`cargo metadata` emitted non-UTF-8 stdout for {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+
+    parse_package_examples_from_metadata_json(stdout, package_name)
 }
 
-fn parse_required_features_from_manifest(
-    manifest: &str,
+fn parse_package_examples_from_metadata_json(
+    raw_json: &str,
+    package_name: &str,
+) -> Result<Vec<ExampleTarget>, String> {
+    let root: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Failed to parse `cargo metadata` JSON: {e}"))?;
+
+    let packages = root
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "`cargo metadata` JSON missing `packages` array".to_owned())?;
+
+    let matching: Vec<&serde_json::Value> = packages
+        .iter()
+        .filter(|pkg| pkg.get("name").and_then(serde_json::Value::as_str) == Some(package_name))
+        .collect();
+
+    let package = match matching.as_slice() {
+        [] => {
+            return Err(format!(
+                "Package `{package_name}` not found in `cargo metadata`"
+            ));
+        }
+        [single] => *single,
+        _ => {
+            return Err(format!(
+                "Multiple packages named `{package_name}` found in `cargo metadata`"
+            ));
+        }
+    };
+
+    let targets = package
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!("Package `{package_name}` missing `targets` array in `cargo metadata`")
+        })?;
+
+    let mut examples = Vec::new();
+    for target in targets {
+        let kinds = target
+            .get("kind")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| format!("Target in package `{package_name}` missing `kind` array"))?;
+
+        let mut is_example = false;
+        for kind_val in kinds {
+            let kind_str = kind_val.as_str().ok_or_else(|| {
+                format!("Target in package `{package_name}` has non-string entry in `kind`")
+            })?;
+            if kind_str == "example" {
+                is_example = true;
+            }
+        }
+        if !is_example {
+            continue;
+        }
+
+        let name = target
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("Example target in package `{package_name}` missing non-empty `name`")
+            })?
+            .to_owned();
+
+        let required_features = match target.get("required-features") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut features = Vec::with_capacity(items.len());
+                for item in items {
+                    let feat = item.as_str().ok_or_else(|| {
+                        format!(
+                            "Example `{name}` in package `{package_name}` has non-string entry in `required-features`"
+                        )
+                    })?;
+                    features.push(feat.to_owned());
+                }
+                features
+            }
+            Some(_) => {
+                return Err(format!(
+                    "Example `{name}` in package `{package_name}` has non-array `required-features`"
+                ));
+            }
+        };
+
+        examples.push(ExampleTarget {
+            name,
+            required_features,
+        });
+    }
+
+    examples.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in examples.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(format!(
+                "Duplicate example target `{}` in package `{package_name}`",
+                pair[0].name
+            ));
+        }
+    }
+
+    Ok(examples)
+}
+
+fn resolve_example_features(
+    examples: &[ExampleTarget],
     example: &str,
 ) -> Result<Vec<String>, String> {
-    let mut cursor = TomlCursor::new(manifest);
-    let mut in_example = false;
-    let mut current_name: Option<String> = None;
-    let mut current_features: Option<Vec<String>> = None;
-
-    loop {
-        cursor.skip_ws_and_comments();
-        match cursor.peek() {
-            None => break,
-            Some('[') => {
-                if in_example && current_name.as_deref() == Some(example) {
-                    return Ok(current_features.unwrap_or_default());
-                }
-                let (is_array, header) = cursor.parse_header()?;
-                in_example = is_array && header == "example";
-                current_name = None;
-                current_features = None;
-            }
-            Some(_) => {
-                let key = cursor.parse_key()?;
-                if in_example && key == "name" {
-                    cursor.skip_ws_and_comments();
-                    current_name = Some(cursor.parse_string()?);
-                } else if in_example && key == "required-features" {
-                    cursor.skip_ws_and_comments();
-                    current_features = Some(cursor.parse_string_array()?);
-                } else {
-                    cursor.skip_value()?;
-                }
-            }
-        }
+    if let Some(found) = examples.iter().find(|target| target.name == example) {
+        return Ok(found.required_features.clone());
     }
-
-    if in_example && current_name.as_deref() == Some(example) {
-        return Ok(current_features.unwrap_or_default());
-    }
-
-    Ok(Vec::new())
+    let available = if examples.is_empty() {
+        "<none>".to_owned()
+    } else {
+        examples
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(format!(
+        "Unknown example `{example}` (available examples: {available})"
+    ))
 }
 
-struct TomlCursor<'a> {
-    src: &'a str,
-    pos: usize,
-}
-
-impl<'a> TomlCursor<'a> {
-    fn new(src: &'a str) -> Self {
-        let clean = src.strip_prefix('\u{feff}').unwrap_or(src);
-        Self { src: clean, pos: 0 }
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
-    }
-
-    fn starts_with(&self, prefix: &str) -> bool {
-        self.src[self.pos..].starts_with(prefix)
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.pos += ch.len_utf8();
-        Some(ch)
-    }
-
-    fn skip_inline_ws(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\r')) {
-            self.bump();
-        }
-    }
-
-    fn skip_inline_ws_and_comment(&mut self) {
-        self.skip_inline_ws();
-        if self.peek() == Some('#') {
-            while let Some(ch) = self.peek() {
-                if ch == '\n' {
-                    break;
-                }
-                self.bump();
-            }
-        }
-    }
-
-    fn skip_ws_and_comments(&mut self) {
-        loop {
-            while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
-                self.bump();
-            }
-            if self.peek() == Some('#') {
-                while let Some(ch) = self.bump() {
-                    if ch == '\n' {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_header(&mut self) -> Result<(bool, String), String> {
-        let is_array = self.starts_with("[[");
-        self.pos += if is_array { 2 } else { 1 };
-        let start = self.pos;
-        let end_pos;
-        loop {
-            match self.peek() {
-                None | Some('\n') => {
-                    return Err("Unterminated TOML table header".to_owned());
-                }
-                Some('"' | '\'') => {
-                    let _ = self.parse_string()?;
-                }
-                Some(']') if is_array && self.starts_with("]]") => {
-                    end_pos = self.pos;
-                    self.pos += 2;
-                    break;
-                }
-                Some(']') if !is_array => {
-                    end_pos = self.pos;
-                    self.pos += 1;
-                    break;
-                }
-                Some(_) => {
-                    self.bump();
-                }
-            }
-        }
-        let raw_name = self.src[start..end_pos].trim();
-        let unquoted = raw_name
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                raw_name
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(raw_name)
-            .to_owned();
-        self.skip_inline_ws_and_comment();
-        Ok((is_array, unquoted))
-    }
-
-    fn parse_key(&mut self) -> Result<String, String> {
-        self.skip_ws_and_comments();
-        if matches!(self.peek(), Some('"' | '\'')) {
-            let first = self.parse_string()?;
-            self.skip_inline_ws();
-            if self.peek() == Some('=') {
-                self.bump();
-                return Ok(first);
-            }
-            let mut full = first;
-            while self.peek() != Some('=') {
-                match self.peek() {
-                    None | Some('\n' | '#') => {
-                        return Err("Expected `=` after TOML key".to_owned());
-                    }
-                    Some('"' | '\'') => {
-                        full.push_str(&self.parse_string()?);
-                    }
-                    Some(ch) => {
-                        full.push(ch);
-                        self.bump();
-                    }
-                }
-            }
-            self.bump();
-            return Ok(full.trim().to_owned());
-        }
-
-        let start = self.pos;
-        let end_pos;
-        loop {
-            match self.peek() {
-                Some('=') => {
-                    end_pos = self.pos;
-                    self.bump();
-                    break;
-                }
-                Some('"' | '\'') => {
-                    let _ = self.parse_string()?;
-                }
-                None | Some('\n' | '#') => {
-                    return Err("Expected `=` after TOML key".to_owned());
-                }
-                Some(_) => {
-                    self.bump();
-                }
-            }
-        }
-        Ok(self.src[start..end_pos].trim().to_owned())
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.starts_with("\"\"\"") {
-            self.pos += 3;
-            let mut out = String::new();
-            loop {
-                if self.starts_with("\"\"\"") {
-                    self.pos += 3;
-                    return Ok(out);
-                }
-                match self.bump() {
-                    None => return Err("Unterminated multi-line basic TOML string".to_owned()),
-                    Some('\\') => self.push_escape(&mut out, true)?,
-                    Some(ch) => out.push(ch),
-                }
-            }
-        }
-
-        if self.starts_with("'''") {
-            self.pos += 3;
-            let mut out = String::new();
-            loop {
-                if self.starts_with("'''") {
-                    self.pos += 3;
-                    return Ok(out);
-                }
-                match self.bump() {
-                    None => return Err("Unterminated multi-line literal TOML string".to_owned()),
-                    Some(ch) => out.push(ch),
-                }
-            }
-        }
-
-        match self.peek() {
-            Some('"') => {
-                self.bump();
-                let mut out = String::new();
-                loop {
-                    match self.bump() {
-                        Some('"') => return Ok(out),
-                        Some('\\') => self.push_escape(&mut out, false)?,
-                        Some('\n') | None => {
-                            return Err("Unterminated double-quoted TOML string".to_owned());
-                        }
-                        Some(ch) => out.push(ch),
-                    }
-                }
-            }
-            Some('\'') => {
-                self.bump();
-                let mut out = String::new();
-                loop {
-                    match self.bump() {
-                        Some('\'') => return Ok(out),
-                        Some('\n') | None => {
-                            return Err("Unterminated single-quoted TOML string".to_owned());
-                        }
-                        Some(ch) => out.push(ch),
-                    }
-                }
-            }
-            _ => Err("Expected quoted TOML string".to_owned()),
-        }
-    }
-
-    fn push_escape(&mut self, out: &mut String, multiline: bool) -> Result<(), String> {
-        match self.bump() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000C}'),
-            Some('\n') if multiline => {
-                while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
-                    self.bump();
-                }
-            }
-            Some('\r') if multiline && self.peek() == Some('\n') => {
-                self.bump();
-                while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
-                    self.bump();
-                }
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => return Err("Unterminated escape in TOML string".to_owned()),
-        }
-        Ok(())
-    }
-
-    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
-        if self.peek() != Some('[') {
-            return Err("Expected `[` starting `required-features` array".to_owned());
-        }
-        self.bump();
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            if self.peek() == Some(']') {
-                self.bump();
-                return Ok(items);
-            }
-            items.push(self.parse_string()?);
-            self.skip_ws_and_comments();
-            match self.peek() {
-                Some(',') => {
-                    self.bump();
-                }
-                Some(']') => {
-                    self.bump();
-                    return Ok(items);
-                }
-                Some(ch) => {
-                    return Err(format!("Unexpected `{ch}` in `required-features` array"));
-                }
-                None => {
-                    return Err("Unterminated `required-features` array".to_owned());
-                }
-            }
-        }
-    }
-
-    fn skip_value(&mut self) -> Result<(), String> {
-        self.skip_ws_and_comments();
-        match self.peek() {
-            None => Err("Expected TOML value before EOF".to_owned()),
-            Some('"' | '\'') => {
-                let _ = self.parse_string()?;
-                Ok(())
-            }
-            Some('[' | '{') => {
-                let mut depth = 0usize;
-                while let Some(ch) = self.peek() {
-                    match ch {
-                        '"' | '\'' => {
-                            let _ = self.parse_string()?;
-                        }
-                        '#' => {
-                            while let Some(c) = self.bump() {
-                                if c == '\n' {
-                                    break;
-                                }
-                            }
-                        }
-                        '[' | '{' => {
-                            depth += 1;
-                            self.bump();
-                        }
-                        ']' | '}' => {
-                            self.bump();
-                            depth -= 1;
-                            if depth == 0 {
-                                return Ok(());
-                            }
-                        }
-                        _ => {
-                            self.bump();
-                        }
-                    }
-                }
-                Err("Unterminated TOML array or inline table".to_owned())
-            }
-            Some(_) => {
-                while let Some(ch) = self.peek() {
-                    if matches!(ch, ' ' | '\t' | '\r' | '\n' | '#' | ',' | ']' | '}') {
-                        break;
-                    }
-                    self.bump();
-                }
-                Ok(())
-            }
-        }
-    }
+fn required_features_for_example(
+    manifest_root: &Path,
+    package_name: &str,
+    example: &str,
+) -> Result<Vec<String>, String> {
+    let examples = query_package_examples(manifest_root, package_name)?;
+    resolve_example_features(&examples, example)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_required_features_from_manifest, required_features_for_example, workspace_root,
+        ENGINE_PACKAGE_NAME, ExampleTarget, parse_package_examples_from_metadata_json,
+        query_package_examples, required_features_for_example, resolve_example_features,
+        workspace_root,
     };
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir_name = format!("{prefix}_{}_{nanos}_{seq}", std::process::id());
+            let path = env::temp_dir().join(dir_name);
+            fs::create_dir_all(&path).expect("create temp test directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
-    fn live_engine_manifest_resolves_first_light_3d_and_2d_examples() {
+    fn live_engine_metadata_discovers_examples_and_required_features() {
         let root = workspace_root();
+        let examples = query_package_examples(&root, ENGINE_PACKAGE_NAME).unwrap();
+        assert!(
+            examples.len() >= 7,
+            "expected at least 7 engine examples, got {examples:?}"
+        );
+        assert!(
+            examples.windows(2).all(|w| w[0].name < w[1].name),
+            "examples must be sorted and unique: {examples:?}"
+        );
+
         assert_eq!(
-            required_features_for_example(&root, "first_light_3d").unwrap(),
+            resolve_example_features(&examples, "first_light_3d").unwrap(),
             vec!["mesh3d".to_owned()]
         );
         assert_eq!(
-            required_features_for_example(&root, "clear").unwrap(),
+            resolve_example_features(&examples, "clear").unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
-            required_features_for_example(&root, "sprites").unwrap(),
+            resolve_example_features(&examples, "sprites").unwrap(),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            required_features_for_example(&root, ENGINE_PACKAGE_NAME, "first_light_3d").unwrap(),
+            vec!["mesh3d".to_owned()]
+        );
+
+        let err = required_features_for_example(&root, ENGINE_PACKAGE_NAME, "does_not_exist")
+            .unwrap_err();
+        assert!(err.contains("Unknown example `does_not_exist`"), "{err}");
+        assert!(err.contains("first_light_3d"), "{err}");
+        assert!(err.contains("sprites"), "{err}");
+    }
+
+    #[test]
+    fn synthetic_metadata_handles_flat_and_dir_examples_and_ignores_other_targets_and_packages() {
+        let raw_json = r#"{
+            "packages": [
+                {
+                    "name": "xtask",
+                    "targets": [
+                        { "name": "xtask", "kind": ["bin"], "src_path": "/ws/tools/xtask/src/main.rs" },
+                        { "name": "other_pkg_example", "kind": ["example"], "required-features": ["ignored"] }
+                    ]
+                },
+                {
+                    "name": "engine",
+                    "targets": [
+                        { "name": "engine", "kind": ["lib", "rlib"], "src_path": "/ws/crates/engine/src/lib.rs" },
+                        { "name": "cli_runner", "kind": ["bin"], "src_path": "/ws/crates/engine/src/main.rs" },
+                        { "name": "smoke_suite", "kind": ["test"], "src_path": "/ws/crates/engine/tests/smoke.rs" },
+                        {
+                            "name": "zeta_dir",
+                            "kind": ["example"],
+                            "src_path": "/ws/crates/engine/examples/zeta_dir/main.rs",
+                            "required-features": ["mesh3d", "debug"]
+                        },
+                        {
+                            "name": "alpha_flat",
+                            "kind": ["example"],
+                            "src_path": "/ws/crates/engine/examples/alpha_flat.rs"
+                        },
+                        {
+                            "name": "beta_empty",
+                            "kind": ["example"],
+                            "src_path": "/ws/crates/engine/examples/beta_empty.rs",
+                            "required-features": []
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let parsed = parse_package_examples_from_metadata_json(raw_json, "engine").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ExampleTarget {
+                    name: "alpha_flat".to_owned(),
+                    required_features: Vec::new(),
+                },
+                ExampleTarget {
+                    name: "beta_empty".to_owned(),
+                    required_features: Vec::new(),
+                },
+                ExampleTarget {
+                    name: "zeta_dir".to_owned(),
+                    required_features: vec!["mesh3d".to_owned(), "debug".to_owned()],
+                },
+            ]
         );
     }
 
     #[test]
-    fn parses_multiline_arrays_comments_quotes_key_order_and_section_boundaries() {
-        let manifest = r#"
-[package]
-name = "engine"
-version.workspace = true
+    fn rejects_malformed_json_unknown_package_duplicates_and_invalid_required_features() {
+        assert!(parse_package_examples_from_metadata_json("{broken", "engine").is_err());
+        assert!(parse_package_examples_from_metadata_json("{}", "engine").is_err());
+
+        let no_such_pkg = r#"{ "packages": [{ "name": "other", "targets": [] }] }"#;
+        let pkg_err = parse_package_examples_from_metadata_json(no_such_pkg, "engine").unwrap_err();
+        assert!(pkg_err.contains("Package `engine` not found"), "{pkg_err}");
+
+        let duplicate_examples = r#"{
+            "packages": [{
+                "name": "engine",
+                "targets": [
+                    { "name": "dup", "kind": ["example"] },
+                    { "name": "dup", "kind": ["example"] }
+                ]
+            }]
+        }"#;
+        let dup_err =
+            parse_package_examples_from_metadata_json(duplicate_examples, "engine").unwrap_err();
+        assert!(
+            dup_err.contains("Duplicate example target `dup`"),
+            "{dup_err}"
+        );
+
+        let non_array_features = r#"{
+            "packages": [{
+                "name": "engine",
+                "targets": [
+                    { "name": "broken", "kind": ["example"], "required-features": "mesh3d" }
+                ]
+            }]
+        }"#;
+        assert!(parse_package_examples_from_metadata_json(non_array_features, "engine").is_err());
+
+        let non_string_feature = r#"{
+            "packages": [{
+                "name": "engine",
+                "targets": [
+                    { "name": "broken", "kind": ["example"], "required-features": ["mesh3d", 7] }
+                ]
+            }]
+        }"#;
+        assert!(parse_package_examples_from_metadata_json(non_string_feature, "engine").is_err());
+    }
+
+    #[test]
+    fn cargo_metadata_discovers_flat_and_directory_form_examples_end_to_end() {
+        let tmp = TempDirGuard::new("patina_xtask_dir_examples");
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::create_dir_all(tmp.path().join("examples/dir_demo")).unwrap();
+        fs::create_dir_all(tmp.path().join("examples/auto_dir")).unwrap();
+
+        let manifest = r#"[package]
+name = "xtask_meta_fixture"
+version = "0.1.0"
+edition = "2024"
 
 [features]
-default = [
-    # Multi-line feature list with misleading [[example]] comment
-    "platform",
-    "render",
-]
+feat_a = []
+feat_b = []
 
 [[example]]
-# required-features appearing BEFORE name, multi-line, mixed quotes, trailing comma & comments
-required-features = [
-    # leading comment with [brackets]
-    "a", # inline comment after first feature
-    'b', # single-quoted second feature with trailing comma
-] # trailing array comment
-path = "examples/before_name.rs" # inline comment
-name = 'before_name'
-
-[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen.workspace = true
-
-[[example]]
-name = "after_name" # comment after name
-required-features = ["mesh3d", 'debug#hash', ] # hash inside quotes preserved, comment stripped
-
-[[example]]
-name = "no_required_features"
-path = "examples/no_required_features.rs"
-
-[package.metadata.other_section]
-name = "not_an_example"
-required-features = ["must_not_bleed"]
-
-[[example]]
-"required-features" = []
-"name" = "empty_features"
+name = "dir_demo"
+path = "examples/dir_demo/main.rs"
+required-features = ["feat_a", "feat_b"]
 "#;
+        fs::write(tmp.path().join("Cargo.toml"), manifest).unwrap();
+        fs::write(tmp.path().join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+        fs::write(tmp.path().join("examples/flat_demo.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            tmp.path().join("examples/dir_demo/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("examples/auto_dir/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
 
+        let discovered = query_package_examples(tmp.path(), "xtask_meta_fixture").unwrap();
         assert_eq!(
-            parse_required_features_from_manifest(manifest, "before_name").unwrap(),
-            vec!["a".to_owned(), "b".to_owned()]
+            discovered,
+            vec![
+                ExampleTarget {
+                    name: "auto_dir".to_owned(),
+                    required_features: Vec::new(),
+                },
+                ExampleTarget {
+                    name: "dir_demo".to_owned(),
+                    required_features: vec!["feat_a".to_owned(), "feat_b".to_owned()],
+                },
+                ExampleTarget {
+                    name: "flat_demo".to_owned(),
+                    required_features: Vec::new(),
+                },
+            ]
         );
-        assert_eq!(
-            parse_required_features_from_manifest(manifest, "after_name").unwrap(),
-            vec!["mesh3d".to_owned(), "debug#hash".to_owned()]
-        );
-        assert_eq!(
-            parse_required_features_from_manifest(manifest, "no_required_features").unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            parse_required_features_from_manifest(manifest, "not_an_example").unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            parse_required_features_from_manifest(manifest, "empty_features").unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            parse_required_features_from_manifest(manifest, "unlisted_2d_example").unwrap(),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_required_features_syntax() {
-        let non_array = r#"
-[[example]]
-name = "broken"
-required-features = "mesh3d"
-"#;
-        assert!(parse_required_features_from_manifest(non_array, "broken").is_err());
-
-        let unclosed = r#"
-[[example]]
-name = "broken"
-required-features = ["mesh3d"
-"#;
-        assert!(parse_required_features_from_manifest(unclosed, "broken").is_err());
     }
 }

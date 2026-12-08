@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 wasm-bindgen-cli-support.workspace = true
 brotli.workspace = true
+serde_json.workspace = true
