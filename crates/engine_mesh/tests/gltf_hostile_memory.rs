@@ -49,6 +49,7 @@ const ALL_CORPUS_CASES: &[&str] = &[
     "max_budget_valid_glb",
     "max_budget_no_tangent_consistent_uv",
     "max_budget_no_tangent_mixed_uv",
+    "max_budget_no_tangent_mixed_uv_data_uri_png",
 ];
 
 fn pack_raw_bytes_glb(json_raw: &[u8], bin_payload: &[u8]) -> Vec<u8> {
@@ -104,6 +105,66 @@ fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 
 /// Encodes a spec-valid `4096×4096` `RGBA8` PNG (`64 MiB` decoded) using `Compression::Fast` and
 /// `Filter::Up` so constant-colour rows compress cleanly to `~65 KiB`.
+fn encode_base64(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = Vec::with_capacity(out_len);
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let n =
+            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
+        out.push(LUT[((n >> 18) & 0x3F) as usize]);
+        out.push(LUT[((n >> 12) & 0x3F) as usize]);
+        out.push(LUT[((n >> 6) & 0x3F) as usize]);
+        out.push(LUT[(n & 0x3F) as usize]);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = u32::from(bytes[i]) << 16;
+        out.push(LUT[((n >> 18) & 0x3F) as usize]);
+        out.push(LUT[((n >> 12) & 0x3F) as usize]);
+        out.push(b'=');
+        out.push(b'=');
+    } else if rem == 2 {
+        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+        out.push(LUT[((n >> 18) & 0x3F) as usize]);
+        out.push(LUT[((n >> 12) & 0x3F) as usize]);
+        out.push(LUT[((n >> 6) & 0x3F) as usize]);
+        out.push(b'=');
+    }
+    String::from_utf8(out).expect("ASCII base64")
+}
+
+/// Encodes a spec-valid `4096×4096` `RGBA8` PNG (`64 MiB` decoded) whose first `noise_rows` rows
+/// carry deterministic uncompressible LCG bytes (`~5.8 MiB` raw PNG when `noise_rows = 360`, so two
+/// `data:image/png;base64,...` URIs saturate `MAX_GLTF_JSON_BYTES = 16 MiB` while staging `~11.6 MiB`
+/// of raw `data:`-URI PNG bytes in Stage 1!).
+fn make_4096x4096_noisy_rgba_png(seed: u64, noise_rows: usize, fill_rgba: [u8; 4]) -> Vec<u8> {
+    let mut pixels = vec![0u8; 4096 * 4096 * 4];
+    let noisy_bytes = (noise_rows.min(4096)) * 4096 * 4;
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    for chunk in pixels[..noisy_bytes].as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    for px in pixels[noisy_bytes..].as_chunks_mut::<4>().0 {
+        *px = fill_rgba;
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 4096, 4096);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.set_filter(png::Filter::Up);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    drop(writer);
+    out
+}
+
 fn make_4096x4096_solid_rgba_png(rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; 4096 * 4096 * 4];
     for px in pixels.as_chunks_mut::<4>().0 {
@@ -452,7 +513,9 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
             });
             pack_raw_bytes_glb(&serde_json::to_vec(&j).unwrap(), &bin)
         }
-        "max_budget_no_tangent_consistent_uv" | "max_budget_no_tangent_mixed_uv" => {
+        "max_budget_no_tangent_consistent_uv"
+        | "max_budget_no_tangent_mixed_uv"
+        | "max_budget_no_tangent_mixed_uv_data_uri_png" => {
             // Max-budget valid `.glb` omitting BOTH `NORMAL` and `TANGENT` (`@claude` #2062 R3.1
             // Item 1), exercising full `compute_smooth_normals` + weld-by-sort
             // `compute_mikktspace_tangents` across `2 × 1,000,000 = 2,000,000` vertices,
@@ -464,11 +527,21 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
             //   with wrap-around closing triangles + 2,000 duplicated seam vertices so shared
             //   vertices participate in BOTH `+1` and `-1` UV-orientation triangles while also
             //   exercising multi-vertex equal-key run reduction!
-            let mixed_uv = case_name == "max_budget_no_tangent_mixed_uv";
+            let use_data_uri_png = case_name == "max_budget_no_tangent_mixed_uv_data_uri_png";
+            let mixed_uv = case_name == "max_budget_no_tangent_mixed_uv" || use_data_uri_png;
             let v_per_prim = MAX_GLTF_VERTICES_PER_PRIMITIVE; // 1,000,000
             let i_per_prim = MAX_GLTF_INDICES_PER_PRIMITIVE; // 3,000,000
-            let png0 = make_4096x4096_solid_rgba_png([48, 128, 210, 255]);
-            let png1 = make_4096x4096_solid_rgba_png([210, 96, 52, 255]);
+            let (png0, png1) = if use_data_uri_png {
+                (
+                    make_4096x4096_noisy_rgba_png(0xA11C_E001, 285, [48, 128, 210, 255]),
+                    make_4096x4096_noisy_rgba_png(0xB22D_F002, 285, [210, 96, 52, 255]),
+                )
+            } else {
+                (
+                    make_4096x4096_solid_rgba_png([48, 128, 210, 255]),
+                    make_4096x4096_solid_rgba_png([210, 96, 52, 255]),
+                )
+            };
 
             let mut bin = Vec::with_capacity(MAX_GLTF_BUFFER_BYTES);
 
@@ -561,38 +634,59 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
             }
             let idx_len = i_per_prim * 4;
 
-            let png0_off = bin.len();
-            bin.extend_from_slice(&png0);
-            let png0_len = png0.len();
-            while !bin.len().is_multiple_of(4) {
-                bin.push(0);
-            }
-            let png1_off = bin.len();
-            bin.extend_from_slice(&png1);
-            let png1_len = png1.len();
-
-            assert!(bin.len() <= MAX_GLTF_BUFFER_BYTES);
-            bin.resize(MAX_GLTF_BUFFER_BYTES, 0);
+            let (views_json, images_json) = if use_data_uri_png {
+                assert!(bin.len() <= MAX_GLTF_BUFFER_BYTES);
+                bin.resize(MAX_GLTF_BUFFER_BYTES, 0);
+                let uri0 = format!("data:image/png;base64,{}", encode_base64(&png0));
+                let uri1 = format!("data:image/png;base64,{}", encode_base64(&png1));
+                (
+                    serde_json::json!([
+                        { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                        { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+                        { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len }
+                    ]),
+                    serde_json::json!([
+                        { "uri": uri0 },
+                        { "uri": uri1 }
+                    ]),
+                )
+            } else {
+                let png0_off = bin.len();
+                bin.extend_from_slice(&png0);
+                let png0_len = png0.len();
+                while !bin.len().is_multiple_of(4) {
+                    bin.push(0);
+                }
+                let png1_off = bin.len();
+                bin.extend_from_slice(&png1);
+                let png1_len = png1.len();
+                assert!(bin.len() <= MAX_GLTF_BUFFER_BYTES);
+                bin.resize(MAX_GLTF_BUFFER_BYTES, 0);
+                (
+                    serde_json::json!([
+                        { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                        { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+                        { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                        { "buffer": 0, "byteOffset": png0_off, "byteLength": png0_len },
+                        { "buffer": 0, "byteOffset": png1_off, "byteLength": png1_len }
+                    ]),
+                    serde_json::json!([
+                        { "bufferView": 3, "mimeType": "image/png" },
+                        { "bufferView": 4, "mimeType": "image/png" }
+                    ]),
+                )
+            };
 
             let j = serde_json::json!({
                 "asset": { "version": "2.0" },
                 "buffers": [{ "byteLength": MAX_GLTF_BUFFER_BYTES }],
-                "bufferViews": [
-                    { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
-                    { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
-                    { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
-                    { "buffer": 0, "byteOffset": png0_off, "byteLength": png0_len },
-                    { "buffer": 0, "byteOffset": png1_off, "byteLength": png1_len }
-                ],
+                "bufferViews": views_json,
                 "accessors": [
                     { "bufferView": 0, "componentType": 5126, "count": v_per_prim, "type": "VEC3" },
                     { "bufferView": 1, "componentType": 5126, "count": v_per_prim, "type": "VEC2" },
                     { "bufferView": 2, "componentType": 5125, "count": i_per_prim, "type": "SCALAR" }
                 ],
-                "images": [
-                    { "bufferView": 3, "mimeType": "image/png" },
-                    { "bufferView": 4, "mimeType": "image/png" }
-                ],
+                "images": images_json,
                 "textures": [
                     { "source": 0 },
                     { "source": 1 }
@@ -748,7 +842,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             assert_eq!(stats.unique_png_decodes, 2);
             assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
             assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
-            // Live payload = 272.96 MiB (`286,217,728 B`) -> decoder delta bounded to `270..=312 MiB`.
+            // Live payload = 272.96 MiB (`286,217,728 B`) -> decoder delta bounded to `270..=292 MiB`.
             assert!(
                 (270 * 1024 * 1024..=292 * 1024 * 1024).contains(&hwm_delta),
                 "max_budget_valid_glb expected 270..=292 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
@@ -774,7 +868,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
                 v0.tangent
             );
             // Theoretical: `272.96 MiB` live + `27.66 MiB` single-orient weld-by-sort = `300.62 MiB`
-            // (vs `440.7 MiB` native / `429.4 MiB` Wasm in R3's `HashMap`!). Enforce `<= 336 MiB`!
+            // (vs `440.7 MiB` native / `429.4 MiB` Wasm in R3's `HashMap`!). Enforce `295..=320 MiB`!
             assert!(
                 (295 * 1024 * 1024..=320 * 1024 * 1024).contains(&hwm_delta),
                 "max_budget_no_tangent_consistent_uv expected 295..=320 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
@@ -799,10 +893,31 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
                 "expected both +1 and -1 tangent handedness signs"
             );
             // Theoretical: `272.96 MiB` live + `50.55 MiB` dual-orient weld-by-sort = `323.51 MiB`
-            // (vs `~670 MiB` delta / `~805 MiB` total in R3's `HashMap`!). Enforce `<= 360 MiB`!
+            // (vs `~670 MiB` delta / `~805 MiB` total in R3's `HashMap`!). Enforce `318..=345 MiB`!
             assert!(
                 (318 * 1024 * 1024..=345 * 1024 * 1024).contains(&hwm_delta),
                 "max_budget_no_tangent_mixed_uv expected 318..=345 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
+            );
+        }
+        "max_budget_no_tangent_mixed_uv_data_uri_png" => {
+            let (doc, stats) = res.expect(
+                "max_budget_no_tangent_mixed_uv_data_uri_png must decode data-URI PNGs & mixed tangents",
+            );
+            assert_eq!(doc.images.len(), 2);
+            assert_eq!(stats.unique_png_decodes, 2);
+            assert!(
+                stats.total_png_input_bytes > 10 * 1024 * 1024,
+                "expected > 10 MiB raw data-URI PNG staging, got {} B",
+                stats.total_png_input_bytes
+            );
+            assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
+            assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
+            // Exercises full `~143.6 MiB` `.glb` (`~15.6 MiB` Base64 JSON + `128 MiB` BIN) with
+            // `data:`-URI PNG Stage 1 staging + `2M`-vertex mixed-UV MikkTSpace synthesis; must
+            // stay within `ADR-0010` §3.2's `318..=356 MiB` general theoretical decoder delta cap!
+            assert!(
+                (318 * 1024 * 1024..=356 * 1024 * 1024).contains(&hwm_delta),
+                "max_budget_no_tangent_mixed_uv_data_uri_png expected 318..=356 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
             );
         }
         other => panic!("unexpected child case {other}"),

@@ -249,12 +249,26 @@ fn downstream_png_corpus_and_fail_closed_guard() {
             };
             let summary = validate_png_corpus_dir(Path::new(&raw_root), min_required)
                 .unwrap_or_else(|e| panic!("DOWNSTREAM_PNG_CORPUS_FAILED: {e}"));
+            assert!(
+                summary.max_total_chunks <= 64,
+                "expected max_total_chunks <= 64 across downstream PNG corpus, got {}",
+                summary.max_total_chunks
+            );
+            assert_eq!(
+                summary.max_ancillary_chunks, 0,
+                "expected 0 ancillary chunks across downstream PNG corpus, got {}",
+                summary.max_ancillary_chunks
+            );
             println!(
                 "DOWNSTREAM_PNG_CORPUS_PASS=1 PNG_FILES={} MAX_TOTAL_CHUNKS={} MAX_ANCILLARY_CHUNKS={} TOTAL_RGBA_BYTES={}",
                 summary.png_files,
                 summary.max_total_chunks,
                 summary.max_ancillary_chunks,
                 summary.total_rgba_bytes
+            );
+        } else {
+            println!(
+                "[downstream_png_corpus] SKIP: PATINA_DOWNSTREAM_PNG_ROOT unset; running local self-tests only"
             );
         }
     }

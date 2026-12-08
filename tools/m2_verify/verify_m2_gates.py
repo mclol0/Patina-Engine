@@ -917,6 +917,7 @@ def main() -> None:
                 "[hostile_mem_child] case=max_budget_valid_glb ",
                 "[hostile_mem_child] case=max_budget_no_tangent_consistent_uv ",
                 "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv ",
+                "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv_data_uri_png ",
                 "out_of_process_hostile_and_max_budget_glb_memory_gate",
             ],
         )
@@ -974,7 +975,8 @@ def main() -> None:
                 "[hostile_mem_child] case=max_budget_valid_glb ",
                 "[hostile_mem_child] case=max_budget_no_tangent_consistent_uv ",
                 "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv ",
-                "WASI_OUT_OF_PROCESS_HOSTILE_MEM_PASS=1 CASES=14",
+                "[hostile_mem_child] case=max_budget_no_tangent_mixed_uv_data_uri_png ",
+                "WASI_OUT_OF_PROCESS_HOSTILE_MEM_PASS=1 CASES=15",
             ],
         )
 
@@ -1581,10 +1583,12 @@ def main() -> None:
             )
 
             wasm_delta_vs_raw_main = head_bytes - raw_main_bytes
-            all_sections_identical = all(
-                r_len == h_len and r_sha == h_sha
+            identical_section_count = sum(
+                1
                 for (_, r_len, r_sha), (_, h_len, h_sha) in zip(raw_main_sections, head_sections)
+                if r_len == h_len and r_sha == h_sha
             )
+            all_sections_identical = identical_section_count == len(raw_main_sections)
             emit(
                 f"WASM_2D_RAW_MAIN_SHA={base_main_sha} WASM_2D_RAW_MAIN_BYTES={raw_main_bytes} WASM_2D_RAW_MAIN_SHA256={raw_main_sha256}"
             )
@@ -1592,7 +1596,7 @@ def main() -> None:
                 f"WASM_2D_HEAD_SHA={head_sha} WASM_2D_HEAD_BYTES={head_bytes} WASM_2D_HEAD_SHA256={head_sha256}"
             )
             emit(
-                f"WASM_2D_DELTA_VS_RAW_MAIN={wasm_delta_vs_raw_main:+d} WASM_2D_SECTIONS_IDENTICAL={len(head_sections)}/{len(raw_main_sections)} WASM_2D_FULL_FILE_IDENTICAL_TO_RAW_MAIN={int(raw_main_sha256 == head_sha256)}"
+                f"WASM_2D_DELTA_VS_RAW_MAIN={wasm_delta_vs_raw_main:+d} WASM_2D_SECTIONS_IDENTICAL={identical_section_count}/{len(raw_main_sections)} WASM_2D_FULL_FILE_IDENTICAL_TO_RAW_MAIN={int(raw_main_sha256 == head_sha256)}"
             )
             ensure(
                 wasm_delta_vs_raw_main == 0,
