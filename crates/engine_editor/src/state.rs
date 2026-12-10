@@ -547,6 +547,7 @@ pub struct LivePieRuntime {
     pub running_script_revs: BTreeMap<String, u64>,
     /// Monotonic simulation tick counter for `script_runtime`.
     pub script_tick: u64,
+    pub(crate) sensor_reader: engine_core::EventReader<engine_ecs::physics2d::SensorEvent2d>,
     /// Accumulated seconds toward the next `20 Hz` (`0.05 s`) fixed script tick.
     pub fixed_tick_accum: f32,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
@@ -1002,6 +1003,7 @@ pub struct StudioState {
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
     parked_maps: BTreeMap<String, MapTabState>,
+    pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
     pub recent_projects: Vec<RecentProjectEntry>,
@@ -1102,6 +1104,7 @@ impl StudioState {
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
             prefab_drafts: BTreeMap::new(),
+            loop_drafts: BTreeMap::new(),
             recent_projects: vec![
                 RecentProjectEntry {
                     name: "Meadowbrook".to_owned(),
@@ -1617,6 +1620,9 @@ impl StudioState {
         if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
             self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
             self.scripts.discard_dirty_drafts();
+            for d in self.loop_drafts.values_mut() {
+                d.discard();
+            }
             for d in self.prefab_drafts.values_mut() {
                 d.discard();
             }
@@ -1636,6 +1642,9 @@ impl StudioState {
         );
         if replacing {
             self.scripts.discard_dirty_drafts();
+            for d in self.loop_drafts.values_mut() {
+                d.discard();
+            }
             for d in self.prefab_drafts.values_mut() {
                 d.discard();
             }
@@ -3041,6 +3050,9 @@ impl StudioState {
         if discard_edits {
             // The confirmed whole-project discard differs from switching editor tabs.
             self.scripts.discard_dirty_drafts();
+            for d in self.loop_drafts.values_mut() {
+                d.discard();
+            }
             for d in self.prefab_drafts.values_mut() {
                 d.discard();
             }
@@ -3058,6 +3070,7 @@ impl StudioState {
         };
         if !in_current_project {
             if self.scripts.has_dirty_scripts()
+                || self.loop_drafts.values().any(|d| d.dirty())
                 || self.prefab_drafts.values().any(|d| d.dirty())
                 || self.parked_maps.values().any(|map| map.undo.is_dirty())
             {
@@ -3412,6 +3425,11 @@ impl StudioState {
             }
         };
 
+        crate::triggers::install(
+            &mut session,
+            player_entity,
+            self.doc.tile_size.max(1) as f32,
+        );
         let player_scene_u64 = session
             .map
             .ecs_to_scene
@@ -3465,6 +3483,7 @@ impl StudioState {
             script_runtime,
             running_script_revs,
             script_tick: 1,
+            sensor_reader: Default::default(),
             fixed_tick_accum: 0.0,
             next_intent_seq: 1,
             scripted_dialogue: None,
@@ -3497,7 +3516,11 @@ impl StudioState {
         let Some(pie) = &mut self.pie else {
             return;
         };
-        let clamp_dt = dt_secs.clamp(0.0, 0.1);
+        let clamp_dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         if let Ok(req_bytes) = serde_json::to_vec(&PieClientPacket::Step {
             move_xy: [move_input.x, move_input.y],
             dt: clamp_dt,
@@ -3642,6 +3665,7 @@ impl StudioState {
                 .any(|&p| (p + Vec2::splat(ts * 0.5)).distance(center) < ts * 0.62)
         };
 
+        let from = player_pos;
         if dir.length_squared() > 0.0001 {
             let step = dir * (player_speed_tiles * ts * dt);
             let try_x = Vec2::new(player_pos.x + step.x, player_pos.y);
@@ -3652,11 +3676,8 @@ impl StudioState {
             if !is_blocked(try_y) {
                 player_pos.y = try_y.y;
             }
-            if let Ok(mut tf) = pie.session.world().get::<&mut Transform>(pie.player_entity) {
-                tf.position.x = player_pos.x;
-                tf.position.y = player_pos.y;
-            }
         }
+        player_pos = crate::triggers::move_player(pie, from, player_pos, dt);
 
         // Emit authoritative preview state over `LoopbackTransport` and drain on client half (`editor-sdk-v1` §3).
         if let Ok(resp_bytes) = serde_json::to_vec(&PieServerPacket::PlayerState {
@@ -4597,6 +4618,7 @@ end
     /// True if any open map or script has unsaved edits.
     pub fn has_any_unsaved_changes(&self) -> bool {
         self.undo.is_dirty()
+            || self.loop_drafts.values().any(|d| d.dirty())
             || self.prefab_drafts.values().any(|d| d.dirty())
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
@@ -4613,6 +4635,9 @@ end
                 .parked_maps
                 .get(&norm)
                 .is_some_and(|map| map.undo.is_dirty());
+        }
+        if let Some(draft) = self.loop_drafts.get(&norm) {
+            return draft.dirty();
         }
         if let Some(draft) = self.prefab_drafts.get(&norm) {
             return draft.dirty();
@@ -4842,6 +4867,18 @@ end
                 kind: ProjectItemKind::Prefab,
                 is_missing: false,
             } => self.save_prefab_draft(rel_path),
+            OpenTabKind::AssetPreview {
+                rel_path,
+                kind: ProjectItemKind::Sound,
+                is_missing: false,
+            } => {
+                if let Some(draft) = self.loop_drafts.get_mut(rel_path)
+                    && draft.dirty()
+                {
+                    draft.save().map_err(SceneSdkError::Io)?;
+                }
+                Ok(())
+            }
             OpenTabKind::AssetPreview { .. } => Ok(()),
         }
     }
@@ -4849,6 +4886,9 @@ end
     #[cfg(not(target_arch = "wasm32"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
         let active = self.current_map_path();
+        for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
+            draft.save().map_err(SceneSdkError::Io)?;
+        }
         let prefabs: Vec<_> = self
             .prefab_drafts
             .iter()
@@ -4945,6 +4985,7 @@ end
         }
         let removed = self.files.open_tabs.remove(tab_index);
         self.prefab_drafts.remove(removed.canonical_path());
+        self.loop_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
             self.parked_maps.remove(&rel_path);
             // With a script selected, its beside-map viewport must still point to an open map.
@@ -4998,6 +5039,7 @@ end
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_project_documents(&mut self) {
         self.prefab_drafts.clear();
+        self.loop_drafts.clear();
         self.parked_maps.clear();
         self.scripts.documents.clear();
         self.scripts.active_script = None;

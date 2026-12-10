@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Studio authors scene triggers and dialogue and previews sprite clips and audio loop points. Entering an authored sensor fires its script in play mode. Saved audio loop points use sample frames.
+
 - Medium and High World2d lighting reconstruct receiver height and shade props with snapped local lamps, spot cones, occlusion, emissive floors and per-sprite receiver masks. Reference lighting preserves painted RGBA bytes on Vulkan and GL. The dense-scene browser benchmark can enforce a device-specific p95 budget.
 
 - A shared post registry runs programmable stages, 2D contact darkening and a ground-plane focus band. Scene transitions include fade, wipe, pixel mosaic, rate-limited flash and custom WGSL. Shake, zoom, flash and UI pulse have independent preferences.

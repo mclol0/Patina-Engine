@@ -103,7 +103,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - Integrate a `Comments (#DBG)` dock into Patina Studio's `20 Hz` `LivePieRuntime` with 1-click `SceneEntityId` selection, scoped TLS bundle upload, and 3D raycast pins (`PinSpace::World3d`).
 - [ ] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**
   - [x] **`E2`:** Drag-and-drop PNG + Aseprite JSON import wizard with live clip preview, dedicated prefab editor tab, multi-select, and copy/paste tile stamp brush.
-  - **`E3`:** Visual trigger/dialogue/animation-state and audio loop-point preview panels.
+  - [x] **`E3`:** Visual trigger/dialogue/animation-state and audio loop-point preview panels.
   - **`E4`:** 3D viewport gizmos (translate/rotate/scale), `.glb` mesh/material inspector preview, and interactive sky/fog/light rig tuning panel.
 
 ---

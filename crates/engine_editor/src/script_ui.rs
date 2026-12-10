@@ -1949,7 +1949,9 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                 ui.add_space(10.0);
             }
 
-            let mut mutation: Option<PendingCardMutation> = None;
+            draw_trigger_controls(ui, studio, &doc_snap.cards, doc_snap.cards_stale);
+            let mut mutation = None;
+            draw_dialogue_panel(ui, &doc_snap.cards, doc_snap.cards_stale, &mut mutation);
 
             for group in &doc_snap.cards {
                 draw_event_card_group(ui, studio, group, font_px, &mut mutation);
@@ -1970,11 +1972,9 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                                 .color(p.text_primary),
                         );
                         ui.label(
-                            RichText::new(
-                                "Click `+ say` in the Outline or switch to `Text` to add an `on interact(player)` block.",
-                            )
-                            .size(12.5)
-                            .color(p.text_secondary),
+                            RichText::new("Choose Add event trigger to create a handler.")
+                                .size(12.5)
+                                .color(p.text_secondary),
                         );
                     });
             }
@@ -1988,10 +1988,8 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                         studio.toggle_active_script_card_bool(span, val);
                     }
                     PendingCardMutation::AppendSay { handler_span } => {
-                        studio.append_active_script_card_say(
-                            handler_span,
-                            "Welcome to Meadowbrook!",
-                        );
+                        studio
+                            .append_active_script_card_say(handler_span, "Welcome to Meadowbrook!");
                     }
                     PendingCardMutation::JumpToText { span } => {
                         studio.scripts.reveal_span_in_text_editor(span);
@@ -1999,6 +1997,108 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                 }
             }
         });
+}
+
+fn draw_trigger_controls(
+    ui: &mut egui::Ui,
+    studio: &mut StudioState,
+    groups: &[engine_script::EventCardGroup],
+    stale: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.menu_button("Add event trigger", |ui| {
+            let registry = &studio.scripts.behavior_registry;
+            let triggers = registry
+                .triggers()
+                .map(|t| {
+                    let exists = groups.iter().any(|g| {
+                        registry
+                            .resolve_trigger(&g.trigger)
+                            .is_some_and(|r| r.id == t.id)
+                    });
+                    (t.clone(), exists)
+                })
+                .collect::<Vec<_>>();
+            for (trigger, exists) in triggers {
+                if ui
+                    .add_enabled(!stale && !exists, egui::Button::new(trigger.label))
+                    .on_hover_text(trigger.help)
+                    .clicked()
+                {
+                    studio.last_error_banner = studio.add_script_event(&trigger.id).err();
+                    ui.close();
+                }
+            }
+        });
+        if let Some(owner) = studio.scripts.owner_entity
+            && groups
+                .iter()
+                .any(|g| matches!(g.trigger.as_str(), "enter_zone" | "patina.enter_zone"))
+            && ui
+                .button("Set owner as trigger area")
+                .on_hover_text("Edit the sensor size and offset in the map inspector.")
+                .clicked()
+        {
+            studio.last_error_banner = studio
+                .set_entity_property(
+                    owner,
+                    "engine.collider2d",
+                    "sensor",
+                    serde_json::json!(true),
+                    None,
+                )
+                .err()
+                .map(|e| e.to_string());
+        }
+    });
+}
+
+fn draw_dialogue_panel(
+    ui: &mut egui::Ui,
+    groups: &[engine_script::EventCardGroup],
+    stale: bool,
+    mutation: &mut Option<PendingCardMutation>,
+) {
+    ui.collapsing("Dialogue", |ui| {
+        for group in groups {
+            ui.strong(&group.title);
+            let mut lines = Vec::new();
+            crate::triggers::dialogue_lines(&group.cards, &group.trigger, &mut lines);
+            for line in lines {
+                ui.label(format!("{} → {}", line.branch, line.recipient));
+                if let Some(span) = line.literal {
+                    let mut edit = line.text.to_owned();
+                    if ui
+                        .add_enabled(
+                            !stale,
+                            egui::TextEdit::singleline(&mut edit)
+                                .id(egui::Id::unique(("dialogue_line", span.start))),
+                        )
+                        .changed()
+                    {
+                        *mutation = Some(PendingCardMutation::EditSay { span, text: edit });
+                    }
+                } else {
+                    ui.monospace(line.text);
+                }
+            }
+            let has_recipient = matches!(
+                group.trigger.as_str(),
+                "interact" | "patina.interact" | "enter_zone" | "patina.enter_zone"
+            ) || group.params.iter().any(|p| p == "player");
+            if ui
+                .add_enabled(
+                    !stale && has_recipient,
+                    egui::Button::new("Add dialogue line"),
+                )
+                .clicked()
+            {
+                *mutation = Some(PendingCardMutation::AppendSay {
+                    handler_span: group.span,
+                });
+            }
+        }
+    });
 }
 
 fn draw_event_card_group(

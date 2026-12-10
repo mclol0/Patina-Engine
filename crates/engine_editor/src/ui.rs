@@ -58,6 +58,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    media_preview: crate::media_editor::MediaPreview,
     pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
@@ -160,6 +161,19 @@ pub fn draw_studio_ui(
         return;
     }
 
+    let media_active = studio.pie.is_none()
+        && studio.files.project_root.is_some()
+        && matches!(
+            studio.files.open_tabs.get(studio.files.active_tab),
+            Some(OpenTabKind::AssetPreview {
+                kind: crate::ProjectItemKind::Sprite | crate::ProjectItemKind::Sound,
+                is_missing: false,
+                ..
+            })
+        );
+    if !media_active {
+        ui_state.media_preview.leave();
+    }
     let window_logical_width = root_ui.available_width();
     let compact_width = window_logical_width < 1180.0;
     let tight_toolbar = window_logical_width < 1340.0;
@@ -276,7 +290,19 @@ pub fn draw_studio_ui(
             None
         };
 
-        if let Some((ref rel_path, crate::ProjectItemKind::Prefab, false)) = active_asset_preview {
+        if let Some((
+            ref rel_path,
+            kind @ (crate::ProjectItemKind::Sprite | crate::ProjectItemKind::Sound),
+            false,
+        )) = active_asset_preview
+            && media_active
+        {
+            ui_state
+                .media_preview
+                .show(root_ui, studio, rel_path, kind, dt_secs);
+        } else if let Some((ref rel_path, crate::ProjectItemKind::Prefab, false)) =
+            active_asset_preview
+        {
             crate::prefab_editor::draw_tab(root_ui, studio, ui_state, rel_path);
         } else if let Some((rel_path, kind, is_missing)) = active_asset_preview {
             crate::files_ui::draw_asset_preview_tab_canvas(

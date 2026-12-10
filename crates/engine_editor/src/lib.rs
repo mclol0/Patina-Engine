@@ -10,10 +10,14 @@ pub mod sample;
 pub mod script_workspace;
 mod selection;
 pub use selection::TileStamp;
+mod loop_draft;
 pub mod state;
+mod triggers;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod media_editor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 #[cfg(not(target_arch = "wasm32"))]

@@ -291,6 +291,7 @@ impl ComponentRegistry {
     pub fn with_engine_defaults() -> Self {
         let mut reg = Self::new();
         reg.register(builtin_name_descriptor());
+        reg.register(crate::collider::descriptor());
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
         reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());

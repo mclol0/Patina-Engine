@@ -9,17 +9,17 @@ use engine_sprite::{AnimationPlayer, AnimationSet, AsepriteSheet, AsepriteTag, P
 use crate::StudioState;
 use crate::project_files::{LeftRailMode, ProjectFileEntry, ProjectItemKind};
 
-struct ImportedSprite {
+pub(crate) struct ImportedSprite {
     filename: String,
     png: Vec<u8>,
     json: Option<String>,
-    rgba: ColorImage,
+    pub(crate) rgba: ColorImage,
     animations: Option<(AnimationSet, AnimationPlayer)>,
     ticks: f32,
 }
 
 impl ImportedSprite {
-    fn load(png: &Path, json: Option<&Path>) -> Result<Self, String> {
+    pub(crate) fn load(png: &Path, json: Option<&Path>) -> Result<Self, String> {
         let png_name = png
             .file_name()
             .and_then(|s| s.to_str())
@@ -283,7 +283,7 @@ impl SpriteImportWizard {
     }
 }
 
-fn draw_preview(ui: &mut Ui, s: &mut ImportedSprite, texture: &TextureHandle, dt: f32) {
+pub(crate) fn draw_preview(ui: &mut Ui, s: &mut ImportedSprite, texture: &TextureHandle, dt: f32) {
     if let Some((set, player)) = &s.animations {
         let mut clip = player.clip().unwrap_or_default().to_owned();
         egui::ComboBox::from_label("Clip")
@@ -295,6 +295,22 @@ fn draw_preview(ui: &mut Ui, s: &mut ImportedSprite, texture: &TextureHandle, dt
             });
         if player.clip() != Some(&clip) {
             s.clip(&clip);
+        }
+        if let Some((_, player)) = &mut s.animations {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if player.paused { "Play" } else { "Pause" })
+                    .clicked()
+                {
+                    player.paused = !player.paused;
+                }
+                if ui.button("Restart").clicked() {
+                    player.replay(&clip);
+                }
+                if let Some(i) = player.current_frame() {
+                    ui.label(format!("Frame {}", i + 1));
+                }
+            });
         }
         s.advance(dt);
         ui.ctx()

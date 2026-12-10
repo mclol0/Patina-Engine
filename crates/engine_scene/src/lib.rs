@@ -5,6 +5,7 @@
 //! - Reversible `EditorCommand`s and `UndoStack` with drag coalescing (`merge_with`) (`S7`)
 //! - Isolated Play-In-Editor `PreviewSession` snapshot fork (`S4`) and `SceneValidator` (`S9`).
 
+mod collider;
 pub mod commands;
 pub mod document;
 pub mod ldtk;

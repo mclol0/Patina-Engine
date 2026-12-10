@@ -1127,7 +1127,7 @@ pub fn append_say_card_to_handler(source: &str, handler_span: Span, line_text: &
     }
 
     let recipient = match handler.trigger.as_str() {
-        "interact" | "patina.interact" => {
+        "interact" | "patina.interact" | "enter_zone" | "patina.enter_zone" => {
             let Some((name, _)) = handler.params.first() else {
                 return source.to_owned();
             };
