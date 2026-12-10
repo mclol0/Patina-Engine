@@ -1,0 +1,19 @@
+[package]
+name = "engine_nav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic tile navigation, traversal costs and directed links."
+
+[lints]
+workspace = true
+
+[features]
+agents = ["dep:engine_core", "dep:engine_ecs", "dep:glam"]
+
+[dependencies]
+engine_core = { workspace = true, optional = true }
+engine_ecs = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
+serde.workspace = true
