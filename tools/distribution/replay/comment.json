@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "comment_id": "DBG-20261210-R6TPS1",
+  "created_at_utc": "2026-12-10T21:38:15Z",
+  "session_id": "starter",
+  "local_resolution_only": true,
+  "build": {
+    "engine_git_sha": "unknown",
+    "game_git_sha": "unknown",
+    "git_dirty": false,
+    "build_profile": "debug"
+  },
+  "paused_at_frame": 60,
+  "paused_at_fixed_tick": 60,
+  "pin_space": "World2d",
+  "pin": {
+    "kind": "Point",
+    "window_physical_px": [
+      320.0,
+      180.0
+    ],
+    "window_logical_px": [
+      320.0,
+      180.0
+    ],
+    "region_box_physical_px": null,
+    "scene_texel": [
+      161,
+      91
+    ],
+    "plane_xy": [
+      -160.0,
+      -90.0
+    ],
+    "foot_contact_xy": null,
+    "h_assumption": 0.0,
+    "h_assumption_source": "ground_zero",
+    "world_xyh": [
+      -160.0,
+      -90.0,
+      0.0
+    ],
+    "tile_coord": [
+      -10,
+      -6
+    ]
+  },
+  "camera": {
+    "position": [
+      0.0,
+      12.0
+    ],
+    "zoom": 1,
+    "zoom_steps": 0,
+    "viewport_logical_size": [
+      640,
+      360
+    ],
+    "viewport_surface_size": [
+      640,
+      360
+    ],
+    "viewport_scale": 1,
+    "scene_density": 1,
+    "rig_look_at_xyh": null
+  },
+  "category": "visual",
+  "note": "Meadowbrook after walking and speaking to its guide.",
+  "describer": null,
+  "save_latency_ms": 19.073653999999998,
+  "artifacts": [
+    {
+      "filename": "frame_clean.png",
+      "bytes": 85627,
+      "sha256": "600fa31298e9ce1e28ad9e7317fe61e6c16398542c46f0e667a34dcf09a9311a"
+    },
+    {
+      "filename": "frame_annotated.png",
+      "bytes": 85480,
+      "sha256": "b2569c0d0e4ca11e1a0415f5badbf6039e35287490a4018af622dea3382b6f2e"
+    },
+    {
+      "filename": "session_journal.jsonl",
+      "bytes": 537,
+      "sha256": "6e0e72a80ec7b44bf23bd13ea8b929935203f0ded6054f9dbf58fbcd4724f231"
+    },
+    {
+      "filename": "starting_save_redacted.json",
+      "bytes": 92,
+      "sha256": "21497c29e734a3d2f19d6b90a8692ecc962f2a6144f765b94d43ae44a9c02ac6"
+    }
+  ]
+}

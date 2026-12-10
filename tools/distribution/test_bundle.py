@@ -1,0 +1,105 @@
+import os
+import plistlib
+import tarfile
+import tempfile
+import zipfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import bundle
+from bundle import check_archive, version_notes
+
+
+class ReleaseTests(unittest.TestCase):
+    manifest = '[workspace.package]\nversion = "1.2.3"'
+    changelog = "# Changes\n## [Unreleased]\nPreview changes\n## [1.2.3] - Today\nStable notes\n## [1.2.2]\nOld\n"
+
+    def test_uses_versioned_notes_or_prerelease_changes(self):
+        self.assertEqual("Stable notes\n", version_notes("v1.2.3", self.manifest, self.changelog))
+        self.assertEqual("Preview changes\n", version_notes("v1.2.3-rc.1", self.manifest, self.changelog))
+        named = self.changelog.replace("[Unreleased]", "[1.2.3-rc.1]")
+        self.assertEqual("Preview changes\n", version_notes("v1.2.3-rc.1", self.manifest, named))
+
+    def test_rejects_version_mismatch_invalid_tags_and_missing_notes(self):
+        for tag in ["v1.2.4", "v1.2.03", "1.2.3", "v1.2.3-rc.01", "v1.2.3-", "v1.2.3/evil", "v1.2.3-.."]:
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                version_notes(tag, self.manifest, self.changelog)
+        with self.assertRaisesRegex(ValueError, "missing release notes"):
+            version_notes("v1.2.3", self.manifest, self.changelog.replace("[1.2.3]", "[1.2.0]"))
+
+    def test_checksum_includes_exact_archive_and_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "archive.zip"
+            archive.write_bytes(b"abc")
+            sidecar = archive.with_suffix(".zip.sha256")
+            digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            sidecar.write_text(f"{digest}  archive.zip\n")
+            check_archive(archive)
+            sidecar.write_text(f"{digest}  other.zip\n")
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                check_archive(archive)
+            sidecar.write_text(f"{digest}  archive.zip\n")
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                check_archive(archive)
+
+    def test_archive_layout_and_incomplete_rebuild(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            binaries = work / "build"
+            tag = "v1.2.3-preview.1"
+            downloads = work / "downloads"
+            suffix = ".exe" if os.name == "nt" else ""
+            for source in bundle.TOOLS:
+                file = binaries / (source + suffix)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(source)
+            # The matrix smoke runs the actual binaries and Cargo sources; this fixture
+            # checks that a missing tool cannot replace a previously complete archive.
+            with patch.object(bundle, "copy_sdk", lambda sdk: sdk.mkdir()), \
+                 patch.object(bundle, "copy_notices", lambda dst: dst.mkdir()), \
+                 patch.object(bundle, "assemble_macos_app"):
+                bundle.build(tag, binaries, downloads)
+                archive = downloads / bundle.archive_name(tag)
+                check_archive(archive)
+                original = bundle.checksum(archive)
+                if os.name == "nt":
+                    with zipfile.ZipFile(archive) as packed:
+                        members = set(packed.namelist())
+                else:
+                    with tarfile.open(archive) as packed:
+                        members = set(packed.getnames())
+                required = {
+                    "README.md", "VERSION", "LICENSE-MIT", "LICENSE-APACHE",
+                    "templates/Meadowbrook/scenes/meadowbrook.scene.json",
+                    "examples/starter-replay/session_journal.jsonl",
+                    *(name + suffix for name in bundle.TOOLS.values()),
+                }
+                self.assertTrue({f"{bundle.package_name(tag)}/{name}" for name in required} <= members)
+                (binaries / ("xtask" + suffix)).unlink()
+                with self.assertRaises(FileNotFoundError):
+                    bundle.build(tag, binaries, downloads)
+                check_archive(archive)
+                self.assertEqual(original, bundle.checksum(archive))
+
+    @unittest.skipIf(os.name == "nt", "POSIX app symlinks")
+    def test_macos_launcher_keeps_studio_and_video_helper_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            for name in ("patina-studio", "patina-debug-capture"):
+                (stage / name).write_text(name)
+            with patch("bundle.subprocess.run") as codesign:
+                bundle.assemble_macos_app(stage, "v1.2.3-preview.1")
+            contents = stage / "Patina Studio.app" / "Contents"
+            info = plistlib.loads((contents / "Info.plist").read_bytes())
+            self.assertEqual("1.2.3", info["CFBundleShortVersionString"])
+            self.assertEqual("patina-studio", info["CFBundleExecutable"])
+            for name in ("patina-studio", "patina-debug-capture"):
+                self.assertEqual((stage / name).resolve(), contents / "MacOS" / name)
+            self.assertEqual("codesign", codesign.call_args.args[0][0])
+            self.assertIn("--verify", codesign.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

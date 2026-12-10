@@ -1,0 +1,47 @@
+# Patina Studio and Engine SDK
+
+Extract the entire archive into a writable folder. Open **Patina Studio.app** on macOS, **patina-studio.exe** on Windows, or **patina-studio** on Linux. Apple Silicon builds use a local ad-hoc signature. macOS may ask you to approve the app under Privacy & Security on first launch. The Studio binary and the bundled **overworld** game run without installing Rust. The version of this download is in `VERSION`.
+
+## Open and play the starter project
+
+Copy `templates/Meadowbrook` to a working directory. From the extracted bundle folder run the command below, replacing the project path with your copy. On Windows PowerShell use `.\patina-studio.exe` in place of `./patina-studio`.
+
+```sh
+./patina-studio --project templates/Meadowbrook
+```
+
+Select **Play** in Studio to explore the map. Stop play mode to edit the map and its talking character. The scene and the character’s script live in `scenes/` and `behaviors/` inside the project. The following command replays the three-second walk and conversation against an unmodified starter.
+
+```sh
+./patina-studio --project templates/Meadowbrook --verify-replay examples/starter-replay
+```
+
+## Build and export a game
+
+The full Rust workspace is in `sdk/`. The `overworld` executable is a standalone 2D example. Its Rust source and editable LDtk map are in `sdk/crates/engine/examples/`, alongside examples of sprites, lighting, UI and audio. Install Rust with rustup (see the minimum version in `sdk/Cargo.toml`). Native compilation also requires the system compiler and development libraries listed in `sdk/README.md`. Cargo downloads the locked dependencies on the first build.
+
+This command rebuilds and starts the native Overworld game.
+
+```sh
+cargo run --locked --manifest-path sdk/Cargo.toml -p engine --example overworld --release
+```
+
+To export a game for the web, run these commands from the bundle folder. On Windows use `.\patina-build.exe`.
+
+```sh
+rustup target add wasm32-unknown-unknown
+./patina-build web-build --example overworld --release
+./patina-build web-serve --example overworld --release --port 8080
+```
+
+Open the local URL printed by the server. Publish the generated `sdk/target/web-dist/overworld/` directory on any static web server. If you configure a different Cargo target directory, look for `web-dist/overworld/` there. The web export packages Rust game examples. Studio’s Play command previews saved authoring projects.
+
+For local automation, start the bundled stdio MCP server with `./patina-mcp --stdio --project templates/Meadowbrook --scene scenes/meadowbrook.scene.json`. Supply `--write` for an authoring session that can save edits.
+
+The build tool also provides `atlas-pack` for offline PNG atlas packing and `size-report` for web size checks. Use `patina-proxy-fit` to validate sprite lighting sidecars. Studio locates the adjacent `patina-debug-capture` helper when recording debugger video. Video encoding additionally requires FFmpeg on PATH.
+
+## Reference and licenses
+
+Read `sdk/EDITOR_DESIGN.md` for Studio’s editing model, `sdk/SCRIPTING_DESIGN.md` for character behaviors, and `sdk/ARCHITECTURE.md` for the runtime. Version changes are in `sdk/CHANGELOG.md`. Patina is available under the MIT or Apache 2.0 license. The accompanying `third-party/` directory contains dependency notices. Font notices are in `sdk/docs/studio-design/fonts/`.
+
+The release’s adjacent `.sha256` file contains the SHA-256 and filename of your archive. Compare it to `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.

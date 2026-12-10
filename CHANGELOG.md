@@ -10,6 +10,10 @@ All notable changes to the engine repository are documented in this file.
 
 - Fixed-tick tween clips animate reflected scalar, vector and color fields. Scripts can play a clip in a running game or Studio preview.
 
+### Distribution
+
+- Tagged releases build one native Studio download per OS. Each bundle includes the SDK, tools, editable project, replay, quickstart and SHA-256 checksum.
+
 ### Authoring
 
 - Studio and the local stdio MCP host share tile painting and reflected property edits. The host exposes catalogued schemas, revision-checked transactions, undo/redo and explicit scene saving.

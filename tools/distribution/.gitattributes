@@ -1,0 +1,4 @@
+# The Studio content fingerprint and pin artifact digests include file bytes.
+templates/**/*.pscript text eol=lf
+templates/**/*.json text eol=lf
+replay/** -text

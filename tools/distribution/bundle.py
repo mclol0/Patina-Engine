@@ -1,0 +1,278 @@
+"""Assemble and verify a single, relocatable Patina Studio + Engine SDK download."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+PLATFORMS = {
+    ("Linux", "x86_64"): "linux-x86_64",
+    ("Windows", "amd64"): "windows-x86_64",
+    ("Darwin", "arm64"): "macos-aarch64",
+}
+TOOLS = {
+    "patina-studio": "patina-studio",
+    "patina-mcp": "patina-mcp",
+    "patina-debug-capture": "patina-debug-capture",
+    "patina-proxy-fit": "patina-proxy-fit",
+    "xtask": "patina-build",
+    "examples/overworld": "overworld",
+}
+SDK_FILES = {
+    ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
+    "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "EDITOR_DESIGN.md", "SCRIPTING_DESIGN.md",
+}
+
+
+def version_notes(tag, manifest, changelog):
+    core = tomllib.loads(manifest)["workspace"]["package"]["version"]
+    # Cargo may already carry the full prerelease or just the common SDK base.
+    match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", tag)
+    if not match or core not in (tag[1:], ".".join(match.groups()[:3])):
+        raise ValueError(f"release tag {tag!r} does not match workspace version {core}")
+    prerelease = match[4]
+    if prerelease and any(len(p) > 1 and p.startswith("0") and p.isdigit() for p in prerelease.split(".")):
+        raise ValueError("invalid numeric prerelease identifier")
+    sections = re.split(r"(?m)^## \[([^]\n]+)\][^\n]*\n", changelog)
+    sections = dict(zip(sections[1::2], sections[2::2]))
+    notes = sections.get(tag[1:]) or (sections.get("Unreleased") if prerelease else None)
+    if not notes or not notes.strip():
+        raise ValueError(f"missing release notes in CHANGELOG.md for {tag}")
+    return notes.strip() + "\n"
+
+
+def workspace_data(sdk, full=False):
+    args = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    if full:
+        host = subprocess.check_output(["rustc", "-vV"], text=True)
+        args += ["--filter-platform", re.search(r"(?m)^host: (.+)$", host)[1].strip()]
+    else:
+        args += ["--no-deps"]
+    return json.loads(subprocess.check_output(args, cwd=sdk))
+
+
+def copy_sdk(sdk):
+    members = [Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix() + "/"
+               for p in workspace_data(ROOT)["packages"]]
+    prefixes = tuple(members + ["testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-"])
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    for name in files:
+        if name in SDK_FILES or name.startswith(prefixes):
+            dest = sdk / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, dest)
+
+
+def copy_notices(dest):
+    """Include license declarations and the publisher's accompanying license/notice files."""
+    dest.mkdir()
+    entries = []
+    for package in sorted(workspace_data(ROOT, full=True)["packages"], key=lambda p: p["id"]):
+        if not package["source"]:
+            continue
+        name = f'{package["name"]}-{package["version"]}'
+        source = Path(package["manifest_path"]).parent
+        names = [p for p in source.iterdir() if p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))]
+        if package.get("license_file"):
+            declared = source / package["license_file"]
+            if declared not in names and declared.is_file():
+                names.append(declared)
+        for path in names:
+            to = dest / name / path.name
+            to.parent.mkdir(exist_ok=True)
+            if path.is_dir():
+                shutil.copytree(path, to)
+            else:
+                shutil.copy2(path, to)
+        entries.append({"crate": name, "license": package["license"], "repository": package["repository"]})
+    (dest / "crates.json").write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+
+
+def checksum(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def host_platform():
+    return PLATFORMS[(platform.system(), platform.machine().lower())]
+
+
+def package_name(tag):
+    return f"patina-{tag[1:]}-{host_platform()}"
+
+
+def archive_name(tag):
+    return package_name(tag) + (".zip" if os.name == "nt" else ".tar.gz")
+
+
+def assemble_macos_app(stage, tag):
+    app = stage / "Patina Studio.app"
+    executables = app / "Contents" / "MacOS"
+    executables.mkdir(parents=True)
+    base_version = tag[1:].split("-", 1)[0]
+    info = {
+        "CFBundleExecutable": "patina-studio",
+        "CFBundleIdentifier": "io.github.mclol0.patina-studio",
+        "CFBundleName": "Patina Studio",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": base_version,
+        "CFBundleVersion": base_version,
+        "NSHighResolutionCapable": True,
+    }
+    with (app / "Contents" / "Info.plist").open("wb") as output:
+        plistlib.dump(info, output)
+    # Also keep the documented CLI entry points. The video helper must sit beside Studio.
+    for binary in ("patina-studio", "patina-debug-capture"):
+        installed = executables / binary
+        (stage / binary).rename(installed)
+        (stage / binary).symlink_to(installed.relative_to(stage))
+    subprocess.run(["codesign", "--force", "--sign", "-", executables / "patina-debug-capture"], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", app], check=True)
+
+
+def build(tag, binary_dir, out):
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as temporary:
+        stage = Path(temporary) / package_name(tag)
+        stage.mkdir()
+        copy_sdk(stage / "sdk")
+        suffix = ".exe" if os.name == "nt" else ""
+        for source, dest in TOOLS.items():
+            shutil.copy2(binary_dir / (source + suffix), stage / (dest + suffix))
+        if platform.system() == "Darwin":
+            assemble_macos_app(stage, tag)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            shutil.copy2(ROOT / name, stage / name)
+        shutil.copy2(HERE / "QUICKSTART.md", stage / "README.md")
+        shutil.copytree(HERE / "templates", stage / "templates")
+        shutil.copytree(HERE / "replay", stage / "examples" / "starter-replay")
+        copy_notices(stage / "third-party")
+        (stage / "VERSION").write_text(tag[1:] + "\n", encoding="ascii")
+        archive = out / archive_name(tag)
+        fmt = "zip" if os.name == "nt" else "gztar"
+        built = Path(shutil.make_archive(str(Path(temporary) / "payload"), fmt, stage.parent, stage.name))
+        digest = checksum(built)
+        built.replace(archive)
+        (out / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+        print(f"{archive}: {digest}")
+
+
+def check_archive(path):
+    sidecar = path.with_name(path.name + ".sha256").read_text(encoding="ascii")
+    if sidecar.strip() != f"{checksum(path)}  {path.name}":
+        raise ValueError(f"SHA-256 mismatch for {path.name}")
+
+
+def verify_mcp(executable, project, cwd):
+    scene = "scenes/meadowbrook.scene.json"
+    requests = [
+        {"id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "Patina release smoke", "version": "1"},
+        }},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "scene_summary", "arguments": {}}},
+    ]
+    payload = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
+    result = subprocess.run(
+        [executable, "--stdio", "--project", project, "--scene", scene],
+        cwd=cwd, input=payload, text=True, stdout=subprocess.PIPE, check=True, timeout=30,
+    )
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    summary = responses[-1]["result"]["structuredContent"]
+    template = json.loads((project / scene).read_text(encoding="utf-8"))
+    if summary["name"] != template["name"] or summary["entity_count"] != len(template["entities"]):
+        raise ValueError("the MCP server did not inspect the bundled scene")
+
+
+def verify(tag, archives, scratch, render):
+    archive = archives / archive_name(tag)
+    check_archive(archive)
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as temp:
+        where = Path(temp).resolve()
+        if os.name == "nt":
+            with zipfile.ZipFile(archive) as source:
+                source.extractall(where)
+        else:
+            with tarfile.open(archive, "r:gz") as source:
+                source.extractall(where, filter="data")
+        bundle = where / package_name(tag)
+        if (bundle / "VERSION").read_text().strip() != tag[1:]:
+            raise ValueError("extracted bundle version mismatch")
+        if platform.system() == "Darwin":
+            subprocess.run(["codesign", "--verify", "--strict", bundle / "Patina Studio.app"], check=True)
+        sdk = bundle / "sdk"
+        workspace_data(sdk)
+        suffix = ".exe" if os.name == "nt" else ""
+        studio = bundle / ("patina-studio" + suffix)
+        project = bundle / "templates" / "Meadowbrook"
+        verify_mcp(bundle / ("patina-mcp" + suffix), project, where)
+        report = subprocess.check_output([studio, "--project", project, "--verify-replay",
+                                          bundle / "examples" / "starter-replay"], cwd=where, text=True)
+        if "Verified 1 checkpoints across 60 fixed ticks." not in report:
+            raise ValueError(f"unexpected Studio replay result: {report}")
+        print(report, end="")
+        if render:
+            screenshot = where / "studio.png"
+            subprocess.run([studio, "--headless", "--project", project, "--play", "--size", "640x360",
+                            "--screenshot", screenshot], cwd=where, check=True, timeout=120)
+            with screenshot.open("rb") as img:
+                header = img.read(24)
+            if header[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", header[16:]) != (640, 360):
+                raise ValueError("Studio did not render the requested 640×360 PNG")
+        # A new example that exists only in the extracted SDK catches accidental use of the producer checkout.
+        examples = sdk / "crates" / "engine" / "examples"
+        shutil.copy2(examples / "clear.rs", examples / "distribution_probe.rs")
+        subprocess.run([bundle / ("patina-build" + suffix), "web-build", "--example", "distribution_probe",
+                        "--release"], cwd=where, check=True)
+        output = Path(workspace_data(sdk)["target_directory"]) / "web-dist" / "distribution_probe"
+        if not (output / "index.html").is_file() or not any(output.rglob("*.wasm")):
+            raise ValueError("the extracted SDK did not export a playable web sample")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    command = parser.add_subparsers(dest="command", required=True)
+    notes = command.add_parser("notes")
+    notes.add_argument("--tag", required=True)
+    pack = command.add_parser("pack")
+    pack.add_argument("--tag", required=True)
+    pack.add_argument("--binary-dir", type=Path, required=True)
+    pack.add_argument("--out", type=Path, required=True)
+    test = command.add_parser("verify")
+    test.add_argument("--tag", required=True)
+    test.add_argument("--archives", type=Path, required=True)
+    test.add_argument("--scratch", type=Path, required=True)
+    test.add_argument("--render", action="store_true")
+    args = parser.parse_args()
+    release_notes = version_notes(args.tag, (ROOT / "Cargo.toml").read_text(encoding="utf-8"),
+                                 (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+    if args.command == "notes":
+        print(release_notes, end="")
+    elif args.command == "pack":
+        build(args.tag, args.binary_dir.resolve(), args.out.resolve())
+    else:
+        verify(args.tag, args.archives, args.scratch, args.render)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"release bundle: {error}")

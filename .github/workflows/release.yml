@@ -1,0 +1,152 @@
+name: Patina download
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'tools/distribution/**'
+      - 'tools/xtask/**'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Candidate release tag (blank uses the workspace version with -preview.1)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: version
+        env:
+          CANDIDATE: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            version=$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+            if [[ "$version" != *-* ]]; then version="$version-preview.1"; fi
+            tag="${CANDIDATE:-v$version}"
+          fi
+          python tools/distribution/bundle.py notes --tag "$tag" > release-notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - run: python -m unittest discover -s tools/distribution -v
+
+  package:
+    needs: version
+    name: Bundle and verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: windows-2022
+            platform: windows-x86_64
+          - runner: macos-15
+            platform: macos-aarch64
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux desktop libraries and software Vulkan
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - name: Build Studio, tools and native game
+        run: |
+          cargo build --locked --release --workspace --bins
+          cargo build --locked --release -p engine --example overworld
+      - name: Assemble the SDK and compute its checksum
+        run: python tools/distribution/bundle.py pack --tag "$RELEASE_TAG" --binary-dir target/release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patina-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: patina-${{ matrix.platform }}
+          path: downloaded
+      - name: Extract the download, play a recorded project and export a web game
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+            install -d -m 700 "$XDG_RUNTIME_DIR"
+            args+=(--render)
+          fi
+          python tools/distribution/bundle.py verify --tag "$RELEASE_TAG" --archives downloaded --scratch "$RUNNER_TEMP" "${args[@]}"
+
+  publish:
+    needs: [version, package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: patina-release-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: patina-*
+          path: bundles
+          merge-multiple: true
+      - name: Publish the verified archives together
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python tools/distribution/bundle.py notes --tag "$RELEASE_TAG" > release-notes.md
+          version="${RELEASE_TAG#v}"
+          assets=()
+          for pair in linux-x86_64.tar.gz windows-x86_64.zip macos-aarch64.tar.gz; do
+            archive="patina-$version-$pair"
+            (cd bundles && sha256sum -c "$archive.sha256")
+            assets+=("bundles/$archive" "bundles/$archive.sha256")
+          done
+          flags=()
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          if gh release view "$RELEASE_TAG" --json isDraft > existing.json 2>/dev/null; then
+            jq -e '.isDraft' existing.json >/dev/null || { echo 'Release already published'; exit 1; }
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Patina $version" --notes-file release-notes.md "${flags[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" --clobber "${assets[@]}"
+          gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"

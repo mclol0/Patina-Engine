@@ -1,0 +1,5 @@
+{"kind":"header","schema_version":1,"fixed_hz":20,"session_seed":0,"encounter_seed":0,"starting_unix_secs":0,"starting_area":"Meadowbrook Sample","build":{"engine_git_sha":"unknown","game_git_sha":"unknown","git_dirty":false,"build_profile":"debug"}}
+{"kind":"tick","tick":1,"input":{"movement":[1.0,0.0]}}
+{"kind":"tick","tick":11,"input":{"movement":[0.0,0.0]}}
+{"kind":"tick","tick":30,"intents":[{"action":"interact","target":2}]}
+{"kind":"tick","tick":60,"digest":"ab184498a37d5822be94149dfea0ddba1852c7fcec3e4d36f31efe7e15c9eb79"}
