@@ -2,6 +2,8 @@
 //! ECS extensions over `hecs`: stable network entity mapping (`NetEntityId`, `NetEntityMap`),
 //! entity `Name` labels, and parent-child `Transform` / `Visibility` propagation (`HierarchyPlugin`).
 
+pub mod physics2d;
+
 use std::collections::HashMap;
 
 use engine_core::{

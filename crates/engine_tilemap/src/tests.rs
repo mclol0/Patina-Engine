@@ -686,3 +686,79 @@ fn palette_cycles_follow_the_active_look() {
     });
     assert!(!palette_cycles_enabled(&res, &rw));
 }
+
+#[test]
+fn collision_tiles_match_scene_import_for_offset_int_grid_with_different_cell_size() {
+    use engine_ecs::physics2d::{Aabb2d, CollisionKind, CollisionWorld2d};
+    use engine_scene::SceneDocument;
+
+    let mut source: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    let layers = source["levels"][0]["layerInstances"]
+        .as_array_mut()
+        .unwrap();
+    let collision = layers
+        .iter_mut()
+        .find(|l| l["__identifier"] == "Collision")
+        .unwrap();
+    collision["__gridSize"] = 4.into();
+    collision["__pxTotalOffsetX"] = 1.into();
+    collision["__pxTotalOffsetY"] = 3.into();
+    let source = source.to_string();
+    let project = LdtkProject::from_json(&source, "maps").unwrap();
+    let level = project.level("Level_0").unwrap();
+    let layer = level.layer("Collision").unwrap();
+    let doc = SceneDocument::from_ldtk_json(&source, Some("Level_0")).unwrap();
+    let doc = SceneDocument::from_json(&doc.to_json_pretty().unwrap()).unwrap();
+
+    fn classify(value: i32) -> Option<CollisionKind> {
+        match value {
+            1 => Some(CollisionKind::Sensor),
+            2 => Some(CollisionKind::Solid),
+            _ => None,
+        }
+    }
+    let fields = [
+        layer.collision_tiles(classify).unwrap(),
+        doc.collision_tiles("Collision", classify).unwrap(),
+    ];
+    for field in fields {
+        let mut space = CollisionWorld2d::default();
+        space.tiles.insert(1, field);
+        for y in -1..4 {
+            for x in -1..5 {
+                let tile = IVec2::new(x, y);
+                let p = layer.tile_to_world(tile) + Vec2::splat(1.);
+                let query = Aabb2d::new(p, p + Vec2::splat(1.)).unwrap();
+                for kind in [CollisionKind::Sensor, CollisionKind::Solid] {
+                    assert_eq!(
+                        space.overlap(query, Some(kind)).len(),
+                        usize::from(layer.int_grid(tile).and_then(classify) == Some(kind))
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        level
+            .layer("Ground")
+            .unwrap()
+            .collision_tiles(classify)
+            .is_none()
+    );
+    assert!(doc.collision_tiles("Ground", classify).is_none());
+    let hero = &level.layer("Entities").unwrap().entities[0];
+    let collider = hero.collider2d(CollisionKind::Solid).unwrap();
+    assert_eq!(collider.bounds.min(), glam::DVec2::new(-4., -16.));
+    assert_eq!(collider.bounds.max(), glam::DVec2::new(4., 0.));
+
+    let mut legacy = SceneDocument::new_template("legacy", 8);
+    let layer = legacy.layer_mut("Collision").unwrap();
+    layer.kind = engine_scene::SceneLayerKind::Tiles;
+    layer.set_tile(IVec2::new(-1, 0), 2);
+    let mut space = CollisionWorld2d::default();
+    space
+        .tiles
+        .insert(1, legacy.collision_tiles("Collision", classify).unwrap());
+    let query = Aabb2d::new(Vec2::new(-4., 2.), Vec2::new(-2., 4.)).unwrap();
+    assert_eq!(space.overlap(query, Some(CollisionKind::Solid)).len(), 1);
+}

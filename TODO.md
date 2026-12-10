@@ -53,10 +53,10 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 
 ### 2a. Fixed-step 2D collision and character movement
 
-- [ ] Implement a headless kinematic system in `engine_ecs` with subpixel AABBs, swept tile and static-body collision, wall sliding and character movement helpers.
-- [ ] Emit sensor enter/exit events and support overlap queries and nearest-hit raycasts with deterministic ordering.
-- [ ] Import caller-selected solid and sensor IntGrid codes from LDtk levels and scene documents, preserving signed origins and layer offsets.
-- [ ] Verify fixed-step ECS integration, high-speed movement, contact boundaries, triggers and deterministic replay on native and Wasm.
+- [x] Implement a headless kinematic system in `engine_ecs` with subpixel AABBs, swept tile and static-body collision, wall sliding and character movement helpers.
+- [x] Emit sensor enter/exit events and support overlap queries and nearest-hit raycasts with deterministic ordering.
+- [x] Import caller-selected solid and sensor IntGrid codes from LDtk levels and scene documents, preserving signed origins and layer offsets.
+- [x] Verify fixed-step ECS integration, high-speed movement, contact boundaries, triggers and deterministic replay on native and Wasm.
 
 ---
 

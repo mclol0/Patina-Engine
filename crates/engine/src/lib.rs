@@ -6,6 +6,7 @@
 
 pub use engine_core as core;
 pub use engine_ecs as ecs;
+pub use engine_ecs::physics2d;
 pub use glam;
 pub use log;
 

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use engine_assets::{Asset, TilemapAsset};
+use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionTiles};
 use engine_render::SpriteRect;
 use glam::{IVec2, UVec2, Vec2};
 use serde::Deserialize;
@@ -269,6 +270,17 @@ pub struct EntityInstance {
 }
 
 impl EntityInstance {
+    /// Build a root collider relative to this instance's authored pivot. Spawn with a
+    /// Transform at `self.world`. The game chooses the kind using its fields or tags.
+    pub fn collider2d(&self, kind: CollisionKind) -> Option<Collider2d> {
+        let size = self.size.as_vec2();
+        let min = -self.pivot * size;
+        Some(Collider2d {
+            bounds: Aabb2d::new(min, min + size)?,
+            kind,
+        })
+    }
+
     /// Field `identifier`.
     pub fn field(&self, identifier: &str) -> Option<&FieldValue> {
         find_field(&self.fields, identifier)
@@ -316,6 +328,31 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Convert this IntGrid using game-specific terrain semantics. Zero is always empty.
+    /// Returns `None` for non-IntGrid layers or invalid grid dimensions/data.
+    pub fn collision_tiles(
+        &self,
+        mut classify: impl FnMut(i32) -> Option<CollisionKind>,
+    ) -> Option<CollisionTiles> {
+        let w = usize::try_from(self.size_cells.x).ok()?;
+        let h = usize::try_from(self.size_cells.y).ok()?;
+        if self.kind != LayerKind::IntGrid || self.int_grid.len() != w.checked_mul(h)? {
+            return None;
+        }
+        let mut tiles = CollisionTiles::new(self.origin, self.grid_size)?;
+        for (idx, &value) in self.int_grid.iter().enumerate() {
+            if value != 0
+                && let Some(kind) = classify(value)
+            {
+                let cell = IVec2::new(i32::try_from(idx % w).ok()?, i32::try_from(idx / w).ok()?);
+                if !tiles.set(cell, Some(kind)) {
+                    return None;
+                }
+            }
+        }
+        Some(tiles)
+    }
+
     /// Cell containing world point `world`, floored, so points left of or above the layer give
     /// negative cells.
     pub fn world_to_tile(&self, world: Vec2) -> IVec2 {

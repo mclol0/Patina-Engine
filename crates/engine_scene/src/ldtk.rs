@@ -482,6 +482,8 @@ fn convert_level_to_scene(
                 }
 
                 let mut idoc = TileLayerDoc::new_int_grid(&raw_layer.identifier, 0.0);
+                idoc.int_grid_size =
+                    (raw_layer.grid_size != tile_size).then_some(raw_layer.grid_size);
                 idoc.origin_tile = Some([origin_tile.x, origin_tile.y]);
                 idoc.size_cells = Some([raw_layer.c_wid, raw_layer.c_hei]);
                 idoc.px_offset = px_rem;

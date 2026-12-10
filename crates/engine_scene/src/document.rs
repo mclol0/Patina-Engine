@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use engine_core::{Entity, World};
+use engine_ecs::physics2d::{CollisionKind, CollisionTiles};
 use glam::IVec2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -140,6 +141,9 @@ pub struct TileLayerDoc {
     /// Semantic layer kind (`Tiles` default, `IntGrid`, or `AutoLayer`).
     #[serde(default, skip_serializing_if = "SceneLayerKind::is_tiles")]
     pub kind: SceneLayerKind,
+    /// Imported IntGrid cell size when it differs from the scene-wide grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub int_grid_size: Option<u32>,
     /// Optional signed world-tile origin `[ox, oy]` when authored/imported from a bounded level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_tile: Option<[i32; 2]>,
@@ -172,6 +176,7 @@ impl TileLayerDoc {
             name: name.into(),
             elevation,
             kind: SceneLayerKind::Tiles,
+            int_grid_size: None,
             origin_tile: None,
             size_cells: None,
             px_offset: [0, 0],
@@ -381,10 +386,53 @@ impl SceneDocument {
             tile_layers: vec![
                 TileLayerDoc::new("Ground", 0.0),
                 TileLayerDoc::new("Decor", 0.0),
-                TileLayerDoc::new("Collision", 0.0),
+                TileLayerDoc::new_int_grid("Collision", 0.0),
             ],
             entities: BTreeMap::new(),
         }
+    }
+
+    /// Build a sparse collision field in world pixels from an explicitly selected IntGrid.
+    /// Older Studio template scenes encode their named Collision layer as ordinary tiles.
+    /// Game code maps non-zero cell values to solid, sensor or empty.
+    pub fn collision_tiles(
+        &self,
+        name: &str,
+        mut classify: impl FnMut(i32) -> Option<CollisionKind>,
+    ) -> Option<CollisionTiles> {
+        let layer = self.layer(name)?;
+        if layer.kind != SceneLayerKind::IntGrid
+            && !(layer.kind == SceneLayerKind::Tiles && name == "Collision")
+        {
+            return None;
+        }
+        let mut tiles = CollisionTiles::new(
+            IVec2::from(layer.px_offset).as_vec2(),
+            layer.int_grid_size.unwrap_or(self.tile_size),
+        )?;
+        let side = TILE_CHUNK_SIDE;
+        for (key, cells) in &layer.chunks {
+            let (x, y) = key.split_once(',')?;
+            let x = x.parse::<i32>().ok()?.checked_mul(side)?;
+            let y = y.parse::<i32>().ok()?.checked_mul(side)?;
+            if cells.len() != (side * side) as usize {
+                return None;
+            }
+            for (i, &value) in cells.iter().enumerate() {
+                if value != 0
+                    && let Some(kind) = classify(value)
+                {
+                    let pos = IVec2::new(
+                        x.checked_add(i as i32 % side)?,
+                        y.checked_add(i as i32 / side)?,
+                    );
+                    if !tiles.set(pos, Some(kind)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(tiles)
     }
 
     /// Extracts `(origin_tile, width, height, row_major_cells)` from `layer_name`, using explicit

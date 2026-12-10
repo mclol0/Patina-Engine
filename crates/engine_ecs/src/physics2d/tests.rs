@@ -1,0 +1,234 @@
+use super::*;
+use engine_core::{App, AppConfig, Time, Transform};
+use std::time::Duration;
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Aabb2d {
+    Aabb2d::new(Vec2::new(x, y), Vec2::new(x + w, y + h)).unwrap()
+}
+fn setup() -> App {
+    let mut app = App::new(AppConfig {
+        fixed_hz: 100.0,
+        worker_threads: Some(1),
+        ..AppConfig::default()
+    });
+    app.add_plugin(Physics2dPlugin);
+    app
+}
+fn character(app: &mut App, pos: Vec2, velocity: Vec2) -> Entity {
+    app.world.spawn((
+        Transform::from_xyz(pos.x, pos.y, 7.0),
+        Collider2d {
+            bounds: rect(0., 0., 2., 2.),
+            kind: CollisionKind::Solid,
+        },
+        Character2d::new(velocity),
+    ))
+}
+fn events(app: &App) -> Vec<SensorEvent2d> {
+    app.resources
+        .events::<SensorEvent2d>()
+        .unwrap()
+        .iter_all_live()
+        .copied()
+        .collect()
+}
+
+#[test]
+fn swept_box_slides_to_first_face_and_ties_prefer_lowest_id() {
+    let mut space = CollisionWorld2d::default();
+    let mut field = CollisionTiles::new(Vec2::new(-10., -10.), 10).unwrap();
+    for y in -2..4 {
+        field.set(IVec2::new(2, y), Some(CollisionKind::Solid));
+    }
+    space.tiles.insert(19, field.clone());
+    space.tiles.insert(3, field);
+    let result = space.move_and_slide(rect(-5., 0., 2., 2.), Vec2::new(10000., 9.), None);
+    assert_eq!(result.applied, DVec2::new(13., 9.));
+    assert_eq!(
+        result.contacts,
+        [
+            Some(ColliderId::Tile {
+                layer: 3,
+                x: 2,
+                y: 1
+            }),
+            None
+        ]
+    );
+    // Exact edge contact gives zero overlap, movement away and parallel movement are free.
+    let at_wall = rect(8., 1., 2., 2.);
+    assert!(space.overlap(at_wall, None).is_empty());
+    assert_eq!(
+        space
+            .move_and_slide(at_wall, Vec2::new(-7., 12.), None)
+            .applied,
+        DVec2::new(-7., 12.)
+    );
+    assert_eq!(
+        space
+            .move_and_slide(rect(25., 1., 2., 2.), Vec2::new(-15., 0.), None)
+            .applied
+            .x,
+        -5.
+    );
+    assert_eq!(
+        space
+            .move_and_slide(rect(9., 1., 2., 2.), Vec2::new(-15., 0.), None)
+            .applied
+            .x,
+        -15.
+    );
+}
+
+#[test]
+fn segment_queries_find_nearest_solid_or_sensor_and_handle_parallel_and_point_cases() {
+    let mut s = CollisionWorld2d::default();
+    let mut field = CollisionTiles::new(Vec2::new(-1., 0.), 4).unwrap();
+    field.set(IVec2::new(-2, 1), Some(CollisionKind::Sensor));
+    field.set(IVec2::new(0, 1), Some(CollisionKind::Solid));
+    s.tiles.insert(4, field);
+    let start = Vec2::new(-12., 6.);
+    let end = Vec2::new(12., 6.);
+    let hit = s.raycast(start, end, None, None).unwrap();
+    assert_eq!(
+        hit,
+        RayHit2d {
+            collider: ColliderId::Tile {
+                layer: 4,
+                x: -2,
+                y: 1
+            },
+            fraction: 3. / 24.,
+            normal: IVec2::NEG_X
+        }
+    );
+    assert_eq!(
+        s.raycast(end, start, Some(CollisionKind::Solid), None)
+            .unwrap()
+            .normal,
+        IVec2::X
+    );
+    assert!(
+        s.raycast(Vec2::new(start.x, 3.), Vec2::new(end.x, 3.), None, None)
+            .is_none()
+    );
+    let inside = Vec2::new(0., 5.);
+    assert_eq!(
+        s.raycast(inside, inside, None, None).unwrap().normal,
+        IVec2::ZERO
+    );
+    assert!(s.raycast(inside, Vec2::NAN, None, None).is_none());
+    assert!(Aabb2d::new(Vec2::NAN, Vec2::ONE).is_none());
+    assert!(Aabb2d::new(Vec2::ZERO, Vec2::splat(0.0001)).is_none());
+}
+
+#[test]
+fn triggers_follow_actual_sliding_path_and_release_on_unload_or_despawn() {
+    let mut app = setup();
+    let actor = character(&mut app, Vec2::ZERO, Vec2::new(2000., 1000.));
+    let mut field = CollisionTiles::new(Vec2::ZERO, 2).unwrap();
+    // The X path crosses sensor 2 and stops at x=10. The Y path crosses sensor (5,2)
+    // and ends inside (5,5). Cell (2,2) lies in the broadphase box, outside the actual path.
+    for cell in [(2, 0), (2, 2), (5, 2), (5, 5)] {
+        field.set(IVec2::new(cell.0, cell.1), Some(CollisionKind::Sensor));
+    }
+    field.set(IVec2::new(6, 0), Some(CollisionKind::Solid));
+    app.resources
+        .get_mut::<CollisionWorld2d>()
+        .unwrap()
+        .tiles
+        .insert(1, field);
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    assert_eq!(
+        app.world.get::<&Transform>(actor).unwrap().position,
+        glam::Vec3::new(10., 10., 7.)
+    );
+    let e = events(&app);
+    let tile = |x, y| ColliderId::Tile { layer: 1, x, y };
+    let phases: Vec<_> = e.iter().map(|e| (e.sensor, e.phase)).collect();
+    use SensorPhase::*;
+    assert_eq!(
+        phases,
+        [
+            (tile(2, 0), Enter),
+            (tile(2, 0), Exit),
+            (tile(5, 2), Enter),
+            (tile(5, 2), Exit),
+            (tile(5, 5), Enter)
+        ]
+    );
+    assert!(e.iter().all(|e| e.character == actor && e.tick == 1));
+    app.world.get::<&mut Character2d>(actor).unwrap().velocity = Vec2::ZERO;
+    app.resources
+        .get_mut::<CollisionWorld2d>()
+        .unwrap()
+        .tiles
+        .clear();
+    let door = app.world.spawn((
+        Transform::from_xy(10., 10.),
+        Collider2d {
+            bounds: rect(0., 0., 4., 4.),
+            kind: CollisionKind::Sensor,
+        },
+    ));
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    assert_eq!(
+        events(&app)
+            .iter()
+            .map(|e| (e.sensor, e.phase))
+            .collect::<Vec<_>>(),
+        [(tile(5, 5), Exit), (ColliderId::Entity(door), Enter)]
+    );
+    app.world.despawn(actor).unwrap();
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    assert_eq!(
+        events(&app),
+        [SensorEvent2d {
+            tick: 3,
+            character: actor,
+            sensor: ColliderId::Entity(door),
+            phase: Exit
+        }]
+    );
+}
+
+#[test]
+fn replay_preserves_subpixel_motion_across_frame_partitions_and_large_world_coordinates() {
+    fn run(frame_ms: u64) -> (u64, [u32; 2]) {
+        let mut app = setup();
+        app.add_plugin(Physics2dPlugin);
+        let actor = character(&mut app, Vec2::new(131072., 0.), Vec2::new(0.375, -0.125));
+        for _ in 0..(1000 / frame_ms) {
+            app.tick_frame_with_dt(Duration::from_millis(frame_ms));
+        }
+        let p = app.world.get::<&Transform>(actor).unwrap().xy();
+        (
+            app.resources.get::<Time>().unwrap().fixed_tick_count(),
+            [p.x.to_bits(), p.y.to_bits()],
+        )
+    }
+    let pin = (
+        100,
+        [(131_072.0_f32 + 0.375).to_bits(), (-0.125_f32).to_bits()],
+    );
+    assert_eq!(run(5), pin);
+    assert_eq!(run(40), pin);
+}
+
+#[test]
+fn entity_colliders_block_later_movers_and_support_ignoring_self() {
+    let mut app = setup();
+    let a = character(&mut app, Vec2::ZERO, Vec2::new(400., 0.));
+    let b = character(&mut app, Vec2::new(6., 0.), Vec2::new(-400., 0.));
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    let first = app.world.get::<&Character2d>(a).unwrap();
+    let second = app.world.get::<&Character2d>(b).unwrap();
+    assert_eq!(first.movement.applied, DVec2::new(4., 0.));
+    assert_eq!(second.movement.applied, DVec2::ZERO);
+    assert_eq!(second.movement.contacts[0], Some(ColliderId::Entity(a)));
+    let space = app.resources.get::<CollisionWorld2d>().unwrap();
+    let hit = space
+        .raycast(Vec2::new(5., 1.), Vec2::new(9., 1.), None, Some(a))
+        .unwrap();
+    assert_eq!(hit.collider, ColliderId::Entity(b));
+}

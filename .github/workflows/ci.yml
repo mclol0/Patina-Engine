@@ -206,4 +206,7 @@ jobs:
       - name: engine_camera & engine_mesh tests under wasmtime
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-        run: cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
+        run: |
+          cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
+          cargo test --locked -p engine_ecs --target wasm32-wasip1 --lib physics2d
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere

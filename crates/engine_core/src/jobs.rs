@@ -891,6 +891,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::time::Duration;
 
     #[test]
