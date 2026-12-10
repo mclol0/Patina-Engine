@@ -44,6 +44,20 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 check_archive(archive)
 
+    def test_windows_zip_keeps_pre_1980_dependency_notices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "patina"
+            notice = stage / "third-party" / "example" / "LICENSE"
+            notice.parent.mkdir(parents=True)
+            notice.write_bytes(b"dependency notice")
+            os.utime(notice, (86_400, 86_400))
+            archive = bundle.archive_payload(stage, root, windows=True)
+            with zipfile.ZipFile(archive) as output:
+                entry = output.getinfo("patina/third-party/example/LICENSE")
+                self.assertEqual(entry.date_time[:3], (1980, 1, 1))
+                self.assertEqual(output.read(entry), notice.read_bytes())
+
     def test_archive_layout_and_incomplete_rebuild(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)

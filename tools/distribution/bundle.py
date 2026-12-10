@@ -145,6 +145,18 @@ def assemble_macos_app(stage, tag):
     subprocess.run(["codesign", "--verify", "--strict", app], check=True)
 
 
+def archive_payload(stage, temp, windows):
+    if windows:
+        archive = temp / "payload.zip"
+        # Cargo packages preserve upstream file dates. ZIP stores years 1980 through 2107.
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
+                             strict_timestamps=False) as output:
+            for entry in sorted(stage.rglob("*")):
+                output.write(entry, entry.relative_to(stage.parent))
+        return archive
+    return Path(shutil.make_archive(str(temp / "payload"), "gztar", stage.parent, stage.name))
+
+
 def build(tag, binary_dir, out):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as temporary:
@@ -164,8 +176,7 @@ def build(tag, binary_dir, out):
         copy_notices(stage / "third-party")
         (stage / "VERSION").write_text(tag[1:] + "\n", encoding="ascii")
         archive = out / archive_name(tag)
-        fmt = "zip" if os.name == "nt" else "gztar"
-        built = Path(shutil.make_archive(str(Path(temporary) / "payload"), fmt, stage.parent, stage.name))
+        built = archive_payload(stage, Path(temporary), windows=os.name == "nt")
         digest = checksum(built)
         built.replace(archive)
         (out / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n", encoding="ascii")
@@ -274,5 +285,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
-        sys.exit(f"release bundle: {error}")
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError, shutil.Error) as error:
+        message = f"release bundle: {type(error).__name__}: {error}"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=Patina package::{escaped}", flush=True)
+        sys.exit(message)
