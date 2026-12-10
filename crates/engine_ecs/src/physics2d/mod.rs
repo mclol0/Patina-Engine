@@ -10,7 +10,7 @@
 
 use engine_core::Entity;
 use glam::{DVec2, IVec2, Vec2};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod step;
 pub use step::{Character2d, Physics2dPlugin, SensorEvent2d, SensorPhase, step_physics2d};
@@ -88,6 +88,12 @@ pub enum ColliderId {
         x: i32,
         y: i32,
     },
+    /// A cell in world-space terrain owned by an ECS entity (including a streamed area).
+    EntityTile {
+        entity: Entity,
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Sparse, signed grid with an explicit world origin. Queries visit occupied rows/cells within
@@ -127,7 +133,12 @@ impl CollisionTiles {
         true
     }
 
-    fn visit(&self, layer: u32, area: Aabb2d, f: &mut impl FnMut(ColliderId, Collider2d)) {
+    fn visit(
+        &self,
+        area: Aabb2d,
+        id: impl Fn(i32, i32) -> ColliderId,
+        f: &mut impl FnMut(ColliderId, Collider2d),
+    ) {
         // Include faces at either endpoint for contact and ray queries.
         let low = ((area.min - self.origin) / self.size).ceil() - 1.0;
         let high = ((area.max - self.origin) / self.size).floor();
@@ -135,7 +146,7 @@ impl CollisionTiles {
             for (&x, &kind) in row.range(low.x as i32..=high.x as i32) {
                 let min = self.origin + IVec2::new(x, y).as_dvec2() * self.size;
                 f(
-                    ColliderId::Tile { layer, x, y },
+                    id(x, y),
                     Collider2d {
                         kind,
                         bounds: Aabb2d {
@@ -148,6 +159,11 @@ impl CollisionTiles {
         }
     }
 }
+
+/// World-space sparse terrain owned by this entity. Entities carrying this component can
+/// be added or removed between ticks. The snapshot shares each grid's cells immutably.
+#[derive(Debug, Clone)]
+pub struct TileCollider2d(pub Arc<CollisionTiles>);
 
 /// Result of a character move. Contacts are ordered X then Y. When equally near, the
 /// smallest collider ID wins.
@@ -171,6 +187,16 @@ pub struct CollisionWorld2d {
     /// Stable layer IDs permit atomic replacement/unload when an area streams in or out.
     pub tiles: BTreeMap<u32, CollisionTiles>,
     entities: BTreeMap<Entity, Collider2d>,
+    entity_tiles: BTreeMap<Entity, Arc<CollisionTiles>>,
+}
+
+impl ColliderId {
+    fn owner(self) -> Option<Entity> {
+        match self {
+            Self::Entity(entity) | Self::EntityTile { entity, .. } => Some(entity),
+            Self::Tile { .. } => None,
+        }
+    }
 }
 
 impl CollisionWorld2d {
@@ -181,7 +207,10 @@ impl CollisionWorld2d {
             }
         }
         for (&layer, tiles) in &self.tiles {
-            tiles.visit(layer, area, &mut f);
+            tiles.visit(area, |x, y| ColliderId::Tile { layer, x, y }, &mut f);
+        }
+        for (&entity, tiles) in &self.entity_tiles {
+            tiles.visit(area, |x, y| ColliderId::EntityTile { entity, x, y }, &mut f);
         }
     }
 
@@ -216,7 +245,7 @@ impl CollisionWorld2d {
             self.visit(area.union(area.moved(motion)), |id, c| {
                 let b = c.bounds;
                 if c.kind != CollisionKind::Solid
-                    || Some(id) == ignore.map(ColliderId::Entity)
+                    || ignore.is_some() && id.owner() == ignore
                     || b.min[cross] >= area.max[cross]
                     || area.min[cross] >= b.max[cross]
                 {
@@ -263,7 +292,7 @@ impl CollisionWorld2d {
                 max: start.max(end),
             },
             |id, c| {
-                if kind.is_some_and(|k| k != c.kind) || Some(id) == ignore.map(ColliderId::Entity) {
+                if kind.is_some_and(|k| k != c.kind) || ignore.is_some() && id.owner() == ignore {
                     return;
                 }
                 let (mut enter, mut exit) = (0.0_f64, 1.0_f64);

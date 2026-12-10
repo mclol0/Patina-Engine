@@ -331,3 +331,92 @@ fn shared_ldtk_header_streams_only_the_selected_external_level() {
     );
     assert_eq!(status(&app, "west"), &AreaState::Active);
 }
+
+#[test]
+fn streamed_ldtk_and_studio_terrain_participate_in_fixed_collision_and_leave_with_the_area() {
+    use engine::physics2d::{Aabb2d, ColliderId, CollisionKind, CollisionWorld2d, Physics2dPlugin};
+    use engine::streaming::AreaCollisionRules;
+    let dir = Fixture::new("terrain");
+    dir.write(
+        "west.ldtk",
+        include_bytes!("../../engine_tilemap/tests/fixtures/small.ldtk"),
+    );
+    dir.write(
+        "terrain.png",
+        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+    );
+    let mut east = SceneDocument::new_template("east", 8);
+    east.layer_mut("Collision")
+        .unwrap()
+        .set_tile(glam::IVec2::new(6, 0), 2);
+    dir.write("east.scene.json", east.to_json_pretty().unwrap());
+    let mut manifest = AssetManifest::default();
+    manifest
+        .bundles
+        .insert("west".into(), bundle(&["west.ldtk"]));
+    manifest
+        .bundles
+        .insert("east".into(), bundle(&["east.scene.json"]));
+    let mut app = dir.setup(manifest);
+    app.add_plugin(Physics2dPlugin);
+    app.resources
+        .get_mut::<AreaCollisionRules>()
+        .unwrap()
+        .set_layer(
+            "Collision",
+            [(1, CollisionKind::Solid), (2, CollisionKind::Sensor)],
+        );
+    let camera = app.world.spawn((Camera2d::default(),));
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    let query = |x: f32, y: f32| Aabb2d::new(Vec2::new(x, y), Vec2::new(x + 1., y + 1.)).unwrap();
+    let space = app.resources.get::<CollisionWorld2d>().unwrap();
+    let hit = space
+        .raycast(
+            Vec2::new(-20., -4.),
+            Vec2::new(0., -4.),
+            Some(CollisionKind::Solid),
+            None,
+        )
+        .unwrap();
+    let ColliderId::EntityTile { entity: west, .. } = hit.collider else {
+        panic!("expected streamed field");
+    };
+    assert_eq!(hit.fraction, 0.2);
+    assert!(
+        space
+            .raycast(
+                Vec2::new(-20., -4.),
+                Vec2::new(0., -4.),
+                Some(CollisionKind::Solid),
+                Some(west)
+            )
+            .is_none()
+    );
+    assert_eq!(
+        space
+            .overlap(query(9., -4.), Some(CollisionKind::Sensor))
+            .len(),
+        1
+    );
+    app.world.get::<&mut Camera2d>(camera).unwrap().position = Vec2::new(51., 2.);
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    let space = app.resources.get::<CollisionWorld2d>().unwrap();
+    assert!(!app.world.contains(west));
+    assert!(space.overlap(query(-15., -4.), None).is_empty());
+    assert!(space.overlap(query(9., -4.), None).is_empty());
+    assert!(matches!(
+        space
+            .overlap(query(50., 2.), Some(CollisionKind::Sensor))
+            .as_slice(),
+        [ColliderId::EntityTile { .. }]
+    ));
+    assert!(
+        space
+            .overlap(query(50., 2.), Some(CollisionKind::Solid))
+            .is_empty()
+    );
+}

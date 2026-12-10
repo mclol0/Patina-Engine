@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Streamed LDtk and Studio regions can publish authored solid and sensor tiles to the fixed-step collision world. Eviction removes the region’s terrain without disturbing neighbouring areas or independently installed grids.
+
 - The browser asset loader can decode eligible opaque PNGs with ImageBitmap. Indexed, translucent, tagged and high-depth images keep the engine decoder to preserve artwork bytes.
 
 - `cargo xtask atlas-pack <output.json> <input-directory>` packs trimmed PNGs without rotation into a bounded WebGL2 atlas. Runtime frame origins are preserved, including for empty sprites.

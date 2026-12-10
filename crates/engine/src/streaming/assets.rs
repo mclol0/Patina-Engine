@@ -4,8 +4,10 @@ use std::{
     sync::Arc,
 };
 
+use super::AreaCollisionRules;
 use engine_assets::{Asset, AssetLoadState, AssetServer, Handle, ImageAsset, TilemapAsset};
 use engine_core::{Entity, World};
+use engine_ecs::physics2d::{CollisionTiles, TileCollider2d};
 use engine_scene::{ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument};
 use engine_tilemap::{LdtkProject, Tilemap, TilemapConfig};
 
@@ -288,9 +290,12 @@ impl Bundle {
         &mut self,
         world: &mut World,
         server: &AssetServer,
+        terrain: &AreaCollisionRules,
         registry: &ComponentRegistry,
         defaults: &PrefabRegistry,
     ) -> Result<Vec<Entity>, String> {
+        // Validate all terrain before publishing any scene entities, visual chunks or colliders.
+        let fields = self.terrain(server, terrain)?;
         let mut prefabs = defaults.clone();
         for handle in &self.prefabs {
             prefabs.register(server.get(handle).expect("ready prefab").0.clone());
@@ -311,7 +316,61 @@ impl Bundle {
         for map in &mut self.maps {
             entities.push(world.spawn((map.built.take().expect("ready tilemap"),)));
         }
+        for field in fields {
+            entities.push(world.spawn((TileCollider2d(Arc::new(field)),)));
+        }
         Ok(entities)
+    }
+
+    fn terrain(
+        &self,
+        server: &AssetServer,
+        rules: &AreaCollisionRules,
+    ) -> Result<Vec<CollisionTiles>, String> {
+        let mut fields = Vec::new();
+        if rules.layers.is_empty() {
+            return Ok(fields);
+        }
+        for handle in &self.scenes {
+            let scene = &server.get(handle).expect("ready scene").0;
+            for (name, values) in &rules.layers {
+                if scene.layer(name).is_some() {
+                    let field = scene
+                        .collision_tiles(name, |v| values.get(&v).copied())
+                        .ok_or_else(|| {
+                            format!("invalid collision layer {name} in scene {}", scene.name)
+                        })?;
+                    fields.push(field);
+                }
+            }
+        }
+        for map in &self.maps {
+            let tilemap = map.built.as_ref().expect("ready tilemap");
+            for level in tilemap.project().levels() {
+                if tilemap
+                    .config()
+                    .levels
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&level.identifier))
+                {
+                    continue;
+                }
+                for layer in &level.layers {
+                    if let Some(values) = rules.layers.get(&layer.identifier) {
+                        let field = layer
+                            .collision_tiles(|v| values.get(&v).copied())
+                            .ok_or_else(|| {
+                                format!(
+                                    "invalid collision layer {} in level {}",
+                                    layer.identifier, level.identifier
+                                )
+                            })?;
+                        fields.push(field);
+                    }
+                }
+            }
+        }
+        Ok(fields)
     }
 
     pub(super) fn retry_failed(&self, server: &mut AssetServer) {

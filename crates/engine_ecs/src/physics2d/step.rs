@@ -77,6 +77,13 @@ pub fn step_physics2d(world: &mut World, resources: &mut Resources) {
     let dt = time.fixed_delta().as_secs_f64();
     let mut active = resources.remove::<ActiveSensors>().unwrap_or_default();
     let space = resources.get_or_insert_default::<CollisionWorld2d>();
+    space.entity_tiles.clear();
+    space.entity_tiles.extend(
+        world
+            .query::<(Entity, &TileCollider2d)>()
+            .iter()
+            .map(|(id, field)| (id, Arc::clone(&field.0))),
+    );
     space.entities.clear();
     let mut movers = Vec::new();
     for (id, tf, c, body, parent) in world

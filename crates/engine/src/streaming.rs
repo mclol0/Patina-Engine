@@ -11,6 +11,7 @@ use assets::Bundle;
 pub use assets::BundleLoaders;
 use engine_assets::AssetServer;
 use engine_core::{App, Entity, Plugin, Resources, Stage, ViewportConfig, World};
+use engine_ecs::physics2d::CollisionKind;
 use engine_platform::WindowResource;
 use engine_render::{Camera2d, CameraRigComponent, ViewportLayout};
 use engine_scene::{ComponentRegistry, PrefabRegistry};
@@ -32,6 +33,29 @@ impl AreaBounds {
     }
     fn overlaps(&self, point: Vec2, half: Vec2) -> bool {
         self.max.cmpgt(point - half).all() && self.min.cmplt(point + half).all()
+    }
+}
+
+/// Game-authored IntGrid semantics shared by streamed LDtk levels and Studio scenes.
+#[derive(Debug, Default, Clone)]
+pub struct AreaCollisionRules {
+    layers: BTreeMap<String, BTreeMap<i32, CollisionKind>>,
+}
+
+impl AreaCollisionRules {
+    /// Replace one layer's nonzero value map. Unmapped and zero cells stay traversable.
+    pub fn set_layer(
+        &mut self,
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = (i32, CollisionKind)>,
+    ) {
+        self.layers.insert(
+            name.into(),
+            values
+                .into_iter()
+                .filter(|(value, _)| *value != 0)
+                .collect(),
+        );
     }
 }
 
@@ -89,6 +113,7 @@ impl Plugin for AreaStreamingPlugin {
             last_complete_view: BTreeSet::new(),
         });
         app.resources.get_or_insert_default::<BundleLoaders>();
+        app.resources.get_or_insert_default::<AreaCollisionRules>();
         if app.resources.get::<ComponentRegistry>().is_none() {
             app.insert_resource(ComponentRegistry::with_engine_defaults());
         }
@@ -202,6 +227,9 @@ impl AreaStreamer {
                         Ok(true) => match bundle.activate(
                             world,
                             server,
+                            resources
+                                .get::<AreaCollisionRules>()
+                                .expect("installed collision rules"),
                             resources
                                 .get::<ComponentRegistry>()
                                 .expect("installed registry"),
