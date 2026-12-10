@@ -9,6 +9,9 @@ description = "Typed asset handles, async native/web loader, manifests, per-area
 [lints]
 workspace = true
 
+[features]
+glyph-atlas = []
+
 [dependencies]
 engine_core.workspace = true
 png.workspace = true

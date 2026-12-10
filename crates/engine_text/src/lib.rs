@@ -33,6 +33,10 @@
 
 mod bmfont;
 mod draw;
+#[cfg(feature = "modern-text")]
+pub mod modern;
+#[cfg(feature = "modern-text")]
+pub mod modern_atlas;
 pub use engine_core::message::StringKey;
 
 #[cfg(feature = "i18n")]

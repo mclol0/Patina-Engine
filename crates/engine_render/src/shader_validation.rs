@@ -67,6 +67,16 @@ fn check(name: &str, source: &str, entry_points: &[(naga::ShaderStage, &str)]) {
 }
 
 #[test]
+#[cfg(feature = "glyph-atlas")]
+fn msdf_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "glyph_msdf.wgsl",
+        crate::sprite_batch::SPRITE_SHADER,
+        &[(naga::ShaderStage::Fragment, "fs_msdf")],
+    );
+}
+
+#[test]
 fn sprite_shader_is_valid_and_webgl2_translatable() {
     check(
         "sprite.wgsl",

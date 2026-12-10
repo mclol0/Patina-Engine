@@ -398,6 +398,8 @@ impl engine_core::Plugin for TextPlugin {
             res.insert(fonts);
         });
         app.add_extract_system(extract_text2d);
+        #[cfg(feature = "modern-text")]
+        app.add_extract_system(crate::modern_atlas::extract_modern_text2d);
     }
 }
 

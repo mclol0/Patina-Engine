@@ -184,3 +184,127 @@ fn text_line_with_shadow_renders_exact_pixels() {
         assert_eq!(a, want, "output pixel ({x}, {y})");
     }
 }
+
+#[cfg(feature = "modern-text")]
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn msdf_world_matches_hinted_ui_coverage_and_preserves_counters() {
+    use engine_core::{Transform, World};
+    use engine_text::modern::{FontStack, ShapeStyle};
+    use engine_text::modern_atlas::{GlyphAtlas, GlyphMode, ModernText2d, extract_modern_text2d};
+    use glam::Vec2;
+
+    let mut assets = AssetServer::new("");
+    let mut fonts = FontStack::new(
+        "en",
+        &["Patina Demo Latin"],
+        [include_bytes!("../../../testdata/fonts/modern/latin.ttf").to_vec()],
+    )
+    .unwrap();
+    let shaped = fonts
+        .shape(
+            "A",
+            ShapeStyle {
+                font_size: 48.,
+                line_height: 56.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut atlas = GlyphAtlas::new(128, 2).unwrap();
+    let distance = atlas
+        .prepare(&mut fonts, &shaped, GlyphMode::Msdf, &mut assets)
+        .unwrap();
+    let hinted = atlas
+        .prepare(&mut fonts, &shaped, GlyphMode::Raster, &mut assets)
+        .unwrap();
+    assert_eq!(distance.glyphs[0].mode, GlyphMode::Msdf);
+    assert_eq!(hinted.glyphs[0].mode, GlyphMode::Raster);
+    let size = UVec2::new(128, 64);
+    let viewport = ViewportConfig {
+        internal_size: size,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut render = Resources::new();
+    render.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: size.as_vec2() * 0.5,
+            zoom: 1,
+        },
+        viewport: viewport.clone(),
+    });
+    let mut world = World::new();
+    world.spawn((
+        ModernText2d {
+            layout: distance,
+            scale: 1.,
+            tint: Color::WHITE,
+        },
+        Transform::from_xy(10., 0.),
+    ));
+    let mut res = Resources::new();
+    res.insert(assets);
+    extract_modern_text2d(&world, &res, &mut render);
+    let mut quads = Vec::new();
+    hinted.push_ui(&mut quads, Vec2::new(74., 0.), 1., Color::WHITE);
+    render.insert(ExtractedUi {
+        quads,
+        scale: Some(1),
+    });
+    let gpu = GpuContext::new_headless_blocking(&RenderSettings::default()).unwrap();
+    let backend = gpu.adapter.get_info().backend;
+    if let Ok(requested) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
+        assert_eq!(
+            format!("{backend:?}").to_lowercase(),
+            requested.to_lowercase()
+        );
+    }
+    let mut renderer = Renderer::new(gpu, None, &viewport);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = renderer
+        .gpu()
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("modern_text_readback"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let target = ExternalTarget {
+        view: texture.create_view(&Default::default()),
+        size,
+        format,
+    };
+    assert!(renderer.render_to_external(&render, &res, &target).rendered);
+    let rgba = read_texture_rgba8(renderer.gpu(), &texture).unwrap();
+    let mut intersection = 0;
+    let mut union = 0;
+    let mut antialias = 0;
+    for y in 0..size.y {
+        for x in 0..64 {
+            let offset = ((y * size.x + x) * 4) as usize;
+            let msdf = rgba[offset];
+            let raster = rgba[offset + 64 * 4];
+            intersection += u32::from(msdf > 127 && raster > 127);
+            union += u32::from(msdf > 127 || raster > 127);
+            antialias += u32::from(msdf > 12 && msdf < 244);
+        }
+    }
+    eprintln!(
+        "modern text on {backend:?}: intersection {intersection}, union {union}, outline antialias pixels {antialias}"
+    );
+    assert!(
+        intersection > 150 && intersection * 100 > union * 90,
+        "world/UI glyph silhouette mismatch"
+    );
+    assert!(antialias > 24, "unfiltered outline edge");
+}

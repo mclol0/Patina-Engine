@@ -440,6 +440,13 @@ pub struct AudioLoopMeta {
     pub volume_db: Option<f32>,
 }
 
+/// Sampling required by procedurally generated text atlas pages.
+#[cfg(feature = "glyph-atlas")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlyphImageKind {
+    Raster,
+    Msdf,
+}
 /// Raw encoded audio asset plus optional sidecar loop metadata.
 #[derive(Debug, Clone)]
 pub struct AudioAsset {
@@ -506,6 +513,8 @@ struct TypedStorage<T: Asset> {
     states: HashMap<u64, AssetLoadState>,
     by_path: HashMap<String, AssetId<T>>,
     retire: HashSet<u64>,
+    #[cfg(feature = "glyph-atlas")]
+    glyph_kinds: HashMap<u64, GlyphImageKind>,
     pending_events: Vec<AssetEvent<T>>,
 }
 
@@ -518,6 +527,8 @@ impl<T: Asset> Default for TypedStorage<T> {
             states: HashMap::new(),
             by_path: HashMap::new(),
             retire: HashSet::new(),
+            #[cfg(feature = "glyph-atlas")]
+            glyph_kinds: HashMap::new(),
             pending_events: Vec::new(),
         }
     }
@@ -528,6 +539,8 @@ impl<T: Asset> TypedStorage<T> {
         if self.handles.remove(&id.raw).is_none() {
             return false;
         }
+        #[cfg(feature = "glyph-atlas")]
+        self.glyph_kinds.remove(&id.raw);
         self.items.remove(&id.raw);
         self.revisions.remove(&id.raw);
         self.states.remove(&id.raw);
@@ -683,6 +696,26 @@ impl AssetServer {
         handle
     }
 
+    #[cfg(feature = "glyph-atlas")]
+    pub fn insert_glyph_page(
+        &mut self,
+        image: ImageAsset,
+        kind: GlyphImageKind,
+    ) -> Handle<ImageAsset> {
+        let h = self.insert(image);
+        self.storage_mut::<ImageAsset>()
+            .glyph_kinds
+            .insert(h.id().raw(), kind);
+        self.release_when_unused(&h);
+        h
+    }
+    #[cfg(feature = "glyph-atlas")]
+    pub fn glyph_page_kind(&self, image: &Handle<ImageAsset>) -> Option<GlyphImageKind> {
+        self.storage::<ImageAsset>()?
+            .glyph_kinds
+            .get(&image.id().raw())
+            .copied()
+    }
     /// Borrows a loaded asset `T` by handle.
     pub fn get<T: Asset>(&self, handle: &Handle<T>) -> Option<&T> {
         self.storage::<T>()?.items.get(&handle.id.raw)

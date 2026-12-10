@@ -41,6 +41,8 @@ pub struct SpritePrepareStats {
 
 #[derive(Debug)]
 struct GpuImage {
+    #[cfg(feature = "glyph-atlas")]
+    msdf: bool,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     size: UVec2,
@@ -68,6 +70,10 @@ pub(crate) struct GpuTexture {
 pub struct SpriteBatcher {
     pipeline: wgpu::RenderPipeline,
     palette_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "glyph-atlas")]
+    glyph_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "glyph-atlas")]
+    glyph_sampler: wgpu::Sampler,
     camera_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     palette_layout: wgpu::BindGroupLayout,
@@ -90,6 +96,15 @@ pub struct SpriteBatcher {
     split_batch: usize,
 }
 
+#[cfg(feature = "glyph-atlas")]
+pub(crate) const SPRITE_SHADER: &str = concat!(
+    include_str!("shaders/sprite.wgsl"),
+    "\n",
+    include_str!("shaders/glyph_msdf.wgsl")
+);
+#[cfg(not(feature = "glyph-atlas"))]
+const SPRITE_SHADER: &str = include_str!("shaders/sprite.wgsl");
+
 const INITIAL_INSTANCE_CAPACITY: usize = 1024;
 
 impl SpriteBatcher {
@@ -99,7 +114,7 @@ impl SpriteBatcher {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sprite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SPRITE_SHADER.into()),
         });
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sprite_camera_bgl"),
@@ -153,6 +168,21 @@ impl SpriteBatcher {
             "fs_palette",
             "sprite_palette_pipeline",
         );
+        #[cfg(feature = "glyph-atlas")]
+        let glyph_pipeline = create_sprite_pipeline(
+            device,
+            &shader,
+            [&camera_layout, &texture_layout],
+            "fs_msdf",
+            "glyph_msdf_pipeline",
+        );
+        #[cfg(feature = "glyph-atlas")]
+        let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("glyph_linear_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sprite_nearest_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -181,6 +211,10 @@ impl SpriteBatcher {
         Self {
             pipeline,
             palette_pipeline,
+            #[cfg(feature = "glyph-atlas")]
+            glyph_pipeline,
+            #[cfg(feature = "glyph-atlas")]
+            glyph_sampler,
             camera_layout,
             texture_layout,
             palette_layout,
@@ -389,14 +423,25 @@ impl SpriteBatcher {
                 continue;
             };
             let indexed = batch.palette.is_some();
-            if bound_pipeline != Some(indexed) {
+            #[cfg(feature = "glyph-atlas")]
+            let msdf = !indexed && self.images.get(&batch.image).is_some_and(|g| g.msdf);
+            #[cfg(not(feature = "glyph-atlas"))]
+            let msdf = false;
+            if bound_pipeline != Some((indexed, msdf)) {
                 pass.set_pipeline(if indexed {
                     &self.palette_pipeline
                 } else {
+                    #[cfg(feature = "glyph-atlas")]
+                    if msdf {
+                        &self.glyph_pipeline
+                    } else {
+                        &self.pipeline
+                    }
+                    #[cfg(not(feature = "glyph-atlas"))]
                     &self.pipeline
                 });
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                bound_pipeline = Some(indexed);
+                bound_pipeline = Some((indexed, msdf));
             }
             let bytes = u64::from(start) * stride..u64::from(end) * stride;
             pass.set_bind_group(1, bind_group, &[]);
@@ -462,7 +507,14 @@ impl SpriteBatcher {
             return None;
         }
         let asset = assets.get(image)?;
-        match self.upload(gpu, asset) {
+        #[cfg(feature = "glyph-atlas")]
+        let kind = assets.glyph_page_kind(image);
+        match self.upload(
+            gpu,
+            asset,
+            #[cfg(feature = "glyph-atlas")]
+            kind,
+        ) {
             Some(image) => {
                 let size = image.size;
                 self.images.insert(id, image);
@@ -475,7 +527,12 @@ impl SpriteBatcher {
         }
     }
 
-    fn upload(&self, gpu: &GpuContext, asset: &ImageAsset) -> Option<GpuImage> {
+    fn upload(
+        &self,
+        gpu: &GpuContext,
+        asset: &ImageAsset,
+        #[cfg(feature = "glyph-atlas")] kind: Option<engine_assets::GlyphImageKind>,
+    ) -> Option<GpuImage> {
         let uploaded = upload_texture(
             gpu,
             "sprite_image",
@@ -483,6 +540,14 @@ impl SpriteBatcher {
             wgpu::TextureFormat::Rgba8Unorm,
             &asset.rgba8,
         )?;
+        #[cfg(feature = "glyph-atlas")]
+        let sampler = if kind.is_some() {
+            &self.glyph_sampler
+        } else {
+            &self.sampler
+        };
+        #[cfg(not(feature = "glyph-atlas"))]
+        let sampler = &self.sampler;
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sprite_image_bg"),
             layout: &self.texture_layout,
@@ -493,11 +558,13 @@ impl SpriteBatcher {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         });
         Some(GpuImage {
+            #[cfg(feature = "glyph-atlas")]
+            msdf: kind == Some(engine_assets::GlyphImageKind::Msdf),
             _texture: uploaded.texture,
             bind_group,
             size: uploaded.size,

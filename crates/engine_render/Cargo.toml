@@ -10,6 +10,7 @@ description = "Pixel-perfect wgpu 2D/2.5D renderer, integer scaling, camera, spr
 workspace = true
 
 [features]
+glyph-atlas = ["engine_assets/glyph-atlas"]
 materials = ["dep:engine_material", "engine_material/compiler", "dep:serde_json"]
 mesh3d = ["dep:engine_mesh"]
 
