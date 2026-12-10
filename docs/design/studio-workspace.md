@@ -1,6 +1,6 @@
 # Patina Studio workspace
 
-A first-time map maker should be able to open a playable map, paint a path, place a character and walk through the result. The viewport, active tool, current selection and Play control should be identifiable on sight. Use the same vocabulary and command behavior in the native and browser interfaces. This document defines interactions for implementation and review. The [E1 design](../../EDITOR_DESIGN.md) defines the first release scope.
+A first-time map maker should be able to open a playable map, paint a path, place a character and walk through the result. The viewport, active tool, current selection and Play control should be identifiable on sight. Use the same vocabulary and command behavior in the native and browser interfaces. This document defines interactions for implementation and review. The [E1 design](EDITOR_DESIGN.md) defines the first release scope.
 
 ## Open a project
 
@@ -29,7 +29,7 @@ The map tools and the camera operate independently. A creator using keys can rea
 
 ## Read and write behavior
 
-**Add behavior → Talking character** attaches the starter behavior to the selected guide. The script workspace shows a document tab with **Cards** and **Text**, an accessible return to the map, and the same Play control. Selecting a diagnostic opens its source and card. The context help button and F1 show an offline reference beside the document. Closing Help or Problems returns focus to the invoking control. While a preview is running the interface identifies the revision it uses if a newer draft has errors. [Script editor](studio-script-editor.md) · [Patina Script](../../SCRIPTING_DESIGN.md)
+**Add behavior → Talking character** attaches the starter behavior to the selected guide. The script workspace shows a document tab with **Cards** and **Text**, an accessible return to the map, and the same Play control. Selecting a diagnostic opens its source and card. The context help button and F1 show an offline reference beside the document. Closing Help or Problems returns focus to the invoking control. While a preview is running the interface identifies the revision it uses if a newer draft has errors. [Script editor](studio-script-editor.md) · [Patina Script](SCRIPTING_DESIGN.md)
 
 ## Make room for the work
 

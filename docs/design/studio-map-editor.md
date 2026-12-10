@@ -4,7 +4,7 @@
 
 Open the sample and choose **Tiles**. Ground is already selected. Pick a path tile and paint from the player spawn to the gate. The brush outline shows which cells the next click will change. Choose **Place**, pick a villager, and click beside the path. In **Inspector**, give the villager a name. Switch to Collision, paint a fence across the path as one stroke, and leave one opening beside the villager. Press **Play** and walk through the opening. Stop returns to the same selection, camera, and unsaved map. Undo the fence stroke in one action, then save.
 
-This is the entry point for all map projects. Simple mode keeps Tiles, Place, Inspector, Play and the Problems badge visible. Map makers can finish this exercise before opening a hierarchy or choosing a projection. The E1 Studio workflow and its implementation under T-19 retain their existing ownership. The tools and admission tests below are proposals for subsequent work. [E1 Studio design](../../EDITOR_DESIGN.md)
+This is the entry point for all map projects. Simple mode keeps Tiles, Place, Inspector, Play and the Problems badge visible. Map makers can finish this exercise before opening a hierarchy or choosing a projection. The E1 Studio workflow and its implementation under T-19 retain their existing ownership. The tools and admission tests below are proposals for subsequent work. [E1 Studio design](EDITOR_DESIGN.md)
 
 ## Work on the right object
 

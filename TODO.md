@@ -18,11 +18,14 @@ The initial lighting, collision, streaming and editor work predates this expansi
 |---|---|---|
 | 2D-A Foundations | Fixed-tick tween sequences and curves, keyed localization, atomic versioned save slots and migrations, profiling scopes and headless bot fixture | Replay scripted door/panel/prop movement on native and WASI. Switch menu and dialogue locale. Recover a prior save after interruption, then import browser progress on desktop. |
 | 2D-B Movement and brains | Weighted, deterministic grid A* and flow fields, dynamic blockers, behaviour trees, utility scoring and perception | Agents reroute when a door closes. Replay the same choices and routes across native/WASI. |
-| 2D-C World and look authoring | Runtime autotiling, chunk/collision/nav invalidation, authored WGSL materials and pipeline warm-up | Paint across a chunk boundary and verify neighbours, collision and paths. Exercise material fallbacks and prewarmed frames on WebGL2. |
+| 2D-C World and look authoring | Runtime autotiling, chunk/collision/nav invalidation, authored WGSL materials and pipeline warm-up | Paint across a chunk boundary and verify neighbours, collision and paths. Exercise material fallbacks and prewarmed frames on WebGPU and the WebGL2 fallback. |
 | 2D-D Scenes, words and access | Tick-scrubbable cinematics, MSDF/shaped bidirectional text and AccessKit focus/actions | Scrub and replay the same scene. Read mixed RTL/LTR dialogue, navigate a menu with keyboard and assistive technology. |
 | 2D-E Feel and optional dynamics | Isolated Rapier2D evaluation, occlusion/beat-aware audio, haptics and local player slots | Compare kinematic and optional dynamics on the fixed replay and size budgets. Exercise a door filter, musical transition and two independent controllers. |
 | 2D-F Shipping proof | Per-system frame budgets, privacy-allowlisted local crash bundles and play-test bots | CI catches a slowed system and broken route, and a local crash can be reproduced from its bundle. |
 
+- [x] Versioned native and browser save slots, recoverable writes and streamed entity deltas. A real browser reload and desktop reimport preserved the saved town. [Save guide](docs/save-slots.md)
+- [x] Fixed-step profiling and repeatable headless bot sessions. The local MCP host can execute the fixture with explicit permission and read its bounded report.
+- [x] Weighted navigation, dynamic blockers, deterministic physics followers and shared flow fields. The playable town includes a door and a ladder. Scene, LDtk, Studio and MCP paths use the same navigation definition. [Run the town](crates/engine/examples/navigation_town/README.md)
 - [x] 2D-A localized UI and script dialogue. English and Spanish menu switching, pseudo-layout, English/Polish plurals, MCP property edits and WebGL2 rendering are verified. [Localization guide](docs/LOCALIZATION.md).
 - [x] 2D-A fixed-tick tween curves, sequences, parallel tracks and script cues. Play `cargo run -p engine --example tween_gatehouse --features script,ui,render`. Native and WASI replay the same digest.
 
@@ -59,7 +62,7 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 - [x] **Deterministic Camera Rig & Zoom Render Path (`engine_camera`, `engine_render`, `ADR-0009`):** Native/`wasm32-wasip1` bit-exact `CameraRig` (Lock/Spring follow, lookahead, inward-mirrored `0`-leak edge shake, exact bounds, shot stack, replay traces) and 4-slot LRU integer zoom-step render cache.
 - [x] **UI, Bitmap Text, Audio, Input & Accessibility (`engine_ui`, `engine_text`, `engine_audio`, `engine_input`, `engine_platform`, `ADR-0003`, `ADR-0004`):** Retained integer-scaled pixel UI, BMFont + `Typewriter`, 4-bus OGG/WAV mixer with WebAudio gesture auto-unlock, focus-loss input release, and OS `prefers_reduced_motion` across Windows, macOS, Linux (GTK + XDG Portal), and Web.
 - [x] **Patina Studio `E1`, Patina Script & Debugger `S1` (`engine_scene`, `engine_script`, `engine_editor`, `engine_debug`, `ADR-0005`, `ADR-0011`):** Reflection SDK, `*.scene.json`/`*.prefab.json`, `UndoStack`, `< 100 µs` PIE fork, `patina-studio` desktop editor, `.pscript` Cards ↔ Text language + `patina.camera_shake` cues, and `F9` local world-comment pinning with allow-listed `.zip` export.
-- [x] **2D Proxy Lighting Foundations (`T-136 L1` & `L2a-1`, `ADR-0007`):** `LightingSettings`, light/proxy components, CPU lighting mirror (`engine_render::lighting::cpu`), and `patina-proxy-fit` (`tools/proxy_fit`) sidecar v1 schema, importer, and screen-fit checker.
+- [x] **2D Proxy Lighting Foundations (`ADR-0007`):** `LightingSettings`, light/proxy components, CPU lighting mirror (`engine_render::lighting::cpu`), and `patina-proxy-fit` (`tools/proxy_fit`) sidecar v1 schema, importer, and screen-fit checker.
 - [x] **Phase 2 3D Rendering Pipeline `M1`–`M6` (`engine_mesh`, `engine_render --features mesh3d`, `ADR-0010`):** GPU-free 3D math & frustum culling (`M1`), Route A2 `Pbr` + `StylizedBanded` first light (`M2`), hardened untrusted-input `.glb` loader + weld-by-sort MikkTSpace tangents + CPU mipmaps (`M3`), stabilized 1/2-cascade `Depth24Plus` PCF directional shadows (`M4`), local `PointLight2d + LightHeight` & `SpotLight` 3D lights + normal maps + emissive `PostBloom` (`M5`), and early-Z `sky3d.wgsl` procedural sky dome + analytical exponential height fog (`M6`).
 - [x] **CI & Build Tooling (`tools/xtask`, `.github/workflows/ci.yml`):** `cargo metadata` example discovery, `5.0 MB` Brotli `.wasm` budget gate, `cargo-deny` license gate, Vulkan + Mesa GL headless GPU readback CI, and `wasm32-wasip1` determinism CI.
 
@@ -132,7 +135,7 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 ---
 
-### 4. Modular Sans-I/O Multiplayer Stack (`NETWORKING_DESIGN.md`)
+### 4. Modular Sans-I/O Multiplayer Stack (`docs/design/NETWORKING_DESIGN.md`)
 
 - [ ] **`N1` — Sans-I/O Protocol Core & WebSocket Replication (`crates/engine_net`):**
   - Implement the sans-I/O `Endpoint` seam, declarative `Protocol` (messages + per-component sync modes), reliable/unreliable virtual lanes over WebSocket, snapshot interpolation, and `net_sim` link-conditioner + deterministic wire golden tests.
@@ -143,7 +146,7 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 ---
 
-### 5. Patina Studio (`EDITOR_DESIGN.md` `E2`–`E4`) & In-Context Rolling Debugger (`ADR-0011` `S2`–`S4`)
+### 5. Patina Studio (`docs/design/EDITOR_DESIGN.md` `E2`–`E4`) & In-Context Rolling Debugger (`ADR-0011` `S2`–`S4`)
 
 - [ ] **Rolling Debugger `S2` — 30-Second Local H.264 Video Ring (`crates/engine_debug`, external helper):**
   - [x] Add wall-clock-paced `30 Hz` `2×`-logical `COPY_SRC` ring frozen immediately on `F9` `DebugPause`, piped to a standalone helper binary (keeping `#![forbid(unsafe_code)]` intact across all engine crates) to mux `faststart` `clip_30s.mp4` into local debug `.zip` bundles.

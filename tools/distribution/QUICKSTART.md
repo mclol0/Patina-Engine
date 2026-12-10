@@ -45,3 +45,5 @@ The build tool also provides `atlas-pack` for offline PNG atlas packing and `siz
 Read `sdk/EDITOR_DESIGN.md` for Studio’s editing model, `sdk/SCRIPTING_DESIGN.md` for character behaviors, and `sdk/ARCHITECTURE.md` for the runtime. Version changes are in `sdk/CHANGELOG.md`. Patina is available under the MIT or Apache 2.0 license. The accompanying `third-party/` directory contains dependency notices. Font notices are in `sdk/docs/studio-design/fonts/`.
 
 The release’s adjacent `.sha256` file contains the SHA-256 and filename of your archive. Compare it to `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.
+
+Use `patina-save` to inspect and transfer versioned save slots. The [save guide](sdk/docs/save-slots.md) describes native and browser storage. The SDK includes the [Studio design](sdk/docs/design/EDITOR_DESIGN.md) and [scripting reference](sdk/docs/design/SCRIPTING_DESIGN.md).

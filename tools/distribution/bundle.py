@@ -27,6 +27,7 @@ PLATFORMS = {
 TOOLS = {
     "patina-studio": "patina-studio",
     "patina-mcp": "patina-mcp",
+    "patina-save": "patina-save",
     "patina-debug-capture": "patina-debug-capture",
     "patina-proxy-fit": "patina-proxy-fit",
     "xtask": "patina-build",
@@ -34,7 +35,10 @@ TOOLS = {
 }
 SDK_FILES = {
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
-    "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "EDITOR_DESIGN.md", "SCRIPTING_DESIGN.md",
+    "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
+    "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",
+    "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md", "docs/design/NETWORKING_DESIGN.md",
+    "tools/distribution/README.md", "tools/distribution/QUICKSTART.md",
 }
 
 

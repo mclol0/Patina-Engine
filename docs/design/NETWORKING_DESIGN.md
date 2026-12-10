@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | DRAFT v2 for Carbon (2026-11-30): v1 plus two reviews (netcode correctness; coverage and modularity). Every change is listed in the "Review log" at the end. This is the spec Carbon implements. |
 | **Owner's requirement (verbatim)** | "yes...like FPS game if we wanted or MMO if  we wanted... SHARDING style if we wanted for truly  big MMO type games it needs to be flexible and modular" |
-| **Roadmap** | Baseline WebSocket transport (`engine_net`) is shipped; sans-I/O protocol & replication phases (`N1`–`N3`) are tracked in [`TODO.md`](TODO.md). |
+| **Roadmap** | Baseline WebSocket transport (`engine_net`) is shipped; sans-I/O protocol & replication phases (`N1`–`N3`) are tracked in [`TODO.md`](../../TODO.md). |
 | **Basis** | Two competing proposals and three research reports (transports, netcode models, MMO sharding). The base is the layered, sans-I/O toolkit. Grafted onto it: one protocol declaration with per-component sync modes, a space runtime, end-to-end replication acks, and a handoff that moves the client's view without a pop. |
 | **Naming** | In this document `net_x` is short for the package `engine_net_x` in `crates/net/x/`. The existing `engine_net` crate becomes the networking facade. |
 | **Fits the engine as planned** | World model is `hecs` (ADR-0001), single-threaded schedule with the `engine_core::Stage` list in `crates/engine_core/src/app.rs`, fixed step in `engine_core::Time`, `web-time` for clocks, `cargo-deny` allowlist in `deny.toml`. `engine_net` and `engine_steam` are planned crates: they are in the workspace manifest but not yet on disk. |

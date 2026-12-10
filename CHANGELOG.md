@@ -6,6 +6,11 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Save slots retain versioned progress across area unloads. They support interrupted-write recovery and portable import/export between the browser and desktop.
+- Navigation agents can follow weighted routes, cross directed links and share a flow field. The playable town demonstrates rerouting around a closed gate.
+- Games can record fixed-step profile samples and replay a headless input bot. Studio and MCP can inspect the same authored navigation and scene fields.
+- WebGPU uses the adapter’s supported limits and the authored lighting tier. Chromium checks the presented pixels on both WebGPU and WebGL2.
+
 - Game catalogs can drive menu, world and dialogue text with Fluent selectors, per-player language switching and pseudo text. The sample catalog checker reports missing keys and hard-coded dialogue.
 
 - Fixed-tick tween clips animate reflected scalar, vector and color fields. Scripts can play a clip in a running game or Studio preview.

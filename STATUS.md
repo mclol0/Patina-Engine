@@ -8,7 +8,7 @@ The `tween_gatehouse` example runs reflected tween tracks from a script interact
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
-Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). The original batch is on public main; the expanded 2D-A foundations, shared command bus and standalone release packaging are in progress.
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. The Linux and macOS download checks passed. The Windows rerun is pending.
 
 ---
 
@@ -31,7 +31,7 @@ Linux verified the December 10 2D batch locally. The full workspace with `mesh3d
 | **Sprite atlases** | `xtask atlas-pack`, `engine_sprite` | Offline packer produces a shared texture and Aseprite-compatible clip metadata with untrimmed pivots | 2048 × 2048 texture ceiling; browser-native decoding for eligible opaque PNGs with exact-color fallbacks | **Implemented** |
 | **2D GPU particles** | `engine_render::particles` | Fixed-tick seeded emitters, GPU curves, alpha/additive pixel readbacks on Vulkan and GL | Compiles with WebGL2 limits | **Implemented** |
 | **2D Atmosphere** | `engine_core`, `engine_render` | Fixed-tick fronts, forecast seek/restore, weather-driven fog with Vulkan and GL readback | Shared fixed-step simulation | **2D runtime implemented** |
-| **Networking & Steam** | `engine_net`, `engine_steam` | Binary WebSocket transport + `LoopbackTransport` + optional desktop Steam Deck environment probe; sans-I/O `N1`–`N3` replication layers designed in [`NETWORKING_DESIGN.md`](NETWORKING_DESIGN.md) | `web_sys::WebSocket` live (`engine_steam` desktop-only) | **Transport shipped. N1–N3 deferred.** |
+| **Networking & Steam** | `engine_net`, `engine_steam` | Binary WebSocket transport + `LoopbackTransport` + optional desktop Steam Deck environment probe; sans-I/O `N1`–`N3` replication layers designed in [`docs/design/NETWORKING_DESIGN.md`](docs/design/NETWORKING_DESIGN.md) | `web_sys::WebSocket` live (`engine_steam` desktop-only) | **Transport shipped. N1–N3 deferred.** |
 
 ---
 
@@ -58,5 +58,6 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
 | `overworld` | Default | 4,712.8 KiB | 1,034.9 KiB (1.011 MiB) | PASS |
 | `proxy_lighting` | Default | 3,986.1 KiB | 871.5 KiB (0.851 MiB) | PASS |
 | `sprites` | Default | 3,922.8 KiB | 859.0 KiB (0.839 MiB) | PASS |
+| `navigation_town` | `nav` | 4,365.4 KiB | 944.6 KiB (0.922 MiB) | PASS |
 | `localized_menu` | i18n | 4,840.9 KiB | 1,089.4 KiB (1.064 MiB) | PASS |
 | `ui_audio` | Default | 4,652.8 KiB | 1,050.9 KiB (1.026 MiB) | PASS |

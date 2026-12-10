@@ -1,5 +1,6 @@
 import os
 import plistlib
+import re
 import tarfile
 import tempfile
 import zipfile
@@ -43,6 +44,20 @@ class ReleaseTests(unittest.TestCase):
             archive.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 check_archive(archive)
+
+    def test_download_includes_readme_guides_and_their_local_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            sdk = Path(temporary) / "sdk"
+            bundle.copy_sdk(sdk)
+            for guide in ["README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
+                          "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
+                          "docs/design/NETWORKING_DESIGN.md"]:
+                source = sdk / guide
+                for link in re.findall(r"\]\(([^)]+)\)", source.read_text(encoding="utf-8")):
+                    target = link.partition("#")[0]
+                    if target and "://" not in target:
+                        with self.subTest(guide=guide, target=target):
+                            self.assertTrue((source.parent / target).is_file())
 
     def test_windows_zip_keeps_pre_1980_dependency_notices(self):
         with tempfile.TemporaryDirectory() as temporary:

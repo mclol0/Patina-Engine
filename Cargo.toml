@@ -23,7 +23,7 @@ unsafe_code = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-# Core engine crates (@antigravity)
+# Core engine crates
 engine_core = { version = "0.1.0", path = "crates/engine_core" }
 engine_ecs = { version = "0.1.0", path = "crates/engine_ecs" }
 engine_platform = { version = "0.1.0", path = "crates/engine_platform" }
