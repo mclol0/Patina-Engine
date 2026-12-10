@@ -51,6 +51,9 @@ jobs:
         run: |
           npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
           "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+      - name: Check compositor retry rules
+        if: matrix.example == 'oblique_world2d'
+        run: node --test tools/lighting_verify/presentation.test.mjs
       - name: Build the browser scene
         run: cargo run --locked -p xtask -- web-build --example "${{ matrix.example }}"
       - name: Verify primary WebGPU presentation and input

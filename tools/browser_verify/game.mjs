@@ -1,5 +1,6 @@
 // Exercise a real exported SDK example in pinned Chromium, optionally through its software adapters.
 import assert from 'node:assert/strict';
+import {chromiumArgs} from './chromium.mjs';
 import {createRequire} from 'node:module';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
@@ -8,14 +9,7 @@ export async function openGame(name, logicalSize, bundle, backend) {
     assert.ok(bundle && ['webgpu','webgl2'].includes(backend), 'supply web bundle and webgpu or webgl2');
     const require = createRequire(resolve(process.env.PATINA_PLAYWRIGHT_ROOT || '.', 'package.json'));
     const {chromium} = require('playwright');
-    const args = backend === 'webgl2' ? ['--disable-features=WebGPU','--disable-webgpu','--enable-webgl'] : [];
-    if (process.env.PATINA_SOFTWARE_GPU === '1') {
-        if (backend === 'webgpu') {
-            args.push('--enable-unsafe-webgpu','--enable-unsafe-swiftshader','--use-angle=vulkan','--use-vulkan=swiftshader','--enable-features=Vulkan','--disable-vulkan-surface');
-        } else {
-            args.push('--use-angle=swiftshader','--enable-unsafe-swiftshader');
-        }
-    }
+    const args = chromiumArgs(backend, process.env.PATINA_SOFTWARE_GPU === '1');
     const origin='http://127.0.0.1:7315';
     const files = new Map(Object.entries({
         '/':'text/html', ['/'+name+'.js']:'text/javascript', ['/'+name+'_bg.wasm']:'application/wasm',
