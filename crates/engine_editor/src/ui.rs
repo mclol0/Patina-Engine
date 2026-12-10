@@ -60,6 +60,7 @@ pub struct StudioUiInteraction {
     pub variants_expanded_compact: bool,
     media_preview: crate::media_editor::MediaPreview,
     lighting_gizmos: crate::lighting_gizmos::LightingGizmos,
+    pub(crate) comments: crate::comments::StudioComments,
     pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
@@ -195,17 +196,24 @@ pub fn draw_studio_ui(
         }
     }
 
-    // Step Play-In-Editor live world when active!
     if studio.pie.is_some() {
-        let move_vec = gather_play_movement_input(&ctx);
-        studio.step_play(dt_secs, move_vec);
-        if !ctx.egui_wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(Key::E) || i.key_pressed(Key::Space))
-        {
-            let _ = studio.interact_with_nearest_in_play();
+        if ctx.input(|i| i.key_pressed(Key::F9)) && studio.modal.is_none() {
+            ui_state.comments.toggle(studio);
         }
+        let editing = ctx.egui_wants_keyboard_input();
+        let movement = if editing {
+            Vec2::ZERO
+        } else {
+            gather_play_movement_input(&ctx)
+        };
+        let interact =
+            !editing && ctx.input(|i| i.key_pressed(Key::E) || i.key_pressed(Key::Space));
+        ui_state
+            .comments
+            .advance(studio, dt_secs, movement, interact);
         ctx.request_repaint();
     } else {
+        ui_state.comments.stop();
         studio.tick_autosave(dt_secs);
     }
 
@@ -255,7 +263,7 @@ pub fn draw_studio_ui(
 
         if !studio.focus_map_view {
             if studio.ui_mode == UiMode::Advanced {
-                draw_advanced_bottom_dock(root_ui, studio, atlas_tex_id, compact_width);
+                draw_advanced_bottom_dock(root_ui, studio, ui_state, atlas_tex_id, compact_width);
             }
             if compact_width || studio.ui_mode == UiMode::Simple {
                 draw_simple_mode_panels(
@@ -730,6 +738,10 @@ fn draw_title_menu_bar(
                     });
 
                     ui.menu_button("View", |ui| {
+                        if ui.button("Comments (#DBG)").clicked() {
+                            crate::comments::open_dock(studio);
+                            ui.close();
+                        }
                         if ui
                             .button("Project Files Explorer  (Ctrl+Shift+E)")
                             .clicked()
@@ -2097,6 +2109,7 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
 fn draw_advanced_bottom_dock(
     root_ui: &mut Ui,
     studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
     atlas_tex_id: egui::TextureId,
     compact_width: bool,
 ) {
@@ -2116,6 +2129,11 @@ fn draw_advanced_bottom_dock(
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::Problems, prob_label);
                 let undo_label = format!("Undo History ({})", studio.undo.undo_len());
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::UndoHistory, undo_label);
+                ui.selectable_value(
+                    &mut studio.bottom_tab,
+                    BottomTab::Comments,
+                    "Comments (#DBG)",
+                );
                 let console_label = format!("Console ({})", studio.console.len());
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::Console, console_label);
                 if compact_width && ui.button("Back to Simple").clicked() {
@@ -2133,6 +2151,7 @@ fn draw_advanced_bottom_dock(
                     BottomTab::Problems => draw_problems_panel(ui, studio),
                     BottomTab::UndoHistory => draw_undo_history_panel(ui, studio),
                     BottomTab::Console => draw_console_panel(ui, studio),
+                    BottomTab::Comments => ui_state.comments.draw(ui, studio),
                 });
         });
 }

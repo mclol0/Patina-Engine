@@ -107,6 +107,8 @@ pub enum BottomTab {
     UndoHistory,
     /// Timestamped Studio & Play-In-Editor log.
     Console,
+    /// Locally recorded Play-In-Editor comments.
+    Comments,
 }
 
 /// Visual colour scheme for Patina Studio.
@@ -4016,31 +4018,32 @@ impl StudioState {
 
     /// Interacts with the closest scripted entity in Play-In-Editor (`E` / `Space` / `Interact` button).
     pub fn interact_with_nearest_in_play(&mut self) -> Option<(String, String)> {
-        let target_opt = {
-            let pie = self.pie.as_ref()?;
-            let player_pos = pie
-                .session
-                .world()
-                .get::<&Transform>(pie.player_entity)
-                .map(|t| t.position.truncate())
-                .unwrap_or(Vec2::ZERO);
-            let mut best: Option<(SceneEntityId, f32)> = None;
-            for (e, tf, _beh) in pie
-                .session
-                .world()
-                .query::<(Entity, &Transform, &PatinaBehavior)>()
-                .iter()
-            {
-                if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
-                    let d = tf.position.truncate().distance(player_pos);
-                    if best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((sid, d));
-                    }
+        self.interact_with_entity_in_play(self.nearest_play_target()?)
+    }
+
+    pub(crate) fn nearest_play_target(&self) -> Option<SceneEntityId> {
+        let pie = self.pie.as_ref()?;
+        let player_pos = pie
+            .session
+            .world()
+            .get::<&Transform>(pie.player_entity)
+            .map(|t| t.position.truncate())
+            .unwrap_or(Vec2::ZERO);
+        let mut best: Option<(SceneEntityId, f32)> = None;
+        for (e, tf, _beh) in pie
+            .session
+            .world()
+            .query::<(Entity, &Transform, &PatinaBehavior)>()
+            .iter()
+        {
+            if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
+                let d = tf.position.truncate().distance(player_pos);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((sid, d));
                 }
             }
-            best.map(|(sid, _)| sid)
-        };
-        self.interact_with_entity_in_play(target_opt?)
+        }
+        best.map(|(sid, _)| sid)
     }
 
     // ---------------- Patina Script Authoring API (`T-21` S1) ----------------

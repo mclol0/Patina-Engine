@@ -671,6 +671,13 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                 cmd_bufs.push(encoder.finish());
                 gpu.queue.submit(cmd_bufs);
                 gpu.queue.present(surface_frame);
+                finish_comment_capture(
+                    &mut self.ui_state,
+                    &mut self.studio,
+                    &mut gpu.viewport_renderer,
+                    &gpu.device,
+                    &gpu.queue,
+                );
 
                 for id in full_output.textures_delta.free.drain() {
                     gpu.egui_renderer.free_texture(&id);
@@ -1092,15 +1099,33 @@ async fn init_desktop_gpu(
     }
 }
 
-fn save_wgpu_texture_png(
+fn finish_comment_capture(
+    ui: &mut StudioUiInteraction,
+    studio: &mut StudioState,
+    renderer: &mut crate::viewport_gpu::WgpuViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) {
+    if !ui.comments.capture_requested() {
+        return;
+    }
+    let texture = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
+    let result = read_wgpu_rgba(device, queue, &texture, 640, 360, texture.format())
+        .and_then(|pixels| engine_debug::RgbaImage::from_raw(640, 360, pixels))
+        .and_then(|frame| ui.comments.save(studio, &frame));
+    if let Err(e) = result {
+        studio.last_error_banner = Some(e);
+    }
+}
+
+fn read_wgpu_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-    path: &Path,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let bytes_per_pixel = 4u32;
     let unpadded_row = width * bytes_per_pixel;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1169,6 +1194,19 @@ fn save_wgpu_texture_png(
     drop(mapped);
     readback.unmap();
 
+    Ok(rgba)
+}
+
+fn save_wgpu_texture_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    path: &Path,
+) -> Result<(), String> {
+    let rgba = read_wgpu_rgba(device, queue, texture, width, height, format)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1402,6 +1440,13 @@ fn run_headless_patina_studio(
         let mut cmd_bufs = user_cmd_bufs;
         cmd_bufs.push(encoder.finish());
         queue.submit(cmd_bufs);
+        finish_comment_capture(
+            &mut ui_state,
+            &mut studio,
+            &mut viewport_renderer,
+            &device,
+            &queue,
+        );
 
         for id in full_output.textures_delta.free.drain() {
             egui_renderer.free_texture(&id);

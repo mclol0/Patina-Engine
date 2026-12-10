@@ -1,0 +1,560 @@
+//! Studio's 20 Hz local play adapter and stable scene-object comment dock.
+use crate::{
+    BottomTab, StudioState, UiMode, WorkspaceSurface,
+    replay::{self, StudioIntent},
+};
+use engine_core::{Transform, ViewportConfig, jobs::JobCancelToken};
+use engine_debug::{
+    BuildProvenanceV1, CameraSnapshotV1, CommentJsonV1, HAssumptionSource, PinCategory, PinKind,
+    PinSpace, ResolvedPin2d, RgbaImage, SystemClipboard,
+    debug_pins::{
+        WritePinBundleArgs,
+        bundle::{StudioSceneRef, write_studio_pin_bundle},
+        resolve_default_data_root,
+    },
+    replay::{JournalWriter, SessionHeader},
+};
+use engine_render::ViewportLayout;
+use engine_scene::{LdtkEntityMeta, SceneEntityId};
+use glam::{UVec2, Vec2};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct PlayLog {
+    id: String,
+    dir: PathBuf,
+    writer: Option<JournalWriter<File>>,
+    recording_error: Option<String>,
+    script_revisions: std::collections::BTreeMap<String, u64>,
+    cancel: JobCancelToken,
+    tick: u64,
+    accumulator: f64,
+    interactions: usize,
+}
+struct Entry {
+    path: PathBuf,
+    comment: CommentJsonV1,
+}
+#[derive(Default)]
+pub(crate) struct StudioComments {
+    data: Option<PathBuf>,
+    prefix: String,
+    entries: Vec<Entry>,
+    play: Option<PlayLog>,
+    paused: bool,
+    request: bool,
+    note: String,
+    category: PinCategory,
+}
+pub(crate) fn open_dock(studio: &mut StudioState) {
+    studio.ui_mode = UiMode::Advanced;
+    studio.focus_map_view = false;
+    studio.scripts.surface = WorkspaceSurface::Map;
+    studio.bottom_tab = BottomTab::Comments;
+}
+impl StudioComments {
+    fn root(&self) -> PathBuf {
+        self.data
+            .clone()
+            .unwrap_or_else(resolve_default_data_root)
+            .join("debug-sessions")
+    }
+    fn project_prefix(studio: &StudioState) -> String {
+        let root = studio.files.project_root.clone().unwrap_or_else(|| {
+            crate::ScriptWorkspaceState::project_root_for_scene(&studio.scene_path)
+        });
+        let normalized = root.canonicalize().unwrap_or(root);
+        format!(
+            "studio-{}-",
+            &engine_debug::sha256_hex(normalized.to_string_lossy().as_bytes())[..20]
+        )
+    }
+    fn load_entries(&mut self, studio: &StudioState) -> Result<(), String> {
+        self.prefix = Self::project_prefix(studio);
+        self.entries.clear();
+        let sessions = match fs::read_dir(self.root()) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        for ses in sessions
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&self.prefix))
+        {
+            if !ses.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(ses.path().join("comments")) else {
+                continue;
+            };
+            for entry in children.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir())
+                    || !engine_debug::is_valid_comment_id(&entry.file_name().to_string_lossy())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(f) = File::open(path.join("comment.json"))
+                    && let Ok(comment) = serde_json::from_reader::<_, CommentJsonV1>(f)
+                    && comment.comment_id == entry.file_name().to_string_lossy()
+                    && comment.session_id == ses.file_name().to_string_lossy()
+                    && comment.studio_scene.is_some()
+                {
+                    self.entries.push(Entry { path, comment });
+                }
+            }
+        }
+        self.entries.sort_by(|a, b| {
+            b.comment
+                .created_at_utc
+                .cmp(&a.comment.created_at_utc)
+                .then_with(|| b.comment.comment_id.cmp(&a.comment.comment_id))
+        });
+        Ok(())
+    }
+    fn start(&mut self, studio: &mut StudioState) {
+        let prefix = Self::project_prefix(studio);
+        if self.prefix != prefix
+            && let Err(e) = self.load_entries(studio)
+        {
+            studio.last_error_banner = Some(e);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+        let dir = self.root().join(&id);
+        let header = SessionHeader {
+            schema_version: 1,
+            fixed_hz: 20,
+            session_seed: 0,
+            encounter_seed: 0,
+            starting_area: studio.doc.name.clone(),
+            starting_unix_secs: now.as_secs() as i64,
+            build: Default::default(),
+        };
+        let (writer, recording_error) = match replay::start_recording(&dir, studio, header) {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(format!("Journal unavailable: {e}"))),
+        };
+        self.play = Some(PlayLog {
+            id,
+            dir,
+            writer,
+            recording_error,
+            script_revisions: studio.pie.as_ref().unwrap().running_script_revs.clone(),
+            cancel: studio.pie.as_ref().unwrap().session.cancel_token.clone(),
+            tick: 0,
+            accumulator: 0.,
+            interactions: 0,
+        });
+    }
+    pub fn stop(&mut self) {
+        self.play = None;
+        self.paused = false;
+        self.request = false;
+    }
+    pub fn toggle(&mut self, studio: &mut StudioState) {
+        if studio.pie.is_none() {
+            return;
+        }
+        self.paused = !self.paused;
+        if self.paused {
+            open_dock(studio);
+            if let Some(play) = &mut self.play {
+                play.interactions = 0;
+            }
+        }
+    }
+    pub fn advance(&mut self, studio: &mut StudioState, dt: f32, movement: Vec2, interact: bool) {
+        if self.play.as_ref().is_some_and(|s| s.cancel.is_cancelled()) {
+            self.stop();
+        }
+        if self.play.is_none() {
+            self.start(studio);
+        }
+        let play = self.play.as_mut().unwrap();
+        if let Some(pie) = &studio.pie
+            && play.writer.is_some()
+            && (pie.temp_tweak_count > 0 || pie.running_script_revs != play.script_revisions)
+        {
+            play.writer = None;
+            play.recording_error=Some("The preview changed through a temporary property edit or a hot-reloaded script. This pin contains a screenshot only.".to_owned());
+        }
+        if self.paused || !dt.is_finite() {
+            return;
+        }
+        play.accumulator += f64::from(dt.clamp(0., 0.1));
+        play.interactions += usize::from(interact);
+        while play.accumulator >= 0.05 {
+            play.accumulator -= 0.05;
+            play.tick += 1;
+            studio.step_play(0.05, movement);
+            let mut intents = Vec::new();
+            for _ in 0..std::mem::take(&mut play.interactions) {
+                if let Some(target) = studio.nearest_play_target() {
+                    studio.interact_with_entity_in_play(target);
+                    intents.push(StudioIntent::Interact { target });
+                }
+            }
+            if let Some(w) = &mut play.writer
+                && let Err(e) = replay::record_tick(w, studio, play.tick, movement, &intents)
+            {
+                play.recording_error = Some(format!("Journal stopped: {e}"));
+                play.writer = None;
+            }
+        }
+    }
+    pub fn capture_requested(&mut self) -> bool {
+        std::mem::take(&mut self.request)
+    }
+    fn point(studio: &StudioState) -> Result<Vec2, String> {
+        let pie = studio.pie.as_ref().ok_or("Start Play to pin the preview")?;
+        let e = match studio.selected_entity {
+            Some(id) => *pie
+                .session
+                .map
+                .scene_to_ecs
+                .get(&id)
+                .ok_or("Selected entity is absent from preview")?,
+            None => pie.player_entity,
+        };
+        let world = pie.session.world();
+        let xy = world.get::<&Transform>(e).map_err(|e| e.to_string())?.xy();
+        let ts = studio.doc.tile_size.max(1) as f32;
+        Ok(if world.get::<&LdtkEntityMeta>(e).is_ok() {
+            xy
+        } else {
+            xy + Vec2::new(ts * 0.5, ts)
+        })
+    }
+    pub fn save(&mut self, studio: &StudioState, frame: &RgbaImage) -> Result<(), String> {
+        let play = self.play.as_ref().ok_or("No recorded Play session")?;
+        if !self.paused {
+            return Err("Pause a recorded Play session before saving a pin".into());
+        }
+        let xy = Self::point(studio)?;
+        let size = UVec2::new(frame.width, frame.height);
+        let px = (xy - studio.camera.center_world + size.as_vec2() * 0.5).round();
+        if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
+            return Err("The selected object is outside the captured game frame. Frame the object and retry.".into());
+        }
+        let pos = px.to_array();
+        let tile = (xy / (studio.doc.tile_size.max(1) as f32))
+            .floor()
+            .as_ivec2()
+            .to_array();
+        let layout = ViewportLayout::compute(
+            &ViewportConfig {
+                internal_size: size,
+                ..Default::default()
+            },
+            size,
+        );
+        let resolved = ResolvedPin2d {
+            kind: PinKind::Point,
+            pin_space: PinSpace::World2d,
+            window_physical_px: pos,
+            window_logical_px: pos,
+            region_box_physical_px: None,
+            scene_texel: None,
+            plane_xy: Some(xy.to_array()),
+            foot_contact_xy: Some(xy.to_array()),
+            h_assumption: 0.,
+            h_assumption_source: HAssumptionSource::GroundZero,
+            world_xyh: Some(xy.extend(0.).to_array()),
+            tile_coord: Some(tile),
+            sprite_hit: None,
+            describer: None,
+            drawn_layout: layout,
+            effective_zoom_steps: 0,
+        };
+        let saved = write_studio_pin_bundle(
+            WritePinBundleArgs {
+                session_dir: &play.dir,
+                session_id: &play.id,
+                build: BuildProvenanceV1::default(),
+                paused_at_frame: play.tick,
+                paused_at_fixed_tick: play.tick,
+                resolved_pin: &resolved,
+                camera: CameraSnapshotV1 {
+                    position: studio.camera.center_world.to_array(),
+                    zoom: 1,
+                    zoom_steps: 0,
+                    viewport_logical_size: size.to_array(),
+                    viewport_surface_size: size.to_array(),
+                    viewport_scale: 1,
+                    scene_density: 1,
+                    rig_look_at_xyh: None,
+                },
+                category: self.category,
+                note: &self.note,
+                clean_frame: frame,
+                clipboard: &SystemClipboard,
+            },
+            StudioSceneRef {
+                map: studio.current_map_path(),
+                scene_entity_id: studio.selected_entity.map(|i| i.0),
+                replay_unavailable: play.recording_error.clone(),
+            },
+        )?;
+        self.entries.insert(
+            0,
+            Entry {
+                path: saved.comment_dir,
+                comment: saved.comment,
+            },
+        );
+        self.note.clear();
+        Ok(())
+    }
+    fn jump(studio: &mut StudioState, comment: &CommentJsonV1) -> Result<(), String> {
+        let scene = comment
+            .studio_scene
+            .as_ref()
+            .ok_or("Comment has no Studio scene")?;
+        if studio.current_map_path() != scene.map {
+            if studio.pie.is_some() {
+                return Err("Stop Play to open a different map".into());
+            }
+            studio.open_project_file(&scene.map);
+            if studio.current_map_path() != scene.map {
+                return Err(format!("Map {} is unavailable", scene.map));
+            }
+        }
+        if let Some(id) = scene.scene_entity_id {
+            let id = SceneEntityId(id);
+            if !studio.doc.entities.contains_key(&id) {
+                return Err("This entity has been removed from the scene".into());
+            }
+            studio.select_entity(Some(id), false);
+        }
+        if let Some(xy) = comment.pin.plane_xy {
+            studio.camera.center_world = studio
+                .camera
+                .logical_to_view(Vec2::from_array(xy), studio.doc.tile_size as f32);
+        }
+        Ok(())
+    }
+    pub fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) {
+        if self.prefix != Self::project_prefix(studio)
+            && let Err(e) = self.load_entries(studio)
+        {
+            studio.last_error_banner = Some(e);
+        }
+        ui.horizontal(|ui| {
+            if studio.pie.is_some()
+                && ui
+                    .button(if self.paused {
+                        "Resume (F9)"
+                    } else {
+                        "Pause and pin (F9)"
+                    })
+                    .clicked()
+            {
+                self.toggle(studio);
+            }
+            if ui.button("Refresh pins").clicked() {
+                studio.last_error_banner = self.load_entries(studio).err();
+            }
+            if let Some(s) = &self.play {
+                ui.label(format!("Tick {} · 20 Hz", s.tick));
+                if let Some(e) = &s.recording_error {
+                    ui.label(e);
+                }
+            }
+        });
+        if self.paused {
+            let selected = studio
+                .selected_entity
+                .map_or("Preview player".into(), |id| {
+                    format!("Scene object #{}", id.0)
+                });
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_label("Pin target")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        let mut selection = studio.selected_entity;
+                        ui.selectable_value(&mut selection, None, "Preview player");
+                        for id in studio.doc.entities.keys() {
+                            ui.selectable_value(
+                                &mut selection,
+                                Some(*id),
+                                format!(
+                                    "#{} {}",
+                                    id.0,
+                                    studio.doc.entities[id]
+                                        .prefab
+                                        .as_deref()
+                                        .unwrap_or("Scene object")
+                                ),
+                            );
+                        }
+                        if selection != studio.selected_entity {
+                            studio.select_entity(selection, false);
+                        }
+                    });
+                egui::ComboBox::from_label("Category")
+                    .selected_text(self.category.label())
+                    .show_ui(ui, |ui| {
+                        for c in PinCategory::ALL {
+                            ui.selectable_value(&mut self.category, c, c.label());
+                        }
+                    });
+                if ui.button("Frame target").clicked()
+                    && let Ok(xy) = Self::point(studio)
+                {
+                    studio.camera.center_world = xy;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.note)
+                        .hint_text("Comment")
+                        .desired_rows(1)
+                        .desired_width(410.),
+                );
+                if ui
+                    .add_enabled(
+                        !self.note.trim().is_empty(),
+                        egui::Button::new("Save comment"),
+                    )
+                    .clicked()
+                {
+                    self.request = true;
+                }
+            });
+        }
+        for entry in &self.entries {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(&entry.comment.comment_id).clicked() {
+                    studio.last_error_banner = Self::jump(studio, &entry.comment).err();
+                }
+                ui.label(format!(
+                    "{} · tick {}",
+                    entry.comment.category.label(),
+                    entry.comment.paused_at_fixed_tick
+                ));
+                if ui.small_button("Export ZIP").clicked() {
+                    studio.last_error_banner = export(entry).err();
+                }
+                ui.label(&entry.comment.note);
+            });
+        }
+    }
+}
+fn export(entry: &Entry) -> Result<(), String> {
+    let session = entry
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid local session directory")?;
+    let out = session
+        .join("exports")
+        .join(format!("{}.zip", entry.comment.comment_id));
+    engine_debug::export_bundle_zip(&entry.path, Some(session), &out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uneven_frames_capture_exact_play_ticks_and_reopen_a_comment_at_its_scene_entity() {
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("studio-comments-{}", std::process::id()));
+        let mut dock = StudioComments {
+            data: Some(root.clone()),
+            ..Default::default()
+        };
+        for i in 0..120 {
+            dock.advance(
+                &mut studio,
+                if i % 2 == 0 { 0.015 } else { 0.036 },
+                if i < 60 { Vec2::X } else { Vec2::ZERO },
+                i == 65,
+            );
+        }
+        assert_eq!(dock.play.as_ref().unwrap().tick, 61);
+        dock.toggle(&mut studio);
+        dock.advance(&mut studio, 1., Vec2::Y, true);
+        assert_eq!(dock.play.as_ref().unwrap().tick, 61);
+        let id = studio.selected_entity.unwrap();
+        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        dock.note = "Crossing the east threshold".into();
+        let clean = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
+        dock.save(&studio, &clean).unwrap();
+        let entry = &dock.entries[0];
+        assert_eq!(entry.comment.paused_at_fixed_tick, 61);
+        assert_eq!(
+            entry.comment.studio_scene.as_ref().unwrap().scene_entity_id,
+            Some(id.0)
+        );
+        assert_eq!(entry.comment.pin.window_physical_px, [320., 180.]);
+        assert_eq!(
+            replay::verify_studio_pin(&entry.path, None, None)
+                .unwrap()
+                .verified_checkpoints,
+            1
+        );
+        export(entry).unwrap();
+        studio.stop_play();
+        studio.select_entity(None, false);
+        let mut reopened = StudioComments {
+            data: Some(root.clone()),
+            ..Default::default()
+        };
+        reopened.load_entries(&studio).unwrap();
+        assert_eq!(reopened.entries.len(), 1);
+        StudioComments::jump(&mut studio, &reopened.entries[0].comment).unwrap();
+        assert_eq!(studio.selected_entity, Some(id));
+        studio.start_play().unwrap();
+        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+        studio
+            .set_entity_property(
+                id,
+                "engine.transform",
+                "xy",
+                serde_json::json!([64, 64]),
+                None,
+            )
+            .unwrap();
+        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+        dock.toggle(&mut studio);
+        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        dock.note = "After a temporary preview edit".into();
+        dock.save(&studio, &clean).unwrap();
+        let edited = &dock.entries[0];
+        assert!(
+            edited
+                .comment
+                .studio_scene
+                .as_ref()
+                .unwrap()
+                .replay_unavailable
+                .is_some()
+        );
+        assert!(
+            edited
+                .comment
+                .artifacts
+                .iter()
+                .all(|a| !a.filename.ends_with("jsonl"))
+        );
+        let out = root.join("edited.zip");
+        let zip = engine_debug::export_bundle_zip(
+            &edited.path,
+            edited.path.parent().and_then(Path::parent),
+            &out,
+        )
+        .unwrap();
+        assert!(!zip.included_files.iter().any(|a| a.ends_with("jsonl")));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

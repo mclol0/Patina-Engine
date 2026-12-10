@@ -94,6 +94,16 @@ pub fn export_bundle_zip(
             continue;
         }
 
+        if matches!(
+            allowed,
+            "session_journal.jsonl" | "starting_save_redacted.json"
+        ) && parsed_comment
+            .studio_scene
+            .as_ref()
+            .is_some_and(|s| s.replay_unavailable.is_some())
+        {
+            continue;
+        }
         let expected_art = parsed_comment
             .artifacts
             .iter()

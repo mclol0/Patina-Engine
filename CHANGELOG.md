@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Studio’s Comments dock records its 20 Hz play session, freezes on F9, and pins a note to a 2D scene entity. Reopening a pin selects its stable entity ID. Local bundles include the pinned gameplay journal when replayable.
+
 - Streamed LDtk and Studio regions can publish authored solid and sensor tiles to the fixed-step collision world. Eviction removes the region’s terrain without disturbing neighbouring areas or independently installed grids.
 
 - The browser asset loader can decode eligible opaque PNGs with ImageBitmap. Indexed, translucent, tagged and high-depth images keep the engine decoder to preserve artwork bytes.

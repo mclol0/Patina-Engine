@@ -103,7 +103,8 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - [x] Record sparse frame inputs, ordered intents and canonical 60-tick SHA-256 digests. Studio verifies a pin headlessly from its redacted tick-zero save using `patina-studio --verify-replay <pin-dir> [--project <dir>] [--scene <file>]`.
   - [ ] Conformance for the external game adapter and a Windows run require the adopting repository and Windows CI. The engine-only Linux test covers 123 Studio ticks, pin-prefix integrity and divergence at the first incorrect checkpoint.
 - [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock, Scoped Upload & 3D Pins:**
-  - Integrate a `Comments (#DBG)` dock into Patina Studio's `20 Hz` `LivePieRuntime` with 1-click `SceneEntityId` selection, scoped TLS bundle upload, and 3D raycast pins (`PinSpace::World3d`).
+  - [x] Studio's Comments dock freezes its 20 Hz play session, captures and reopens 2D pins, selects a stable scene entity and exports the local bundle. Pins retain replayable gameplay prefixes when available.
+  - [ ] Scoped TLS bundle upload requires the external launcher credential store and Hub server capability. Keep it out of game and Studio binaries. 3D raycast pins are deferred with track 1.
 - [ ] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**
   - [x] **`E2`:** Drag-and-drop PNG + Aseprite JSON import wizard with live clip preview, dedicated prefab editor tab, multi-select, and copy/paste tile stamp brush.
   - [x] **`E3`:** Visual trigger/dialogue/animation-state and audio loop-point preview panels.

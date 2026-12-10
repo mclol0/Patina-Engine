@@ -180,6 +180,17 @@ pub struct BundleArtifactV1 {
     pub sha256: String,
 }
 
+/// Stable Studio scene identity, independent of transient preview ECS handles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioSceneRef {
+    pub map: String,
+    pub scene_entity_id: Option<u64>,
+    /// Reason this local pin has no deterministic journal attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_unavailable: Option<String>,
+}
+
 /// Strict closed allow-list `comment.json` schema v1 (`ADR-0011` R3 Fix 5 & Fix 6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +228,8 @@ pub struct CommentJsonV1 {
     pub save_latency_ms: f64,
     /// Allow-listed bundle files and SHA-256 digests.
     pub artifacts: Vec<BundleArtifactV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_scene: Option<StudioSceneRef>,
 }
 
 /// Abstraction over system clipboard copy so tests remain hermetic and CI-safe.
@@ -484,6 +497,20 @@ pub(super) fn write_pin_with_video(
     args: WritePinBundleArgs<'_>,
     video: Option<&Path>,
 ) -> Result<SavedPinReceipt, String> {
+    write_bundle(args, video, None)
+}
+/// Save a 20 Hz Studio preview pin using the same strict atomic bundle and journal prefix.
+pub fn write_studio_pin_bundle(
+    args: WritePinBundleArgs<'_>,
+    scene: StudioSceneRef,
+) -> Result<SavedPinReceipt, String> {
+    write_bundle(args, None, Some(scene))
+}
+fn write_bundle(
+    args: WritePinBundleArgs<'_>,
+    video: Option<&Path>,
+    studio_scene: Option<StudioSceneRef>,
+) -> Result<SavedPinReceipt, String> {
     let started = Instant::now();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -570,7 +597,13 @@ pub(super) fn write_pin_with_video(
         // Reference session-level allow-listed files by exact byte length and SHA-256 up to this
         // pause point WITHOUT copying them into `comments/<DBG-ID>/` (`ADR-0011` S1 Must-Fix 4).
         // `Export Bundle (.zip)` slices `0..bytes` from `session_dir` and verifies `sha256` on export.
-        for session_file in ["session_journal.jsonl", "starting_save_redacted.json"] {
+        let has_replay = studio_scene
+            .as_ref()
+            .is_none_or(|s| s.replay_unavailable.is_none());
+        for session_file in ["session_journal.jsonl", "starting_save_redacted.json"]
+            .into_iter()
+            .filter(|_| has_replay)
+        {
             let src = args.session_dir.join(session_file);
             if src.is_file() {
                 let bytes = std::fs::read(&src)
@@ -613,6 +646,7 @@ pub(super) fn write_pin_with_video(
             describer: args.resolved_pin.describer.clone(),
             save_latency_ms: elapsed_so_far_ms,
             artifacts,
+            studio_scene,
         };
 
         let json_bytes = serde_json::to_vec_pretty(&comment)
