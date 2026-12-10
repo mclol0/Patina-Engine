@@ -533,6 +533,14 @@ fn build_web_example_target(
     }
 
     web_bundle::write(&out_dir, example).map_err(|e| e.to_string())?;
+    if example == "aseprite_desk" {
+        let dest = out_dir.join("assets");
+        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        for file in ["layers_and_tags.aseprite", "indexed.aseprite", "LICENSE"] {
+            fs::copy(root.join("testdata/aseprite").join(file), dest.join(file))
+                .map_err(|e| e.to_string())?;
+        }
+    }
 
     let wasm_bytes = fs::read(&wasm_out).map_err(|e| e.to_string())?;
     let mut brotli_out = Vec::new();

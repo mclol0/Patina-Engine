@@ -70,7 +70,7 @@ pub struct AnimationEvent {
 struct ActiveClip {
     requested: Arc<str>,
     resolved: Arc<str>,
-    steps: Vec<usize>,
+    steps: Steps,
     looping: bool,
     flip_x: bool,
     flip_y: bool,
@@ -102,8 +102,10 @@ pub struct AnimationPlayer {
     pub paused: bool,
     requested: Option<Arc<str>>,
     restart: bool,
+    #[cfg(feature = "aseprite-native")]
+    seen_revision: Option<u64>,
     active: Option<ActiveClip>,
-    step: usize,
+    step: u64,
     ticks_in_frame: u32,
     distance: f32,
     finished: bool,
@@ -124,6 +126,8 @@ impl AnimationPlayer {
             paused: false,
             requested: None,
             restart: false,
+            #[cfg(feature = "aseprite-native")]
+            seen_revision: None,
             active: None,
             step: 0,
             ticks_in_frame: 0,
@@ -132,6 +136,14 @@ impl AnimationPlayer {
             last_position: None,
             events: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "aseprite-native")]
+    pub(crate) fn observe_set_revision(&mut self, revision: u64) {
+        if self.seen_revision.is_some_and(|r| r != revision) {
+            self.restart = true;
+        }
+        self.seen_revision = Some(revision);
     }
 
     /// Builder: starts with `clip`.
@@ -198,19 +210,22 @@ impl AnimationPlayer {
 
     /// Current frame index in the set.
     pub fn current_frame(&self) -> Option<usize> {
-        self.active
-            .as_ref()
-            .and_then(|a| a.steps.get(self.step).copied())
+        self.active.as_ref().and_then(|a| a.steps.frame(self.step))
     }
 
     /// Position in the clip's play sequence (a ping-pong clip of 4 frames has 6 steps).
     pub fn current_step(&self) -> usize {
-        self.step
+        usize::try_from(self.step).unwrap_or(usize::MAX)
     }
 
     /// Length of the play sequence (one loop, or the whole finite run).
     pub fn step_count(&self) -> usize {
-        self.active.as_ref().map_or(0, |a| a.steps.len())
+        usize::try_from(self.step_count_u64()).unwrap_or(usize::MAX)
+    }
+
+    /// Exact count, including very long finite authored repeats on 32-bit targets.
+    pub fn step_count_u64(&self) -> u64 {
+        self.active.as_ref().map_or(0, |a| a.steps.len)
     }
 
     /// Whether a finite clip has played its last step.
@@ -254,7 +269,7 @@ impl AnimationPlayer {
         self.active = set.resolve_clip(&requested).map(|resolved| {
             let clip = &set.clips()[resolved.clip];
             let (steps, looping) =
-                build_steps(clip.from, clip.to, clip.direction, clip.repeat, self.mode);
+                Steps::new(clip.from, clip.to, clip.direction, clip.repeat, self.mode);
             ActiveClip {
                 requested,
                 resolved: Arc::clone(&clip.name),
@@ -326,8 +341,8 @@ impl AnimationPlayer {
         let (Some(frame), Some(pivot)) = (set.frame(index), set.sprite_pivot(index)) else {
             return;
         };
-        if sprite.image != set.image {
-            sprite.image = set.image.clone();
+        if &sprite.image != set.frame_image(index) {
+            sprite.image = set.frame_image(index).clone();
         }
         sprite.source_rect = Some(frame.rect);
         sprite.pivot = pivot;
@@ -339,7 +354,7 @@ impl AnimationPlayer {
             return false;
         };
         let clip = Arc::clone(&active.requested);
-        if self.step + 1 < active.steps.len() {
+        if self.step + 1 < active.steps.len {
             self.step += 1;
         } else if active.looping {
             self.step = 0;
@@ -363,14 +378,14 @@ impl AnimationPlayer {
         let Some(active) = &self.active else {
             return;
         };
-        let Some(&frame) = active.steps.get(self.step) else {
+        let Some(frame) = active.steps.frame(self.step) else {
             return;
         };
         self.events.push(AnimationEvent {
             clip: Arc::clone(&active.requested),
             kind: AnimationEventKind::FrameEntered {
                 frame,
-                step: self.step,
+                step: self.current_step(),
                 events: set
                     .frame(frame)
                     .map(|f| f.events.clone())
@@ -380,7 +395,75 @@ impl AnimationPlayer {
     }
 }
 
-/// The play sequence of a clip and whether it loops.
+/// Constant-space playback of an authored tag regardless of its repeat count.
+#[derive(Debug, Clone)]
+struct Steps {
+    from: usize,
+    to: usize,
+    reverse: bool,
+    cycle: u64,
+    len: u64,
+}
+impl Steps {
+    fn new(
+        from: usize,
+        to: usize,
+        direction: PlayDirection,
+        repeat: Option<u32>,
+        mode: PlaybackMode,
+    ) -> (Self, bool) {
+        let reverse = matches!(
+            direction,
+            PlayDirection::Reverse | PlayDirection::PingPongReverse
+        );
+        let ping = mode == PlaybackMode::PingPong
+            || matches!(
+                direction,
+                PlayDirection::PingPong | PlayDirection::PingPongReverse
+            );
+        let count = match mode {
+            PlaybackMode::FromClip => repeat.filter(|&n| n > 0),
+            PlaybackMode::Once => Some(1),
+            PlaybackMode::Loop | PlaybackMode::PingPong => None,
+        };
+        let frames = (to - from) as u64 + 1;
+        let cycle = if ping && frames > 1 {
+            (frames - 1) * 2
+        } else {
+            frames
+        };
+        let len = count.map_or(cycle, |n| {
+            cycle
+                .saturating_mul(u64::from(n))
+                .saturating_add(u64::from(ping && frames > 1))
+        });
+        (
+            Self {
+                from,
+                to,
+                reverse,
+                cycle,
+                len,
+            },
+            count.is_none(),
+        )
+    }
+    fn frame(&self, step: u64) -> Option<usize> {
+        if step >= self.len {
+            return None;
+        }
+        let at = step % self.cycle;
+        let span = (self.to - self.from) as u64;
+        let offset = if at > span { self.cycle - at } else { at } as usize;
+        Some(if self.reverse {
+            self.to - offset
+        } else {
+            self.from + offset
+        })
+    }
+}
+
+#[cfg(test)]
 fn build_steps(
     from: usize,
     to: usize,
@@ -388,49 +471,8 @@ fn build_steps(
     repeat: Option<u32>,
     mode: PlaybackMode,
 ) -> (Vec<usize>, bool) {
-    let direction = match (mode, direction) {
-        (PlaybackMode::PingPong, PlayDirection::Reverse | PlayDirection::PingPongReverse) => {
-            PlayDirection::PingPongReverse
-        }
-        (PlaybackMode::PingPong, _) => PlayDirection::PingPong,
-        (_, d) => d,
-    };
-    let count = match mode {
-        PlaybackMode::FromClip => repeat.filter(|&n| n > 0),
-        PlaybackMode::Once => Some(1),
-        PlaybackMode::Loop | PlaybackMode::PingPong => None,
-    };
-    let forward: Vec<usize> = (from..=to).collect();
-    let backward: Vec<usize> = forward.iter().rev().copied().collect();
-    let inner = |v: &[usize]| -> Vec<usize> {
-        if v.len() > 2 {
-            v[1..v.len() - 1].to_vec()
-        } else {
-            Vec::new()
-        }
-    };
-    let (cycle, start) = match direction {
-        PlayDirection::Forward => (forward.clone(), None),
-        PlayDirection::Reverse => (backward.clone(), None),
-        PlayDirection::PingPong => ([forward.clone(), inner(&backward)].concat(), Some(from)),
-        PlayDirection::PingPongReverse => ([backward.clone(), inner(&forward)].concat(), Some(to)),
-    };
-    match count {
-        None => (cycle, true),
-        Some(n) => {
-            let mut steps = Vec::with_capacity(cycle.len() * n as usize + 1);
-            for _ in 0..n {
-                steps.extend_from_slice(&cycle);
-            }
-            // A finite ping-pong returns to where it started.
-            if let Some(start) = start
-                && from != to
-            {
-                steps.push(start);
-            }
-            (steps, false)
-        }
-    }
+    let (seq, looping) = Steps::new(from, to, direction, repeat, mode);
+    ((0..seq.len).filter_map(|i| seq.frame(i)).collect(), looping)
 }
 
 #[cfg(test)]

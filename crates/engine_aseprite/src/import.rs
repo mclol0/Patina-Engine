@@ -75,7 +75,10 @@ impl ImportSettings {
         if self.padding > 64 {
             return Err(Error::new("atlas padding must be at most 64 pixels"));
         }
-        if !self.pixels_per_unit.is_finite() || self.pixels_per_unit <= 0. {
+        if !self.pixels_per_unit.is_finite()
+            || !self.pixels_per_unit.recip().is_finite()
+            || self.pixels_per_unit <= 0.
+        {
             return Err(Error::new("pixels_per_unit must be finite and positive"));
         }
         if self

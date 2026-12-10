@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 
-export async function openGame(name, logicalSize, bundle, backend, beforeLoad) {
+export async function openGame(name, logicalSize, bundle, backend, beforeLoad, bundledFiles = {}) {
     assert.ok(bundle && ['webgpu','webgl2'].includes(backend), 'supply web bundle and webgpu or webgl2');
     const require = createRequire(resolve(process.env.PATINA_PLAYWRIGHT_ROOT || '.', 'package.json'));
     const {chromium} = require('playwright');
@@ -13,7 +13,7 @@ export async function openGame(name, logicalSize, bundle, backend, beforeLoad) {
     const origin='http://127.0.0.1:7315';
     const files = new Map(Object.entries({
         '/':'text/html', ['/'+name+'.js']:'text/javascript', ['/'+name+'_bg.wasm']:'application/wasm',
-        '/manifest.webmanifest':'application/manifest+json','/icon-192.png':'image/png','/icon-512.png':'image/png',
+        '/manifest.webmanifest':'application/manifest+json','/icon-192.png':'image/png','/icon-512.png':'image/png', ...bundledFiles,
     }));
     const browser=await chromium.launch(options);
     try {

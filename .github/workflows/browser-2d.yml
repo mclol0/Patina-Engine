@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - example: aseprite_desk
+            verify: tools/aseprite_verify/desk.mjs
           - example: polyglot_menu
             verify: tools/text_verify/polyglot.mjs
           - example: harbor_menu

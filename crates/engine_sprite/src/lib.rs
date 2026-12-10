@@ -16,7 +16,11 @@
 
 mod aseprite;
 mod fallback;
+#[cfg(feature = "aseprite-native")]
+pub mod native;
 mod player;
+#[cfg(feature = "sprite-import")]
+pub mod png_import;
 mod proxy_binding;
 pub mod proxy_sidecar;
 mod set;
@@ -57,8 +61,12 @@ pub struct SpriteAnimationPlugin;
 
 impl Plugin for SpriteAnimationPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "aseprite-native")]
+        native::NativeSpritePlugin.build(app);
         app.add_event::<SpriteAnimationEvent>();
         app.add_system(Stage::FixedUpdate, advance_animations);
+        #[cfg(all(feature = "sprite-import", feature = "scene"))]
+        app.add_system(Stage::Update, png_import::sync_scene_recipes);
         app.add_system(Stage::Update, sync_animations);
         app.add_event::<engine_assets::AssetEvent<ProxySidecarAsset>>();
         app.add_system(Stage::PostUpdate, sync_sprite_proxies);
@@ -117,6 +125,10 @@ fn run_players(
             let Some(set) = server.get(&player.set) else {
                 continue;
             };
+            #[cfg(feature = "aseprite-native")]
+            if let Some(revision) = server.revision(&player.set) {
+                player.observe_set_revision(revision);
+            }
             step(player, set, transform);
             if let Some(sprite) = sprite {
                 player.apply(set, sprite);

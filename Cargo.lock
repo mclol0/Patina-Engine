@@ -1491,11 +1491,13 @@ dependencies = [
 name = "engine_sprite"
 version = "0.1.0"
 dependencies = [
+ "engine_aseprite",
  "engine_assets",
  "engine_core",
  "engine_ecs",
  "engine_render",
  "engine_scene",
+ "engine_sprite_import",
  "glam",
  "png",
  "serde",

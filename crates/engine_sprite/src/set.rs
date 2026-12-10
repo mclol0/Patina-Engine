@@ -123,6 +123,10 @@ pub struct AnimationSet {
     pub image: Handle<ImageAsset>,
     /// Clip fallbacks consulted when a requested clip is missing.
     pub fallbacks: ClipFallbackTable,
+    #[cfg(feature = "aseprite-native")]
+    frame_images: Vec<Handle<ImageAsset>>,
+    #[cfg(feature = "aseprite-native")]
+    imported_pixels_per_unit: f32,
     frames: Vec<AnimationFrame>,
     clips: Vec<AnimationClip>,
     clip_index: HashMap<Arc<str>, usize>,
@@ -222,12 +226,43 @@ impl AnimationSet {
         Self {
             image,
             fallbacks: ClipFallbackTable::default(),
+            #[cfg(feature = "aseprite-native")]
+            frame_images: Vec::new(),
+            #[cfg(feature = "aseprite-native")]
+            imported_pixels_per_unit: 1.,
             frames,
             clips,
             clip_index,
             slices: sheet.slices,
             pivots,
         }
+    }
+
+    /// The page containing this frame (ordinary single-sheet sets always share one page).
+    pub fn frame_image(&self, frame: usize) -> &Handle<ImageAsset> {
+        #[cfg(feature = "aseprite-native")]
+        if let Some(image) = self.frame_images.get(frame) {
+            return image;
+        }
+        let _ = frame;
+        &self.image
+    }
+
+    #[cfg(feature = "aseprite-native")]
+    pub(crate) fn native_pages(
+        &mut self,
+        images: Vec<Handle<ImageAsset>>,
+        pivots: Vec<Vec2>,
+        pixels_per_unit: f32,
+    ) {
+        self.frame_images = images;
+        self.imported_pixels_per_unit = pixels_per_unit;
+        self.pivots = pivots;
+    }
+
+    #[cfg(feature = "aseprite-native")]
+    pub fn pixels_per_unit(&self) -> f32 {
+        self.imported_pixels_per_unit
     }
 
     /// Builder: sets the clip fallback table.
@@ -268,7 +303,7 @@ impl AnimationSet {
         let clip = self.resolve_clip(name)?;
         let frame = self.clips[clip.clip].from;
         Some(
-            Sprite::new(self.image.clone())
+            Sprite::new(self.frame_image(frame).clone())
                 .with_source_rect(self.frame(frame)?.rect)
                 .with_pivot(self.sprite_pivot(frame)?)
                 .with_flip(clip.flip_x, clip.flip_y),

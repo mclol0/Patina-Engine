@@ -137,7 +137,8 @@ pub struct AsepriteSlice {
 impl AsepriteSlice {
     /// The key in effect on `frame` (the last key at or before it), if any.
     pub fn key_at(&self, frame: usize) -> Option<&AsepriteSliceKey> {
-        self.keys.iter().take_while(|k| k.frame <= frame).last()
+        let end = self.keys.partition_point(|key| key.frame <= frame);
+        self.keys[..end].last()
     }
 }
 
