@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "ticks": 22,
+  "inputs": [
+    {"tick": 1, "value": "right"},
+    {"tick": 12, "value": "down"},
+    {"tick": 17, "value": "right"}
+  ],
+  "assertions": [
+    {"tick": 3, "value": {"entered": 1}},
+    {"tick": 6, "value": {"exited": 1}},
+    {"tick": 11, "value": {"position": [10, 0]}},
+    {"tick": 16, "value": {"position": [10, 5]}},
+    {"tick": 22, "value": {"position": [16, 5]}}
+  ]
+}

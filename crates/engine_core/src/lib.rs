@@ -16,6 +16,8 @@ pub mod jobs;
 pub mod lights2d;
 pub mod logging;
 pub mod message;
+#[cfg(feature = "profiling")]
+pub mod profiling;
 pub mod render_types;
 pub mod resources;
 pub mod scene;

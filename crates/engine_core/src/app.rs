@@ -18,6 +18,7 @@ use crate::transform::{GlobalTransform, PreviousTransform, Transform};
 
 /// Ordered execution stages for a single frame tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "profiling", derive(serde::Serialize))]
 pub enum Stage {
     /// Executed once before the main loop starts.
     Startup,
@@ -50,6 +51,42 @@ pub type ExtractSystem = Box<dyn FnMut(&World, &Resources, &mut Resources) + Sen
 
 /// Boxed `Render` system signature (`&RenderWorld`, `&Resources`, `&mut RenderResources`).
 pub type RenderSystem = Box<dyn FnMut(&Resources, &Resources, &mut Resources) + Send>;
+
+struct Scheduled<S> {
+    run: S,
+    #[cfg(feature = "profiling")]
+    name: &'static str,
+    #[cfg(feature = "profiling")]
+    slot: usize,
+}
+
+impl<S> Scheduled<S> {
+    fn push(systems: &mut Vec<Self>, run: S, _name: &'static str) {
+        systems.push(Self {
+            run,
+            #[cfg(feature = "profiling")]
+            name: _name,
+            #[cfg(feature = "profiling")]
+            slot: systems.len(),
+        });
+    }
+}
+
+// Expand around the invocation so Extract/Render keep immutable access to the sim world.
+// With the feature off the wrapper is exactly the original call.
+macro_rules! run_system {
+    ($resources:expr, $stage:expr, $system:expr, ($($arg:expr),+)) => {{
+        #[cfg(feature = "profiling")]
+        let started = $resources.contains::<crate::profiling::FrameProfiler>().then(web_time::Instant::now);
+        ($system.run)($($arg),+);
+        #[cfg(feature = "profiling")]
+        if let Some(start) = started
+            && let Some(profile) = $resources.get_mut::<crate::profiling::FrameProfiler>()
+        {
+            profile.record($stage, $system.slot, $system.name, start.elapsed());
+        }
+    }};
+}
 
 type EventUpdater = Box<dyn FnMut(&mut Resources) + Send>;
 
@@ -108,9 +145,9 @@ pub struct App {
     pub render_resources: Resources,
     /// Push/pop scene state stack.
     pub scenes: SceneStack,
-    sim_systems: BTreeMap<Stage, Vec<SimSystem>>,
-    extract_systems: Vec<ExtractSystem>,
-    render_systems: Vec<RenderSystem>,
+    sim_systems: BTreeMap<Stage, Vec<Scheduled<SimSystem>>>,
+    extract_systems: Vec<Scheduled<ExtractSystem>>,
+    render_systems: Vec<Scheduled<RenderSystem>>,
     event_updaters: Vec<EventUpdater>,
     registered_plugins: Vec<&'static str>,
     startup_ran: bool,
@@ -214,14 +251,23 @@ impl App {
     where
         F: FnMut(&mut World, &mut Resources) + Send + 'static,
     {
+        self.add_named_system(stage, std::any::type_name::<F>(), system)
+    }
+
+    /// Register a simulation system with a stable, human-readable profiling label.
+    pub fn add_named_system<F>(&mut self, stage: Stage, name: &'static str, system: F) -> &mut Self
+    where
+        F: FnMut(&mut World, &mut Resources) + Send + 'static,
+    {
         assert!(
             !matches!(stage, Stage::Extract | Stage::Render),
             "Use add_extract_system or add_render_system for Extract/Render stages"
         );
-        self.sim_systems
-            .entry(stage)
-            .or_default()
-            .push(Box::new(system));
+        Scheduled::push(
+            self.sim_systems.entry(stage).or_default(),
+            Box::new(system),
+            name,
+        );
         self
     }
 
@@ -230,7 +276,11 @@ impl App {
     where
         F: FnMut(&World, &Resources, &mut Resources) + Send + 'static,
     {
-        self.extract_systems.push(Box::new(system));
+        Scheduled::push(
+            &mut self.extract_systems,
+            Box::new(system),
+            std::any::type_name::<F>(),
+        );
         self
     }
 
@@ -239,7 +289,11 @@ impl App {
     where
         F: FnMut(&Resources, &Resources, &mut Resources) + Send + 'static,
     {
-        self.render_systems.push(Box::new(system));
+        Scheduled::push(
+            &mut self.render_systems,
+            Box::new(system),
+            std::any::type_name::<F>(),
+        );
         self
     }
 
@@ -270,6 +324,8 @@ impl App {
 
     /// Steps one complete frame using wall-clock `Time::advance()`.
     pub fn tick_frame(&mut self) {
+        #[cfg(feature = "profiling")]
+        crate::profiling::begin_frame(&mut self.resources);
         self.run_startup_if_needed();
         if let Some(time) = self.resources.get_mut::<Time>() {
             time.advance();
@@ -279,6 +335,8 @@ impl App {
 
     /// Steps one complete frame with an explicit `dt` (ideal for deterministic tests & headless bots).
     pub fn tick_frame_with_dt(&mut self, dt: web_time::Duration) {
+        #[cfg(feature = "profiling")]
+        crate::profiling::begin_frame(&mut self.resources);
         self.run_startup_if_needed();
         if let Some(time) = self.resources.get_mut::<Time>() {
             time.advance_by(dt);
@@ -323,15 +381,25 @@ impl App {
 
         // 5. Extract (compile-time immutable &World and &Resources!)
         for sys in &mut self.extract_systems {
-            sys(&self.world, &self.resources, &mut self.render_world);
+            run_system!(
+                self.resources,
+                Stage::Extract,
+                sys,
+                (&self.world, &self.resources, &mut self.render_world)
+            );
         }
 
         // 6. Render (compile-time immutable &RenderWorld and &Resources!)
         for sys in &mut self.render_systems {
-            sys(
-                &self.render_world,
-                &self.resources,
-                &mut self.render_resources,
+            run_system!(
+                self.resources,
+                Stage::Render,
+                sys,
+                (
+                    &self.render_world,
+                    &self.resources,
+                    &mut self.render_resources
+                )
             );
         }
 
@@ -342,12 +410,21 @@ impl App {
         for updater in &mut self.event_updaters {
             updater(&mut self.resources);
         }
+        #[cfg(feature = "profiling")]
+        if let Some(profile) = self.resources.get_mut::<crate::profiling::FrameProfiler>() {
+            profile.finish_frame(steps);
+        }
     }
 
     fn run_sim_stage(&mut self, stage: Stage) {
         if let Some(systems) = self.sim_systems.get_mut(&stage) {
             for sys in systems {
-                sys(&mut self.world, &mut self.resources);
+                run_system!(
+                    self.resources,
+                    stage,
+                    sys,
+                    (&mut self.world, &mut self.resources)
+                );
             }
         }
     }

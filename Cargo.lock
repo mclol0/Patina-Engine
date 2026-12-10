@@ -1318,6 +1318,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_playtest"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "engine_ecs",
+ "glam",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine_render"
 version = "0.1.0"
 dependencies = [

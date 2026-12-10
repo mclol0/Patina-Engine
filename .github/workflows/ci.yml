@@ -225,3 +225,5 @@ jobs:
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
           cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
+          cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
+          cargo test --locked -p engine_playtest --target wasm32-wasip1 --lib

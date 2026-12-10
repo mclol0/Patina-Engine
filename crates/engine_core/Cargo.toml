@@ -9,6 +9,9 @@ description = "Core app loop, plugins, resources, events, time, scene stack, tra
 [lints]
 workspace = true
 
+[features]
+profiling = []
+
 [dependencies]
 glam.workspace = true
 libm.workspace = true

@@ -1,0 +1,9 @@
+# Headless 2D playtests
+
+A bot script schedules typed inputs before fixed ticks and assertions after them. The runner validates version, tick order, the 600-tick ceiling and per-list capacity before executing the first input. A failing assertion reports its first divergent tick. The success digest covers only the game adapter’s canonical state.
+
+The `trigger-corridor` scenario drives the standard kinematic 2D character around a wall and through a sensor. Its JSON fixture is in `testdata/bots/trigger-corridor.json`. Run `cargo run -p engine_playtest --example trigger_corridor -- --profile` to print the scenario result and per-system timings as JSON. Test it with `cargo test -p engine_playtest` on desktop or under Wasmtime with the `wasm32-wasip1` target. Games can implement `BotGame` to connect their existing input and fixed-step entry points to this runner in a development tool.
+
+Launch the local MCP host with `--execute` to grant registered playtests for a session. Call `playtest_bot_run` with `{"scenario":"trigger-corridor","profile":true}`. Read system calls, total CPU nanoseconds and peak CPU nanoseconds using `profile_get` with `{"run_id":"1","first_frame":1,"limit":8}`. The returned run ID selects the most recent capture, and the host records the requesting actor in its audit history. The test world is discarded after the run.
+
+A development host can also enable the `engine_core/profiling` Cargo feature and insert `FrameProfiler::default()` into an `App`. Registered simulation, extraction and render systems are measured. Repeated fixed steps aggregate by stage and registration slot. Use `add_named_system` for a stable readable label. Up to 60 completed frames and 128 system slots per frame are retained. Timings describe CPU calls, including CPU work submitted by render systems. Ordinary game builds omit this instrumentation by default.
