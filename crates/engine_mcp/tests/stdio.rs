@@ -339,3 +339,6 @@ mod accessibility;
 
 #[path = "cases/sprite.rs"]
 mod sprite;
+
+#[path = "cases/dynamics.rs"]
+mod dynamics;

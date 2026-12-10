@@ -1,0 +1,745 @@
+{
+  "schema_version": 1,
+  "name": "Drawbridge depot",
+  "tile_size": 8,
+  "next_entity_id": 27,
+  "size_px": [
+    320,
+    200
+  ],
+  "tile_layers": [],
+  "entities": {
+    "1": {
+      "id": 1,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            52,
+            155
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "dock",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  54,
+                  8
+                ]
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -54,
+            -8
+          ],
+          "size": [
+            108,
+            16
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "2": {
+      "id": 2,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            265,
+            155
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "ice",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  54,
+                  8
+                ]
+              },
+              "material": {
+                "friction": 0.02
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -54,
+            -8
+          ],
+          "size": [
+            108,
+            16
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "3": {
+      "id": 3,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            0,
+            96
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "wall-west",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  2,
+                  68
+                ]
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -2,
+            -68
+          ],
+          "size": [
+            4,
+            136
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "4": {
+      "id": 4,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            318,
+            96
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "wall-east",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  2,
+                  68
+                ]
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -2,
+            -68
+          ],
+          "size": [
+            4,
+            136
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "5": {
+      "id": 5,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            160,
+            190
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "floor",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  160,
+                  4
+                ]
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -160,
+            -4
+          ],
+          "size": [
+            320,
+            8
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "6": {
+      "id": 6,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            21,
+            139
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "forklift",
+            "kind": "kinematic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  7
+                ]
+              }
+            }
+          }
+        },
+        "engine.collider2d": {
+          "offset": [
+            -9,
+            -7
+          ],
+          "size": [
+            18,
+            14
+          ],
+          "sensor": false
+        }
+      }
+    },
+    "7": {
+      "id": 7,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            280,
+            137
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "scale",
+            "kind": "fixed",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  10,
+                  9
+                ]
+              },
+              "sensor": true,
+              "layers": {
+                "membership": 2,
+                "mask": 4
+              }
+            }
+          }
+        }
+      }
+    },
+    "8": {
+      "id": 8,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            53,
+            139
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-0",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "9": {
+      "id": 9,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            66,
+            139
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-1",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "10": {
+      "id": 10,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            79,
+            139
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-2",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "11": {
+      "id": 11,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            59,
+            126
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-3",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "12": {
+      "id": 12,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            72,
+            126
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-4",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "13": {
+      "id": 13,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            65,
+            113
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "crate-5",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  6,
+                  6
+                ]
+              },
+              "layers": {
+                "membership": 4,
+                "mask": 7
+              }
+            }
+          }
+        }
+      }
+    },
+    "14": {
+      "id": 14,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            115,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-0",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "15": {
+      "id": 15,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            133,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-1",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "16": {
+      "id": 16,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            151,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-2",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "17": {
+      "id": 17,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            169,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-3",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "18": {
+      "id": 18,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            187,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-4",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "19": {
+      "id": 19,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            205,
+            147
+          ]
+        },
+        "engine.rigid_body_2d": {
+          "settings": {
+            "id": "plank-5",
+            "kind": "dynamic",
+            "collider": {
+              "shape": {
+                "kind": "box",
+                "half": [
+                  9,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "20": {
+      "id": 20,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-0",
+            "first": "dock",
+            "second": "plank-0",
+            "anchor_first": [
+              54,
+              -8
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "21": {
+      "id": 21,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-1",
+            "first": "plank-0",
+            "second": "plank-1",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "22": {
+      "id": 22,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-2",
+            "first": "plank-1",
+            "second": "plank-2",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "23": {
+      "id": 23,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-3",
+            "first": "plank-2",
+            "second": "plank-3",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "24": {
+      "id": 24,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-4",
+            "first": "plank-3",
+            "second": "plank-4",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "25": {
+      "id": 25,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-5",
+            "first": "plank-4",
+            "second": "plank-5",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -9,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "26": {
+      "id": 26,
+      "components": {
+        "engine.joint_2d": {
+          "settings": {
+            "id": "hinge-6",
+            "first": "plank-5",
+            "second": "ice",
+            "anchor_first": [
+              9,
+              0
+            ],
+            "anchor_second": [
+              -51,
+              -8
+            ]
+          }
+        }
+      }
+    }
+  }
+}

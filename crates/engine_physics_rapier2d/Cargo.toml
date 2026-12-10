@@ -1,0 +1,23 @@
+[package]
+name = "engine_physics_rapier2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional fixed-tick 2D dynamics, authored physics materials, collision groups and joints."
+
+[lints]
+workspace = true
+
+[features]
+solver = ["dep:rapier2d", "dep:engine_core", "dep:engine_ecs", "dep:glam"]
+
+[dependencies]
+serde.workspace = true
+rapier2d = { version = "0.36.1", features = ["enhanced-determinism"], optional = true }
+engine_core = { workspace = true, optional = true }
+engine_ecs = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

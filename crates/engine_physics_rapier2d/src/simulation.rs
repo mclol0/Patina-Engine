@@ -1,0 +1,318 @@
+//! Solver boundary. Conversion into metres occurs only here; handles never escape.
+use super::{BodyKind, CollisionLayers, Joint2d, RigidBody2d, Shape, finite};
+use rapier2d::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub pixels_per_metre: f32,
+    pub gravity: [f32; 2],
+    pub fixed_hz: u16,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pixels_per_metre: 32.,
+            gravity: [0., 320.],
+            fixed_hz: 60,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyState {
+    pub position: [f32; 2],
+    pub rotation: f32,
+    pub velocity: [f32; 2],
+    pub angular_velocity: f32,
+    pub sleeping: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pair2d {
+    pub first: String,
+    pub second: String,
+    pub sensor: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct RayHit2d {
+    pub body: String,
+    pub point: [f32; 2],
+    pub distance: f32,
+}
+struct Entry {
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+    kind: BodyKind,
+}
+fn groups(layers: CollisionLayers) -> InteractionGroups {
+    InteractionGroups::new(
+        Group::from_bits_retain(layers.membership),
+        Group::from_bits_retain(layers.mask),
+        InteractionTestMode::And,
+    )
+}
+pub struct DynamicsWorld {
+    settings: Settings,
+    world: PhysicsWorld,
+    entries: BTreeMap<String, Entry>,
+    names: BTreeMap<(u32, u32), String>,
+    joints: BTreeMap<String, (Joint2d, ImpulseJointHandle)>,
+    pub tick: u64,
+    contacts: BTreeSet<Pair2d>,
+    entered: Vec<Pair2d>,
+    exited: Vec<Pair2d>,
+}
+impl DynamicsWorld {
+    pub fn new(settings: Settings) -> Result<Self, String> {
+        if !(1.0..=4096.).contains(&settings.pixels_per_metre)
+            || !finite(settings.gravity)
+            || !(1..=1000).contains(&settings.fixed_hz)
+        {
+            return Err("invalid fixed-step dynamics settings".into());
+        }
+        let mut world = PhysicsWorld::new();
+        world.gravity = Vector::from_array(settings.gravity) / settings.pixels_per_metre;
+        world.integration_parameters.dt = 1. / f32::from(settings.fixed_hz);
+        Ok(Self {
+            settings,
+            world,
+            entries: BTreeMap::new(),
+            names: BTreeMap::new(),
+            joints: BTreeMap::new(),
+            tick: 0,
+            contacts: BTreeSet::new(),
+            entered: vec![],
+            exited: vec![],
+        })
+    }
+    pub(crate) fn fixed_delta(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0. {
+            self.world.integration_parameters.dt = dt;
+        }
+    }
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+    fn units(&self, v: [f32; 2]) -> Vector {
+        Vector::from_array(v) / self.settings.pixels_per_metre
+    }
+    pub fn spawn(
+        &mut self,
+        def: &RigidBody2d,
+        position: [f32; 2],
+        angle: f32,
+    ) -> Result<(), String> {
+        def.validate()?;
+        if self.entries.len() >= 4096
+            || self.entries.contains_key(&def.id)
+            || !finite(position)
+            || !angle.is_finite()
+        {
+            return Err(format!("invalid or duplicate body {}", def.id));
+        }
+        let mut body = match def.kind {
+            BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
+            BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
+            BodyKind::Fixed => RigidBodyBuilder::fixed(),
+        }
+        .translation(self.units(position))
+        .rotation(angle)
+        .linvel(self.units(def.velocity))
+        .ccd_enabled(def.continuous);
+        if def.lock_rotation {
+            body = body.lock_rotations();
+        }
+        let c = def.collider;
+        let scale = self.settings.pixels_per_metre;
+        let collider = match c.shape {
+            Shape::Box { half } => ColliderBuilder::cuboid(half[0] / scale, half[1] / scale),
+            Shape::Circle { radius } => ColliderBuilder::ball(radius / scale),
+        }
+        .translation(self.units(c.offset))
+        .sensor(c.sensor)
+        .density(c.material.density)
+        .friction(c.material.friction)
+        .friction_combine_rule(CoefficientCombineRule::Min)
+        .restitution(c.material.restitution)
+        .collision_groups(groups(c.layers))
+        .active_collision_types(ActiveCollisionTypes::all());
+        let (body, collider) = self.world.insert(body, collider);
+        self.names.insert(collider.into_raw_parts(), def.id.clone());
+        self.entries.insert(
+            def.id.clone(),
+            Entry {
+                body,
+                collider,
+                kind: def.kind,
+            },
+        );
+        Ok(())
+    }
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(e) = self.entries.remove(id) else {
+            return false;
+        };
+        self.joints
+            .retain(|_, (j, _)| j.first != id && j.second != id);
+        self.world.remove_body(e.body);
+        self.names.remove(&e.collider.into_raw_parts());
+        true
+    }
+    pub fn state(&self, id: &str) -> Option<BodyState> {
+        let b = self.world.bodies.get(self.entries.get(id)?.body)?;
+        let k = self.settings.pixels_per_metre;
+        Some(BodyState {
+            position: (b.translation() * k).to_array(),
+            rotation: b.rotation().angle(),
+            velocity: (b.linvel() * k).to_array(),
+            angular_velocity: b.angvel(),
+            sleeping: b.is_sleeping(),
+        })
+    }
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+    pub fn apply_impulse(&mut self, id: &str, kg_pixel_per_second: [f32; 2]) -> Result<(), String> {
+        let e = self.entries.get(id).ok_or("unknown impulse target")?;
+        if e.kind != BodyKind::Dynamic || !finite(kg_pixel_per_second) {
+            return Err("impulses require a dynamic body and finite vector".into());
+        }
+        let impulse = self.units(kg_pixel_per_second);
+        self.world.bodies[e.body].apply_impulse(impulse, true);
+        Ok(())
+    }
+    pub fn move_kinematic(
+        &mut self,
+        id: &str,
+        position: [f32; 2],
+        angle: f32,
+    ) -> Result<(), String> {
+        let e = self.entries.get(id).ok_or("unknown kinematic target")?;
+        if e.kind != BodyKind::Kinematic || !finite(position) || !angle.is_finite() {
+            return Err("invalid kinematic target".into());
+        }
+        let pos = self.units(position);
+        let body = &mut self.world.bodies[e.body];
+        body.set_next_kinematic_translation(pos);
+        body.set_next_kinematic_rotation(Rotation::new(angle));
+        Ok(())
+    }
+    pub fn friction(&mut self, id: &str, value: f32) -> Result<(), String> {
+        if !(0.0..=8.).contains(&value) {
+            return Err("invalid surface friction".into());
+        }
+        let e = self.entries.get(id).ok_or("unknown surface")?;
+        self.world.colliders[e.collider].set_friction(value);
+        Ok(())
+    }
+    pub fn add_joint(&mut self, joint: &Joint2d) -> Result<(), String> {
+        joint.validate()?;
+        if self.joints.len() >= 4096 || self.joints.contains_key(&joint.id) {
+            return Err("invalid or duplicate joint".into());
+        }
+        let a = self
+            .entries
+            .get(&joint.first)
+            .ok_or("missing first joint endpoint")?
+            .body;
+        let b = self
+            .entries
+            .get(&joint.second)
+            .ok_or("missing second joint endpoint")?
+            .body;
+        let j = RevoluteJointBuilder::new()
+            .local_anchor1(self.units(joint.anchor_first))
+            .local_anchor2(self.units(joint.anchor_second))
+            .contacts_enabled(false);
+        let handle = self.world.insert_impulse_joint(a, b, j);
+        self.joints
+            .insert(joint.id.clone(), (joint.clone(), handle));
+        Ok(())
+    }
+    pub fn remove_joint(&mut self, id: &str) -> bool {
+        let Some((_, h)) = self.joints.remove(id) else {
+            return false;
+        };
+        self.world.remove_impulse_joint(h);
+        true
+    }
+    pub fn has_joint(&self, id: &str) -> bool {
+        self.joints.contains_key(id)
+    }
+    pub fn step(&mut self) {
+        self.world.step();
+        self.tick += 1;
+        let mut next = BTreeSet::new();
+        let mut add = |a: ColliderHandle, b: ColliderHandle, sensor| {
+            let (Some(a), Some(b)) = (
+                self.names.get(&a.into_raw_parts()),
+                self.names.get(&b.into_raw_parts()),
+            ) else {
+                return;
+            };
+            let (first, second) = if a < b { (a, b) } else { (b, a) };
+            next.insert(Pair2d {
+                first: first.clone(),
+                second: second.clone(),
+                sensor,
+            });
+        };
+        for pair in self
+            .world
+            .contact_pairs()
+            .filter(|p| p.has_any_active_contact())
+        {
+            add(pair.collider1, pair.collider2, false);
+        }
+        for (a, _, b, _, touching) in self.world.intersection_pairs() {
+            if touching {
+                add(a, b, true);
+            }
+        }
+        self.entered.clear();
+        self.entered
+            .extend(next.difference(&self.contacts).cloned());
+        self.exited.clear();
+        self.exited.extend(self.contacts.difference(&next).cloned());
+        self.contacts = next;
+    }
+    pub fn contacts(&self) -> &BTreeSet<Pair2d> {
+        &self.contacts
+    }
+    pub fn entered(&self) -> &[Pair2d] {
+        &self.entered
+    }
+    pub fn exited(&self) -> &[Pair2d] {
+        &self.exited
+    }
+    pub fn raycast(
+        &self,
+        origin: [f32; 2],
+        direction: [f32; 2],
+        max_distance: f32,
+        layers: CollisionLayers,
+        include_sensors: bool,
+    ) -> Option<RayHit2d> {
+        if !finite(origin) || !finite(direction) || !max_distance.is_finite() || max_distance <= 0.
+        {
+            return None;
+        }
+        let v = Vector::from_array(direction).try_normalize()?;
+        let ray = Ray::new(self.units(origin), v);
+        let mut filter = QueryFilter::default().groups(groups(layers));
+        if !include_sensors {
+            filter = filter.exclude_sensors();
+        }
+        let (collider, t) = self.world.cast_ray(
+            &ray,
+            max_distance / self.settings.pixels_per_metre,
+            true,
+            filter,
+        )?;
+        let distance = t * self.settings.pixels_per_metre;
+        Some(RayHit2d {
+            body: self.names.get(&collider.into_raw_parts())?.clone(),
+            distance,
+            point: (Vector::from_array(origin) + v * distance).to_array(),
+        })
+    }
+}

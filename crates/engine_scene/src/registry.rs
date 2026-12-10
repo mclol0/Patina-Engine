@@ -314,6 +314,11 @@ impl ComponentRegistry {
         #[cfg(feature = "materials")]
         reg.register(crate::material::descriptor());
         reg.register(crate::collider::descriptor());
+        #[cfg(feature = "dynamic-physics")]
+        {
+            reg.register(crate::dynamics::body());
+            reg.register(crate::dynamics::joint());
+        }
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
         reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());

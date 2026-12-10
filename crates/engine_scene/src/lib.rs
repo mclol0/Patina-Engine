@@ -11,6 +11,8 @@ mod collider;
 pub mod command_bus;
 pub mod commands;
 pub mod document;
+#[cfg(feature = "dynamic-physics")]
+mod dynamics;
 pub mod ldtk;
 pub mod lights2d;
 mod localized_text;

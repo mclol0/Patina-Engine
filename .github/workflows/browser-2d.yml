@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - example: dynamics_depot
+            verify: tools/dynamics_verify/depot.mjs
           - example: echo_quarry
             verify: tools/audio_verify/quarry.mjs
           - example: aseprite_desk

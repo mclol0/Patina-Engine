@@ -1,0 +1,140 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9._-]+$"
+    },
+    "kind": {
+      "enum": [
+        "fixed",
+        "kinematic",
+        "dynamic"
+      ]
+    },
+    "collider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shape": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "box"
+                },
+                "half": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 8192
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "half"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "circle"
+                },
+                "radius": {
+                  "type": "number",
+                  "minimum": 0.01,
+                  "maximum": 8192
+                }
+              },
+              "required": [
+                "kind",
+                "radius"
+              ]
+            }
+          ]
+        },
+        "offset": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          }
+        },
+        "sensor": {
+          "type": "boolean"
+        },
+        "material": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "friction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 8
+            },
+            "density": {
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 10000.0
+            },
+            "restitution": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": []
+        },
+        "layers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "membership": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "mask": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": []
+        }
+      },
+      "required": []
+    },
+    "velocity": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "number",
+        "minimum": -1000000.0,
+        "maximum": 1000000.0
+      }
+    },
+    "lock_rotation": {
+      "type": "boolean"
+    },
+    "continuous": {
+      "type": "boolean"
+    }
+  },
+  "required": []
+}

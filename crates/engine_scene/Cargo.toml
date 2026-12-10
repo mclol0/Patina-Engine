@@ -10,6 +10,7 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 workspace = true
 
 [features]
+dynamic-physics = ["dep:engine_physics_rapier2d"]
 sprite-source = []
 accessibility = ["engine_core/accessibility"]
 materials = ["dep:engine_material"]
@@ -21,6 +22,7 @@ nav = ["dep:engine_nav"]
 save = ["dep:engine_save"]
 
 [dependencies]
+engine_physics_rapier2d = { workspace = true, optional = true }
 engine_material = { workspace = true, optional = true }
 engine_ai = { workspace = true, optional = true }
 engine_timeline = { workspace = true, optional = true }

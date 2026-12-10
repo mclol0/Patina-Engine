@@ -1,0 +1,46 @@
+# Optional 2D dynamics spike
+
+The depot uses a kinematic forklift to push six crates across a six-plank hinged bridge. A scale counts distinct crates through a filtered sensor. W changes the atmosphere's wind and I changes its temperature. The game reads the resulting weather at fixed ticks to apply wind impulses and select dry or icy friction.
+
+## Integration
+
+Enable the engine's `dynamic-physics` feature and install `DynamicsPlugin` after `Physics2dPlugin`. Use the existing kinematic controller for characters. With a rigid-body component on the same entity, its resolved position drives a position-based proxy each tick. The solver writes back only dynamic prop transforms. Fixed world geometry can provide colliders to both systems. Scene roots provide world-space poses. Metres stay inside the backend. The default scale is 32 logical pixels per metre and the depot runs at 60 Hz. Public lengths use pixels, velocities use pixels per second, impulses use kilogram-pixels per second, density uses kilograms per square metre and angles use radians.
+
+The scene registry exposes `engine.rigid_body_2d` and `engine.joint_2d` in Studio and MCP. The body settings specify a stable string ID, body kind, box half-extents or circle radius, local offset, sensor flag, friction, restitution, density, membership/mask, initial velocity, rotation lock and continuous collision detection. Contact filtering requires both masks to accept the other body. Hinge settings reference two body IDs and two pixel-space local anchors. Duplicate IDs, unsupported parents and missing endpoints surface in the `DynamicsIssues` resource. `docs_search`, `schema_describe`, `entity_get` and `transaction_apply` cover discovery, inspection, preview and editing. The stdio regression saves a modified ice surface and hinge after validating, undoing and redoing the edit.
+
+The physics world exposes sorted contact/sensor pairs and enter/exit events, raycasts, impulses, surface changes and kinematic targets through Patina types. Rapier 0.36.1 uses its single-threaded enhanced-determinism implementation. The default game dependency graph excludes the solver. Studio and MCP load only the authoring data. [Rapier determinism](https://rapier.rs/docs/user_guides/rust/determinism/)
+
+## Local measurements
+
+The fixture adds 48 seeded loads to 19 authored bodies, drives the forklift for 200 ticks and applies periodic impulses to a crate. The golden records six IEEE-754 values per body and all active contact/sensor pairs every 17 ticks over 6,000 ticks. Both targets produced SHA-256 `79af7d4e95f6f93e5ca3add91b270561d6cd1462c1496768e58f0f07d30d0eca`. Peak simultaneous pairs numbered 116. CI runs this same assertion on both targets.
+
+| 67 bodies at 60 Hz | First 600 ticks, mean | All 6,000, mean | All 6,000, p95 |
+| --- | ---: | ---: | ---: |
+| Native x86-64 | 39.4 µs | 27.6 µs | 45.8 µs |
+| wasm32-wasip1, Wasmtime 51.0.1 | 72.2 µs | 46.7 µs | 85.5 µs |
+
+These samples time the solver step and collection of contact events on a shared Ryzen 7 9700X with rustc 1.98.1 and the workspace test profile. Rendering, snapshot hashing and ECS reconciliation are outside the timed region.
+
+| Same depot with default engine features | Bound Wasm bytes | Brotli bytes |
+| --- | ---: | ---: |
+| Kinematic only | 4,545,129 | 987,783 |
+| With optional dynamics | 5,984,270 | 1,351,379 |
+| Added | 1,439,141 | 363,596 |
+
+Both builds use the same art, authored scene, controls, release profile and wasm-bindgen. The measurement uses Brotli quality 11, window 22. Binaryen was unavailable for this run. The optional build fits the 5,000,000-byte Brotli budget. Native Vulkan on llvmpipe and both Chromium software backends on SwiftShader delivered cargo with actual keypresses. Their framebuffer readbacks verify the forklift and the scale's successful delivery state.
+
+## Reproduce
+
+```sh
+cargo run -p engine --features dynamic-physics --example dynamics_depot
+cargo test --locked -p engine_physics_rapier2d --features solver --test stack -- --nocapture
+CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack -- --nocapture
+cargo test --locked -p engine --features dynamic-physics --example dynamics_depot
+cargo test --locked -p engine_mcp --test stdio dynamics::
+python3 tools/dynamics_verify/size.py
+cargo xtask web-build --release --example dynamics_depot
+node tools/dynamics_verify/depot.mjs target/web-dist/dynamics_depot webgpu
+node tools/dynamics_verify/depot.mjs target/web-dist/dynamics_depot webgl2
+```
+
+The browser commands use the Playwright installation and environment in the Browser 2D workflow. For desktop evidence use `xvfb-run -a --server-args="-screen 0 640x400x24" python3 tools/dynamics_verify/desktop.py target/debug/examples/dynamics_depot target/dynamics-proof` with X11, XTest, FFmpeg and a Vulkan driver. The spike meets the measured thresholds for this scene. Matthew owns the decision to expand the optional backend's scope.

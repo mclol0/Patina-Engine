@@ -77,6 +77,8 @@ pub use engine_script as script;
 #[cfg(feature = "debug")]
 pub use engine_debug as debug;
 
+#[cfg(feature = "dynamic-physics")]
+pub use engine_physics_rapier2d as dynamics;
 #[cfg(all(feature = "steam", not(target_arch = "wasm32")))]
 pub use engine_steam as steam;
 
