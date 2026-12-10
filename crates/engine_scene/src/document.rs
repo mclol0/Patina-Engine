@@ -61,6 +61,27 @@ impl PrefabDocument {
         }
     }
 
+    /// Parses a prefab document and rejects schema versions this engine cannot instantiate.
+    pub fn from_json(text: &str) -> Result<Self, SceneSdkError> {
+        let mut prefab: Self = serde_json::from_str(text)?;
+        if prefab.schema_version > SCENE_SCHEMA_VERSION {
+            return Err(SceneSdkError::UnsupportedSchemaVersion {
+                found: prefab.schema_version,
+                max_supported: SCENE_SCHEMA_VERSION,
+            });
+        }
+        prefab.schema_version = SCENE_SCHEMA_VERSION;
+        Ok(prefab)
+    }
+
+    /// Atomically writes an authored prefab to disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
+        let text = serde_json::to_string_pretty(self)?;
+        write_replacement(path, |file| file.write_all(text.as_bytes()))
+            .map_err(|err| SceneSdkError::Io(err.to_string()))
+    }
+
     /// Adds or replaces a default component JSON object on this prefab.
     pub fn with_component(mut self, stable_id: impl Into<String>, value: Value) -> Self {
         self.components.insert(stable_id.into(), value);
@@ -581,24 +602,33 @@ impl SceneDocument {
         let mut scene_to_ecs = HashMap::with_capacity(self.entities.len());
         let mut ecs_to_scene = HashMap::with_capacity(self.entities.len());
 
-        for (&scene_id, rec) in &self.entities {
-            let resolved = rec.resolve_components(registry, prefabs)?;
-            let ecs_entity = world.spawn(());
-            for (comp_id, comp_json) in &resolved {
-                let desc = registry
-                    .get(comp_id)
-                    .ok_or_else(|| SceneSdkError::UnknownComponent(comp_id.clone()))?;
-                desc.validate_object(comp_json)?;
-                (desc.apply_to_entity)(world, ecs_entity, comp_json).map_err(|reason| {
-                    SceneSdkError::ValidationFailed {
-                        component: comp_id.clone(),
-                        field: "<apply>".into(),
-                        reason,
-                    }
-                })?;
+        let result: Result<(), SceneSdkError> = (|| {
+            for (&scene_id, rec) in &self.entities {
+                let resolved = rec.resolve_components(registry, prefabs)?;
+                let ecs_entity = world.spawn(());
+                scene_to_ecs.insert(scene_id, ecs_entity);
+                ecs_to_scene.insert(ecs_entity, scene_id);
+                for (comp_id, comp_json) in &resolved {
+                    let desc = registry
+                        .get(comp_id)
+                        .ok_or_else(|| SceneSdkError::UnknownComponent(comp_id.clone()))?;
+                    desc.validate_object(comp_json)?;
+                    (desc.apply_to_entity)(world, ecs_entity, comp_json).map_err(|reason| {
+                        SceneSdkError::ValidationFailed {
+                            component: comp_id.clone(),
+                            field: "<apply>".into(),
+                            reason,
+                        }
+                    })?;
+                }
             }
-            scene_to_ecs.insert(scene_id, ecs_entity);
-            ecs_to_scene.insert(ecs_entity, scene_id);
+            Ok(())
+        })();
+        if let Err(err) = result {
+            for &entity in scene_to_ecs.values() {
+                let _ = world.despawn(entity);
+            }
+            return Err(err);
         }
 
         Ok(InstantiatedScene {

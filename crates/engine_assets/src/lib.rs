@@ -4,7 +4,7 @@
 //! (`engine-seams-v1` seam `(e)`).
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 #[cfg(not(target_arch = "wasm32"))]
@@ -501,7 +501,8 @@ struct TypedStorage<T: Asset> {
     revisions: HashMap<u64, u64>,
     handles: HashMap<u64, Handle<T>>,
     states: HashMap<u64, AssetLoadState>,
-    by_path: HashMap<String, Handle<T>>,
+    by_path: HashMap<String, AssetId<T>>,
+    retire: HashSet<u64>,
     pending_events: Vec<AssetEvent<T>>,
 }
 
@@ -513,8 +514,24 @@ impl<T: Asset> Default for TypedStorage<T> {
             handles: HashMap::new(),
             states: HashMap::new(),
             by_path: HashMap::new(),
+            retire: HashSet::new(),
             pending_events: Vec::new(),
         }
+    }
+}
+
+impl<T: Asset> TypedStorage<T> {
+    fn remove(&mut self, id: AssetId<T>) -> bool {
+        if self.handles.remove(&id.raw).is_none() {
+            return false;
+        }
+        self.items.remove(&id.raw);
+        self.revisions.remove(&id.raw);
+        self.states.remove(&id.raw);
+        self.by_path.retain(|_, cached| *cached != id);
+        self.retire.remove(&id.raw);
+        self.pending_events.push(AssetEvent::Unloaded(id));
+        true
     }
 }
 
@@ -522,6 +539,7 @@ trait ErasedStorage: Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn flush_events(&mut self, resources: &mut Resources);
+    fn collect_unused(&mut self, removed: &mut Vec<u64>);
 }
 
 impl<T: Asset> ErasedStorage for TypedStorage<T> {
@@ -531,6 +549,25 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn collect_unused(&mut self, removed: &mut Vec<u64>) {
+        let start = removed.len();
+        for &raw in &self.retire {
+            if self
+                .handles
+                .get(&raw)
+                .is_some_and(|h| h.strong_count() == 1)
+            {
+                removed.push(raw);
+            }
+        }
+        for &raw in &removed[start..] {
+            self.remove(AssetId {
+                raw,
+                _marker: PhantomData,
+            });
+        }
     }
 
     fn flush_events(&mut self, resources: &mut Resources) {
@@ -553,6 +590,7 @@ type ReloadFn = Box<dyn FnMut(&Path) -> Option<CompletedFetch> + Send + Sync>;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct WatchedFile {
+    asset_id: u64,
     disk_path: PathBuf,
     last_modified: Option<SystemTime>,
     reload: ReloadFn,
@@ -660,15 +698,34 @@ impl AssetServer {
 
     /// Unloads an asset explicitly and queues `AssetEvent::Unloaded`.
     pub fn unload<T: Asset>(&mut self, id: AssetId<T>) -> bool {
+        let removed = self.storage_mut::<T>().remove(id);
+        #[cfg(not(target_arch = "wasm32"))]
+        if removed {
+            self.watched_files.retain(|watch| watch.asset_id != id.raw);
+        }
+        removed
+    }
+
+    /// Allows an explicit retry to request a fresh handle for a failed path. Existing users
+    /// retain the failed handle, including its last good value after a malformed hot reload.
+    pub fn retry_failed_on_next_load<T: Asset>(&mut self, handle: &Handle<T>) {
         let store = self.storage_mut::<T>();
-        store.handles.remove(&id.raw);
-        store.states.remove(&id.raw);
-        store.revisions.remove(&id.raw);
-        if store.items.remove(&id.raw).is_some() {
-            store.pending_events.push(AssetEvent::Unloaded(id));
-            true
-        } else {
-            false
+        if matches!(
+            store.states.get(&handle.id.raw),
+            Some(AssetLoadState::Failed(_))
+        ) {
+            store.by_path.retain(|_, cached| *cached != handle.id);
+            store.retire.insert(handle.id.raw);
+        }
+    }
+
+    /// Marks a bundle asset for eviction when its last consumer releases it. Handles held
+    /// by other areas, ECS components, pending events and the game keep it usable. The
+    /// server collects marked assets during a subsequent pump, including pending loads.
+    pub fn release_when_unused<T: Asset>(&mut self, handle: &Handle<T>) {
+        let store = self.storage_mut::<T>();
+        if store.handles.contains_key(&handle.id.raw) {
+            store.retire.insert(handle.id.raw);
         }
     }
 
@@ -763,7 +820,7 @@ impl AssetServer {
     {
         if let Some(existing) = self
             .storage::<T>()
-            .and_then(|s| s.by_path.get(logical_path).cloned())
+            .and_then(|s| s.handles.get(&s.by_path.get(logical_path)?.raw).cloned())
         {
             return existing;
         }
@@ -779,9 +836,7 @@ impl AssetServer {
             let store = self.storage_mut::<T>();
             store.handles.insert(id, handle.clone());
             store.states.insert(id, AssetLoadState::Loading);
-            store
-                .by_path
-                .insert(logical_path.to_owned(), handle.clone());
+            store.by_path.insert(logical_path.to_owned(), handle.id());
         }
 
         let decoder = Arc::new(decoder);
@@ -798,15 +853,13 @@ impl AssetServer {
                 })
                 .map_err(|e| format!("{}: {e}", disk_path.display()));
 
-            let handle_init = handle.clone();
+            let handle_init = handle.id();
             let decoder_init = Arc::clone(&decoder);
             let path_init = logical_owned.clone();
             let apply_init: DecodeAndApplyFn = Box::new(move |server, res| {
-                server.finish_decoded(
-                    &handle_init,
-                    false,
-                    res.and_then(|(b, m)| decoder_init(b, m, &path_init)),
-                );
+                server.finish_decoded(handle_init, false, || {
+                    res.and_then(|(b, m)| decoder_init(b, m, &path_init))
+                });
             });
             self.completed_queue.lock().unwrap().push(CompletedFetch {
                 apply: apply_init,
@@ -817,21 +870,23 @@ impl AssetServer {
             let mtime = std::fs::metadata(&disk_path)
                 .and_then(|m| m.modified())
                 .ok();
-            let handle_watch = handle.clone();
+            let handle_watch = handle.id();
             let decoder_watch = Arc::clone(&decoder);
             let path_watch = logical_owned;
             self.watched_files.push(WatchedFile {
+                asset_id: id,
                 disk_path,
                 last_modified: mtime,
                 reload: Box::new(move |p: &Path| {
                     let bytes = std::fs::read(p).ok()?;
                     let meta = sidecar_path.as_ref().and_then(|sp| std::fs::read(sp).ok());
-                    let h = handle_watch.clone();
+                    let h = handle_watch;
                     let dec = Arc::clone(&decoder_watch);
                     let pw = path_watch.clone();
                     Some(CompletedFetch {
                         apply: Box::new(move |server, res| {
-                            server.finish_decoded(&h, true, res.and_then(|(b, m)| dec(b, m, &pw)));
+                            server
+                                .finish_decoded(h, true, || res.and_then(|(b, m)| dec(b, m, &pw)));
                         }),
                         result: Ok((bytes, meta)),
                     })
@@ -842,7 +897,7 @@ impl AssetServer {
         #[cfg(target_arch = "wasm32")]
         {
             let queue = Arc::clone(&self.completed_queue);
-            let handle_web = handle.clone();
+            let handle_web = handle.id();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_bytes_web(&full_url_or_path).await;
                 let full_res = match res {
@@ -857,11 +912,9 @@ impl AssetServer {
                     Err(e) => Err(e),
                 };
                 let apply: DecodeAndApplyFn = Box::new(move |server, r| {
-                    server.finish_decoded(
-                        &handle_web,
-                        false,
-                        r.and_then(|(b, m)| decoder(b, m, &logical_owned)),
-                    );
+                    server.finish_decoded(handle_web, false, || {
+                        r.and_then(|(b, m)| decoder(b, m, &logical_owned))
+                    });
                 });
                 queue.lock().unwrap().push(CompletedFetch {
                     apply,
@@ -875,12 +928,15 @@ impl AssetServer {
 
     fn finish_decoded<T: Asset>(
         &mut self,
-        handle: &Handle<T>,
+        id: AssetId<T>,
         is_reload: bool,
-        decoded: Result<T, String>,
+        decode: impl FnOnce() -> Result<T, String>,
     ) {
         let store = self.storage_mut::<T>();
-        match decoded {
+        let Some(handle) = store.handles.get(&id.raw).cloned() else {
+            return;
+        };
+        match decode() {
             Ok(asset) => {
                 store.items.insert(handle.id.raw, asset);
                 *store.revisions.entry(handle.id.raw).or_default() += 1;
@@ -907,6 +963,16 @@ impl AssetServer {
 
     /// Processes completed async fetches, desktop hot-reload file changes, and flushes `AssetEvent<T>`s.
     pub fn pump(&mut self, resources: &mut Resources) {
+        let mut removed = Vec::new();
+        for storage in self.storages.values_mut() {
+            storage.collect_unused(&mut removed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !removed.is_empty() {
+            removed.sort_unstable();
+            self.watched_files
+                .retain(|watch| removed.binary_search(&watch.asset_id).is_err());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut reloads = Vec::new();

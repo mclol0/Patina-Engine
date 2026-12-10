@@ -1,0 +1,333 @@
+#![cfg(all(feature = "scene", feature = "tilemap", not(target_arch = "wasm32")))]
+
+use engine::{
+    assets::{AssetManifest, AssetPlugin, AssetServer},
+    camera::{CameraCommand, CameraRig, StampedCommand},
+    core::{App, AppConfig, Color, ViewportConfig},
+    ecs::Name,
+    render::{Camera2d, CameraRigComponent},
+    scene_sdk::{EntityRecord, PrefabDocument, SceneDocument},
+    streaming::{AreaBounds, AreaState, AreaStreamer, AreaStreamingPlugin},
+    tilemap::Tilemap,
+};
+use glam::{UVec2, Vec2, Vec3};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("stream-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn write(&self, name: &str, data: impl AsRef<[u8]>) {
+        fs::write(self.0.join(name), data).unwrap();
+    }
+    fn setup(&self, manifest: AssetManifest) -> App {
+        let mut app = App::new(AppConfig::default());
+        app.add_plugin(AssetPlugin {
+            base_dir: self.0.to_string_lossy().into_owned(),
+        });
+        app.resources
+            .get_mut::<AssetServer>()
+            .unwrap()
+            .set_manifest(manifest);
+        app.insert_resource(ViewportConfig {
+            internal_size: UVec2::splat(16),
+            clear_color: Color::BLACK,
+            ..Default::default()
+        });
+        let regions = [
+            ("west", -50.0, 20.0),
+            ("east", 40.0, 90.0),
+            ("far", 120.0, 170.0),
+        ]
+        .into_iter()
+        .map(|(name, min, max)| {
+            (
+                name.to_owned(),
+                AreaBounds::new(Vec2::new(min, -30.0), Vec2::new(max, 30.0)).unwrap(),
+            )
+        })
+        .collect();
+        app.add_plugin(AreaStreamingPlugin::new(regions, 4.0, 16.0).unwrap());
+        app
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn frame(app: &mut App) {
+    app.tick_frame_with_dt(Duration::from_millis(17));
+}
+fn status<'a>(app: &'a App, name: &str) -> &'a AreaState {
+    app.resources
+        .get::<AreaStreamer>()
+        .unwrap()
+        .state(name)
+        .unwrap()
+}
+fn scene(prefab: Option<&str>, name: &str) -> SceneDocument {
+    let mut doc = SceneDocument::new_template("room", 16);
+    let id = doc.allocate_entity_id();
+    let components = if prefab.is_some() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([("engine.name".into(), json!({"value":name}))])
+    };
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: prefab.map(str::to_owned),
+            components,
+        },
+    );
+    doc
+}
+fn bundle(names: &[&str]) -> Vec<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn prefetches_on_the_rig_and_evicts_region_entities_chunks_and_orphan_assets() {
+    let dir = Fixture::new("traverse");
+    let prefab = PrefabDocument::new("tree", "Tree", "Props")
+        .with_component("engine.name", json!({"value":"west oak"}));
+    prefab
+        .save_to_path(&dir.0.join("tree.prefab.json"))
+        .unwrap();
+    dir.write(
+        "west.scene.json",
+        scene(Some("tree"), "").to_json_pretty().unwrap(),
+    );
+    dir.write(
+        "east.scene.json",
+        scene(None, "east gate").to_json_pretty().unwrap(),
+    );
+    dir.write(
+        "west.ldtk",
+        include_bytes!("../../engine_tilemap/tests/fixtures/small.ldtk"),
+    );
+    dir.write(
+        "terrain.hash.png",
+        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+    );
+    let mut manifest = AssetManifest::default();
+    manifest
+        .files
+        .insert("terrain.png".into(), "terrain.hash.png".into());
+    manifest.bundles.insert(
+        "west".into(),
+        bundle(&["west.scene.json", "tree.prefab.json", "west.ldtk"]),
+    );
+    manifest
+        .bundles
+        .insert("east".into(), bundle(&["east.scene.json", "terrain.png"]));
+    manifest.bundles.insert("far".into(), vec![]);
+    let mut app = dir.setup(manifest);
+    let e = app.world.spawn((Camera2d::default(),));
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Loading);
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Loading); // dependency discovered from the map
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    assert_eq!(status(&app, "east"), &AreaState::Dormant);
+    let west_entities = app
+        .resources
+        .get::<AreaStreamer>()
+        .unwrap()
+        .entities("west")
+        .unwrap()
+        .to_vec();
+    assert_eq!(west_entities.len(), 2);
+    assert_eq!(app.world.query::<&Tilemap>().iter().count(), 1);
+    assert_eq!(
+        app.world.query::<&Name>().iter().next().unwrap().0,
+        "west oak"
+    );
+    let tiles = app
+        .resources
+        .get_mut::<AssetServer>()
+        .unwrap()
+        .load_image("terrain.png");
+    let initial_id = tiles.id();
+    // The camera stays west; only the rig's projected focus points east.
+    let mut rig = CameraRig::default();
+    rig.command(StampedCommand::now(CameraCommand::Cut {
+        focus: Vec3::new(58.0, 8.0, 8.0),
+    }));
+    app.world.insert_one(e, CameraRigComponent(rig)).unwrap();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(status(&app, "east"), &AreaState::Active);
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    app.world.remove_one::<CameraRigComponent>(e).unwrap();
+    app.world.get::<&mut Camera2d>(e).unwrap().position = Vec2::new(58.0, 0.0);
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Dormant);
+    assert!(west_entities.iter().all(|&e| !app.world.contains(e)));
+    assert_eq!(app.world.query::<&Tilemap>().iter().count(), 0);
+    app.world.get::<&mut Camera2d>(e).unwrap().position = Vec2::new(140.0, 0.0);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(status(&app, "east"), &AreaState::Dormant);
+    assert!(
+        app.resources
+            .get::<AssetServer>()
+            .unwrap()
+            .get(&tiles)
+            .is_some()
+    );
+    drop(tiles);
+    frame(&mut app);
+    let next = app
+        .resources
+        .get_mut::<AssetServer>()
+        .unwrap()
+        .load_image("terrain.png");
+    assert_ne!(next.id(), initial_id);
+}
+
+#[test]
+fn failed_incoming_scene_rolls_back_keeps_previous_area_and_can_retry() {
+    let dir = Fixture::new("rollback");
+    dir.write(
+        "west.scene.json",
+        scene(None, "west sentinel").to_json_pretty().unwrap(),
+    );
+    let mut invalid = scene(None, "must roll back");
+    let id = invalid.allocate_entity_id();
+    invalid.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components: BTreeMap::from([("unknown".into(), json!({}))]),
+        },
+    );
+    dir.write("broken.scene.json", invalid.to_json_pretty().unwrap());
+    let mut manifest = AssetManifest::default();
+    manifest
+        .bundles
+        .insert("west".into(), bundle(&["west.scene.json"]));
+    manifest
+        .bundles
+        .insert("east".into(), bundle(&["broken.scene.json"]));
+    manifest
+        .bundles
+        .insert("far".into(), bundle(&["missing.scene.json"]));
+    let mut app = dir.setup(manifest);
+    app.insert_resource(Camera2d::default());
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(app.world.len(), 1);
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 58.0;
+    frame(&mut app);
+    frame(&mut app);
+    assert!(
+        matches!(status(&app,"east"),AreaState::Failed(message) if message.contains("unknown"))
+    );
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    assert_eq!(app.world.len(), 1);
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 140.0;
+    frame(&mut app);
+    frame(&mut app);
+    assert!(matches!(status(&app, "far"), AreaState::Failed(_)));
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    dir.write(
+        "missing.scene.json",
+        scene(None, "far gate").to_json_pretty().unwrap(),
+    );
+    app.resources
+        .get_mut::<AreaStreamer>()
+        .unwrap()
+        .retry("far");
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    assert_eq!(status(&app, "far"), &AreaState::Active);
+    assert_eq!(status(&app, "west"), &AreaState::Dormant);
+    assert_eq!(app.world.len(), 1);
+    assert_eq!(
+        app.world.query::<&Name>().iter().next().unwrap().0,
+        "far gate"
+    );
+}
+
+#[test]
+fn shared_ldtk_header_streams_only_the_selected_external_level() {
+    let dir = Fixture::new("external");
+    let mut header: serde_json::Value = serde_json::from_str(include_str!(
+        "../../engine_tilemap/tests/fixtures/small.ldtk"
+    ))
+    .unwrap();
+    header["externalLevels"] = json!(true);
+    for (i, level) in header["levels"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if i == 0 {
+            dir.write("west.level.hash", level.to_string());
+            // Point the east manifest member at the wrong level. This must fail closed.
+            dir.write("east.level.hash", level.to_string());
+        }
+        level["layerInstances"] = serde_json::Value::Null;
+        level["externalRelPath"] = json!(if i == 0 { "west.ldtkl" } else { "east.ldtkl" });
+    }
+    dir.write("world.ldtk", header.to_string());
+    dir.write(
+        "terrain.png",
+        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+    );
+    let mut manifest = AssetManifest::default();
+    manifest
+        .files
+        .insert("west.ldtkl".into(), "west.level.hash".into());
+    manifest
+        .files
+        .insert("east.ldtkl".into(), "east.level.hash".into());
+    manifest
+        .bundles
+        .insert("west".into(), bundle(&["world.ldtk", "west.ldtkl"]));
+    manifest
+        .bundles
+        .insert("east".into(), bundle(&["world.ldtk", "east.ldtkl"]));
+    let mut app = dir.setup(manifest);
+    app.insert_resource(Camera2d::default());
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    {
+        let mut q = app.world.query::<&Tilemap>();
+        let map = q.iter().next().unwrap();
+        assert_eq!(map.project().levels().count(), 1);
+        assert_eq!(
+            map.project().level("Level_0").unwrap().world_position,
+            glam::ivec2(-16, -8)
+        );
+        assert!(!map.layers().is_empty());
+    }
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 58.0;
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    assert!(
+        matches!(status(&app,"east"),AreaState::Failed(err) if err.contains("does not match Level_1"))
+    );
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+}

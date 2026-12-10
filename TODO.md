@@ -74,7 +74,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 - [x] **Positional Audio & Web Streaming Music Decode (`crates/engine_audio`):**
   - Add 2D/2.5D listener distance attenuation and stereo panning.
   - Add chunked/streaming OGG Vorbis music decode on `wasm32` (preventing whole-track PCM allocation from growing the non-shrinking Wasm linear memory heap) and enforce a configurable resident decoded SFX byte cap.
-- [ ] **Continuous World & Area Bundle Streaming (`crates/engine_assets`, `crates/engine_scene`, `crates/engine_tilemap`):**
+- [x] **Continuous World & Area Bundle Streaming (`crates/engine_assets`, `crates/engine_scene`, `crates/engine_tilemap`):**
   - Drive per-region `AssetManifest` prefetching and clean chunk/asset eviction from `CameraPose::prefetch_point` for seamless open-world traversal without loading screens.
 - [ ] **Oblique `(X, Y, H)` Mesh Pass in `World2d` (`crates/engine_render`):**
   - Wire `SceneView::view_proj_oblique` (`ADR-0008 §3`) for orthographic 2.5D meshes sorted directly against `World2d` ground and sprite batches.

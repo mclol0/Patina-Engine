@@ -415,6 +415,32 @@ pub struct Level {
 }
 
 impl Level {
+    /// Attaches layers from a matching standalone LDtk level, preserving the position
+    /// computed by the owning project (including its linear world layout).
+    pub fn load_external_layers(&mut self, json: &str) -> Result<(), LdtkError> {
+        let raw: RawLevel = serde_json::from_str(json).map_err(|err| LdtkError(err.to_string()))?;
+        if self.iid != raw.iid
+            || self.uid != raw.uid
+            || self.identifier != raw.identifier
+            || self.size != UVec2::new(raw.px_wid, raw.px_hei)
+        {
+            return Err(LdtkError(format!(
+                "external level does not match {}",
+                self.identifier
+            )));
+        }
+        let layers = raw
+            .layer_instances
+            .ok_or_else(|| LdtkError(format!("missing layerInstances for {}", self.identifier)))?;
+        self.layers = layers
+            .into_iter()
+            .map(|layer| convert_layer(layer, self.world_position))
+            .collect::<Result<_, _>>()?;
+        self.fields = convert_fields(raw.field_instances);
+        self.bg_color = raw.bg_color;
+        Ok(())
+    }
+
     /// Layer `identifier`.
     pub fn layer(&self, identifier: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.identifier == identifier)

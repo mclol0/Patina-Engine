@@ -38,6 +38,9 @@ pub use engine_sprite as sprite;
 #[cfg(feature = "tilemap")]
 pub use engine_tilemap as tilemap;
 
+#[cfg(all(feature = "scene", feature = "tilemap"))]
+pub mod streaming;
+
 #[cfg(feature = "text")]
 pub use engine_text as text;
 

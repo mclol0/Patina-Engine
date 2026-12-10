@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Camera-driven area bundles prefetch scenes, prefabs, LDtk chunks and tilesets. Publication waits for dependencies, failed arrivals can be retried, and shared assets survive while handles are live.
+
 - Positional audio voices track emitter/listener distance and direction in world pixels. Web Vorbis music retains compressed packets, decoding across resampled loop seams. A configurable resident PCM budget counts clips held by active voices after eviction.
 
 - Medium and High 2D lighting build world-aligned directional occlusion maps with packed height and group IDs for receiver self-shadow tests.
