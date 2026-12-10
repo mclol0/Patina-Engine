@@ -5,6 +5,7 @@ use engine_assets::{AssetEvent, AssetManifest, AssetServer, AudioAsset};
 use engine_core::{EventReader, Resources};
 use std::{
     fs,
+    io::Write,
     path::PathBuf,
     time::{Duration, SystemTime},
 };
@@ -38,13 +39,14 @@ fn loop_metadata_lifecycle_reloads_the_existing_mapped_audio_handle() {
     assert!(matches!(published, Some(AssetEvent::Loaded(loaded)) if loaded == &h));
     for (i, value) in [Some(24u64), Some(48), None].into_iter().enumerate() {
         if let Some(start) = value {
-            fs::write(
-                &path,
-                format!(r#"{{"loop_start_samples":{start},"loop_end_samples":100}}"#),
+            let mut file = fs::File::create(&path).unwrap();
+            write!(
+                file,
+                r#"{{"loop_start_samples":{start},"loop_end_samples":100}}"#
             )
             .unwrap();
             let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1600000000 + i as u64);
-            fs::File::open(&path).unwrap().set_modified(time).unwrap();
+            file.set_modified(time).unwrap();
         } else {
             fs::remove_file(&path).unwrap();
         }
