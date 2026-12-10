@@ -88,14 +88,29 @@ jobs:
       - name: Assemble the SDK and compute its checksum
         run: python tools/distribution/bundle.py pack --tag "$RELEASE_TAG" --binary-dir target/release --out dist
       - uses: actions/upload-artifact@v4
+        id: archive
         with:
           name: patina-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
           compression-level: 0
-      - uses: actions/download-artifact@v4
+      - name: Download the uploaded archive by ID
+        id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
         with:
-          name: patina-${{ matrix.platform }}
+          artifact-ids: ${{ steps.archive.outputs.artifact-id }}
+          merge-multiple: true
+          path: downloaded
+      - name: Allow the artifact service to finish publishing the upload
+        if: steps.download.outcome == 'failure'
+        run: sleep 15
+      - name: Retry the same archive download
+        if: steps.download.outcome == 'failure'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ steps.archive.outputs.artifact-id }}
+          merge-multiple: true
           path: downloaded
       - name: Extract the download, play a recorded project and export a web game
         env:
