@@ -63,10 +63,11 @@ impl Plugin for SpriteAnimationPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(feature = "aseprite-native")]
         native::NativeSpritePlugin.build(app);
+        app.add_event::<engine_assets::AssetEvent<AnimationSet>>();
         app.add_event::<SpriteAnimationEvent>();
         app.add_system(Stage::FixedUpdate, advance_animations);
         #[cfg(all(feature = "sprite-import", feature = "scene"))]
-        app.add_system(Stage::Update, png_import::sync_scene_recipes);
+        png_import::install(app);
         app.add_system(Stage::Update, sync_animations);
         app.add_event::<engine_assets::AssetEvent<ProxySidecarAsset>>();
         app.add_system(Stage::PostUpdate, sync_sprite_proxies);

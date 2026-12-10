@@ -1,17 +1,37 @@
 //! Finite primary/sidecar reads for custom loaders accepting source documents.
 type Payload = (Vec<u8>, Option<Vec<u8>>);
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn pair(
+pub(crate) fn disk_pair(
     path: &std::path::Path,
     sidecar: Option<&std::path::Path>,
     limits: Option<[usize; 2]>,
+    root: Option<&std::path::Path>,
 ) -> Result<Payload, String> {
     use std::{
         fs::{self, File},
         io::{ErrorKind, Read},
     };
     let read = |p: &std::path::Path, limit: usize| -> std::io::Result<Vec<u8>> {
+        let canonical;
+        let p = if let Some(root) = root {
+            canonical = p.canonicalize()?;
+            if !canonical.starts_with(root.canonicalize()?) {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "enrolled asset resolves outside the project root",
+                ));
+            }
+            canonical.as_path()
+        } else {
+            p
+        };
         let file = File::open(p)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "asset must be a regular file",
+            ));
+        }
         let len = file.metadata()?.len();
         let error = || {
             std::io::Error::new(

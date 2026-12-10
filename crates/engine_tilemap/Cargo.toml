@@ -10,10 +10,13 @@ description = "LDtk tilemap loader, multi-layer chunked rendering, animated tile
 workspace = true
 
 [features]
+scene = ["dep:engine_scene"]
+aseprite-native = ["dep:engine_aseprite", "engine_scene?/sprite-source"]
 terrain = ["engine_scene/terrain"]
 nav = ["dep:engine_scene", "engine_scene/nav"]
 
 [dependencies]
+engine_aseprite = { workspace = true, optional = true, features = ["import"] }
 engine_scene = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
@@ -25,3 +28,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 engine_scene.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tempfile = "3"

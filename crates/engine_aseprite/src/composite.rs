@@ -88,7 +88,51 @@ impl Budget {
     }
 }
 
+fn z_order(frame: &Frame, i: usize, order: usize) -> (i32, i16) {
+    let z = frame.cels.get(&(i as u16)).map_or(0, |c| c.z);
+    (order as i32 + i32::from(z), z)
+}
+impl Plan {
+    fn ordered_children(&self, frame: &Frame, parent: usize) -> Vec<usize> {
+        let mut items: Vec<_> = self.children[parent].iter().copied().enumerate().collect();
+        items.sort_by_key(|&(order, i)| z_order(frame, i, order));
+        items.into_iter().map(|(_, i)| i).collect()
+    }
+}
 impl SpriteFile {
+    /// Leaf layer indices from back to front at a specific frame, including cel Z offsets
+    /// and isolated group ordering. Reference layers are always omitted.
+    pub fn frame_paint_order(&self, frame: usize, include_hidden: bool) -> Result<Vec<usize>> {
+        let frame = self
+            .frames
+            .get(frame)
+            .ok_or_else(|| Error::new("frame index out of range"))?;
+        let plan = Plan::new(&self.layers, include_hidden, None)?;
+        if self.flags & 2 == 0 {
+            let mut layers: Vec<_> = (0..self.layers.len())
+                .filter(|&i| plan.visible[i] && self.layers[i].kind != LayerKind::Group)
+                .collect();
+            layers.sort_by_key(|&i| z_order(frame, i, i));
+            return Ok(layers);
+        }
+        let mut leaves = Vec::new();
+        let mut pending = plan.ordered_children(frame, plan.root);
+        pending.reverse();
+        while let Some(i) = pending.pop() {
+            if !plan.visible[i] {
+                continue;
+            }
+            if self.layers[i].kind == LayerKind::Group {
+                if self.layers[i].opacity != 0 {
+                    pending.extend(plan.ordered_children(frame, i).into_iter().rev());
+                }
+            } else {
+                leaves.push(i);
+            }
+        }
+        Ok(leaves)
+    }
+
     /// Draws the requested animation frame into tightly packed straight-alpha RGBA8.
     /// Indexed and grayscale inputs retain layer opacity and blends when drawn into this
     /// RGBA destination, equivalent to converting the editor canvas to RGB before export.
@@ -149,7 +193,7 @@ impl SpriteFile {
             painter.group(plan.root, &mut out, 1)?;
         } else {
             let mut layers: Vec<_> = (0..self.layers.len()).collect();
-            layers.sort_by_key(|&i| painter.z_order(i, i));
+            layers.sort_by_key(|&i| z_order(frame, i, i));
             for i in layers {
                 if plan.visible[i] && self.layers[i].kind != LayerKind::Group {
                     painter.paint(i, &mut out)?;
@@ -168,18 +212,8 @@ struct Painter<'a> {
     budget: &'a mut Budget,
 }
 impl Painter<'_> {
-    fn z_order(&self, i: usize, order: usize) -> (i32, i16) {
-        let z = self.frame.cels.get(&(i as u16)).map_or(0, |c| c.z);
-        (order as i32 + i32::from(z), z)
-    }
     fn group(&mut self, parent: usize, out: &mut [u8], level: usize) -> Result<()> {
-        let mut items: Vec<_> = self.plan.children[parent]
-            .iter()
-            .copied()
-            .enumerate()
-            .collect();
-        items.sort_by_key(|&(order, i)| self.z_order(i, order));
-        for (_, i) in items {
+        for i in self.plan.ordered_children(self.frame, parent) {
             if !self.plan.visible[i] {
                 continue;
             }

@@ -482,6 +482,10 @@ pub type AudioHandle = Handle<AudioAsset>;
 
 // ---------------- Manifest & Per-Area Bundles ----------------
 
+/// Raw content of an explicitly enrolled project file.
+pub struct EnrolledBytes(pub Vec<u8>);
+impl Asset for EnrolledBytes {}
+
 /// Maps logical asset paths and per-area bundle names to cache-busted URLs (`zone.a1b2c3d4.png`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssetManifest {
@@ -889,7 +893,7 @@ impl AssetServer {
         T: Asset,
         F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
     {
-        self.load_decoder(logical_path, optional_sidecar, None, decoder)
+        self.load_decoder(logical_path, optional_sidecar, None, false, decoder)
     }
 
     /// Streams or reads at most the given primary/sidecar byte limits before invoking the
@@ -906,14 +910,40 @@ impl AssetServer {
         T: Asset,
         F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
     {
-        self.load_decoder(logical_path, optional_sidecar, Some(limits), decoder)
+        self.load_decoder(logical_path, optional_sidecar, Some(limits), false, decoder)
     }
 
+    /// Read an explicitly enrolled dependency under a byte limit. The manifest selects
+    /// the physical project-relative file, and desktop paths are checked against the
+    /// project root on the first read and every reload.
+    pub fn load_enrolled_bytes(
+        &mut self,
+        logical_path: &str,
+        limit: usize,
+    ) -> Result<Handle<EnrolledBytes>, String> {
+        let path = self.manifest.files.get(logical_path).ok_or_else(|| {
+            format!("asset {logical_path:?} is not enrolled in the project manifest")
+        })?;
+        for name in [logical_path, path] {
+            if name.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || name.contains(['\\', ':', '?', '#', '%'])
+                || name.chars().any(char::is_control)
+            {
+                return Err("enrolled asset must be a project-relative path".into());
+            }
+        }
+        Ok(
+            self.load_decoder(logical_path, None, Some([limit, 0]), true, |bytes, _, _| {
+                Ok(EnrolledBytes(bytes))
+            }),
+        )
+    }
     fn load_decoder<T, F>(
         &mut self,
         logical_path: &str,
         optional_sidecar: Option<&str>,
         limits: Option<[usize; 2]>,
+        confined: bool,
         decoder: F,
     ) -> Handle<T>
     where
@@ -934,7 +964,15 @@ impl AssetServer {
             let disk_path = PathBuf::from(&full_url_or_path);
             let sidecar_path = sidecar_full.as_ref().map(PathBuf::from);
             let observed = file_stamps(&disk_path, sidecar_path.as_deref());
-            let initial_res = bounded::pair(&disk_path, sidecar_path.as_deref(), limits);
+            let root = confined.then(|| {
+                PathBuf::from(if self.base_dir.is_empty() {
+                    "."
+                } else {
+                    &self.base_dir
+                })
+            });
+            let initial_res =
+                bounded::disk_pair(&disk_path, sidecar_path.as_deref(), limits, root.as_deref());
 
             let handle_init = handle.id();
             let decoder_init = Arc::clone(&decoder);
@@ -957,7 +995,7 @@ impl AssetServer {
                 sidecar: sidecar_path,
                 observed,
                 reload: Box::new(move |p: &Path, sidecar: Option<&Path>| {
-                    let result = bounded::pair(p, sidecar, limits);
+                    let result = bounded::disk_pair(p, sidecar, limits, root.as_deref());
                     let h = handle_watch;
                     let dec = Arc::clone(&decoder_watch);
                     let pw = path_watch.clone();
@@ -972,6 +1010,7 @@ impl AssetServer {
 
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = confined; // Both logical and manifest URL paths were checked before reservation.
             let queue = Arc::clone(&self.completed_queue);
             let handle_web = handle.id();
             wasm_bindgen_futures::spawn_local(async move {
@@ -1196,6 +1235,7 @@ impl Plugin for AssetPlugin {
         app.add_event::<AssetEvent<ImageAsset>>();
         app.add_event::<AssetEvent<IndexedImageAsset>>();
         app.add_event::<AssetEvent<PaletteAsset>>();
+        app.add_event::<AssetEvent<EnrolledBytes>>();
         app.add_event::<AssetEvent<AtlasAsset>>();
         app.add_event::<AssetEvent<AnimationSetAsset>>();
         app.add_event::<AssetEvent<TilemapAsset>>();

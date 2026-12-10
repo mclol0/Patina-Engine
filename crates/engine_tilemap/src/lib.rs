@@ -21,6 +21,12 @@
 #[cfg(feature = "terrain")]
 pub use engine_scene::terrain as autotile;
 pub mod anim;
+#[cfg(feature = "aseprite-native")]
+pub mod aseprite;
+#[cfg(all(feature = "aseprite-native", feature = "scene"))]
+mod aseprite_scene;
+#[cfg(all(feature = "aseprite-native", feature = "scene"))]
+pub use aseprite_scene::{TileImportLimits, TileImportState};
 #[cfg(feature = "nav")]
 mod navigation;
 mod project;
@@ -90,6 +96,8 @@ pub struct TilemapPlugin;
 
 impl Plugin for TilemapPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(all(feature = "aseprite-native", feature = "scene"))]
+        aseprite_scene::register(app);
         app.add_system(Stage::Update, build_tilemap_sources);
         app.add_system(Stage::Update, load_tileset_images);
         app.add_extract_system(extract_tilemaps);

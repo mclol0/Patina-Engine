@@ -11,6 +11,11 @@ use engine_sprite_import::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) fn install(app: &mut engine_core::App) {
+    app.add_event::<engine_assets::AssetEvent<RecipeAsset>>()
+        .add_event::<engine_assets::AssetEvent<Png>>()
+        .add_system(engine_core::Stage::Update, sync_scene_recipes);
+}
 struct RecipeAsset(Recipe);
 impl Asset for RecipeAsset {}
 struct Png {
@@ -248,4 +253,36 @@ pub fn sync_scene_recipes(world: &mut World, res: &mut Resources) {
     }
     res.insert(assets);
     res.insert(cache);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_assets::AssetPlugin;
+    use engine_core::{App, AppConfig};
+    #[test]
+    fn decoded_sources_retire_after_lifecycle_events_expire() {
+        let mut app = App::new(AppConfig::default());
+        app.add_plugin(AssetPlugin::default())
+            .add_plugin(crate::SpriteAnimationPlugin);
+        let assets = app.resources.get_mut::<AssetServer>().unwrap();
+        let png = assets.insert(Png {
+            image: ImageAsset::solid(1, 1, [12, 34, 56, 255]),
+            encoded: 8,
+        });
+        let doc=Recipe::from_json(br#"{"version":1,"id":"test","name":"Test","sources":[{"id":"art","path":"art.png"}],"layout":{"kind":"images"}}"#);
+        // This test creates a handle for each internal asset type without scheduling a file read.
+        let recipe = assets.insert(RecipeAsset(doc.unwrap()));
+        let png_id = png.id();
+        let doc_id = recipe.id();
+        assets.release_when_unused(&png);
+        assets.release_when_unused(&recipe);
+        drop((png, recipe));
+        for _ in 0..6 {
+            app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+        }
+        let assets = app.resources.get_mut::<AssetServer>().unwrap();
+        assert!(!assets.unload(png_id));
+        assert!(!assets.unload(doc_id));
+    }
 }

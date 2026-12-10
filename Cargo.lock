@@ -1596,6 +1596,7 @@ dependencies = [
 name = "engine_tilemap"
 version = "0.1.0"
 dependencies = [
+ "engine_aseprite",
  "engine_assets",
  "engine_core",
  "engine_ecs",
@@ -1604,6 +1605,7 @@ dependencies = [
  "glam 0.34.3",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

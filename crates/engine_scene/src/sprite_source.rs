@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 pub const COMPONENT: &str = "engine.sprite_source";
 
 pub fn relative(path: &str) -> bool {
-    !path.contains(['\\', ':', '\0'])
+    !path.contains(['\\', ':', '\0', '?', '#', '%'])
         && path.len() <= 1024
         && path
             .split('/')
@@ -15,6 +15,9 @@ pub fn relative(path: &str) -> bool {
 pub fn native(path: &str) -> bool {
     let suffix = path.rsplit('.').next().unwrap_or("");
     suffix.eq_ignore_ascii_case("ase") || suffix.eq_ignore_ascii_case("aseprite")
+}
+pub fn tile_asset_path(s: &str) -> bool {
+    relative(s) && native(s)
 }
 pub fn asset_path(path: &str) -> bool {
     relative(path) && (native(path) || path.ends_with(".sprite.json"))
@@ -115,6 +118,79 @@ pub fn descriptor() -> ComponentDescriptor {
             let r: SpriteSource =
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             r.validate()?;
+            world.insert_one(e, r).map_err(|e| e.to_string())
+        },
+    }
+}
+
+pub const TILE_COMPONENT: &str = "engine.aseprite_tilemap";
+
+/// A native Aseprite tilemap frame rendered with its authored grids and embedded tilesets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TileSource {
+    pub source: String,
+    pub frame: u32,
+    pub include_hidden: bool,
+}
+
+pub fn tile_descriptor() -> ComponentDescriptor {
+    const FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "source",
+            label: "Tilemap source",
+            category: "Rendering",
+            tooltip: "Project-relative native Aseprite document.",
+            step: None,
+            hidden: false,
+            default_value: || json!(""),
+            kind: FieldKind::ValidatedJson(&JsonField {
+                id: "engine.aseprite_tilemap.source",
+                schema: || json!({"type":"string"}),
+                validate: |v| {
+                    v.as_str()
+                        .filter(|s| s.is_empty() || tile_asset_path(s))
+                        .map(|_| ())
+                        .ok_or_else(|| "expected a native Aseprite asset path".into())
+                },
+            }),
+        },
+        FieldSpec {
+            name: "frame",
+            label: "Frame",
+            category: "Rendering",
+            tooltip: "Zero-based Aseprite frame.",
+            step: None,
+            hidden: false,
+            default_value: || json!(0),
+            kind: FieldKind::Int {
+                min: Some(0),
+                max: Some(65534),
+            },
+        },
+        FieldSpec {
+            name: "include_hidden",
+            label: "Include hidden layers",
+            category: "Rendering",
+            tooltip: "Include hidden tile layers and groups.",
+            step: None,
+            hidden: false,
+            default_value: || json!(false),
+            kind: FieldKind::Bool,
+        },
+    ];
+    ComponentDescriptor {
+        stable_id: TILE_COMPONENT,
+        display_name: "Aseprite tilemap",
+        category: "Rendering",
+        fields: FIELDS,
+        default_json: || json!(TileSource::default()),
+        serialize_entity: |world, e| serde_json::to_value(&*world.get::<&TileSource>(e).ok()?).ok(),
+        apply_to_entity: |world, e, value| {
+            let r: TileSource = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            if !r.source.is_empty() && !tile_asset_path(&r.source) || r.frame >= 65535 {
+                return Err("invalid Aseprite tilemap source or frame".into());
+            }
             world.insert_one(e, r).map_err(|e| e.to_string())
         },
     }

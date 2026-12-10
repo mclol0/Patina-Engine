@@ -310,7 +310,10 @@ impl ComponentRegistry {
         let mut reg = Self::new();
         reg.register(builtin_name_descriptor());
         #[cfg(feature = "sprite-source")]
-        reg.register(crate::sprite_source::descriptor());
+        {
+            reg.register(crate::sprite_source::descriptor());
+            reg.register(crate::sprite_source::tile_descriptor());
+        }
         #[cfg(feature = "materials")]
         reg.register(crate::material::descriptor());
         reg.register(crate::collider::descriptor());

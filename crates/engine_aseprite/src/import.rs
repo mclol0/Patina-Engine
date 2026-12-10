@@ -1,5 +1,8 @@
 //! Persisted settings shared by the native sprite importer, Studio and headless tooling.
+#[path = "external_tiles.rs"]
+mod external_tiles;
 use crate::{Error, LayerKind, Result, SpriteFile};
+pub use external_tiles::{external_tileset_paths, resolve_external_tilesets};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

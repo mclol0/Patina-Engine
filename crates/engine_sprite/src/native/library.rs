@@ -300,6 +300,7 @@ fn publish(server: &mut AssetServer, cooked: CookedSheet, prior: Option<Publishe
 pub struct NativeSpritePlugin;
 impl Plugin for NativeSpritePlugin {
     fn build(&self, app: &mut App) {
+        app.add_event::<engine_assets::AssetEvent<NativeSource>>();
         if !app.resources.contains::<NativeSpriteLibrary>() {
             app.insert_resource(NativeSpriteLibrary::default());
         }

@@ -24,7 +24,7 @@ def run(exe):
     with tempfile.TemporaryDirectory(prefix="live-", dir=OUT) as tmp:
         assets = Path(tmp)
         live = assets / "layers_and_tags.aseprite"
-        for name in [live.name, "indexed.aseprite"]:
+        for name in [live.name, "indexed.aseprite", "tilemap.aseprite", "tilemap_external.aseprite"]:
             shutil.copyfile(SOURCES / name, assets / name)
         with (OUT / "native-window.log").open("w") as log, subprocess.Popen([exe], env={
                 **os.environ, "PATINA_ASEPRITE_ROOT": str(assets)}, stdout=log, stderr=subprocess.STDOUT) as game:

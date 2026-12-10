@@ -79,4 +79,6 @@ pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> An
 #[cfg(feature = "scene")]
 mod scene;
 #[cfg(feature = "scene")]
+pub(crate) use scene::install;
+#[cfg(feature = "scene")]
 pub use scene::{PngRecipeStatus, sync_scene_recipes};

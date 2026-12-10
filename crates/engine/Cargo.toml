@@ -28,13 +28,13 @@ timeline = ["dep:engine_timeline", "engine_scene?/timeline"]
 terrain = ["dep:engine_terrain", "engine_scene?/terrain", "engine_tilemap?/terrain"]
 nav = ["dep:engine_nav", "engine_nav/agents", "engine_scene?/nav", "engine_tilemap?/nav"]
 save = ["dep:engine_save", "engine_scene?/save", "engine_steam?/saves"]
-scene = ["dep:engine_scene", "engine_sprite?/scene"]
+scene = ["dep:engine_scene", "engine_sprite?/scene", "engine_tilemap?/scene"]
 script = ["dep:engine_script", "scene"]
 # The deterministic camera rig (ADR-0009); `render` implies it (its ECS adapter lives there).
 camera = ["dep:engine_camera"]
 render = ["dep:engine_render", "platform", "assets", "camera"]
 sprites = ["dep:engine_sprite", "render"]
-aseprite-native = ["sprites","engine_sprite/aseprite-native"]
+aseprite-native = ["sprites", "engine_sprite/aseprite-native", "engine_tilemap?/aseprite-native"]
 sprite-import = ["sprites","engine_sprite/sprite-import"]
 tilemap = ["dep:engine_tilemap", "render"]
 text = ["dep:engine_text", "render"]
@@ -135,7 +135,7 @@ required-features = ["modern-text", "accessibility", "i18n", "render"]
 
 [[example]]
 name = "aseprite_desk"
-required-features = ["aseprite-native", "input"]
+required-features = ["aseprite-native", "input", "tilemap", "scene"]
 
 [[example]]
 name = "echo_quarry"

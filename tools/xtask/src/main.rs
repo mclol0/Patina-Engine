@@ -536,7 +536,13 @@ fn build_web_example_target(
     if example == "aseprite_desk" {
         let dest = out_dir.join("assets");
         fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        for file in ["layers_and_tags.aseprite", "indexed.aseprite", "LICENSE"] {
+        for file in [
+            "layers_and_tags.aseprite",
+            "indexed.aseprite",
+            "tilemap.aseprite",
+            "tilemap_external.aseprite",
+            "LICENSE",
+        ] {
             fs::copy(root.join("testdata/aseprite").join(file), dest.join(file))
                 .map_err(|e| e.to_string())?;
         }

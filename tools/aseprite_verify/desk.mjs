@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {openGame} from '../browser_verify/game.mjs';
 const [bundle,backend]=process.argv.slice(2);
-const files={'/assets/layers_and_tags.aseprite':'application/octet-stream','/assets/indexed.aseprite':'application/octet-stream'};
+const files={'/assets/layers_and_tags.aseprite':'application/octet-stream','/assets/indexed.aseprite':'application/octet-stream','/assets/tilemap.aseprite':'application/octet-stream','/assets/tilemap_external.aseprite':'application/octet-stream'};
 const {page,browser,read,adapter,errors}=await openGame('aseprite_desk',[380,220],bundle,backend,undefined,files);
 const receipts=[];
 async function expected(stem) {
@@ -40,6 +40,7 @@ try {
     await press('Space');await press('2');await exported('indexed_01',64,1);
     await press('p');await exported('indexed_01',64,1,true);
     await press('p');await exported('indexed_01',64,1);
+    await press('3');await exported('tilemap',32,1);
     const loaded=await page.evaluate(()=>performance.getEntriesByType('resource').map(e=>new URL(e.name).pathname));
     for(const file of Object.keys(files))assert.ok(loaded.includes(file),'native source requested over HTTP '+file);
     assert.deepEqual(errors,[]);console.log(JSON.stringify({backend,adapter:await adapter(),receipts}));
