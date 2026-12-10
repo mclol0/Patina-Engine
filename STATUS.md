@@ -58,4 +58,5 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
 | `overworld` | Default | 4,712.8 KiB | 1,034.9 KiB (1.011 MiB) | PASS |
 | `proxy_lighting` | Default | 3,986.1 KiB | 871.5 KiB (0.851 MiB) | PASS |
 | `sprites` | Default | 3,922.8 KiB | 859.0 KiB (0.839 MiB) | PASS |
-| `ui_audio` | Default | 4,652.9 KiB | 1,051.0 KiB (1.026 MiB) | PASS |
+| `localized_menu` | i18n | 4,840.9 KiB | 1,089.4 KiB (1.064 MiB) | PASS |
+| `ui_audio` | Default | 4,652.8 KiB | 1,050.9 KiB (1.026 MiB) | PASS |

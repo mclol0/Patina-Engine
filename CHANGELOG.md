@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Game catalogs can drive menu, world and dialogue text with Fluent selectors, per-player language switching and pseudo text. The sample catalog checker reports missing keys and hard-coded dialogue.
+
 - Fixed-tick tween clips animate reflected scalar, vector and color fields. Scripts can play a clip in a running game or Studio preview.
 
 ### Authoring

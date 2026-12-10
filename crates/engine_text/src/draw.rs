@@ -342,7 +342,18 @@ pub fn extract_text2d(world: &World, res: &Resources, render_world: &mut Resourc
             (None, Some(t)) => t.position,
             (None, None) => Vec3::ZERO,
         };
-        let spans = parse_markup(&text.text, |_| None);
+        #[cfg(feature = "i18n")]
+        let resolved = res.get::<crate::i18n::Localizer>().and_then(|locale| {
+            world
+                .get::<&crate::i18n::Message>(entity)
+                .ok()
+                .map(|m| locale.get(&m))
+        });
+        #[cfg(feature = "i18n")]
+        let content = resolved.as_deref().unwrap_or(&text.text);
+        #[cfg(not(feature = "i18n"))]
+        let content = &text.text;
+        let spans = parse_markup(content, |_| None);
         let layout = font.layout(&spans, &text.options);
         let size = (layout.size * text.style.scale.max(1)).as_vec2();
         let origin = (position.truncate() - text.anchor * size)

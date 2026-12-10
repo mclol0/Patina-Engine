@@ -150,6 +150,9 @@ pub struct NavOverrides {
 pub struct Label {
     /// Text with `[c=…]` colour markup (theme colour names allowed).
     pub text: String,
+    /// Replaceable message binding and the revision last used to format it.
+    #[cfg(feature = "i18n")]
+    pub message: Option<(engine_text::i18n::Message, Option<u64>)>,
     /// Theme text style.
     pub style: String,
     /// Colour override (else the enclosing button's text colour, else the style colour).
@@ -163,6 +166,16 @@ pub struct Label {
 }
 
 impl Label {
+    pub(crate) fn replace_text(&mut self, text: String) {
+        self.text = text;
+        if self.typewriter.is_some() {
+            let total = self.plain_chars().len();
+            if let Some(reveal) = &mut self.typewriter {
+                reveal.restart(total);
+            }
+        }
+    }
+
     /// The characters of the text without markup (what the typewriter reveals).
     pub fn plain_chars(&self) -> Vec<char> {
         plain_text(&parse_markup(&self.text, |_| None))
@@ -301,6 +314,8 @@ impl Node {
     pub fn label(text: impl Into<String>, style: impl Into<String>) -> Self {
         Self::new(Widget::Label(Label {
             text: text.into(),
+            #[cfg(feature = "i18n")]
+            message: None,
             style: style.into(),
             color: None,
             align: TextAlign::Left,

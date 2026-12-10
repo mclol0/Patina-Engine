@@ -33,6 +33,10 @@
 
 mod bmfont;
 mod draw;
+pub use engine_core::message::StringKey;
+
+#[cfg(feature = "i18n")]
+pub mod i18n;
 mod layout;
 mod typewriter;
 

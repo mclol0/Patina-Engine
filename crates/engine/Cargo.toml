@@ -29,6 +29,7 @@ render = ["dep:engine_render", "platform", "assets", "camera"]
 sprites = ["dep:engine_sprite", "render"]
 tilemap = ["dep:engine_tilemap", "render"]
 text = ["dep:engine_text", "render"]
+i18n = ["text", "engine_text/i18n", "engine_ui?/i18n"]
 ui = ["dep:engine_ui", "text", "input"]
 audio = ["dep:engine_audio", "assets", "platform"]
 net = ["dep:engine_net"]
@@ -60,6 +61,7 @@ glam.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 serde_json.workspace = true
@@ -79,3 +81,7 @@ required-features = ["render", "input"]
 [[example]]
 name = "tween_gatehouse"
 required-features = ["script", "render", "ui"]
+
+[[example]]
+name = "localized_menu"
+required-features = ["i18n", "ui", "audio", "input", "render"]

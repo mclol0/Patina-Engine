@@ -261,6 +261,10 @@ pub fn ui_update(res: &mut Resources, tracker: &mut UiInputTracker) {
     let Some(mut tree) = res.remove::<UiTree>() else {
         return;
     };
+    #[cfg(feature = "i18n")]
+    if let Some(locale) = res.get::<engine_text::i18n::Localizer>() {
+        tree.resolve_messages(locale);
+    }
     if let Some(window) = res.get::<WindowResource>() {
         let safe_area = tree.canvas().safe_area;
         let mut canvas = canvas_for_window(&viewport, window.physical_size, window.scale_factor);

@@ -422,6 +422,20 @@ impl BehaviorRegistry {
         });
 
         reg.register_action(ActionDescriptor {
+            id: "patina.show_message".into(),
+            params: vec![
+                ParamSpec { name: "key".into(), ty: ScriptType::Text, default_value: None, help: "Catalog key from the game's Fluent messages.".into() },
+                ParamSpec { name: "to".into(), ty: ScriptType::Entity, default_value: None, help: "Recipient who resolves the message in their locale.".into() },
+            ],
+            label: "Say a localized line".into(),
+            help: "Send a dialogue key to one player.".into(),
+            example_pscript: "object Guide\n  on interact(player)\n    do patina.show_message(key: \"guide-welcome\", to: player)\n  end\nend\n".into(),
+            provider: "patina.core 0.1".into(),
+            access: AccessFootprint::InstanceOnly,
+            registered_by: "engine_script::with_patina_defaults".into(),
+        });
+
+        reg.register_action(ActionDescriptor {
             id: CAMERA_SHAKE_ACTION.to_owned(),
             params: vec![
                 ParamSpec {

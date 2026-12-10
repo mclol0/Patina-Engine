@@ -313,6 +313,7 @@ impl ComponentRegistry {
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
         reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());
+        reg.register(crate::localized_text::descriptor());
         reg.register(crate::proxy::descriptor());
         reg.register(crate::tween::descriptor());
         reg.register(crate::lights2d::point_descriptor());

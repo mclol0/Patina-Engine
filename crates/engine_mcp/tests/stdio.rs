@@ -293,3 +293,6 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
 
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
+
+#[path = "cases/localized_stdio.rs"]
+mod localized_stdio;

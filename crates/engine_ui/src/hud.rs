@@ -209,6 +209,15 @@ impl DialogueBox {
         }
     }
 
+    /// Starts a line using its catalog key and typed arguments.
+    #[cfg(feature = "i18n")]
+    pub fn set_message(&self, tree: &mut UiTree, message: engine_text::i18n::Message) {
+        tree.set_message(self.body, message);
+        if let Some(next) = self.next {
+            tree.set_visible(next, false);
+        }
+    }
+
     /// Whether the body is still typing.
     pub fn is_typing(&self, tree: &UiTree) -> bool {
         tree.is_typing(self.body)

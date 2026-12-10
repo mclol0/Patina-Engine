@@ -14,6 +14,7 @@ pub mod events;
 pub mod jobs;
 pub mod lights2d;
 pub mod logging;
+pub mod message;
 pub mod render_types;
 pub mod resources;
 pub mod scene;

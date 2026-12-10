@@ -11,6 +11,7 @@ pub mod commands;
 pub mod document;
 pub mod ldtk;
 pub mod lights2d;
+mod localized_text;
 pub mod preview;
 mod proxy;
 pub mod registry;

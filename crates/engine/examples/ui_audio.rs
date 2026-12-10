@@ -32,6 +32,12 @@ use engine::ui::{
     UiPlugin, UiSettings, UiTheme, UiTree,
 };
 
+#[cfg(feature = "i18n")]
+#[path = "ui_audio_locales/mod.rs"]
+mod ui_audio_locales;
+
+const COMMAND_WIDTH: u32 = if cfg!(feature = "i18n") { 66 } else { 58 };
+const DIALOGUE_WIDTH: u32 = if cfg!(feature = "i18n") { 254 } else { 290 };
 const INTERNAL: UVec2 = UVec2::new(640, 360);
 const THEME_JSON: &str = include_str!("ui_audio_theme.json");
 const SAMPLE_RATE: u32 = 44_100;
@@ -504,20 +510,43 @@ const GLYPHS: [[u8; 9]; 94] = [
 fn pixel_font(bold: bool) -> (ImageAsset, String) {
     let cell = UVec2::new(if bold { 7 } else { 6 }, 10);
     let columns = 16;
-    let mut page = Canvas::new(cell.x * columns, cell.y * 6);
+    let glyphs: Vec<(u32, [u8; 9])> = (33..).zip(GLYPHS.iter().copied()).collect();
+    // Use the same bitmap face for the pseudolocale; every stretched vowel has an accent.
+    #[cfg(feature = "i18n")]
+    let mut glyphs = glyphs;
+    #[cfg(feature = "i18n")]
+    for (ch, base, accent) in [
+        ('á', 'a', 2),
+        ('ë', 'e', 10),
+        ('ï', 'i', 10),
+        ('ô', 'o', 4),
+        ('ü', 'u', 10),
+        ('［', '[', 0),
+        ('］', ']', 0),
+    ] {
+        let mut rows = GLYPHS[base as usize - 33];
+        if accent != 0 {
+            rows[0] = accent;
+        }
+        glyphs.push((ch as u32, rows));
+    }
+    let mut page = Canvas::new(
+        cell.x * columns,
+        cell.y * (glyphs.len() as u32).div_ceil(columns),
+    );
     let name = if bold { "pixel_bold" } else { "pixel" };
     let mut fnt = format!(
         "info face=\"{name}\" size=9 bold={} italic=0 charset=\"\" unicode=1 stretchH=100 smooth=0 aa=1 padding=0,0,0,0 spacing=1,1 outline=0\n\
          common lineHeight=11 base=8 scaleW={} scaleH={} pages=1 packed=0\n\
          page id=0 file=\"{name}_0.png\"\n\
-         chars count=95\n\
+         chars count={}\n\
          char id=32 x=0 y=0 width=0 height=0 xoffset=0 yoffset=0 xadvance=3 page=0 chnl=15\n",
         u8::from(bold),
         page.width,
-        page.height
+        page.height,
+        glyphs.len() + 1
     );
-    for (i, rows) in GLYPHS.iter().enumerate() {
-        let id = 33 + i as u32;
+    for (i, (id, rows)) in glyphs.iter().enumerate() {
         let (cx, cy) = ((i as u32 % columns) * cell.x, (i as u32 / columns) * cell.y);
         let used: u8 = rows.iter().fold(0, |a, r| a | r);
         let left = (0..5).find(|b| used & (0x10 >> b) != 0).unwrap_or(0);
@@ -630,6 +659,8 @@ struct Demo {
     enemy_hp: u32,
     battle_music: bool,
     blips: u32,
+    #[cfg(feature = "i18n")]
+    replies: [engine::text::i18n::Message; 5],
 }
 
 const LINES: [(&str, &str); 5] = [
@@ -716,7 +747,15 @@ fn setup(world: &mut World, res: &mut Resources) {
 
     // The UI.
     let mut tree = res.remove::<UiTree>().unwrap_or_default();
-    build_banner(&mut tree);
+    let (_place, _region) = build_banner(&mut tree);
+    #[cfg(feature = "i18n")]
+    let messages = ui_audio_locales::menu();
+    #[cfg(feature = "i18n")]
+    {
+        res.insert(ui_audio_locales::catalog());
+        tree.set_message(_place, messages.place);
+        tree.set_message(_region, messages.region);
+    }
     let enemy = StatusBadge::build(
         &mut tree,
         None,
@@ -752,7 +791,8 @@ fn setup(world: &mut World, res: &mut Resources) {
         &mut tree,
         None,
         &DialogueBoxConfig {
-            placement: Placement::new(Anchor::BottomLeft, 290, 62).with_margin(Insets::all(8)),
+            placement: Placement::new(Anchor::BottomLeft, DIALOGUE_WIDTH, 62)
+                .with_margin(Insets::all(8)),
             accent_style: Some("accent_purple".into()),
             next_icon: Some("next".into()),
             tab_offset: engine::glam::IVec2::new(14, -13),
@@ -787,13 +827,24 @@ fn setup(world: &mut World, res: &mut Resources) {
                 CommandSpec::new("Team", "cmd_team", "paws"),
                 CommandSpec::new("Flee", "cmd_flee", "boot"),
             ],
-            button_size: UVec2::new(58, 38),
+            button_size: UVec2::new(COMMAND_WIDTH, 38),
             gap: 4,
             tab_text: Some("Pip's turn".into()),
             tab_icon: Some("leaf".into()),
             ..CommandDockConfig::default()
         },
     );
+
+    #[cfg(feature = "i18n")]
+    {
+        dialogue.set_message(&mut tree, messages.welcome);
+        for (label, message) in dock.labels.iter().zip(messages.commands) {
+            tree.set_message(*label, message);
+        }
+        if let Some(tab) = dock.tab_label {
+            tree.set_message(tab, messages.turn);
+        }
+    }
 
     // A modal list for "Team".
     let team_modal = tree.add_root(
@@ -803,7 +854,9 @@ fn setup(world: &mut World, res: &mut Resources) {
             .arrange(Arrange::Column { gap: 4 })
             .visible(false),
     );
-    tree.add(Some(team_modal), Node::label("Your team", "title"));
+    let _title = tree.add(Some(team_modal), Node::label("Your team", "title"));
+    #[cfg(feature = "i18n")]
+    tree.set_message(_title, messages.title);
     let team_buttons = ["Pip  Lv 5", "Sootkit  Lv 4", "Back"]
         .iter()
         .map(|text| {
@@ -813,7 +866,11 @@ fn setup(world: &mut World, res: &mut Resources) {
                     .size(Dim::Fill, Dim::Px(18))
                     .arrange(Arrange::Row { gap: 0 }),
             );
-            tree.add(Some(b), Node::label(*text, "body").anchor(Anchor::Left));
+            let _label = tree.add(Some(b), Node::label(*text, "body").anchor(Anchor::Left));
+            #[cfg(feature = "i18n")]
+            if *text == "Back" {
+                tree.set_message(_label, messages.back.clone());
+            }
             b
         })
         .collect();
@@ -833,13 +890,15 @@ fn setup(world: &mut World, res: &mut Resources) {
         enemy_hp: 18,
         battle_music: false,
         blips: 0,
+        #[cfg(feature = "i18n")]
+        replies: messages.replies,
     });
     log::info!(
         "ui_audio: arrows/WASD move, Z/Enter confirm, X/Esc cancel, M music, R reduced motion"
     );
 }
 
-fn build_banner(tree: &mut UiTree) {
+fn build_banner(tree: &mut UiTree) -> (UiId, UiId) {
     let banner = tree.add_root(
         Node::panel("banner")
             .anchor(Anchor::TopLeft)
@@ -855,17 +914,20 @@ fn build_banner(tree: &mut UiTree) {
         Some(banner),
         Node::container().arrange(Arrange::Column { gap: 1 }),
     );
-    tree.add(Some(text), Node::label("Willowstep", "title"));
-    tree.add(
+    let place = tree.add(Some(text), Node::label("Willowstep", "title"));
+    let region = tree.add(
         Some(text),
         Node::label("THE GREAT WILLOW GREEN", "subtitle"),
     );
+    (place, region)
 }
 
 /// Reacts to UI events after `UiPlugin` updated the tree this frame.
 fn demo_system() -> impl FnMut(&mut World, &mut Resources) {
     let mut reader = EventReader::<UiEvent>::default();
     move |_world, res| {
+        #[cfg(feature = "i18n")]
+        ui_audio_locales::input(res);
         let events: Vec<UiEvent> = res
             .events::<UiEvent>()
             .map(|e| reader.read(e).cloned().collect())
@@ -959,9 +1021,12 @@ fn handle_event(event: &UiEvent, demo: &mut Demo, tree: &mut UiTree, audio: &mut
             if demo.dialogue.advance(tree) == DialogueAdvance::Revealed {
                 return; // the first press only finishes the current line
             }
-            let (speaker, line) = LINES[index];
+            let (speaker, _line) = LINES[index];
             demo.dialogue.set_speaker(tree, Some(speaker));
-            demo.dialogue.set_text(tree, line);
+            #[cfg(not(feature = "i18n"))]
+            demo.dialogue.set_text(tree, _line);
+            #[cfg(feature = "i18n")]
+            demo.dialogue.set_message(tree, demo.replies[index].clone());
             match index {
                 0 => {
                     demo.enemy_hp = demo.enemy_hp.saturating_sub(4);
@@ -1094,7 +1159,7 @@ fn parse_example_flags() -> (bool, Option<String>) {
     (muted, capture)
 }
 
-fn main() {
+pub fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     let (muted, capture_path) = parse_example_flags();
     #[cfg(target_arch = "wasm32")]

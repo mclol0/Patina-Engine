@@ -1,0 +1,5 @@
+object Guide
+  on interact(player)
+    do patina.show_message(key: "guide-welcome", to: player)
+  end
+end

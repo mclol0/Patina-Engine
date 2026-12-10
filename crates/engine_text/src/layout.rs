@@ -105,7 +105,15 @@ pub fn parse_markup(source: &str, resolve: impl Fn(&str) -> Option<Color>) -> Ve
 
 /// Concatenated text of `spans` without markup.
 pub fn plain_text(spans: &[TextSpan]) -> String {
-    spans.iter().map(|s| s.text.as_str()).collect()
+    spans
+        .iter()
+        .flat_map(|s| displayed_chars(&s.text))
+        .collect()
+}
+
+// Directional controls (including Fluent's interpolation isolates) have no bitmap glyph or reveal tick.
+fn displayed_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 /// How to lay text out.
@@ -204,7 +212,7 @@ pub fn layout_text(font: &BmFont, spans: &[TextSpan], options: &LayoutOptions) -
         .iter()
         .flat_map(|s| {
             let color = s.color.unwrap_or(options.color);
-            s.text.chars().map(move |c| (c, color))
+            displayed_chars(&s.text).map(move |c| (c, color))
         })
         .collect();
     let max = options.max_width.map(|w| w as i32);

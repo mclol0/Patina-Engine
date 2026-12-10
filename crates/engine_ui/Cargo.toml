@@ -9,6 +9,9 @@ description = "Retained pixel-art UI widgets, 9-slice panels, focus navigation, 
 [lints]
 workspace = true
 
+[features]
+i18n = ["engine_text/i18n"]
+
 [dependencies]
 engine_core.workspace = true
 engine_ecs.workspace = true

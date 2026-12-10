@@ -359,10 +359,44 @@ impl UiTree {
     /// Replaces a label's text; a typewriter label restarts its reveal.
     pub fn set_text(&mut self, id: UiId, text: impl Into<String>) {
         if let Some(label) = self.label_mut(id) {
-            label.text = text.into();
-            let total = label.plain_chars().len();
-            if let Some(tw) = label.typewriter.as_mut() {
-                tw.restart(total);
+            #[cfg(feature = "i18n")]
+            {
+                label.message = None;
+            }
+            label.replace_text(text.into());
+        }
+    }
+
+    /// Binds a message to a label. UiPlugin resolves it before layout and on locale changes.
+    #[cfg(feature = "i18n")]
+    pub fn set_message(&mut self, id: UiId, message: engine_text::i18n::Message) {
+        if let Some(label) = self.label_mut(id) {
+            label.message = Some((message, None));
+        }
+    }
+
+    /// Refresh bound labels; repeated updates preserve typewriter progress.
+    #[cfg(feature = "i18n")]
+    pub fn resolve_messages(&mut self, locale: &engine_text::i18n::Localizer) {
+        for slot in &mut self.slots {
+            let Some(Node {
+                widget: Widget::Label(label),
+                ..
+            }) = &mut slot.node
+            else {
+                continue;
+            };
+            let Some((message, revision)) = &mut label.message else {
+                continue;
+            };
+            if *revision == Some(locale.revision()) {
+                continue;
+            }
+            let value = locale.get(message);
+            let new_binding = revision.is_none();
+            *revision = Some(locale.revision());
+            if new_binding || value != label.text {
+                label.replace_text(value);
             }
         }
     }

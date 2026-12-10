@@ -1,0 +1,16 @@
+{
+  "commands": [
+    { "key": "cmd-techniques" }, { "key": "cmd-pack" }, { "key": "cmd-catch" },
+    { "key": "cmd-team" }, { "key": "cmd-flee" }
+  ],
+  "replies": [
+    { "key": "move-skills" }, { "key": "move-pack" }, { "key": "move-catch" },
+    { "key": "move-team" }, { "key": "move-flee" }
+  ],
+  "welcome": { "key": "guide-welcome" },
+  "turn": { "key": "turn" },
+  "title": { "key": "team-heading" },
+  "back": { "key": "team-back" },
+  "place": { "key": "place" },
+  "region": { "key": "region" }
+}

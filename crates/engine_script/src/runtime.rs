@@ -183,8 +183,11 @@ pub struct DialogueCue {
     pub from: u64,
     /// Sole recipient player entity ID (`to`).
     pub to: u64,
-    /// Rendered UTF-8 dialogue line.
+    /// Literal text or a visible key fallback for clients without a catalog.
     pub text: String,
+    /// Keyed lines resolve using the recipient's locale at presentation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<engine_core::message::StringKey>,
 }
 
 /// What a script camera cue asks the recipient's camera to do.
@@ -1094,7 +1097,11 @@ impl ScriptRuntime {
                     });
                     return;
                 }
-                for (from, to, text) in cues {
+                for (from, to, line) in cues {
+                    let (text, key) = match line {
+                        DialogueLine::Literal(line) => (line, None),
+                        DialogueLine::Key(key) => (format!("⟦{}⟧", key.0), Some(key)),
+                    };
                     let id = self.next_delivery_id;
                     self.next_delivery_id += 1;
                     outcome.dialogue.push(DialogueCue {
@@ -1103,6 +1110,7 @@ impl ScriptRuntime {
                         from,
                         to,
                         text,
+                        key,
                     });
                 }
                 for (action_id, args) in commands {
@@ -1222,10 +1230,16 @@ where
 }
 
 #[derive(Clone)]
+enum DialogueLine {
+    Literal(String),
+    Key(engine_core::message::StringKey),
+}
+
+#[derive(Clone)]
 struct EvalSuccess {
     new_state: BTreeMap<String, ScriptValue>,
     new_rng: u64,
-    cues: Vec<(u64, u64, String)>,
+    cues: Vec<(u64, u64, DialogueLine)>,
     commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
     /// `(to, kind)` camera cues staged by `self`.
     camera: Vec<(u64, ScriptCameraKind)>,
@@ -1316,7 +1330,7 @@ struct InvocationVm<'a> {
     staged_state: BTreeMap<String, ScriptValue>,
     params: &'a BTreeMap<String, ScriptValue>,
     rng_state: u64,
-    cues: Vec<(u64, u64, String)>,
+    cues: Vec<(u64, u64, DialogueLine)>,
     commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
     camera: Vec<(u64, ScriptCameraKind)>,
     timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
@@ -1425,8 +1439,12 @@ impl<'a> InvocationVm<'a> {
                 {
                     return Err(self.rt_err(*span, format!("Action `{action_id}` failed"), reason));
                 }
-                if action_id == "patina.show_dialogue" {
-                    let text = match eval_map.get("text") {
+                if matches!(
+                    action_id.as_str(),
+                    "patina.show_dialogue" | "patina.show_message"
+                ) {
+                    let keyed = action_id == "patina.show_message";
+                    let text = match eval_map.get(if keyed { "key" } else { "text" }) {
                         Some(ScriptValue::Text(s)) => s.clone(),
                         _ => String::new(),
                     };
@@ -1434,7 +1452,12 @@ impl<'a> InvocationVm<'a> {
                         Some(ScriptValue::Entity(id)) => *id,
                         _ => 0,
                     };
-                    self.cues.push((self.self_id, to, text));
+                    let line = if keyed {
+                        DialogueLine::Key(text.into())
+                    } else {
+                        DialogueLine::Literal(text)
+                    };
+                    self.cues.push((self.self_id, to, line));
                 } else if action_id == CAMERA_SHAKE_ACTION {
                     // A presentation cue, not a domain command: staged apart and limited per
                     // recipient at commit (`CueRateLimit`).

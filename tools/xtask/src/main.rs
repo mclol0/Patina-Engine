@@ -5,6 +5,7 @@
 //! - `cargo xtask web-serve [--example <name>] [--release] [--port 8080]`
 
 mod atlas;
+mod loc_check;
 mod web_bundle;
 
 use std::env;
@@ -28,6 +29,11 @@ struct ExampleTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
+    LocCheck {
+        directory: PathBuf,
+        reference: String,
+        content: PathBuf,
+    },
     AtlasPack {
         output: PathBuf,
         input: PathBuf,
@@ -63,6 +69,17 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::LocCheck {
+            directory,
+            reference,
+            content,
+        } => match loc_check::run(&directory, &reference, &content) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
                 ExitCode::FAILURE
             }
         },
@@ -131,7 +148,7 @@ fn main() -> ExitCode {
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  cargo xtask atlas-pack <output.json> <input-directory>\n  cargo xtask web-build [--example <name>] [--release]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
+    "Usage:\n  cargo xtask loc-check <catalog-directory> <reference-locale> <content>\n  cargo xtask atlas-pack <output.json> <input-directory>\n  cargo xtask web-build [--example <name>] [--release]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
@@ -146,6 +163,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             Ok(CliCommand::Help)
         }
+        "loc-check" => match &args[1..] {
+            [dir, reference, content] => Ok(CliCommand::LocCheck {
+                directory: dir.into(),
+                reference: reference.clone(),
+                content: content.into(),
+            }),
+            _ => Err("Expected loc-check <catalog-directory> <reference-locale> <content>".into()),
+        },
         "atlas-pack" => match &args[1..] {
             [help] if matches!(help.as_str(), "-h" | "--help") => Ok(CliCommand::Help),
             [output, input] => Ok(CliCommand::AtlasPack {
