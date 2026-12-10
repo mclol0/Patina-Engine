@@ -18,6 +18,7 @@ pub const ALLOWED_BUNDLE_FILENAMES: &[&str] = &[
     "frame_annotated.png",
     "session_journal.jsonl",
     "starting_save_redacted.json",
+    "clip_30s.mp4",
 ];
 
 const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
@@ -98,7 +99,13 @@ pub fn export_bundle_zip(
             .iter()
             .find(|a| a.filename == allowed);
 
+        if allowed == "clip_30s.mp4" && expected_art.is_none() {
+            continue;
+        }
         let in_comment_dir = comment_dir.join(allowed);
+        if allowed == "clip_30s.mp4" && !in_comment_dir.is_file() {
+            return Err("Referenced clip_30s.mp4 missing from comment bundle".into());
+        }
         let bytes = if in_comment_dir.is_file() {
             std::fs::read(&in_comment_dir).map_err(|e| {
                 format!(

@@ -477,6 +477,13 @@ pub struct WritePinBundleArgs<'a> {
 /// Atomically writes `frame_clean.png`, `frame_annotated.png`, and strict allow-listed
 /// `comment.json` under `<session_dir>/comments/<DBG-ID>/` and copies `<DBG-ID>` to `clipboard`.
 pub fn write_local_pin_bundle(args: WritePinBundleArgs<'_>) -> Result<SavedPinReceipt, String> {
+    write_pin_with_video(args, None)
+}
+
+pub(super) fn write_pin_with_video(
+    args: WritePinBundleArgs<'_>,
+    video: Option<&Path>,
+) -> Result<SavedPinReceipt, String> {
     let started = Instant::now();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -548,6 +555,17 @@ pub fn write_local_pin_bundle(args: WritePinBundleArgs<'_>) -> Result<SavedPinRe
                 sha256: sha256_hex(&annotated_png),
             },
         ];
+
+        if let Some(source) = video {
+            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+            let filename = "clip_30s.mp4";
+            std::fs::write(tmp_dir.join(filename), &bytes).map_err(|e| e.to_string())?;
+            artifacts.push(BundleArtifactV1 {
+                filename: filename.into(),
+                bytes: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+            });
+        }
 
         // Reference session-level allow-listed files by exact byte length and SHA-256 up to this
         // pause point WITHOUT copying them into `comments/<DBG-ID>/` (`ADR-0011` S1 Must-Fix 4).

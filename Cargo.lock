@@ -2875,6 +2875,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "patina-debug-capture"
+version = "0.1.0"
+
+[[package]]
 name = "patina_proxy_fit"
 version = "0.1.0"
 dependencies = [

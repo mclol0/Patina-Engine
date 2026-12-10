@@ -15,6 +15,8 @@ pub mod annotate;
 pub mod bundle;
 #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
 pub mod overlay;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod rolling;
 pub mod unproject;
 pub mod zip_export;
 
@@ -525,19 +527,29 @@ impl DebugPinsController {
                 (dp.paused_at_frame(), dp.paused_at_fixed_tick())
             });
 
-        let receipt = write_local_pin_bundle(WritePinBundleArgs {
-            session_dir: &session_dir,
-            session_id: &session_id,
-            build,
-            paused_at_frame,
-            paused_at_fixed_tick,
-            resolved_pin: &resolved,
-            camera,
-            category,
-            note: &note,
-            clean_frame: &clean_frame,
-            clipboard: clipboard.as_ref(),
-        })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let video = res.get::<rolling::FrozenClip>().and_then(|c| {
+            res.get::<DebugPause>()
+                .and_then(|p| c.path(p.pause_epoch()))
+        });
+        #[cfg(target_arch = "wasm32")]
+        let video: Option<PathBuf> = None;
+        let receipt = bundle::write_pin_with_video(
+            WritePinBundleArgs {
+                session_dir: &session_dir,
+                session_id: &session_id,
+                build,
+                paused_at_frame,
+                paused_at_fixed_tick,
+                resolved_pin: &resolved,
+                camera,
+                category,
+                note: &note,
+                clean_frame: &clean_frame,
+                clipboard: clipboard.as_ref(),
+            },
+            video.as_deref(),
+        )?;
 
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         s.last_status = Some(format!(
@@ -888,6 +900,8 @@ impl Plugin for DebugPinsPlugin {
             overlay::EguiDebugOverlayPass::new(),
         ));
 
+        #[cfg(not(target_arch = "wasm32"))]
+        rolling::install(app, &self.config);
         let post_update_ctrl = controller.clone();
         app.add_system(Stage::PostUpdate, move |world, res| {
             // Apply any HUD button click requesting pause/resume toggle.
@@ -951,7 +965,13 @@ impl Plugin for DebugPinsPlugin {
                     .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let save = s.save_requested && s.clean_frame.is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let pending_clip = res
+                    .get::<rolling::FrozenClip>()
+                    .is_some_and(|c| c.pending(pause_epoch));
+                #[cfg(target_arch = "wasm32")]
+                let pending_clip = false;
+                let save = s.save_requested && s.clean_frame.is_some() && !pending_clip;
                 if save {
                     s.save_requested = false;
                 }

@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- The local debug capture helper polls three GPU readback buffers and maintains a rolling 30-second H.264 clip. F9 freezes the clip at the pause boundary and the local ZIP exporter verifies the captured MP4 digest.
+
 - Textured oblique meshes draw within World2d and intersect actors at their reconstructed depths. Meshes receive lighting and cast cutout shadows. Grading preserves the lamp contribution, and reduced-motion lighting holds sun direction through each lighting period.
 
 - Studio previews the six sidecar proxy shapes and light cones in the 2D viewport, with point and spot light descriptors shared by the scene loader and renderer.

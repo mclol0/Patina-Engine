@@ -96,7 +96,8 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 ### 5. Patina Studio (`EDITOR_DESIGN.md` `E2`–`E4`) & In-Context Rolling Debugger (`ADR-0011` `S2`–`S4`)
 
 - [ ] **Rolling Debugger `S2` — 30-Second Local H.264 Video Ring (`crates/engine_debug`, external helper):**
-  - Add wall-clock-paced `30 Hz` `2×`-logical `COPY_SRC` ring frozen immediately on `F9` `DebugPause`, piped to a standalone helper binary (keeping `#![forbid(unsafe_code)]` intact across all engine crates) to mux `faststart` `clip_30s.mp4` into local debug `.zip` bundles.
+  - [x] Add wall-clock-paced `30 Hz` `2×`-logical `COPY_SRC` ring frozen immediately on `F9` `DebugPause`, piped to a standalone helper binary (keeping `#![forbid(unsafe_code)]` intact across all engine crates) to mux `faststart` `clip_30s.mp4` into local debug `.zip` bundles.
+  - [ ] Verify the Media Foundation encoder and capture latency on representative Windows hardware. Homebase has Linux FFmpeg and Mesa.
 - [ ] **Rolling Debugger `S3` — Deterministic Headless Replay Verification:**
   - Replay `starting_save_redacted.json` + `session_journal.jsonl` headlessly from tick `0`, verifying canonical 60-tick `SHA-256` state digests across platforms.
 - [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock, Scoped Upload & 3D Pins:**

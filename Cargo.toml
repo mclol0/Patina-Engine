@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "tools/proxy_fit",
+    "tools/debug_capture",
     "tools/xtask",
 ]
 default-members = ["crates/engine"]

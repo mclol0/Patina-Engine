@@ -1,0 +1,9 @@
+[package]
+name = "patina-debug-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local ADR-0011 rolling H.264 capture helper"
+[lints]
+workspace = true
