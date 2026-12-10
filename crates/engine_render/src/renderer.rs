@@ -296,6 +296,16 @@ impl Renderer {
         self.look.stats
     }
 
+    /// Last frame's packed World2d light-space map, its world rectangle, shadow
+    /// offset per unit height and directional light entity id. The RG and BA
+    /// pairs are little-endian 16-bit height (1/16 px) and group id.
+    pub fn proxy_occlusion_map(
+        &self,
+        index: usize,
+    ) -> Option<(crate::lighting::cpu::IRect, glam::Vec2, u64, &wgpu::Texture)> {
+        self.look.occlusion.as_ref()?.texture(index)
+    }
+
     /// The R8 shadow mask of the last frame that drew shadows (tests).
     pub fn shadow_mask(&self) -> Option<&wgpu::Texture> {
         self.look.shadow.as_ref().and_then(ShadowPass::mask_texture)
@@ -644,6 +654,10 @@ impl Renderer {
                 assets,
                 lighting,
                 rig,
+                #[cfg(feature = "mesh3d")]
+                world2d: !route_a2,
+                #[cfg(not(feature = "mesh3d"))]
+                world2d: true,
                 lit: lit.map_or(&[], |s| s.sprites.as_slice()),
             },
             &self.sprites,
@@ -742,6 +756,11 @@ impl Renderer {
                                 &self.sprites,
                             ),
                         };
+                    }
+                }
+                RenderPhase::Opaque3d => {
+                    if let Some(maps) = &self.look.occlusion {
+                        draw_calls += maps.encode(&mut encoder, &self.sprites);
                     }
                 }
                 RenderPhase::World2d => {

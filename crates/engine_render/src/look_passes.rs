@@ -9,6 +9,7 @@ use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::grade::GradePass;
 use crate::lighting::gpu_proxy::ProxyFrame;
+use crate::lighting::occlusion_pass::OcclusionPass;
 use crate::lighting::{ExtractedLighting, ExtractedLitSprite, LightingFrameStats, LightingTier};
 use crate::look::{
     ActiveLook, ExtractedLight, ExtractedLook, ExtractedShadowCaster, LookFrameStats,
@@ -38,6 +39,7 @@ pub(crate) struct LookFrame<'a> {
     pub lights: &'a [ExtractedLight],
     pub sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
+    pub world2d: bool,
     pub rig: Option<&'a ExtractedLighting>,
     pub lit: &'a [ExtractedLitSprite],
     /// Lighting counters of the extracted data.
@@ -50,6 +52,7 @@ pub(crate) struct LookPasses {
     pub(crate) shadow: Option<ShadowPass>,
     pub(crate) grade: Option<GradePass>,
     grade_ready: bool,
+    pub(crate) occlusion: Option<OcclusionPass>,
     pub(crate) post: PostStack,
 }
 
@@ -110,6 +113,23 @@ impl LookPasses {
                     pass.clear();
                 }
             }
+        }
+        if f.world2d
+            && f.active.lighting == LightingTier::Lit
+            && f.rig
+                .is_some_and(|r| r.directionals.iter().any(|d| d.shadows))
+            && (f.lighting.proxies > 0 || !f.casters.is_empty())
+        {
+            let pass = self
+                .occlusion
+                .get_or_insert_with(|| OcclusionPass::new(gpu, batcher));
+            pass.prepare(gpu, f, batcher);
+            self.stats.lighting.occlusion_maps = pass.len() as u32;
+            self.stats.lighting.elevation_adjustments = pass.elevation_adjustments;
+            self.stats.lighting.oversized_maps = pass.oversized_maps;
+            self.stats.extra_passes += pass.len() as u32;
+        } else if let Some(pass) = &mut self.occlusion {
+            pass.clear();
         }
         self.grade_ready = false;
         if f.active.grade
@@ -184,6 +204,9 @@ impl LookPasses {
     }
 
     pub(crate) fn invalidate_image(&mut self, image: u64) {
+        if let Some(pass) = &mut self.occlusion {
+            pass.bounds.invalidate_image(image);
+        }
         if let Some(s) = self.shadow.as_mut() {
             s.invalidate_image(image);
         }
@@ -194,6 +217,9 @@ impl LookPasses {
     }
 
     pub(crate) fn invalidate_palette(&mut self, palette: u64) {
+        if let Some(pass) = &mut self.occlusion {
+            pass.bounds.invalidate_palette(palette);
+        }
         if let Some(s) = self.shadow.as_mut() {
             s.invalidate_palette(palette);
         }

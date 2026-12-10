@@ -159,3 +159,31 @@ fn fs_proxy_palette(p: ProxyVertex) -> @location(0) vec4<f32> {
     if height_palette(p,o,d,proxy_chord(p,o,d))*p.foot_scale.w <= p.ray_bias.z { discard; }
     return vec4<f32>(1.0);
 }
+
+struct MapFragment {
+    @location(0) packed: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+// Output R,G are the low and high height bytes. B,A are the dense caster id.
+// Test the unrounded height in Depth16 scaled to the frame's caster range,
+// independently of the 1/16-px height written to the color target.
+fn map_fragment(p: ProxyVertex, local_height: f32) -> MapFragment {
+    let z = local_height * p.foot_scale.w;
+    if z <= 0.0 { discard; }
+    let word = u32(clamp(floor(z*16.0+0.5),0.0,65535.0));
+    let id = u32(p.b.w);
+    let bytes = vec4<u32>(word&255u,word>>8u,id&255u,id>>8u);
+    return MapFragment(vec4<f32>(bytes)/255.0,clamp(z/p.ray_bias.z,1.0/65535.0,1.0));
+}
+@fragment
+fn fs_occlusion(p: ProxyVertex) -> MapFragment {
+    let o = proxy_ray_origin(p);
+    let d = vec3<f32>(p.ray_bias.xy,1.0);
+    return map_fragment(p,height_rgba(p,o,d,proxy_chord(p,o,d)));
+}
+@fragment
+fn fs_occlusion_palette(p: ProxyVertex) -> MapFragment {
+    let o = proxy_ray_origin(p);
+    let d = vec3<f32>(p.ray_bias.xy,1.0);
+    return map_fragment(p,height_palette(p,o,d,proxy_chord(p,o,d)));
+}

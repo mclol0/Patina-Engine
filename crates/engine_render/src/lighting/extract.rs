@@ -332,6 +332,12 @@ pub struct LightingFrameStats {
     /// Point lights with a `LightGlow`.
     pub glow_lights: u32,
     pub spot_lights: u32,
+    /// Light-space maps rendered this frame (one at Medium, up to two at High).
+    pub occlusion_maps: u32,
+    /// Shadow directions raised towards vertical to fit the device limit.
+    pub elevation_adjustments: u32,
+    /// Even the vertical map would exceed the device texture limit.
+    pub oversized_maps: u32,
     pub has_reference: bool,
     pub rig_is_reference: bool,
 }

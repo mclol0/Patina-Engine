@@ -20,7 +20,7 @@ use crate::sprite_batch::{SpriteBatch, SpriteBatcher, overlaps};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
-const SHADER: &str = concat!(
+pub(super) const SHADER: &str = concat!(
     include_str!("../shaders/sprite.wgsl"),
     "\n",
     include_str!("../shaders/shadow.wgsl"),
@@ -28,48 +28,52 @@ const SHADER: &str = concat!(
     include_str!("proxy_mask.wgsl")
 );
 
-/// The brightest shadowed light wins; entity id breaks ties. Bounding length
-/// by elevation leaves tall and off-screen casters attached to their shadows.
-pub(crate) fn shadow_offset(rig: &ExtractedLighting, settings: &LightingSettings) -> Option<Vec2> {
-    let mut best = None;
-    let mut brightness = -1.0;
+/// Up to two eligible lights in descending luminance, breaking ties by entity id.
+pub(crate) fn shadow_lights(
+    rig: &ExtractedLighting,
+    settings: &LightingSettings,
+) -> [Option<(u64, Vec2)>; 2] {
+    let mut ranked = [None, None];
+    let mut scores = [f32::NEG_INFINITY; 2];
     for light in &rig.directionals {
-        if !light.shadows {
-            continue;
-        }
-        let Some(mut d) = shadow_offset_per_height(light.direction) else {
+        let Some(mut d) = shadow_offset_per_height(light.direction).filter(|_| light.shadows)
+        else {
             continue;
         };
         let energy = light.color.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * light.intensity;
-        if energy <= brightness || !energy.is_finite() {
+        if !energy.is_finite() || energy <= scores[1] {
             continue;
         }
         let elevation = settings.min_shadow_elevation_deg.clamp(0.01, 90.0);
         let limit = if elevation == 90.0 {
             0.0
         } else {
-            1.0 / elevation.to_radians().tan()
+            elevation.to_radians().tan().recip()
         };
-        let len = d.length().min(limit);
         if d != Vec2::ZERO {
             let step = settings.shadow_step_deg.to_radians();
-            d = if step.is_finite() && step > 0.0 {
-                Vec2::from_angle((d.to_angle() / step).round() * step) * len
+            if step.is_finite() && step > 0.0 {
+                d = Vec2::from_angle((d.to_angle() / step).round() * step) * d.length().min(limit);
             } else if d.length() > limit {
-                d.normalize() * len
-            } else {
-                d
-            };
+                d = d.normalize() * limit;
+            }
         }
-        best = Some(d);
-        brightness = energy;
+        let index = if energy > scores[0] {
+            ranked[1] = ranked[0];
+            scores[1] = scores[0];
+            0
+        } else {
+            1
+        };
+        scores[index] = energy;
+        ranked[index] = Some((light.stable_id, d));
     }
-    best
+    ranked
 }
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
-struct Instance {
+pub(super) struct Instance {
     bounds: [f32; 4],
     foot_scale: [f32; 4],
     ray_bias: [f32; 4],
@@ -80,7 +84,7 @@ struct Instance {
     art: [f32; 4],
 }
 impl Instance {
-    fn layout() -> wgpu::VertexBufferLayout<'static> {
+    pub(super) fn layout() -> wgpu::VertexBufferLayout<'static> {
         const ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
             0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Float32x4, 5=>Float32x4, 6=>Float32x4, 7=>Float32x4
         ];
@@ -180,11 +184,17 @@ pub(crate) struct Projection<'a> {
     pub proxy: Option<&'a LightProxy>,
     pub parts: &'a [ProxyPart],
     pub contact: bool,
+    pub group: u16,
 }
 #[derive(Debug)]
 pub(crate) struct ProxyMaskPass {
     rgba: wgpu::RenderPipeline,
     palette: wgpu::RenderPipeline,
+    pub stream: ProxyStream,
+}
+
+#[derive(Debug)]
+pub(crate) struct ProxyStream {
     buffer: wgpu::Buffer,
     instances: Vec<Instance>,
     batches: Vec<SpriteBatch>,
@@ -215,6 +225,28 @@ impl ProxyMaskPass {
         Self {
             rgba: pipeline(batcher.texture_layout(), "fs_proxy_mask"),
             palette: pipeline(batcher.palette_layout(), "fs_proxy_palette"),
+            stream: ProxyStream::new(gpu),
+        }
+    }
+    pub(crate) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batcher: &SpriteBatcher,
+        grid: &wgpu::BindGroup,
+    ) -> u32 {
+        self.stream.draw(
+            pass,
+            batcher,
+            batcher.camera_bind_group(),
+            grid,
+            &self.rgba,
+            &self.palette,
+        )
+    }
+}
+impl ProxyStream {
+    pub(crate) fn new(gpu: &GpuContext) -> Self {
+        Self {
             buffer: Self::buffer(gpu, 16),
             instances: Vec::new(),
             batches: Vec::new(),
@@ -352,6 +384,7 @@ impl ProxyMaskPass {
                 ..Instance::zeroed()
             };
             inst.set_shape(part.shape);
+            inst.b[3] = f32::from(p.group);
             let i = self.instances.len() as u32;
             self.instances.push(inst);
             match self.batches.last_mut() {
@@ -377,7 +410,10 @@ impl ProxyMaskPass {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         batcher: &SpriteBatcher,
+        camera: &wgpu::BindGroup,
         grid: &wgpu::BindGroup,
+        rgba: &wgpu::RenderPipeline,
+        palette: &wgpu::RenderPipeline,
     ) -> u32 {
         let mut count = 0;
         for b in &self.batches {
@@ -385,12 +421,8 @@ impl ProxyMaskPass {
                 continue;
             };
             let stride = size_of::<Instance>() as u64;
-            pass.set_pipeline(if b.palette.is_some() {
-                &self.palette
-            } else {
-                &self.rgba
-            });
-            pass.set_bind_group(0, batcher.camera_bind_group(), &[]);
+            pass.set_pipeline(if b.palette.is_some() { palette } else { rgba });
+            pass.set_bind_group(0, camera, &[]);
             pass.set_bind_group(1, image, &[]);
             pass.set_bind_group(2, grid, &[]);
             pass.set_vertex_buffer(

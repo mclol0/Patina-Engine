@@ -10,7 +10,7 @@ use engine_core::{Resources, Transform, ViewportConfig, World};
 use engine_render::lighting::cpu::{
     IRect,
     contact::{ContactGeometry, ContactMaskCpu, contact_from_footprint, footprint_x},
-    occlusion::{CpuCaster, SpriteAlpha, proxy_mask},
+    occlusion::{CpuCaster, MapBuild, OcclusionMapCpu, SpriteAlpha, proxy_mask},
 };
 use engine_render::{
     Camera2d, DirectionalLight, ExternalTarget, LightProxy, LookQuality, LookSettings,
@@ -119,6 +119,69 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
                     origin.y + i as i32 / rect.width() as i32
                 );
             }
+            // The same scene at Medium writes packed world-height and group texels.
+            let mut medium = look.clone();
+            medium.quality = LookQuality::Medium;
+            res.insert(medium);
+            extract_look(&world, &res, &mut rw);
+            extract_lighting(&world, &res, &mut rw);
+            extract_sprites(&world, &res, &mut rw);
+            renderer.render_frame(&rw, &res, &target);
+            let (map_rect, offset, light_id, texture) = renderer.proxy_occlusion_map(0).unwrap();
+            assert_eq!(light_id, light.to_bits().get());
+            let data = engine_render::read_texture_rgba8(renderer.gpu(), texture).unwrap();
+            let mirror = OcclusionMapCpu::build(
+                &[caster],
+                offset.to_array(),
+                map_rect,
+                &MapBuild::default(),
+            );
+            let mut differences = 0;
+            for (i, bytes) in data.as_chunks::<4>().0.iter().enumerate() {
+                let z = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let id = u16::from_le_bytes([bytes[2], bytes[3]]);
+                if (z, id) != (mirror.zq_bits(i), mirror.id[i]) {
+                    let margin =
+                        engine_render::lighting::cpu::occlusion::round_margin(mirror.raw[i]);
+                    let eps = 1.0 / 1024.0;
+                    let x = map_rect.x0 + i as i32 % map_rect.width() as i32;
+                    let y = map_rect.y0 + i as i32 / map_rect.width() as i32;
+                    let rounding =
+                        z.abs_diff(mirror.zq_bits(i)) == 1 && id == mirror.id[i] && margin < eps;
+                    let chord_boundary = || {
+                        [[eps, 0.0], [-eps, 0.0], [0.0, eps], [0.0, -eps]]
+                            .into_iter()
+                            .any(|shift| {
+                                let perturbed = OcclusionMapCpu::build(
+                                    &[caster],
+                                    offset.to_array(),
+                                    IRect::new(x, y, x + 1, y + 1),
+                                    &MapBuild {
+                                        offset: shift,
+                                        ..Default::default()
+                                    },
+                                );
+                                perturbed.id[0] == id && perturbed.zq_bits(0).abs_diff(z) <= 1
+                            })
+                    };
+                    assert!(
+                        rounding || chord_boundary(),
+                        "{} {} at ({x},{y}): GPU ({z},{id}) CPU ({},{}) margin {margin}",
+                        o.name,
+                        rig.name,
+                        mirror.zq_bits(i),
+                        mirror.id[i]
+                    );
+                    differences += 1;
+                }
+            }
+            assert!(
+                differences * 1000 <= mirror.zq.len(),
+                "{} {}: too many rounding ties",
+                o.name,
+                rig.name
+            );
+            res.insert(look.clone());
         }
     }
 }
@@ -271,4 +334,99 @@ fn flipped_hd_atlas_palette_carving_under_scene_density_three() {
     let implicit = read(&mut renderer, &world, &mut rw);
     assert!(implicit.iter().any(|&p| p != 0));
     assert_ne!(implicit, pixels);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() {
+    use engine_render::{LightGroup, PartShape, ProxyPart};
+    let size = UVec2::new(32, 24);
+    let vp = ViewportConfig {
+        internal_size: size,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new(common::gpu(), None, &vp);
+    let target = target(&renderer, size);
+    let mut world = World::new();
+    let mut assets = AssetServer::new("");
+    let image = assets.insert(ImageAsset::solid(4, 4, [255; 4]));
+    let cube = |height| {
+        LightProxy::new([ProxyPart::new(PartShape::Box {
+            min: Vec3::new(-2.0, -2.0, 0.0),
+            max: Vec3::new(2.0, 0.0, height),
+        })])
+    };
+    world.spawn((
+        Sprite::new(image.clone()),
+        Transform::from_xy(0.0, 0.0),
+        cube(2.84),
+        LightGroup(99),
+    ));
+    let later = world.spawn((
+        Sprite::new(image.clone()),
+        Transform::from_xy(0.0, 0.0),
+        cube(2.84),
+        LightGroup(6),
+    ));
+    world.spawn((
+        Sprite::new(image),
+        Transform::from_xy(7.0, 0.0),
+        cube(2.84),
+        LightGroup(99),
+    ));
+    let strongest = world.spawn((DirectionalLight::new(Vec3::Z).with_intensity(3.0),));
+    let next = world.spawn((DirectionalLight::from_angles(32.0, 70.0).with_intensity(1.5),));
+    world.spawn((DirectionalLight::new(Vec3::Z),));
+    let mut res = Resources::new();
+    res.insert(assets);
+    res.insert(vp);
+    let mut look = LookSettings {
+        quality: LookQuality::High,
+        gl_quality_cap: LookQuality::High,
+        ..Default::default()
+    };
+    look.lighting.enabled = true;
+    res.insert(look.clone());
+    let mut rw = Resources::new();
+    let render = |renderer: &mut Renderer, world: &World, res: &Resources, rw: &mut Resources| {
+        extract_look(world, res, rw);
+        extract_lighting(world, res, rw);
+        extract_sprites(world, res, rw);
+        renderer.render_frame(rw, res, &target);
+    };
+    let id_at = |renderer: &Renderer, x| {
+        let (rect, _, _, tex) = renderer.proxy_occlusion_map(0).unwrap();
+        let data = engine_render::read_texture_rgba8(renderer.gpu(), tex).unwrap();
+        let i = rect.index(x, -1).unwrap() * 4;
+        (
+            u16::from_le_bytes([data[i], data[i + 1]]),
+            u16::from_le_bytes([data[i + 2], data[i + 3]]),
+        )
+    };
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(
+        renderer.proxy_occlusion_map(0).unwrap().2,
+        strongest.to_bits().get()
+    );
+    assert_eq!(
+        renderer.proxy_occlusion_map(1).unwrap().2,
+        next.to_bits().get()
+    );
+    assert!(renderer.proxy_occlusion_map(2).is_none());
+    let first = id_at(&renderer, 0);
+    assert!(first.1 > 0);
+    assert_eq!(id_at(&renderer, 7), first);
+    // The later box's extra height still rounds to the same packed height. Raw depth wins.
+    *world.get::<&mut LightProxy>(later).unwrap() = cube(2.841);
+    look.quality = LookQuality::Medium;
+    res.insert(look.clone());
+    render(&mut renderer, &world, &res, &mut rw);
+    let raised = id_at(&renderer, 0);
+    assert_eq!(raised.0, first.0);
+    assert_ne!(raised.1, first.1);
+    assert!(renderer.proxy_occlusion_map(1).is_none());
+    look.lighting.enabled = false;
+    res.insert(look);
+    render(&mut renderer, &world, &res, &mut rw);
+    assert!(renderer.proxy_occlusion_map(0).is_none());
 }

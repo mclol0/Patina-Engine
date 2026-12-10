@@ -412,7 +412,14 @@ fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
             assert_ne!(got.scene, base.scene, "{label}");
             assert!(!got.look.active.silhouettes);
         } else {
-            assert_same_frame(&renderer, &got, &base, &label);
+            assert_same(
+                &got.scene,
+                &base.scene,
+                renderer.scene_target().size().x,
+                &label,
+            );
+            assert_eq!(got.look.lighting.occlusion_maps, 1);
+            assert!(got.stats.draw_calls > base.stats.draw_calls);
             assert_eq!(got.look.active.silhouettes, got.look.active.shadows);
         }
         assert_eq!(got.look.active.lighting, tier, "{label}");

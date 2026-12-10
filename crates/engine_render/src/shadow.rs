@@ -12,7 +12,7 @@ use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom, resolve_source_rect};
 use crate::lighting::gpu_proxy::{
-    Projection, ProxyFrame, ProxyMaskPass, implicit_parts, shadow_offset,
+    Projection, ProxyFrame, ProxyMaskPass, implicit_parts, shadow_lights,
 };
 use crate::look::{ExtractedShadowCaster, ShadowSettings};
 use crate::math::SceneView;
@@ -325,6 +325,51 @@ struct BoundsKey {
     cutoff: u32,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct BoundsCache(HashMap<BoundsKey, Option<OpaqueBounds>>);
+impl BoundsCache {
+    pub(crate) fn get(
+        &mut self,
+        sprite: &ExtractedSprite,
+        rect: SpriteRect,
+        cutoff: f32,
+        assets: &AssetServer,
+    ) -> Option<OpaqueBounds> {
+        let image_id = sprite.image.id().raw();
+        let key = BoundsKey {
+            image: image_id,
+            palette: sprite
+                .palette
+                .as_ref()
+                .map(|p| (p.palette.id().raw(), p.row)),
+            rect,
+            cutoff: cutoff.to_bits(),
+        };
+        match self.0.get(&key).copied() {
+            Some(cached) => cached,
+            None => {
+                let img = assets.get(&sprite.image)?;
+                let computed = match &sprite.palette {
+                    None => opaque_bounds(img, rect, cutoff, |t| t[3]),
+                    Some(pal) => {
+                        let strip = assets.get(&pal.palette)?;
+                        opaque_bounds(img, rect, cutoff, |t| {
+                            palette_lookup(strip, pal.row, t[0]).map_or(0, |rgba| rgba[3])
+                        })
+                    }
+                };
+                self.0.insert(key, computed);
+                computed
+            }
+        }
+    }
+    pub(crate) fn invalidate_image(&mut self, id: u64) {
+        self.0.retain(|k, _| k.image != id);
+    }
+    pub(crate) fn invalidate_palette(&mut self, id: u64) {
+        self.0.retain(|k, _| k.palette.is_none_or(|(p, _)| p != id));
+    }
+}
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct ShadowGridUniform {
@@ -387,7 +432,7 @@ pub(crate) struct ShadowPass {
     contact_range: Range<u32>,
     silhouettes: Vec<((Option<u64>, u64), SpriteInstance)>,
     contacts: Vec<SpriteInstance>,
-    bounds: HashMap<BoundsKey, Option<OpaqueBounds>>,
+    bounds: BoundsCache,
 }
 
 impl ShadowPass {
@@ -559,7 +604,7 @@ impl ShadowPass {
             contact_range: 0..0,
             silhouettes: Vec::new(),
             contacts: Vec::new(),
-            bounds: HashMap::new(),
+            bounds: BoundsCache::default(),
         }
     }
 
@@ -635,10 +680,10 @@ impl ShadowPass {
         let mut stats = ShadowStats::default();
         let (view_min, view_max) = f.view.world_bounds();
 
-        let offset = f
-            .proxy
-            .as_ref()
-            .and_then(|p| p.rig.and_then(|r| shadow_offset(r, p.settings)));
+        let offset = f.proxy.as_ref().and_then(|p| {
+            p.rig
+                .and_then(|r| shadow_lights(r, p.settings)[0].map(|(_, d)| d))
+        });
         if let Some(frame) = &f.proxy {
             let pass = self
                 .proxy
@@ -658,13 +703,14 @@ impl ShadowPass {
                 let Some(rect) = resolve_source_rect(sprite.source_rect, size) else {
                     continue;
                 };
-                pass.append(
+                pass.stream.append(
                     Projection {
                         sprite,
                         rect,
                         proxy: Some(proxy),
                         parts: &proxy.parts,
                         contact: true,
+                        group: 0,
                     },
                     offset,
                     frame.settings.shadow_bias_px,
@@ -696,50 +742,23 @@ impl ShadowPass {
             let Some(rect) = resolve_source_rect(sprite.source_rect, image_size) else {
                 continue;
             };
-            let cutoff = c.caster.alpha_cutoff;
-            let key = BoundsKey {
-                image: image_id,
-                palette: sprite
-                    .palette
-                    .as_ref()
-                    .map(|p| (p.palette.id().raw(), p.row)),
-                rect,
-                cutoff: cutoff.to_bits(),
-            };
-            let bounds = match self.bounds.get(&key).copied() {
-                Some(cached) => cached,
-                None => {
-                    let Some(img) = f.assets.get(&sprite.image) else {
-                        continue;
-                    };
-                    let computed = match &sprite.palette {
-                        None => opaque_bounds(img, rect, cutoff, |t| t[3]),
-                        Some(pal) => {
-                            let Some(strip) = f.assets.get(&pal.palette) else {
-                                continue;
-                            };
-                            opaque_bounds(img, rect, cutoff, |t| {
-                                palette_lookup(strip, pal.row, t[0]).map_or(0, |rgba| rgba[3])
-                            })
-                        }
-                    };
-                    self.bounds.insert(key, computed);
-                    computed
-                }
-            };
-            let Some(bounds) = bounds else {
+            let Some(bounds) = self
+                .bounds
+                .get(sprite, rect, c.caster.alpha_cutoff, f.assets)
+            else {
                 continue;
             };
 
             if let (Some(frame), Some(pass)) = (&f.proxy, &mut self.proxy) {
                 let parts = implicit_parts(bounds, sprite.pivot, c.caster);
-                pass.append(
+                pass.stream.append(
                     Projection {
                         sprite,
                         rect,
                         proxy: None,
                         parts: &parts,
                         contact: c.caster.contact,
+                        group: 0,
                     },
                     offset.filter(|_| c.caster.length > 0.0),
                     frame.settings.shadow_bias_px,
@@ -797,8 +816,8 @@ impl ShadowPass {
         self.contact_range = contact_start..self.instances.len() as u32;
         stats.quads = self.instances.len() as u32;
         if let Some(pass) = &mut self.proxy {
-            stats.quads += pass.len() as u32;
-            pass.upload(gpu);
+            stats.quads += pass.stream.len() as u32;
+            pass.stream.upload(gpu);
         }
 
         if self.instances.len() > self.instance_capacity {
@@ -821,13 +840,14 @@ impl ShadowPass {
         self.batches.clear();
         self.contact_range = 0..0;
         if let Some(pass) = &mut self.proxy {
-            pass.clear();
+            pass.stream.clear();
         }
     }
 
     pub(crate) fn has_work(&self) -> bool {
         self.masks.get(self.current).is_some()
-            && (!self.instances.is_empty() || self.proxy.as_ref().is_some_and(|p| p.len() > 0))
+            && (!self.instances.is_empty()
+                || self.proxy.as_ref().is_some_and(|p| p.stream.len() > 0))
     }
 
     pub(crate) fn mask_texture(&self) -> Option<&wgpu::Texture> {
@@ -845,12 +865,11 @@ impl ShadowPass {
     }
 
     pub(crate) fn invalidate_image(&mut self, id: u64) {
-        self.bounds.retain(|k, _| k.image != id);
+        self.bounds.invalidate_image(id);
     }
 
     pub(crate) fn invalidate_palette(&mut self, id: u64) {
-        self.bounds
-            .retain(|k, _| k.palette.is_none_or(|(p, _)| p != id));
+        self.bounds.invalidate_palette(id);
     }
 
     pub(crate) fn encode_mask(

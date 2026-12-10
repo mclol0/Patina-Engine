@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Medium and High 2D lighting build world-aligned directional occlusion maps with packed height and group IDs for receiver self-shadow tests.
+
 - Fixed-step 2D characters slide against static colliders and selected IntGrid tiles. Sensor events report fast crossings, and queries expose overlaps and nearest segment hits in world pixels.
 
 - Low-tier `ProxyMask` projects all six proxy shapes and contact ellipses onto 2D receivers with a WebGL2-compatible R8 mask. GPU readbacks cover the reference rigs, sprite density, atlas flips and indexed alpha.
