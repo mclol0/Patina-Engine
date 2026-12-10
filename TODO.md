@@ -41,8 +41,8 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 - [x] **`L2b` — Proxy Sidecar Asset Loader (`crates/engine_assets`, `crates/engine_sprite`, `tools/proxy_fit`):**
   - Load validated `*.proxy.json` v1 sidecars (`patina-proxy-fit`) at runtime and hot-reload proxy shapes onto sprite/prop prefabs.
 - [ ] **`L3`–`L5` — GPU Proxy Occlusion Prepass & `ProxyMask` Low Tier (`crates/engine_render/src/lighting/`):**
-  - Render `LightProxy` parts (`Box`, `Gable`, `Cylinder`, `Ellipsoid`, `Capsule`, `Silhouette`) into per-shadowed-light occlusion maps matching `lighting::cpu::occlusion`.
-  - Wire `LightingTier::ProxyMask` (`Low` quality) to resolve crisp height-projected cast shadows and contact occlusion ellipses onto `World2d`.
+  - [x] Low-tier R8 mask and contact resolve. CPU-oracle mask readback passes on Vulkan and GL, including indexed/atlas sprites.
+  - [ ] Render `LightProxy` parts (`Box`, `Gable`, `Cylinder`, `Ellipsoid`, `Capsule`, `Silhouette`) into per-shadowed-light occlusion maps matching `lighting::cpu::occlusion`.
 - [ ] **`L6`–`L8` — Lit `World2d` Medium/High Tier & Reference Neutrality (`crates/engine_render/src/lighting/`):**
   - Implement camera-ray height reconstruction, `ReceiverMask` / `ExitGroup` self-shadow exit, banded ambient occlusion, `PointLight2d + LightHeight` & `SpotLight` 2.5D shading, and `SpriteEmissive` floor/tint.
   - Enforce the `ADR-0007` reference-rig invariant: under the scene's `LightReference`, lit output reproduces painted pixel art byte-for-byte, verified `reference -> CPU mirror -> GPU readback` on Vulkan and GL.

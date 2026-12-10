@@ -11,6 +11,9 @@ use crate::components::{ShadowCaster, SpriteRect};
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom, resolve_source_rect};
+use crate::lighting::gpu_proxy::{
+    Projection, ProxyFrame, ProxyMaskPass, implicit_parts, shadow_offset,
+};
 use crate::look::{ExtractedShadowCaster, ShadowSettings};
 use crate::math::SceneView;
 use crate::palette::palette_lookup;
@@ -337,6 +340,7 @@ pub(crate) struct ShadowFrame<'a> {
     pub scene_size: UVec2,
     pub scene_density: u32,
     pub settings: &'a ShadowSettings,
+    pub proxy: Option<ProxyFrame<'a>>,
     pub casters: &'a [ExtractedShadowCaster],
     pub sprites: &'a [ExtractedSprite],
     pub batcher: &'a SpriteBatcher,
@@ -366,6 +370,8 @@ pub(crate) struct ShadowPass {
     masks: PerSlot<ShadowMask>,
     current: usize,
     allocations: u64,
+    proxy: Option<ProxyMaskPass>,
+    grid_layout: wgpu::BindGroupLayout,
     silhouette: wgpu::RenderPipeline,
     silhouette_palette: wgpu::RenderPipeline,
     contact: wgpu::RenderPipeline,
@@ -429,6 +435,7 @@ impl ShadowPass {
             "vs_shadow",
             "fs_shadow",
             "shadow_silhouette_pipeline",
+            SpriteInstance::layout(),
         );
         let silhouette_palette = mask_pipeline(
             device,
@@ -441,6 +448,7 @@ impl ShadowPass {
             "vs_shadow",
             "fs_shadow_palette",
             "shadow_silhouette_palette_pipeline",
+            SpriteInstance::layout(),
         );
         let contact = mask_pipeline(
             device,
@@ -449,6 +457,7 @@ impl ShadowPass {
             "vs_main",
             "fs_shadow_contact",
             "shadow_contact_pipeline",
+            SpriteInstance::layout(),
         );
 
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -533,6 +542,8 @@ impl ShadowPass {
             masks: PerSlot::default(),
             current: 0,
             allocations: 0,
+            proxy: None,
+            grid_layout,
             silhouette,
             silhouette_palette,
             contact,
@@ -624,7 +635,56 @@ impl ShadowPass {
         let mut stats = ShadowStats::default();
         let (view_min, view_max) = f.view.world_bounds();
 
+        let offset = f
+            .proxy
+            .as_ref()
+            .and_then(|p| p.rig.and_then(|r| shadow_offset(r, p.settings)));
+        if let Some(frame) = &f.proxy {
+            let pass = self
+                .proxy
+                .get_or_insert_with(|| ProxyMaskPass::new(gpu, f.batcher, &self.grid_layout));
+            for entry in frame.lit {
+                let Some(proxy) = &entry.proxy else { continue };
+                if !proxy.casts {
+                    continue;
+                }
+                let Some(sprite) = f.sprites.get(entry.sprite as usize) else {
+                    continue;
+                };
+                let palette = sprite.palette.as_ref().map(|p| p.palette.id().raw());
+                let Some(size) = f.batcher.resident_size(sprite.image.id().raw(), palette) else {
+                    continue;
+                };
+                let Some(rect) = resolve_source_rect(sprite.source_rect, size) else {
+                    continue;
+                };
+                pass.append(
+                    Projection {
+                        sprite,
+                        rect,
+                        proxy: Some(proxy),
+                        parts: &proxy.parts,
+                        contact: true,
+                    },
+                    offset,
+                    frame.settings.shadow_bias_px,
+                    f.settings,
+                    (view_min, view_max),
+                    art_zoom,
+                    &mut self.contacts,
+                    &mut stats,
+                );
+            }
+        }
         for c in f.casters {
+            if f.proxy.as_ref().is_some_and(|p| {
+                p.lit
+                    .binary_search_by_key(&c.sprite, |e| e.sprite)
+                    .is_ok_and(|i| p.lit[i].proxy.is_some())
+            }) {
+                continue;
+            }
+
             let Some(sprite) = f.sprites.get(c.sprite as usize) else {
                 continue;
             };
@@ -671,6 +731,26 @@ impl ShadowPass {
                 continue;
             };
 
+            if let (Some(frame), Some(pass)) = (&f.proxy, &mut self.proxy) {
+                let parts = implicit_parts(bounds, sprite.pivot, c.caster);
+                pass.append(
+                    Projection {
+                        sprite,
+                        rect,
+                        proxy: None,
+                        parts: &parts,
+                        contact: c.caster.contact,
+                    },
+                    offset.filter(|_| c.caster.length > 0.0),
+                    frame.settings.shadow_bias_px,
+                    f.settings,
+                    (view_min, view_max),
+                    art_zoom,
+                    &mut self.contacts,
+                    &mut stats,
+                );
+                continue;
+            }
             let cs = caster_shadow(sprite, image_size, bounds, &c.caster, f.settings, art_zoom);
             if cs.silhouette.is_none() && cs.contact.is_empty() {
                 continue;
@@ -716,6 +796,10 @@ impl ShadowPass {
         self.instances.append(&mut self.contacts);
         self.contact_range = contact_start..self.instances.len() as u32;
         stats.quads = self.instances.len() as u32;
+        if let Some(pass) = &mut self.proxy {
+            stats.quads += pass.len() as u32;
+            pass.upload(gpu);
+        }
 
         if self.instances.len() > self.instance_capacity {
             self.instance_capacity = self.instances.len().next_power_of_two();
@@ -736,10 +820,14 @@ impl ShadowPass {
         self.instances.clear();
         self.batches.clear();
         self.contact_range = 0..0;
+        if let Some(pass) = &mut self.proxy {
+            pass.clear();
+        }
     }
 
     pub(crate) fn has_work(&self) -> bool {
-        self.masks.get(self.current).is_some() && !self.instances.is_empty()
+        self.masks.get(self.current).is_some()
+            && (!self.instances.is_empty() || self.proxy.as_ref().is_some_and(|p| p.len() > 0))
     }
 
     pub(crate) fn mask_texture(&self) -> Option<&wgpu::Texture> {
@@ -818,6 +906,9 @@ impl ShadowPass {
             pass.draw(0..4, 0..batch.instances.len() as u32);
             draws += 1;
         }
+        if let Some(proxy) = &self.proxy {
+            draws += proxy.draw(&mut pass, batcher, &self.grid_bind_group);
+        }
         if !self.contact_range.is_empty() {
             pass.set_pipeline(&self.contact);
             pass.set_bind_group(0, batcher.camera_bind_group(), &[]);
@@ -845,13 +936,15 @@ impl ShadowPass {
     }
 }
 
-fn mask_pipeline(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mask_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layouts: &[Option<&wgpu::BindGroupLayout>],
     vertex_entry: &str,
     fragment_entry: &str,
     label: &str,
+    instance: wgpu::VertexBufferLayout<'_>,
 ) -> wgpu::RenderPipeline {
     const MAX: wgpu::BlendComponent = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
@@ -870,7 +963,7 @@ fn mask_pipeline(
             module: shader,
             entry_point: Some(vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(SpriteInstance::layout())],
+            buffers: &[Some(instance)],
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,

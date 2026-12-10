@@ -4,7 +4,7 @@
 //!
 //! # Status
 //!
-//! This release (ADR-0007 milestone L1) lands the **data and plumbing only**:
+//! The lighting subsystem includes:
 //! - [`LightingSettings`] as `LookSettings::lighting` (default **disabled**);
 //! - the tier gate [`LightingTier`] in `ActiveLook::lighting` (plus `ActiveLook::silhouettes`);
 //! - the components and resources ([`DirectionalLight`], [`SkyLight`], [`LightReference`],
@@ -14,8 +14,8 @@
 //!   `LookFrameStats::lighting` ([`LightingFrameStats`]);
 //! - the [`cpu`] module, home of the float32 CPU mirror of the lighting reference.
 //!
-//! No pass reads any of it yet, so no configuration changes a pixel, a pass or a GPU
-//! allocation. The passes land in later milestones (ADR-0007 milestone table).
+//! `ProxyMask` projects casting parts into the World2d shadow mask. The pass reads
+//! sprite or palette alpha at chord midpoints and combines shadows with contact ellipses.
 //!
 //! # Space and units
 //!
@@ -33,6 +33,7 @@
 mod components;
 pub mod cpu;
 mod extract;
+pub(crate) mod gpu_proxy;
 mod proxy;
 mod settings;
 

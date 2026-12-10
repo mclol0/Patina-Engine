@@ -387,11 +387,10 @@ fn lighting_disabled_with_proxies_present_is_byte_identical() {
     assert_eq!(got.look.extra_passes, 0);
 }
 
-/// Temporary L1 contract (replaced when the ProxyMask and Lit passes land): enabling lighting
-/// fills the counters but changes no byte, pass or draw.
+/// The ProxyMask tier replaces silhouettes. Higher tiers keep the legacy resolve until Lit lands.
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn lighting_enabled_is_pixel_inert_until_its_passes_land() {
+fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
     let mut renderer = Renderer::new(gpu(), None, &viewport());
     let mut plain = build_scene(false);
     let mut lit = build_scene(true);
@@ -409,9 +408,14 @@ fn lighting_enabled_is_pixel_inert_until_its_passes_land() {
 
         let base = render(&mut renderer, &mut plain, Some(disabled));
         let got = render(&mut renderer, &mut lit, Some(enabled));
-        assert_same_frame(&renderer, &got, &base, &label);
+        if tier == LightingTier::ProxyMask {
+            assert_ne!(got.scene, base.scene, "{label}");
+            assert!(!got.look.active.silhouettes);
+        } else {
+            assert_same_frame(&renderer, &got, &base, &label);
+            assert_eq!(got.look.active.silhouettes, got.look.active.shadows);
+        }
         assert_eq!(got.look.active.lighting, tier, "{label}");
-        assert_eq!(got.look.active.silhouettes, got.look.active.shadows);
         assert!(got.has_lighting && got.has_lit_sprites, "{label}");
 
         let l = got.look.lighting;

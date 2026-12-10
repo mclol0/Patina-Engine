@@ -8,7 +8,8 @@ use crate::composite::OutputPlan;
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::grade::GradePass;
-use crate::lighting::{LightingFrameStats, LightingTier};
+use crate::lighting::gpu_proxy::ProxyFrame;
+use crate::lighting::{ExtractedLighting, ExtractedLitSprite, LightingFrameStats, LightingTier};
 use crate::look::{
     ActiveLook, ExtractedLight, ExtractedLook, ExtractedShadowCaster, LookFrameStats,
 };
@@ -37,7 +38,9 @@ pub(crate) struct LookFrame<'a> {
     pub lights: &'a [ExtractedLight],
     pub sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
-    /// Lighting counters of the extracted data (CPU only; no pass reads lighting yet).
+    pub rig: Option<&'a ExtractedLighting>,
+    pub lit: &'a [ExtractedLitSprite],
+    /// Lighting counters of the extracted data.
     pub lighting: LightingFrameStats,
 }
 
@@ -68,7 +71,12 @@ impl LookPasses {
             self.stats.lighting = f.lighting;
         }
         match f.look {
-            Some(look) if f.active.shadows && !f.casters.is_empty() => {
+            Some(look)
+                if f.active.shadows
+                    && (!f.casters.is_empty()
+                        || (f.active.lighting == LightingTier::ProxyMask
+                            && f.lighting.proxies > 0)) =>
+            {
                 let pass = self
                     .shadow
                     .get_or_insert_with(|| ShadowPass::new(gpu, batcher));
@@ -80,6 +88,13 @@ impl LookPasses {
                         scene_size: scene.size(),
                         scene_density: f.plan.layout.scene_density.max(1),
                         settings: &look.settings.shadows,
+                        proxy: (f.active.lighting == LightingTier::ProxyMask).then_some(
+                            ProxyFrame {
+                                rig: f.rig,
+                                lit: f.lit,
+                                settings: &look.settings.lighting,
+                            },
+                        ),
                         casters: f.casters,
                         sprites: f.sprites,
                         batcher,

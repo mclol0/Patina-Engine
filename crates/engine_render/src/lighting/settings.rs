@@ -9,7 +9,7 @@ use crate::look::LookQuality;
 /// use [`Ord::min`].
 ///
 /// - `Off`: no lighting work at all; every frame is today's frame.
-/// - `ProxyMask`: the screen-space shadow mask is filled from proxy occluders (planned, L3).
+/// - `ProxyMask`: the screen-space shadow mask is filled from proxy occluders (L3).
 /// - `Lit`: per-texel forward lighting in `World2d` (planned, L5).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LightingTier {
@@ -48,8 +48,7 @@ impl Default for AoSettings {
 /// Lighting v1 settings: the `lighting` field of [`LookSettings`](crate::LookSettings).
 ///
 /// `Default` is **disabled**, so a game that never touches this field renders exactly today's
-/// frame. In this release (ADR-0007 L1) the settings are resolved and extracted but no pass reads
-/// them yet: even `enabled = true` changes no pixel.
+/// frame. The Low tier uses these settings for light-projected shadows.
 ///
 /// Not to be confused with [`LightSettings`](crate::LightSettings) (`LookSettings::lights`, the
 /// ADR-0006 `PostLights` pass), whose `intensity` is the lamp scale `g` of the light model.

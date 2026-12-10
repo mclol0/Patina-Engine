@@ -11,7 +11,7 @@ use crate::DEFAULT_INTERNAL_SIZE;
 use crate::composite::{CompositePass, CompositeUniform, OutputPlan};
 use crate::extract::{ExtractedCamera, ExtractedSprites, ExtractedView, ExtractedViewZoom};
 use crate::gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState};
-use crate::lighting::LightingFrameStats;
+use crate::lighting::{ExtractedLitSprites, LightingFrameStats, LightingTier};
 use crate::look::{
     ActiveLook, ExtractedLights, ExtractedLook, ExtractedShadowCasters, LookFrameStats,
 };
@@ -611,12 +611,17 @@ impl Renderer {
         let lights = render_world
             .get::<ExtractedLights>()
             .map_or(&[][..], |l| l.lights.as_slice());
-        let lighting = LightingFrameStats::from_extracted(render_world.get(), render_world.get());
-        let shadow_split = (active.shadows && !casters.is_empty()).then(|| {
-            look.map_or(RenderLayer::ACTORS.0, |l| {
-                l.settings.shadows.receivers_below.0
-            })
-        });
+        let lit = render_world.get::<ExtractedLitSprites>();
+        let rig = render_world.get();
+        let lighting = LightingFrameStats::from_extracted(rig, lit);
+        let shadow_split = (active.shadows
+            && (!casters.is_empty()
+                || (active.lighting == LightingTier::ProxyMask && lighting.proxies > 0)))
+            .then(|| {
+                look.map_or(RenderLayer::ACTORS.0, |l| {
+                    l.settings.shadows.receivers_below.0
+                })
+            });
         let sprite_stats =
             self.sprites
                 .prepare_split(&self.gpu, &view, sprites, assets, shadow_split);
@@ -638,6 +643,8 @@ impl Renderer {
                 sprites,
                 assets,
                 lighting,
+                rig,
+                lit: lit.map_or(&[], |s| s.sprites.as_slice()),
             },
             &self.sprites,
             self.scene.current(),

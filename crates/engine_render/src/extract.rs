@@ -187,9 +187,10 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     render_world.insert(view);
 
     // `extract_look` ran first (registered before this system). Zero work while shadows are off.
-    let want_casters = render_world
-        .get::<ExtractedLook>()
-        .is_some_and(|look| ActiveLook::resolve(look, None).shadows);
+    let want_casters = render_world.get::<ExtractedLook>().is_some_and(|look| {
+        let active = ActiveLook::resolve(look, None);
+        active.shadows || active.lighting != LightingTier::Off
+    });
     let mut casters = render_world
         .remove::<ExtractedShadowCasters>()
         .unwrap_or_default();

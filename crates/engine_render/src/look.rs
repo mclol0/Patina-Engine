@@ -38,8 +38,7 @@ pub struct LookSettings {
     pub bloom: BloomSettings,
     pub fog: FogSettings,
     pub vignette: VignetteSettings,
-    /// Lighting v1 (ADR-0007). Disabled by default; in this release it is resolved and extracted
-    /// but changes no pixel.
+    /// Lighting v1 (ADR-0007). Disabled by default.
     pub lighting: LightingSettings,
     /// Routes the frame through the PostTarget with every effect off (identity tests).
     #[doc(hidden)]
@@ -275,11 +274,10 @@ pub struct ActiveLook {
     pub force_post_target: bool,
     /// Lighting tier (ADR-0007 §7): `Off` unless `LookSettings::lighting.enabled`; `Low` gives
     /// `ProxyMask`, `Medium` and `High` give `Lit`; capped by `gl_quality_cap` (GL and browser
-    /// backends) and `LightingSettings::mode_cap`. No pass reads it yet.
+    /// backends) and `LightingSettings::mode_cap`.
     pub lighting: LightingTier,
-    /// The shadow mask draws flipped sprite silhouettes (ADR-0006 §3). Equal to `shadows` in
-    /// every tier for now; once proxies fill the mask (ADR-0007 milestone L3) it becomes `false`
-    /// under `ProxyMask` and `Lit`, while `Off` keeps `silhouettes == shadows`.
+    /// The shadow mask draws flipped sprite silhouettes (ADR-0006 §3). The `ProxyMask` tier uses
+    /// analytic proxy volumes in their place.
     pub silhouettes: bool,
 }
 impl ActiveLook {
@@ -314,7 +312,8 @@ impl ActiveLook {
             lighting: s.lighting.tier(gpu),
             silhouettes: false,
         };
-        active.silhouettes = active.shadows;
+        active.silhouettes = active.shadows && active.lighting != LightingTier::ProxyMask;
+        active.shadows |= active.lighting == LightingTier::ProxyMask;
         active
     }
     pub fn needs_post_target(&self) -> bool {
@@ -839,9 +838,18 @@ mod tests {
                                     look.settings.lighting.enabled = enabled;
                                     look.settings.lighting.mode_cap = mode_cap;
                                     let got = ActiveLook::resolve(&look, backend);
-                                    assert_eq!(legacy_fields(&got), legacy, "{look:?} {backend:?}");
+                                    let mut expected = LegacyGates(legacy.0);
+                                    expected.0[0] |= got.lighting == LightingTier::ProxyMask;
+                                    assert_eq!(
+                                        legacy_fields(&got),
+                                        expected,
+                                        "{look:?} {backend:?}"
+                                    );
                                     assert_eq!(got.needs_post_target(), legacy_post);
-                                    assert_eq!(got.silhouettes, got.shadows);
+                                    assert_eq!(
+                                        got.silhouettes,
+                                        got.shadows && got.lighting != LightingTier::ProxyMask
+                                    );
                                     assert_eq!(
                                         got.lighting,
                                         expected_tier(&look.settings, backend)

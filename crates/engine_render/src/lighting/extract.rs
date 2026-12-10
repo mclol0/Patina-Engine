@@ -775,7 +775,10 @@ mod tests {
             assert_eq!(active.lighting, tier);
             assert!(active.shadows, "{tier:?} must keep the shadow mask gate");
             // Silhouettes keep their ADR-0006 meaning until a pass honours the flag (ADR-0007 §7).
-            assert_eq!(active.silhouettes, active.shadows);
+            assert_eq!(
+                active.silhouettes,
+                active.shadows && tier != LightingTier::ProxyMask
+            );
 
             let sprites = &rw.get::<ExtractedSprites>().unwrap().sprites;
             let casters = &rw.get::<ExtractedShadowCasters>().unwrap().casters;
@@ -790,7 +793,7 @@ mod tests {
             );
         }
 
-        // Shadows disabled under Lit: the gate stays as configured (no caster extraction).
+        // An uncapped Lit extract retains casters because the renderer can cap it to ProxyMask on GL.
         let mut settings = lighting_on(LookQuality::High);
         settings.shadows.enabled = false;
         res.insert(settings);
@@ -798,12 +801,7 @@ mod tests {
         let active = ActiveLook::resolve(rw.get::<ExtractedLook>().unwrap(), None);
         assert_eq!(active.lighting, LightingTier::Lit);
         assert!(!active.shadows && !active.silhouettes);
-        assert!(
-            rw.get::<ExtractedShadowCasters>()
-                .unwrap()
-                .casters
-                .is_empty()
-        );
+        assert_eq!(rw.get::<ExtractedShadowCasters>().unwrap().casters.len(), 2);
     }
 
     #[test]
