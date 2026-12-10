@@ -17,6 +17,8 @@
 mod aseprite;
 mod fallback;
 mod player;
+mod proxy_binding;
+pub mod proxy_sidecar;
 mod set;
 mod timing;
 
@@ -28,6 +30,7 @@ pub use fallback::{ClipFallback, ClipFallbackTable, ResolvedClipName};
 pub use player::{
     AnimationEvent, AnimationEventKind, AnimationPlayer, AnimationTiming, PlaybackMode,
 };
+pub use proxy_binding::{ProxySidecarAsset, SpriteProxyBinding, sync_sprite_proxies};
 pub use set::{
     AnimationClip, AnimationFrame, AnimationSet, AsepriteImportOptions, DefaultPivot, ResolvedClip,
 };
@@ -57,6 +60,8 @@ impl Plugin for SpriteAnimationPlugin {
         app.add_event::<SpriteAnimationEvent>();
         app.add_system(Stage::FixedUpdate, advance_animations);
         app.add_system(Stage::Update, sync_animations);
+        app.add_event::<engine_assets::AssetEvent<ProxySidecarAsset>>();
+        app.add_system(Stage::PostUpdate, sync_sprite_proxies);
     }
 }
 

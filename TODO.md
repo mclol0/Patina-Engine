@@ -38,7 +38,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 
 ### 2. 2D Proxy Lighting v1 GPU Passes (`ADR-0007`, Milestones `L2b`–`L10`)
 
-- [ ] **`L2b` — Proxy Sidecar Asset Loader (`crates/engine_assets`, `crates/engine_sprite`, `tools/proxy_fit`):**
+- [x] **`L2b` — Proxy Sidecar Asset Loader (`crates/engine_assets`, `crates/engine_sprite`, `tools/proxy_fit`):**
   - Load validated `*.proxy.json` v1 sidecars (`patina-proxy-fit`) at runtime and hot-reload proxy shapes onto sprite/prop prefabs.
 - [ ] **`L3`–`L5` — GPU Proxy Occlusion Prepass & `ProxyMask` Low Tier (`crates/engine_render/src/lighting/`):**
   - Render `LightProxy` parts (`Box`, `Gable`, `Cylinder`, `Ellipsoid`, `Capsule`, `Silhouette`) into per-shadowed-light occlusion maps matching `lighting::cpu::occlusion`.

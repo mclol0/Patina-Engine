@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Load validated proxy sidecars onto sprite or prefab instances through the asset server. The CLI and runtime share a v1 parser. Desktop edits update proxy parts, receiver masks and emissive regions.
+
 - Game-authored, deterministic 2D weather fronts with fixed-tick holds, blends and replay seeks. Installing `AtmospherePlugin` applies the simulated fog density and optional sRGB fog tint during look extraction.
 
 ### Changed — Repository Renamed to **Patina Engine** (`Patina-Engine`) & Documentation Refresh

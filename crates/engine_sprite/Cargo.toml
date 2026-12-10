@@ -9,7 +9,11 @@ description = "Aseprite JSON and fixed-grid sprite-sheet animation clips, tags, 
 [lints]
 workspace = true
 
+[features]
+scene = ["dep:engine_scene"]
+
 [dependencies]
+engine_scene = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_assets.workspace = true
@@ -17,3 +21,6 @@ engine_render.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+png.workspace = true

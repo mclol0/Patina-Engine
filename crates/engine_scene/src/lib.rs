@@ -9,7 +9,9 @@ pub mod commands;
 pub mod document;
 pub mod ldtk;
 pub mod preview;
+mod proxy;
 pub mod registry;
+pub use proxy::SceneProxySource;
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,

@@ -21,7 +21,7 @@ platform = ["dep:engine_platform"]
 linux-portal = ["engine_platform?/linux-portal"]
 assets = ["dep:engine_assets"]
 input = ["dep:engine_input", "platform"]
-scene = ["dep:engine_scene"]
+scene = ["dep:engine_scene", "engine_sprite?/scene"]
 script = ["dep:engine_script", "scene"]
 # The deterministic camera rig (ADR-0009); `render` implies it (its ECS adapter lives there).
 camera = ["dep:engine_camera"]

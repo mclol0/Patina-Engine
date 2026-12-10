@@ -407,7 +407,7 @@ pub struct ProposedLight {
 }
 
 /// Receiver mask: the parts of `group` reconstruct first inside the mask (ADR-0007 §5). `rule`
-/// is the derivation rule ([`crate::mask::MaskRule`]); `path` is an R8 or greyscale PNG relative
+/// is the derivation rule (the fitting tool checks the rule); `path` is an R8 or greyscale PNG relative
 /// to the sidecar, with the sprite image's size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -549,7 +549,10 @@ impl fmt::Display for SidecarError {
         match self {
             Self::Schema(e) => write!(f, "sidecar schema: {e}"),
             Self::Version(v) => {
-                write!(f, "sidecar version {v} (this tool reads {SIDECAR_VERSION})")
+                write!(
+                    f,
+                    "sidecar version {v} (supported version {SIDECAR_VERSION})"
+                )
             }
             Self::Units(u) => write!(f, "sidecar units {u:?} (must be {UNITS:?})"),
             Self::TooManyParts(n) => write!(f, "part cap: {n} parts (max {MAX_PARTS})"),
@@ -650,8 +653,17 @@ impl Object {
         &self,
         mask_image: impl FnOnce(&MaskDesc) -> Handle<ImageAsset>,
     ) -> Result<LightProxy, SidecarError> {
+        let (mut proxy, group) = self.unbound_proxy()?;
+        if let Some((desc, group)) = self.receiver_mask.as_ref().zip(group) {
+            proxy.receiver_mask = Some(ReceiverMask::new(mask_image(desc), group));
+        }
+        Ok(proxy)
+    }
+
+    /// Validates all geometry and the mask split before requesting any dependent image.
+    pub(crate) fn unbound_proxy(&self) -> Result<(LightProxy, Option<ExitGroup>), SidecarError> {
         let parts = self.proxy_parts()?;
-        let mut proxy = LightProxy::new(parts)
+        let proxy = LightProxy::new(parts)
             .with_casts(self.casts)
             .with_wrap(self.wrap as f32)
             .with_normal_strength(self.normal_strength as f32)
@@ -660,16 +672,22 @@ impl Object {
                     .map_or(DEFAULT_PROXY_ALPHA_CUTOFF, |v| v as f32),
             )
             .with_texel_scale(self.texel_scale as f32);
-        if let Some(m) = &self.receiver_mask {
+        proxy.validate().map_err(SidecarError::Proxy)?;
+        let group = if let Some(m) = &self.receiver_mask {
             let k = self
                 .exit_group_names()
                 .iter()
                 .position(|n| *n == m.group)
                 .ok_or_else(|| SidecarError::UnknownMaskGroup(m.group.clone()))?;
-            proxy = proxy.with_receiver_mask(ReceiverMask::new(mask_image(m), ExitGroup(k as u8)));
-        }
-        proxy.validate().map_err(SidecarError::Proxy)?;
-        Ok(proxy)
+            let group = ExitGroup(k as u8);
+            if proxy.parts.iter().all(|p| p.exit_group == Some(group)) {
+                return Err(SidecarError::Proxy(ProxyError::BadReceiverMask));
+            }
+            Some(group)
+        } else {
+            None
+        };
+        Ok((proxy, group))
     }
 
     /// The contact footprint the reference derives (LP `_contact`): the X extent of the

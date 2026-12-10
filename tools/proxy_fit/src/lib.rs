@@ -25,7 +25,7 @@ pub mod project;
 pub mod rows;
 pub mod screenfit;
 pub mod sha256;
-pub mod sidecar;
+pub use engine_sprite::proxy_sidecar as sidecar;
 pub mod sprite;
 
 pub use sidecar::{Object, PartDesc, Sidecar, SidecarError};

@@ -1339,7 +1339,9 @@ dependencies = [
  "engine_core",
  "engine_ecs",
  "engine_render",
+ "engine_scene",
  "glam",
+ "png",
  "serde",
  "serde_json",
 ]
@@ -2873,6 +2875,7 @@ version = "0.1.0"
 dependencies = [
  "engine_assets",
  "engine_render",
+ "engine_sprite",
  "glam",
  "png",
  "serde",

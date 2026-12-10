@@ -498,6 +498,7 @@ impl AssetManifest {
 
 struct TypedStorage<T: Asset> {
     items: HashMap<u64, T>,
+    revisions: HashMap<u64, u64>,
     handles: HashMap<u64, Handle<T>>,
     states: HashMap<u64, AssetLoadState>,
     by_path: HashMap<String, Handle<T>>,
@@ -508,6 +509,7 @@ impl<T: Asset> Default for TypedStorage<T> {
     fn default() -> Self {
         Self {
             items: HashMap::new(),
+            revisions: HashMap::new(),
             handles: HashMap::new(),
             states: HashMap::new(),
             by_path: HashMap::new(),
@@ -617,6 +619,7 @@ impl AssetServer {
         let handle = Handle::new(id);
         let store = self.storage_mut::<T>();
         store.items.insert(id, asset);
+        store.revisions.insert(id, 1);
         store.handles.insert(id, handle.clone());
         store.states.insert(id, AssetLoadState::Loaded);
         store
@@ -633,12 +636,19 @@ impl AssetServer {
     /// Borrows a loaded asset `T` mutably and emits `AssetEvent::Modified`.
     pub fn get_mut<T: Asset>(&mut self, handle: &Handle<T>) -> Option<&mut T> {
         let store = self.storage_mut::<T>();
-        if store.items.contains_key(&handle.id.raw) {
+        if let Some(revision) = store.revisions.get_mut(&handle.id.raw) {
+            *revision += 1;
             store
                 .pending_events
                 .push(AssetEvent::Modified(handle.clone()));
         }
         store.items.get_mut(&handle.id.raw)
+    }
+
+    /// Changes whenever a new value is published or mutably borrowed. Failed reloads
+    /// leave the last good value and its revision intact.
+    pub fn revision<T: Asset>(&self, handle: &Handle<T>) -> Option<u64> {
+        self.storage::<T>()?.revisions.get(&handle.id.raw).copied()
     }
 
     /// Queries the current `AssetLoadState` for `handle`.
@@ -653,6 +663,7 @@ impl AssetServer {
         let store = self.storage_mut::<T>();
         store.handles.remove(&id.raw);
         store.states.remove(&id.raw);
+        store.revisions.remove(&id.raw);
         if store.items.remove(&id.raw).is_some() {
             store.pending_events.push(AssetEvent::Unloaded(id));
             true
@@ -872,6 +883,7 @@ impl AssetServer {
         match decoded {
             Ok(asset) => {
                 store.items.insert(handle.id.raw, asset);
+                *store.revisions.entry(handle.id.raw).or_default() += 1;
                 store.states.insert(handle.id.raw, AssetLoadState::Loaded);
                 let ev = if is_reload {
                     AssetEvent::Modified(handle.clone())
@@ -901,14 +913,11 @@ impl AssetServer {
             for wf in &mut self.watched_files {
                 if let Ok(meta) = std::fs::metadata(&wf.disk_path)
                     && let Ok(mtime) = meta.modified()
+                    && wf.last_modified != Some(mtime)
                 {
-                    if wf.last_modified.is_some_and(|prev| mtime > prev) {
-                        wf.last_modified = Some(mtime);
-                        if let Some(done) = (wf.reload)(&wf.disk_path) {
-                            reloads.push(done);
-                        }
-                    } else if wf.last_modified.is_none() {
-                        wf.last_modified = Some(mtime);
+                    wf.last_modified = Some(mtime);
+                    if let Some(done) = (wf.reload)(&wf.disk_path) {
+                        reloads.push(done);
                     }
                 }
             }
