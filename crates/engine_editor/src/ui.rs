@@ -2102,6 +2102,39 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                 });
             });
     }
+    if let Some(layer) = studio.doc.layer(&studio.active_layer)
+        && layer.kind != engine_scene::SceneLayerKind::IntGrid
+    {
+        let previous = layer.tileset_rel_path.clone().unwrap_or_default();
+        let id = ui
+            .scope_id()
+            .with(("layer_tileset", &studio.scene_path, &studio.active_layer));
+        let mut path = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<String>(id))
+            .unwrap_or_else(|| previous.clone());
+        ui.label("Tileset PNG");
+        let entry = ui.add(
+            egui::TextEdit::singleline(&mut path)
+                .id(id.with("entry"))
+                .hint_text("../tiles/terrain.png"),
+        );
+        if entry.has_focus() {
+            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
+        }
+        if entry.lost_focus()
+            && path != previous
+            && let Err(error) = studio.set_layer_tileset(&path)
+        {
+            studio.last_error_banner = Some(error.to_string());
+        }
+        if !previous.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("Atlas tile (1-based)");
+                ui.add(egui::DragValue::new(&mut studio.selected_tile_id).range(1..=i32::MAX));
+            });
+        }
+    }
 }
 
 // ---------------- Advanced Mode (Docked Studio Layout) ----------------

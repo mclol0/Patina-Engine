@@ -1037,6 +1037,30 @@ impl AssetServer {
     }
 }
 
+/// Joins a file reference to its logical asset directory, resolving dot segments before
+/// manifest lookup so a hashed atlas is shared by scenes in neighbouring folders.
+pub fn relative_asset_path(dir: &str, reference: &str) -> String {
+    if reference.contains("://") || reference.starts_with('/') {
+        return reference.to_owned();
+    }
+    let mut parts = Vec::new();
+    for s in dir.split('/').chain(reference.split('/')) {
+        match s {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(s),
+        }
+    }
+    let joined = parts.join("/");
+    if dir.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 fn parent_dir_str(path: &str) -> String {
     match path.rfind(['/', '\\']) {
         Some(idx) => path[..idx].to_owned(),

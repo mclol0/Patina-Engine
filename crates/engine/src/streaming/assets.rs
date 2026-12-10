@@ -4,14 +4,14 @@ use std::{
     sync::Arc,
 };
 
-use super::AreaCollisionRules;
+use super::{AreaCollisionRules, SceneTileAtlases, painted::PaintedTiles};
 use engine_assets::{Asset, AssetLoadState, AssetServer, Handle, ImageAsset, TilemapAsset};
 use engine_core::{Entity, World};
 use engine_ecs::physics2d::{CollisionTiles, TileCollider2d};
 use engine_scene::{ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument};
 use engine_tilemap::{LdtkProject, Tilemap, TilemapConfig};
 
-struct SceneFile(SceneDocument);
+struct SceneFile(Arc<SceneDocument>, String);
 impl Asset for SceneFile {}
 struct PrefabFile(PrefabDocument);
 impl Asset for PrefabFile {}
@@ -114,7 +114,7 @@ impl MapFile {
                     let Some(rel) = &level.external_rel_path else {
                         return true;
                     };
-                    let path = relative_to(base, rel);
+                    let path = engine_assets::relative_asset_path(base, rel);
                     if !selected.is_empty() && !selected.contains(&path) {
                         return false;
                     }
@@ -137,7 +137,7 @@ impl MapFile {
             for world in &mut project.worlds {
                 for level in &mut world.levels {
                     if let Some(path) = &level.external_rel_path {
-                        let path = relative_to(&project.base_dir, path);
+                        let path = engine_assets::relative_asset_path(&project.base_dir, path);
                         let asset = server
                             .get(&self.external[&path])
                             .expect("ready external level");
@@ -169,19 +169,11 @@ impl MapFile {
     }
 }
 
-fn relative_to(base: &str, rel: &str) -> String {
-    if base.is_empty() {
-        rel.to_owned()
-    } else {
-        format!("{base}/{rel}")
-    }
-}
-
 /// All typed handles are retained until eviction. Shared paths resolve to the same asset.
 #[derive(Default)]
 pub(super) struct Bundle {
     files: Vec<Box<dyn ResidentFile>>,
-    scenes: Vec<Handle<SceneFile>>,
+    scenes: Vec<(Handle<SceneFile>, PaintedTiles)>,
     prefabs: Vec<Handle<PrefabFile>>,
     maps: Vec<MapFile>,
     selected_levels: BTreeSet<String>,
@@ -221,13 +213,21 @@ impl Bundle {
                 continue;
             }
             let file: Box<dyn ResidentFile> = if p.ends_with(".scene.json") {
-                let h = server.load_with_decoder(&path, None, |bytes, _, _| {
+                let h = server.load_with_decoder(&path, None, |bytes, _, logical| {
                     let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
                     SceneDocument::from_json(text)
-                        .map(SceneFile)
+                        .map(|scene| {
+                            SceneFile(
+                                Arc::new(scene),
+                                logical
+                                    .rsplit_once('/')
+                                    .map_or("", |(dir, _)| dir)
+                                    .to_owned(),
+                            )
+                        })
                         .map_err(|err| err.to_string())
                 });
-                bundle.scenes.push(h.clone());
+                bundle.scenes.push((h.clone(), PaintedTiles::default()));
                 Box::new(h)
             } else if p.ends_with(".prefab.json") {
                 let h = server.load_with_decoder(&path, None, |bytes, _, _| {
@@ -263,6 +263,7 @@ impl Bundle {
         &mut self,
         server: &mut AssetServer,
         config: &TilemapConfig,
+        atlases: &SceneTileAtlases,
     ) -> Result<bool, String> {
         let mut ready = true;
         for file in &self.files {
@@ -270,6 +271,11 @@ impl Bundle {
         }
         if !ready {
             return Ok(false);
+        }
+        for (scene, painted) in &mut self.scenes {
+            let SceneFile(doc, dir) = server.get(scene).expect("ready scene");
+            let (doc, dir) = (Arc::clone(doc), dir.clone());
+            ready &= painted.prepare(server, &doc, &dir, atlases, config)?;
         }
         for map in &mut self.maps {
             ready &= map.prepare(server, config, &self.selected_levels)?;
@@ -301,7 +307,7 @@ impl Bundle {
             prefabs.register(server.get(handle).expect("ready prefab").0.clone());
         }
         let mut entities = Vec::new();
-        for handle in &self.scenes {
+        for (handle, _) in &self.scenes {
             let scene = &server.get(handle).expect("ready scene").0;
             match scene.instantiate(world, registry, &prefabs) {
                 Ok(instance) => entities.extend(instance.scene_to_ecs.into_values()),
@@ -311,6 +317,11 @@ impl Bundle {
                     }
                     return Err(error.to_string());
                 }
+            }
+        }
+        for (_, painted) in &mut self.scenes {
+            if let Some(map) = painted.take() {
+                entities.push(world.spawn((map,)));
             }
         }
         for map in &mut self.maps {
@@ -331,7 +342,7 @@ impl Bundle {
         if rules.layers.is_empty() {
             return Ok(fields);
         }
-        for handle in &self.scenes {
+        for (handle, _) in &self.scenes {
             let scene = &server.get(handle).expect("ready scene").0;
             for (name, values) in &rules.layers {
                 if scene.layer(name).is_some() {
@@ -374,6 +385,9 @@ impl Bundle {
     }
 
     pub(super) fn retry_failed(&self, server: &mut AssetServer) {
+        for (_, painted) in &self.scenes {
+            painted.retry(server);
+        }
         for file in &self.files {
             file.retry(server);
         }
@@ -388,6 +402,9 @@ impl Bundle {
     }
 
     pub(super) fn release(self, server: &mut AssetServer) {
+        for (_, painted) in &self.scenes {
+            painted.release(server);
+        }
         for map in self.maps {
             for h in map.external.values() {
                 server.release_when_unused(h);

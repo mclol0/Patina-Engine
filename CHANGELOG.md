@@ -12,6 +12,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Studio can bind an atlas to a painted layer, undo the edit and save the scene. Area streaming loads its atlas and displays the painted tile IDs at their original world positions and layer elevations.
+
 - Studio’s Comments dock records its 20 Hz play session, freezes on F9, and pins a note to a 2D scene entity. Reopening a pin selects its stable entity ID. Local bundles include the pinned gameplay journal when replayable.
 
 - Streamed LDtk and Studio regions can publish authored solid and sensor tiles to the fixed-step collision world. Eviction removes the region’s terrain without disturbing neighbouring areas or independently installed grids.

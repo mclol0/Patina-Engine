@@ -420,3 +420,115 @@ fn streamed_ldtk_and_studio_terrain_participate_in_fixed_collision_and_leave_wit
             .is_empty()
     );
 }
+
+#[test]
+fn saved_paint_layers_resolve_scene_relative_atlases_extract_in_order_and_render() {
+    use engine::core::Resources;
+    use engine::render::{ExtractedSprites, extract_sprites};
+    use engine::streaming::SceneTileAtlases;
+    use engine::tilemap::extract_tilemaps;
+    let dir = Fixture::new("painted");
+    fs::create_dir_all(dir.0.join("scenes")).unwrap();
+    let mut doc = SceneDocument::new_template("garden", 2);
+    let ground = doc.layer_mut("Ground").unwrap();
+    ground.tileset_rel_path = Some("../art/tiles.png".into());
+    ground.px_offset = [1, 2];
+    for (x, tile) in [(-1, 2), (0, 1), (1, 2)] {
+        ground.set_tile(glam::IVec2::new(x, 0), tile);
+    }
+    ground.set_tile(glam::IVec2::new(0, 1), 1);
+    let decor = doc.layer_mut("Decor").unwrap();
+    decor.set_tile(glam::IVec2::new(0, 0), 2);
+    decor.px_offset = [1, 2];
+    decor.elevation = 0.5;
+    doc.save_to_path(&dir.0.join("scenes/garden.scene.json"))
+        .unwrap();
+    dir.write(
+        "atlas.hash.png",
+        include_bytes!("fixtures/studio_tiles.png"),
+    );
+    let mut manifest = AssetManifest::default();
+    manifest
+        .bundles
+        .insert("west".into(), bundle(&["scenes/garden.scene.json"]));
+    manifest
+        .files
+        .insert("art/tiles.png".into(), "atlas.hash.png".into());
+    let mut app = dir.setup(manifest);
+    app.resources
+        .get_mut::<SceneTileAtlases>()
+        .unwrap()
+        .0
+        .insert("Decor".into(), "art/tiles.png".into());
+    app.world.spawn((Camera2d::new(Vec2::splat(8.)),));
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    let tilemap = app.world.query::<&Tilemap>().iter().next().unwrap().clone();
+    assert_eq!(
+        tilemap
+            .layers()
+            .iter()
+            .map(|l| (&*l.identifier, l.settings.elevation))
+            .collect::<Vec<_>>(),
+        [("Ground", 0.), ("Decor", 0.5)]
+    );
+    assert_eq!(tilemap.chunk_count(), 3); // negative Ground chunk + nonnegative Ground and Decor
+    assert_eq!(tilemap.tileset_image(1), tilemap.tileset_image(2)); // both resolve to the same hashed asset
+    let mut rw = Resources::new();
+    extract_sprites(&app.world, &app.resources, &mut rw);
+    extract_tilemaps(&app.world, &app.resources, &mut rw);
+    assert_eq!(rw.get::<ExtractedSprites>().unwrap().sprites.len(), 5);
+    // GPU CI explicitly selects both a backend and the pixel-readback run. CPU runs still
+    // cover discovery, extraction, sort order, sparse chunks, and manifest deduplication.
+    if std::env::var("ENGINE_GPU_TESTS").as_deref() == Ok("1") {
+        use engine::render::{
+            ExternalTarget, GpuContext, RenderTarget, Renderer, read_texture_rgba8,
+        };
+        let gpu = GpuContext::new_headless_blocking(&Default::default()).unwrap();
+        let backend = std::env::var("PATINA_EXPECT_GPU_BACKEND")
+            .or_else(|_| std::env::var("WGPU_BACKEND"))
+            .expect("select vulkan or gl for the GPU pixel test");
+        assert_eq!(format!("{:?}", gpu.backend()).to_ascii_lowercase(), backend);
+        let viewport = app.resources.get::<ViewportConfig>().unwrap();
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("studio_painted_tiles"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = RenderTarget::External(ExternalTarget {
+            view: tex.create_view(&Default::default()),
+            size: UVec2::splat(16),
+            format: tex.format(),
+        });
+        let mut renderer = Renderer::new(gpu, None, viewport);
+        renderer.render_frame(&rw, &app.resources, &target);
+        let bytes = read_texture_rgba8(renderer.gpu(), &tex).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let expected = if (2..4).contains(&y) && x < 5 {
+                    [16, 155, 72, 255]
+                } else if (4..6).contains(&y) && (1..3).contains(&x) {
+                    [204, 34, 68, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(
+                    &bytes[(y * 16 + x) * 4..(y * 16 + x + 1) * 4],
+                    &expected,
+                    "screen ({x},{y})"
+                );
+            }
+        }
+    }
+}

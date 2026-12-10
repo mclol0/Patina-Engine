@@ -42,6 +42,59 @@ pub trait EditorCommand: Send + Sync {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+/// Change the PNG reference of a visual layer as a single reusable undo operation.
+pub struct SetTilesetCommand {
+    layer: String,
+    path: Option<String>,
+}
+
+impl SetTilesetCommand {
+    pub fn new(layer: impl Into<String>, path: Option<String>) -> Self {
+        Self {
+            layer: layer.into(),
+            path,
+        }
+    }
+    fn swap(&mut self, doc: &mut SceneDocument) -> Result<(), SceneSdkError> {
+        let layer = doc
+            .layer_mut(&self.layer)
+            .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer.clone()))?;
+        if layer.kind == crate::SceneLayerKind::IntGrid {
+            return Err(SceneSdkError::ValidationFailed {
+                component: self.layer.clone(),
+                field: "tileset_rel_path".into(),
+                reason: "select a visual tile layer".into(),
+            });
+        }
+        std::mem::swap(&mut layer.tileset_rel_path, &mut self.path);
+        Ok(())
+    }
+}
+impl EditorCommand for SetTilesetCommand {
+    fn label(&self) -> &str {
+        "Set layer tileset"
+    }
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        self.swap(doc)
+    }
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        self.swap(doc)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 // ---------------- 1. PaintTileCommand ----------------
 
 /// Paints one or more tiles on a named `TileLayerDoc`, coalescing consecutive brush strokes

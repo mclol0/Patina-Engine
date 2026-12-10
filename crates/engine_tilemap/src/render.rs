@@ -493,14 +493,7 @@ impl Tilemap {
             let Some(rel) = self.project.tileset(uid).and_then(|t| t.rel_path.clone()) else {
                 continue;
             };
-            let path = if self.project.base_dir.is_empty() {
-                rel
-            } else {
-                format!(
-                    "{}/{rel}",
-                    self.project.base_dir.trim_end_matches(['/', '\\'])
-                )
-            };
+            let path = engine_assets::relative_asset_path(&self.project.base_dir, &rel);
             self.images.insert(uid, server.load_image(&path));
             started += 1;
         }

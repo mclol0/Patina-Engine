@@ -4,6 +4,8 @@
 //! region's `.ldtkl` files in each bundle. Listing just the header loads its complete project.
 //! Filenames are logical asset paths before cache-busting. LDtk level positions and scene entity positions are absolute.
 mod assets;
+mod painted;
+pub use painted::SceneTileAtlases;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -114,6 +116,7 @@ impl Plugin for AreaStreamingPlugin {
         });
         app.resources.get_or_insert_default::<BundleLoaders>();
         app.resources.get_or_insert_default::<AreaCollisionRules>();
+        app.resources.get_or_insert_default::<SceneTileAtlases>();
         if app.resources.get::<ComponentRegistry>().is_none() {
             app.insert_resource(ComponentRegistry::with_engine_defaults());
         }
@@ -223,7 +226,13 @@ impl AreaStreamer {
                 }
                 if region.state == AreaState::Loading {
                     let bundle = region.bundle.as_mut().expect("loading region has a bundle");
-                    match bundle.ready(server, &self.tilemap_config) {
+                    match bundle.ready(
+                        server,
+                        &self.tilemap_config,
+                        resources
+                            .get::<SceneTileAtlases>()
+                            .expect("installed tile atlas bindings"),
+                    ) {
                         Ok(true) => match bundle.activate(
                             world,
                             server,

@@ -17,7 +17,7 @@ pub use proxy::SceneProxySource;
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,
-    UndoStack,
+    SetTilesetCommand, UndoStack,
 };
 pub use document::{
     EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,

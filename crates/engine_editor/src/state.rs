@@ -2548,6 +2548,42 @@ impl StudioState {
         )
     }
 
+    /// Bind the active visual layer to an atlas relative to the saved scene.
+    pub fn set_layer_tileset(&mut self, path: &str) -> Result<(), SceneSdkError> {
+        self.guard_not_playing("Set tileset")?;
+        let name = self.active_layer.clone();
+        self.guard_layer_writable(&name)?;
+        let path = path.trim().replace('\\', "/");
+        if !path.is_empty()
+            && (!path.to_ascii_lowercase().ends_with(".png")
+                || path.starts_with('/')
+                || path.contains(':'))
+        {
+            return Err(SceneSdkError::ValidationFailed {
+                component: name,
+                field: "tileset_rel_path".into(),
+                reason: "use a PNG path relative to the scene".into(),
+            });
+        }
+        let path = (!path.is_empty()).then_some(path);
+        if self
+            .doc
+            .layer(&name)
+            .is_some_and(|l| l.tileset_rel_path == path)
+        {
+            return Ok(());
+        }
+        self.undo.execute(
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            engine_scene::SetTilesetCommand::new(name, path),
+        )?;
+        self.last_error_banner = None;
+        self.refresh_validation();
+        Ok(())
+    }
+
     /// Paints `self.selected_tile_id` at `coord` (using `self.brush_footprint`) on `self.active_layer` through `UndoStack`.
     pub fn paint_tile_at(
         &mut self,
