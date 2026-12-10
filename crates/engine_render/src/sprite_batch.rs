@@ -362,11 +362,29 @@ impl SpriteBatcher {
     /// Records `range` of the prepared batches (clamped). The first batch always rebinds the
     /// pipeline and camera group 0, so this is safe right after a foreign draw (the shadow resolve).
     pub fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<usize>) -> u32 {
+        self.draw_ranges(pass, range, 0..u32::MAX)
+    }
+
+    pub(crate) fn draw_slots(&self, pass: &mut wgpu::RenderPass<'_>, slots: Range<u32>) -> u32 {
+        self.draw_ranges(pass, 0..self.batches.len(), slots)
+    }
+
+    fn draw_ranges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        range: Range<usize>,
+        slots: Range<u32>,
+    ) -> u32 {
         let len = self.batches.len();
         let stride = std::mem::size_of::<SpriteInstance>() as u64;
         let mut draws = 0;
         let mut bound_pipeline = None;
         for batch in &self.batches[range.start.min(len)..range.end.min(len)] {
+            let start = batch.instances.start.max(slots.start);
+            let end = batch.instances.end.min(slots.end);
+            if start >= end {
+                continue;
+            }
             let Some(bind_group) = self.bind_group(batch.image, batch.palette) else {
                 continue;
             };
@@ -380,11 +398,10 @@ impl SpriteBatcher {
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 bound_pipeline = Some(indexed);
             }
-            let start = u64::from(batch.instances.start) * stride;
-            let end = u64::from(batch.instances.end) * stride;
+            let bytes = u64::from(start) * stride..u64::from(end) * stride;
             pass.set_bind_group(1, bind_group, &[]);
-            pass.set_vertex_buffer(0, self.instance_buffer.slice(start..end));
-            pass.draw(0..4, 0..batch.instances.len() as u32);
+            pass.set_vertex_buffer(0, self.instance_buffer.slice(bytes));
+            pass.draw(0..4, 0..end - start);
             draws += 1;
         }
         draws

@@ -200,3 +200,30 @@ fn mesh3d_shader_is_valid_and_webgl2_translatable() {
         ],
     );
 }
+
+#[test]
+fn world2d_light_shaders_translate_to_webgl2() {
+    use naga::ShaderStage::{Fragment, Vertex};
+    check(
+        "proxy_mask",
+        crate::lighting::gpu_proxy::SHADER,
+        &[
+            (Vertex, "vs_proxy"),
+            (Fragment, "fs_proxy_mask"),
+            (Fragment, "fs_proxy_palette"),
+            (Fragment, "fs_occlusion"),
+            (Fragment, "fs_occlusion_palette"),
+        ],
+    );
+    check(
+        "lit_world2d",
+        crate::lighting::lit_pass::SHADER,
+        &[
+            (Vertex, "vs_lit"),
+            (Fragment, "fs_lit"),
+            (Fragment, "fs_lit_palette"),
+            (Fragment, "fs_graded_sprite"),
+            (Fragment, "fs_graded_palette"),
+        ],
+    );
+}

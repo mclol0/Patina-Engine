@@ -8,13 +8,14 @@ struct GradeUniform {
     blend: f32,
     strength: f32,
     lut_size: u32,
-    has_b: u32,
+    bypass: f32,
 };
 
 @group(0) @binding(0) var<uniform> grade: GradeUniform;
 @group(0) @binding(1) var src_scene: texture_2d<f32>;
 @group(0) @binding(2) var lut_a: texture_2d<f32>;
 @group(0) @binding(3) var lut_b: texture_2d<f32>;
+@group(0) @binding(4) var lamp_share_map: texture_2d<f32>;
 
 fn lut_node(i: i32, n: i32) -> i32 {
     return (i * 510 + (n - 1)) / (2 * (n - 1));
@@ -76,10 +77,14 @@ fn fs_grade(in: FullscreenOut) -> @location(0) vec4<f32> {
     let g = lut_axis(v.y, n);
     let b = lut_axis(v.z, n);
     var graded = sample_a(r, g, b, n);
-    if (grade.has_b != 0u) {
+    if (grade.blend > 0.0) {
         graded = lerp3(graded, sample_b(r, g, b, n), grade.blend);
     }
-    let mixed = lerp3(vec3<f32>(v) / 255.0, graded, grade.strength);
+    var strength = grade.strength;
+    if grade.bypass > 0.0 {
+        strength *= 1.0 - grade.bypass * textureLoad(lamp_share_map, texel, 0).r;
+    }
+    let mixed = lerp3(vec3<f32>(v) / 255.0, graded, strength);
     // Round to the byte here so every backend's float -> unorm8 conversion is exact.
     let bytes = floor(clamp(mixed, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5));
     return vec4<f32>(bytes / 255.0, src.a);

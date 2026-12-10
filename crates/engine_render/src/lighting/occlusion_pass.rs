@@ -2,7 +2,7 @@
 //! All allocations use WebGL2 core formats. The depth attachment is render-only.
 
 use super::cpu::{IRect, occlusion::map_rect, shapes::part_aabb};
-use super::gpu_proxy::{Instance, Projection, ProxyStream, SHADER, implicit_parts, shadow_lights};
+use super::gpu_proxy::{Instance, Projection, ProxyStream, SHADER, ShadowLights, implicit_parts};
 use super::{LightProxy, LitMode, LitSurface, ProxyPart};
 use crate::components::SpriteRect;
 use crate::extract::ExtractedSprite;
@@ -156,6 +156,7 @@ struct Map {
     plan: MapPlan,
     color: Attachment,
     camera: Uniform,
+    mesh_camera: Option<Uniform>,
     grid: Uniform,
     stream: ProxyStream,
 }
@@ -173,6 +174,7 @@ impl Map {
                 false,
             ),
             plan,
+            mesh_camera: None,
             camera: Uniform::new(&gpu.device, batcher.camera_layout(), 64),
             grid: Uniform::new(&gpu.device, grid, 16),
             stream: ProxyStream::new(gpu),
@@ -318,13 +320,18 @@ impl OcclusionPass {
             &map.color.texture,
         ))
     }
-    pub fn prepare(&mut self, gpu: &GpuContext, f: &LookFrame<'_>, batcher: &SpriteBatcher) {
+    pub fn prepare(
+        &mut self,
+        gpu: &GpuContext,
+        f: &LookFrame<'_>,
+        batcher: &SpriteBatcher,
+        lights: ShadowLights,
+    ) {
         self.clear();
-        let (Some(rig), Some(look)) = (f.rig, f.look) else {
+        let Some(look) = f.look else {
             return;
         };
         let settings = &look.settings.lighting;
-        let lights = shadow_lights(rig, settings);
         if lights[0].is_none() {
             return;
         }
@@ -415,7 +422,17 @@ impl OcclusionPass {
                 },
             ));
         }
-        if casters.is_empty() {
+        if let Some(meshes) = f.oblique {
+            for (lo, hi) in meshes.bounds() {
+                let min = Vec2::new(lo.x, lo.y - hi.z);
+                let max = Vec2::new(hi.x, hi.y - lo.z);
+                if overlaps(min, max, vmin, vmax) {
+                    receiver_height = receiver_height.max(f64::from(hi.z));
+                }
+                depth_range = depth_range.max(hi.z);
+            }
+        }
+        if casters.is_empty() && f.oblique.is_none() {
             return;
         }
         // 0 = empty, 0xffff is reserved. Never wrap and accidentally share ids.
@@ -455,6 +472,29 @@ impl OcclusionPass {
             }
             let map = &mut self.maps[idx];
             map.update(gpu, plan);
+            if f.oblique.is_some() {
+                let camera = map
+                    .mesh_camera
+                    .get_or_insert_with(|| Uniform::new(&gpu.device, batcher.camera_layout(), 64));
+                let sx = 2.0 / rect.width() as f32;
+                let sy = -2.0 / rect.height() as f32;
+                let matrix = Mat4::from_cols(
+                    Vec4::X * sx,
+                    Vec4::Y * sy,
+                    Vec4::new(offset.x * sx, offset.y * sy, 1.0 / depth_range, 0.0),
+                    Vec4::new(
+                        -rect.x0 as f32 * sx - 1.0,
+                        -rect.y0 as f32 * sy + 1.0,
+                        0.0,
+                        1.0,
+                    ),
+                );
+                gpu.queue.write_buffer(
+                    &camera.buffer,
+                    0,
+                    bytemuck::cast_slice(&matrix.to_cols_array()),
+                );
+            }
             let min = IVec2::new(rect.x0, rect.y0).as_vec2();
             let max = IVec2::new(rect.x1, rect.y1).as_vec2();
             let zoom = (f.view.zoom / f.plan.layout.scene_density.max(1)).max(1);
@@ -491,7 +531,12 @@ impl OcclusionPass {
             }
         }
     }
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, batcher: &SpriteBatcher) -> u32 {
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        batcher: &SpriteBatcher,
+        meshes: Option<&crate::oblique::ObliquePass>,
+    ) -> u32 {
         let mut draws = 0;
         for map in &self.maps[..self.active] {
             let depth = self
@@ -522,6 +567,9 @@ impl OcclusionPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let (Some(meshes), Some(cam)) = (meshes, &map.mesh_camera) {
+                draws += meshes.draw_shadow(&mut pass, batcher, &cam.bind_group);
+            }
             draws += map.stream.draw(
                 &mut pass,
                 batcher,

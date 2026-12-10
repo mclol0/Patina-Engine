@@ -55,4 +55,4 @@ pub use proxy::{
     DEFAULT_PROXY_ALPHA_CUTOFF, ExitGroup, GableAxis, LightProxy, MAX_PROXY_PARTS, PartShape,
     ProxyError, ProxyPart, ReceiverMask,
 };
-pub use settings::{AoSettings, LightingSettings, LightingTier};
+pub use settings::{AoSettings, LightingPeriod, LightingSettings, LightingTier};

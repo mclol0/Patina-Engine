@@ -124,10 +124,10 @@ fn begin_world_2d_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     scene: &SceneTarget,
     clear: Color,
+    share: Option<&wgpu::TextureView>,
 ) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("world_2d_pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    let attachments = [
+        Some(wgpu::RenderPassColorAttachment {
             view: scene.color_view(),
             depth_slice: None,
             resolve_target: None,
@@ -141,7 +141,20 @@ fn begin_world_2d_pass<'e>(
                 }),
                 store: wgpu::StoreOp::Store,
             },
-        })],
+        }),
+        share.map(|view| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        }),
+    ];
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("world_2d_pass"),
+        color_attachments: &attachments[..if share.is_some() { 2 } else { 1 }],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: scene.depth_view(),
             depth_ops: Some(wgpu::Operations {
@@ -162,7 +175,7 @@ pub fn encode_world_2d_pass(
     sprites: &SpriteBatcher,
     clear: Color,
 ) -> u32 {
-    let mut pass = begin_world_2d_pass(encoder, scene, clear);
+    let mut pass = begin_world_2d_pass(encoder, scene, clear, None);
     sprites.draw(&mut pass)
 }
 
@@ -176,7 +189,7 @@ pub fn encode_world_2d_pass_split(
     clear: Color,
     between: impl FnOnce(&mut wgpu::RenderPass<'_>) -> u32,
 ) -> u32 {
-    let mut pass = begin_world_2d_pass(encoder, scene, clear);
+    let mut pass = begin_world_2d_pass(encoder, scene, clear, None);
     let split = sprites.split_batch();
     let mut draws = sprites.draw_batches(&mut pass, 0..split);
     draws += between(&mut pass);
@@ -191,6 +204,7 @@ pub struct Renderer {
     scene: SceneCache,
     sprites: SpriteBatcher,
     particles: Option<crate::particles::ParticlePass>,
+    oblique: Option<crate::oblique::ObliquePass>,
     look: LookPasses,
     post_registry: crate::post_registry::PostPassRegistry,
     composites: Vec<CompositePass>,
@@ -244,6 +258,7 @@ impl Renderer {
             scene,
             sprites,
             particles: None,
+            oblique: None,
             look: LookPasses::default(),
             post_registry: Default::default(),
             composites: Vec::new(),
@@ -628,12 +643,15 @@ impl Renderer {
         let sprites = render_world
             .get::<ExtractedSprites>()
             .map_or(&[][..], |s| s.sprites.as_slice());
+        let oblique_data = render_world.get::<crate::oblique::ExtractedObliqueMeshes>();
+        #[cfg(feature = "mesh3d")]
+        let oblique_data = oblique_data.filter(|_| !route_a2);
         let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
         let extras = res.get::<crate::PostEffects>().filter(|e| e.active());
         let fallback;
         let look = if let Some(look) = render_world.get::<ExtractedLook>() {
             Some(look)
-        } else if extras.is_some() {
+        } else if extras.is_some() || oblique_data.is_some() {
             fallback = ExtractedLook {
                 settings: Default::default(),
                 globals: crate::FrameGlobals::from_time(res.get()),
@@ -670,10 +688,15 @@ impl Renderer {
             sprites,
             assets,
             shadow_split,
-            active.lighting == LightingTier::Lit,
+            active.lighting == LightingTier::Lit || oblique_data.is_some(),
         );
         #[cfg(feature = "mesh3d")]
         let (active, lights) = Self::filter_look_for_route_a2(active, lights, route_a2);
+        if let Some(meshes) = oblique_data {
+            self.oblique
+                .get_or_insert_with(|| crate::oblique::ObliquePass::new(&self.gpu, &self.sprites))
+                .prepare(&self.gpu, &view, &mut self.sprites, assets, meshes);
+        }
         let particle_data = render_world
             .get::<crate::particles::ExtractedParticles>()
             .filter(|data| !data.is_empty());
@@ -702,6 +725,15 @@ impl Renderer {
                 sprites,
                 assets,
                 lighting,
+                oblique: oblique_data,
+                period: res
+                    .get::<crate::LightingPeriod>()
+                    .map(|p| p.0)
+                    .or_else(|| {
+                        res.get::<engine_core::Environment>()
+                            .map(|env| env.clock().day)
+                    })
+                    .unwrap_or_default(),
                 rig,
                 #[cfg(feature = "mesh3d")]
                 world2d: !route_a2,
@@ -712,6 +744,12 @@ impl Renderer {
             &self.sprites,
             self.scene.current(),
         );
+        if self.look.lit_ready
+            && oblique_data.is_some()
+            && let (Some(geometry), Some(lit)) = (&mut self.oblique, &self.look.lit)
+        {
+            geometry.prepare_lighting(&self.gpu, &self.sprites, lit);
+        }
         // ADR-0010 §4.1.2 & M5: Route A2 suppresses 2D `PostLights` discs & 2D `PostFog` plane
         // fog while allowing `PostBloom` on `PostTarget` for 3D HDR emissive halos. Split-field
         // `Self::prepare_route_a2_scene3d` lives in the EOF `#[cfg(feature = "mesh3d")]` block
@@ -809,8 +847,67 @@ impl Renderer {
                 }
                 RenderPhase::Opaque3d => {
                     if let Some(maps) = &self.look.occlusion {
-                        draw_calls += maps.encode(&mut encoder, &self.sprites);
+                        draw_calls += maps.encode(
+                            &mut encoder,
+                            &self.sprites,
+                            self.oblique.as_ref().filter(|_| oblique_data.is_some()),
+                        );
                     }
+                }
+                RenderPhase::World2d if oblique_data.is_some() => {
+                    let shadow = self.look.shadow.as_ref().filter(|p| p.has_work());
+                    if let Some(shadow) = shadow {
+                        let calls = shadow.encode_mask(&mut encoder, &self.sprites);
+                        self.look.stats.shadow_draws = calls + u32::from(!self.look.lit_ready);
+                        self.look.stats.extra_passes += 1;
+                        draw_calls += calls;
+                    }
+                    let mut pass = begin_world_2d_pass(
+                        &mut encoder,
+                        self.scene.current(),
+                        viewport.clear_color,
+                        self.look.grade_share(),
+                    );
+                    let receivers = self
+                        .look
+                        .lit
+                        .as_ref()
+                        .filter(|_| self.look.oblique_receivers_ready);
+                    let draw_range = |pass: &mut wgpu::RenderPass<'_>, slots| match receivers {
+                        Some(receiver) => receiver.draw_range(pass, &self.sprites, slots, true),
+                        None => self.sprites.draw_slots(pass, slots),
+                    };
+                    let boundary = |layer: i16| {
+                        self.sprites
+                            .visible_indices()
+                            .partition_point(|&i| sprites[i as usize].sort_key.layer() < layer)
+                            as u32
+                    };
+                    let ground = boundary(look.map_or(RenderLayer::ACTORS.0, |l| {
+                        l.settings.lighting.ground_layers_below.0
+                    }));
+                    let shadow_cut = shadow_split.map_or(ground, boundary);
+                    let resolve = |pass: &mut wgpu::RenderPass<'_>| {
+                        shadow
+                            .filter(|_| !self.look.lit_ready)
+                            .map_or(0, |s| s.encode_resolve(pass))
+                    };
+                    draw_calls += draw_range(&mut pass, 0..ground.min(shadow_cut));
+                    if shadow_cut <= ground {
+                        draw_calls += resolve(&mut pass);
+                        draw_calls += draw_range(&mut pass, shadow_cut..ground);
+                    }
+                    draw_calls += self.oblique.as_ref().expect("prepared oblique mesh").draw(
+                        &mut pass,
+                        &self.sprites,
+                        receivers.filter(|_| self.look.lit_ready),
+                        self.look.grade_share().is_some(),
+                    );
+                    if shadow_cut > ground {
+                        draw_calls += draw_range(&mut pass, ground..shadow_cut);
+                        draw_calls += resolve(&mut pass);
+                    }
+                    draw_calls += draw_range(&mut pass, ground.max(shadow_cut)..u32::MAX);
                 }
                 RenderPhase::World2d if self.look.lit_ready => {
                     if let Some(contacts) = self.look.shadow.as_ref().filter(|p| p.has_work()) {
@@ -823,6 +920,7 @@ impl Renderer {
                         &mut encoder,
                         self.scene.current(),
                         viewport.clear_color,
+                        self.look.grade_share(),
                     );
                     draw_calls += self
                         .look

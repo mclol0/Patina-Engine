@@ -668,6 +668,34 @@ fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() 
     assert_eq!(raised.0, first.0);
     assert_ne!(raised.1, first.1);
     assert!(renderer.proxy_occlusion_map(1).is_none());
+    // Freeze the projected sun when accessibility preferences change. Live
+    // intensities may still hand the map to a second sun; each keeps its own angle.
+    res.get_mut::<ViewportConfig>().unwrap().reduced_motion = true;
+    res.insert(engine_render::LightingPeriod(7));
+    render(&mut renderer, &world, &res, &mut rw);
+    let frozen = renderer.proxy_occlusion_map(0).unwrap().1;
+    *world.get::<&mut DirectionalLight>(strongest).unwrap() =
+        DirectionalLight::from_angles(110.0, 65.0).with_intensity(3.0);
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(renderer.proxy_occlusion_map(0).unwrap().1, frozen);
+    world.get::<&mut DirectionalLight>(next).unwrap().intensity = 4.0;
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(
+        renderer.proxy_occlusion_map(0).unwrap().2,
+        next.to_bits().get()
+    );
+    world.get::<&mut DirectionalLight>(next).unwrap().intensity = 1.5;
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(renderer.proxy_occlusion_map(0).unwrap().1, frozen);
+    res.insert(engine_render::LightingPeriod(8));
+    render(&mut renderer, &world, &res, &mut rw);
+    let second = renderer.proxy_occlusion_map(0).unwrap().1;
+    assert_ne!(second, frozen);
+    res.get_mut::<ViewportConfig>().unwrap().reduced_motion = false;
+    *world.get::<&mut DirectionalLight>(strongest).unwrap() =
+        DirectionalLight::new(Vec3::Z).with_intensity(3.0);
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(renderer.proxy_occlusion_map(0).unwrap().1, frozen);
     look.lighting.enabled = false;
     res.insert(look);
     render(&mut renderer, &world, &res, &mut rw);
@@ -741,6 +769,8 @@ fn snapped_ground_lamp_spot_cone_and_absolute_reference_match_shading() {
     };
     look.lighting.enabled = true;
     look.lights.intensity = 1.0;
+    let black = assets.insert(engine_render::grade_lut_from_fn(4, |_| [0; 3]));
+    look.grade.lut = Some(black);
     let settings = CpuShadeSettings::from_settings(&look.lighting);
     res.insert(assets);
     res.insert(look);
@@ -768,6 +798,15 @@ fn snapped_ground_lamp_spot_cone_and_absolute_reference_match_shading() {
             renderer.scene_target().color_texture(),
         )
         .unwrap();
+        res.get_mut::<LookSettings>().unwrap().grade.enabled = true;
+        extract_look(&world, &res, &mut rw);
+        renderer.render_frame(&rw, &res, &out);
+        let graded = engine_render::read_texture_rgba8(
+            renderer.gpu(),
+            renderer.scene_target().color_texture(),
+        )
+        .unwrap();
+        res.get_mut::<LookSettings>().unwrap().grade.enabled = false;
         let mut reached = 0;
         for y in 0..size.y {
             for x in 0..size.x {
@@ -819,6 +858,18 @@ fn snapped_ground_lamp_spot_cone_and_absolute_reference_match_shading() {
                     expected.out
                 };
                 assert_eq!(&data[idx..idx + 3], want, "{mode:?} at {p:?}");
+                let share = if mode == LitMode::Unlit {
+                    0
+                } else {
+                    expected.share
+                };
+                let want_graded =
+                    want.map(|c| ((u16::from(c) * u16::from(share) + 127) / 255) as u8);
+                assert_eq!(
+                    &graded[idx..idx + 3],
+                    want_graded,
+                    "{mode:?} bypass at {p:?}, lamp share {share}"
+                );
                 reached += usize::from(want != albedo);
             }
         }

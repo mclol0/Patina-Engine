@@ -197,7 +197,11 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     casters.casters.clear();
     // Lighting data only while the lighting tier is not `Off`; otherwise nothing is allocated.
     let mut lit = render_world.remove::<ExtractedLitSprites>();
-    if extract_tier(render_world) == LightingTier::Off {
+    if extract_tier(render_world) == LightingTier::Off
+        && render_world
+            .get::<crate::oblique::ExtractedObliqueMeshes>()
+            .is_none()
+    {
         lit = None;
     } else {
         let l = lit.get_or_insert_with(ExtractedLitSprites::default);

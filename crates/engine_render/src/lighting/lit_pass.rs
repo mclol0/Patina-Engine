@@ -18,14 +18,20 @@ use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use std::ops::Range;
 
-const SHADER: &str = concat!(
+pub(crate) const SHADER: &str = concat!(
     include_str!("../shaders/sprite.wgsl"),
     "\n",
     include_str!("shape_interval.wgsl"),
     "\n",
     include_str!("world2d.wgsl"),
     "\n",
-    include_str!("irradiance.wgsl")
+    include_str!("irradiance.wgsl"),
+    "\n",
+    include_str!("../oblique/receiver.wgsl"),
+    "\n",
+    include_str!("../oblique/mesh.wgsl"),
+    "\n",
+    include_str!("../oblique/lit_mesh.wgsl")
 );
 
 #[repr(C)]
@@ -43,6 +49,7 @@ struct Rig {
     grid: [f32; 4],
     map0: [f32; 4],
     map1: [f32; 4],
+    oblique: [f32; 4],
     srgb: [[f32; 4]; 256],
 }
 #[repr(C)]
@@ -143,6 +150,11 @@ struct Lamp {
 }
 #[derive(Debug)]
 pub(crate) struct LitPass {
+    shader: wgpu::ShaderModule,
+    oblique_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    graded: bool,
+    graded_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    graded_oblique_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     rgba: wgpu::RenderPipeline,
     palette: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -192,50 +204,14 @@ impl LitPass {
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
         let pipeline = |tex, entry| {
-            let pipelines = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[
-                    Some(batcher.camera_layout()),
-                    Some(tex),
-                    Some(&layout),
-                    Some(&mask_layout),
-                ],
-                immediate_size: 0,
-            });
-            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipelines),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_lit"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(SpriteInstance::layout()), Some(Instance::layout())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: SceneTarget::DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SceneTarget::COLOR_FORMAT,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            sprite_pipeline(
+                d,
+                &shader,
+                [batcher.camera_layout(), tex, &layout, &mask_layout],
+                entry,
+                wgpu::CompareFunction::Always,
+                false,
+            )
         };
         let zero = Texture::new(gpu, 1, 1, wgpu::TextureFormat::R8Unorm);
         zero.upload(gpu, &[0], 1, 1);
@@ -257,6 +233,11 @@ impl LitPass {
         Self {
             rgba: pipeline(batcher.texture_layout(), "fs_lit"),
             palette: pipeline(batcher.palette_layout(), "fs_lit_palette"),
+            shader,
+            oblique_pipelines: None,
+            graded_pipelines: None,
+            graded_oblique_pipelines: None,
+            graded: false,
             layout,
             mask_layout,
             zero,
@@ -326,9 +307,48 @@ impl LitPass {
         maps: Option<&OcclusionPass>,
         contact: Option<&wgpu::TextureView>,
     ) -> bool {
-        let (Some(lighting), Some(look)) = (f.rig, f.look) else {
+        let Some(look) = f.look else {
             return false;
         };
+        let fallback;
+        let lighting = match f.rig {
+            Some(rig) => rig,
+            None if f.oblique.is_some() => {
+                fallback = Default::default();
+                &fallback
+            }
+            None => return false,
+        };
+        if f.oblique.is_some() {
+            self.oblique_pipelines.get_or_insert_with(|| {
+                let make = |tex, entry| {
+                    sprite_pipeline(
+                        &gpu.device,
+                        &self.shader,
+                        [
+                            batcher.camera_layout(),
+                            tex,
+                            &self.layout,
+                            &self.mask_layout,
+                        ],
+                        entry,
+                        wgpu::CompareFunction::LessEqual,
+                        false,
+                    )
+                };
+                [
+                    make(batcher.texture_layout(), "fs_oblique_card"),
+                    make(batcher.palette_layout(), "fs_oblique_palette"),
+                ]
+            });
+            let matrix = f.view.view_proj_oblique();
+            self.rig.oblique = [
+                matrix.y_axis.z,
+                matrix.w_axis.z,
+                u8::from(f.active.lighting == super::LightingTier::Lit) as f32,
+                0.0,
+            ];
+        }
         let settings = &look.settings.lighting;
         self.instances.clear();
         self.words.clear();
@@ -540,27 +560,8 @@ impl LitPass {
                 let (min, max) = packed.world_aabb();
                 let min = min.extend(0.0);
                 let max = Vec3::new(max.x, max.y + hmax, hmax);
-                self.candidates.clear();
-                for lamp in &self.lamps {
-                    let distance = lamp.center.distance_squared(lamp.center.clamp(min, max));
-                    if distance < lamp.radius * lamp.radius {
-                        self.candidates.push((distance, lamp.id, lamp.index));
-                    }
-                }
-                self.candidates
-                    .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                self.candidates
-                    .truncate(settings.max_lights_clamped() as usize);
-                self.candidates.sort_unstable_by_key(|c| c.1);
-                for &(_, _, i) in &self.candidates {
-                    self.words.push([i as f32, 0.0, 0.0, 0.0]);
-                }
-                self.words[mat + 3] = [
-                    rect_start as f32,
-                    list as f32,
-                    self.candidates.len() as f32,
-                    0.0,
-                ];
+                let count = self.append_lamps(min, max, settings.max_lights_clamped());
+                self.words[mat + 3] = [rect_start as f32, list as f32, count as f32, 0.0];
                 if common {
                     ordinary_ground = Some(mat);
                 }
@@ -583,7 +584,16 @@ impl LitPass {
                 }),
             }
         }
-        if self.instances.is_empty() {
+        if let Some(meshes) = f.oblique {
+            let base = self.words.len();
+            self.rig.oblique[3] = base as f32;
+            self.words.resize(base + meshes.len(), [0.0; 4]);
+            for (i, (min, max)) in meshes.bounds().enumerate() {
+                let list = self.words.len();
+                let count = self.append_lamps(min, max, settings.max_lights_clamped());
+                self.words[base + i] = [list as f32, count as f32, settings.wrap, 0.0];
+            }
+        } else if self.instances.is_empty() {
             return false;
         }
         let limit = gpu.device.limits().max_texture_dimension_2d;
@@ -637,8 +647,37 @@ impl LitPass {
         if stream.len() as u64 > self.buffer.size() {
             self.buffer = Self::buffer(gpu, self.instances.len().next_power_of_two());
         }
-        gpu.queue.write_buffer(&self.buffer, 0, stream);
+        if !stream.is_empty() {
+            gpu.queue.write_buffer(&self.buffer, 0, stream);
+        }
         true
+    }
+    fn append_lamps(&mut self, min: Vec3, max: Vec3, limit: u32) -> usize {
+        self.candidates.clear();
+        for lamp in &self.lamps {
+            let distance = lamp.center.distance_squared(lamp.center.clamp(min, max));
+            if distance < lamp.radius * lamp.radius {
+                self.candidates.push((distance, lamp.id, lamp.index));
+            }
+        }
+        self.candidates
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.candidates.truncate(limit as usize);
+        self.candidates.sort_unstable_by_key(|c| c.1);
+        for &(_, _, i) in &self.candidates {
+            self.words.push([i as f32, 0.0, 0.0, 0.0]);
+        }
+        self.candidates.len()
+    }
+    pub(crate) fn mesh_pipeline_inputs(&self) -> (&wgpu::ShaderModule, &wgpu::BindGroupLayout) {
+        (&self.shader, &self.layout)
+    }
+    pub(crate) fn mesh_bindings(&self) -> &wgpu::BindGroup {
+        &self
+            .bindings
+            .as_ref()
+            .expect("prepared World2d lighting")
+            .bind_group
     }
     #[allow(clippy::too_many_arguments)]
     fn add_lamp(
@@ -674,16 +713,90 @@ impl LitPass {
             id,
         });
     }
+    pub fn prepare_grade(
+        &mut self,
+        gpu: &GpuContext,
+        batcher: &SpriteBatcher,
+        graded: bool,
+        oblique: bool,
+    ) {
+        self.graded = graded;
+        if graded {
+            let (slot, compare, entries) = if oblique {
+                (
+                    &mut self.graded_oblique_pipelines,
+                    wgpu::CompareFunction::LessEqual,
+                    ["fs_graded_oblique_card", "fs_graded_oblique_palette"],
+                )
+            } else {
+                (
+                    &mut self.graded_pipelines,
+                    wgpu::CompareFunction::Always,
+                    ["fs_graded_sprite", "fs_graded_palette"],
+                )
+            };
+            slot.get_or_insert_with(|| {
+                let pipeline = |tex, entry| {
+                    sprite_pipeline(
+                        &gpu.device,
+                        &self.shader,
+                        [
+                            batcher.camera_layout(),
+                            tex,
+                            &self.layout,
+                            &self.mask_layout,
+                        ],
+                        entry,
+                        compare,
+                        true,
+                    )
+                };
+                [
+                    pipeline(batcher.texture_layout(), entries[0]),
+                    pipeline(batcher.palette_layout(), entries[1]),
+                ]
+            });
+        }
+    }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batcher: &SpriteBatcher) -> u32 {
+        self.draw_range(pass, batcher, 0..u32::MAX, false)
+    }
+    pub(crate) fn draw_range(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batcher: &SpriteBatcher,
+        slots: Range<u32>,
+        oblique: bool,
+    ) -> u32 {
         let Some(bindings) = &self.bindings else {
             return 0;
         };
         let mut draws = 0;
         for b in &self.batches {
+            let start = slots.start.max(b.range.start);
+            let end = slots.end.min(b.range.end);
+            if start >= end {
+                continue;
+            }
             let Some(image) = batcher.bind_group(b.image, b.palette) else {
                 continue;
             };
-            pass.set_pipeline(if b.palette.is_some() {
+            pass.set_pipeline(if oblique && self.graded {
+                &self
+                    .graded_oblique_pipelines
+                    .as_ref()
+                    .expect("prepared graded oblique pipelines")[usize::from(b.palette.is_some())]
+            } else if oblique {
+                &self
+                    .oblique_pipelines
+                    .as_ref()
+                    .expect("prepared oblique receivers")[usize::from(b.palette.is_some())]
+            } else if self.graded {
+                &self
+                    .graded_pipelines
+                    .as_ref()
+                    .expect("prepared graded sprite pipelines")[usize::from(b.palette.is_some())]
+            } else if b.palette.is_some() {
                 &self.palette
             } else {
                 &self.rgba
@@ -698,9 +811,8 @@ impl LitPass {
                     .unwrap_or(&self.default_mask),
                 &[],
             );
-            let range = |stride: usize| {
-                u64::from(b.range.start) * stride as u64..u64::from(b.range.end) * stride as u64
-            };
+            let range =
+                |stride: usize| u64::from(start) * stride as u64..u64::from(end) * stride as u64;
             pass.set_vertex_buffer(
                 0,
                 batcher
@@ -708,9 +820,70 @@ impl LitPass {
                     .slice(range(size_of::<SpriteInstance>())),
             );
             pass.set_vertex_buffer(1, self.buffer.slice(range(size_of::<Instance>())));
-            pass.draw(0..4, 0..b.range.len() as u32);
+            pass.draw(0..4, 0..end - start);
             draws += 1;
         }
         draws
     }
+}
+
+fn sprite_pipeline(
+    d: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layouts: [&wgpu::BindGroupLayout; 4],
+    entry: &str,
+    compare: wgpu::CompareFunction,
+    graded: bool,
+) -> wgpu::RenderPipeline {
+    let pipelines = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[
+            Some(layouts[0]),
+            Some(layouts[1]),
+            Some(layouts[2]),
+            Some(layouts[3]),
+        ],
+        immediate_size: 0,
+    });
+    let target = |format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    };
+    let targets = [
+        target(SceneTarget::COLOR_FORMAT),
+        target(wgpu::TextureFormat::R8Unorm),
+    ];
+    d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&pipelines),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_lit"),
+            compilation_options: Default::default(),
+            buffers: &[Some(SpriteInstance::layout()), Some(Instance::layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: SceneTarget::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &targets[..if graded { 2 } else { 1 }],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }

@@ -45,6 +45,12 @@ impl Default for AoSettings {
     }
 }
 
+/// Game-authored period key for reduced-motion shadows. Change it at the
+/// transition between two authored lighting periods (for example dawn and day).
+/// Without this resource, the renderer uses the current environment day.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct LightingPeriod(pub i64);
+
 /// Lighting v1 settings: the `lighting` field of [`LookSettings`](crate::LookSettings).
 ///
 /// `Default` is **disabled**, so a game that never touches this field renders exactly today's
@@ -92,7 +98,7 @@ pub struct LightingSettings {
     pub unlit_from: RenderLayer,
     /// Point and spot lights per lit instance (`32`, one 32-bit mask; larger values clamp to 32).
     pub max_lights: u32,
-    /// How far lamp-dominated texels skip the grade LUT (`1.0`; inert until ADR-0007 L7a).
+    /// How far lamp-dominated texels skip the grade LUT (`1.0`).
     pub light_grade_bypass: f32,
 }
 

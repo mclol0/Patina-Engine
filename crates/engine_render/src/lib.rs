@@ -105,6 +105,7 @@ mod look_passes;
 mod math;
 #[cfg(feature = "mesh3d")]
 pub mod mesh3d;
+pub mod oblique;
 mod overlay;
 pub mod palette;
 pub mod particles;
@@ -155,10 +156,10 @@ pub use lighting::{
     AoSettings, DEFAULT_PROXY_ALPHA_CUTOFF, DirectionalLight, EmissiveRect, ExitGroup,
     ExtractedDirectionalLight, ExtractedLighting, ExtractedLitPointLight, ExtractedLitSprite,
     ExtractedLitSprites, ExtractedSpotLight, GableAxis, LightAnchor, LightGlow, LightGroup,
-    LightHeight, LightProxy, LightReference, LightingFrameStats, LightingSettings, LightingTier,
-    LitMode, LitSurface, MAX_PROXY_PARTS, PartShape, ProxyError, ProxyPart, ReceiverMask, SkyLight,
-    SpotLight, SpriteEmissive, extract_lighting, from_shadow_screen_angle, light_direction,
-    shadow_ground_point, shadow_offset_per_height,
+    LightHeight, LightProxy, LightReference, LightingFrameStats, LightingPeriod, LightingSettings,
+    LightingTier, LitMode, LitSurface, MAX_PROXY_PARTS, PartShape, ProxyError, ProxyPart,
+    ReceiverMask, SkyLight, SpotLight, SpriteEmissive, extract_lighting, from_shadow_screen_angle,
+    light_direction, shadow_ground_point, shadow_offset_per_height,
 };
 pub use lights::{LightInstance, light_band};
 pub use look::{
@@ -242,6 +243,7 @@ impl Plugin for RenderPlugin {
         app.insert_render_resource(RenderFrameStats::default());
         app.add_extract_system(extract_look);
         app.add_extract_system(extract_lighting);
+        app.add_extract_system(oblique::extract_oblique_meshes);
         app.add_extract_system(extract_sprites);
         app.add_extract_system(extract_view_zoom);
         #[cfg(feature = "mesh3d")]

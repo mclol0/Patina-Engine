@@ -11,9 +11,7 @@ use crate::components::{ShadowCaster, SpriteRect};
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom, resolve_source_rect};
-use crate::lighting::gpu_proxy::{
-    Projection, ProxyFrame, ProxyMaskPass, implicit_parts, shadow_lights,
-};
+use crate::lighting::gpu_proxy::{Projection, ProxyFrame, ProxyMaskPass, implicit_parts};
 use crate::look::{ExtractedShadowCaster, ShadowSettings};
 use crate::math::SceneView;
 use crate::palette::palette_lookup;
@@ -680,10 +678,7 @@ impl ShadowPass {
         let mut stats = ShadowStats::default();
         let (view_min, view_max) = f.view.world_bounds();
 
-        let offset = f.proxy.as_ref().and_then(|p| {
-            p.rig
-                .and_then(|r| shadow_lights(r, p.settings)[0].map(|(_, d)| d))
-        });
+        let offset = f.proxy.as_ref().and_then(|p| p.direction);
         if let Some(frame) = &f.proxy {
             let pass = self
                 .proxy

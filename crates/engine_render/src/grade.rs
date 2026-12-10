@@ -160,7 +160,7 @@ pub(crate) struct GradeUniform {
     pub blend: f32,
     pub strength: f32,
     pub lut_size: u32,
-    pub has_b: u32,
+    pub bypass: f32,
 }
 
 #[derive(Debug)]
@@ -178,6 +178,7 @@ struct GradeSlot {
     size: UVec2,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    share: Option<wgpu::TextureView>,
     bind_group: Option<((u64, u64), wgpu::BindGroup)>,
 }
 
@@ -192,6 +193,7 @@ pub(crate) struct GradePass {
     luts: HashMap<u64, LutTexture>,
     rejected: HashSet<u64>,
     ready: bool,
+    bypass: f32,
     allocations: u64,
 }
 
@@ -228,6 +230,7 @@ impl GradePass {
                 texture(1), // scratch copy of the scene
                 texture(2), // lut_a
                 texture(3), // lut_b (lut_a again when unused)
+                texture(4), // lamp share in Lit; unused at bypass zero
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -275,6 +278,7 @@ impl GradePass {
             luts: HashMap::new(),
             rejected: HashSet::new(),
             ready: false,
+            bypass: 0.0,
             allocations: 0,
         }
     }
@@ -348,8 +352,10 @@ impl GradePass {
         slot: SlotRef,
         s: &GradeSettings,
         assets: &AssetServer,
+        bypass: f32,
     ) -> bool {
         self.ready = false;
+        self.bypass = bypass.clamp(0.0, 1.0);
         self.current = slot.index;
         let Some(lut_a) = s.lut.as_ref() else {
             return false;
@@ -398,6 +404,7 @@ impl GradePass {
                     size,
                     texture,
                     view,
+                    share: None,
                     bind_group: None,
                 },
             );
@@ -408,6 +415,26 @@ impl GradePass {
         let Some(entry) = self.slots.get_mut(slot.index) else {
             return false;
         };
+        if self.bypass > 0.0 && entry.share.is_none() {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lit_grade_share"),
+                size: wgpu::Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            entry.share = Some(texture.create_view(&Default::default()));
+            entry.bind_group = None;
+            self.allocations += 1;
+        }
         if entry.bind_group.as_ref().is_none_or(|(k, _)| *k != key) {
             let scratch_view = &entry.view;
             let view = |id: u64| &luts[&id].texture.view;
@@ -431,16 +458,22 @@ impl GradePass {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(view(key.1)),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            entry.share.as_ref().unwrap_or_else(|| view(key.0)),
+                        ),
+                    },
                 ],
             });
             entry.bind_group = Some((key, bind_group));
             self.allocations += 1;
         }
         let uniform = GradeUniform {
-            blend,
+            blend: if b_id.is_some() { blend } else { 0.0 },
             strength: s.strength.clamp(0.0, 1.0),
             lut_size: n,
-            has_b: u32::from(b_id.is_some()),
+            bypass: self.bypass,
         };
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -451,6 +484,14 @@ impl GradePass {
         self.luts.retain(|id, _| *id == a_id || Some(*id) == keep_b);
         self.ready = true;
         true
+    }
+
+    pub fn share_view(&self) -> Option<&wgpu::TextureView> {
+        if self.ready && self.bypass > 0.0 {
+            self.slots.get(self.current)?.share.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Records copy(scene -> scratch) + `grade_pass` (scratch -> scene). Returns draw calls.
@@ -507,7 +548,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GradeUniform, blend), 0);
         assert_eq!(std::mem::offset_of!(GradeUniform, strength), 4);
         assert_eq!(std::mem::offset_of!(GradeUniform, lut_size), 8);
-        assert_eq!(std::mem::offset_of!(GradeUniform, has_b), 12);
+        assert_eq!(std::mem::offset_of!(GradeUniform, bypass), 12);
     }
 
     #[test]

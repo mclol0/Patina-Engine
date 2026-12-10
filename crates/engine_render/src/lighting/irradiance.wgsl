@@ -27,6 +27,13 @@ fn encode_byte(value: f32) -> f32 {
     return f32(result) / 255.0;
 }
 
+// A graded pipeline consumes this value through a second, alpha-blended R8 target.
+var<private> lamp_share: f32;
+
+fn luma709(value: vec3<f32>) -> f32 {
+    return (value.r * 0.2126 + value.g * 0.7152) + value.b * 0.0722;
+}
+
 fn shade_surface(albedo: vec3<f32>, normal: vec3<f32>, p: vec3<f32>,
                  wrap_w: f32, readability: f32, visibility: vec2<f32>,
                  contact: bool, emissive: f32, tint: vec3<f32>,
@@ -96,5 +103,15 @@ fn shade_surface(albedo: vec3<f32>, normal: vec3<f32>, p: vec3<f32>,
         let luma = (art.r * 0.2126 + art.g * 0.7152) + art.b * 0.0722;
         linear = (art * ratio) * (1.0 - amount) + ((rig.ao.w * luma) * tint) * amount;
     }
+    let env_ratio = min(env / (reference * rig.params.x), vec3(rig.params.y));
+    var share = 1.0 - luma709(env_ratio) / max(luma709(max(ratio, vec3(emissive))), 1e-6);
+    if tinted {
+        let mix_amount = clamp(emissive, 0.0, 1.0);
+        share = 1.0 - luma709(env_ratio) / max(luma709(ratio), 1e-6);
+        if mix_amount > 0.0 {
+            share = 1.0 - luma709(art * env_ratio) * (1.0 - mix_amount) / max(luma709(linear), 1e-6);
+        }
+    }
+    lamp_share = floor(clamp(share, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
     return vec3(encode_byte(linear.r), encode_byte(linear.g), encode_byte(linear.b));
 }

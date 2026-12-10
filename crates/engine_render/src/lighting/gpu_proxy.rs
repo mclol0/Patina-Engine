@@ -20,7 +20,7 @@ use crate::sprite_batch::{SpriteBatch, SpriteBatcher, overlaps};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 
-pub(super) const SHADER: &str = concat!(
+pub(crate) const SHADER: &str = concat!(
     include_str!("../shaders/sprite.wgsl"),
     "\n",
     include_str!("../shaders/shadow.wgsl"),
@@ -31,10 +31,9 @@ pub(super) const SHADER: &str = concat!(
 );
 
 /// Up to two eligible lights in descending luminance, breaking ties by entity id.
-pub(crate) fn shadow_lights(
-    rig: &ExtractedLighting,
-    settings: &LightingSettings,
-) -> [Option<(u64, Vec2)>; 2] {
+pub(crate) type ShadowLights = [Option<(u64, Vec2)>; 2];
+
+fn shadow_lights(rig: &ExtractedLighting, settings: &LightingSettings) -> ShadowLights {
     let mut ranked = [None, None];
     let mut scores = [f32::NEG_INFINITY; 2];
     for light in &rig.directionals {
@@ -71,6 +70,41 @@ pub(crate) fn shadow_lights(
         ranked[index] = Some((light.stable_id, d));
     }
     ranked
+}
+
+/// During reduced motion retain the projected direction of each selected sun for
+/// this period. The live intensities still determine which sun or moon wins and
+/// per-pixel irradiance still follows the live rig.
+#[derive(Debug, Default)]
+pub(crate) struct ShadowDirections {
+    period: Option<i64>,
+    frozen: std::collections::HashMap<u64, Vec2>,
+}
+impl ShadowDirections {
+    pub fn select(
+        &mut self,
+        rig: Option<&ExtractedLighting>,
+        settings: &LightingSettings,
+        period: Option<i64>,
+    ) -> ShadowLights {
+        if self.period != period || rig.is_none() {
+            self.frozen.clear();
+            self.period = period;
+        }
+        let Some(rig) = rig else { return [None; 2] };
+        let mut lights = shadow_lights(rig, settings);
+        if period.is_some() {
+            self.frozen.retain(|id, _| {
+                rig.directionals
+                    .binary_search_by_key(id, |l| l.stable_id)
+                    .is_ok()
+            });
+            for (id, direction) in lights.iter_mut().flatten() {
+                *direction = *self.frozen.entry(*id).or_insert(*direction);
+            }
+        }
+        lights
+    }
 }
 
 #[repr(C)]
@@ -181,7 +215,7 @@ pub(crate) fn implicit_parts(
 }
 
 pub(crate) struct ProxyFrame<'a> {
-    pub rig: Option<&'a ExtractedLighting>,
+    pub direction: Option<Vec2>,
     pub lit: &'a [super::ExtractedLitSprite],
     pub settings: &'a LightingSettings,
 }

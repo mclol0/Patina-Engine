@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Textured oblique meshes draw within World2d and intersect actors at their reconstructed depths. Meshes receive lighting and cast cutout shadows. Grading preserves the lamp contribution, and reduced-motion lighting holds sun direction through each lighting period.
+
 - Studio previews the six sidecar proxy shapes and light cones in the 2D viewport, with point and spot light descriptors shared by the scene loader and renderer.
 
 - Web builds emit an install manifest and home screen icons. The canvas follows its own CSS box through the native device-pixel observer or DPR fallback. Controller prompts follow remapped actions with an optional handheld lock. Diagnostics expose peak Wasm pages, and size-report prints the entire budget table before returning its exit status.

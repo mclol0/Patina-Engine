@@ -8,7 +8,7 @@ use crate::composite::OutputPlan;
 use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::grade::GradePass;
-use crate::lighting::gpu_proxy::ProxyFrame;
+use crate::lighting::gpu_proxy::{ProxyFrame, ShadowDirections};
 use crate::lighting::lit_pass::LitPass;
 use crate::lighting::occlusion_pass::OcclusionPass;
 use crate::lighting::{ExtractedLighting, ExtractedLitSprite, LightingFrameStats, LightingTier};
@@ -41,6 +41,8 @@ pub(crate) struct LookFrame<'a> {
     pub sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
     pub world2d: bool,
+    pub period: i64,
+    pub oblique: Option<&'a crate::oblique::ExtractedObliqueMeshes>,
     pub rig: Option<&'a ExtractedLighting>,
     pub lit: &'a [ExtractedLitSprite],
     /// Lighting counters of the extracted data.
@@ -56,7 +58,9 @@ pub(crate) struct LookPasses {
     pub(crate) occlusion: Option<OcclusionPass>,
     pub(crate) lit: Option<LitPass>,
     pub(crate) lit_ready: bool,
+    pub(crate) oblique_receivers_ready: bool,
     glows: Vec<ExtractedLight>,
+    directions: ShadowDirections,
     pub(crate) post: PostStack,
 }
 
@@ -77,6 +81,16 @@ impl LookPasses {
         if f.active.lighting != LightingTier::Off {
             self.stats.lighting = f.lighting;
         }
+        let shadows = if let Some(look) = f.look {
+            self.directions.select(
+                f.rig,
+                &look.settings.lighting,
+                look.reduced_motion.then_some(f.period),
+            )
+        } else {
+            self.directions = Default::default();
+            [None; 2]
+        };
         match f.look {
             Some(look)
                 if f.active.shadows
@@ -95,9 +109,9 @@ impl LookPasses {
                         scene_density: f.plan.layout.scene_density.max(1),
                         settings: &look.settings.shadows,
                         proxy: (f.active.lighting != LightingTier::Off).then_some(ProxyFrame {
-                            rig: f
-                                .rig
-                                .filter(|_| f.active.lighting == LightingTier::ProxyMask),
+                            direction: shadows[0]
+                                .filter(|_| f.active.lighting == LightingTier::ProxyMask)
+                                .map(|(_, d)| d),
                             lit: f.lit,
                             settings: &look.settings.lighting,
                         }),
@@ -121,12 +135,12 @@ impl LookPasses {
             && f.active.lighting == LightingTier::Lit
             && f.rig
                 .is_some_and(|r| r.directionals.iter().any(|d| d.shadows))
-            && (f.lighting.proxies > 0 || !f.casters.is_empty())
+            && (f.lighting.proxies > 0 || !f.casters.is_empty() || f.oblique.is_some())
         {
             let pass = self
                 .occlusion
                 .get_or_insert_with(|| OcclusionPass::new(gpu, batcher));
-            pass.prepare(gpu, f, batcher);
+            pass.prepare(gpu, f, batcher, shadows);
             self.stats.lighting.occlusion_maps = pass.len() as u32;
             self.stats.lighting.elevation_adjustments = pass.elevation_adjustments;
             self.stats.lighting.oversized_maps = pass.oversized_maps;
@@ -134,9 +148,9 @@ impl LookPasses {
         } else if let Some(pass) = &mut self.occlusion {
             pass.clear();
         }
-        self.lit_ready = f.world2d
-            && f.active.lighting == LightingTier::Lit
-            && !batcher.instances().is_empty()
+        let receivers_prepared = f.world2d
+            && (f.active.lighting == LightingTier::Lit || f.oblique.is_some())
+            && (!batcher.instances().is_empty() || f.oblique.is_some())
             && {
                 let pass = self.lit.get_or_insert_with(|| LitPass::new(gpu, batcher));
                 pass.prepare(
@@ -150,14 +164,29 @@ impl LookPasses {
                         .and_then(ShadowPass::mask_view),
                 )
             };
+        self.lit_ready = receivers_prepared && f.active.lighting == LightingTier::Lit;
+        self.oblique_receivers_ready = receivers_prepared && f.oblique.is_some();
         self.grade_ready = false;
         if f.active.grade
             && let Some(look) = f.look
         {
             let pass = self.grade.get_or_insert_with(|| GradePass::new(gpu));
-            self.grade_ready = pass.prepare(gpu, scene, f.slot, &look.settings.grade, f.assets);
+            let has_emission = f.lighting.point_lights > 0
+                || f.lighting.spot_lights > 0
+                || f.lighting.emissive_sprites > 0;
+            let bypass = if self.lit_ready && has_emission && look.settings.lights.intensity > 0.0 {
+                look.settings.lighting.light_grade_bypass
+            } else {
+                0.0
+            };
+            self.grade_ready =
+                pass.prepare(gpu, scene, f.slot, &look.settings.grade, f.assets, bypass);
             self.stats.graded = self.grade_ready;
             self.stats.extra_passes += u32::from(self.grade_ready);
+        }
+        let graded = self.grade_share().is_some();
+        if let Some(lit) = &mut self.lit {
+            lit.prepare_grade(gpu, batcher, graded, f.oblique.is_some());
         }
         self.glows.clear();
         let mut post_active = f.active;
@@ -211,6 +240,12 @@ impl LookPasses {
         use_post
     }
 
+    pub fn grade_share(&self) -> Option<&wgpu::TextureView> {
+        self.grade
+            .as_ref()
+            .filter(|_| self.grade_ready)
+            .and_then(GradePass::share_view)
+    }
     /// Records copy(scene -> scratch) + `grade_pass`. Returns draw calls.
     pub(crate) fn encode_grade(
         &self,

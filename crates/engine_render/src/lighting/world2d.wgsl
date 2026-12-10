@@ -2,7 +2,7 @@
 struct Rig {
     sky:vec4<f32>, bounce:vec4<f32>, ref_sky:vec4<f32>, ref_bounce:vec4<f32>,
     ref_sun:vec4<f32>, ref_ci:vec4<f32>, params:vec4<f32>, ao:vec4<f32>, lights:vec4<f32>,
-    grid:vec4<f32>, map0:vec4<f32>, map1:vec4<f32>, srgb:array<vec4<f32>,256>,
+    grid:vec4<f32>, map0:vec4<f32>, map1:vec4<f32>, oblique:vec4<f32>, srgb:array<vec4<f32>,256>,
 }
 @group(2) @binding(0) var<uniform> rig:Rig;
 @group(2) @binding(1) var material_table:texture_2d<f32>;
@@ -155,11 +155,28 @@ fn shade_world(p:LitVertex,raw:vec4<f32>)->vec4<f32> {
 fn fs_lit(p:LitVertex)->@location(0) vec4<f32> {
     return shade_world(p,textureSample(sprite_texture,sprite_sampler,p.uv));
 }
-@fragment
-fn fs_lit_palette(p:LitVertex)->@location(0) vec4<f32> {
+fn lit_palette(p:LitVertex)->vec4<f32> {
     let index=textureSample(sprite_texture,sprite_sampler,p.uv).r;
     let size=vec2<i32>(textureDimensions(palette_texture));
     let slot=clamp(i32(round(index*255.0)),0,size.x-1);
     let row=clamp(i32(p.row),0,size.y-1);
     return shade_world(p,textureLoad(palette_texture,vec2<i32>(slot,row),0));
+}
+
+@fragment fn fs_lit_palette(p:LitVertex) -> @location(0) vec4<f32> {
+    return lit_palette(p);
+}
+
+struct GradedSprite {
+    @location(0) color: vec4<f32>,
+    @location(1) share: vec4<f32>,
+}
+fn graded_sprite(color: vec4<f32>) -> GradedSprite {
+    return GradedSprite(color, vec4<f32>(lamp_share, 0.0, 0.0, color.a));
+}
+@fragment fn fs_graded_sprite(p: LitVertex) -> GradedSprite {
+    return graded_sprite(shade_world(p, textureSample(sprite_texture, sprite_sampler, p.uv)));
+}
+@fragment fn fs_graded_palette(p: LitVertex) -> GradedSprite {
+    return graded_sprite(lit_palette(p));
 }
