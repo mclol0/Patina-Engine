@@ -395,6 +395,18 @@ fn convert_level_to_scene(
         );
     }
 
+    // Preserve explicitly authored metadata when the LDtk source does not supply that
+    // field. Source-owned LDtk level fields continue to update on each reimport.
+    if let Some(previous) = existing {
+        for name in ["scene_id", "navigation"] {
+            if let Some(value) = previous.properties.get(name) {
+                properties
+                    .entry(name.into())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+
     // Build lookup of existing `iid -> (SceneEntityId, EntityRecord)` when re-importing!
     let mut existing_by_iid: HashMap<String, (SceneEntityId, &EntityRecord)> = HashMap::new();
     let mut next_entity_id: u64 = existing.map_or(1, |doc| doc.next_entity_id.max(1));
@@ -436,6 +448,8 @@ fn convert_level_to_scene(
                 } else {
                     SceneLayerKind::Tiles
                 };
+                tdoc.int_grid_size =
+                    (raw_layer.grid_size != tile_size).then_some(raw_layer.grid_size);
                 tdoc.origin_tile = Some([origin_tile.x, origin_tile.y]);
                 tdoc.size_cells = Some([raw_layer.c_wid, raw_layer.c_hei]);
                 tdoc.px_offset = px_rem;
@@ -465,6 +479,8 @@ fn convert_level_to_scene(
                     let mut auto_doc =
                         TileLayerDoc::new(format!("{}_AutoTiles", raw_layer.identifier), 0.0);
                     auto_doc.kind = SceneLayerKind::AutoLayer;
+                    auto_doc.int_grid_size =
+                        (raw_layer.grid_size != tile_size).then_some(raw_layer.grid_size);
                     auto_doc.origin_tile = Some([origin_tile.x, origin_tile.y]);
                     auto_doc.size_cells = Some([raw_layer.c_wid, raw_layer.c_hei]);
                     auto_doc.px_offset = px_rem;

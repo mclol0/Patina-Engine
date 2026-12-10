@@ -133,6 +133,12 @@ impl CollisionTiles {
         true
     }
 
+    /// Occupied cells on the source lattice in stable row/column order.
+    pub fn occupied_cells(&self) -> impl Iterator<Item = (IVec2, CollisionKind)> + '_ {
+        self.rows
+            .iter()
+            .flat_map(|(&y, row)| row.iter().map(move |(&x, &kind)| (IVec2::new(x, y), kind)))
+    }
     fn visit(
         &self,
         area: Aabb2d,

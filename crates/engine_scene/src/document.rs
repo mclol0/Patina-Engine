@@ -162,7 +162,7 @@ pub struct TileLayerDoc {
     /// Semantic layer kind (`Tiles` default, `IntGrid`, or `AutoLayer`).
     #[serde(default, skip_serializing_if = "SceneLayerKind::is_tiles")]
     pub kind: SceneLayerKind,
-    /// Imported IntGrid cell size when it differs from the scene-wide grid.
+    /// Imported layer cell size when it differs from the scene-wide grid (legacy JSON name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub int_grid_size: Option<u32>,
     /// Optional signed world-tile origin `[ox, oy]` when authored/imported from a bounded level.

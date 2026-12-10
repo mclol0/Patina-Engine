@@ -12,11 +12,18 @@ pub mod document;
 pub mod ldtk;
 pub mod lights2d;
 mod localized_text;
+pub mod metadata;
+#[cfg(feature = "nav")]
+pub mod navigation;
+#[cfg(feature = "save")]
+pub mod persistence;
 pub mod preview;
 mod proxy;
 pub mod registry;
-pub use proxy::SceneProxySource;
+#[cfg(feature = "save")]
+pub mod save_edit;
 pub mod tween;
+pub use proxy::SceneProxySource;
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,

@@ -9,7 +9,13 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 [lints]
 workspace = true
 
+[features]
+nav = ["dep:engine_nav"]
+save = ["dep:engine_save"]
+
 [dependencies]
+engine_nav = { workspace = true, optional = true }
+engine_save = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
 glam.workspace = true

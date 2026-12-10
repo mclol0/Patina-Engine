@@ -18,6 +18,10 @@ pub const MAX_BATCH_EDITS: u16 = 256;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum SceneEdit {
+    #[serde(rename = "scene.property.set")]
+    SetSceneProperty { field: String, value: Value },
+    #[serde(rename = "scene.property.remove")]
+    RemoveSceneProperty { field: String },
     #[serde(rename = "tile.paint")]
     Paint {
         layer: String,
@@ -50,9 +54,57 @@ pub(crate) mod entity_string {
     }
 }
 
+struct ScenePropertyEdit {
+    field: String,
+    pending: Option<Value>,
+}
+impl ScenePropertyEdit {
+    fn swap(&mut self, doc: &mut SceneDocument) {
+        self.pending = match self.pending.take() {
+            Some(value) => doc.properties.insert(self.field.clone(), value),
+            None => doc.properties.remove(&self.field),
+        };
+    }
+}
+impl EditorCommand for ScenePropertyEdit {
+    fn label(&self) -> &str {
+        "Edit scene property"
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        doc.validate_property_edit(&self.field, self.pending.as_ref())?;
+        self.swap(doc);
+        Ok(())
+    }
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        self.swap(doc);
+        Ok(())
+    }
+}
+
 impl SceneEdit {
     fn command(&self, gesture: Option<u64>) -> Box<dyn EditorCommand> {
         match self {
+            Self::SetSceneProperty { field, value } => Box::new(ScenePropertyEdit {
+                field: field.clone(),
+                pending: Some(value.clone()),
+            }),
+            Self::RemoveSceneProperty { field } => Box::new(ScenePropertyEdit {
+                field: field.clone(),
+                pending: None,
+            }),
             Self::Paint { layer, cell, tile } => Box::new(PaintTileCommand::single(
                 layer.clone(),
                 (*cell).into(),
@@ -75,6 +127,9 @@ impl SceneEdit {
     }
     fn before(&self, doc: &SceneDocument) -> Option<Value> {
         match self {
+            Self::SetSceneProperty { field, .. } | Self::RemoveSceneProperty { field } => {
+                doc.properties.get(field).cloned()
+            }
             Self::Paint { layer, cell, .. } => {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }

@@ -1,0 +1,24 @@
+{
+  "$id":"urn:patina:scene.navigation","type":"object","additionalProperties":false,"required":["min","max"],
+  "properties":{
+    "min":{"$ref":"#/$defs/cell"},"max":{"$ref":"#/$defs/cell"},
+    "layers":{"type":"array","items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
+      "name":{"type":"string","pattern":"\\S"},"solid":{"type":"array","items":{"$ref":"#/$defs/code"}},
+      "terrain":{"type":"object","propertyNames":{"pattern":"^-?[1-9][0-9]*$"},"additionalProperties":{"$ref":"#/$defs/u16"}}
+    }}},
+    "links":{"type":"array","items":{"type":"object","required":["id","from","to","cost"],"additionalProperties":false,"properties":{
+      "id":{"type":"string","pattern":"\\S"},"from":{"$ref":"#/$defs/cell"},"to":{"$ref":"#/$defs/cell"},"cost":{"type":"integer","minimum":1,"maximum":4294967295}
+    }}},
+    "blockers":{"type":"array","items":{"$ref":"#/$defs/cell"}},
+    "traversal":{"type":"object","additionalProperties":false,"properties":{
+      "radius":{"type":"integer","minimum":0,"maximum":255},"diagonal":{"type":"boolean"},
+      "costs":{"type":"object","propertyNames":{"pattern":"^(0|[1-9][0-9]*)$"},"additionalProperties":{"$ref":"#/$defs/u16"}}
+    }}
+  },
+  "$defs":{
+    "i32":{"type":"integer","minimum":-2147483648,"maximum":2147483647},
+    "code":{"allOf":[{"$ref":"#/$defs/i32"},{"not":{"const":0}}]},
+    "u16":{"type":"integer","minimum":0,"maximum":65535},
+    "cell":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/i32"}}
+  }
+}

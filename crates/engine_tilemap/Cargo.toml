@@ -9,7 +9,11 @@ description = "LDtk tilemap loader, multi-layer chunked rendering, animated tile
 [lints]
 workspace = true
 
+[features]
+nav = ["dep:engine_scene", "engine_scene/nav"]
+
 [dependencies]
+engine_scene = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_assets.workspace = true

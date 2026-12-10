@@ -1379,6 +1379,8 @@ version = "0.1.0"
 dependencies = [
  "engine_core",
  "engine_ecs",
+ "engine_nav",
+ "engine_save",
  "glam",
  "serde",
  "serde_json",

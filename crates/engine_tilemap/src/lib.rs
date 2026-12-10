@@ -19,6 +19,8 @@
 //! clears `ExtractedSprites` every frame.
 
 pub mod anim;
+#[cfg(feature = "nav")]
+mod navigation;
 mod project;
 mod render;
 

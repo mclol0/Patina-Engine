@@ -12,14 +12,14 @@ use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId
 use crate::registry::{ComponentRegistry, SceneSdkError};
 
 /// Reversible scene authoring command managed by `UndoStack`.
-pub trait EditorCommand: Send + Sync {
+pub trait EditorCommand<D = SceneDocument>: Send + Sync {
     /// Short human-readable label displayed in the Undo History panel.
     fn label(&self) -> &str;
 
     /// Validates and applies this command to `doc`. Must NOT partially mutate `doc` if returning `Err`.
     fn apply(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError>;
@@ -27,7 +27,7 @@ pub trait EditorCommand: Send + Sync {
     /// Reverts the exact changes made by `apply`.
     fn undo(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError>;
@@ -506,15 +506,24 @@ impl EditorCommand for DeleteEntityCommand {
 // ---------------- UndoStack ----------------
 
 /// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).
-#[derive(Default)]
-pub struct UndoStack {
-    done: Vec<Box<dyn EditorCommand>>,
-    redone: Vec<Box<dyn EditorCommand>>,
+pub struct UndoStack<D = SceneDocument> {
+    done: Vec<Box<dyn EditorCommand<D>>>,
+    redone: Vec<Box<dyn EditorCommand<D>>>,
     saved_depth: Option<usize>,
     revision: u64,
 }
 
-impl UndoStack {
+// Studio uses Default for a new unsaved document and new() for an already-saved baseline.
+impl<D> Default for UndoStack<D> {
+    fn default() -> Self {
+        Self {
+            saved_depth: None,
+            ..Self::new()
+        }
+    }
+}
+
+impl<D> UndoStack<D> {
     /// Creates a clean `UndoStack` marked as saved at depth `0`.
     pub fn new() -> Self {
         Self {
@@ -527,9 +536,9 @@ impl UndoStack {
 
     /// Validates and executes `command`. If `apply` returns `Err`, neither `doc` nor `UndoStack`
     /// (nor the redo branch!) is modified.
-    pub fn execute<C: EditorCommand + 'static>(
+    pub fn execute<C: EditorCommand<D> + 'static>(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
         command: C,
@@ -539,10 +548,10 @@ impl UndoStack {
 
     pub(crate) fn execute_boxed(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
-        mut command: Box<dyn EditorCommand>,
+        mut command: Box<dyn EditorCommand<D>>,
     ) -> Result<(), SceneSdkError> {
         let revision = self.next_revision()?;
         command.apply(doc, registry, prefabs)?;
@@ -561,7 +570,7 @@ impl UndoStack {
         self.revision
     }
 
-    pub(crate) fn record_applied(&mut self, mut command: Box<dyn EditorCommand>, revision: u64) {
+    pub(crate) fn record_applied(&mut self, mut command: Box<dyn EditorCommand<D>>, revision: u64) {
         self.revision = revision;
         // A savepoint on the discarded redo branch cannot be reached from this new history.
         if self
@@ -589,7 +598,7 @@ impl UndoStack {
     /// Undoes the most recent command (`Ctrl+Z`), returning its label if one existed.
     pub fn undo(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
@@ -610,7 +619,7 @@ impl UndoStack {
     /// Redoes the most recently undone command (`Ctrl+Y`), returning its label if one existed.
     pub fn redo(
         &mut self,
-        doc: &mut SceneDocument,
+        doc: &mut D,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
