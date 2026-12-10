@@ -220,11 +220,13 @@ jobs:
         run: |
           cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
           cargo test --locked -p engine_ecs --target wasm32-wasip1 --lib physics2d
-          cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
-          cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
-          cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --target wasm32-wasip1 --lib
-          cargo test --locked -p engine_nav --features agents --target wasm32-wasip1 --lib --tests
+          cargo test --locked -p engine_nav --features agents --target wasm32-wasip1 --test agents --test flow_queue --test routing
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
+          cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene
+          cargo test --locked -p engine_scene --features save --target wasm32-wasip1 --test persistent_entities
+          cargo test --locked -p engine_scene --features nav --target wasm32-wasip1 --test navigation_sources

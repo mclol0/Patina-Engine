@@ -12,6 +12,12 @@ use engine_scene::{ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocum
 use engine_tilemap::{LdtkProject, Tilemap, TilemapConfig};
 
 struct SceneFile(Arc<SceneDocument>, String);
+#[derive(Default)]
+pub(super) struct ActiveBundle {
+    pub(super) entities: Vec<Entity>,
+    #[cfg(feature = "save")]
+    pub(super) scenes: BTreeMap<String, engine_scene::persistence::PersistentScene>,
+}
 impl Asset for SceneFile {}
 struct PrefabFile(PrefabDocument);
 impl Asset for PrefabFile {}
@@ -216,15 +222,7 @@ impl Bundle {
                 let h = server.load_with_decoder(&path, None, |bytes, _, logical| {
                     let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
                     SceneDocument::from_json(text)
-                        .map(|scene| {
-                            SceneFile(
-                                Arc::new(scene),
-                                logical
-                                    .rsplit_once('/')
-                                    .map_or("", |(dir, _)| dir)
-                                    .to_owned(),
-                            )
-                        })
+                        .map(|scene| SceneFile(Arc::new(scene), logical.to_owned()))
                         .map_err(|err| err.to_string())
                 });
                 bundle.scenes.push((h.clone(), PaintedTiles::default()));
@@ -273,8 +271,14 @@ impl Bundle {
             return Ok(false);
         }
         for (scene, painted) in &mut self.scenes {
-            let SceneFile(doc, dir) = server.get(scene).expect("ready scene");
-            let (doc, dir) = (Arc::clone(doc), dir.clone());
+            let SceneFile(doc, logical) = server.get(scene).expect("ready scene");
+            let (doc, dir) = (
+                Arc::clone(doc),
+                logical
+                    .rsplit_once('/')
+                    .map_or("", |(dir, _)| dir)
+                    .to_owned(),
+            );
             ready &= painted.prepare(server, &doc, &dir, atlases, config)?;
         }
         for map in &mut self.maps {
@@ -299,38 +303,63 @@ impl Bundle {
         terrain: &AreaCollisionRules,
         registry: &ComponentRegistry,
         defaults: &PrefabRegistry,
-    ) -> Result<Vec<Entity>, String> {
+        #[cfg(feature = "save")] saved: Option<&BTreeMap<String, engine_save::AreaDelta>>,
+    ) -> Result<ActiveBundle, String> {
         // Validate all terrain before publishing any scene entities, visual chunks or colliders.
         let fields = self.terrain(server, terrain)?;
         let mut prefabs = defaults.clone();
         for handle in &self.prefabs {
             prefabs.register(server.get(handle).expect("ready prefab").0.clone());
         }
-        let mut entities = Vec::new();
+        let mut active = ActiveBundle::default();
         for (handle, _) in &self.scenes {
-            let scene = &server.get(handle).expect("ready scene").0;
-            match scene.instantiate(world, registry, &prefabs) {
-                Ok(instance) => entities.extend(instance.scene_to_ecs.into_values()),
-                Err(error) => {
-                    for entity in entities {
-                        let _ = world.despawn(entity);
-                    }
-                    return Err(error.to_string());
+            let file = server.get(handle).expect("ready scene");
+            #[cfg(not(feature = "save"))]
+            let result = file
+                .0
+                .instantiate(world, registry, &prefabs)
+                .map(|instance| active.entities.extend(instance.scene_to_ecs.into_values()))
+                .map_err(|err| err.to_string());
+            #[cfg(feature = "save")]
+            let result = (|| {
+                let key = file.0.persistent_key(&file.1).map_err(|e| e.to_string())?;
+                if active.scenes.contains_key(key) {
+                    return Err(format!("duplicate scene ID {key} in bundle"));
                 }
+                let scene = engine_scene::persistence::PersistentScene::instantiate(
+                    &file.0,
+                    saved.and_then(|areas| areas.get(key)),
+                    world,
+                    registry,
+                    &prefabs,
+                )?;
+                active.entities.extend(scene.bindings().values().copied());
+                active.scenes.insert(key.to_owned(), scene);
+                Ok(())
+            })();
+            if let Err(err) = result {
+                for entity in active.entities {
+                    let _ = world.despawn(entity);
+                }
+                return Err(err);
             }
         }
         for (_, painted) in &mut self.scenes {
             if let Some(map) = painted.take() {
-                entities.push(world.spawn((map,)));
+                active.entities.push(world.spawn((map,)));
             }
         }
         for map in &mut self.maps {
-            entities.push(world.spawn((map.built.take().expect("ready tilemap"),)));
+            active
+                .entities
+                .push(world.spawn((map.built.take().expect("ready tilemap"),)));
         }
         for field in fields {
-            entities.push(world.spawn((TileCollider2d(Arc::new(field)),)));
+            active
+                .entities
+                .push(world.spawn((TileCollider2d(Arc::new(field)),)));
         }
-        Ok(entities)
+        Ok(active)
     }
 
     fn terrain(

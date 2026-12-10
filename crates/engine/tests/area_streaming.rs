@@ -532,3 +532,177 @@ fn saved_paint_layers_resolve_scene_relative_atlases_extract_in_order_and_render
         }
     }
 }
+
+#[cfg(feature = "save")]
+#[test]
+fn unload_reload_and_cold_import_keep_stable_entities_across_scene_file_renames() {
+    use engine::save::EntityChange;
+    use engine::scene_sdk::{ComponentRegistry, SceneEntityId};
+    let dir = Fixture::new("save-delta");
+    let mut doc = scene(None, "Hook");
+    doc.properties.insert("scene_id".into(), json!("gatehouse"));
+    dir.write("west.scene.json", doc.to_json_pretty().unwrap());
+    dir.write(
+        "annex.scene.json",
+        scene(None, "Annex").to_json_pretty().unwrap(),
+    );
+    let manifest = |path: &str| {
+        let mut m = AssetManifest::default();
+        m.bundles
+            .insert("west".into(), bundle(&[path, "annex.scene.json"]));
+        m.bundles.insert("east".into(), vec![]);
+        m
+    };
+    let mut app = dir.setup(manifest("west.scene.json"));
+    app.insert_resource(Camera2d::default());
+    let capture = |app: &App| {
+        app.resources
+            .get::<AreaStreamer>()
+            .unwrap()
+            .capture_areas(
+                &app.world,
+                app.resources.get::<ComponentRegistry>().unwrap(),
+            )
+            .unwrap()
+    };
+    let lookup = |app: &App, scene: &str, id| {
+        app.resources
+            .get::<AreaStreamer>()
+            .unwrap()
+            .persistent_entity("west", scene, SceneEntityId(id))
+    };
+    frame(&mut app);
+    frame(&mut app);
+    let original = lookup(&app, "gatehouse", 1).unwrap();
+    app.world.get::<&mut Name>(original).unwrap().0 = "Empty hook".into();
+    app.world
+        .despawn(lookup(&app, "annex.scene.json", 1).unwrap())
+        .unwrap();
+    let key = app.world.spawn((Name("Key".into()),));
+    app.resources
+        .get_mut::<AreaStreamer>()
+        .unwrap()
+        .adopt_entity(
+            "west",
+            "gatehouse",
+            SceneEntityId(u64::MAX),
+            key,
+            &app.world,
+        )
+        .unwrap();
+    let before = capture(&app);
+    assert_eq!(
+        before["west"]["annex.scene.json"].entities[&1],
+        EntityChange::Removed
+    );
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 58.;
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Dormant);
+    assert!(!app.world.contains(key));
+    assert_eq!(capture(&app), before);
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 0.;
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(capture(&app), before);
+    assert!(!app.world.contains(original));
+    assert_eq!(
+        app.world
+            .get::<&Name>(lookup(&app, "gatehouse", 1).unwrap())
+            .unwrap()
+            .0,
+        "Empty hook"
+    );
+    assert!(lookup(&app, "annex.scene.json", 1).is_none());
+
+    dir.write(
+        "gatehouse.renamed.scene.json",
+        doc.to_json_pretty().unwrap(),
+    );
+    let mut fresh = dir.setup(manifest("gatehouse.renamed.scene.json"));
+    fresh
+        .resources
+        .get_mut::<AreaStreamer>()
+        .unwrap()
+        .restore_areas(before.clone())
+        .unwrap();
+    frame(&mut fresh);
+    frame(&mut fresh);
+    assert_eq!(capture(&fresh), before);
+    assert_eq!(
+        fresh
+            .world
+            .get::<&Name>(lookup(&fresh, "gatehouse", u64::MAX).unwrap())
+            .unwrap()
+            .0,
+        "Key"
+    );
+    assert!(
+        fresh
+            .resources
+            .get_mut::<AreaStreamer>()
+            .unwrap()
+            .restore_areas(Default::default())
+            .is_err()
+    );
+    assert_eq!(capture(&fresh), before);
+}
+
+#[cfg(feature = "save")]
+#[test]
+fn failed_capture_preserves_modified_world_until_repaired() {
+    use engine::{core::Transform, scene_sdk::SceneEntityId};
+    let dir = Fixture::new("save-repair");
+    let mut west = scene(None, "Chest");
+    west.entities
+        .get_mut(&SceneEntityId(1))
+        .unwrap()
+        .components
+        .insert("engine.transform".into(), json!({"xy":[3,4]}));
+    dir.write("west.scene.json", west.to_json_pretty().unwrap());
+    let mut m = AssetManifest::default();
+    m.bundles
+        .insert("west".into(), bundle(&["west.scene.json"]));
+    m.bundles.insert("east".into(), vec![]);
+    let mut app = dir.setup(m);
+    app.insert_resource(Camera2d::default());
+    frame(&mut app);
+    frame(&mut app);
+    let id = app
+        .resources
+        .get::<AreaStreamer>()
+        .unwrap()
+        .persistent_entity("west", "west.scene.json", SceneEntityId(1))
+        .unwrap();
+    app.world.get::<&mut Transform>(id).unwrap().position.z = 10001.;
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 58.;
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    assert!(app.world.contains(id));
+    assert!(
+        app.resources
+            .get::<AreaStreamer>()
+            .unwrap()
+            .persistence_error("west")
+            .unwrap()
+            .contains("engine.transform.z")
+    );
+    app.world.get::<&mut Transform>(id).unwrap().position.z = 9.;
+    frame(&mut app);
+    assert_eq!(status(&app, "west"), &AreaState::Dormant);
+    assert!(!app.world.contains(id));
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 0.;
+    frame(&mut app);
+    frame(&mut app);
+    let restored = app
+        .resources
+        .get::<AreaStreamer>()
+        .unwrap()
+        .persistent_entity("west", "west.scene.json", SceneEntityId(1))
+        .unwrap();
+    assert_eq!(
+        app.world.get::<&Transform>(restored).unwrap().position.z,
+        9.
+    );
+}

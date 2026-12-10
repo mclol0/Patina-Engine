@@ -2948,6 +2948,33 @@ impl StudioState {
         }
     }
 
+    /// Edits optional document metadata through the same command bus as MCP.
+    pub fn set_scene_property(
+        &mut self,
+        field: &str,
+        value: Option<Value>,
+    ) -> Result<(), SceneSdkError> {
+        self.guard_not_playing("Edit scene property")?;
+        let edit = match value {
+            Some(value) => SceneEdit::SetSceneProperty {
+                field: field.to_owned(),
+                value,
+            },
+            None => SceneEdit::RemoveSceneProperty {
+                field: field.to_owned(),
+            },
+        };
+        edit.execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )?;
+        self.refresh_validation();
+        Ok(())
+    }
+
     /// Resets `(component_id, field_name)` on `entity_id` to its prefab default (or `FieldSpec::default_value`).
     pub fn reset_property_to_default(
         &mut self,

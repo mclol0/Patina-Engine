@@ -5,6 +5,8 @@
 //! Filenames are logical asset paths before cache-busting. LDtk level positions and scene entity positions are absolute.
 mod assets;
 mod painted;
+#[cfg(feature = "save")]
+mod persistence;
 pub use painted::SceneTileAtlases;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,6 +105,10 @@ impl Plugin for AreaStreamingPlugin {
                         bundle: None,
                         entities: Vec::new(),
                         retry: false,
+                        #[cfg(feature = "save")]
+                        scenes: BTreeMap::new(),
+                        #[cfg(feature = "save")]
+                        save_error: None,
                     },
                 )
             })
@@ -113,6 +119,8 @@ impl Plugin for AreaStreamingPlugin {
             retain: self.retain,
             tilemap_config: self.tilemap_config.clone(),
             last_complete_view: BTreeSet::new(),
+            #[cfg(feature = "save")]
+            saved: Default::default(),
         });
         app.resources.get_or_insert_default::<BundleLoaders>();
         app.resources.get_or_insert_default::<AreaCollisionRules>();
@@ -141,6 +149,10 @@ struct Region {
     bundle: Option<Bundle>,
     entities: Vec<Entity>,
     retry: bool,
+    #[cfg(feature = "save")]
+    scenes: BTreeMap<String, engine_scene::persistence::PersistentScene>,
+    #[cfg(feature = "save")]
+    save_error: Option<String>,
 }
 impl Region {
     fn unload(&mut self, world: &mut World, server: &mut AssetServer) {
@@ -149,6 +161,11 @@ impl Region {
         }
         if let Some(bundle) = self.bundle.take() {
             bundle.release(server);
+        }
+        #[cfg(feature = "save")]
+        {
+            self.scenes.clear();
+            self.save_error = None;
         }
         self.state = AreaState::Dormant;
         self.retry = false;
@@ -163,6 +180,8 @@ pub struct AreaStreamer {
     retain: f32,
     tilemap_config: TilemapConfig,
     last_complete_view: BTreeSet<String>,
+    #[cfg(feature = "save")]
+    saved: engine_save::AreaDeltas,
 }
 impl AreaStreamer {
     pub fn state(&self, name: &str) -> Option<&AreaState> {
@@ -245,9 +264,15 @@ impl AreaStreamer {
                             resources
                                 .get::<PrefabRegistry>()
                                 .expect("installed prefabs"),
+                            #[cfg(feature = "save")]
+                            self.saved.get(name),
                         ) {
-                            Ok(entities) => {
-                                region.entities = entities;
+                            Ok(active) => {
+                                region.entities = active.entities;
+                                #[cfg(feature = "save")]
+                                {
+                                    region.scenes = active.scenes;
+                                }
                                 region.state = AreaState::Active;
                             }
                             Err(err) => region.state = AreaState::Failed(err),
@@ -274,6 +299,25 @@ impl AreaStreamer {
                 && !region.bounds.overlaps(ahead, keep)
                 && !self.last_complete_view.contains(name)
             {
+                #[cfg(feature = "save")]
+                if region.state == AreaState::Active {
+                    let registry = resources
+                        .get::<ComponentRegistry>()
+                        .expect("installed registry");
+                    match region.capture(world, registry, self.saved.get(name)) {
+                        Ok(captured) => {
+                            if captured.is_empty() {
+                                self.saved.remove(name);
+                            } else {
+                                self.saved.insert(name.clone(), captured);
+                            }
+                        }
+                        Err(error) => {
+                            region.save_error = Some(error);
+                            continue;
+                        }
+                    }
+                }
                 region.unload(world, server);
             }
         }

@@ -14,7 +14,10 @@ name = "patina-mcp"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-engine_scene.workspace = true
+engine_playtest = { path = "../engine_playtest" }
+engine_nav.workspace = true
+engine_scene = { workspace = true, features = ["save", "nav"] }
+engine_save.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

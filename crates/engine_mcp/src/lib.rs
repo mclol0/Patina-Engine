@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_family = "wasm"))]
 
+mod navigation;
+mod playtest;
+mod progress;
 mod protocol;
 mod schema;
 mod session;
@@ -24,7 +27,52 @@ pub fn serve_scene(
     input: impl BufRead,
     output: impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let session = session::Session::open(project, scene, writable, registry)?;
+    serve_with_permissions(
+        project,
+        scene,
+        Permissions {
+            write: writable,
+            execute: false,
+        },
+        registry,
+        input,
+        output,
+    )
+}
+
+/// Separate owner grants for persistent document edits and isolated registered test runs.
+#[derive(Default, Clone, Copy)]
+pub struct Permissions {
+    pub write: bool,
+    pub execute: bool,
+}
+
+pub fn serve_with_permissions(
+    project: &Path,
+    scene: &Path,
+    permissions: Permissions,
+    registry: ComponentRegistry,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    serve_documents(project, scene, None, permissions, registry, input, output)
+}
+
+/// Optionally open an exported progress archive beside the scene. Each document has its own
+/// revision and uses the same UndoStack implementation as the Studio brush and Inspector.
+pub fn serve_documents(
+    project: &Path,
+    scene: &Path,
+    archive: Option<&Path>,
+    permissions: Permissions,
+    registry: ComponentRegistry,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let mut session = session::Session::open(project, scene, permissions, registry)?;
+    session.archive = archive
+        .map(|relative| progress::ArchiveSession::open(project, relative))
+        .transpose()?;
     protocol::serve(session, input, output)?;
     Ok(())
 }

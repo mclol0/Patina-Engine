@@ -29,7 +29,17 @@ struct Client {
 }
 impl Client {
     fn new(project: &Path, write: bool) -> Self {
-        let mut child = command(project, "map.scene.json", write)
+        Self::with_permissions(project, write, false)
+    }
+    fn with_permissions(project: &Path, write: bool, execute: bool) -> Self {
+        let mut command = command(project, "map.scene.json", write);
+        if execute {
+            command.arg("--execute");
+        }
+        Self::launch(command)
+    }
+    fn launch(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -296,3 +306,15 @@ mod tween_stdio;
 
 #[path = "cases/localized_stdio.rs"]
 mod localized_stdio;
+
+#[path = "cases/scene_identity.rs"]
+mod scene_identity;
+
+#[path = "cases/playtest_stdio.rs"]
+mod playtest_stdio;
+
+#[path = "cases/save_archive.rs"]
+mod save_archive;
+
+#[path = "cases/navigation.rs"]
+mod navigation;

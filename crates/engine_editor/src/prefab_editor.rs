@@ -219,7 +219,7 @@ pub(crate) fn draw_tab(
             });
             let mut remove = None;
             for (id, obj) in &mut value.components {
-                ui.push_id(id, |ui| {
+                ui.push_id((path, id), |ui| {
                     let Some(desc) = studio.registry.get(id).cloned() else {
                         ui.label(format!("{id} (plugin unavailable)"));
                         return;

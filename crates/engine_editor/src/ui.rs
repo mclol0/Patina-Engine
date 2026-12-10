@@ -2521,6 +2521,92 @@ fn draw_inspector_panel(
             .size(13.0)
             .color(p.text_secondary),
         );
+        if studio.pie.is_none() {
+            let spec = &engine_scene::metadata::SCENE_ID;
+            let current = studio
+                .doc
+                .properties
+                .get(spec.name)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let id = ui.make_persistent_id(("scene_property", &studio.scene_path, spec.name));
+            let mut draft = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| current.to_owned());
+            let label = ui.label(spec.label).on_hover_text(spec.tooltip);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .id(id)
+                    .hint_text("Use the logical scene path"),
+            );
+            let edit = edit.labelled_by(label.id);
+            if edit.has_focus() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+            } else if edit.lost_focus() {
+                ui.ctx().data_mut(|d| d.remove::<String>(id));
+                if draft != current {
+                    let value = (!draft.is_empty()).then_some(Value::String(draft));
+                    if let Err(error) = studio.set_scene_property(spec.name, value) {
+                        studio.last_error_banner = Some(error.to_string());
+                    }
+                }
+            }
+        }
+        if studio.pie.is_none() {
+            for field in engine_scene::metadata::FIELDS
+                .iter()
+                .filter(|f| f.name != engine_scene::metadata::SCENE_ID.name)
+            {
+                ui.separator();
+                let Some(current) = studio.doc.properties.get(field.name).cloned() else {
+                    if ui
+                        .button(format!("Add {}", field.label))
+                        .on_hover_text(field.tooltip)
+                        .clicked()
+                    {
+                        studio.last_error_banner = studio
+                            .set_scene_property(field.name, Some((field.default_value)()))
+                            .err()
+                            .map(|e| e.to_string());
+                    }
+                    continue;
+                };
+                let remove = ui
+                    .horizontal(|ui| {
+                        ui.label(field.label).on_hover_text(field.tooltip);
+                        ui.small_button("Remove").clicked()
+                    })
+                    .inner;
+                let scope = ui.make_persistent_id((
+                    &studio.files.project_root,
+                    &studio.scene_path,
+                    field.name,
+                ));
+                let edited = ui
+                    .push_id(scope, |ui| {
+                        render_field_widget(
+                            ui,
+                            SceneEntityId(0),
+                            "scene.properties",
+                            field,
+                            &current,
+                            ui_state,
+                            &mut || studio.allocate_interaction_group(),
+                        )
+                    })
+                    .inner;
+                if remove || edited.is_some() {
+                    studio.last_error_banner = studio
+                        .set_scene_property(
+                            field.name,
+                            if remove { None } else { edited.map(|(v, _)| v) },
+                        )
+                        .err()
+                        .map(|e| e.to_string());
+                }
+            }
+        }
         return;
     };
 
@@ -2730,15 +2816,22 @@ fn draw_inspector_panel(
                     }
                 });
 
-                if let Some((new_val, drag_grp)) = render_field_widget(
-                    ui,
-                    entity_id,
-                    comp_id,
-                    field,
-                    &current_val,
-                    ui_state,
-                    &mut || studio.allocate_interaction_group(),
-                ) {
+                let widget_scope = (&studio.files.project_root, &studio.scene_path);
+                let document_widget = ui.make_persistent_id(widget_scope);
+                if let Some((new_val, drag_grp)) = ui
+                    .push_id(document_widget, |ui| {
+                        render_field_widget(
+                            ui,
+                            entity_id,
+                            comp_id,
+                            field,
+                            &current_val,
+                            ui_state,
+                            &mut || studio.allocate_interaction_group(),
+                        )
+                    })
+                    .inner
+                {
                     pending_edit =
                         Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
                 }
@@ -2953,7 +3046,57 @@ pub(crate) fn render_field_widget(
                 return Some((json!(chosen), None));
             }
         }
-        FieldKind::Json | FieldKind::ValidatedJson(_) => {
+        FieldKind::ValidatedJson(_) => {
+            #[derive(Clone)]
+            struct Draft {
+                source: Value,
+                text: String,
+                error: Option<String>,
+            }
+            let id = ui.make_persistent_id(("structured_field", entity_id.0, comp_id, field.name));
+            let mut draft = ui
+                .ctx()
+                .data(|d| d.get_temp::<Draft>(id))
+                .filter(|d| d.source == *current_val)
+                .unwrap_or_else(|| Draft {
+                    source: current_val.clone(),
+                    text: serde_json::to_string_pretty(current_val).expect("JSON value"),
+                    error: None,
+                });
+            let edit = ui.add(
+                egui::TextEdit::multiline(&mut draft.text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4),
+            );
+            if edit.changed() {
+                draft.error = None;
+            }
+            if ui.button(format!("Apply {}", field.label)).clicked() {
+                match serde_json::from_str::<Value>(&draft.text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| {
+                        field
+                            .validate(comp_id, &v)
+                            .map(|()| v)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(value) => {
+                        ui.ctx().data_mut(|d| d.remove::<Draft>(id));
+                        if value != *current_val {
+                            return Some((value, None));
+                        }
+                        return None;
+                    }
+                    Err(error) => draft.error = Some(error),
+                }
+            }
+            if let Some(error) = &draft.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+        }
+        FieldKind::Json => {
             if let Some(obj) = current_val.as_object() {
                 if obj.is_empty() {
                     ui.label(RichText::new("{}").monospace().small());
@@ -5923,3 +6066,6 @@ fn draw_reconnect_digest_game_frame_preview(
             );
         });
 }
+
+#[cfg(test)]
+mod reflected_json_tests;

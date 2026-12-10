@@ -65,6 +65,7 @@ pub enum Access {
     Read,
     Write,
     PreviewOrWrite,
+    Execute,
 }
 pub struct Tool {
     pub name: &'static str,
@@ -86,11 +87,25 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"component.set"},"entity":decimal(),"component":string(),"field":string(),"value":{}}),
         &["op", "entity", "component", "field", "value"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,set]}});
+    let property = object(
+        json!({"op":{"const":"scene.property.set"},"field":string(),"value":{}}),
+        &["op", "field", "value"],
+    );
+    let remove_property = object(
+        json!({"op":{"const":"scene.property.remove"},"field":string()}),
+        &["op", "field"],
+    );
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,set,property,remove_property]}});
     vec![
         Tool {
             name: "session_info",
             description: "Inspect session scope, permission and revision.",
+            access: Access::Read,
+            input: none.clone(),
+        },
+        Tool {
+            name: "scene_properties",
+            description: "Read scene metadata and its registered property schemas, including save identity.",
             access: Access::Read,
             input: none.clone(),
         },
@@ -122,6 +137,15 @@ pub fn tools() -> Vec<Tool> {
             input: object(json!({"entity":decimal()}), &["entity"]),
         },
         Tool {
+            name: "nav_path",
+            description: "Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
+            access: Access::Read,
+            input: object(
+                json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
+                &["from", "to"],
+            ),
+        },
+        Tool {
             name: "tile_get",
             description: "Read a signed tile value at a grid cell.",
             access: Access::Read,
@@ -134,6 +158,24 @@ pub fn tools() -> Vec<Tool> {
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
                 &["expected_revision", "label", "edits", "dry_run"],
+            ),
+        },
+        Tool {
+            name: "playtest_bot_run",
+            description: "Execute the registered 22-tick 2D trigger corridor in a fresh world, with optional per-system CPU timings. The project document is never touched.",
+            access: Access::Execute,
+            input: object(
+                json!({"scenario":{"type":"string","enum":[engine_playtest::corridor::NAME]},"profile":{"type":"boolean"}}),
+                &["scenario"],
+            ),
+        },
+        Tool {
+            name: "profile_get",
+            description: "Read paginated CPU timing and invocation counts for the latest captured bot run in this session.",
+            access: Access::Read,
+            input: object(
+                json!({"run_id":decimal(),"first_frame":{"type":"integer","minimum":1,"maximum":600},"limit":{"type":"integer","minimum":1,"maximum":16}}),
+                &["run_id"],
             ),
         },
         Tool {

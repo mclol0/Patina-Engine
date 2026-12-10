@@ -72,10 +72,14 @@ impl Server {
             "tools/list" => {
                 let mut entries = Vec::new();
                 for tool in &self.tools {
-                    if !self.session.writable() && matches!(tool.access, Access::Write) {
+                    if (!self.session.writable() && matches!(tool.access, Access::Write))
+                        || (!self.session.executable() && matches!(tool.access, Access::Execute))
+                    {
                         continue;
                     }
-                    let read = matches!(tool.access, Access::Read) || !self.session.writable();
+                    let read = matches!(tool.access, Access::Read)
+                        || (matches!(tool.access, Access::PreviewOrWrite)
+                            && !self.session.writable());
                     entries.push(json!({
                         "name": tool.name, "description": tool.description, "inputSchema": tool.input,
                         "annotations": {"readOnlyHint": read, "destructiveHint": false, "openWorldHint": false}
@@ -114,10 +118,14 @@ impl Server {
 }
 
 pub fn serve(session: Session, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut tools = schema::tools();
+    if session.archive.is_some() {
+        tools.extend(crate::progress::tools());
+    }
     let mut server = Server {
         session,
         phase: Phase::New,
-        tools: schema::tools(),
+        tools,
     };
     let mut frame = Vec::new();
     loop {

@@ -19,10 +19,10 @@ const RETRY_LIMIT: usize = 16;
 
 /// Domain errors are returned in a successful MCP tool response with `isError` set.
 pub type ToolResult = Result<Value, Value>;
-fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
+pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
     json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
 }
-fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
+pub(crate) fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
     serde_json::from_value(v).map_err(|e| {
         failure(
             "invalid_arguments",
@@ -32,7 +32,7 @@ fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
         )
     })
 }
-fn decimal(value: &str, path: &str) -> Result<u64, Value> {
+pub(crate) fn decimal(value: &str, path: &str) -> Result<u64, Value> {
     value
         .parse::<u64>()
         .ok()
@@ -54,7 +54,7 @@ fn scene_error(e: SceneSdkError) -> Value {
         "Inspect the current scene and component schema.",
     )
 }
-fn conflict(expected: u64, actual: u64) -> Value {
+pub(crate) fn conflict(expected: u64, actual: u64) -> Value {
     let mut v = failure(
         "revision_conflict",
         "Document revision changed",
@@ -127,6 +127,7 @@ struct Retry {
     result: Value,
 }
 pub struct Session {
+    pub archive: Option<crate::progress::ArchiveSession>,
     doc: SceneDocument,
     history: UndoStack,
     registry: ComponentRegistry,
@@ -138,13 +139,15 @@ pub struct Session {
     baseline: String,
     writer: Option<File>,
     audit: VecDeque<Value>,
+    execute: bool,
+    playtest: crate::playtest::Captures,
     retries: VecDeque<Retry>,
 }
 impl Session {
     pub fn open(
         root: &Path,
         relative: &Path,
-        write: bool,
+        permissions: crate::Permissions,
         registry: ComponentRegistry,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if relative.to_str().is_none()
@@ -164,7 +167,7 @@ impl Session {
         if !path.starts_with(&root) {
             return Err("scene resolves outside the project".into());
         }
-        let writer = if write {
+        let writer = if permissions.write {
             let lock_path = root.join(".patina-mcp.lock");
             if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
                 return Err("project lock must be a regular file".into());
@@ -194,6 +197,7 @@ impl Session {
             }
         }
         Ok(Self {
+            archive: None,
             doc,
             history: UndoStack::new(),
             registry,
@@ -205,8 +209,13 @@ impl Session {
             baseline,
             writer,
             audit: VecDeque::new(),
+            execute: permissions.execute,
+            playtest: Default::default(),
             retries: VecDeque::new(),
         })
+    }
+    pub fn executable(&self) -> bool {
+        self.execute
     }
     pub fn writable(&self) -> bool {
         self.writer.is_some()
@@ -242,14 +251,48 @@ impl Session {
         self.audit.push_back(json!({"actor":self.actor,"tool":tool,"label":label,"revision":self.history.revision().to_string()}));
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+        if matches!(access, Access::Execute) && !self.execute {
+            return Err(failure(
+                "permission_denied",
+                "Test execution is disabled",
+                "session",
+                "Launch with --execute to grant isolated registered playtests.",
+            ));
+        }
         if matches!(access, Access::Write) {
             self.require_writer()?;
+        }
+        if name.starts_with("save_archive_") {
+            let writable = self.writable();
+            let archive = self.archive.as_mut().ok_or_else(|| {
+                failure(
+                    "archive_unavailable",
+                    "No save archive open",
+                    "session",
+                    "Select --save-archive when starting the host.",
+                )
+            })?;
+            return archive.call(
+                name,
+                args,
+                writable,
+                &self.actor,
+                &self.registry,
+                &self.prefabs,
+            );
         }
         match name {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"actor":self.actor}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.execute,"actor":self.actor}),
+                )
+            }
+            "scene_properties" => {
+                let _: Empty = arguments(args)?;
+                let fields:Vec<_>=engine_scene::metadata::FIELDS.iter().map(|f|json!({"key":f.name,"description":f.tooltip,"schema":schema::field(f.kind)})).collect();
+                Ok(
+                    json!({"properties":self.doc.properties,"fields":fields,"revision":self.history.revision().to_string()}),
                 )
             }
             "scene_summary" => {
@@ -302,19 +345,35 @@ impl Session {
                 let a: Search = arguments(args)?;
                 let needle = a.query.to_lowercase();
                 let mut hits = Vec::new();
-                for component in self.registry.iter() {
-                    for field in component.fields {
-                        if [
-                            component.stable_id,
-                            component.display_name,
-                            field.name,
-                            field.tooltip,
-                        ]
+                for (id, label, fields) in self
+                    .registry
+                    .iter()
+                    .map(|c| (c.stable_id, c.display_name, c.fields))
+                    .chain([(
+                        "scene.properties",
+                        "Scene properties",
+                        engine_scene::metadata::FIELDS,
+                    )])
+                {
+                    for field in fields {
+                        if [id, label, field.name, field.tooltip]
+                            .iter()
+                            .any(|v| v.to_lowercase().contains(&needle))
+                        {
+                            hits.push(json!({"component":id,"field":field.name,"description":field.tooltip}));
+                        }
+                    }
+                }
+                let mut tools = schema::tools();
+                if self.archive.is_some() {
+                    tools.extend(crate::progress::tools());
+                }
+                for tool in tools {
+                    if [tool.name, tool.description]
                         .iter()
                         .any(|v| v.to_lowercase().contains(&needle))
-                        {
-                            hits.push(json!({"component":component.stable_id,"field":field.name,"description":field.tooltip}));
-                        }
+                    {
+                        hits.push(json!({"tool":tool.name,"description":tool.description}));
                     }
                 }
                 Ok(json!({"matches":hits}))
@@ -334,6 +393,7 @@ impl Session {
                     json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()}),
                 )
             }
+            "nav_path" => crate::navigation::path(&self.doc, args),
             "tile_get" => {
                 let a: Tile = arguments(args)?;
                 let layer = self.doc.layer(&a.layer).ok_or_else(|| {
@@ -349,6 +409,23 @@ impl Session {
                 )
             }
             "transaction_apply" => self.transaction(args),
+            "playtest_bot_run" => {
+                let result = self.playtest.run(args);
+                let label = match &result {
+                    Ok(report) => format!(
+                        "{} run {}",
+                        engine_playtest::corridor::NAME,
+                        report["run_id"].as_str().unwrap_or_default()
+                    ),
+                    Err(error) => format!(
+                        "Playtest failed: {}",
+                        error["code"].as_str().unwrap_or("unknown")
+                    ),
+                };
+                self.record(name, &label);
+                result
+            }
+            "profile_get" => self.playtest.get(args),
             "history_list" => {
                 let _: Empty = arguments(args)?;
                 Ok(
@@ -428,7 +505,7 @@ impl Session {
                 error["index"] = json!(index);
                 if let SceneSdkError::ValidationFailed {component, field, ..} = source {
                     error["path"] = json!(format!("edits[{index}].{component}.{field}"));
-                    if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)) {
+                    if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)).or_else(|| (component=="scene.properties").then(||engine_scene::metadata::FIELDS.iter().find(|f|f.name==field)).flatten()) {
                         error["expected"] = schema::field(spec.kind);
                     }
                     error["got"] = args["edits"][usize::try_from(index).expect("bounded batch")]["value"].clone();

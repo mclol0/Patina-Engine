@@ -7,6 +7,8 @@
 pub use engine_core as core;
 pub use engine_ecs as ecs;
 pub use engine_ecs::physics2d;
+#[cfg(feature = "nav")]
+pub use engine_nav as nav;
 pub use glam;
 pub use log;
 
@@ -55,6 +57,9 @@ pub use engine_net as net;
 
 #[cfg(feature = "scene")]
 pub use engine_scene as scene_sdk;
+
+#[cfg(feature = "save")]
+pub use engine_save as save;
 
 #[cfg(feature = "script")]
 pub use engine_script as script;
