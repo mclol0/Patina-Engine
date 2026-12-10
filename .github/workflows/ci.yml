@@ -89,7 +89,7 @@ jobs:
           v=0.22.3
           d="$RUNNER_TOOL_CACHE/cargo-deny/$v"
           if [ ! -x "$d/bin/cargo-deny" ]; then
-            RUSTFLAGS= CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-deny-build" \
+            RUSTFLAGS='' CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-deny-build" \
               cargo install --locked --root "$d" cargo-deny --version "$v"
           fi
           "$d/bin/cargo-deny" check licenses bans sources
@@ -110,7 +110,7 @@ jobs:
       - name: Build desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug
       - name: Run unit and integration tests
-        run: cargo test --locked --workspace --exclude xtask
+        run: python .github/scripts/report-test-failure.py cargo test --locked --workspace --exclude xtask
 
   gpu-tests:
     # T-137 P1a-0: the GPU readback suites, which are `#[ignore]`d unless `ENGINE_GPU_TESTS=1`
@@ -145,8 +145,9 @@ jobs:
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 \
             pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
           # Point the Vulkan loader at lavapipe whatever the ICD file is called on this image.
-          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
-          test -n "$icd"
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          icd="${drivers[0]}"
+          test -f "$icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
 
