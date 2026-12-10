@@ -106,7 +106,17 @@ impl InputState {
             self.active_device
         };
         let family = self.prompt_lock.unwrap_or(self.controller_family);
-        map.bindings_for(action)
+        map.prompt_for(action, device, family)
+    }
+}
+impl ActionMap {
+    pub(crate) fn prompt_for(
+        &self,
+        action: &str,
+        device: ActiveInputDevice,
+        family: ControllerFamily,
+    ) -> Option<ActionPrompt<'_>> {
+        self.bindings_for(action)
             .iter()
             .find_map(|b| match (b, device) {
                 (InputBinding::Key(k), ActiveInputDevice::KeyboardMouse) => {

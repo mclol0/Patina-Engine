@@ -53,6 +53,10 @@
 //! `Events<WindowLifecycleEvent>` bus. After a loss, a later frame differs only in the `Moved`
 //! events of the contacts that loss forgot, which no longer make them active (see 3 above).
 
+#[cfg(feature = "local-players")]
+pub mod players;
+#[cfg(feature = "local-players")]
+pub use players::haptics;
 mod prompts;
 pub use prompts::{ActionPrompt, ControllerFamily};
 
@@ -459,6 +463,12 @@ impl Plugin for InputPlugin {
         // like the readers, so `InputState` is unchanged. An id whose end is never reported
         // stays until a new contact reuses it.
         let mut forgotten_touches: HashSet<u64> = HashSet::new();
+        #[cfg(feature = "local-players")]
+        app.insert_resource(players::LocalPlayers::default());
+        #[cfg(feature = "local-players")]
+        let mut output = players::Output::default();
+        #[cfg(feature = "local-players")]
+        let (mut focused, mut visible) = (true, true);
         let mut was_debug_paused = false;
         #[cfg(not(target_arch = "wasm32"))]
         let mut gilrs_opt = gilrs::Gilrs::new().ok();
@@ -482,6 +492,13 @@ impl Plugin for InputPlugin {
             if let Some(bus) = res.get::<Events<WindowLifecycleEvent>>() {
                 for ev in lifecycle_reader.read(bus) {
                     focus_lost |= loses_input_focus(ev);
+                    #[cfg(feature = "local-players")]
+                    match ev {
+                        WindowLifecycleEvent::FocusChanged(on) => focused = *on,
+                        WindowLifecycleEvent::VisibilityChanged(on) => visible = *on,
+                        WindowLifecycleEvent::CloseRequested => visible = false,
+                        _ => {}
+                    }
                 }
             }
 
@@ -588,6 +605,14 @@ impl Plugin for InputPlugin {
                     poll_web_gamepads(input);
                 }
             }
+            #[cfg(feature = "local-players")]
+            players::poll(
+                res,
+                &mut output,
+                debug_paused || !visible || !focused || focus_lost,
+                #[cfg(not(target_arch = "wasm32"))]
+                gilrs_opt.as_mut(),
+            );
             was_debug_paused = debug_paused;
 
             if let Some(tap) = world_tap
@@ -755,6 +780,22 @@ fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
 }
 
 #[cfg(target_arch = "wasm32")]
+const STANDARD_MAP: [(u32, GamepadButtonKind); 12] = [
+    (0, GamepadButtonKind::South),
+    (1, GamepadButtonKind::East),
+    (2, GamepadButtonKind::West),
+    (3, GamepadButtonKind::North),
+    (4, GamepadButtonKind::LeftShoulder),
+    (5, GamepadButtonKind::RightShoulder),
+    (8, GamepadButtonKind::Select),
+    (9, GamepadButtonKind::Start),
+    (12, GamepadButtonKind::DPadUp),
+    (13, GamepadButtonKind::DPadDown),
+    (14, GamepadButtonKind::DPadLeft),
+    (15, GamepadButtonKind::DPadRight),
+];
+
+#[cfg(target_arch = "wasm32")]
 fn poll_web_gamepads(input: &mut InputState) {
     use wasm_bindgen::JsCast;
 
@@ -764,21 +805,6 @@ fn poll_web_gamepads(input: &mut InputState) {
     let Ok(pads) = win.navigator().get_gamepads() else {
         return;
     };
-
-    const STANDARD_MAP: [(u32, GamepadButtonKind); 12] = [
-        (0, GamepadButtonKind::South),
-        (1, GamepadButtonKind::East),
-        (2, GamepadButtonKind::West),
-        (3, GamepadButtonKind::North),
-        (4, GamepadButtonKind::LeftShoulder),
-        (5, GamepadButtonKind::RightShoulder),
-        (8, GamepadButtonKind::Select),
-        (9, GamepadButtonKind::Start),
-        (12, GamepadButtonKind::DPadUp),
-        (13, GamepadButtonKind::DPadDown),
-        (14, GamepadButtonKind::DPadLeft),
-        (15, GamepadButtonKind::DPadRight),
-    ];
 
     for idx in 0..pads.length() {
         let val = pads.get(idx);

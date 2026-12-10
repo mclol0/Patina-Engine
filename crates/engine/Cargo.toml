@@ -22,6 +22,7 @@ platform = ["dep:engine_platform"]
 linux-portal = ["engine_platform?/linux-portal"]
 assets = ["dep:engine_assets"]
 input = ["dep:engine_input", "platform"]
+local-players = ["input", "engine_input/local-players"]
 ai = ["dep:engine_ai", "engine_scene?/ai"]
 town-example = ["ai", "engine_ai/town-example"]
 timeline = ["dep:engine_timeline", "engine_scene?/timeline"]
@@ -148,3 +149,7 @@ required-features = ["dynamic-physics", "scene", "render", "input"]
 [[example]]
 name = "authored_scene"
 required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap"]
+
+[[example]]
+name = "signal_ferry"
+required-features = ["local-players", "script", "render"]

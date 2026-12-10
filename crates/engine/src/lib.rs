@@ -12,6 +12,8 @@ pub use engine_timeline as timeline;
 pub mod acoustics;
 #[cfg(feature = "timeline")]
 pub mod cinematics;
+#[cfg(all(feature = "local-players", feature = "script"))]
+pub mod player_cues;
 pub use engine_core as core;
 pub use engine_ecs as ecs;
 pub use engine_ecs::physics2d;

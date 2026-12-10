@@ -296,6 +296,15 @@ impl CameraTarget {
         }
     }
 
+    /// Center the shared camera on the bounding box of connected players. The result is stable
+    /// across join order. An empty group leaves the game's previous camera target in place.
+    pub fn shared_group(positions: impl IntoIterator<Item = Vec2>) -> Option<Self> {
+        let mut valid = positions.into_iter().filter(|p| p.is_finite());
+        let first = valid.next()?;
+        let (min, max) = valid.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+        Some(Self::at_plane(min * 0.5 + max * 0.5))
+    }
+
     /// The framing point: `screen`, or `(X, Y − H)`.
     pub fn screen_point(&self) -> Vec2 {
         self.screen.unwrap_or(Vec2::new(

@@ -22,6 +22,8 @@ jobs:
         include:
           - example: dynamics_depot
             verify: tools/dynamics_verify/depot.mjs
+          - example: signal_ferry
+            verify: tools/input_verify/ferry.mjs
           - example: echo_quarry
             verify: tools/audio_verify/quarry.mjs
           - example: authored_scene

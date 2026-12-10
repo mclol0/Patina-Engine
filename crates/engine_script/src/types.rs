@@ -310,6 +310,8 @@ pub const CAMERA_SHAKE_ACTION: &str = "patina.camera_shake";
 
 /// Plays a named clip from the receiving scene entity's reflected tween library.
 pub const PLAY_TWEEN_ACTION: &str = "patina.play_tween";
+/// Requests an authored haptic pattern for a single player's local device.
+pub const HAPTIC_ACTION: &str = "patina.haptic";
 
 /// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
 #[derive(Debug, Clone, Default)]
@@ -457,6 +459,18 @@ impl BehaviorRegistry {
             provider: "patina.core 0.1".to_owned(),
             access: AccessFootprint::InstanceOnly,
             registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+        reg.register_action(ActionDescriptor {
+            id:HAPTIC_ACTION.into(),
+            params:vec![
+                ParamSpec{name:"to".into(),ty:ScriptType::Entity,default_value:None,help:"Recipient from the interaction.".into()},
+                ParamSpec{name:"pattern".into(),ty:ScriptType::Text,default_value:None,help:"Name of a pattern from the game's haptic library.".into()},
+            ],
+            label:"Play controller haptics".into(),
+            help:"Play a two-motor pattern at the recipient's preferred intensity.".into(),
+            example_pscript:"object Bell\n  on interact(player)\n    do patina.haptic(to: player, pattern: \"bell\")\n  end\nend\n".into(),
+            provider:"patina.core 0.1".into(), access:AccessFootprint::InstanceOnly,
+            registered_by:"engine_script::with_patina_defaults".into(),
         });
         reg.register_action(ActionDescriptor {
             id: PLAY_TWEEN_ACTION.to_owned(),

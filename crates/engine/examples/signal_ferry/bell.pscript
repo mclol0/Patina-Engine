@@ -1,0 +1,5 @@
+object Bell
+  on interact(player)
+    do patina.haptic(to: player, pattern: "bell")
+  end
+end

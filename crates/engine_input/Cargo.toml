@@ -9,7 +9,11 @@ description = "Action mapping, runtime rebinding, keyboard/mouse/gamepad/touch s
 [lints]
 workspace = true
 
+[features]
+local-players = ["dep:web-time", "dep:wasm-bindgen-futures"]
+
 [dependencies]
+web-time = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_platform.workspace = true
 glam.workspace = true
@@ -22,6 +26,7 @@ log.workspace = true
 gilrs.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true

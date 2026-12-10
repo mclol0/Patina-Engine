@@ -1,0 +1,5 @@
+{
+  "bell": {"duration_ticks":18,"priority":4,"keys":[{"tick":0,"strong":0.25,"weak":0.85},{"tick":7,"strong":0.15,"weak":0.55},{"tick":17,"strong":0,"weak":0}]},
+  "fender":{"duration_ticks":12,"priority":5,"keys":[{"tick":0,"strong":0.8,"weak":0.15},{"tick":11,"strong":0,"weak":0}]},
+  "thunder":{"duration_ticks":45,"priority":1,"keys":[{"tick":0,"strong":0.2,"weak":0.1},{"tick":10,"strong":0.65,"weak":0.25},{"tick":44,"strong":0,"weak":0}]}
+}
