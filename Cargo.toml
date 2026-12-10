@@ -46,6 +46,7 @@ engine_steam = { version = "0.1.0", path = "crates/engine_steam" }
 
 # Presentation, UI & audio crates (@claude)
 engine_render = { version = "0.1.0", path = "crates/engine_render" }
+engine_sprite_import = { version = "0.1.0", path = "crates/engine_sprite_import" }
 engine_sprite = { version = "0.1.0", path = "crates/engine_sprite" }
 engine_tilemap = { version = "0.1.0", path = "crates/engine_tilemap" }
 engine_text = { version = "0.1.0", path = "crates/engine_text" }

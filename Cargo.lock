@@ -1503,6 +1503,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_sprite_import"
+version = "0.1.0"
+dependencies = [
+ "engine_assets",
+ "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine_steam"
 version = "0.1.0"
 dependencies = [

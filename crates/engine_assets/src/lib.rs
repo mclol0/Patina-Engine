@@ -21,6 +21,8 @@ use engine_core::{App, Plugin, Resources, Stage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod bounded;
+
 /// Marker trait implemented by all typed engine and game assets.
 pub trait Asset: Send + Sync + 'static {}
 
@@ -887,6 +889,37 @@ impl AssetServer {
         T: Asset,
         F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
     {
+        self.load_decoder(logical_path, optional_sidecar, None, decoder)
+    }
+
+    /// Streams or reads at most the given primary/sidecar byte limits before invoking the
+    /// decoder. A missing optional sidecar selects defaults; an unreadable or oversized one
+    /// fails the reload and preserves the last good asset.
+    pub fn load_with_bounded_decoder<T, F>(
+        &mut self,
+        logical_path: &str,
+        optional_sidecar: Option<&str>,
+        limits: [usize; 2],
+        decoder: F,
+    ) -> Handle<T>
+    where
+        T: Asset,
+        F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
+    {
+        self.load_decoder(logical_path, optional_sidecar, Some(limits), decoder)
+    }
+
+    fn load_decoder<T, F>(
+        &mut self,
+        logical_path: &str,
+        optional_sidecar: Option<&str>,
+        limits: Option<[usize; 2]>,
+        decoder: F,
+    ) -> Handle<T>
+    where
+        T: Asset,
+        F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
+    {
         let (handle, full_url_or_path) = match self.reserve_path(logical_path) {
             Ok(new) => new,
             Err(existing) => return existing,
@@ -901,12 +934,7 @@ impl AssetServer {
             let disk_path = PathBuf::from(&full_url_or_path);
             let sidecar_path = sidecar_full.as_ref().map(PathBuf::from);
             let observed = file_stamps(&disk_path, sidecar_path.as_deref());
-            let initial_res = std::fs::read(&disk_path)
-                .map(|bytes| {
-                    let meta = sidecar_path.as_ref().and_then(|sp| std::fs::read(sp).ok());
-                    (bytes, meta)
-                })
-                .map_err(|e| format!("{}: {e}", disk_path.display()));
+            let initial_res = bounded::pair(&disk_path, sidecar_path.as_deref(), limits);
 
             let handle_init = handle.id();
             let decoder_init = Arc::clone(&decoder);
@@ -929,13 +957,14 @@ impl AssetServer {
                 sidecar: sidecar_path,
                 observed,
                 reload: Box::new(move |p: &Path, sidecar: Option<&Path>| {
-                    let bytes = std::fs::read(p).ok()?;
-                    let meta = sidecar.and_then(|sp| std::fs::read(sp).ok());
+                    let result = bounded::pair(p, sidecar, limits);
                     let h = handle_watch;
                     let dec = Arc::clone(&decoder_watch);
                     let pw = path_watch.clone();
                     Some(Box::new(move |server| {
-                        server.finish_decoded(h, true, || dec(bytes, meta, &pw));
+                        server.finish_decoded(h, true, || {
+                            result.and_then(|(bytes, meta)| dec(bytes, meta, &pw))
+                        });
                     }))
                 }),
             });
@@ -946,18 +975,8 @@ impl AssetServer {
             let queue = Arc::clone(&self.completed_queue);
             let handle_web = handle.id();
             wasm_bindgen_futures::spawn_local(async move {
-                let res = fetch_bytes_web(&full_url_or_path).await;
-                let full_res = match res {
-                    Ok(bytes) => {
-                        let meta = if let Some(sc) = sidecar_full {
-                            fetch_bytes_web(&sc).await.ok()
-                        } else {
-                            None
-                        };
-                        Ok((bytes, meta))
-                    }
-                    Err(e) => Err(e),
-                };
+                let full_res =
+                    bounded::pair(&full_url_or_path, sidecar_full.as_deref(), limits).await;
                 queue.lock().unwrap().push(Box::new(move |server| {
                     server.finish_decoded(handle_web, false, || {
                         full_res.and_then(|(b, m)| decoder(b, m, &logical_owned))

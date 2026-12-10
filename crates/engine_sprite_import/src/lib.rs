@@ -1,0 +1,264 @@
+//! Project-relative, editable PNG sprite recipes. Source and clip identities survive path
+//! changes and asset reordering. Sheet cells are named by column/row, independent of stride.
+#![forbid(unsafe_code)]
+mod cook;
+mod grid;
+pub use cook::{catalog, cook, cook_with_images, decode_png};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+const MAX_FRAMES: usize = 4096;
+const MAX_PICKS: usize = 16_384;
+pub const MAX_SOURCE_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_RECIPE_BYTES: usize = 1024 * 1024;
+pub const MAX_SIDE: u32 = 2048;
+
+fn duration() -> u32 {
+    100
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    pub version: u16,
+    pub id: String,
+    pub name: String,
+    pub sources: Vec<PngSource>,
+    pub layout: Layout,
+    #[serde(default)]
+    pub pivot: [i32; 2],
+    #[serde(default = "duration")]
+    pub default_duration_ms: u32,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PngSource {
+    pub id: String,
+    pub path: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Layout {
+    Images,
+    Sheet {
+        source: String,
+        grid: Grid,
+        #[serde(default)]
+        margin: [u32; 2],
+        #[serde(default)]
+        spacing: [u32; 2],
+        #[serde(default)]
+        offset: [u32; 2],
+    },
+    Rects {
+        source: String,
+        regions: Vec<Region>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Grid {
+    CellSize { size: [u32; 2] },
+    Count { columns: u32, rows: u32 },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region {
+    pub id: String,
+    pub rect: [u32; 4],
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub direction: Direction,
+    #[serde(default)]
+    pub repeat: Option<u32>,
+    pub frames: Vec<Pick>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    #[default]
+    #[serde(rename = "forward")]
+    Forward,
+    #[serde(rename = "reverse")]
+    Reverse,
+    #[serde(rename = "pingpong")]
+    PingPong,
+    #[serde(rename = "pingpong_reverse")]
+    PingPongReverse,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    pub frame: String,
+    #[serde(default)]
+    pub duration_ms: Option<u32>,
+    #[serde(default)]
+    pub pivot: Option<[i32; 2]>,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceFrame {
+    pub id: String,
+    pub source: String,
+    pub rect: [u32; 4],
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CookedFrame {
+    pub id: String,
+    pub source: String,
+    pub rect: [u32; 4],
+    pub duration_ms: u32,
+    pub pivot: [i32; 2],
+    pub events: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CookedClip {
+    pub id: String,
+    pub name: String,
+    pub from: usize,
+    pub to: usize,
+    pub direction: Direction,
+    pub repeat: Option<u32>,
+}
+#[derive(Debug)]
+pub struct CookedSprite {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub frames: Vec<CookedFrame>,
+    pub clips: Vec<CookedClip>,
+}
+
+fn id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        && !matches!(s, "." | "..")
+}
+fn label(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+}
+/// A logical path has the same meaning in the filesystem and a browser asset URL.
+pub fn project_path(path: &str, extension: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && !path.contains(['\\', ':', '%', '?', '#'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+}
+
+impl Recipe {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_RECIPE_BYTES {
+            return Err("sprite recipe exceeds 1 MiB".into());
+        }
+        let recipe: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!(
+                "unsupported sprite recipe version {}",
+                self.version
+            ));
+        }
+        if !id(&self.id) || !label(&self.name) {
+            return Err("sprite recipe needs a stable ID and name".into());
+        }
+        if self.sources.is_empty() || self.sources.len() > 256 {
+            return Err("provide 1..=256 PNG sources".into());
+        }
+        let mut source_ids = BTreeSet::new();
+        for src in &self.sources {
+            if !id(&src.id) || !source_ids.insert(&src.id) {
+                return Err(format!("invalid or duplicate PNG source ID {:?}", src.id));
+            }
+            if !project_path(&src.path, "png") {
+                return Err(format!("invalid project-relative PNG path {:?}", src.path));
+            }
+        }
+        if self.default_duration_ms == 0 {
+            return Err("default frame duration must be positive".into());
+        }
+        match &self.layout {
+            Layout::Sheet { source, grid, .. } => {
+                if !source_ids.contains(source) {
+                    return Err(format!("unknown PNG source {source}"));
+                }
+                if match grid {
+                    Grid::CellSize { size } => size.contains(&0),
+                    Grid::Count { columns, rows } => *columns == 0 || *rows == 0,
+                } {
+                    return Err("grid dimension must be positive".into());
+                }
+            }
+            Layout::Rects { source, regions } => {
+                if !source_ids.contains(source) {
+                    return Err(format!("unknown PNG source {source}"));
+                }
+                if regions.is_empty() || regions.len() > MAX_FRAMES {
+                    return Err("provide 1..=4096 regions".into());
+                }
+                let mut ids = BTreeSet::new();
+                for r in regions {
+                    let [x, y, w, h] = r.rect;
+                    if !id(&r.id)
+                        || !ids.insert(&r.id)
+                        || w == 0
+                        || h == 0
+                        || x.checked_add(w).is_none()
+                        || y.checked_add(h).is_none()
+                    {
+                        return Err(format!("invalid or duplicate region {}", r.id));
+                    }
+                }
+            }
+            Layout::Images => (),
+        }
+        if self.clips.len() > 256 {
+            return Err("too many sprite clips".into());
+        }
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut picks = 0;
+        for c in &self.clips {
+            if !id(&c.id) || !ids.insert(&c.id) || !label(&c.name) || !names.insert(&c.name) {
+                return Err(format!("invalid or duplicate clip ID/name {:?}", c.id));
+            }
+            picks += c.frames.len();
+            if c.frames.is_empty() || picks > MAX_PICKS {
+                return Err("empty clip or too many timeline frames".into());
+            }
+            for p in &c.frames {
+                if p.frame.is_empty()
+                    || p.frame.len() > 156
+                    || p.duration_ms == Some(0)
+                    || p.events.len() > 32
+                    || p.events.iter().any(|e| !label(e))
+                {
+                    return Err(format!("invalid pick in clip {}", c.id));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+/// JSON Schema used by both reflected Studio forms and MCP discovery.
+pub fn schema() -> serde_json::Value {
+    serde_json::from_str(include_str!("recipe.schema.json"))
+        .expect("checked-in sprite recipe schema")
+}

@@ -26,7 +26,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "Blob", "ImageBitmap", "ImageBitmapOptions", "ColorSpaceConversion", "PremultiplyAlpha",
-    "CanvasRenderingContext2d", "ImageData",
+    "CanvasRenderingContext2d", "ImageData", "ReadableStream", "ReadableStreamDefaultReader",
 ] }
 crc32fast = "1"
 
