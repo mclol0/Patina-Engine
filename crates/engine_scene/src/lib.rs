@@ -9,6 +9,7 @@ mod collider;
 pub mod commands;
 pub mod document;
 pub mod ldtk;
+pub mod lights2d;
 pub mod preview;
 mod proxy;
 pub mod registry;

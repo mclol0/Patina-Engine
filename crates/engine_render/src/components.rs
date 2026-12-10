@@ -264,32 +264,4 @@ impl SpriteSway {
     }
 }
 
-/// 2D point light drawn additively at native resolution by `PostLights`, quantised to `bands`
-/// radial steps evaluated per art texel. The entity's world position is the centre.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PointLight2d {
-    pub color: Color,
-    pub intensity: f32,
-    pub radius: f32,
-    pub bands: u32,
-}
-impl PointLight2d {
-    pub fn new(color: Color, radius: f32) -> Self {
-        Self {
-            color,
-            intensity: 1.0,
-            radius,
-            bands: 4,
-        }
-    }
-    #[must_use]
-    pub fn with_intensity(mut self, i: f32) -> Self {
-        self.intensity = i;
-        self
-    }
-    #[must_use]
-    pub fn with_bands(mut self, b: u32) -> Self {
-        self.bands = b.max(1);
-        self
-    }
-}
+pub use engine_core::lights2d::PointLight2d;

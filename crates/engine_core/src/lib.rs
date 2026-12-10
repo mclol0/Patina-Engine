@@ -12,6 +12,7 @@ pub mod debug_pause;
 pub mod environment;
 pub mod events;
 pub mod jobs;
+pub mod lights2d;
 pub mod logging;
 pub mod render_types;
 pub mod resources;

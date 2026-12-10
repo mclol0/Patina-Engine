@@ -17,6 +17,8 @@ mod triggers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files_ui;
 #[cfg(not(target_arch = "wasm32"))]
+mod lighting_gizmos;
+#[cfg(not(target_arch = "wasm32"))]
 mod media_editor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;

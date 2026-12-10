@@ -59,6 +59,7 @@ pub struct StudioUiInteraction {
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
     media_preview: crate::media_editor::MediaPreview,
+    lighting_gizmos: crate::lighting_gizmos::LightingGizmos,
     pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
@@ -764,6 +765,7 @@ fn draw_title_menu_bar(
                         {
                             ui.close();
                         }
+                        ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
                         ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
                         ui.checkbox(&mut studio.camera.show_collision, "Collision Overlay  (C)");
                         ui.checkbox(
@@ -2562,6 +2564,30 @@ fn draw_inspector_panel(
     // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
     crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
 
+    if studio.pie.is_none() {
+        ui.menu_button("Add lighting component", |ui| {
+            for (id, field) in [
+                ("engine.point_light2d", "radius"),
+                ("engine.spot_light2d", "radius"),
+                ("engine.proxy_sidecar", "sidecar"),
+            ] {
+                if resolved.contains_key(id) {
+                    continue;
+                }
+                if let Some(desc) = studio.registry.get(id)
+                    && ui.button(desc.display_name).clicked()
+                {
+                    let value = (desc.default_json)()[field].clone();
+                    studio.last_error_banner = studio
+                        .set_entity_property(entity_id, id, field, value, None)
+                        .err()
+                        .map(|e| e.to_string());
+                    ui_state.lighting_gizmos.visible = true;
+                    ui.close();
+                }
+            }
+        });
+    }
     let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
     let mut pending_reset: Option<(String, String)> = None;
 
@@ -3176,6 +3202,11 @@ fn draw_central_workspace(
             }
 
             let map_focused_now = map_has_focus || response.has_focus();
+            if ui_state.lighting_gizmos.visible && studio.pie.is_none() {
+                ui_state
+                    .lighting_gizmos
+                    .draw(ui, studio, rect, vp_px_vec, ppp);
+            }
             draw_viewport_overlays(
                 ui,
                 rect,
@@ -3202,7 +3233,7 @@ fn icon_for_tool(tool: StudioTool) -> StudioIcon {
 fn draw_viewport_toolbar(
     ui: &mut Ui,
     studio: &mut StudioState,
-    ui_state: &StudioUiInteraction,
+    ui_state: &mut StudioUiInteraction,
     compact_width: bool,
 ) {
     let p = palette_for(studio.theme);
@@ -3360,6 +3391,7 @@ fn draw_viewport_toolbar(
                                 ui.close();
                             }
                             ui.checkbox(&mut studio.snap_to_grid, "Grid Snap  (Alt+S)");
+                            ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
                             ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
                             ui.checkbox(
                                 &mut studio.camera.show_collision,

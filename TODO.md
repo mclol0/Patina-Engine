@@ -49,7 +49,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 - [ ] **`L9`–`L10` — WebGL2 Performance Gate & Studio Lighting Gizmos:**
   - [x] Reproducible WebGL2 dense-scene gate in `tools/lighting_verify/webgl2.mjs` with backend identity, image checks and optional failing p95 threshold.
   - [ ] Target-device timing is blocked on access to a physical mobile browser and representative GPU. Headless Chromium 159 / SwiftShader p95 (Off, Low, Lit) was 83.4 / 133.4 / 216.6 ms at 1920×1080 and 16.8 / 33.4 / 83.3 ms at 800×450. Software timing does not certify the mobile budget.
-  - [ ] Expose proxy and light cone gizmos in Patina Studio.
+  - [x] Expose proxy and light cone gizmos in Patina Studio.
 
 ---
 

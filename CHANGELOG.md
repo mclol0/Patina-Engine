@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Studio previews the six sidecar proxy shapes and light cones in the 2D viewport, with point and spot light descriptors shared by the scene loader and renderer.
+
 - Web builds emit an install manifest and home screen icons. The canvas follows its own CSS box through the native device-pixel observer or DPR fallback. Controller prompts follow remapped actions with an optional handheld lock. Diagnostics expose peak Wasm pages, and size-report prints the entire budget table before returning its exit status.
 
 - Studio authors scene triggers and dialogue and previews sprite clips and audio loop points. Entering an authored sensor fires its script in play mode. Saved audio loop points use sample frames.
