@@ -711,7 +711,7 @@ impl ShadowPass {
                     frame.settings.shadow_bias_px,
                     f.settings,
                     (view_min, view_max),
-                    art_zoom,
+                    f.view.zoom,
                     &mut self.contacts,
                     &mut stats,
                 );
@@ -759,7 +759,7 @@ impl ShadowPass {
                     frame.settings.shadow_bias_px,
                     f.settings,
                     (view_min, view_max),
-                    art_zoom,
+                    f.view.zoom,
                     &mut self.contacts,
                     &mut stats,
                 );
@@ -837,6 +837,10 @@ impl ShadowPass {
         if let Some(pass) = &mut self.proxy {
             pass.stream.clear();
         }
+    }
+
+    pub(crate) fn release_proxies(&mut self) {
+        self.proxy = None;
     }
 
     pub(crate) fn has_work(&self) -> bool {

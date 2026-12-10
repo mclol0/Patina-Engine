@@ -33,7 +33,7 @@ static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn world2d_mask_maps_and_lit_receivers_match_four_reference_rigs() {
     let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let logical = UVec2::new(400, 300);
+    let logical = UVec2::new(400, 400);
     let vp = ViewportConfig {
         internal_size: logical,
         ..ViewportConfig::default()
@@ -53,7 +53,7 @@ fn world2d_mask_maps_and_lit_receivers_match_four_reference_rigs() {
     look.lighting.shadow_step_deg = 0.0;
     look.lighting.min_shadow_elevation_deg = 1.0;
     // Fractional camera and a negative pivot position exercise the world-grid origin.
-    let camera = Vec2::new(-3.25, -20.125);
+    let camera = Vec2::new(-3.25, -60.125);
     let foot = IVec2::new(-7, 2);
     let mut res = Resources::new();
     let mut rw = Resources::new();
@@ -388,9 +388,11 @@ fn compare_receivers(
         for y in 0..density as i32 {
             for x in 0..density as i32 {
                 let at = p * density as i32 - origin + IVec2::new(x, y);
-                if at.min_element() < 0 || at.cmpge(size).any() {
-                    continue;
-                }
+                assert!(
+                    at.min_element() >= 0 && at.cmplt(size).all(),
+                    "entire {} fixture must fit at D={density}, pixel {at:?}",
+                    o.name
+                );
                 let i = (at.y * size.x + at.x) as usize * 4;
                 let got = &pixels[i..i + 3];
                 if t.shade.passthrough {
@@ -668,6 +670,10 @@ fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() 
     assert_eq!(raised.0, first.0);
     assert_ne!(raised.1, first.1);
     assert!(renderer.proxy_occlusion_map(1).is_none());
+    assert!(
+        renderer.proxy_occlusion_texture_bytes() > 0,
+        "Lit retains packed color and depth attachments"
+    );
     // Freeze the projected sun when accessibility preferences change. Live
     // intensities may still hand the map to a second sun; each keeps its own angle.
     res.get_mut::<ViewportConfig>().unwrap().reduced_motion = true;
@@ -700,6 +706,21 @@ fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() 
     res.insert(look);
     render(&mut renderer, &world, &res, &mut rw);
     assert!(renderer.proxy_occlusion_map(0).is_none());
+    assert_eq!(
+        renderer.proxy_occlusion_texture_bytes(),
+        0,
+        "switching Off releases both cached height maps and depth attachments"
+    );
+    let mut low = res.get::<LookSettings>().unwrap().clone();
+    low.lighting.enabled = true;
+    low.quality = LookQuality::Low;
+    res.insert(low);
+    render(&mut renderer, &world, &res, &mut rw);
+    assert_eq!(
+        renderer.proxy_occlusion_texture_bytes(),
+        0,
+        "Low uses the existing R8 shadow mask"
+    );
 }
 
 #[test]
@@ -875,6 +896,244 @@ fn snapped_ground_lamp_spot_cone_and_absolute_reference_match_shading() {
         }
         if mode != LitMode::Unlit {
             assert!(reached > 10);
+        }
+    }
+    // An opaque, unlit particle over a lamp pool must receive the ordinary
+    // LUT. It clears the share beneath its footprint in the same render pass.
+    use engine_render::particles::{
+        ParticleEmitter2d, ParticleStyle, extract_particles, step_particles,
+    };
+    *world.get::<&mut LitSurface>(sprite).unwrap() = LitSurface::new(LitMode::Ground);
+    res.get_mut::<LookSettings>().unwrap().grade.enabled = true;
+    let white = res
+        .get_mut::<AssetServer>()
+        .unwrap()
+        .insert(ImageAsset::solid(1, 1, [255; 4]));
+    let mut emitter = ParticleEmitter2d::new(
+        std::sync::Arc::new(ParticleStyle::new(white, Vec2::splat(4.0))),
+        42,
+    );
+    emitter.burst(1);
+    world.spawn((emitter, Transform::from_xy(6.0, 8.0)));
+    extract_look(&world, &res, &mut rw);
+    extract_lighting(&world, &res, &mut rw);
+    extract_sprites(&world, &res, &mut rw);
+    let probe = |renderer: &Renderer| {
+        let data = engine_render::read_texture_rgba8(
+            renderer.gpu(),
+            renderer.scene_target().color_texture(),
+        )
+        .unwrap();
+        let i =
+            ((8 - origin.y) * renderer.scene_target().size().x as i32 + 6 - origin.x) as usize * 4;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+    renderer.render_frame(&rw, &res, &out);
+    assert_ne!(
+        probe(&renderer),
+        [0; 3],
+        "lamp must contribute before the particle covers it"
+    );
+    step_particles(&mut world, &mut res);
+    extract_particles(&world, &res, &mut rw);
+    renderer.render_frame(&rw, &res, &out);
+    assert_eq!(
+        probe(&renderer),
+        [0; 3],
+        "opaque unlit particle gets full black LUT"
+    );
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn hd_indexed_card_shades_each_source_texel_at_its_rendered_center() {
+    use engine_render::{
+        SpriteRect,
+        lighting::cpu::{
+            CARD_NORMAL,
+            shade::{ShadeIn, shade},
+        },
+    };
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let logical = UVec2::splat(20);
+    let vp = ViewportConfig {
+        internal_size: logical,
+        scene_density: 2,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new(common::gpu(), None, &vp);
+    let output = target(&renderer, logical * 2);
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    let mut world = World::new();
+    let mut assets = AssetServer::new("");
+    let img = assets.insert(ImageAsset::solid(24, 24, [1, 0, 0, 255]));
+    let albedo = [89, 144, 101];
+    let pal = assets.insert(PaletteAsset {
+        colors_per_row: 2,
+        row_count: 1,
+        rgba8: vec![12, 19, 33, 255, albedo[0], albedo[1], albedo[2], 255],
+    });
+    // A 16x16 source frame covers eight world pixels, offset half a pixel.
+    let sprite = Sprite::indexed(img, pal, 0)
+        .with_source_rect(SpriteRect::new(3, 2, 16, 16))
+        .with_pivot(Vec2::new(8., 16.))
+        .with_flip(true, false);
+    world.spawn((
+        sprite,
+        LitSurface::new(LitMode::Card),
+        Transform {
+            position: Vec3::new(0.5, 4.5, 0.),
+            scale: Vec3::new(0.5, 0.5, 1.),
+            ..Default::default()
+        },
+    ));
+    let r = lighting_fixture::load_rigs().0.remove(0);
+    let sun = DirectionalLight::new(Vec3::from_array(r.rig.lights[0].l))
+        .with_color(Vec3::from_array(r.color))
+        .with_intensity(r.intensity)
+        .with_shadows(false);
+    let sky = SkyLight::new(
+        Vec3::from_array(r.rig.sky.sky),
+        Vec3::from_array(r.rig.sky.bounce),
+    );
+    let mut rig = r.rig;
+    rig.lamp_scale = 1.0;
+    world.spawn((sun,));
+    res.insert(LightReference::new(&sun, sky));
+    res.insert(sky);
+    let color = [255, 191, 217];
+    let lamp = CpuLamp {
+        pos: [-2.5, 2.5, 4.],
+        color: color.map(decode),
+        radius: 4.25,
+        intensity: 2.0,
+        bands: 8,
+    };
+    world.spawn((
+        PointLight2d::new(
+            Color::from_rgba8(color[0], color[1], color[2], 255),
+            lamp.radius,
+        )
+        .with_intensity(lamp.intensity)
+        .with_bands(lamp.bands),
+        LightHeight::ground(4.0),
+        Transform::from_xy(lamp.pos[0], lamp.pos[1]),
+    ));
+    let mut look = LookSettings {
+        quality: LookQuality::Medium,
+        ..Default::default()
+    };
+    look.lighting.enabled = true;
+    look.lights.intensity = 1.0;
+    let settings = CpuShadeSettings::from_settings(&look.lighting);
+    res.insert(look);
+    res.insert(vp);
+    res.insert(assets);
+    extract_look(&world, &res, &mut rw);
+    extract_lighting(&world, &res, &mut rw);
+    extract_sprites(&world, &res, &mut rw);
+    renderer.render_frame(&rw, &res, &output);
+    let data =
+        engine_render::read_texture_rgba8(renderer.gpu(), renderer.scene_target().color_texture())
+            .unwrap();
+    let view = engine_render::SceneView::new(Vec2::ZERO, 2, logical * 2);
+    let oracle = |plane: Vec2| {
+        let h = (4.5 - plane.y).max(0.);
+        shade(
+            &ShadeIn {
+                albedo,
+                n: CARD_NORMAL,
+                p: [plane.x, plane.y + h, h],
+                h,
+                vis: &[1.0],
+                ao_contact: false,
+                wrap: settings.ground_wrap,
+                emissive: 0.0,
+                floor: 0.0,
+                relative: true,
+                tint_unit: None,
+            },
+            &rig,
+            &[lamp],
+            &settings,
+        )
+        .out
+    };
+    let mut distinguish = 0;
+    for y in 0..16 {
+        for x in 0..16 {
+            let texel = IVec2::new(-7 + x, -7 + y);
+            let p = (texel.as_vec2() + Vec2::splat(0.5)) / 2.;
+            let sample = texel - view.target_origin_texels();
+            let i = (sample.y * renderer.scene_target().size().x as i32 + sample.x) as usize * 4;
+            let correct = oracle(p);
+            assert_eq!(&data[i..i + 3], correct, "HD sample at {p:?}");
+            distinguish += usize::from(correct != oracle(p.floor() + Vec2::splat(0.5)));
+        }
+    }
+    assert!(
+        distinguish > 10,
+        "fixture distinguishes neighboring HD texels"
+    );
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn fractional_hd_caster_and_sprite_share_the_same_snapped_origin() {
+    use engine_render::{PartShape, ProxyPart};
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let size = UVec2::splat(24);
+    let vp = ViewportConfig {
+        internal_size: size,
+        scene_density: 2,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new(common::gpu(), None, &vp);
+    let output = target(&renderer, size * 2);
+    let mut assets = AssetServer::new("");
+    let image = assets.insert(ImageAsset::solid(2, 2, [255; 4]));
+    let mut world = World::new();
+    // Only the column centred at 4.5 intersects this narrow upright. Snapping the
+    // source to 5.0 at D=2 loses the entire caster from both maps.
+    world.spawn((
+        Sprite::new(image),
+        Transform::from_xy(4.5, 1.0),
+        LightProxy::new([ProxyPart::new(PartShape::Box {
+            min: Vec3::new(0., -1., 0.),
+            max: Vec3::new(0.25, 1., 2.),
+        })]),
+    ));
+    world.spawn((DirectionalLight::new(Vec3::Z),));
+    let mut res = Resources::new();
+    res.insert(assets);
+    res.insert(vp);
+    let mut look = LookSettings {
+        quality: LookQuality::Low,
+        ..Default::default()
+    };
+    look.lighting.enabled = true;
+    look.shadows.contact_height = 0.0;
+    let mut rw = Resources::new();
+    for quality in [LookQuality::Low, LookQuality::Medium] {
+        look.quality = quality;
+        res.insert(look.clone());
+        extract_look(&world, &res, &mut rw);
+        extract_lighting(&world, &res, &mut rw);
+        extract_sprites(&world, &res, &mut rw);
+        renderer.render_frame(&rw, &res, &output);
+        if quality == LookQuality::Low {
+            let tex = renderer.shadow_mask().unwrap();
+            let bytes = read_texture_r8(renderer.gpu(), tex).unwrap();
+            let origin =
+                engine_render::SceneView::new(Vec2::ZERO, 2, size * 2).target_origin_texels();
+            let p = IVec2::new(8, 2) - origin;
+            assert_eq!(bytes[(p.y * tex.width() as i32 + p.x) as usize], 255);
+        } else {
+            let (bounds, _, _, tex) = renderer.proxy_occlusion_map(0).unwrap();
+            let bytes = engine_render::read_texture_rgba8(renderer.gpu(), tex).unwrap();
+            let i = bounds.index(4, 1).unwrap() * 4;
+            assert_eq!(&bytes[i..i + 4], &[32, 0, 1, 0]);
         }
     }
 }

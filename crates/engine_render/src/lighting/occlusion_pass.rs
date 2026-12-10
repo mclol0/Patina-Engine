@@ -311,6 +311,18 @@ impl OcclusionPass {
     pub fn view(&self, index: usize) -> Option<&wgpu::TextureView> {
         self.maps[..self.active].get(index).map(|m| &m.color.view)
     }
+    pub fn texture_bytes(&self) -> u64 {
+        let texels = |t: &wgpu::Texture| u64::from(t.width()) * u64::from(t.height());
+        self.maps
+            .iter()
+            .map(|m| texels(&m.color.texture) * 4)
+            .sum::<u64>()
+            + self
+                .depth
+                .iter()
+                .map(|d| texels(&d.texture) * 2)
+                .sum::<u64>()
+    }
     pub fn texture(&self, index: usize) -> Option<(IRect, Vec2, u64, &wgpu::Texture)> {
         let map = self.maps.get(..self.active)?.get(index)?;
         Some((
@@ -497,7 +509,7 @@ impl OcclusionPass {
             }
             let min = IVec2::new(rect.x0, rect.y0).as_vec2();
             let max = IVec2::new(rect.x1, rect.y1).as_vec2();
-            let zoom = (f.view.zoom / f.plan.layout.scene_density.max(1)).max(1);
+            let zoom = f.view.zoom;
             for (_, c) in &casters {
                 if c.group != 0 {
                     map.stream.append(

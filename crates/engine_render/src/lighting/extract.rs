@@ -64,6 +64,7 @@ pub struct ExtractedSpotLight {
     pub inner_deg: f32,
     pub outer_deg: f32,
     pub bands: u32,
+    pub glow: Option<LightGlow>,
 }
 
 /// The light rig of this frame (written by [`extract_lighting`]). Present only while the
@@ -231,7 +232,7 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
         for (entity, light, height, glow, transform, previous, global, parent, vis, inherited) in
             query.iter()
         {
-            if hidden(vis, inherited) || light.radius <= 0.0 || light.intensity <= 0.0 {
+            if hidden(vis, inherited) || !positive(light.radius) || !positive(light.intensity) {
                 continue;
             }
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
@@ -253,6 +254,7 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
             Entity,
             &SpotLight,
             Option<&LightHeight>,
+            Option<&LightGlow>,
             Option<&Transform>,
             Option<&PreviousTransform>,
             Option<&GlobalTransform>,
@@ -260,10 +262,17 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
             Option<&Visibility>,
             Option<&InheritedVisibility>,
         )>();
-        for (entity, spot, height, transform, previous, global, parent, vis, inherited) in
+        for (entity, spot, height, glow, transform, previous, global, parent, vis, inherited) in
             query.iter()
         {
-            if hidden(vis, inherited) || spot.radius <= 0.0 || spot.intensity <= 0.0 {
+            if hidden(vis, inherited)
+                || !positive(spot.radius)
+                || !positive(spot.intensity)
+                || !positive(spot.outer_deg)
+                || !spot.inner_deg.is_finite()
+                || !spot.direction.is_finite()
+                || spot.direction.length_squared() == 0.0
+            {
                 continue;
             }
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
@@ -278,8 +287,9 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
                 color: spot.color,
                 intensity: spot.intensity,
                 radius: spot.radius,
-                inner_deg: spot.inner_deg,
-                outer_deg: spot.outer_deg,
+                inner_deg: spot.inner_deg.clamp(0.0, spot.outer_deg.min(180.0)),
+                outer_deg: spot.outer_deg.min(180.0),
+                glow: glow.copied(),
                 bands: spot.bands.max(1),
             });
         }
@@ -287,6 +297,10 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
         out.spot_lights.sort_unstable_by_key(|l| l.stable_id);
     }
     render_world.insert(out);
+}
+
+fn positive(n: f32) -> bool {
+    n.is_finite() && n > 0.0
 }
 
 fn hidden(vis: Option<&Visibility>, inherited: Option<&InheritedVisibility>) -> bool {
@@ -329,7 +343,7 @@ pub struct LightingFrameStats {
     pub directional_lights: u32,
     pub shadowed_directional_lights: u32,
     pub point_lights: u32,
-    /// Point lights with a `LightGlow`.
+    /// Point and spot lights with a `LightGlow`.
     pub glow_lights: u32,
     pub spot_lights: u32,
     /// Light-space maps rendered this frame (one at Medium, up to two at High).
@@ -355,7 +369,10 @@ impl LightingFrameStats {
             s.shadowed_directional_lights =
                 count(l.directionals.iter().filter(|d| d.shadows).count());
             s.point_lights = count(l.point_lights.len());
-            s.glow_lights = count(l.point_lights.iter().filter(|p| p.glow.is_some()).count());
+            s.glow_lights = count(
+                l.point_lights.iter().filter(|p| p.glow.is_some()).count()
+                    + l.spot_lights.iter().filter(|p| p.glow.is_some()).count(),
+            );
             s.spot_lights = count(l.spot_lights.len());
             s.has_reference = l.reference.is_some();
             s.rig_is_reference = l.rig_is_reference;
@@ -591,8 +608,12 @@ mod tests {
             SpotLight::new(Color::WHITE, 30.0, Vec3::NEG_Z).with_height(9.0),
             Transform::from_xy(2.0, 3.0),
             LightHeight::ground(5.0),
+            LightGlow::default(),
         ));
 
+        for outer in [0.0, f32::NAN, f32::INFINITY] {
+            world.spawn((SpotLight::new(Color::WHITE, 30.0, Vec3::Z).with_cone(12.0, outer),));
+        }
         let mut res = Resources::new();
         // `LookSettings::lights` stays disabled: the lighting query does not depend on it.
         let mut settings = lighting_on(LookQuality::High);
@@ -644,10 +665,11 @@ mod tests {
                 .find(|s| s.stable_id == grounded_spot.to_bits().get())
                 .unwrap();
             assert_eq!(g.center, Vec3::new(2.0, 3.0, 5.0));
+            assert!(g.glow.is_some());
 
             let stats = LightingFrameStats::from_extracted(Some(l), None);
             assert_eq!(stats.point_lights, 3);
-            assert_eq!(stats.glow_lights, 1);
+            assert_eq!(stats.glow_lights, 2);
             assert_eq!(stats.spot_lights, 2);
         }
 

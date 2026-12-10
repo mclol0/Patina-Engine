@@ -431,7 +431,7 @@ impl LitPass {
             lighting.directionals.len() as f32,
             g,
             settings.shadow_bias_px,
-            0.0,
+            maps.map_or(0, OcclusionPass::len) as f32,
         ];
         let origin = f.view.target_origin_texels();
         let density = f.plan.layout.scene_density.max(1);

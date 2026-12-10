@@ -335,10 +335,11 @@ impl ProxyStream {
             pivot.x = p.rect.width as f32 - pivot.x;
         }
         let zoom = zoom as f32;
-        let origin = ((sprite.translation.truncate() - pivot * texel) * zoom + Vec2::splat(0.5))
+        let pivot_offset = sprite.linear * pivot;
+        let origin = ((sprite.translation.truncate() - pivot_offset) * zoom + Vec2::splat(0.5))
             .floor()
             / zoom;
-        let foot = origin + pivot * texel;
+        let foot = origin + pivot_offset;
         if !foot.is_finite() || !scale.is_finite() {
             return;
         }

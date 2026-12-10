@@ -224,6 +224,15 @@ fn world2d_light_shaders_translate_to_webgl2() {
             (Fragment, "fs_lit_palette"),
             (Fragment, "fs_graded_sprite"),
             (Fragment, "fs_graded_palette"),
+            (Fragment, "fs_oblique_card"),
+            (Fragment, "fs_oblique_palette"),
+            (Fragment, "fs_graded_oblique_card"),
+            (Fragment, "fs_graded_oblique_palette"),
+            (Vertex, "vs_mesh"),
+            (Fragment, "fs_mesh"),
+            (Fragment, "fs_mesh_caster"),
+            (Fragment, "fs_lit_mesh"),
+            (Fragment, "fs_graded_mesh"),
         ],
     );
 }

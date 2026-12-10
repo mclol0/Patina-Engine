@@ -48,7 +48,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - Enforce the `ADR-0007` reference-rig invariant: under the scene's `LightReference`, lit output reproduces painted pixel art byte-for-byte, verified `reference -> CPU mirror -> GPU readback` on Vulkan and GL.
 - [ ] **`L9`–`L10` — WebGL2 Performance Gate & Studio Lighting Gizmos:**
   - [x] Reproducible WebGL2 dense-scene gate in `tools/lighting_verify/webgl2.mjs` with backend identity, image checks and optional failing p95 threshold.
-  - [ ] Target-device timing is blocked on access to a physical mobile browser and representative GPU. Headless Chromium 159 / SwiftShader p95 (Off, Low, Lit) was 83.4 / 133.4 / 216.6 ms at 1920×1080 and 16.8 / 33.4 / 83.3 ms at 800×450. Software timing does not certify the mobile budget.
+  - [ ] Target-device timing is blocked on access to a physical mobile browser and representative GPU. Headless Chromium 159 / ANGLE SwiftShader p95 over 64 frames (Off, Low, Lit, graded Lit) was 99.9 / 83.4 / 166.7 / 166.7 ms at 1920×1080 and 16.7 / 33.4 / 100.0 / 83.3 ms at 800×450. Software timing does not certify the mobile budget.
   - [x] Expose proxy and light cone gizmos in Patina Studio.
 
 ---

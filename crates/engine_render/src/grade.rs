@@ -486,6 +486,14 @@ impl GradePass {
         true
     }
 
+    pub fn release_lamp_shares(&mut self) {
+        for slot in self.slots.iter_mut() {
+            if slot.share.take().is_some() {
+                slot.bind_group = None;
+            }
+        }
+        self.bypass = 0.0;
+    }
     pub fn share_view(&self) -> Option<&wgpu::TextureView> {
         if self.ready && self.bypass > 0.0 {
             self.slots.get(self.current)?.share.as_ref()

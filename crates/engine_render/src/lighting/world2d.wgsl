@@ -20,6 +20,8 @@ struct LitVertex {
     @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32>,
     @location(1) @interpolate(flat) color:vec4<f32>, @location(2) @interpolate(flat) row:f32,
     @location(3) @interpolate(flat) foot_scale:vec4<f32>, @location(4) @interpolate(flat) metadata:vec4<u32>,
+    @location(5) @interpolate(flat) origin:vec2<f32>, @location(6) @interpolate(flat) axes:vec4<f32>,
+    @location(7) @interpolate(flat) frame:vec4<f32>,
 }
 
 @vertex
@@ -27,7 +29,7 @@ fn vs_lit(@builtin(vertex_index) ix:u32, sprite:InstanceInput, @location(6) foot
     let corner=vec2<f32>(f32(ix&1u),f32(ix>>1u));
     let world=sprite.origin+sprite.axis_x*corner.x+sprite.axis_y*corner.y;
     return LitVertex(camera.view_proj*vec4<f32>(world,sprite.depth.x,1.0),
-        mix(sprite.uv_rect.xy,sprite.uv_rect.zw,corner),sprite.tint,sprite.depth.y,foot_scale,metadata);
+        mix(sprite.uv_rect.xy,sprite.uv_rect.zw,corner),sprite.tint,sprite.depth.y,foot_scale,metadata,sprite.origin,vec4(sprite.axis_x,sprite.axis_y),sprite.uv_rect);
 }
 struct Part {
     a:vec4<f32>, b:vec4<f32>, roof:vec4<f32>,
@@ -90,6 +92,9 @@ fn visible(p:LitVertex,info:vec4<f32>,map:texture_2d<f32>,pos:vec3<f32>,hit:Hit,
     if any(texel<vec2<i32>(0)) || any(texel>=vec2<i32>(textureDimensions(map))) {return 1.0;}
     let bytes=vec4<u32>(round(textureLoad(map,texel,0)*255.0));
     let z=f32(bytes.r+256u*bytes.g)/16.0;
+    // A group exit can only raise the threshold. Avoid reconstructing exit
+    // rays for clear map texels and every receiver already above the stored height.
+    if z <= pos.z + rig.lights.z { return 1.0; }
     let id=bytes.b+256u*bytes.a;
     var threshold=pos.z;
     if hit.index>=0 {
@@ -110,7 +115,19 @@ fn shade_world(p:LitVertex,raw:vec4<f32>)->vec4<f32> {
     let color=raw*p.color;
     if color.a<=0.0 {discard;}
     if p.metadata.y==0u {return color;}
-    let world=(floor((rig.grid.xy+floor(p.pos.xy))/rig.grid.z)+vec2<f32>(0.5))/rig.grid.w;
+    let size = vec2<f32>(textureDimensions(sprite_texture));
+    let texel = floor(p.uv * size);
+    let ground = p.metadata.y == 1u;
+    // Ground tiles use the continuous art grid. On a sprite, reconstruct at the
+    // *sampled source texel's* centre, including fractional HD scale, flipped
+    // atlas frames, and the same snapped transform used by the rasterizer.
+    var world = (floor((rig.grid.xy+floor(p.pos.xy))/rig.grid.z)+vec2<f32>(0.5))/rig.grid.w;
+    if !ground {
+        let frame = round(p.frame * size.xyxy);
+        let center = texel + vec2<f32>(0.5) - frame.xy;
+        let span = frame.zw - frame.xy;
+        world = p.origin + (p.axes.xy/span.x)*center.x + (p.axes.zw/span.y)*center.y;
+    }
     let local=(world-p.foot_scale.xy)/p.foot_scale.zw;
     let mat=p.metadata.x;
     let surface=word(mat);
@@ -118,7 +135,6 @@ fn shade_world(p:LitVertex,raw:vec4<f32>)->vec4<f32> {
     let emission=word(mat+2u);
     let addresses=word(mat+3u);
     let emission_frame=word(mat+4u);
-    let ground=p.metadata.y==1u;
     var hit=Hit(-1.0,-1);
     var normal=select(vec3<f32>(0,0.6,0.8),vec3<f32>(0,0,1),ground);
     let count=u32(geom.x);
@@ -140,11 +156,13 @@ fn shade_world(p:LitVertex,raw:vec4<f32>)->vec4<f32> {
     var h=select(max(0.0,p.foot_scale.y-world.y),surface.w,ground);
     if hit.index>=0 {h=hit.h*p.foot_scale.w;}
     let pos=vec3<f32>(world.x,world.y+h,h);
-    let vis=vec2<f32>(visible(p,rig.map0,occlusion0,pos,hit,count),visible(p,rig.map1,occlusion1,pos,hit,count));
+    var vis = vec2<f32>(1.0);
+    if rig.lights.w >= 1.0 { vis.x = visible(p,rig.map0,occlusion0,pos,hit,count); }
+    if rig.lights.w >= 2.0 { vis.y = visible(p,rig.map1,occlusion1,pos,hit,count); }
     let ao_coord=vec2<i32>(floor(pos.xy*rig.grid.z*rig.grid.w)-rig.grid.xy);
     let ao=all(ao_coord>=vec2<i32>(0)) && all(ao_coord<vec2<i32>(textureDimensions(contacts))) && textureLoad(contacts,ao_coord,0).r>0.5;
     var e=0.0;
-    let coord=(vec2<f32>(floor(p.uv*vec2<f32>(textureDimensions(sprite_texture))))-emission_frame.xy)*emission_frame.z;
+    let coord=(texel-emission_frame.xy)*emission_frame.z;
     for(var i=0u;i<u32(geom.z);i++) {
         let rect=word(u32(addresses.x)+i);
         if all(coord>=rect.xy) && all(coord<rect.zw) {e=geom.w;break;}

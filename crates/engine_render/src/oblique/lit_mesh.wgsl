@@ -14,7 +14,9 @@ fn lit_mesh(v: MeshVertex) -> vec4<f32> {
     let ao_coord=vec2<i32>(floor(p.xy*rig.grid.z*rig.grid.w)-rig.grid.xy);
     let ao=all(ao_coord>=vec2<i32>(0)) && all(ao_coord<vec2<i32>(textureDimensions(contacts)))
         && textureLoad(contacts,ao_coord,0).r>0.5;
-    let vis = vec2(mesh_visibility(rig.map0,occlusion0,p),mesh_visibility(rig.map1,occlusion1,p));
+    var vis = vec2(1.0);
+    if rig.lights.w >= 1.0 { vis.x = mesh_visibility(rig.map0,occlusion0,p); }
+    if rig.lights.w >= 2.0 { vis.y = mesh_visibility(rig.map1,occlusion1,p); }
     let rgb = shade_surface(albedo.rgb,v.normal,p,material.z,0.0,vis,ao,0.0,
         vec3(-1.0),u32(material.x),u32(material.y),false);
     return vec4(rgb,1.0);

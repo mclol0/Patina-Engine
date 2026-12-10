@@ -74,6 +74,26 @@ impl LookPasses {
         batcher: &SpriteBatcher,
         scene: &SceneTarget,
     ) -> bool {
+        let previous = self.stats.active.lighting;
+        if f.active.lighting != LightingTier::Lit {
+            self.occlusion = None;
+            // The oblique depth receiver also needs the material table for
+            // reconstruction when its colour path is unlit.
+            if f.oblique.is_none() {
+                self.lit = None;
+            }
+            if previous == LightingTier::Lit
+                && let Some(grade) = &mut self.grade
+            {
+                grade.release_lamp_shares();
+            }
+        }
+        if f.active.lighting == LightingTier::Off
+            && previous != LightingTier::Off
+            && let Some(shadow) = &mut self.shadow
+        {
+            shadow.release_proxies();
+        }
         self.stats = LookFrameStats {
             active: f.active,
             ..LookFrameStats::default()
@@ -193,12 +213,25 @@ impl LookPasses {
         let post_lights = if f.world2d && f.active.lighting == LightingTier::Lit && f.active.lights
         {
             if let Some(rig) = f.rig {
-                for p in &rig.point_lights {
-                    if let Some(glow) = p.glow.filter(|g| g.intensity > 0.0 && g.radius > 0.0) {
-                        let scale = p.intensity * glow.intensity;
+                let points = rig
+                    .point_lights
+                    .iter()
+                    .map(|p| (p.center, p.color, p.intensity, p.glow));
+                let spots = rig
+                    .spot_lights
+                    .iter()
+                    .map(|p| (p.center, p.color, p.intensity, p.glow));
+                for (center, color, intensity, glow) in points.chain(spots) {
+                    if let Some(glow) = glow.filter(|g| {
+                        g.intensity.is_finite()
+                            && g.intensity > 0.0
+                            && g.radius.is_finite()
+                            && g.radius > 0.0
+                    }) {
+                        let scale = intensity * glow.intensity;
                         self.glows.push(ExtractedLight {
-                            position: engine_core::world_space::to_plane(p.center),
-                            color: [p.color.r * scale, p.color.g * scale, p.color.b * scale, 1.0],
+                            position: engine_core::world_space::to_plane(center),
+                            color: [color.r * scale, color.g * scale, color.b * scale, 1.0],
                             radius: glow.radius,
                             bands: glow.bands.max(1),
                         });

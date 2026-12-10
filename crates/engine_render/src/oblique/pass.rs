@@ -68,6 +68,10 @@ impl ObliquePass {
             batches: Vec::new(),
         }
     }
+    pub fn release_lighting(&mut self) {
+        self.lit_pipelines = None;
+    }
+
     pub fn prepare(
         &mut self,
         gpu: &GpuContext,

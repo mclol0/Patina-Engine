@@ -329,6 +329,15 @@ impl Renderer {
         self.look.stats
     }
 
+    /// Bytes in resident World2d packed occlusion maps and their shared depth
+    /// attachments, excluding driver allocation overhead. Zero outside Lit.
+    pub fn proxy_occlusion_texture_bytes(&self) -> u64 {
+        self.look.occlusion.as_ref().map_or(
+            0,
+            crate::lighting::occlusion_pass::OcclusionPass::texture_bytes,
+        )
+    }
+
     /// Last frame's packed World2d light-space map, its world rectangle, shadow
     /// offset per unit height and directional light entity id. The RG and BA
     /// pairs are little-endian 16-bit height (1/16 px) and group id.
@@ -709,6 +718,16 @@ impl Renderer {
                 })
                 .prepare(&self.gpu, &mut self.sprites, assets, data);
         }
+        if active.lighting != LightingTier::Lit
+            && self.look.stats.active.lighting == LightingTier::Lit
+        {
+            if let Some(particles) = &mut self.particles {
+                particles.release_graded();
+            }
+            if let Some(meshes) = &mut self.oblique {
+                meshes.release_lighting();
+            }
+        }
         let use_post = self.look.prepare(
             &self.gpu,
             &LookFrame {
@@ -954,10 +973,15 @@ impl Renderer {
                 }
                 RenderPhase::LightingAndGrade => {
                     if particle_data.is_some()
-                        && let Some(particles) = &self.particles
+                        && let Some(particles) = &mut self.particles
                     {
-                        draw_calls +=
-                            particles.encode(&mut encoder, self.scene.current(), &self.sprites);
+                        draw_calls += particles.encode(
+                            &self.gpu,
+                            self.look.grade_share(),
+                            &mut encoder,
+                            self.scene.current(),
+                            &self.sprites,
+                        );
                     }
                     draw_calls += self.look.encode_grade(&mut encoder, self.scene.current());
                 }

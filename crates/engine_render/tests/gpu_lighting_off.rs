@@ -200,6 +200,7 @@ fn build_scene(lighting: bool) -> Scene {
             .with_shadows(false),));
         world.spawn((
             SpotLight::new(Color::WHITE, 20.0, Vec3::new(0.0, 0.6, -0.8)).with_height(8.0),
+            LightGlow::default(),
             Transform::from_xy(40.0, 10.0),
         ));
         res.insert(sky);
@@ -415,8 +416,8 @@ fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
             assert_ne!(got.scene, base.scene);
             assert_eq!(got.look.lighting.occlusion_maps, 1);
             assert_eq!(
-                got.look.lights_drawn, 1,
-                "only the authored halo is drawn after grade"
+                got.look.lights_drawn, 2,
+                "the point and spot source halos are drawn after grade"
             );
             assert!(!got.look.active.silhouettes);
         }
@@ -435,7 +436,7 @@ fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
         assert!(l.has_reference, "{label}");
         assert!(!l.rig_is_reference, "{label}: two directional lights");
         if tier == LightingTier::Lit {
-            assert_eq!((l.point_lights, l.glow_lights, l.spot_lights), (2, 1, 1));
+            assert_eq!((l.point_lights, l.glow_lights, l.spot_lights), (2, 2, 1));
         } else {
             assert_eq!((l.point_lights, l.glow_lights, l.spot_lights), (0, 0, 0));
         }

@@ -71,3 +71,7 @@ wasm-bindgen-futures.workspace = true
 [[example]]
 name = "first_light_3d"
 required-features = ["mesh3d"]
+
+[[example]]
+name = "oblique_world2d"
+required-features = ["render", "input"]

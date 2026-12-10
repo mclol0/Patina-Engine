@@ -38,3 +38,14 @@ fn vs_main(@builtin(vertex_index) id: u32, p: Particle) -> Vertex {
 fn fs_main(v: Vertex) -> @location(0) vec4<f32> {
     return textureSample(sprite_texture,sprite_sampler,v.uv) * v.tint;
 }
+
+// The particle itself is unlit. Ordinary alpha blending removes the lamp
+// share of covered sprites, and additive particles preserve the underlying share.
+struct GradedParticle {
+    @location(0) color:vec4<f32>,
+    @location(1) share:vec4<f32>,
+}
+@fragment fn fs_graded(v:Vertex) -> GradedParticle {
+    let color = textureSample(sprite_texture, sprite_sampler, v.uv) * v.tint;
+    return GradedParticle(color, vec4<f32>(0.0, 0.0, 0.0, color.a));
+}
