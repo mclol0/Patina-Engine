@@ -127,56 +127,15 @@ impl Draft {
         {
             self.playing = !self.playing;
         }
-        let info = &preview.clips[clip];
-        let first = info["from"].as_u64().unwrap_or_default() as usize;
-        let last = info["to"].as_u64().unwrap_or_default() as usize;
-        if last >= preview.frames.len() || first > last {
-            return;
-        }
-        let direction = info["direction"]
-            .as_str()
-            .unwrap_or("forward")
-            .to_ascii_lowercase()
-            .replace('_', "");
-        let mut order: Vec<usize> = (first..=last).collect();
-        if direction == "reverse" || direction == "pingpongreverse" {
-            order.reverse();
-        }
-        if order.len() > 2 && direction.starts_with("pingpong") {
-            let back: Vec<_> = order[1..order.len() - 1].iter().rev().copied().collect();
-            order.extend(back);
-        }
-        let duration = |i: usize| {
-            preview.frames[i]["duration_ms"]
-                .as_u64()
-                .unwrap_or(100)
-                .max(1)
-        };
-        let cycle: u64 = order.iter().map(|i| duration(*i)).sum();
         if self.playing {
             self.play_ms += f64::from(dt.clamp(0., 0.25)) * 1000.;
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
-        let repeat = info["repeat"].as_u64().unwrap_or(0);
-        let mut ms = if repeat > 0 && self.play_ms >= cycle as f64 * repeat as f64 {
-            cycle - 1
-        } else {
-            (self.play_ms as u64) % cycle
+        let Some(playback) = preview.playback(clip) else {
+            return;
         };
-        let i = order
-            .iter()
-            .copied()
-            .find(|i| {
-                let d = duration(*i);
-                if ms < d {
-                    true
-                } else {
-                    ms -= d;
-                    false
-                }
-            })
-            .unwrap_or(first);
+        let i = playback.at(self.play_ms as u64);
         let frame = &preview.frames[i];
         let [x, y, w, h]: [u32; 4] =
             serde_json::from_value(frame["rect"].clone()).unwrap_or_default();
@@ -184,7 +143,7 @@ impl Draft {
         ui.label(format!(
             "{} · {} ms · {} × {} px",
             frame["id"].as_str().unwrap_or(""),
-            duration(i),
+            frame["duration_ms"].as_u64().unwrap_or(100),
             w,
             h
         ));
@@ -212,6 +171,9 @@ fn clip_label(c: &Value) -> String {
 pub(super) struct Panel {
     docs: BTreeMap<(PathBuf, String), Draft>,
     selected: Option<(PathBuf, String)>,
+    pub(super) position: [f32; 2],
+    tile_frame: u32,
+    tile_view: Option<Value>,
     target: String,
     status: String,
 }
@@ -225,6 +187,8 @@ impl Panel {
         if d.preview.is_none() && d.definition != Value::Null {
             d.apply(true)?;
         }
+        self.tile_view = None;
+        self.tile_frame = 0;
         self.target = key.1.clone();
         self.selected = Some(key);
         Ok(())
@@ -353,6 +317,87 @@ impl Panel {
                 }
             });
             d.draw_frame(ui, dt);
+            ui.horizontal(|ui| {
+                ui.label("Canvas position");
+                ui.add(egui::DragValue::new(&mut self.position[0]).prefix("X "));
+                ui.add(egui::DragValue::new(&mut self.position[1]).prefix("Y "));
+            });
+            if let Some(clip) = d.preview.as_ref().and_then(|p| p.clips.get(d.clip))
+                && ui
+                    .add_enabled(
+                        studio.pie.is_none(),
+                        egui::Button::new("Save and place sprite on canvas"),
+                    )
+                    .clicked()
+            {
+                let sprite = SpriteSource {
+                    source: d.doc.source().into(),
+                    sheet: clip["sheet"].as_str().unwrap_or_default().into(),
+                    clip: clip["id"].as_str().unwrap_or_default().into(),
+                };
+                self.status = d
+                    .save()
+                    .and_then(|_| {
+                        engine_sprite::project::place_sprite(&root, self.position, sprite)
+                    })
+                    .and_then(|edit| place(studio, edit))
+                    .map(|id| format!("Placed sprite {}", id.0))
+                    .unwrap_or_else(|e| e);
+            }
+            if d.preview
+                .as_ref()
+                .and_then(|p| p.native.as_ref())
+                .and_then(|v| v["tilesets"].as_array())
+                .is_some_and(|v| !v.is_empty())
+            {
+                let hidden = d.definition["include_hidden"].as_bool().unwrap_or(false);
+                ui.collapsing("Tile Set import", |ui| {
+                    ui.add(egui::DragValue::new(&mut self.tile_frame).prefix("Frame "));
+                    if ui.button("Inspect tile layers").clicked() {
+                        match d.doc.tilemap(self.tile_frame, hidden, 0, 1) {
+                            Ok(v) => self.tile_view = Some(v),
+                            Err(e) => {
+                                self.tile_view = None;
+                                self.status = e;
+                            }
+                        }
+                    }
+                    if let Some(v) = &self.tile_view
+                        && v["frame"] == self.tile_frame
+                        && v["include_hidden"] == hidden
+                    {
+                        for layer in v["layers"].as_array().into_iter().flatten() {
+                            ui.label(format!(
+                                "{} · grid {} px · {} cells",
+                                layer["name"].as_str().unwrap_or_default(),
+                                layer["grid"],
+                                layer["cells"]
+                            ));
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            studio.pie.is_none(),
+                            egui::Button::new("Save and place tilemap on canvas"),
+                        )
+                        .clicked()
+                    {
+                        let map = engine_scene::sprite_source::TileSource {
+                            source: d.doc.source().into(),
+                            frame: self.tile_frame,
+                            include_hidden: hidden,
+                        };
+                        self.status = d
+                            .save()
+                            .and_then(|_| {
+                                engine_sprite::project::place_tilemap(&root, self.position, map)
+                            })
+                            .and_then(|edit| place(studio, edit))
+                            .map(|id| format!("Placed tilemap {}", id.0))
+                            .unwrap_or_else(|e| e);
+                    }
+                });
+            }
             if let Some(id) = studio.selected_entity
                 && let Some(clip) = d.preview.as_ref().and_then(|p| p.clips.get(d.clip))
                 && ui
@@ -376,6 +421,27 @@ impl Panel {
             ui.label(&self.status);
         }
     }
+}
+fn place(
+    studio: &mut StudioState,
+    edit: engine_scene::command_bus::SceneEdit,
+) -> Result<engine_scene::SceneEntityId, String> {
+    let id = studio.doc.next_placement_id().map_err(|e| e.to_string())?;
+    let tx = SceneTransaction {
+        expected_revision: studio.undo.revision(),
+        label: "Place imported artwork",
+        edits: &[edit],
+    };
+    tx.run(
+        &mut studio.doc,
+        &mut studio.undo,
+        &studio.registry,
+        &studio.prefabs,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    studio.select_entity(Some(id), false);
+    Ok(id)
 }
 fn bind(
     studio: &mut StudioState,
@@ -452,6 +518,32 @@ mod tests {
         bind(&mut studio, project.path(), entity, &selection).unwrap();
         assert_eq!(
             studio.doc.entities[&entity].components[engine_scene::sprite_source::COMPONENT],
+            json!(selection)
+        );
+        studio.doc = engine_scene::SceneDocument::new_template("Empty", 16);
+        studio.undo = engine_scene::UndoStack::new();
+        let id = place(
+            &mut studio,
+            engine_sprite::project::place_sprite(project.path(), [25., -7.], selection.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(studio.selected_entity, Some(id));
+        assert_eq!(
+            studio.doc.entities[&id].components["engine.transform"]["xy"],
+            json!([25., -7.])
+        );
+        studio
+            .undo
+            .undo(&mut studio.doc, &studio.registry, &studio.prefabs)
+            .unwrap();
+        assert!(studio.doc.entities.is_empty());
+        studio
+            .undo
+            .redo(&mut studio.doc, &studio.registry, &studio.prefabs)
+            .unwrap();
+        assert_eq!(
+            studio.doc.entities[&id].components[engine_scene::sprite_source::COMPONENT],
             json!(selection)
         );
         let ctx = egui::Context::default();

@@ -272,6 +272,45 @@ impl Session {
         if matches!(access, Access::Write) {
             self.require_writer()?;
         }
+        if name == "scene_export_web" {
+            let rev: Revision = arguments(args)?;
+            let expected = decimal(&rev.expected_revision, "expected_revision")?;
+            if self.history.revision() != expected {
+                return Err(conflict(expected, self.history.revision()));
+            }
+            let player = engine_sprite::project::export::player_template().map_err(|e| {
+                failure(
+                    "player_unavailable",
+                    e,
+                    "player",
+                    "Install a complete Patina SDK.",
+                )
+            })?;
+            let receipt = engine_sprite::project::export::export_web(
+                &self.root,
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                &player,
+            )
+            .map_err(|e| {
+                failure(
+                    "export_error",
+                    e,
+                    "scene",
+                    "Check the source and selected clip.",
+                )
+            })?;
+            self.record(name, "Export playable 2D scene");
+            return Ok(receipt);
+        }
+        if matches!(name, "sprite_place" | "sprite_place_tilemap") {
+            let tx = crate::sprite::placement_args(name, args)?;
+            let id = self.doc.next_placement_id().map_err(scene_error)?;
+            let mut result = self.transaction(tx)?;
+            result["entity"] = json!(id.0.to_string());
+            return Ok(result);
+        }
         if name == "sprite_bind" {
             let args = crate::sprite::binding_args(&self.root, args)?;
             return self.transaction(args);
@@ -559,6 +598,26 @@ impl Session {
                     ))
                 };
             }
+        }
+        for (i, edit) in a.edits.iter().enumerate() {
+            let valid = match edit {
+                SceneEdit::PlaceSprite { sprite, .. } => {
+                    engine_sprite::project::validate_binding(&self.root, sprite)
+                }
+                SceneEdit::PlaceTilemap { position, tilemap } => {
+                    engine_sprite::project::place_tilemap(&self.root, *position, tilemap.clone())
+                        .map(|_| ())
+                }
+                _ => Ok(()),
+            };
+            valid.map_err(|e| {
+                failure(
+                    "invalid_edit",
+                    e,
+                    &format!("edits[{i}]"),
+                    "Check the saved source, sheet, clip or tilemap frame.",
+                )
+            })?;
         }
         let transaction = SceneTransaction {
             expected_revision: decimal(&a.expected_revision, "expected_revision")?,

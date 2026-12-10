@@ -18,6 +18,18 @@ pub const MAX_BATCH_EDITS: u16 = 256;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum SceneEdit {
+    #[cfg(feature = "sprite-source")]
+    #[serde(rename = "sprite.place")]
+    PlaceSprite {
+        position: [f32; 2],
+        sprite: crate::sprite_source::SpriteSource,
+    },
+    #[cfg(feature = "sprite-source")]
+    #[serde(rename = "tilemap.place")]
+    PlaceTilemap {
+        position: [f32; 2],
+        tilemap: crate::sprite_source::TileSource,
+    },
     #[serde(rename = "scene.property.set")]
     SetSceneProperty { field: String, value: Value },
     #[serde(rename = "scene.property.remove")]
@@ -114,6 +126,24 @@ impl EditorCommand for ScenePropertyEdit {
 impl SceneEdit {
     fn command(&self, gesture: Option<u64>) -> Box<dyn EditorCommand> {
         match self {
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceSprite { position, sprite } => Box::new(crate::PlaceEntityCommand::custom(
+                "Place sprite",
+                *position,
+                [(crate::sprite_source::COMPONENT.to_owned(), json!(sprite))].into(),
+            )),
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceTilemap { position, tilemap } => {
+                Box::new(crate::PlaceEntityCommand::custom(
+                    "Place tilemap",
+                    *position,
+                    [(
+                        crate::sprite_source::TILE_COMPONENT.to_owned(),
+                        json!(tilemap),
+                    )]
+                    .into(),
+                ))
+            }
             Self::SetSceneProperty { field, value } => Box::new(ScenePropertyEdit {
                 field: field.clone(),
                 #[cfg(feature = "terrain")]
@@ -159,6 +189,8 @@ impl SceneEdit {
     }
     fn before(&self, doc: &SceneDocument) -> Option<Value> {
         match self {
+            #[cfg(feature = "sprite-source")]
+            Self::PlaceSprite { .. } | Self::PlaceTilemap { .. } => None,
             Self::SetSceneProperty { field, .. } | Self::RemoveSceneProperty { field } => {
                 doc.properties.get(field).cloned()
             }
@@ -379,4 +411,34 @@ mod tests {
         assert_eq!(doc, applied);
         assert_eq!(history.revision(), 3);
     }
+}
+
+#[cfg(all(test, feature = "sprite-source"))]
+#[test]
+fn exhausted_or_colliding_scene_counter_keeps_existing_placement_records() {
+    let mut doc = SceneDocument::new_template("Legacy", 16);
+    let edit = SceneEdit::PlaceSprite {
+        position: [100., 64.],
+        sprite: crate::sprite_source::SpriteSource {
+            source: "pilot.ase".into(),
+            ..Default::default()
+        },
+    };
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::default();
+    let mut undo = UndoStack::new();
+    edit.execute(&mut undo, &mut doc, &registry, &prefabs, None)
+        .unwrap();
+    doc.next_entity_id = 1;
+    assert_eq!(doc.next_placement_id().unwrap().0, 2);
+    edit.execute(&mut undo, &mut doc, &registry, &prefabs, None)
+        .unwrap();
+    assert_eq!(doc.entities.len(), 2);
+    doc.next_entity_id = u64::MAX;
+    let snapshot = doc.clone();
+    assert!(
+        edit.execute(&mut undo, &mut doc, &registry, &prefabs, None)
+            .is_err()
+    );
+    assert_eq!(doc, snapshot);
 }

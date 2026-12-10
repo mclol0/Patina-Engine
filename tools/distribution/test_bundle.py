@@ -84,6 +84,10 @@ class ReleaseTests(unittest.TestCase):
                 file = binaries / (source + suffix)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
+            player = binaries.parent / "web-dist" / "authored_scene"
+            player.mkdir(parents=True)
+            for name in bundle.PLAYER_FILES:
+                (player / name).write_bytes(name.encode())
             # The matrix smoke runs the actual binaries and Cargo sources; this fixture
             # checks that a missing tool cannot replace a previously complete archive.
             with patch.object(bundle, "copy_sdk", lambda sdk: sdk.mkdir()), \
@@ -104,6 +108,7 @@ class ReleaseTests(unittest.TestCase):
                     "templates/Meadowbrook/scenes/meadowbrook.scene.json",
                     "examples/starter-replay/session_journal.jsonl",
                     *(name + suffix for name in bundle.TOOLS.values()),
+                    *("player/" + name for name in bundle.PLAYER_FILES),
                 }
                 self.assertTrue({f"{bundle.package_name(tag)}/{name}" for name in required} <= members)
                 (binaries / ("xtask" + suffix)).unlink()

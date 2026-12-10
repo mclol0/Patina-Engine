@@ -99,8 +99,23 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":pair(),"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
         &["op", "layer", "cell", "terrain"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property]}});
+    let position = array(json!({"type":"number"}), 2);
+    let sprite = object(
+        json!({"op":{"const":"sprite.place"},"position":position,"sprite":object(json!({"source":string(),"sheet":string(),"clip":string()}),&["source","sheet","clip"])}),
+        &["op", "position", "sprite"],
+    );
+    let tilemap = object(
+        json!({"op":{"const":"tilemap.place"},"position":position,"tilemap":object(json!({"source":string(),"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"}}),&["source","frame","include_hidden"])}),
+        &["op", "position", "tilemap"],
+    );
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property,sprite,tilemap]}});
     let mut tools = vec![
+        Tool {
+            name: "scene_export_web",
+            description: "Write the current authored sprite/tilemap scene and its validated project assets to a standalone, playable web directory.",
+            access: Access::Write,
+            input: revision.clone(),
+        },
         Tool {
             name: "session_info",
             description: "Inspect session scope, permission and revision.",

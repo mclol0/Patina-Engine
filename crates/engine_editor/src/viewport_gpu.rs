@@ -8,6 +8,7 @@
 //! - `WgpuViewportRenderer` (dual-grid 4-corner Wang autotiling, external project tilesets/sprites/props
 //!   with Aseprite JSON frame-0 & slice-pivot parity, Y-sorted draw layers, and non-character missing-asset pins).
 
+mod imported;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1071,6 +1072,7 @@ pub struct WgpuViewportRenderer {
     instance_capacity: usize,
     instances: Vec<QuadInstance>,
     draw_runs: Vec<(Option<String>, Range<u32>)>,
+    imports: imported::Cache,
     external_textures: HashMap<String, Option<ExternalTextureGpu>>,
 }
 
@@ -1242,6 +1244,7 @@ impl WgpuViewportRenderer {
             instance_capacity,
             instances: Vec::with_capacity(4096),
             draw_runs: Vec::with_capacity(16),
+            imports: Default::default(),
             external_textures: HashMap::new(),
         }
     }
@@ -1308,66 +1311,17 @@ impl WgpuViewportRenderer {
                     .ok()
                     .and_then(|raw| AsepriteSheetMeta::parse(&raw, &rgba, w, h));
 
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("patina_external_texture"),
-                    size: wgpu::Extent3d {
+                Some(self.upload_external(
+                    device,
+                    queue,
+                    engine_assets::ImageAsset {
                         width: w,
                         height: h,
-                        depth_or_array_layers: 1,
+                        rgba8: rgba,
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: Some(h),
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("patina_external_texture_bg"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
-                        },
-                    ],
-                });
-                Some(ExternalTextureGpu {
-                    bind_group: bg,
-                    width: w,
-                    height: h,
-                    rgba,
                     visible_foot_pivot,
                     aseprite,
-                })
+                ))
             });
             self.external_textures.insert(key.clone(), loaded);
         }
@@ -1375,6 +1329,81 @@ impl WgpuViewportRenderer {
         self.external_textures
             .get(&key)
             .and_then(|opt| opt.as_ref().map(|_| key))
+    }
+
+    fn upload_external(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: engine_assets::ImageAsset,
+        visible_foot_pivot: Vec2,
+        aseprite: Option<AsepriteSheetMeta>,
+    ) -> ExternalTextureGpu {
+        let engine_assets::ImageAsset {
+            width: w,
+            height: h,
+            rgba8: rgba,
+        } = image;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("patina_external_texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patina_external_texture_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+            ],
+        });
+        ExternalTextureGpu {
+            bind_group: bg,
+            width: w,
+            height: h,
+            rgba,
+            visible_foot_pivot,
+            aseprite,
+        }
     }
 
     fn ensure_external_tileset(
@@ -1449,6 +1478,7 @@ impl WgpuViewportRenderer {
         hovered_world: Option<Vec2>,
         hide_editor_chrome: bool,
     ) {
+        self.imports.begin(&mut self.external_textures);
         self.instances.clear();
         self.draw_runs.clear();
 
@@ -1958,6 +1988,67 @@ impl WgpuViewportRenderer {
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
 
+            if let Some(reference) = imported::Reference::from_components(&resolved) {
+                let view = if is_iso {
+                    studio.camera.logical_to_view(pos, ts)
+                } else {
+                    pos
+                };
+                let scale = resolved
+                    .get("engine.transform")
+                    .and_then(|t| t["scale_xy"].as_array())
+                    .map_or(Vec2::ONE, |v| {
+                        Vec2::new(
+                            v.first().and_then(Value::as_f64).unwrap_or(1.) as f32,
+                            v.get(1).and_then(Value::as_f64).unwrap_or(1.) as f32,
+                        )
+                    });
+                if let Some(root) = Self::infer_project_root(studio) {
+                    self.prepare_import(device, queue, &root, &reference);
+                    if let Some(pieces) = self.imports.draw(&root, &reference, anim_ms.unwrap_or(0))
+                    {
+                        for draw in pieces {
+                            let minimum = (view + draw.offset * scale).round();
+                            let size = draw.uv.px_size;
+                            let draw_size = Vec2::new(size[0] as f32, size[1] as f32)
+                                * scale
+                                * draw.density_scale;
+                            if (minimum.x + draw_size.x < active_cam_center.x - vp_size.x / zoom
+                                || minimum.x > active_cam_center.x + vp_size.x / zoom)
+                                && !is_iso
+                            {
+                                continue;
+                            }
+                            drawables.push(DrawableEntity {
+                                scene_id: Some(id),
+                                foot_pos: pos,
+                                layer_pass: if reference.tiles() { 0 } else { 1 },
+                                visual: EntityVisual::Quad {
+                                    atlas_key: Some(draw.texture.clone()),
+                                    draw_min: minimum,
+                                    draw_size,
+                                    uv: draw.uv,
+                                    tint: [1., 1., 1., draw.alpha],
+                                    sample_oval_shadow: false,
+                                },
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !hide_editor_chrome {
+                    drawables.push(DrawableEntity {
+                        scene_id: Some(id),
+                        foot_pos: pos,
+                        layer_pass: 1,
+                        visual: EntityVisual::NonCharacterPin {
+                            color_rgba: [225, 82, 74, 255],
+                            missing_warning: true,
+                        },
+                    });
+                }
+                continue;
+            }
             if let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") {
                 let ident = ldtk_ent
                     .get("identifier")

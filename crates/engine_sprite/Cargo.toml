@@ -10,7 +10,7 @@ description = "Aseprite JSON and fixed-grid sprite-sheet animation clips, tags, 
 workspace = true
 
 [features]
-import-authoring = ["dep:tempfile","aseprite-native","scene","engine_scene/sprite-source","dep:engine_sprite_import"]
+import-authoring = ["dep:engine_tilemap","dep:tempfile","aseprite-native","scene","engine_scene/sprite-source","dep:engine_sprite_import"]
 sprite-import = ["dep:engine_sprite_import", "engine_scene?/sprite-source"]
 aseprite-native = ["dep:engine_aseprite","engine_scene?/sprite-source"]
 scene = ["dep:engine_scene"]
@@ -31,4 +31,5 @@ serde_json.workspace = true
 png.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_tilemap = {workspace=true, optional=true, features=["aseprite-native"]}
 tempfile={version="3",optional=true}

@@ -144,3 +144,7 @@ required-features = ["adaptive-audio", "render", "input", "tilemap"]
 [[example]]
 name = "dynamics_depot"
 required-features = ["dynamic-physics", "scene", "render", "input"]
+
+[[example]]
+name = "authored_scene"
+required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap"]

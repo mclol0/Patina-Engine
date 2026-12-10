@@ -16,6 +16,7 @@ Use Python 3.12 or newer, Rust at the SDK's minimum supported version or later, 
 rustup target add wasm32-unknown-unknown
 cargo build --locked --release --workspace --bins
 cargo build --locked --release -p engine --example overworld
+cargo run --locked --release -p xtask -- web-build --example authored_scene --release
 python3 -m unittest discover -s tools/distribution -v
 python3 tools/distribution/bundle.py pack --tag v0.1.0-preview.1 --binary-dir target/release --out target/downloads
 python3 tools/distribution/bundle.py verify --tag v0.1.0-preview.1 --archives target/downloads --scratch target/download-test

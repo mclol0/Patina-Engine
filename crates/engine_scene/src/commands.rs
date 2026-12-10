@@ -299,6 +299,11 @@ impl EditorCommand for PlaceEntityCommand {
             return Err(SceneSdkError::UnknownPrefab(pid.clone()));
         }
 
+        if !self.position_xy.into_iter().all(f32::is_finite) {
+            return Err(SceneSdkError::Io(
+                "placement needs finite map coordinates".into(),
+            ));
+        }
         let mut comps = self.initial_overrides.clone();
         let tf_entry = comps
             .entry("engine.transform".to_owned())
@@ -321,12 +326,19 @@ impl EditorCommand for PlaceEntityCommand {
         let id = match self.assigned_id {
             Some(existing) => existing,
             None => {
-                let fresh = doc.allocate_entity_id();
+                let fresh = doc.next_placement_id()?;
+                doc.next_entity_id = fresh.0 + 1;
                 self.assigned_id = Some(fresh);
                 fresh
             }
         };
 
+        if doc.entities.contains_key(&id) {
+            return Err(SceneSdkError::Io(format!(
+                "scene entity {} already exists",
+                id.0
+            )));
+        }
         doc.entities.insert(
             id,
             EntityRecord {

@@ -51,6 +51,7 @@ pub struct StudioUiInteraction {
     pub dragging_prefab: Option<String>,
     /// World coordinate under the mouse cursor inside the Viewport (used for GPU hover ghost).
     pub hovered_world_pos: Option<Vec2>,
+    viewport_rect: Option<egui::Rect>,
     /// Physical pixel size `(width, height)` of the central Viewport image widget on the latest frame.
     pub viewport_pixel_size: [u32; 2],
     /// Category filter in the Prefab Browser (`"All"`, `"Characters"`, etc.).
@@ -231,7 +232,25 @@ pub fn draw_studio_ui(
     }
 
     draw_title_menu_bar(root_ui, studio, ui_state);
-    ui_state.sprite_import.show(&ctx, studio, dt_secs);
+    let drop_world = ui_state
+        .viewport_rect
+        .and_then(|rect| {
+            ctx.input(|i| i.pointer.latest_pos())
+                .filter(|p| rect.contains(*p))
+                .map(|p| {
+                    let scale = ctx.pixels_per_point();
+                    studio.camera.screen_to_world(
+                        Vec2::new(p.x - rect.min.x, p.y - rect.min.y) * scale,
+                        Vec2::new(rect.width(), rect.height()) * scale,
+                        studio.doc.tile_size.max(1) as f32,
+                    )
+                })
+        })
+        .or(ui_state.hovered_world_pos);
+    ui_state
+        .sprite_import
+        .show(&ctx, studio, dt_secs, drop_world);
+
     ui_state.materials.show(&ctx, studio);
 
     if matches!(studio.modal, Some(StudioModal::StartScreen)) {
@@ -661,6 +680,10 @@ fn draw_title_menu_bar(
                     ui.menu_button("File", |ui| {
                         if ui.button("2D materials…").clicked() {
                             ui_state.materials.open = true;
+                            ui.close();
+                        }
+                        if ui.button("Export playable 2D web scene…").clicked() {
+                            ui_state.sprite_import.export_web(studio);
                             ui.close();
                         }
                         if ui.button("Import sprite…").clicked() {
@@ -3427,6 +3450,7 @@ fn draw_central_workspace(
                 );
             }
 
+            ui_state.viewport_rect = Some(rect);
             // Compute logical world coordinate under pointer (or fall back to keyboard cursor_tile)
             let vp_px_vec = Vec2::new(px_w as f32, px_h as f32);
             let ts = studio.doc.tile_size.max(1) as f32;

@@ -81,3 +81,51 @@ pub fn serve_documents(
     protocol::serve(session, input, output)?;
     Ok(())
 }
+
+/// Run a JSON array of the same named MCP tool calls from a shell or build script.
+/// Each operation has its normal history and persistence semantics in one session.
+pub fn run_batch(
+    project: &Path,
+    scene: &Path,
+    permissions: Permissions,
+    input: impl std::io::Read,
+    mut out: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Call {
+        name: String,
+        arguments: serde_json::Value,
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut input.take((1 << 20) + 1), &mut bytes)?;
+    if bytes.len() > 1 << 20 {
+        return Err("command file exceeds 1 MiB".into());
+    }
+    let calls: Vec<Call> = serde_json::from_slice(&bytes)?;
+    if calls.is_empty() || calls.len() > 256 {
+        return Err("provide 1..256 tool calls".into());
+    }
+    let mut session = session::Session::open(
+        project,
+        scene,
+        permissions,
+        ComponentRegistry::with_engine_defaults(),
+    )?;
+    let tools = schema::tools();
+    let mut results = Vec::new();
+    for (i, call) in calls.into_iter().enumerate() {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == call.name)
+            .ok_or_else(|| format!("unknown tool {}", call.name))?;
+        results.push(
+            session
+                .call(tool.name, tool.access, call.arguments)
+                .map_err(|e| format!("command {} ({}): {e}", i + 1, tool.name))?,
+        );
+    }
+    serde_json::to_writer(&mut out, &results)?;
+    writeln!(&mut out)?;
+    Ok(())
+}

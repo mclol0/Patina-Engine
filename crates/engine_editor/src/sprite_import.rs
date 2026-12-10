@@ -209,7 +209,39 @@ impl SpriteImportWizard {
         self.reload();
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, studio: &mut StudioState, dt: f32) {
+    pub fn export_web(&mut self, studio: &mut StudioState) {
+        self.open = true;
+        self.legacy = false;
+        let result = (|| {
+            let root = studio
+                .files
+                .project_root
+                .as_deref()
+                .ok_or("Open a project folder before exporting.")?;
+            let player = engine_sprite::project::export::player_template()?;
+            let receipt = engine_sprite::project::export::export_web(
+                root,
+                &studio.doc,
+                &studio.registry,
+                &studio.prefabs,
+                &player,
+            )?;
+            Ok::<_, String>(format!(
+                "Exported {}. Serve this folder over HTTP to play.",
+                root.join(receipt["directory"].as_str().unwrap_or_default())
+                    .display()
+            ))
+        })();
+        self.source_panel.error(result.unwrap_or_else(|e| e));
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        dt: f32,
+        drop_world: Option<glam::Vec2>,
+    ) {
         let paths = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -218,6 +250,12 @@ impl SpriteImportWizard {
                 .collect::<Vec<_>>()
         });
         if !paths.is_empty() {
+            self.source_panel.position = drop_world
+                .unwrap_or_else(|| {
+                    (studio.cursor_tile.as_vec2() + glam::Vec2::splat(0.5))
+                        * studio.doc.tile_size as f32
+                })
+                .to_array();
             let legacy = paths.iter().any(|p| {
                 p.extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("json"))

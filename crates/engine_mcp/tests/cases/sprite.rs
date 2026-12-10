@@ -151,3 +151,61 @@ fn engine_assets_for_fixture(data: &[u8]) -> Value {
         .unwrap();
     d.preview().unwrap().report(0, 1)["pages"][0].clone()
 }
+
+#[test]
+fn place_sprite_and_tilemap_in_empty_scene_save_and_reopen_original_ids() {
+    use engine_scene::SceneDocument;
+    let dir = project();
+    let root = dir.path();
+    SceneDocument::new_template("First scene", 16)
+        .save_to_path(&root.join("map.scene.json"))
+        .unwrap();
+    fs::write(
+        root.join("town.aseprite"),
+        include_bytes!("../../../../testdata/aseprite/tilemap.aseprite"),
+    )
+    .unwrap();
+    let mut client = Client::new(root, true);
+    let mut reader = Client::new(root, false);
+    let sprite = |dry| json!({"source":"bell.ase","sheet":"merged","clip":"default","position":[-12.0,9.5],"expected_revision":"0","dry_run":dry});
+    assert_eq!(
+        reader.call("sprite_place", sprite(false), false)["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        reader.call("sprite_place", sprite(true), true)["entity"],
+        "1"
+    );
+    assert_eq!(
+        client.call("sprite_place", sprite(false), true)["entity"],
+        "1"
+    );
+    let view = client.call(
+        "sprite_tilemap",
+        json!({"source":"town.aseprite","offset":1,"limit":1}),
+        true,
+    );
+    assert_eq!(view["cell_count"], 4);
+    assert_eq!(view["cells"].as_array().unwrap().len(), 1);
+    let tile = |frame| json!({"source":"town.aseprite","position":[1.,2.],"frame":frame,"include_hidden":false,"expected_revision":"1","dry_run":false});
+    client.call("sprite_place_tilemap", tile(65535), false);
+    assert_eq!(
+        client.call("sprite_place_tilemap", tile(0), true)["entity"],
+        "2"
+    );
+    client.call("undo", revision(2), true);
+    client.call("entity_get", json!({"entity":"2"}), false);
+    client.call("redo", revision(3), true);
+    client.call("scene_save", revision(4), true);
+    let mut reopened = Client::new(root, false);
+    assert_eq!(
+        reopened.call("entity_get", json!({"entity":"2"}), true)["components"]["engine.aseprite_tilemap"]
+            ["frame"],
+        0
+    );
+    assert_eq!(
+        reopened.call("entity_get", json!({"entity":"1"}), true)["components"]["engine.transform"]
+            ["xy"],
+        json!([-12., 9.5])
+    );
+}

@@ -1,0 +1,63 @@
+use super::SpriteDocument;
+use engine_core::digest::sha256_hex;
+use engine_scene::{command_bus::SceneEdit, sprite_source::TileSource};
+use serde_json::{Value, json};
+use std::path::Path;
+
+impl SpriteDocument {
+    pub fn cooked_tilemap(
+        &self,
+        frame: u32,
+        include_hidden: bool,
+        max_edge: u32,
+    ) -> Result<
+        (
+            engine_tilemap::aseprite::ImportedTilemap,
+            std::collections::BTreeMap<String, String>,
+        ),
+        String,
+    > {
+        let mut sources = std::collections::BTreeMap::new();
+        let file = super::preview::native_file(
+            self.source(),
+            |n, l| self.read_source(n, l),
+            &mut sources,
+        )?;
+        let map =
+            engine_tilemap::aseprite::import(&file, frame as usize, include_hidden, max_edge)?;
+        Ok((map, sources))
+    }
+    /// Inspect bounded pages of the same converted native tile data used by the chunked renderer.
+    pub fn tilemap(
+        &self,
+        frame: u32,
+        include_hidden: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Value, String> {
+        if !(1..=256).contains(&limit) {
+            return Err("tilemap page size must be 1..256".into());
+        }
+        let (map, sources) = self.cooked_tilemap(frame, include_hidden, 8192)?;
+        let level = map
+            .project
+            .levels()
+            .next()
+            .ok_or("tilemap contains no level")?;
+        let layers=level.layers.iter().map(|l|json!({"id":l.iid,"name":l.identifier,"grid":l.grid_size,"size":l.size_cells.to_array(),"offset":l.px_total_offset.to_array(),"opacity":l.opacity,"tileset":l.tileset_uid,"cells":l.tiles.len()})).collect::<Vec<_>>();
+        let cells=level.layers.iter().flat_map(|l|l.tiles.iter().map(move|t|(l,t))).skip(offset as usize).take(limit as usize).map(|(l,t)|json!({"layer":l.iid,"id":t.tile_id,"position":t.px.to_array(),"source":t.src.to_array(),"flip":[t.flip_x,t.flip_y]})).collect::<Vec<_>>();
+        let sets=map.project.tilesets.iter().map(|s|json!({"id":s.uid,"name":s.identifier,"grid":s.tile_grid_size,"size":s.px_size.to_array(),"rgba_sha256":map.images.get(&s.uid).map(|im|sha256_hex(&im.rgba8))})).collect::<Vec<_>>();
+        Ok(
+            json!({"source":self.source(),"sources":sources,"frame":frame,"include_hidden":include_hidden,"layers":layers,"tilesets":sets,"cells":cells,"cell_count":level.layers.iter().map(|l|l.tiles.len()).sum::<usize>()}),
+        )
+    }
+}
+pub fn place(root: &Path, position: [f32; 2], tilemap: TileSource) -> Result<SceneEdit, String> {
+    SpriteDocument::open(root, &tilemap.source)?.tilemap(
+        tilemap.frame,
+        tilemap.include_hidden,
+        0,
+        1,
+    )?;
+    Ok(SceneEdit::PlaceTilemap { position, tilemap })
+}

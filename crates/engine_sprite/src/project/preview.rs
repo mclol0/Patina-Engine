@@ -8,6 +8,23 @@ use engine_sprite_import::Recipe;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Ordered, cumulative frame-end times for one authored clip.
+pub struct Playback {
+    sequence: Vec<(u64, usize)>,
+    repeat: u64,
+}
+impl Playback {
+    pub fn at(&self, elapsed_ms: u64) -> usize {
+        let period = self.sequence.last().unwrap().0;
+        let time = if self.repeat > 0 && elapsed_ms / period >= self.repeat {
+            period - 1
+        } else {
+            elapsed_ms % period
+        };
+        self.sequence[self.sequence.partition_point(|(end, _)| *end <= time)].1
+    }
+}
+
 pub struct Preview {
     pub inputs: BTreeMap<String, ImageAsset>,
     pub native: Option<Value>,
@@ -19,6 +36,42 @@ pub struct Preview {
     pub sources: BTreeMap<String, String>,
 }
 impl Preview {
+    pub fn playback(&self, clip: usize) -> Option<Playback> {
+        let info = self.clips.get(clip)?;
+        let first = usize::try_from(info["from"].as_u64()?).ok()?;
+        let last = usize::try_from(info["to"].as_u64()?).ok()?;
+        if first > last || last >= self.frames.len() {
+            return None;
+        }
+        let mut order: Vec<_> = (first..=last).collect();
+        let dir = info["direction"]
+            .as_str()?
+            .to_ascii_lowercase()
+            .replace('_', "");
+        if dir == "reverse" || dir == "pingpongreverse" {
+            order.reverse();
+        }
+        if dir.starts_with("pingpong") && order.len() > 2 {
+            let back = order[1..order.len() - 1]
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>();
+            order.extend(back);
+        }
+        let mut t = 0;
+        let sequence = order
+            .into_iter()
+            .map(|i| {
+                t += self.frames[i]["duration_ms"].as_u64().unwrap_or(100).max(1);
+                (t, i)
+            })
+            .collect();
+        Some(Playback {
+            sequence,
+            repeat: info["repeat"].as_u64().unwrap_or_default(),
+        })
+    }
     fn new() -> Self {
         Self {
             inputs: BTreeMap::new(),
@@ -56,9 +109,7 @@ pub(super) fn cook(
     if native(source) {
         let config: ImportSettings =
             serde_json::from_value(settings.clone()).map_err(|e| e.to_string())?;
-        let bytes = bytes_at(source, 64 * 1024 * 1024)?;
-        preview.sources.insert(source.into(), sha256_hex(&bytes));
-        let file = engine_aseprite::decode(&bytes).map_err(|e| e.to_string())?;
+        let file = native_file(source, &bytes_at, &mut preview.sources)?;
         let rect = |r: &engine_aseprite::Rect| json!([r.x, r.y, r.width, r.height]);
         preview.native = Some(
             json!({"canvas":[file.width,file.height],"format":format!("{:?}",file.format),"grid_origin":file.grid_origin,"grid_size":file.grid_size,"tag_count":file.tags.len(),"frame_count":file.frames.len(),"palette_entries":file.frames.first().map_or(0,|f|f.palette.len()),
@@ -68,12 +119,12 @@ pub(super) fn cook(
         for layer in layer_identities(&file).map_err(|e| e.to_string())? {
             preview.layers.push(json!({"key":layer.key,"name":file.layers[layer.index].name,"depth":file.layers[layer.index].depth,"kind":format!("{:?}",file.layers[layer.index].kind),"opacity":file.layers[layer.index].opacity,"blend":file.layers[layer.index].blend,"visible":layer.visible,"reference":layer.reference}));
         }
-        for sheet in crate::native::cook(&file, &config, 2048)? {
+        for sheet in crate::native::cook(&file, &config, 8192)? {
             let base = preview.pages.len();
             let first = preview.frames.len();
             for (i, frame) in sheet.sheet.frames.iter().enumerate() {
                 let r = frame.rect;
-                preview.frames.push(json!({"id":i.to_string(),"sheet":sheet.key,"page":base+sheet.frame_pages[i],"rect":[r.x,r.y,r.width,r.height],"duration_ms":frame.duration_ms,"pivot":sheet.pivots[i].to_array(),"events":frame.events,"source_size":frame.source_size.to_array(),"trim_offset":frame.trim_offset.to_array()}));
+                preview.frames.push(json!({"id":i.to_string(),"sheet":sheet.key,"page":base+sheet.frame_pages[i],"rect":[r.x,r.y,r.width,r.height],"duration_ms":frame.duration_ms,"pivot":sheet.pivots[i].to_array(),"pixels_per_unit":sheet.pixels_per_unit,"events":frame.events,"source_size":frame.source_size.to_array(),"trim_offset":frame.trim_offset.to_array()}));
             }
             for tag in &sheet.sheet.tags {
                 preview.clips.push(json!({"id":tag.name,"name":tag.name,"sheet":sheet.key,"from":first+tag.from,"to":first+tag.to,"direction":format!("{:?}",tag.direction),"repeat":tag.repeat}));
@@ -135,4 +186,59 @@ pub(super) fn cook(
         });
     }
     Ok(preview)
+}
+
+pub(super) fn native_file(
+    source: &str,
+    bytes_at: impl Fn(&str, usize) -> Result<Vec<u8>, String>,
+    sources: &mut BTreeMap<String, String>,
+) -> Result<engine_aseprite::SpriteFile, String> {
+    use engine_scene::sprite_source::tile_asset_path;
+    if !tile_asset_path(source) {
+        return Err("expected a project-relative Aseprite document".into());
+    }
+    let bytes = bytes_at(source, 64 << 20)?;
+    sources.insert(source.into(), sha256_hex(&bytes));
+    let mut file = engine_aseprite::decode(&bytes).map_err(|e| e.to_string())?;
+    let mut libs = BTreeMap::new();
+    let mut left = 64 << 20;
+    for set in &file.tilesets {
+        if set.pixels.is_some() {
+            continue;
+        }
+        let [id, _] = set.external.ok_or("missing tileset data")?;
+        let path = &file
+            .externals
+            .get(&id)
+            .filter(|r| r.kind == 1)
+            .ok_or("missing tileset link")?
+            .path;
+        if !tile_asset_path(path) {
+            return Err("invalid external tileset document path".into());
+        }
+        if libs.contains_key(path) {
+            continue;
+        }
+        if libs.len() >= 64 {
+            return Err("more than 64 external tileset documents".into());
+        }
+        let name = source
+            .rsplit_once('/')
+            .map_or_else(|| path.clone(), |(dir, _)| format!("{dir}/{path}"));
+        let raw = bytes_at(&name, left)?;
+        left = left
+            .checked_sub(raw.len())
+            .ok_or("external tilesets exceed 64 MiB")?;
+        sources.insert(name, sha256_hex(&raw));
+        libs.insert(path.clone(), raw);
+    }
+    engine_aseprite::import::resolve_external_tilesets(
+        &mut file,
+        &libs
+            .iter()
+            .map(|(k, bytes)| (k.clone(), bytes.as_slice()))
+            .collect(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(file)
 }

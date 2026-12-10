@@ -23,3 +23,23 @@ Start the local Patina MCP host on your project. A writer can use the following 
 5. Call `sprite_reimport` to inspect current media and settings. Use `offset` and `limit` for long frame, clip or layer lists. Call `sprite_bind` with `source`, `sheet`, `clip`, `entity`, the scene’s `expected_revision` and `dry_run`. `scene_save` persists a committed scene binding.
 
 In Rust, native authoring tools can enable `engine_sprite/import-authoring` and use `engine_sprite::project::SpriteDocument`. Both Studio and MCP use this API. The playable engine uses `aseprite-native` or `sprite-import` and the scene source descriptor. [PNG recipe schema](../crates/engine_sprite_import/src/recipe.schema.json) · [Upstream Aseprite fixture provenance](../testdata/aseprite/README.md)
+
+## Place art and publish a playable scene
+
+Drop a sprite on the map, choose its sheet and clip, and click **Save and place sprite on canvas**. The position fields show world coordinates at the drop. Studio selects the new entity. Scene Undo and Redo remove and restore that placement with its original ID. Import Undo and Redo control the asset settings separately. Play mode animates the selected clips. The viewport reloads changed project sources and keeps the last good pixels if a replacement cannot be decoded.
+
+For native Aseprite tile layers, expand **Tile Set import**, select a frame and inspect its grids and cells. **Save and place tilemap on canvas** uses the tilemap renderer’s authored layer positions, embedded atlases and visibility settings. External tile documents must be declared by the source and present at their relative project paths. The inspector reports unsupported geometry or missing tileset data.
+
+Choose **File → Export playable 2D web scene**. Studio writes the current scene and its referenced source files to a new `exports/web-…/` directory. Upload that directory to a static web host or serve it locally over HTTP. The packaged SDK includes the required player. In a source checkout, build it with `cargo xtask web-build --example authored_scene`. The player opens on the first placed sprite. Use **WASD** or the **arrow keys** to move it, and **Tab** to select and center the next actor. This player covers imported sprite animations and native Aseprite tilemaps. A game using custom behavior systems or Studio’s separate sample-map drawing rules needs its own engine entry point.
+
+MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap` and `scene_export_web`. Placement supports dry-run and commit against the current scene revision. Persist with `scene_save`. For shell automation, pipe an array of the same tool calls into `patina-mcp --batch --write --project <folder> --scene <map.scene.json>`. For a saved sprite and a fresh scene session, the complete placement and export commands are:
+
+```json
+[
+  {"name":"sprite_place","arguments":{"source":"sprites/pilot/pilot.sprite.json","sheet":"merged","clip":"default","position":[48,32],"expected_revision":"0","dry_run":false}},
+  {"name":"scene_save","arguments":{"expected_revision":"1"}},
+  {"name":"scene_export_web","arguments":{"expected_revision":"1"}}
+]
+```
+
+The export returns the entry path and SHA-256 of every published file. Identical input reuses the verified export. Original project media and previous export directories remain available.

@@ -16,7 +16,11 @@ Select **Play** in Studio to explore the map. Stop play mode to edit the map and
 ./patina-studio --project templates/Meadowbrook --verify-replay examples/starter-replay
 ```
 
-## Build and export a game
+## Export your own sprite scene
+
+Open a project, drop a PNG or native Aseprite file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export playable 2D web scene** and serve the displayed folder over HTTP. This path uses the included web player and works without Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
+
+## Build and export a Rust game
 
 The full Rust workspace is in `sdk/`. The `overworld` executable is a standalone 2D example. Its Rust source and editable LDtk map are in `sdk/crates/engine/examples/`, alongside examples of sprites, lighting, UI and audio. Install Rust with rustup (see the minimum version in `sdk/Cargo.toml`). Native compilation also requires the system compiler and development libraries listed in `sdk/README.md`. Cargo downloads the locked dependencies on the first build.
 
@@ -34,7 +38,7 @@ rustup target add wasm32-unknown-unknown
 ./patina-build web-serve --example overworld --release --port 8080
 ```
 
-Open the local URL printed by the server. Publish the generated `sdk/target/web-dist/overworld/` directory on any static web server. If you configure a different Cargo target directory, look for `web-dist/overworld/` there. The web export packages Rust game examples. Studio’s Play command previews saved authoring projects.
+Open the local URL printed by the server. Publish the generated `sdk/target/web-dist/overworld/` directory on any static web server. If you configure a different Cargo target directory, look for `web-dist/overworld/` there.
 
 For local automation, start the bundled stdio MCP server with `./patina-mcp --stdio --project templates/Meadowbrook --scene scenes/meadowbrook.scene.json`. Supply `--write` for an authoring session that can save edits.
 

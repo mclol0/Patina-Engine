@@ -2,22 +2,25 @@
 //! Native settings sit beside their .ase/.aseprite source; PNG .sprite.json files reference
 //! ordinary PNGs by project-relative path. The runtime cooks the same authoritative inputs.
 mod bundle;
+pub mod export;
 mod files;
 pub use bundle::SourceFile;
 mod preview;
+mod tilemap;
 use engine_aseprite::import::ImportSettings;
 use engine_scene::{
     ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
     sprite_source::{asset_path, native},
 };
 use engine_sprite_import::{Clip, Recipe};
-pub use preview::Preview;
+pub use preview::{Playback, Preview};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     any::Any,
     path::{Path, PathBuf},
 };
+pub use tilemap::place as place_tilemap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -122,17 +125,20 @@ impl SpriteDocument {
     }
     fn cook(&self, definition: &Value) -> Result<Preview, String> {
         preview::cook(&self.source, definition, |name, max| {
-            if let Some(b) = &self.bundle
-                && !b.installed
-                && let Some(bytes) = b.media.get(name)
-            {
-                if bytes.len() > max {
-                    return Err(format!("{name} exceeds source limit"));
-                }
-                return Ok(bytes.clone());
-            }
-            files::read(&self.root, name, max)
+            self.read_source(name, max)
         })
+    }
+    fn read_source(&self, name: &str, max: usize) -> Result<Vec<u8>, String> {
+        if let Some(b) = &self.bundle
+            && !b.installed
+            && let Some(bytes) = b.media.get(name)
+        {
+            if bytes.len() > max {
+                return Err(format!("{name} exceeds source limit"));
+            }
+            return Ok(bytes.clone());
+        }
+        files::read(&self.root, name, max)
     }
     fn require(&self, revision: u64) -> Result<(), String> {
         if self.revision() != revision {
@@ -295,18 +301,7 @@ pub fn binding(
     entity: engine_scene::SceneEntityId,
     selection: &engine_scene::sprite_source::SpriteSource,
 ) -> Result<Vec<engine_scene::command_bus::SceneEdit>, String> {
-    selection.validate()?;
-    let preview = SpriteDocument::open(root, &selection.source)?.preview()?;
-    if !preview
-        .clips
-        .iter()
-        .any(|c| c["sheet"] == selection.sheet && c["id"] == selection.clip)
-    {
-        return Err(format!(
-            "no clip {} on sheet {} in {}",
-            selection.clip, selection.sheet, selection.source
-        ));
-    }
+    validate_binding(root, selection)?;
     Ok([
         ("source", &selection.source),
         ("sheet", &selection.sheet),
@@ -319,4 +314,32 @@ pub fn binding(
         value: json!(v),
     })
     .into())
+}
+
+pub fn validate_binding(
+    root: &Path,
+    selection: &engine_scene::sprite_source::SpriteSource,
+) -> Result<(), String> {
+    selection.validate()?;
+    let preview = SpriteDocument::open(root, &selection.source)?.preview()?;
+    if !preview
+        .clips
+        .iter()
+        .any(|c| c["sheet"] == selection.sheet && c["id"] == selection.clip)
+    {
+        return Err(format!(
+            "no clip {} on sheet {} in {}",
+            selection.clip, selection.sheet, selection.source
+        ));
+    }
+    Ok(())
+}
+
+pub fn place_sprite(
+    root: &Path,
+    position: [f32; 2],
+    sprite: engine_scene::sprite_source::SpriteSource,
+) -> Result<engine_scene::command_bus::SceneEdit, String> {
+    validate_binding(root, &sprite)?;
+    Ok(engine_scene::command_bus::SceneEdit::PlaceSprite { position, sprite })
 }

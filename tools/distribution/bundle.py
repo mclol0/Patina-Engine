@@ -15,6 +15,8 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+
+from authored_smoke import author
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +35,9 @@ TOOLS = {
     "xtask": "patina-build",
     "examples/overworld": "overworld",
 }
+PLAYER_FILES = ("index.html", "authored_scene.js", "authored_scene_bg.wasm", "icon-192.png", "icon-512.png", "manifest.webmanifest")
 SDK_FILES = {
+    "docs/dynamics-spike.md", "docs/sprite-import.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
     "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",
@@ -170,6 +174,10 @@ def build(tag, binary_dir, out):
         suffix = ".exe" if os.name == "nt" else ""
         for source, dest in TOOLS.items():
             shutil.copy2(binary_dir / (source + suffix), stage / (dest + suffix))
+        player = binary_dir.parent / "web-dist" / "authored_scene"
+        (stage / "player").mkdir()
+        for name in PLAYER_FILES:
+            shutil.copy2(player / name, stage / "player" / name)
         if platform.system() == "Darwin":
             assemble_macos_app(stage, tag)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
@@ -238,6 +246,10 @@ def verify(tag, archives, scratch, render):
         studio = bundle / ("patina-studio" + suffix)
         project = bundle / "templates" / "Meadowbrook"
         verify_mcp(bundle / ("patina-mcp" + suffix), project, where)
+        game = author(bundle / ("patina-mcp" + suffix), where / "authored-project", sdk / "testdata" / "aseprite")
+        if checksum(game / "authored_scene_bg.wasm") != checksum(bundle / "player" / "authored_scene_bg.wasm"):
+            raise ValueError("installed authoring tool used a different player")
+        print(f"Packaged and reloaded authored scene at {game}")
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:

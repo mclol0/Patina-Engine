@@ -53,6 +53,24 @@ impl Sprites {
     }
     pub fn call(&mut self, root: &Path, name: &str, args: Value, writer: bool) -> ToolResult {
         match name {
+            "sprite_tilemap" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Tiles {
+                    source: String,
+                    #[serde(default)]
+                    frame: u32,
+                    #[serde(default)]
+                    include_hidden: bool,
+                    #[serde(default)]
+                    offset: u32,
+                    limit: Option<u32>,
+                }
+                let a: Tiles = arguments(args)?;
+                self.doc(root, &a.source)?
+                    .tilemap(a.frame, a.include_hidden, a.offset, a.limit.unwrap_or(64))
+                    .map_err(|e| issue(&a.source, e))
+            }
             "sprite_import_stage" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -157,7 +175,49 @@ pub fn tools() -> Vec<Tool> {
         json!({"source":path,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}}),
         vec!["source"],
     );
+    let position = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}});
     vec![
+        Tool {
+            name: "sprite_place",
+            description: "Place a saved sprite clip on the canvas at world pixel coordinates. Returns the stable scene entity ID.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"source":path,"sheet":{"type":"string"},"clip":{"type":"string"},"position":position,"expected_revision":rev,"dry_run":{"type":"boolean"}}),
+                vec![
+                    "source",
+                    "sheet",
+                    "clip",
+                    "position",
+                    "expected_revision",
+                    "dry_run",
+                ],
+            ),
+        },
+        Tool {
+            name: "sprite_tilemap",
+            description: "Inspect a native tilemap's layers, tileset pixels and a bounded page of cells.",
+            access: Access::Read,
+            input: object(
+                json!({"source":path,"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}}),
+                vec!["source"],
+            ),
+        },
+        Tool {
+            name: "sprite_place_tilemap",
+            description: "Place a validated native tilemap frame with its authored layer grids on the canvas.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"source":path,"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"},"position":position,"expected_revision":rev,"dry_run":{"type":"boolean"}}),
+                vec![
+                    "source",
+                    "frame",
+                    "include_hidden",
+                    "position",
+                    "expected_revision",
+                    "dry_run",
+                ],
+            ),
+        },
         Tool {
             name: "sprite_import_stage",
             description: "Prepare one native source or ordered project PNGs in a new sprites/name asset bundle; save publishes all original files and metadata together.",
@@ -246,5 +306,55 @@ pub fn binding_args(root: &Path, args: Value) -> ToolResult {
     let edits = engine_sprite::project::binding(root, id, &r).map_err(|e| issue(&r.source, e))?;
     Ok(
         json!({"label":"Bind sprite animation","expected_revision":a.expected_revision,"dry_run":a.dry_run,"edits":edits}),
+    )
+}
+
+pub fn placement_args(name: &str, args: Value) -> ToolResult {
+    use engine_scene::sprite_source::{SpriteSource, TileSource};
+    let (edit, revision, dry) = if name == "sprite_place" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Place {
+            source: String,
+            sheet: String,
+            clip: String,
+            position: [f32; 2],
+            expected_revision: String,
+            dry_run: bool,
+        }
+        let a: Place = arguments(args)?;
+        let edit = engine_scene::command_bus::SceneEdit::PlaceSprite {
+            position: a.position,
+            sprite: SpriteSource {
+                source: a.source,
+                sheet: a.sheet,
+                clip: a.clip,
+            },
+        };
+        (edit, a.expected_revision, a.dry_run)
+    } else {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Place {
+            source: String,
+            frame: u32,
+            include_hidden: bool,
+            position: [f32; 2],
+            expected_revision: String,
+            dry_run: bool,
+        }
+        let a: Place = arguments(args)?;
+        let edit = engine_scene::command_bus::SceneEdit::PlaceTilemap {
+            position: a.position,
+            tilemap: TileSource {
+                source: a.source,
+                frame: a.frame,
+                include_hidden: a.include_hidden,
+            },
+        };
+        (edit, a.expected_revision, a.dry_run)
+    };
+    Ok(
+        json!({"label":"Place imported artwork","expected_revision":revision,"dry_run":dry,"edits":[edit]}),
     )
 }

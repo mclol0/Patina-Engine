@@ -1538,6 +1538,7 @@ dependencies = [
  "engine_render",
  "engine_scene",
  "engine_sprite_import",
+ "engine_tilemap",
  "glam 0.34.3",
  "png",
  "serde",

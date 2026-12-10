@@ -490,6 +490,23 @@ impl SceneDocument {
         Some((origin, width, height, cells))
     }
 
+    /// Preview the stable ID a placement will use, even in older documents with a stale counter.
+    pub fn next_placement_id(&self) -> Result<SceneEntityId, SceneSdkError> {
+        let mut next = self.next_entity_id.max(1);
+        for (id, _) in self.entities.range(SceneEntityId(next)..) {
+            if id.0 != next {
+                break;
+            }
+            next = next
+                .checked_add(1)
+                .ok_or_else(|| SceneSdkError::Io("scene entity IDs exhausted".into()))?;
+        }
+        if next == u64::MAX {
+            return Err(SceneSdkError::Io("scene entity IDs exhausted".into()));
+        }
+        Ok(SceneEntityId(next))
+    }
+
     /// Allocates a fresh unique `SceneEntityId`.
     pub fn allocate_entity_id(&mut self) -> SceneEntityId {
         if self.next_entity_id == 0 {

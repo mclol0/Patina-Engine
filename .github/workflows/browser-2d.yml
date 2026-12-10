@@ -24,6 +24,8 @@ jobs:
             verify: tools/dynamics_verify/depot.mjs
           - example: echo_quarry
             verify: tools/audio_verify/quarry.mjs
+          - example: authored_scene
+            verify: tools/aseprite_verify/authored.mjs
           - example: aseprite_desk
             verify: tools/aseprite_verify/desk.mjs
           - example: polyglot_menu
@@ -72,6 +74,11 @@ jobs:
         run: node --test tools/lighting_verify/presentation.test.mjs
       - name: Build the browser scene
         run: cargo run --locked -p xtask -- web-build --example "${{ matrix.example }}"
+      - name: Export a scene using the actual project tools
+        if: matrix.example == 'authored_scene'
+        run: |
+          cargo build --locked -p engine_mcp --bin patina-mcp
+          python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
       - name: Verify primary WebGPU presentation and input
         id: webgpu
         env:
