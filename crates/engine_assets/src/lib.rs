@@ -3,6 +3,9 @@
 //! `AssetManifest` with cache-busting filenames, per-area streaming bundles, and desktop hot-reload
 //! (`engine-seams-v1` seam `(e)`).
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_png;
+
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -577,13 +580,7 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
     }
 }
 
-type DecodeAndApplyFn =
-    Box<dyn FnOnce(&mut AssetServer, Result<(Vec<u8>, Option<Vec<u8>>), String>) + Send>;
-
-struct CompletedFetch {
-    apply: DecodeAndApplyFn,
-    result: Result<(Vec<u8>, Option<Vec<u8>>), String>,
-}
+type CompletedFetch = Box<dyn FnOnce(&mut AssetServer) + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
 type ReloadFn = Box<dyn FnMut(&Path) -> Option<CompletedFetch> + Send + Sync>;
@@ -731,9 +728,28 @@ impl AssetServer {
 
     /// Loads a PNG `ImageAsset` asynchronously (web `fetch` or desktop disk + hot-reload).
     pub fn load_image(&mut self, logical_path: &str) -> ImageHandle {
-        self.load_with_decoder(logical_path, None, |bytes, _meta, _path| {
-            ImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
-        })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.load_with_decoder(logical_path, None, |bytes, _meta, _path| {
+                ImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (handle, url) = match self.reserve_path(logical_path) {
+                Ok(new) => new,
+                Err(existing) => return existing,
+            };
+            let id = handle.id();
+            let queue = Arc::clone(&self.completed_queue);
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = browser_png::load(&url).await;
+                queue.lock().unwrap().push(Box::new(move |server| {
+                    server.finish_decoded(id, false, || result);
+                }));
+            });
+            handle
+        }
     }
 
     /// Loads a PNG-8 `IndexedImageAsset` (`R8` raw palette indices without RGBA expansion).
@@ -818,27 +834,12 @@ impl AssetServer {
         T: Asset,
         F: Fn(Vec<u8>, Option<Vec<u8>>, &str) -> Result<T, String> + Send + Sync + 'static,
     {
-        if let Some(existing) = self
-            .storage::<T>()
-            .and_then(|s| s.handles.get(&s.by_path.get(logical_path)?.raw).cloned())
-        {
-            return existing;
-        }
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let handle = Handle::new(id);
-        let resolved_rel = self.manifest.resolve(logical_path).to_owned();
-        let full_url_or_path = join_base(&self.base_dir, &resolved_rel);
+        let (handle, full_url_or_path) = match self.reserve_path(logical_path) {
+            Ok(new) => new,
+            Err(existing) => return existing,
+        };
         let sidecar_full =
             optional_sidecar.map(|s| join_base(&self.base_dir, self.manifest.resolve(s)));
-
-        {
-            let store = self.storage_mut::<T>();
-            store.handles.insert(id, handle.clone());
-            store.states.insert(id, AssetLoadState::Loading);
-            store.by_path.insert(logical_path.to_owned(), handle.id());
-        }
-
         let decoder = Arc::new(decoder);
         let logical_owned = logical_path.to_owned();
 
@@ -856,15 +857,14 @@ impl AssetServer {
             let handle_init = handle.id();
             let decoder_init = Arc::clone(&decoder);
             let path_init = logical_owned.clone();
-            let apply_init: DecodeAndApplyFn = Box::new(move |server, res| {
-                server.finish_decoded(handle_init, false, || {
-                    res.and_then(|(b, m)| decoder_init(b, m, &path_init))
-                });
-            });
-            self.completed_queue.lock().unwrap().push(CompletedFetch {
-                apply: apply_init,
-                result: initial_res,
-            });
+            self.completed_queue
+                .lock()
+                .unwrap()
+                .push(Box::new(move |server| {
+                    server.finish_decoded(handle_init, false, || {
+                        initial_res.and_then(|(b, m)| decoder_init(b, m, &path_init))
+                    });
+                }));
 
             // Register desktop hot-reload file watcher entry!
             let mtime = std::fs::metadata(&disk_path)
@@ -874,7 +874,7 @@ impl AssetServer {
             let decoder_watch = Arc::clone(&decoder);
             let path_watch = logical_owned;
             self.watched_files.push(WatchedFile {
-                asset_id: id,
+                asset_id: handle.id().raw,
                 disk_path,
                 last_modified: mtime,
                 reload: Box::new(move |p: &Path| {
@@ -883,13 +883,9 @@ impl AssetServer {
                     let h = handle_watch;
                     let dec = Arc::clone(&decoder_watch);
                     let pw = path_watch.clone();
-                    Some(CompletedFetch {
-                        apply: Box::new(move |server, res| {
-                            server
-                                .finish_decoded(h, true, || res.and_then(|(b, m)| dec(b, m, &pw)));
-                        }),
-                        result: Ok((bytes, meta)),
-                    })
+                    Some(Box::new(move |server| {
+                        server.finish_decoded(h, true, || dec(bytes, meta, &pw));
+                    }))
                 }),
             });
         }
@@ -911,19 +907,41 @@ impl AssetServer {
                     }
                     Err(e) => Err(e),
                 };
-                let apply: DecodeAndApplyFn = Box::new(move |server, r| {
+                queue.lock().unwrap().push(Box::new(move |server| {
                     server.finish_decoded(handle_web, false, || {
-                        r.and_then(|(b, m)| decoder(b, m, &logical_owned))
+                        full_res.and_then(|(b, m)| decoder(b, m, &logical_owned))
                     });
-                });
-                queue.lock().unwrap().push(CompletedFetch {
-                    apply,
-                    result: full_res,
-                });
+                }));
             });
         }
 
         handle
+    }
+
+    /// Reserve a new id and resolved URL, or reuse the pending/resident handle at this path.
+    fn reserve_path<T: Asset>(
+        &mut self,
+        logical_path: &str,
+    ) -> Result<(Handle<T>, String), Handle<T>> {
+        if let Some(existing) = self
+            .storage::<T>()
+            .and_then(|s| s.handles.get(&s.by_path.get(logical_path)?.raw).cloned())
+        {
+            return Err(existing);
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let handle = Handle::new(id);
+        let full_url_or_path = join_base(&self.base_dir, self.manifest.resolve(logical_path));
+
+        {
+            let store = self.storage_mut::<T>();
+            store.handles.insert(id, handle.clone());
+            store.states.insert(id, AssetLoadState::Loading);
+            store.by_path.insert(logical_path.to_owned(), handle.id());
+        }
+
+        Ok((handle, full_url_or_path))
     }
 
     fn finish_decoded<T: Asset>(
@@ -995,7 +1013,7 @@ impl AssetServer {
         let completed: Vec<CompletedFetch> =
             self.completed_queue.lock().unwrap().drain(..).collect();
         for job in completed {
-            (job.apply)(self, job.result);
+            job(self);
         }
 
         for storage in self.storages.values_mut() {
@@ -1038,6 +1056,11 @@ fn join_base(base: &str, rel: &str) -> String {
 
 #[cfg(target_arch = "wasm32")]
 async fn fetch_bytes_web(url: &str) -> Result<Vec<u8>, String> {
+    Ok(fetch_web_array(url).await?.to_vec())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_web_array(url: &str) -> Result<js_sys::Uint8Array, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
@@ -1053,8 +1076,7 @@ async fn fetch_bytes_web(url: &str) -> Result<Vec<u8>, String> {
     let buf_val = JsFuture::from(buf_promise)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    let u8_arr = js_sys::Uint8Array::new(&buf_val);
-    Ok(u8_arr.to_vec())
+    Ok(js_sys::Uint8Array::new(&buf_val))
 }
 
 /// Plugin registering `AssetServer` and pumping async completions + hot-reload every `PreUpdate`.

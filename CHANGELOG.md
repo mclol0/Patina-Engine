@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- The browser asset loader can decode eligible opaque PNGs with ImageBitmap. Indexed, translucent, tagged and high-depth images keep the engine decoder to preserve artwork bytes.
+
 - `cargo xtask atlas-pack <output.json> <input-directory>` packs trimmed PNGs without rotation into a bounded WebGL2 atlas. Runtime frame origins are preserved, including for empty sprites.
 
 - Local replay journals hold sparse gameplay inputs and ordered intents. Studio can replay a pinned session from tick zero against the original authored project and report the first divergent 60-tick state hash.

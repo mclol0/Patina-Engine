@@ -1101,6 +1101,7 @@ dependencies = [
 name = "engine_assets"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "engine_core",
  "js-sys",
  "log",

@@ -21,4 +21,11 @@ thiserror.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Blob", "ImageBitmap", "ImageBitmapOptions", "ColorSpaceConversion", "PremultiplyAlpha",
+    "CanvasRenderingContext2d", "ImageData",
+] }
+crc32fast = "1"
+
+[dev-dependencies]
+crc32fast = "1"
