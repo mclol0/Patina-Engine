@@ -192,6 +192,10 @@ Keep transport, simulation mode and hosting independently selectable. Use native
 
 Treat speed as a release requirement. Publish measured per-mode budgets on named hardware for transport overhead, p95/p99 tick time, bandwidth, memory and allocation. Test adverse networks, bounded decoding, reconnects and custom backends. Redesign any protection that misses its budget and rerun both performance and security tests. Use reviewed TLS 1.3 and authenticated encryption for network traffic. The server validates player intent and controls state, interest and resource limits. Authentication belongs to the game. Keep the engine standalone.
 
+## Engine feature coverage
+
+The long-term goal is feature coverage and quality beyond Unity and Unreal, starting with 2D. Count a feature when a creator can use it in Studio, through the shared MCP interface and in a game, with regression tests and measured performance. Prioritize the first playable hour, from importing and editing a sprite to animating it, adding physics and publishing a game. Later milestones cover skeletal animation, IK, sprite swaps, layered PSD import and spline terrain. Console distribution, XR support and storefronts require separate platform programmes and acceptance.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
