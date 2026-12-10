@@ -73,26 +73,44 @@ impl ScreenTransition {
 #[derive(Default)]
 pub(crate) struct FlashLimiter {
     last: Option<Instant>,
-    request: Option<(u64, bool)>,
+    request: Option<FlashFrame>,
 }
+struct FlashFrame {
+    id: u64,
+    coverage: f32,
+    accepted: bool,
+}
+
 impl FlashLimiter {
-    pub fn allow(&mut self, id: u64, now: Instant, enabled: bool) -> bool {
-        if let Some((previous, accepted)) = self.request
-            && previous == id
-        {
-            let allow = accepted && enabled;
-            self.request = Some((id, allow));
-            return allow;
-        }
-        let allow = enabled
-            && self.last.is_none_or(|last| {
-                now.saturating_duration_since(last) >= Duration::from_nanos(333_333_334)
-            });
-        if allow {
-            self.last = Some(now);
-        }
-        self.request = Some((id, allow));
-        allow
+    pub fn interrupt(&mut self) {
+        self.request = None;
+    }
+
+    pub fn allow(&mut self, id: u64, coverage: f32, now: Instant, enabled: bool) -> bool {
+        // A flash only fades. Restoring an earlier clone can brighten it again without
+        // changing its ID. An intervening frame without a flash also ends continuity.
+        let accepted = match &self.request {
+            Some(previous) if previous.id == id && coverage <= previous.coverage => {
+                previous.accepted && enabled
+            }
+            _ => {
+                let ready = self.last.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= Duration::from_nanos(333_333_334)
+                });
+                if enabled && ready {
+                    self.last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        self.request = Some(FlashFrame {
+            id,
+            coverage,
+            accepted,
+        });
+        accepted
     }
 }
 
@@ -106,17 +124,32 @@ mod tests {
         let mut accepted = Vec::new();
         for i in 0..2500 {
             let now = start + Duration::from_millis(i);
-            if gate.allow(i, now, true) {
+            if gate.allow(i, 1., now, true) {
                 accepted.push(i);
-                assert!(gate.allow(i, now, true));
+                assert!(gate.allow(i, 1., now, true));
             }
         }
         assert_eq!(accepted[0..4], [0, 334, 668, 1002]);
         for span in accepted.windows(4) {
             assert!(span[3] - span[0] > 1000);
         }
-        assert!(!gate.allow(3000, start + Duration::from_secs(3), false));
-        assert!(!gate.allow(3000, start + Duration::from_secs(4), true));
+        assert!(!gate.allow(3000, 1., start + Duration::from_secs(3), false));
+        assert!(!gate.allow(3000, 1., start + Duration::from_secs(4), true));
+    }
+
+    #[test]
+    fn restored_flash_cannot_bypass_the_onset_interval() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut gate = FlashLimiter::default();
+        assert!(gate.allow(9, 1., at(0), true));
+        assert!(gate.allow(9, 0.2, at(10), true));
+        assert!(!gate.allow(9, 1., at(20), true));
+        assert!(!gate.allow(9, 0.5, at(25), true));
+        gate.interrupt();
+        assert!(!gate.allow(9, 0.1, at(250), true));
+        gate.interrupt();
+        assert!(gate.allow(9, 0.1, at(334), true));
     }
 
     #[test]

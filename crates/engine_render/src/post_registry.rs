@@ -279,10 +279,17 @@ impl PostPassRegistry {
         gpu: &GpuContext,
         enc: &mut wgpu::CommandEncoder,
         scene: &SceneTarget,
-        t: &ScreenTransition,
+        transition: Option<&ScreenTransition>,
         flash_enabled: bool,
     ) -> u32 {
+        let Some(t) = transition else {
+            self.flash.interrupt();
+            return 0;
+        };
         let strength = t.coverage();
+        if t.kind != TransitionKind::Flash || strength <= 0. {
+            self.flash.interrupt();
+        }
         if strength <= 0. {
             return 0;
         }
@@ -290,7 +297,11 @@ impl PostPassRegistry {
             TransitionKind::Wipe => (1., 0., None),
             TransitionKind::Mosaic { block_px } => (2., (*block_px).clamp(1, 4096) as f32, None),
             TransitionKind::Custom(name) => (0., 0., Some(name.as_str())),
-            TransitionKind::Flash if !self.flash.allow(t.id, Instant::now(), flash_enabled) => {
+            TransitionKind::Flash
+                if !self
+                    .flash
+                    .allow(t.id, strength, Instant::now(), flash_enabled) =>
+            {
                 return 0;
             }
             TransitionKind::Flash | TransitionKind::Fade => (0., 0., None),

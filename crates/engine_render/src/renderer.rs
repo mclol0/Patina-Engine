@@ -995,19 +995,17 @@ impl Renderer {
                     draw_calls += 1;
                 }
                 RenderPhase::Transition => {
-                    if let Some(t) = res.get::<crate::ScreenTransition>() {
-                        let flash_enabled = !viewport.reduced_motion
-                            && res
-                                .get::<engine_core::EffectPreferences>()
-                                .is_none_or(|p| p.flash);
-                        draw_calls += self.post_registry.transition(
-                            &self.gpu,
-                            &mut encoder,
-                            self.scene.current(),
-                            t,
-                            flash_enabled,
-                        );
-                    }
+                    let flash_enabled = !viewport.reduced_motion
+                        && res
+                            .get::<engine_core::EffectPreferences>()
+                            .is_none_or(|p| p.flash);
+                    draw_calls += self.post_registry.transition(
+                        &self.gpu,
+                        &mut encoder,
+                        self.scene.current(),
+                        res.get::<crate::ScreenTransition>(),
+                        flash_enabled,
+                    );
                 }
                 p if use_post && RenderPhase::POST_STACK.contains(&p) => {
                     draw_calls += self.post_registry.native(
