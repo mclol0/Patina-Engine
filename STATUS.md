@@ -18,6 +18,10 @@ Studio and MCP share sprite import, clip selection and reimport history. Aseprit
 
 The optional 2D dynamics backend adds 363,596 Brotli bytes to the depot comparison build. Its 67-body replay produced identical sampled body/contact data across native and WASI. The default game keeps the existing kinematic path. [Physics measurements and reproduction](docs/dynamics-spike.md)
 
+An authored project can now export imported sprite and tilemap content to a relocatable browser player. The release player compressed to 1.210 MiB. The same placed artwork matched its source pixels in Studio and both browser renderers. [Sprite import and export](docs/sprite-import.md)
+
+Signal Ferry pairs a keyboard and up to four total local seats with independent bindings, prompts and haptic intensity. Browser tests checked device routing, movement, a script-generated motor request, muting and reconnection. Physical controller evaluation is open. [Play Signal Ferry](crates/engine/examples/signal_ferry/README.md)
+
 ## Subsystem & Milestone Matrix
 
 | Track / Subsystem | Crates & Tools | Native Desktop (Windows / Linux) | WebAssembly (`wasm32-unknown-unknown` / `wasip1`) | Status |

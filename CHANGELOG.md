@@ -6,6 +6,10 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Four local players can pair controllers, rebind actions, reconnect, share a camera and set their own haptic intensity. Signal Ferry uses the normal gamepad API and routes scripted bell cues to one player's motors.
+
+- Studio and MCP place imported sprites and Aseprite tile layers in a new scene. The SDK exports that scene to a standalone web player. Linked tilesets reload through an explicit project dependency list.
+
 - Games can opt into fixed-tick 2D box and circle dynamics, collision materials, sensors and hinges. The depot connects the existing kinematic character to a crate scale and a seven-pin bridge. Studio and MCP edit the same body and joint descriptors.
 
 - Studio and MCP share source import, preview, clip editing and undoable reimport for native Aseprite, PNG sheets and individual PNG frames.
