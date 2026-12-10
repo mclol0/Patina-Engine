@@ -283,7 +283,7 @@ impl SpriteBatcher {
             let image_id = sprite.image.id().raw();
             let palette_id = sprite.palette.as_ref().map(|p| p.palette.id().raw());
             let size = match &sprite.palette {
-                None => self.ensure_image(gpu, sprite, assets),
+                None => self.ensure_plain_image(gpu, &sprite.image, assets),
                 Some(palette) => self.ensure_indexed(gpu, &sprite.image, &palette.palette, assets),
             };
             let Some(size) = size else {
@@ -408,20 +408,20 @@ impl SpriteBatcher {
     }
 
     /// Returns the image size, uploading it first if needed; `None` while not loaded/invalid.
-    fn ensure_image(
+    pub(crate) fn ensure_plain_image(
         &mut self,
         gpu: &GpuContext,
-        sprite: &ExtractedSprite,
+        image: &Handle<ImageAsset>,
         assets: &AssetServer,
     ) -> Option<UVec2> {
-        let id = sprite.image.id().raw();
+        let id = image.id().raw();
         if let Some(image) = self.images.get(&id) {
             return Some(image.size);
         }
         if self.rejected_images.contains(&id) {
             return None;
         }
-        let asset = assets.get(&sprite.image)?;
+        let asset = assets.get(image)?;
         match self.upload(gpu, asset) {
             Some(image) => {
                 let size = image.size;

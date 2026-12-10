@@ -107,6 +107,7 @@ mod math;
 pub mod mesh3d;
 mod overlay;
 pub mod palette;
+pub mod particles;
 mod phases;
 mod post;
 #[cfg(not(target_arch = "wasm32"))]

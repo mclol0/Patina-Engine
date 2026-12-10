@@ -66,8 +66,7 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - Introduce a single post-pass registry shared by 2D and 3D (preventing separate 2D/3D post chains).
   - Implement `RenderPhase::Transition` screen-space transitions (fade, wipe, pixel mosaic, flash, custom shader) and a global **WCAG `<= 3 Hz` photosensitivity flash limiter** + granular effect switches (shake, flash, zoom, pulse).
   - Implement optional `PostContactShadows` and `PostDepthOfField` passes.
-- [ ] **Shared 2D/3D GPU Particle System (`crates/engine_render`):**
-  - Build a WebGL2-safe instanced particle renderer (zero compute shaders, zero storage buffers) supporting 2D sprite & 3D billboard emitters, lifetime curves, bursts, and alpha/additive blending.
+- [x] **Instanced GPU particles for World2d** (`engine_render::particles`). Seeded fixed-tick sprite emitters support bursts, wind, size and color curves, and alpha and additive blending on WebGL2-class limits. 3D billboards and precipitation remain on track 1.
 - [x] **Deterministic 2D Atmosphere & Weather Simulator (`WeatherState` v2, `crates/engine_core`, `crates/engine_render`):**
   - `AtmospherePlugin` publishes game-authored weather fronts in fixed ticks. Serialized forecasts can seek to an authority tick or resume across a loop.
   - 2D fog uses authored opacity × weather density with an optional sRGB tint. Static scene fog is preserved when atmosphere is unconfigured. 3D material responses remain on track 1 (M8).

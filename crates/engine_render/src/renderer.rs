@@ -190,6 +190,7 @@ pub struct Renderer {
     /// One scene target per cached scene size (the unzoomed size and up to three zoom steps).
     scene: SceneCache,
     sprites: SpriteBatcher,
+    particles: Option<crate::particles::ParticlePass>,
     look: LookPasses,
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
@@ -241,6 +242,7 @@ impl Renderer {
             surface,
             scene,
             sprites,
+            particles: None,
             look: LookPasses::default(),
             composites: Vec::new(),
             ui_target: None,
@@ -637,6 +639,18 @@ impl Renderer {
                 .prepare_split(&self.gpu, &view, sprites, assets, shadow_split);
         #[cfg(feature = "mesh3d")]
         let (active, lights) = Self::filter_look_for_route_a2(active, lights, route_a2);
+        let particle_data = render_world
+            .get::<crate::particles::ExtractedParticles>()
+            .filter(|data| !data.is_empty());
+        #[cfg(feature = "mesh3d")]
+        let particle_data = particle_data.filter(|_| !route_a2);
+        if let Some(data) = particle_data {
+            self.particles
+                .get_or_insert_with(|| {
+                    crate::particles::ParticlePass::new(&self.gpu, &self.sprites)
+                })
+                .prepare(&self.gpu, &mut self.sprites, assets, data);
+        }
         let use_post = self.look.prepare(
             &self.gpu,
             &LookFrame {
@@ -787,6 +801,12 @@ impl Renderer {
                     };
                 }
                 RenderPhase::LightingAndGrade => {
+                    if particle_data.is_some()
+                        && let Some(particles) = &self.particles
+                    {
+                        draw_calls +=
+                            particles.encode(&mut encoder, self.scene.current(), &self.sprites);
+                    }
                     draw_calls += self.look.encode_grade(&mut encoder, self.scene.current());
                 }
                 RenderPhase::CompositeUpscale => {

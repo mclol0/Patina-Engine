@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Seeded 2D particle emitters support fixed-tick bursts, weather wind and GPU-interpolated lifetime curves. Alpha and additive particles draw before scene grading and UI.
+
 - Patina Studio imports PNG and Aseprite sheets with clip preview, edits prefab documents, and supports multi-entity selection and copy/paste tile stamps.
 
 - Camera-driven area bundles prefetch scenes, prefabs, LDtk chunks and tilesets. Publication waits for dependencies, failed arrivals can be retried, and shared assets survive while handles are live.
