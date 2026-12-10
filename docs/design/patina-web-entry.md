@@ -1,3 +1,5 @@
+> **Retired design.** Patina ships as a standalone engine and editor. This document is historical and must not be used to design or integrate engine features. See the [current roadmap](../../TODO.md).
+
 # Patina's public browser player
 
 **Decision · 2026-11-30.** A creator publishes a project. The Hub chooses which JavaScript loader and WebAssembly player run it. The same rule applies to private previews, unlisted links and public games. A hosted preview opened by a collaborator crosses the same trust boundary as a public launch.

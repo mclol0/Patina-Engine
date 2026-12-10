@@ -1,3 +1,5 @@
+> **Retired design.** Patina ships as a standalone engine and editor. This document is historical and must not be used to design or integrate engine features. See the [current roadmap](../../TODO.md).
+
 # Patina's game hub and desktop client
 
 **Product direction · 2026-11-30.** A player discovers a game, opens its page, and plays it. A creator opens the same game's project in Patina Studio, changes a behavior in Patina Script, tests it, and publishes an update to that page. Guides, reusable libraries and a community around each game let players become creators. “Patina Hub” is a working name.

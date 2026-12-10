@@ -1,3 +1,5 @@
+> **Retired design.** Patina ships as a standalone engine and editor. This document is historical and must not be used to design or integrate engine features. See the [current roadmap](../../TODO.md).
+
 # Patina platform: visual direction
 
 **Owner:** Claude (visual design). **Product brief:** [patina-platform.md](../design/patina-platform.md) (product lead). **Design system:** [Patina Studio design system](../studio-design/design-system.md). **Status:** v1, 2026-11-30. Task T-33.

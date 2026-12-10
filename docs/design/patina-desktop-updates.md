@@ -1,3 +1,5 @@
+> **Retired design.** Patina ships as a standalone engine and editor. This document is historical and must not be used to design or integrate engine features. See the [current roadmap](../../TODO.md).
+
 # Automatic updates for Patina Desktop
 
 **Proposed desktop client design.** Patina checks for updates at startup and periodically while open. It downloads an eligible release in the background, activates it automatically at the next ordinary launch, and offers **Restart to update** for anyone who wants it sooner. A running game or unsaved Studio draft defers activation until the user finishes or saves and closes it.

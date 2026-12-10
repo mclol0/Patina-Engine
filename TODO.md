@@ -1,8 +1,47 @@
 # Patina Engine — Roadmap & TODO
 
-Checked entries describe work verified on the local `main` branch. The December 10 2D changes await publication by a maintainer with write access.
+The original 2D batch is on public `main`. Checked entries record tested runtime or desktop paths. Shared command and MCP coverage for existing Studio paths is tracked separately below.
 
-The current priority is 2D. Target-device lighting measurements and the external debugger acceptance gates are listed below. M7–M9, Studio E4, 3D debugger pins and networking N1–N3 are deferred.
+The current priority is 2D. Target-device lighting and debugger acceptance gates are listed below. M7–M9, Studio E4, 3D debugger pins and networking N1–N3 are deferred.
+
+---
+
+## Expanded 2D work
+
+The initial lighting, collision, streaming and editor work predates this expansion. Finish the 2D runtime first. Build the serializable command foundation alongside it so existing tools can gain parity before more Studio or scripting panels land. Use [the handoff](docs/HANDOFF.md) for the current slice.
+
+| Phase | Deliverable | Acceptance |
+|---|---|---|
+| 2D-A Foundations | Fixed-tick tween sequences and curves, keyed localization, atomic versioned save slots and migrations, profiling scopes and headless bot fixture | Replay scripted door/panel/prop movement on native and WASI. Switch menu and dialogue locale. Recover a prior save after interruption, then import browser progress on desktop. |
+| 2D-B Movement and brains | Weighted, deterministic grid A* and flow fields, dynamic blockers, behaviour trees, utility scoring and perception | Agents reroute when a door closes. Replay the same choices and routes across native/WASI. |
+| 2D-C World and look authoring | Runtime autotiling, chunk/collision/nav invalidation, authored WGSL materials and pipeline warm-up | Paint across a chunk boundary and verify neighbours, collision and paths. Exercise material fallbacks and prewarmed frames on WebGL2. |
+| 2D-D Scenes, words and access | Tick-scrubbable cinematics, MSDF/shaped bidirectional text and AccessKit focus/actions | Scrub and replay the same scene. Read mixed RTL/LTR dialogue, navigate a menu with keyboard and assistive technology. |
+| 2D-E Feel and optional dynamics | Isolated Rapier2D evaluation, occlusion/beat-aware audio, haptics and local player slots | Compare kinematic and optional dynamics on the fixed replay and size budgets. Exercise a door filter, musical transition and two independent controllers. |
+| 2D-F Shipping proof | Per-system frame budgets, privacy-allowlisted local crash bundles and play-test bots | CI catches a slowed system and broken route, and a local crash can be reproduced from its bundle. |
+
+**Shared world contracts.** An area has a persistent authored ID; a persistent entity is keyed by area and authored scene/entity ID. A save records mutations, removals and creations as an area delta, even after eviction. Reapply it only after the base assets load. Store neither transient ECS handles nor artwork in that delta. Audio uses the listener/emitter segment for a per-voice occlusion and filter hook and exposes a sample clock and beat position. Navigation reads tile costs, blockers and dirty chunks from the collision layer. Doors change blocker state, and the same segment queries serve line of sight and audio.
+
+### Shared commands, Studio and scripting
+
+Keep tooling dependencies outside the game and Wasm facade. Use generic reflected data tools where possible. Use headless CI demos for each phase; an editor panel remains unfinished until the same operation works through the shared bus. See [contributor rules](AGENTS.md).
+
+| Phase | Work and acceptance demo |
+|---|---|
+| MCP-0 | Versioned commands, revision checks, undoable atomic transactions, dry runs, permissions, audit and protocol transport. Inspect and edit a scene over stdio, undo it and compare Studio history. |
+| MCP-1 | Reflected schemas, query and patch, validation, tool discovery, documentation and jobs. Register a test component and exercise CRUD and undo without new MCP handlers. |
+| MCP-2 | Offscreen captures, annotations and diffs, deterministic play/input/step, snapshots and logs. Fix a visible scene defect and replay 60 seconds with the same digest. |
+| MCP-3 | Paint, autotile, prefab, import, animation, lighting, weather, script, UI and navigation operations. Build and play an authored level from its inputs. |
+| MCP-4 | Shared live Studio session, scoped access, leases, presence, conflict reporting and approvals. Two editors resolve a deliberate conflict and undo the accepted edit. |
+| MCP-5 | Build, export, test, profile and control the debugger. Freeze/resume, step exact ticks or until an event, field value or region condition, scrub the rolling replay, inspect ECS/logs and capture annotated frames at a tick. List/read/create/edit world pins, load or export a bundle by copied bug ID, and verify a fix by first divergent tick, state digest and screenshot diff. Debug/play state is isolated from authored documents. |
+| MCP-6 | From a clean checkout an agent builds, plays and exports a complete 2D level headlessly. Record missing commands for any manual intervention. |
+| MCP-7 (later) | Add 3D tools only after 2D. Build and capture a scene across rendering tiers. |
+| MCP-8 (later) | Versioned extensions, documentation, migration and compatibility tests for third-party toolsets. |
+
+**Distribution.** Ship one versioned Studio + SDK archive per Windows, macOS and Linux platform. Include starters, examples, tools, build/export instructions, licenses and checksums. Extract, launch, build and export before publishing a versioned release.
+
+**Memory64.** Desktop ships native 64-bit; wasm32 is the browser target. Rust lists wasm64 as Tier 3 with no distributed standard library. The current stable toolchain does not list a downloadable wasm64 target. The locked wasm-bindgen/web-sys, wgpu and winit stack needs an end-to-end browser proof before changing that. Keep stored sizes/offsets in u64, use checked conversions at host/JS/GPU boundaries, and check native/WASI digest parity and peak linear memory. Revisit on measured sustained memory pressure despite eviction, stable target-browser support, or upstream Rust and web dependency support. At that point trial a separately budgeted opt-in module with a tiny Memory64 validation probe, a wasm32 fallback and CI for both binaries. [Rust target](https://doc.rust-lang.org/rustc/platform-support/wasm64-unknown-unknown.html) · [JavaScript memory descriptor](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Memory/Memory)
+
+**Deferred 3D sequence.** Decide the render tiers in an ADR before phase 0 (M7–M9 and E4). Phase 1 covers capability tiers, cooking and compression; 2 covers physics, animation and navigation; 3 covers Tier B image quality; 4 covers terrain, foliage, water and weather; 5 covers Studio 3D authoring; 6 is demand-driven advanced rendering. Deferred on purpose: runtime USD, hair/fluid solvers, consoles/XR/native mobile, proprietary upscalers, mesh-shader-first design, virtualized geometry and real-time GI clones, motion matching, fracture/splatting/virtual textures, visual scripting clones, marketplaces and runtime ML.
 
 ---
 
@@ -105,9 +144,9 @@ The current priority is 2D. Target-device lighting measurements and the external
 - [ ] **Rolling Debugger `S3` — Deterministic Headless Replay Verification:**
   - [x] Record sparse frame inputs, ordered intents and canonical 60-tick SHA-256 digests. Studio verifies a pin headlessly from its redacted tick-zero save using `patina-studio --verify-replay <pin-dir> [--project <dir>] [--scene <file>]`.
   - [ ] Conformance for the external game adapter and a Windows run require the adopting repository and Windows CI. The engine-only Linux test covers 123 Studio ticks, pin-prefix integrity and divergence at the first incorrect checkpoint.
-- [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock, Scoped Upload & 3D Pins:**
+- [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock and 3D Pins:**
   - [x] Studio's Comments dock freezes its 20 Hz play session, captures and reopens 2D pins, selects a stable scene entity and exports the local bundle. Pins retain replayable gameplay prefixes when available.
-  - [ ] Scoped TLS bundle upload requires the external launcher credential store and Hub server capability. Keep it out of game and Studio binaries. 3D raycast pins are deferred with track 1.
+  - 3D raycast pins are deferred with track 1. Standalone bundles use local export and import.
 - [ ] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**
   - [x] **`E2`:** Drag-and-drop PNG + Aseprite JSON import wizard with live clip preview, dedicated prefab editor tab, multi-select, and copy/paste tile stamp brush.
   - [x] **`E3`:** Visual trigger/dialogue/animation-state and audio loop-point preview panels.

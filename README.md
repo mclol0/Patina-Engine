@@ -45,7 +45,7 @@ The release build enforces a Brotli budget of **5 MiB per example**. See the mea
   - Retained integer-scaled UI (`engine_ui`: 9-slice panels, bars, scrollable lists/grids, modal stack, JSON themes, 2D keyboard/gamepad focus navigation, touch hit-target sizing) and AngelCode BMFont text (`engine_text`: kerning, coloured spans, `Typewriter` callbacks).
   - Permissive 4-bus audio mixer (`engine_audio`: `cpal` on desktop, WebAudio with automatic first-gesture unlock on web, `lewton` OGG Vorbis + `hound` WAV, loop-point sidecars, positional stereo SFX, streamed web Vorbis music and a configurable decoded PCM budget).
   - Cross-device `ActionMap` (`engine_input`: keyboard, mouse, `gilrs` / Web Gamepad, virtual touch D-pad/buttons, controller-family prompts, focus-loss auto-release) and OS `prefers_reduced_motion` detection across Windows, macOS, Linux (GTK + optional XDG Desktop Portal), and Web.
-  - Game-agnostic binary WebSocket client (`engine_net`), optional desktop Steamworks (`engine_steam`), and `F9` in-context world-comment debugger with local H.264 capture, pinned state replay and allow-listed ZIP export (`engine_debug`, `ADR-0011`).
+  - Game-agnostic binary WebSocket client (`engine_net`), optional desktop Steam Deck detection (`engine_steam`), and `F9` in-context world-comment debugger with local H.264 capture, pinned state replay and allow-listed ZIP export (`engine_debug`, `ADR-0011`).
 
 ---
 
@@ -140,7 +140,7 @@ engine = { git = "https://github.com/mclol0/Patina-Engine" }
 | `debug` | Opt-in | `FrameDiagnostics`, `RenderStats`, `DebugGizmos`, world-comment pin capture |
 | `debug_overlay` | Opt-in | In-context `F9` `egui` world-comment pinning HUD & `.zip` bundle exporter (`ADR-0011`) |
 | `linux-portal` | Opt-in | Linux XDG Desktop Portal D-Bus `reduced-motion` query (`250 ms` bounded timeout) |
-| `steam` | Opt-in | Desktop-only Steamworks integration (`cfg(not(target_arch = "wasm32"))`) |
+| `steam` | Opt-in | Desktop-only Steam Deck environment detection (`cfg(not(target_arch = "wasm32"))`) |
 
 ---
 
@@ -167,7 +167,7 @@ engine = { git = "https://github.com/mclol0/Patina-Engine" }
 | `crates/engine_net` | `engine_net` | Cross-target binary WebSocket transport and `LoopbackTransport` |
 | `crates/engine_debug` | `engine_debug` | Diagnostics, `F9` `DebugPause` world-comment pinning, and allow-listed `.zip` export |
 | `crates/engine_editor` | `engine_editor` | **Patina Studio** (`patina-studio`) desktop visual editor |
-| `crates/engine_steam` | `engine_steam` | Optional desktop Steamworks SDK wrapper (Steam Deck detection, callbacks) |
+| `crates/engine_steam` | `engine_steam` | Optional desktop Steam Deck environment probe |
 | `tools/debug_capture` | `patina-debug-capture` | Local FFmpeg-backed rolling video helper for the desktop debugger |
 | `tools/xtask` | `xtask` | Offline `atlas-pack`, PWA bundler (`web-build`, `web-serve`) and 5 MiB Brotli budget gate (`size-report`) |
 | `tools/proxy_fit` | `patina_proxy_fit` | `patina-proxy-fit` CLI & `ADR-0007` `L2` 3D lighting proxy sidecar validator/importer |
@@ -202,7 +202,6 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
   - [`EDITOR_DESIGN.md`](EDITOR_DESIGN.md) & [`docs/design/studio-workspace.md`](docs/design/studio-workspace.md) — Patina Studio creator workflow, map editor, project layout, and script editor specs.
   - [`SCRIPTING_DESIGN.md`](SCRIPTING_DESIGN.md) — Patina Script (`.pscript`) grammar, Cards ↔ Text projection, and cue runtime.
   - [`NETWORKING_DESIGN.md`](NETWORKING_DESIGN.md) — Modular sans-I/O multiplayer architecture (from turn-based & co-op to fast action & sharded worlds).
-  - [`docs/design/patina-platform.md`](docs/design/patina-platform.md), [`patina-web-entry.md`](docs/design/patina-web-entry.md), [`patina-desktop-updates.md`](docs/design/patina-desktop-updates.md) — Browser entry and desktop launcher/updater design.
 - **Architecture Decision Records (`docs/adr/`):**
   - [`ADR-0001`](docs/adr/0001-world-model-ecs-and-scene-stack.md) — World Model: `hecs` ECS, Typed Resources, and Scene Stack
   - [`ADR-0002`](docs/adr/0002-renderer-structure-pixel-perfect-and-3d-path.md) — Renderer Structure: Pixel-Perfect Pipeline, WebGL2 Compatibility, and 3D Path

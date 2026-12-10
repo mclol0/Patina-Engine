@@ -1,16 +1,18 @@
 # Patina 2D handoff
 
-**Branch** `main`. Use `git log -1 --oneline` for the exact tip, including this handoff. Last verified implementation and documentation batch ends at `14cb081`. Last confirmed public main is `39087b0`. Acknowledgment of the next push comes from `git ls-remote origin refs/heads/main`. Run `git status -sb` for live uncommitted files.
+**Branch** `main`. Last confirmed public and local base is `04b232b`. Use `git log -1 --oneline` for the exact tip, including this handoff. Last verified implementation and documentation batch ends at `14cb081`. Last confirmed push is `39087b0..04b232b` (original 2D batch, contributor rules and handoff). Verify newer publication with `git ls-remote origin refs/heads/main`. Run `git status -sb` for live uncommitted files.
 
 ## In progress
 
-- **Publish the verified 2D batch and contributor rules.** This first handoff accompanies the verified 29-commit batch. Root `AGENTS.md` now contains both canonical blocks, checked byte-for-byte against the approved plan, and `CONTRIBUTING.md` links them. Push via ordinary `git push origin main`. The desktop memory harness fix is already in `bf4275d`. Check the public Actions run for this push, including both desktop jobs and both Mesa jobs.
-- **Expanded roadmap.** Reconcile `TODO.md` and `STATUS.md` with the approved 2D-A through F, MCP-0 through 8, debugger controls, deferred 3D, Memory64 trigger conditions and standalone distribution. Document area/save IDs, navigation reads and audio hooks. Existing Studio panels still need shared-command parity.
+- **Hosted CI.** Push succeeded, ordinary SSH origin returned `04b232b`. The previous run failed both desktop jobs. CI for the fix is [run 48651378559](https://github.com/mclol0/Patina-Engine/actions/runs/48651378559), in progress. The Linux memory gate still uses a mandatory kernel meter. Windows and macOS exercise the full functional corpus.
+- **Expanded roadmap.** Wrote `TODO.md` and `STATUS.md` entries for the approved 2D-A through F, MCP-0 through 8, debugger controls, deferred 3D, Memory64 trigger conditions and standalone distribution. Documented area/save IDs, navigation reads and audio hooks. Historical platform proposals are marked retired. Existing Studio panels still need shared-command parity.
 - **Foundation work.** Parallel scopes for this checkout are the standalone release bundle, the shared command/protocol foundation, and fixed-tick tween runtime. Command work starts in `engine_scene` and the stdio adapter; release work in the tag workflow and packaging tools; tweens in `engine_core::tween`. Each worker runs focused tests. The main session owns this file, integration, commits, pushes and hosted CI.
+
+- **Localization.** Initial work in `engine_text::i18n` and the retained UI. Add opt-in Fluent catalogs, locale fallback and pseudo mode, then exercise locale changes with menu labels and dialogue. Verify `cargo test -p engine_text -p engine_ui --features engine_ui/i18n`, wasm checks and license audit. The command bus agent is building the generic authoring entry point.
 
 ## Next up
 
-- Localization, versioned atomic saves and profiling/bot fixtures; then navigation and AI using the existing kinematic collision data. Share reflected commands between Studio, MCP and headless tests before introducing more panels.
+- Versioned atomic saves and profiling/bot fixtures; then navigation and AI using the existing kinematic collision data. Share reflected commands between Studio, MCP and headless tests before introducing more panels.
 - Verify one downloadable Studio + SDK bundle on each hosted desktop platform, then cut a versioned prerelease after verification.
 
 ## Done

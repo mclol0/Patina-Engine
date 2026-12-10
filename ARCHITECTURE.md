@@ -61,7 +61,7 @@ tools/proxy_fit (`patina-proxy-fit` ADR-0007 L2 proxy sidecar CLI) ──► eng
 | `engine_scene` | `E1` scene SDK (`ADR-0005`): `ComponentRegistry` / `FieldSpec`, versioned `*.scene.json` & `*.prefab.json`, reversible `EditorCommand` `UndoStack`, `SceneValidator`, `< 100 µs` Play-In-Editor `PreviewSession` | Yes | Yes |
 | `engine_script` | Patina Script (`.pscript`) compiler, lossless Cards ↔ Text projection, `BehaviorRegistry` (`patina.show_dialogue`, `patina.camera_shake`), `CueRateLimit`, deterministic fixed-tick runtime | Yes | Yes |
 | `engine_debug` | Optional (`debug` / `debug_overlay`) `FrameDiagnostics`, `RenderStats`, `DebugGizmos`, and `ADR-0011` `F9` world-comment pinning (`plane_xy`, foot contact, `h_assumption`, allow-listed local ZIP export, desktop H.264 capture, deterministic replay journals) | Yes (core) / Desktop (`egui_overlay`) | Yes |
-| `engine_steam` | Optional desktop-only Steamworks integration (`--features steam`), isolated behind `cfg(not(target_arch = "wasm32"))` | Excluded | Optional |
+| `engine_steam` | Optional desktop Steam Deck environment probe (`--features steam`), isolated behind `cfg(not(target_arch = "wasm32"))` | Excluded | Optional |
 | `engine_editor` | **Patina Studio** (`patina-studio` binary): desktop visual scene, tilemap, prefab, and `.pscript` editor (`egui` + `wgpu`) | Headless lib modules | Yes |
 | `engine` | Thin facade crate re-exporting sub-crates behind granular Cargo features | Yes | Yes |
 | `tools/xtask` | Workspace CLI (`web-build`, `web-serve`, `size-report`) discovering examples via `cargo metadata` and enforcing the `5.0 MB` Brotli `.wasm` budget | Host tool | Host tool |
