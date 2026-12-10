@@ -163,7 +163,7 @@ jobs:
           key: gpu-${{ matrix.backend }}
 
       - name: GPU suites (readback, look goldens, lighting and camera Off pins, UI, text, tilemap)
-        run: cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap -- --test-threads=1 --show-output
+        run: cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap --features engine_render/materials -- --test-threads=1 --show-output
 
       - name: Stream Studio-painted area tiles and check every pixel on this backend
         run: cargo test --locked -p engine --test area_streaming -- --test-threads=1

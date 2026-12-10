@@ -655,8 +655,26 @@ impl Renderer {
         let oblique_data = render_world.get::<crate::oblique::ExtractedObliqueMeshes>();
         #[cfg(feature = "mesh3d")]
         let oblique_data = oblique_data.filter(|_| !route_a2);
+        #[cfg(feature = "materials")]
+        if let Some(library) = res.get::<crate::material::MaterialLibrary>() {
+            self.post_registry.warm_materials(&self.gpu, library);
+        }
         let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
-        let extras = res.get::<crate::PostEffects>().filter(|e| e.active());
+        let extras = res.get::<crate::PostEffects>();
+        #[cfg(feature = "materials")]
+        let merged = res
+            .get::<crate::material::MaterialLibrary>()
+            .filter(|lib| !lib.scene_passes.is_empty())
+            .map(|lib| {
+                let mut effects = extras.cloned().unwrap_or_default();
+                for (&phase, pass) in &lib.scene_passes {
+                    effects.passes.entry(phase).or_insert_with(|| pass.clone());
+                }
+                effects
+            });
+        #[cfg(feature = "materials")]
+        let extras = merged.as_ref().or(extras);
+        let extras = extras.filter(|e| e.active());
         let fallback;
         let look = if let Some(look) = render_world.get::<ExtractedLook>() {
             Some(look)

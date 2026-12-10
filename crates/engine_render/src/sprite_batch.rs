@@ -596,7 +596,7 @@ pub(crate) fn upload_texture(
 ) -> Option<GpuTexture> {
     let max = gpu.max_texture_dimension();
     let bytes_per_texel = format.block_copy_size(None).unwrap_or(4);
-    let expected = size.x as usize * size.y as usize * bytes_per_texel as usize;
+
     if size.x == 0 || size.y == 0 || size.x > max || size.y > max {
         log::warn!(
             "engine_render: {label} {}x{} is empty or exceeds the {max}px texture limit",
@@ -605,7 +605,10 @@ pub(crate) fn upload_texture(
         );
         return None;
     }
-    if texels.len() != expected {
+    let expected = u64::from(size.x)
+        .checked_mul(u64::from(size.y))?
+        .checked_mul(u64::from(bytes_per_texel))?;
+    if u64::try_from(texels.len()).ok() != Some(expected) {
         log::warn!(
             "engine_render: {label} has {} bytes, expected {expected}",
             texels.len()

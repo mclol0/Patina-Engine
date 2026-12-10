@@ -90,10 +90,14 @@ struct Uniform {
 const FULLSCREEN: &str = include_str!("shaders/fullscreen.wgsl");
 const EFFECTS: &str = include_str!("shaders/screen_effects.wgsl");
 
+pub(crate) struct CustomProgram {
+    pub pipeline: wgpu::RenderPipeline,
+    pub textures: Option<wgpu::BindGroup>,
+}
 struct Programs {
     layout: wgpu::BindGroupLayout,
     builtin: wgpu::RenderPipeline,
-    custom: HashMap<String, wgpu::RenderPipeline>,
+    custom: HashMap<String, CustomProgram>,
 }
 impl Programs {
     fn new(device: &wgpu::Device) -> Self {
@@ -102,7 +106,7 @@ impl Programs {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -112,7 +116,7 @@ impl Programs {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -204,8 +208,23 @@ pub(crate) struct PostPassRegistry {
     programs: Option<Programs>,
     surfaces: HashMap<(RenderPhase, bool), Scratch>,
     flash: FlashLimiter,
+    #[cfg(feature = "materials")]
+    materials: crate::material::PipelineUpdates,
 }
 impl PostPassRegistry {
+    #[cfg(feature = "materials")]
+    pub(crate) fn warm_materials(
+        &mut self,
+        gpu: &GpuContext,
+        library: &crate::material::MaterialLibrary,
+    ) {
+        let programs = self
+            .programs
+            .get_or_insert_with(|| Programs::new(&gpu.device));
+        self.materials
+            .update(gpu, &programs.layout, &mut programs.custom, library);
+    }
+
     pub(crate) async fn register(
         &mut self,
         device: &wgpu::Device,
@@ -218,7 +237,13 @@ impl PostPassRegistry {
         if let Some(e) = scope.pop().await {
             return Err(e);
         }
-        programs.custom.insert(name, pipeline);
+        programs.custom.insert(
+            name,
+            CustomProgram {
+                pipeline,
+                textures: None,
+            },
+        );
         Ok(())
     }
 
@@ -240,12 +265,12 @@ impl PostPassRegistry {
         let programs = self
             .programs
             .get_or_insert_with(|| Programs::new(&gpu.device));
-        let pipeline = match custom {
+        let (pipeline, textures) = match custom {
             Some(name) => match programs.custom.get(name) {
-                Some(p) => p,
+                Some(p) => (&p.pipeline, p.textures.as_ref()),
                 None => return 0,
             },
-            None => &programs.builtin,
+            None => (&programs.builtin, None),
         };
         let scratch = self
             .surfaces
@@ -262,13 +287,14 @@ impl PostPassRegistry {
         u.rect = rect.map(|n| n as f32);
         gpu.queue
             .write_buffer(&scratch.uniform, 0, bytemuck::bytes_of(&u));
+        let groups = [&scratch.bindings, textures.unwrap_or(&scratch.bindings)];
         fullscreen_pass(
             enc,
             "post effect",
             output,
             wgpu::LoadOp::Load,
             pipeline,
-            &[&scratch.bindings],
+            &groups[..if textures.is_some() { 2 } else { 1 }],
             Some(rect),
         );
         1

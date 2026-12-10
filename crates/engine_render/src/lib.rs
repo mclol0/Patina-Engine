@@ -102,6 +102,8 @@ pub mod lighting;
 mod lights;
 mod look;
 mod look_passes;
+#[cfg(feature = "materials")]
+pub mod material;
 mod math;
 #[cfg(feature = "mesh3d")]
 pub mod mesh3d;

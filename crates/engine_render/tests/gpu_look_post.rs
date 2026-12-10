@@ -1246,3 +1246,133 @@ fn programmable_post_stack_and_screen_transitions_preserve_aperture() {
     assert_eq!(sample(&native, 30, 60), [64, 120, 191, 255]);
     assert_eq!(sample(&native, 0, 0), CLEAR);
 }
+
+#[cfg(feature = "materials")]
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn warmed_material_samples_texture_and_keeps_previous_shader_after_bad_edit() {
+    use engine_render::{
+        PostEffects,
+        material::{MaterialDef, MaterialLibrary, Parameter, TextureDef},
+    };
+    use std::collections::BTreeMap;
+    let vp = tiny_viewport();
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: Vec2::new(32., 18.),
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+    let mut bank = MaterialLibrary::default();
+    let mut def: MaterialDef = serde_json::from_str(include_str!(
+        "../../../testdata/materials/damage.material.json"
+    ))
+    .unwrap();
+    def.textures.push(TextureDef {
+        name: "palette".into(),
+        path: "colors.png".into(),
+    });
+    let shader = "fn material_fragment(p:vec2<i32>,uv:vec2<f32>,base:vec4<f32>)->vec4<f32>{ return vec4(tex_palette(p).rg,param_strength(),1.0); }";
+    let image = ImageAsset::solid(1, 1, [211, 27, 8, 255]);
+    bank.queue(def.clone(), shader.into(), vec![image.clone()])
+        .unwrap();
+    res.insert(bank);
+    let mut r = Renderer::new(gpu(), None, &vp);
+    let frame = |r: &mut Renderer, res: &Resources| {
+        render_to(r, &rw, res, TINY_OUT, wgpu::TextureFormat::Rgba8Unorm).1
+    };
+    frame(&mut r, &res);
+    let bank = res.get::<MaterialLibrary>().unwrap();
+    assert!(bank.ready("damage"), "{:?}", bank.error("damage"));
+    let (phase, pass) = bank
+        .pass(
+            "damage",
+            &BTreeMap::from([("strength".into(), Parameter::Float(0.5))]),
+        )
+        .unwrap();
+    res.insert(PostEffects {
+        passes: [(phase, pass)].into(),
+        ..Default::default()
+    });
+    let valid = frame(&mut r, &res);
+    assert_eq!(pixel(&valid, TINY_OUT.x, 30, 50), [211, 27, 128, 255]);
+    assert_eq!(pixel(&valid, TINY_OUT.x, 0, 0), CLEAR);
+    let bank = res.get_mut::<MaterialLibrary>().unwrap();
+    bank.queue(def.clone(), shader.into(), vec![image.clone()])
+        .unwrap();
+    frame(&mut r, &res);
+    assert_eq!(res.get::<MaterialLibrary>().unwrap().compile_count(), 1);
+    res.get_mut::<MaterialLibrary>()
+        .unwrap()
+        .queue(def, "\ninvalid".into(), vec![image])
+        .unwrap();
+    assert_eq!(frame(&mut r, &res), valid);
+    assert!(
+        res.get::<MaterialLibrary>()
+            .unwrap()
+            .error("damage")
+            .unwrap()
+            .contains("damage.wgsl:2")
+    );
+}
+
+#[cfg(feature = "materials")]
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn scene_material_entity_loads_applies_overrides_and_detaches_when_hidden() {
+    use engine_assets::AssetPlugin;
+    use engine_core::{App, AppConfig, Visibility};
+    use engine_render::material::{MaterialInstance2d, MaterialLibrary, MaterialPlugin, Parameter};
+    let mut app = App::new(AppConfig::default());
+    app.add_plugin(AssetPlugin {
+        base_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/materials").into(),
+    })
+    .add_plugin(MaterialPlugin);
+    let effect = app.world.spawn((MaterialInstance2d {
+        material: "damage.material.json".into(),
+        overrides: [("strength".into(), Parameter::Float(1.0))].into(),
+    },));
+    let vp = tiny_viewport();
+    let mut r = Renderer::new(gpu(), None, &vp);
+    let mut rw = Resources::new();
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: Vec2::new(32., 18.),
+            zoom: 1,
+        },
+        viewport: vp,
+    });
+    let mut sample = |app: &App| {
+        pixel(
+            &render_to(
+                &mut r,
+                &rw,
+                &app.resources,
+                TINY_OUT,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
+            .1,
+            TINY_OUT.x,
+            30,
+            50,
+        )
+    };
+    let raw = sample(&app);
+    for _ in 0..5 {
+        app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+        sample(&app);
+    }
+    assert!(
+        app.resources
+            .get::<MaterialLibrary>()
+            .unwrap()
+            .ready("damage")
+    );
+    assert_eq!(&sample(&app)[..3], &[255, 64, 13]);
+    app.world.insert_one(effect, Visibility::HIDDEN).unwrap();
+    app.tick_frame_with_dt(std::time::Duration::from_millis(16));
+    assert_eq!(sample(&app), raw);
+}
