@@ -7,6 +7,8 @@
 
 #[cfg(feature = "accessibility")]
 pub mod accessible_menu;
+#[cfg(feature = "animator")]
+pub mod animator;
 pub mod app;
 pub mod atmosphere;
 pub mod color;

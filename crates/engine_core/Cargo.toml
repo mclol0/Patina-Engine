@@ -10,6 +10,7 @@ description = "Core app loop, plugins, resources, events, time, scene stack, tra
 workspace = true
 
 [features]
+animator = []
 profiling = []
 accessibility = []
 
