@@ -1,0 +1,59 @@
+name: Browser 2D
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-2d-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  world2d:
+    name: WebGPU and WebGL2 presented pixels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      PATINA_PLAYWRIGHT_ROOT: ${{ github.workspace }}/target/browser-tools
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/target/browser-tools/browsers
+      PATINA_BROWSER_ARTIFACTS: ${{ github.workspace }}/target/browser-2d-evidence
+      PATINA_SOFTWARE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: browser-2d
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Chromium headless shell
+        run: |
+          npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
+          "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+      - name: Build the World2d scene for both backends
+        run: cargo run --locked -p xtask -- web-build --example oblique_world2d
+      - name: WebGPU primary (Chromium Dawn)
+        id: webgpu
+        run: node tools/lighting_verify/oblique.mjs target/web-dist/oblique_world2d webgpu
+      - name: WebGL2 fallback (Chromium ANGLE)
+        if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
+        run: node tools/lighting_verify/oblique.mjs target/web-dist/oblique_world2d webgl2
+      - name: Upload presented frame evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-2d-pixels
+          path: target/browser-2d-evidence
+          if-no-files-found: warn
+          retention-days: 7

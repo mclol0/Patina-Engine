@@ -185,15 +185,13 @@ async fn request_adapter(
     Ok(adapter)
 }
 
-/// Device limits: WebGL2 downlevel limits on the web and on GL (so both browser backends behave
-/// identically), downlevel defaults elsewhere; texture sizes follow the adapter.
-fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
-    let base = if cfg!(target_arch = "wasm32") || adapter.get_info().backend == wgpu::Backend::Gl {
-        wgpu::Limits::downlevel_webgl2_defaults()
-    } else {
-        wgpu::Limits::downlevel_defaults()
-    };
-    base.using_resolution(adapter.limits())
+/// Negotiate with the selected adapter after browser WebGPU detection and fallback.
+fn required_limits(backend: wgpu::Backend, available: wgpu::Limits) -> wgpu::Limits {
+    match backend {
+        wgpu::Backend::BrowserWebGpu => available,
+        wgpu::Backend::Gl => wgpu::Limits::downlevel_webgl2_defaults().using_resolution(available),
+        _ => wgpu::Limits::downlevel_defaults().using_resolution(available),
+    }
 }
 
 async fn request_device(
@@ -203,7 +201,7 @@ async fn request_device(
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine_render_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: required_limits(adapter),
+            required_limits: required_limits(adapter.get_info().backend, adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -371,6 +369,24 @@ impl SurfaceState {
 mod tests {
     use super::*;
     use wgpu::TextureFormat as F;
+
+    #[test]
+    fn webgpu_negotiates_adapter_limits_and_webgl_keeps_the_fallback_floor() {
+        let available = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 12,
+            max_compute_workgroup_size_x: 512,
+            max_texture_dimension_2d: 8192,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            required_limits(wgpu::Backend::BrowserWebGpu, available.clone()),
+            available
+        );
+        let gl = required_limits(wgpu::Backend::Gl, available);
+        assert_eq!(gl.max_compute_workgroup_size_x, 0);
+        assert_eq!(gl.max_storage_buffers_per_shader_stage, 0);
+        assert_eq!(gl.max_texture_dimension_2d, 8192);
+    }
 
     #[test]
     fn surface_format_prefers_matching_8bit_variant() {

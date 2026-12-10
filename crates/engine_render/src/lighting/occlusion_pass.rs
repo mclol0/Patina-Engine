@@ -455,12 +455,7 @@ impl OcclusionPass {
         for (key, c) in &mut casters {
             c.group = self.groups[key];
         }
-        let quality = match gpu.backend() {
-            wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu => {
-                look.settings.quality.min(look.settings.gl_quality_cap)
-            }
-            _ => look.settings.quality,
-        };
+        let quality = look.settings.gpu_quality(Some(gpu.backend()));
         let cap = if quality == LookQuality::High { 2 } else { 1 };
         for (light, d) in lights.into_iter().take(cap).flatten() {
             let Some((rect, offset, adjusted)) = fit_map(

@@ -12,7 +12,7 @@ Games built on `engine_render` need an optional, zero-feature-flag 2.5D pixel-ar
 
 ### 1. Gating
 - Runtime gating through `LookSettings` / `ActiveLook`, with no Cargo features. Off means today's passes and bytes.
-- The browser (`BrowserWebGpu`) and `Gl` backends cap GPU tiers with `gl_quality_cap`; CPU effects (`sway`, `palette_cycle`) ignore `gl_quality_cap` and freeze under `ViewportConfig::reduced_motion`.
+- The `Gl` backend caps GPU tiers with `gl_quality_cap`. Browser WebGPU uses the authored quality and negotiates the adapter’s supported limits. CPU effects (`sway`, `palette_cycle`) ignore `gl_quality_cap` and freeze under `ViewportConfig::reduced_motion`.
 
 ### 2. Resolution
 - Internal effects work in whole `SceneTarget` texels.

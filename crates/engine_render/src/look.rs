@@ -29,7 +29,7 @@ pub enum LookQuality {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LookSettings {
     pub quality: LookQuality,
-    /// Caps GPU passes (not CPU effects) on `Backend::Gl` and `Backend::BrowserWebGpu`.
+    /// Caps GPU passes (not CPU effects) on the GL backend. Browser WebGPU uses the requested quality.
     pub gl_quality_cap: LookQuality,
     pub shadows: ShadowSettings,
     pub grade: GradeSettings,
@@ -43,6 +43,16 @@ pub struct LookSettings {
     /// Routes the frame through the PostTarget with every effect off (identity tests).
     #[doc(hidden)]
     pub debug_force_post_target: bool,
+}
+
+impl LookSettings {
+    pub(crate) fn gpu_quality(&self, backend: Option<wgpu::Backend>) -> LookQuality {
+        if backend == Some(wgpu::Backend::Gl) {
+            self.quality.min(self.gl_quality_cap)
+        } else {
+            self.quality
+        }
+    }
 }
 
 /// `World2d` cast shadows.
@@ -286,12 +296,7 @@ impl ActiveLook {
     pub fn resolve(look: &ExtractedLook, backend: Option<wgpu::Backend>) -> Self {
         let s = &look.settings;
         let cpu = s.quality;
-        let gpu = match backend {
-            Some(wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu) => {
-                s.quality.min(s.gl_quality_cap)
-            }
-            _ => s.quality,
-        };
+        let gpu = s.gpu_quality(backend);
         let still = look.reduced_motion;
         let mut active = Self {
             shadows: s.shadows.enabled && gpu >= LookQuality::Low && s.shadows.opacity > 0.0,
@@ -532,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn gl_cap_applies_to_gl_and_browser_webgpu() {
+    fn webgpu_keeps_authored_quality_while_gl_uses_its_cap() {
         let mut server = AssetServer::new("assets");
         let mut settings = all_enabled_settings(&mut server);
         settings.quality = LookQuality::High;
@@ -544,7 +549,7 @@ mod tests {
         };
 
         assert!(!ActiveLook::resolve(&look, Some(wgpu::Backend::Gl)).bloom);
-        assert!(!ActiveLook::resolve(&look, Some(wgpu::Backend::BrowserWebGpu)).bloom);
+        assert!(ActiveLook::resolve(&look, Some(wgpu::Backend::BrowserWebGpu)).bloom);
         assert!(ActiveLook::resolve(&look, Some(wgpu::Backend::Gl)).lights);
         assert!(ActiveLook::resolve(&look, Some(wgpu::Backend::Vulkan)).bloom);
         assert!(ActiveLook::resolve(&look, None).bloom);
@@ -621,9 +626,7 @@ mod tests {
 
     fn expected_tier(s: &LookSettings, backend: Option<wgpu::Backend>) -> LightingTier {
         let gpu = match backend {
-            Some(wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu) => {
-                s.quality.min(s.gl_quality_cap)
-            }
+            Some(wgpu::Backend::Gl) => s.quality.min(s.gl_quality_cap),
             _ => s.quality,
         };
         let by_quality = match (s.lighting.enabled, gpu) {
@@ -684,7 +687,7 @@ mod tests {
         look.settings.gl_quality_cap = LookQuality::Off;
         assert_eq!(
             ActiveLook::resolve(&look, Some(wgpu::Backend::BrowserWebGpu)).lighting,
-            LightingTier::Off
+            LightingTier::Lit
         );
         look.settings.lighting.mode_cap = LightingTier::ProxyMask;
         assert_eq!(
@@ -734,9 +737,7 @@ mod tests {
         let s = &look.settings;
         let cpu = s.quality;
         let gpu = match backend {
-            Some(wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu) => {
-                s.quality.min(s.gl_quality_cap)
-            }
+            Some(wgpu::Backend::Gl) => s.quality.min(s.gl_quality_cap),
             _ => s.quality,
         };
         let still = look.reduced_motion;
