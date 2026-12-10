@@ -130,6 +130,10 @@ jobs:
             egl_platform: surfaceless
             gl_software: "1"
     env:
+      # Both feature layouts and both readback batches share the hosted runner filesystem.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       ENGINE_GPU_TESTS: "1"
       WGPU_BACKEND: ${{ matrix.backend }}
       PATINA_EXPECT_GPU_BACKEND: ${{ matrix.backend }}
@@ -169,7 +173,7 @@ jobs:
         run: cargo test --locked -p engine --test area_streaming -- --test-threads=1
 
       - name: GPU 3D M2/M3/M4/M5/M6 Route A2 and two-frame 2D cross-build pin (--features mesh3d)
-        run: cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
 
   wasi-camera:
     # T-137 P1a & P2-3D M3: `engine_camera` and GPU-free `engine_mesh` (32-bit `usize` glTF

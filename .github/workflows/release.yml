@@ -4,10 +4,6 @@ on:
   push:
     tags: ['v*']
     branches: [main]
-    paths:
-      - '.github/workflows/release.yml'
-      - 'tools/distribution/**'
-      - 'tools/xtask/**'
   workflow_dispatch:
     inputs:
       version:

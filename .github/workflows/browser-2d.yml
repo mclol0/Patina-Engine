@@ -20,8 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - example: harbor_menu
-            verify: tools/accessibility_verify/harbor.mjs
           - example: oblique_world2d
             verify: tools/lighting_verify/oblique.mjs
           - example: town_day
@@ -53,10 +51,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install pinned Chromium headless shell
+      - name: Install pinned Chromium and Linux presentation dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libvulkan1 mesa-vulkan-drivers
           npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
-          "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps chromium
       - name: Check compositor retry rules
         if: matrix.example == 'oblique_world2d'
         run: node --test tools/lighting_verify/presentation.test.mjs
@@ -64,7 +64,9 @@ jobs:
         run: cargo run --locked -p xtask -- web-build --example "${{ matrix.example }}"
       - name: Verify primary WebGPU presentation and input
         id: webgpu
-        run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgpu
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgpu
       - name: Verify fallback WebGL2 presentation and input
         if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
         run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgl2

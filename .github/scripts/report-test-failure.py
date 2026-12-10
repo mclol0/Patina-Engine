@@ -1,4 +1,4 @@
-"""Run the desktop test command, preserving its status and annotating the failing test."""
+"""Run a test command, preserving its status and annotating the failing test."""
 import collections
 import os
 import re
@@ -29,7 +29,7 @@ def run(argv):
     if status and os.environ.get("GITHUB_ACTIONS") == "true":
         message = "\n".join(failures or tail)[:3000]
         escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::error title=Desktop tests failed::{escaped}", flush=True)
+        print(f"::error title=Rust tests failed::{escaped}", flush=True)
     return status
 
 

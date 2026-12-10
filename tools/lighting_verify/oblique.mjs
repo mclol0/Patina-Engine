@@ -1,7 +1,7 @@
 // Build with `cargo xtask web-build --example oblique_world2d`. Set PATINA_PLAYWRIGHT_ROOT
 // to an installed Playwright package root. Select webgpu or webgl2 as the second argument.
 import assert from 'node:assert/strict';
-import {chromiumArgs} from '../browser_verify/chromium.mjs';
+import {launchOptions, watchDevice, compositorInfo} from '../browser_verify/chromium.mjs';
 import {awaitingPresentation} from './presentation.mjs';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -16,15 +16,15 @@ const expected = backend === 'webgpu' ? 'BrowserWebGpu' : 'Gl';
 const software = process.env.PATINA_SOFTWARE_GPU === '1' || (backend === 'webgl2' && process.env.PATINA_SOFTWARE_GL === '1');
 const artifacts = process.env.PATINA_BROWSER_ARTIFACTS;
 if (artifacts) await mkdir(artifacts, {recursive:true});
-const args = chromiumArgs(backend, software);
+const options = launchOptions(backend, software);
 const origin = 'http://127.0.0.1:7315';
 const files = new Map(Object.entries({
     '/':'text/html', '/oblique_world2d.js':'text/javascript', '/oblique_world2d_bg.wasm':'application/wasm',
     '/manifest.webmanifest':'application/manifest+json', '/icon-192.png':'image/png', '/icon-512.png':'image/png',
 }));
 const points = [[9,13],[20,13],[23,13],[18,12],[19,22],[4,4]];
-const browser = await chromium.launch({args});
-const evidence = {chromium: browser.version(), backend: expected, args, modes: {}, frames: [], errors: []};
+const browser = await chromium.launch(options);
+const evidence = {chromium: browser.version(), backend: expected, options, compositor:await compositorInfo(browser), modes: {}, frames: [], errors: []};
 async function saveEvidence() {
     if (artifacts) await writeFile(resolve(artifacts, backend+'-presentation.json'), JSON.stringify(evidence, null, 2)+'\n');
 }
@@ -80,6 +80,7 @@ try {
         // Submission completes independently of compositor presentation. Wait for the
         // actual device queue, then sample screenshots until the compositor catches up.
         if (backend === 'webgpu') {
+            await watchDevice(canvas);
             await canvas.evaluate(async node => {
                 const config = node.getContext('webgpu')?.getConfiguration();
                 if (!config) throw Error('WebGPU surface has no configured device');
