@@ -554,7 +554,14 @@ impl SceneDocument {
         {
             obj.insert("schema_version".into(), Value::from(1u32));
         }
-        Ok(serde_json::from_value(raw)?)
+        let doc: Self = serde_json::from_value(raw)?;
+        #[cfg(feature = "terrain")]
+        let doc = {
+            let mut d = doc;
+            crate::terrain::rebuild_displays(&mut d)?;
+            d
+        };
+        Ok(doc)
     }
 
     /// Writes `*.scene.json` to disk and clears any stale `.autosave` recovery sibling (desktop).

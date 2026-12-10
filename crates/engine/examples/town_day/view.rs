@@ -1,5 +1,5 @@
 //! Pixel-art map and compact inspection of the exact frame returned to the headless client.
-use super::{HEIGHT, LEFT, PANEL_X, TOP, WIDTH, pixel_glyphs::GLYPHS};
+use super::{HEIGHT, LEFT, PANEL_X, TOP, WIDTH};
 use engine::ai::{
     Fact, InspectorFrame,
     town::{COURIER, GUARD, MAP, RESIDENT, TILE_SIZE, TownDay},
@@ -16,45 +16,7 @@ const AMBER: Ink = [241, 175, 98];
 const TEAL: Ink = [113, 204, 184];
 const RED: Ink = [225, 127, 104];
 
-#[derive(Clone)]
-pub(super) struct Sheet(ImageAsset);
-impl Sheet {
-    fn blank() -> Self {
-        Self(ImageAsset {
-            width: WIDTH as u32,
-            height: HEIGHT as u32,
-            rgba8: [NIGHT[0], NIGHT[1], NIGHT[2], 255].repeat((WIDTH * HEIGHT) as usize),
-        })
-    }
-    fn dot(&mut self, x: i32, y: i32, ink: Ink) {
-        if !(0..WIDTH).contains(&x) || !(0..HEIGHT).contains(&y) {
-            return;
-        }
-        let off = ((y * WIDTH + x) * 4) as usize;
-        self.0.rgba8[off..off + 3].copy_from_slice(&ink);
-    }
-    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, ink: Ink) {
-        for yy in y..y + h {
-            for xx in x..x + w {
-                self.dot(xx, yy, ink);
-            }
-        }
-    }
-    fn text(&mut self, mut x: i32, y: i32, text: &str, scale: i32, ink: Ink) {
-        for b in text.bytes() {
-            if (b'!'..=b'~').contains(&b) {
-                for (row, mask) in GLYPHS[(b - b'!') as usize].iter().enumerate() {
-                    for col in 0..5 {
-                        if mask & (16 >> col) != 0 {
-                            self.rect(x + col * scale, y + row as i32 * scale, scale, scale, ink);
-                        }
-                    }
-                }
-            }
-            x += 6 * scale;
-        }
-    }
-}
+pub(super) use crate::pixel_canvas::PixelCanvas as Sheet;
 
 fn roof(img: &mut Sheet, x: i32, y: i32, w: i32, h: i32, label: &str, market: bool) {
     let roof = if market {
@@ -90,7 +52,7 @@ fn roof(img: &mut Sheet, x: i32, y: i32, w: i32, h: i32, label: &str, market: bo
 }
 
 pub(super) fn backdrop() -> Sheet {
-    let mut img = Sheet::blank();
+    let mut img = Sheet::new(WIDTH, HEIGHT, [NIGHT[0], NIGHT[1], NIGHT[2], 255]);
     img.text(LEFT, 5, "Bracken Square", 2, PALE);
     let map = MAP.lines().map(str::as_bytes).collect::<Vec<_>>();
     for (row, tiles) in map.iter().enumerate() {

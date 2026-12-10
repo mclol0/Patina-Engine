@@ -9,7 +9,13 @@ fn stable_scene_identity_is_discoverable_validated_and_undoable() {
         .unwrap();
     let mut client = Client::new(project.path(), true);
     let get = |c: &mut Client| c.call("scene_properties", json!({}), true);
-    assert_eq!(get(&mut client)["fields"][0]["key"], "scene_id");
+    assert!(
+        get(&mut client)["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["key"] == "scene_id")
+    );
     assert_eq!(get(&mut client)["properties"], json!({}));
     assert!(
         client.call("docs_search", json!({"query":"save identity"}), true)["matches"]

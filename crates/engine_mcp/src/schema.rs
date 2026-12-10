@@ -95,7 +95,11 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"scene.property.remove"},"field":string()}),
         &["op", "field"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,set,property,remove_property]}});
+    let terrain = object(
+        json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":pair(),"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
+        &["op", "layer", "cell", "terrain"],
+    );
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property]}});
     let mut tools = vec![
         Tool {
             name: "session_info",

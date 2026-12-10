@@ -102,6 +102,8 @@ impl EditorCommand for SetTilesetCommand {
 #[derive(Debug, Clone)]
 pub struct PaintTileCommand {
     layer_name: String,
+    #[cfg(feature = "terrain")]
+    terrain_required: bool,
     stroke_group: Option<u64>,
     edits: Vec<(IVec2, i32)>,
     previous: BTreeMap<(i32, i32), i32>,
@@ -119,6 +121,13 @@ impl PaintTileCommand {
         Self::batch(layer_name, vec![(coord, tile_id)], stroke_group)
     }
 
+    #[cfg(feature = "terrain")]
+    pub fn terrain(name: String, cell: [i32; 2], terrain: u16, stroke: Option<u64>) -> Self {
+        let mut cmd = Self::single(name, cell.into(), i32::from(terrain), stroke);
+        cmd.terrain_required = true;
+        cmd
+    }
+
     /// Paints multiple tiles in one atomic command.
     pub fn batch(
         layer_name: impl Into<String>,
@@ -129,6 +138,8 @@ impl PaintTileCommand {
         let label_text = format!("Paint Tiles ({layer_name})");
         Self {
             layer_name,
+            #[cfg(feature = "terrain")]
+            terrain_required: false,
             stroke_group,
             edits,
             previous: BTreeMap::new(),
@@ -148,6 +159,21 @@ impl EditorCommand for PaintTileCommand {
         _registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        #[cfg(feature = "terrain")]
+        {
+            if let Some(previous) = crate::terrain::paint(doc, &self.layer_name, &self.edits)? {
+                for (p, id) in previous {
+                    self.previous.entry(p).or_insert(id);
+                }
+                return Ok(());
+            }
+            if self.terrain_required {
+                return Err(crate::terrain::error(format!(
+                    "{} is not a bound terrain source",
+                    self.layer_name
+                )));
+            }
+        }
         let layer = doc
             .layer_mut(&self.layer_name)
             .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;
@@ -165,6 +191,16 @@ impl EditorCommand for PaintTileCommand {
         _registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        #[cfg(feature = "terrain")]
+        if crate::terrain::is_source(doc, &self.layer_name) {
+            let edits: Vec<_> = self
+                .previous
+                .iter()
+                .map(|(&(x, y), &v)| (IVec2::new(x, y), v))
+                .collect();
+            crate::terrain::paint(doc, &self.layer_name, &edits)?;
+            return Ok(());
+        }
         let layer = doc
             .layer_mut(&self.layer_name)
             .ok_or_else(|| SceneSdkError::UnknownLayer(self.layer_name.clone()))?;

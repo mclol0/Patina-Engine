@@ -398,7 +398,7 @@ fn convert_level_to_scene(
     // Preserve explicitly authored metadata when the LDtk source does not supply that
     // field. Source-owned LDtk level fields continue to update on each reimport.
     if let Some(previous) = existing {
-        for name in ["scene_id", "navigation"] {
+        for name in ["scene_id", "navigation", "autotiles"] {
             if let Some(value) = previous.properties.get(name) {
                 properties
                     .entry(name.into())

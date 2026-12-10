@@ -324,3 +324,6 @@ mod brain_author;
 
 #[path = "cases/ai_live.rs"]
 mod ai_live;
+
+#[path = "cases/terrain.rs"]
+mod terrain;

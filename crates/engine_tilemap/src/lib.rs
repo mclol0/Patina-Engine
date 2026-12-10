@@ -18,6 +18,8 @@
 //! Register [`TilemapPlugin`] **after** `engine_render::RenderPlugin`, whose extract system
 //! clears `ExtractedSprites` every frame.
 
+#[cfg(feature = "terrain")]
+pub use engine_scene::terrain as autotile;
 pub mod anim;
 #[cfg(feature = "nav")]
 mod navigation;

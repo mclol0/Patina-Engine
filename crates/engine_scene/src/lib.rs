@@ -26,6 +26,8 @@ mod proxy;
 pub mod registry;
 #[cfg(feature = "save")]
 pub mod save_edit;
+#[cfg(feature = "terrain")]
+pub mod terrain;
 pub mod tween;
 pub use proxy::SceneProxySource;
 

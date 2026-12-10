@@ -113,8 +113,22 @@ impl SceneNav {
         doc: &SceneDocument,
         value: &serde_json::Value,
     ) -> Result<Self, String> {
+        Self::from_source(doc, doc.tile_size, Self::definition(doc, value)?)
+    }
+    fn definition(
+        doc: &SceneDocument,
+        value: &serde_json::Value,
+    ) -> Result<NavigationDefinition, String> {
         let def = serde_json::from_value(value.clone()).map_err(|e| format!("navigation: {e}"))?;
-        Self::from_source(doc, doc.tile_size, def)
+        #[cfg(feature = "terrain")]
+        {
+            crate::terrain::with_navigation(doc, def)
+        }
+        #[cfg(not(feature = "terrain"))]
+        {
+            let _ = doc;
+            Ok(def)
+        }
     }
     pub fn from_source(
         source: &impl NavigationLayers,
@@ -183,56 +197,73 @@ impl SceneNav {
         grid: &mut NavGrid,
         chunk: Cell,
     ) -> Result<bool, String> {
-        let def: NavigationDefinition = serde_json::from_value(
+        self.refresh_chunks(doc, grid, [chunk])
+    }
+    /// Stage all dirty chunk bakes before publishing any change. A malformed source or
+    /// exceeded budget leaves the entire live grid, dynamic state and source cache intact.
+    pub fn refresh_chunks(
+        &mut self,
+        doc: &SceneDocument,
+        grid: &mut NavGrid,
+        chunks: impl IntoIterator<Item = Cell>,
+    ) -> Result<bool, String> {
+        let def = Self::definition(
+            doc,
             doc.properties
                 .get(PROPERTY.name)
-                .ok_or("missing navigation property")?
-                .clone(),
-        )
-        .map_err(|e| e.to_string())?;
+                .ok_or("missing navigation property")?,
+        )?;
         if def != self.definition
             || self.cell_size != doc.tile_size
             || grid.bounds() != def.bounds()?
         {
             return Err("navigation definition changed; rebuild the map".into());
         }
-        let base = |v: i32| {
-            v.checked_mul(16)
-                .ok_or("navigation chunk coordinate overflows")
-        };
-        let x = base(chunk.0[0])?;
-        let y = base(chunk.0[1])?;
-        let min = Cell::new(x.max(def.min.0[0]), y.max(def.min.0[1]));
-        let max = Cell::new((x + 15).min(def.max.0[0]), (y + 15).min(def.max.0[1]));
-        let Some(bounds) = Bounds::new(min, max) else {
-            return Ok(false);
-        };
-        let local = NavigationDefinition {
-            min,
-            max,
-            links: Vec::new(),
-            blockers: BTreeSet::new(),
-            ..def
-        };
-        let updated = Self::from_source(&layers::Window { doc, bounds }, doc.tile_size, local)?;
-        if !updated.tiles.is_empty()
-            && !self.chunks.contains(&chunk)
-            && u64::try_from(self.chunks.len()).unwrap_or(u64::MAX) >= MAX_BAKE_CELLS / 256
-        {
+        let mut prepared = Vec::new();
+        let mut count = self.chunks.len();
+        for chunk in chunks.into_iter().collect::<BTreeSet<_>>() {
+            let base = |v: i32| {
+                v.checked_mul(16)
+                    .ok_or("navigation chunk coordinate overflows")
+            };
+            let x = base(chunk.0[0])?;
+            let y = base(chunk.0[1])?;
+            let min = Cell::new(x.max(def.min.0[0]), y.max(def.min.0[1]));
+            let max = Cell::new((x + 15).min(def.max.0[0]), (y + 15).min(def.max.0[1]));
+            let Some(bounds) = Bounds::new(min, max) else {
+                continue;
+            };
+            let local = NavigationDefinition {
+                min,
+                max,
+                links: Vec::new(),
+                blockers: BTreeSet::new(),
+                traversal: Default::default(),
+                layers: def.layers.clone(),
+            };
+            let updated = Self::from_source(&layers::Window { doc, bounds }, doc.tile_size, local)?;
+            count = count - usize::from(self.chunks.contains(&chunk))
+                + usize::from(!updated.tiles.is_empty());
+            prepared.push((chunk, bounds, updated));
+        }
+        if u64::try_from(count).unwrap_or(u64::MAX) > MAX_BAKE_CELLS / 256 {
             return Err("navigation bake exceeds the resident chunk budget".into());
         }
-        let changed = grid.rebuild_chunk(chunk, &updated);
-        for y in min.0[1]..=max.0[1] {
-            for x in min.0[0]..=max.0[0] {
-                self.tiles.remove(&Cell::new(x, y));
+        let mut changed = false;
+        for (chunk, bounds, updated) in prepared {
+            changed |= grid.rebuild_chunk(chunk, &updated);
+            for y in bounds.min.0[1]..=bounds.max.0[1] {
+                for x in bounds.min.0[0]..=bounds.max.0[0] {
+                    self.tiles.remove(&Cell::new(x, y));
+                }
             }
+            if updated.tiles.is_empty() {
+                self.chunks.remove(&chunk);
+            } else {
+                self.chunks.insert(chunk);
+            }
+            self.tiles.extend(updated.tiles);
         }
-        if updated.tiles.is_empty() {
-            self.chunks.remove(&chunk);
-        } else {
-            self.chunks.insert(chunk);
-        }
-        self.tiles.extend(updated.tiles);
         Ok(changed)
     }
 

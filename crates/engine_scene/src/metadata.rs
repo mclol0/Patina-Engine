@@ -24,6 +24,8 @@ pub const SCENE_ID: FieldSpec = FieldSpec {
 
 pub const FIELDS: &[FieldSpec] = &[
     SCENE_ID,
+    #[cfg(feature = "terrain")]
+    crate::terrain::PROPERTY,
     #[cfg(feature = "nav")]
     crate::navigation::PROPERTY,
 ];

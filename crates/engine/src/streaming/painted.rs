@@ -49,8 +49,12 @@ impl PaintedTiles {
         }
         let mut layers = Vec::new();
         for (i, layer) in scene.tile_layers.iter().enumerate() {
+            #[cfg(feature = "terrain")]
+            let live_display = engine_scene::terrain::is_display(scene, &layer.name);
+            #[cfg(not(feature = "terrain"))]
+            let live_display = false;
             if layer.kind == SceneLayerKind::IntGrid
-                || layer.chunks.is_empty()
+                || (layer.chunks.is_empty() && !live_display)
                 || (config.respect_editor_visibility && !layer.visible)
                 || !config.layer_settings(&layer.name).visible
             {
@@ -107,9 +111,6 @@ impl PaintedTiles {
                 }
                 let uid = i as i64 + 1;
                 let tiles = painted_cells(layer, logical, cells)?;
-                if tiles.is_empty() {
-                    continue;
-                }
                 if !config.layers.contains_key(&layer.name) {
                     let mut s = config.default_layer.clone();
                     s.elevation = layer.elevation;

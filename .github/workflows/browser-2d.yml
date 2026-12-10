@@ -15,7 +15,17 @@ concurrency:
 
 jobs:
   world2d:
-    name: WebGPU and WebGL2 presented pixels
+    name: ${{ matrix.example }} on WebGPU and WebGL2
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: oblique_world2d
+            verify: tools/lighting_verify/oblique.mjs
+          - example: town_day
+            verify: tools/ai_verify/town.mjs
+          - example: terrain_painter
+            verify: tools/terrain_verify/yard.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -41,27 +51,19 @@ jobs:
         run: |
           npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
           "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
-      - name: Build the World2d scene for both backends
-        run: cargo run --locked -p xtask -- web-build --example oblique_world2d
-      - name: WebGPU primary (Chromium Dawn)
+      - name: Build the browser scene
+        run: cargo run --locked -p xtask -- web-build --example "${{ matrix.example }}"
+      - name: Verify primary WebGPU presentation and input
         id: webgpu
-        run: node tools/lighting_verify/oblique.mjs target/web-dist/oblique_world2d webgpu
-      - name: WebGL2 fallback (Chromium ANGLE)
+        run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgpu
+      - name: Verify fallback WebGL2 presentation and input
         if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
-        run: node tools/lighting_verify/oblique.mjs target/web-dist/oblique_world2d webgl2
-      - name: Build the interactive town
-        run: cargo run --locked -p xtask -- web-build --example town_day
-      - name: Click and inspect the town on WebGPU
-        id: town_webgpu
-        run: node tools/ai_verify/town.mjs target/web-dist/town_day webgpu
-      - name: Click and inspect the town on WebGL2
-        if: ${{ !cancelled() && (steps.town_webgpu.outcome == 'success' || steps.town_webgpu.outcome == 'failure') }}
-        run: node tools/ai_verify/town.mjs target/web-dist/town_day webgl2
+        run: node "${{ matrix.verify }}" "target/web-dist/${{ matrix.example }}" webgl2
       - name: Upload presented frame evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: browser-2d-pixels
+          name: browser-2d-pixels-${{ matrix.example }}
           path: target/browser-2d-evidence
           if-no-files-found: warn
           retention-days: 7

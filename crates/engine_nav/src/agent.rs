@@ -115,7 +115,18 @@ impl NavAgent {
         }
     }
 
-    fn velocity(&mut self, position: Vec2, space: NavSpace, grid: &NavGrid, dt: f32) -> Vec2 {
+    /// Velocity requested from a kinematic controller for this fixed step. Games keeping an
+    /// editable grid in their own resource can use the same follower as the ECS plugin.
+    pub fn desired_velocity(
+        &mut self,
+        position: Vec2,
+        space: NavSpace,
+        grid: &NavGrid,
+        dt: f32,
+    ) -> Vec2 {
+        if !position.is_finite() || !dt.is_finite() || dt <= 0. {
+            return Vec2::ZERO;
+        }
         if !matches!(self.status, NavStatus::Moving | NavStatus::WaitingForLink) {
             return Vec2::ZERO;
         }
@@ -174,7 +185,7 @@ fn follow_agents(world: &mut World, res: &mut Resources) {
     {
         body.velocity = match (space, grid, dt) {
             (Some(space), Some(grid), Some(dt)) if dt > 0. => {
-                agent.velocity(transform.xy(), space, grid, dt)
+                agent.desired_velocity(transform.xy(), space, grid, dt)
             }
             _ => Vec2::ZERO,
         };

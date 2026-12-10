@@ -5,6 +5,8 @@ use engine::{
     prelude::*,
     render::{Camera2d, RenderPlugin, Sprite, ViewportLayout},
 };
+#[path = "common/pixel_canvas.rs"]
+mod pixel_canvas;
 #[path = "common/pixel_glyphs.rs"]
 mod pixel_glyphs;
 #[path = "town_day/view.rs"]

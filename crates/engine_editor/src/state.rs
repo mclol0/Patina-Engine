@@ -2672,12 +2672,21 @@ impl StudioState {
         if existing == tile_id {
             return Ok(());
         }
-        SceneEdit::Paint {
-            layer: layer_name.to_owned(),
-            cell: coord.to_array(),
-            tile: tile_id,
-        }
-        .execute(
+        let edit = if engine_scene::terrain::is_source(&self.doc, layer_name) {
+            SceneEdit::Terrain {
+                layer: layer_name.to_owned(),
+                cell: coord.to_array(),
+                terrain: u16::try_from(tile_id)
+                    .map_err(|_| SceneSdkError::Io("expected a terrain ID in 0..=65535".into()))?,
+            }
+        } else {
+            SceneEdit::Paint {
+                layer: layer_name.to_owned(),
+                cell: coord.to_array(),
+                tile: tile_id,
+            }
+        };
+        edit.execute(
             &mut self.undo,
             &mut self.doc,
             &self.registry,

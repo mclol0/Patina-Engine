@@ -11,11 +11,13 @@ workspace = true
 
 [features]
 ai = ["dep:engine_ai"]
+terrain = ["dep:engine_terrain", "nav"]
 nav = ["dep:engine_nav"]
 save = ["dep:engine_save"]
 
 [dependencies]
 engine_ai = { workspace = true, optional = true }
+engine_terrain = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }
 engine_save = { workspace = true, optional = true }
 engine_core.workspace = true

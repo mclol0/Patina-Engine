@@ -11,6 +11,8 @@ pub use engine_ecs as ecs;
 pub use engine_ecs::physics2d;
 #[cfg(feature = "nav")]
 pub use engine_nav as nav;
+#[cfg(feature = "terrain")]
+pub use engine_terrain as terrain;
 pub use glam;
 pub use log;
 

@@ -1,0 +1,15 @@
+{
+  "$id":"urn:patina:scene.autotiles","type":"object","maxProperties":32,"propertyNames":{"type":"string","pattern":"\\S"},
+  "additionalProperties":{"type":"object","required":["display","seed","set"],"additionalProperties":false,"properties":{
+    "display":{"type":"string","pattern":"\\S"},"seed":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
+    "set":{"type":"object","additionalProperties":false,"required":["terrains"],"properties":{
+      "terrains":{"type":"object","minProperties":1,"propertyNames":{"pattern":"^[1-9][0-9]{0,4}$"},"additionalProperties":{"$ref":"#/$defs/terrain"}}
+    }}
+  }},
+  "$defs":{"terrain":{"type":"object","additionalProperties":false,"required":["name","layout","masks"],"properties":{
+    "name":{"type":"string","pattern":"\\S"},"priority":{"type":"integer","minimum":-32768,"maximum":32767},
+    "layout":{"enum":["blob47","wang_corners"]},
+    "ground":{"type":"object","additionalProperties":false,"properties":{"solid":{"type":"boolean"},"nav_cost":{"type":"integer","minimum":0,"maximum":65535},"surface":{"type":"string"},"footstep":{"type":["string","null"]},"flammable":{"type":"boolean"}}},
+    "masks":{"type":"object","propertyNames":{"pattern":"^(0|[1-9][0-9]{0,2})$"},"additionalProperties":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","additionalProperties":false,"required":["tile","weight"],"properties":{"tile":{"type":"integer","minimum":1,"maximum":2147483647},"weight":{"type":"integer","minimum":1,"maximum":65535}}}}}
+  }}}
+}

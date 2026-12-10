@@ -1,6 +1,10 @@
 //! Chunked tile drawing through the renderer's sprite batcher, with tile layers taking part in
 //! the depth sort.
 
+#[cfg(feature = "terrain")]
+#[path = "render_terrain.rs"]
+mod terrain_updates;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -236,6 +240,8 @@ impl TilemapConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ChunkTile {
+    #[cfg(feature = "terrain")]
+    cell: IVec2,
     position: Vec2,
     rect: SpriteRect,
     flip_x: bool,
@@ -286,6 +292,8 @@ pub struct TilemapLayer {
     /// Chunks in row-major chunk order.
     pub chunks: Vec<TileChunk>,
     sequence: u32,
+    #[cfg(feature = "terrain")]
+    next_order: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +344,8 @@ pub struct Tilemap {
     config: TilemapConfig,
     layers: Vec<TilemapLayer>,
     animations: Vec<ResolvedAnimation>,
+    #[cfg(feature = "terrain")]
+    animation_index: HashMap<(i64, i32), u32>,
     images: HashMap<i64, Handle<ImageAsset>>,
 }
 
@@ -406,6 +416,13 @@ impl Tilemap {
                     chunk.min = chunk.min.min(position);
                     chunk.max = chunk.max.max(position + size);
                     chunk.tiles.push(ChunkTile {
+                        #[cfg(feature = "terrain")]
+                        cell: IVec2::new(
+                            (i64::from(tile.px.x).div_euclid(i64::from(layer.grid_size.max(1))))
+                                as i32,
+                            (i64::from(tile.px.y).div_euclid(i64::from(layer.grid_size.max(1))))
+                                as i32,
+                        ),
                         position,
                         rect: SpriteRect::new(tile.src.x, tile.src.y, tile_size, tile_size),
                         flip_x: tile.flip_x,
@@ -427,6 +444,8 @@ impl Tilemap {
                     draw_index,
                     chunks,
                     sequence,
+                    #[cfg(feature = "terrain")]
+                    next_order: u64::try_from(layer.tiles.len()).expect("number of tiles fits u64"),
                 });
             }
         }
@@ -435,6 +454,8 @@ impl Tilemap {
             config,
             layers,
             animations,
+            #[cfg(feature = "terrain")]
+            animation_index,
             images: HashMap::new(),
         }
     }

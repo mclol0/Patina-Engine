@@ -2114,7 +2114,18 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                 });
             });
     }
-    if let Some(layer) = studio.doc.layer(&studio.active_layer)
+    if let Some(ids) = engine_scene::terrain::palette(&studio.doc, &studio.active_layer) {
+        ui.label("Terrain brush");
+        for (id, name) in ids {
+            if ui
+                .selectable_label(studio.selected_tile_id == i32::from(id), name)
+                .clicked()
+            {
+                studio.selected_tile_id = i32::from(id);
+                studio.active_tool = StudioTool::Brush;
+            }
+        }
+    } else if let Some(layer) = studio.doc.layer(&studio.active_layer)
         && layer.kind != engine_scene::SceneLayerKind::IntGrid
     {
         let previous = layer.tileset_rel_path.clone().unwrap_or_default();

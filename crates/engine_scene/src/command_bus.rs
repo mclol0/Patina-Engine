@@ -22,6 +22,13 @@ pub enum SceneEdit {
     SetSceneProperty { field: String, value: Value },
     #[serde(rename = "scene.property.remove")]
     RemoveSceneProperty { field: String },
+    #[cfg(feature = "terrain")]
+    #[serde(rename = "terrain.paint")]
+    Terrain {
+        layer: String,
+        cell: [i32; 2],
+        terrain: u16,
+    },
     #[serde(rename = "tile.paint")]
     Paint {
         layer: String,
@@ -57,6 +64,8 @@ pub(crate) mod entity_string {
 struct ScenePropertyEdit {
     field: String,
     pending: Option<Value>,
+    #[cfg(feature = "terrain")]
+    previous_displays: crate::terrain::Displays,
 }
 impl ScenePropertyEdit {
     fn swap(&mut self, doc: &mut SceneDocument) {
@@ -80,6 +89,12 @@ impl EditorCommand for ScenePropertyEdit {
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
         doc.validate_property_edit(&self.field, self.pending.as_ref())?;
+        #[cfg(feature = "terrain")]
+        if self.field == crate::terrain::PROPERTY.name {
+            let displays = crate::terrain::bake_displays(doc, self.pending.as_ref())
+                .map_err(crate::terrain::error)?;
+            self.previous_displays = crate::terrain::install(doc, displays);
+        }
         self.swap(doc);
         Ok(())
     }
@@ -89,6 +104,8 @@ impl EditorCommand for ScenePropertyEdit {
         _: &ComponentRegistry,
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
+        #[cfg(feature = "terrain")]
+        crate::terrain::install(doc, std::mem::take(&mut self.previous_displays));
         self.swap(doc);
         Ok(())
     }
@@ -99,12 +116,27 @@ impl SceneEdit {
         match self {
             Self::SetSceneProperty { field, value } => Box::new(ScenePropertyEdit {
                 field: field.clone(),
+                #[cfg(feature = "terrain")]
+                previous_displays: Default::default(),
                 pending: Some(value.clone()),
             }),
             Self::RemoveSceneProperty { field } => Box::new(ScenePropertyEdit {
                 field: field.clone(),
+                #[cfg(feature = "terrain")]
+                previous_displays: Default::default(),
                 pending: None,
             }),
+            #[cfg(feature = "terrain")]
+            Self::Terrain {
+                layer,
+                cell,
+                terrain,
+            } => Box::new(PaintTileCommand::terrain(
+                layer.clone(),
+                *cell,
+                *terrain,
+                gesture,
+            )),
             Self::Paint { layer, cell, tile } => Box::new(PaintTileCommand::single(
                 layer.clone(),
                 (*cell).into(),
@@ -129,6 +161,10 @@ impl SceneEdit {
         match self {
             Self::SetSceneProperty { field, .. } | Self::RemoveSceneProperty { field } => {
                 doc.properties.get(field).cloned()
+            }
+            #[cfg(feature = "terrain")]
+            Self::Terrain { layer, cell, .. } => {
+                doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
             Self::Paint { layer, cell, .. } => {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
