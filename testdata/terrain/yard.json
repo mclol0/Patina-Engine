@@ -1,0 +1,91 @@
+{
+  "terrains": {
+    "1": {
+      "name": "Dry stone wall",
+      "layout": "blob47",
+      "priority": 20,
+      "ground": {
+        "solid": true,
+        "nav_cost": 0,
+        "surface": "stone",
+        "footstep": "stone"
+      },
+      "masks": {
+        "0": [{"tile": 1, "weight": 3}, {"tile": 101, "weight": 1}],
+        "1": [{"tile": 2, "weight": 3}, {"tile": 102, "weight": 1}],
+        "4": [{"tile": 3, "weight": 3}, {"tile": 103, "weight": 1}],
+        "5": [{"tile": 4, "weight": 3}, {"tile": 104, "weight": 1}],
+        "7": [{"tile": 5, "weight": 3}, {"tile": 105, "weight": 1}],
+        "16": [{"tile": 6, "weight": 3}, {"tile": 106, "weight": 1}],
+        "17": [{"tile": 7, "weight": 3}, {"tile": 107, "weight": 1}],
+        "20": [{"tile": 8, "weight": 3}, {"tile": 108, "weight": 1}],
+        "21": [{"tile": 9, "weight": 3}, {"tile": 109, "weight": 1}],
+        "23": [{"tile": 10, "weight": 3}, {"tile": 110, "weight": 1}],
+        "28": [{"tile": 11, "weight": 3}, {"tile": 111, "weight": 1}],
+        "29": [{"tile": 12, "weight": 3}, {"tile": 112, "weight": 1}],
+        "31": [{"tile": 13, "weight": 3}, {"tile": 113, "weight": 1}],
+        "64": [{"tile": 14, "weight": 3}, {"tile": 114, "weight": 1}],
+        "65": [{"tile": 15, "weight": 3}, {"tile": 115, "weight": 1}],
+        "68": [{"tile": 16, "weight": 3}, {"tile": 116, "weight": 1}],
+        "69": [{"tile": 17, "weight": 3}, {"tile": 117, "weight": 1}],
+        "71": [{"tile": 18, "weight": 3}, {"tile": 118, "weight": 1}],
+        "80": [{"tile": 19, "weight": 3}, {"tile": 119, "weight": 1}],
+        "81": [{"tile": 20, "weight": 3}, {"tile": 120, "weight": 1}],
+        "84": [{"tile": 21, "weight": 3}, {"tile": 121, "weight": 1}],
+        "85": [{"tile": 22, "weight": 3}, {"tile": 122, "weight": 1}],
+        "87": [{"tile": 23, "weight": 3}, {"tile": 123, "weight": 1}],
+        "92": [{"tile": 24, "weight": 3}, {"tile": 124, "weight": 1}],
+        "93": [{"tile": 25, "weight": 3}, {"tile": 125, "weight": 1}],
+        "95": [{"tile": 26, "weight": 3}, {"tile": 126, "weight": 1}],
+        "112": [{"tile": 27, "weight": 3}, {"tile": 127, "weight": 1}],
+        "113": [{"tile": 28, "weight": 3}, {"tile": 128, "weight": 1}],
+        "116": [{"tile": 29, "weight": 3}, {"tile": 129, "weight": 1}],
+        "117": [{"tile": 30, "weight": 3}, {"tile": 130, "weight": 1}],
+        "119": [{"tile": 31, "weight": 3}, {"tile": 131, "weight": 1}],
+        "124": [{"tile": 32, "weight": 3}, {"tile": 132, "weight": 1}],
+        "125": [{"tile": 33, "weight": 3}, {"tile": 133, "weight": 1}],
+        "127": [{"tile": 34, "weight": 3}, {"tile": 134, "weight": 1}],
+        "193": [{"tile": 35, "weight": 3}, {"tile": 135, "weight": 1}],
+        "197": [{"tile": 36, "weight": 3}, {"tile": 136, "weight": 1}],
+        "199": [{"tile": 37, "weight": 3}, {"tile": 137, "weight": 1}],
+        "209": [{"tile": 38, "weight": 3}, {"tile": 138, "weight": 1}],
+        "213": [{"tile": 39, "weight": 3}, {"tile": 139, "weight": 1}],
+        "215": [{"tile": 40, "weight": 3}, {"tile": 140, "weight": 1}],
+        "221": [{"tile": 41, "weight": 3}, {"tile": 141, "weight": 1}],
+        "223": [{"tile": 42, "weight": 3}, {"tile": 142, "weight": 1}],
+        "241": [{"tile": 43, "weight": 3}, {"tile": 143, "weight": 1}],
+        "245": [{"tile": 44, "weight": 3}, {"tile": 144, "weight": 1}],
+        "247": [{"tile": 45, "weight": 3}, {"tile": 145, "weight": 1}],
+        "253": [{"tile": 46, "weight": 3}, {"tile": 146, "weight": 1}],
+        "255": [{"tile": 47, "weight": 3}, {"tile": 147, "weight": 1}]
+      }
+    },
+    "2": {
+      "name": "Gravel path",
+      "layout": "wang_corners",
+      "priority": 5,
+      "ground": {
+        "nav_cost": 1,
+        "surface": "gravel",
+        "footstep": "gravel"
+      },
+      "masks": {
+        "1": [{"tile": 51, "weight": 3}, {"tile": 151, "weight": 1}],
+        "2": [{"tile": 52, "weight": 3}, {"tile": 152, "weight": 1}],
+        "3": [{"tile": 53, "weight": 3}, {"tile": 153, "weight": 1}],
+        "4": [{"tile": 54, "weight": 3}, {"tile": 154, "weight": 1}],
+        "5": [{"tile": 55, "weight": 3}, {"tile": 155, "weight": 1}],
+        "6": [{"tile": 56, "weight": 3}, {"tile": 156, "weight": 1}],
+        "7": [{"tile": 57, "weight": 3}, {"tile": 157, "weight": 1}],
+        "8": [{"tile": 58, "weight": 3}, {"tile": 158, "weight": 1}],
+        "9": [{"tile": 59, "weight": 3}, {"tile": 159, "weight": 1}],
+        "10": [{"tile": 60, "weight": 3}, {"tile": 160, "weight": 1}],
+        "11": [{"tile": 61, "weight": 3}, {"tile": 161, "weight": 1}],
+        "12": [{"tile": 62, "weight": 3}, {"tile": 162, "weight": 1}],
+        "13": [{"tile": 63, "weight": 3}, {"tile": 163, "weight": 1}],
+        "14": [{"tile": 64, "weight": 3}, {"tile": 164, "weight": 1}],
+        "15": [{"tile": 65, "weight": 3}, {"tile": 165, "weight": 1}]
+      }
+    }
+  }
+}

@@ -1437,6 +1437,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_terrain"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine_text"
 version = "0.1.0"
 dependencies = [
