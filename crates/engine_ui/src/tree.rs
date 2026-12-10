@@ -49,6 +49,8 @@ impl Default for UiCanvas {
 /// Player-facing UI options (accessibility and input feel). A resource.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiSettings {
+    #[cfg(feature = "accessibility")]
+    pub high_contrast: bool,
     /// Use each text style's `large_font` / `large_scale`.
     pub large_text: bool,
     /// Extra integer text scale for every label.
@@ -80,6 +82,8 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "accessibility")]
+            high_contrast: false,
             large_text: false,
             text_scale: 1,
             reduced_motion: false,
@@ -171,6 +175,8 @@ struct Inherited<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct UiTree {
     slots: Vec<Slot>,
+    #[cfg(feature = "i18n")]
+    locale_rtl: bool,
     free: Vec<u32>,
     roots: Vec<UiId>,
     focused: Option<UiId>,
@@ -184,6 +190,8 @@ pub struct UiTree {
     scroll_extent: HashMap<UiId, (UVec2, UVec2)>,
     events: Vec<UiEvent>,
     draw_list: Vec<UiQuad>,
+    #[cfg(feature = "modern-text")]
+    pub(crate) modern_labels: HashMap<UiId, crate::modern::PreparedLabel>,
     time: f32,
     pointer: Option<PointerInput>,
 }
@@ -261,6 +269,8 @@ impl UiTree {
         }
         self.modals.retain(|m| m.root != id);
         self.scroll_extent.remove(&id);
+        #[cfg(feature = "modern-text")]
+        self.modern_labels.remove(&id);
         true
     }
 
@@ -378,6 +388,7 @@ impl UiTree {
     /// Refresh bound labels; repeated updates preserve typewriter progress.
     #[cfg(feature = "i18n")]
     pub fn resolve_messages(&mut self, locale: &engine_text::i18n::Localizer) {
+        self.locale_rtl = locale.is_rtl();
         for slot in &mut self.slots {
             let Some(Node {
                 widget: Widget::Label(label),
@@ -521,6 +532,15 @@ impl UiTree {
     fn set_focus(&mut self, to: Option<UiId>) {
         if self.focused != to {
             let from = self.focused;
+            #[cfg(feature = "accessibility")]
+            if let Some(node) = from.and_then(|id| self.get_mut(id))
+                && let Some(entry) = &mut node.semantics.entry
+                && entry.composing()
+                && let Widget::Label(label) = &mut node.widget
+            {
+                entry.edit(crate::accessibility::Input::CancelComposition);
+                label.replace_text(entry.display().replace('[', "[["));
+            }
             self.focused = to;
             self.events.push(UiEvent::FocusChanged { from, to });
         }
@@ -894,7 +914,7 @@ impl UiTree {
         out
     }
 
-    fn tree_order(&self) -> Vec<UiId> {
+    pub(crate) fn tree_order(&self) -> Vec<UiId> {
         self.roots
             .iter()
             .flat_map(|r| self.tree_order_from(*r))
@@ -969,7 +989,7 @@ impl UiTree {
         IRect::new(x, y, w, h)
     }
 
-    fn padding(&self, node: &Node, theme: &UiTheme) -> Insets {
+    pub(crate) fn padding(&self, node: &Node, theme: &UiTheme) -> Insets {
         let style = match &node.widget {
             Widget::Panel { style } => theme.panels.get(style).map(|p| p.padding),
             Widget::Button { style } => theme.buttons.get(style).map(|b| b.padding),
@@ -1018,6 +1038,10 @@ impl UiTree {
         ctx: &UiContext<'_>,
         inner_w: Option<u32>,
     ) -> UVec2 {
+        #[cfg(feature = "modern-text")]
+        if let Some(label) = self.modern_labels.get(&id) {
+            return label.size;
+        }
         match &node.widget {
             Widget::Label(label) => self
                 .label_layout(id, label, ctx, inner_w, Color::WHITE)
@@ -1136,6 +1160,13 @@ impl UiTree {
             let margin = self.get(*child).map_or(Insets::ZERO, |c| c.layout.margin);
             extent = extent
                 .max(child_rect.max() + IVec2::new(margin.right, margin.bottom) - content.min);
+            #[cfg(feature = "i18n")]
+            let child_rect = if node.mirror_for_locale && self.locale_rtl {
+                let x = content.max().x - (child_rect.max().x - content.min.x);
+                IRect::new(x, child_rect.min.y, child_rect.size.x, child_rect.size.y)
+            } else {
+                child_rect
+            };
             self.arrange(*child, child_rect.translate(shift), child_clip, ctx);
         }
         if matches!(node.widget, Widget::Scroll { .. }) {
@@ -1355,7 +1386,7 @@ impl UiTree {
 
     // ----------------------------------------------------------------- text helpers
 
-    fn label_style_name<'a>(
+    pub(crate) fn label_style_name<'a>(
         &'a self,
         id: UiId,
         label: &'a Label,
@@ -1601,6 +1632,32 @@ impl UiTree {
             .or(inherited.color)
             .or(style_color)
             .unwrap_or(Color::WHITE);
+        #[cfg(feature = "modern-text")]
+        if let Some(shaped) = self.modern_labels.get(&id) {
+            let offset = shaped.origin(inner);
+            let visible = label
+                .typewriter
+                .as_ref()
+                .map_or(usize::MAX, |t| t.visible_chars());
+            for glyph in shaped.quads.iter().filter(|g| g.reveal <= visible) {
+                let mut quad = glyph.quad.clone();
+                quad.position += offset;
+                quad.tint = glyph.color.unwrap_or(color);
+                push_quad(out, quad, node.clip);
+            }
+            #[cfg(feature = "accessibility")]
+            if self.focused == Some(id)
+                && let Some(entry) = &node.semantics.entry
+            {
+                let marks = entry.marks();
+                let cursor = |byte| {
+                    let (p, h) = shaped.cursor(byte);
+                    (p + offset, h)
+                };
+                draw_entry_marks(marks, cursor, inner, ctx.theme, color, node.clip, out);
+            }
+            return;
+        }
         let Some((layout, font, style, scale)) =
             self.label_layout(id, label, ctx, Some(inner.size.x), color)
         else {
@@ -1647,6 +1704,40 @@ impl UiTree {
                 );
             },
         );
+        #[cfg(feature = "accessibility")]
+        if self.focused == Some(id)
+            && let Some(entry) = &node.semantics.entry
+        {
+            let display = entry.display();
+            let cursor = |byte| {
+                let index = display[..byte].chars().count();
+                let line = layout
+                    .lines
+                    .iter()
+                    .find(|l| l.chars.contains(&index))
+                    .or_else(|| layout.lines.last());
+                let mut pen = line.map_or(0, |l| l.x);
+                let start = line.map_or(0, |l| l.chars.start);
+                let mut prev = None;
+                for ch in layout.chars[start..index.min(layout.chars.len())]
+                    .iter()
+                    .copied()
+                {
+                    pen += prev.map_or(0, |c| font.metrics.kerning(c, ch))
+                        + font
+                            .metrics
+                            .glyph_or_fallback(ch)
+                            .map_or(0, |g| g.x_advance)
+                        + style.letter_spacing;
+                    prev = Some(ch);
+                }
+                (
+                    origin + IVec2::new(pen, line.map_or(0, |l| l.y)) * scale as i32,
+                    font.metrics.line_height() * scale,
+                )
+            };
+            draw_entry_marks(entry.marks(), cursor, inner, theme, color, node.clip, out);
+        }
     }
 
     fn draw_focus(&self, id: UiId, ctx: &UiContext<'_>, out: &mut Vec<UiQuad>) {
@@ -1817,6 +1908,52 @@ fn push_quad(out: &mut Vec<UiQuad>, quad: UiQuad, clip: Option<IRect>) {
         size: visible.size,
         ..quad
     });
+}
+
+#[cfg(feature = "accessibility")]
+fn draw_entry_marks(
+    marks: (usize, std::ops::Range<usize>),
+    cursor: impl Fn(usize) -> (IVec2, u32),
+    inner: IRect,
+    theme: &UiTheme,
+    color: Color,
+    clip: Option<IRect>,
+    out: &mut Vec<UiQuad>,
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let Some(clip) = clip.map_or(Some(inner), |c| c.intersect(&inner)) else {
+        return;
+    };
+    let (pos, height) = cursor(marks.0);
+    // A steady insertion mark stays readable when motion and flashes are disabled.
+    let x = pos.x.clamp(inner.min.x, inner.max().x - 1);
+    push_solid(
+        out,
+        theme,
+        IRect::new(x, pos.y, 1, height),
+        color,
+        Some(clip),
+    );
+    if !marks.1.is_empty() {
+        let (a, _) = cursor(marks.1.start);
+        let (b, h) = cursor(marks.1.end);
+        if a.y == b.y {
+            push_solid(
+                out,
+                theme,
+                IRect::new(
+                    a.x.min(b.x),
+                    a.y + h.saturating_sub(1) as i32,
+                    a.x.abs_diff(b.x).max(1),
+                    1,
+                ),
+                color,
+                Some(clip),
+            );
+        }
+    }
 }
 
 fn push_solid(

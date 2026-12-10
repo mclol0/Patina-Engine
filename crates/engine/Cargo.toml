@@ -35,8 +35,10 @@ render = ["dep:engine_render", "platform", "assets", "camera"]
 sprites = ["dep:engine_sprite", "render"]
 tilemap = ["dep:engine_tilemap", "render"]
 text = ["dep:engine_text", "render"]
+modern-text = ["text", "engine_text/modern-text", "engine_ui?/modern-text"]
 i18n = ["text", "engine_text/i18n", "engine_ui?/i18n"]
 ui = ["dep:engine_ui", "text", "input"]
+accessibility = ["ui", "engine_ui/accessibility", "engine_scene?/accessibility"]
 audio = ["dep:engine_audio", "assets", "platform"]
 net = ["dep:engine_net"]
 debug = ["dep:engine_debug"]
@@ -46,8 +48,8 @@ materials = ["render", "engine_render/materials", "engine_scene?/materials"]
 mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
 
 [dependencies]
-engine_timeline = { workspace = true, optional = true }
 engine_ai = { workspace = true, optional = true }
+engine_timeline = { workspace = true, optional = true }
 engine_terrain = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }
 engine_core.workspace = true
@@ -117,3 +119,11 @@ required-features = ["materials", "input"]
 [[example]]
 name = "gate_intro"
 required-features = ["timeline", "script", "audio", "i18n", "render", "input"]
+
+[[example]]
+name="harbor_menu"
+required-features=["accessibility","render","audio"]
+
+[[example]]
+name = "polyglot_menu"
+required-features = ["modern-text", "accessibility", "i18n", "render"]

@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_family = "wasm"))]
 
+mod accessibility;
 mod ai;
-#[cfg(not(target_family = "wasm"))]
 mod material;
 mod navigation;
 mod playtest;

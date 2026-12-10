@@ -1,0 +1,17 @@
+{
+  "title":"Harbor office",
+  "start":"welcome",
+  "foreground":[252,244,222],
+  "background":[31,42,59],
+  "pages":{
+    "welcome":{"heading":"Harbor office","items":[
+      {"role":"text_input","id":"name","label":"Sailor name","value":"Ari"},
+      {"role":"button","id":"speak","label":"Speak to the ferryman","to":"ferry"}
+    ]},
+    "ferry":{"heading":"Ferry crossing","items":[
+      {"role":"caption","id":"bell","speaker":"Harbor bell","text":"Two bells ring.","cue":"bell"},
+      {"role":"caption","id":"reply","speaker":"Ferryman","text":"The tide is turning."},
+      {"role":"button","id":"back","label":"Return to office","to":"welcome"}
+    ]}
+  }
+}

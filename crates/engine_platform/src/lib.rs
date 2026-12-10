@@ -23,6 +23,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
 
+#[cfg(feature = "ui-accessibility")]
+pub mod ui_access;
 pub use accessibility::prefers_reduced_motion;
 pub use gesture::{FirstUserGestureEvent, UserGestureUnlock, register_gesture_unlock_callback};
 /// Re-exported raw `winit` window type so `engine_render` and examples don't need a separate direct `winit` import just to name `Arc<WinitWindow>`.
@@ -447,6 +449,14 @@ impl Plugin for PlatformPlugin {
 struct WinitAppHandler {
     app: App,
     window_id: Option<WindowId>,
+    #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+    access: Option<ui_access::desktop::Desktop>,
+    #[cfg(all(
+        feature = "ui-accessibility",
+        target_family = "wasm",
+        target_os = "unknown"
+    ))]
+    access: Option<ui_access::web::Mirror>,
 }
 
 impl ApplicationHandler for WinitAppHandler {
@@ -500,11 +510,34 @@ impl ApplicationHandler for WinitAppHandler {
             gesture::install_web_dom_gesture_listeners();
         }
 
+        #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+        if self.app.resources.contains::<ui_access::Bridge>() {
+            attrs = attrs.with_visible(false);
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("Failed to create winit window"),
         );
+        #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+        if let Some(bridge) = self.app.resources.get::<ui_access::Bridge>() {
+            self.access = Some(ui_access::desktop::Desktop::new(
+                event_loop,
+                &window,
+                bridge.clone(),
+            ));
+            window.set_visible(true);
+        }
+        #[cfg(all(
+            feature = "ui-accessibility",
+            target_family = "wasm",
+            target_os = "unknown"
+        ))]
+        if let Some(bridge) = self.app.resources.get::<ui_access::Bridge>() {
+            self.access = ui_access::web::Mirror::new(bridge.clone(), &win_cfg.canvas_id)
+                .map_err(|e| log::error!("ARIA mirror: {e:?}"))
+                .ok();
+        }
         self.window_id = Some(window.id());
 
         let inner: PhysicalSize<u32> = window.inner_size();
@@ -549,9 +582,16 @@ impl ApplicationHandler for WinitAppHandler {
             .resources
             .get::<WindowResource>()
             .map(|w| Arc::clone(&w.window));
+        #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+        if let (Some(access), Some(w)) = (&mut self.access, win_arc.as_deref()) {
+            access.adapter.process_event(w, &event);
+        }
         let hook_outcome =
             dispatch_platform_window_event(&mut self.app.resources, win_arc.as_deref(), &event);
         let input_consumed = !matches!(hook_outcome, WindowEventOutcome::PassThrough);
+        #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+        let input_consumed =
+            input_consumed || self.access.as_mut().is_some_and(|a| a.input(&event));
         if input_consumed && let Some(win) = win_arc.as_deref() {
             win.request_redraw();
         }
@@ -677,6 +717,20 @@ impl ApplicationHandler for WinitAppHandler {
             }
             WindowEvent::RedrawRequested => {
                 self.app.tick_frame();
+                #[cfg(all(feature = "ui-accessibility", not(target_family = "wasm")))]
+                if let (Some(a), Some(w)) = (&mut self.access, win_arc.as_deref()) {
+                    a.sync(w);
+                }
+                #[cfg(all(
+                    feature = "ui-accessibility",
+                    target_family = "wasm",
+                    target_os = "unknown"
+                ))]
+                if let Some(a) = &mut self.access
+                    && let Err(err) = a.sync()
+                {
+                    log::error!("ARIA mirror: {err:?}");
+                }
                 if let Some(win) = self.app.resources.get::<WindowResource>()
                     && win.visible
                 {
@@ -704,6 +758,11 @@ fn run_winit_app(app: App) {
         let mut handler = WinitAppHandler {
             app,
             window_id: None,
+            #[cfg(all(
+                feature = "ui-accessibility",
+                any(not(target_family = "wasm"), target_os = "unknown")
+            ))]
+            access: None,
         };
         event_loop
             .run_app(&mut handler)
@@ -716,6 +775,11 @@ fn run_winit_app(app: App) {
         let handler = WinitAppHandler {
             app,
             window_id: None,
+            #[cfg(all(
+                feature = "ui-accessibility",
+                any(not(target_family = "wasm"), target_os = "unknown")
+            ))]
+            access: None,
         };
         event_loop.spawn_app(handler);
     }

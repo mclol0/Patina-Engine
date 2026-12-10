@@ -16,6 +16,8 @@ pub mod lights2d;
 mod localized_text;
 #[cfg(feature = "materials")]
 pub mod material;
+#[cfg(feature = "accessibility")]
+pub mod menu_access;
 pub mod metadata;
 #[cfg(feature = "nav")]
 pub mod navigation;

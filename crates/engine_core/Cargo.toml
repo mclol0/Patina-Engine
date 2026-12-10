@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 profiling = []
+accessibility = []
 
 [dependencies]
 glam.workspace = true

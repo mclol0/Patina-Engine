@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 default = []
+ui-accessibility = ["dep:accesskit", "dep:accesskit_winit"]
 # Queries `org.freedesktop.portal.Desktop` (`org.freedesktop.portal.Settings.ReadOne`, with
 # `Read` fallback for v1 portals) over D-Bus on Linux with bounded timeouts alongside GTK
 # `settings.ini`.
@@ -37,3 +38,10 @@ objc2-app-kit.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+accesskit = { version = "0.25.2", optional = true }
+accesskit_winit = { version = "0.34.0", optional = true }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-sys = { workspace = true, features = ["HtmlInputElement", "InputEvent", "CompositionEvent"] }

@@ -20,6 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - example: polyglot_menu
+            verify: tools/text_verify/polyglot.mjs
+          - example: harbor_menu
+            verify: tools/accessibility_verify/harbor.mjs
           - example: oblique_world2d
             verify: tools/lighting_verify/oblique.mjs
           - example: town_day

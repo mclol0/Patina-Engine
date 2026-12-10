@@ -10,9 +10,12 @@ description = "Retained pixel-art UI widgets, 9-slice panels, focus navigation, 
 workspace = true
 
 [features]
+modern-text = ["engine_text/modern-text"]
+accessibility = ["engine_core/accessibility", "engine_platform/ui-accessibility", "dep:unicode-segmentation"]
 i18n = ["engine_text/i18n"]
 
 [dependencies]
+unicode-segmentation = { version = "1", optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_assets.workspace = true

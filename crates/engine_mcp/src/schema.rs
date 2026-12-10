@@ -216,6 +216,7 @@ pub fn tools() -> Vec<Tool> {
             input: revision,
         },
     ];
+    tools.push(crate::accessibility::tool());
     tools.extend(crate::ai::tools());
     tools.extend(crate::material::tools());
     tools

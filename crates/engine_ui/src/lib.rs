@@ -22,10 +22,14 @@
 //! Add [`UiPlugin`] (after `RenderPlugin`, `InputPlugin` and `TextPlugin`), insert a
 //! [`UiTheme`], build nodes in the [`UiTree`] resource and read `Events<UiEvent>`.
 
+#[cfg(feature = "accessibility")]
+pub mod accessibility;
 mod bars;
 mod geometry;
 mod hud;
 mod input;
+#[cfg(feature = "modern-text")]
+pub mod modern;
 mod nine_slice;
 mod node;
 mod plugin;

@@ -55,6 +55,8 @@ impl Default for ShapeStyle {
 #[derive(Clone, Debug)]
 pub struct ShapedGlyph {
     pub physical: PhysicalGlyph,
+    /// Left edge of the logical advance box, before glyph or mark offsets.
+    pub x: f32,
     pub cluster: Range<usize>,
     pub level: u8,
     pub advance: f32,
@@ -159,6 +161,7 @@ impl FontStack {
                     .iter()
                     .map(|g| ShapedGlyph {
                         physical: g.physical((0., run.line_y), 1.),
+                        x: g.x,
                         cluster: begin + g.start..begin + g.end,
                         level: g.level.number(),
                         advance: g.w,

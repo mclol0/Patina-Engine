@@ -31,8 +31,9 @@ log.workspace = true
 web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+engine_ui = { workspace = true, features = ["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
-engine_scene = { workspace = true, features = ["material-authoring"] }
+engine_scene = { workspace = true, features = ["material-authoring", "accessibility"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 engine_audio.workspace = true
 engine_debug.workspace = true

@@ -11,6 +11,8 @@
 mod ai_preview;
 #[path = "material_editor.rs"]
 mod material_editor;
+#[path = "menu_access.rs"]
+mod menu_access;
 #[path = "timeline_preview.rs"]
 mod timeline_preview;
 
@@ -66,6 +68,7 @@ pub struct StudioUiInteraction {
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
     ai_preview: ai_preview::Panel,
+    menu_access: menu_access::Panel,
     timeline_preview: timeline_preview::Panel,
     materials: material_editor::MaterialEditor,
     media_preview: crate::media_editor::MediaPreview,
@@ -2622,6 +2625,9 @@ fn draw_inspector_panel(
                         )
                     })
                     .inner;
+                if field.name == "accessible_menu" {
+                    ui_state.menu_access.draw(ui, &current);
+                }
                 if remove || edited.is_some() {
                     studio.last_error_banner = studio
                         .set_scene_property(

@@ -14,6 +14,10 @@ pub struct Time {
     elapsed: Duration,
     frame_count: u64,
     fixed_tick_count: u64,
+    #[cfg(feature = "accessibility")]
+    fixed_speed_percent: u8,
+    #[cfg(feature = "accessibility")]
+    fixed_speed_remainder: u32,
     paused: bool,
     fps_smoothed: f32,
 }
@@ -37,6 +41,10 @@ impl Time {
             elapsed: Duration::ZERO,
             frame_count: 0,
             fixed_tick_count: 0,
+            #[cfg(feature = "accessibility")]
+            fixed_speed_percent: 100,
+            #[cfg(feature = "accessibility")]
+            fixed_speed_remainder: 0,
             paused: false,
             fps_smoothed: 60.0,
         }
@@ -61,13 +69,33 @@ impl Time {
         let clamped = raw.min(self.max_frame_delta);
         self.delta = clamped;
         self.elapsed += clamped;
-        self.accumulator += clamped;
+        #[cfg(feature = "accessibility")]
+        let fixed_elapsed = {
+            // Clamped frames are at most 250ms. Carry partial nanoseconds across frames.
+            let scaled = clamped.as_nanos() * u128::from(self.fixed_speed_percent)
+                + u128::from(self.fixed_speed_remainder);
+            self.fixed_speed_remainder = (scaled % 100) as u32;
+            Duration::from_nanos((scaled / 100) as u64)
+        };
+        #[cfg(not(feature = "accessibility"))]
+        let fixed_elapsed = clamped;
+        self.accumulator += fixed_elapsed;
 
         let dt = clamped.as_secs_f32();
         if dt > 0.000_01 {
             let instant_fps = 1.0 / dt;
             self.fps_smoothed = self.fps_smoothed * 0.9 + instant_fps * 0.1;
         }
+    }
+
+    /// Adjust fixed simulation speed while menus, input repeats, and presentation keep wall time.
+    #[cfg(feature = "accessibility")]
+    pub fn set_fixed_speed_percent(&mut self, percent: u8) -> Result<(), String> {
+        if !(25..=100).contains(&percent) {
+            return Err("fixed speed must be 25..100 percent".into());
+        }
+        self.fixed_speed_percent = percent;
+        Ok(())
     }
 
     /// Consumes one fixed step from the accumulator if enough time has accumulated.

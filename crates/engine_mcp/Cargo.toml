@@ -14,10 +14,11 @@ name = "patina-mcp"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
 engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
 engine_nav.workspace = true
-engine_scene = { workspace = true, features = ["timeline", "save", "nav", "terrain", "ai", "material-authoring"] }
+engine_scene = { workspace = true, features = ["timeline", "save", "nav", "terrain", "ai", "material-authoring", "accessibility"] }
 engine_save.workspace = true
 serde.workspace = true
 serde_json.workspace = true

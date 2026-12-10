@@ -257,8 +257,13 @@ pub enum Widget {
 /// One node of the retained tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
+    #[cfg(feature = "accessibility")]
+    pub semantics: crate::accessibility::Semantics,
     /// What the node draws.
     pub widget: Widget,
+    /// Mirror direct children around this container’s horizontal center for RTL locales.
+    #[cfg(feature = "i18n")]
+    pub mirror_for_locale: bool,
     /// How the node is sized and placed.
     pub layout: Layout,
     /// Hidden nodes (and their subtrees) take no space and are not drawn.
@@ -284,6 +289,10 @@ impl Node {
         let focusable = matches!(widget, Widget::Button { .. });
         Self {
             widget,
+            #[cfg(feature = "i18n")]
+            mirror_for_locale: false,
+            #[cfg(feature = "accessibility")]
+            semantics: Default::default(),
             layout: Layout::default(),
             visible: true,
             enabled: true,
@@ -443,6 +452,15 @@ impl Node {
     #[must_use]
     pub fn padding(mut self, padding: Insets) -> Self {
         self.layout.padding = padding;
+        self
+    }
+
+    /// Treat direct child placement as logical start/end placement. Reading order in the
+    /// accessibility tree stays the same when the selected locale mirrors their coordinates.
+    #[cfg(feature = "i18n")]
+    #[must_use]
+    pub fn mirror_children_with_locale(mut self) -> Self {
+        self.mirror_for_locale = true;
         self
     }
 

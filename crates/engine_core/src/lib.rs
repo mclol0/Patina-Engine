@@ -5,6 +5,8 @@
 //! resource, render-facing viewport/layer primitives, logging, and cross-platform local
 //! key-value storage.
 
+#[cfg(feature = "accessibility")]
+pub mod accessible_menu;
 pub mod app;
 pub mod atmosphere;
 pub mod color;

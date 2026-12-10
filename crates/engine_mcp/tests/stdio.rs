@@ -333,3 +333,6 @@ mod material;
 
 #[path = "cases/timeline.rs"]
 mod timeline;
+
+#[path = "cases/accessibility.rs"]
+mod accessibility;

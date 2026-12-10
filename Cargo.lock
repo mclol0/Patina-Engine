@@ -1281,6 +1281,7 @@ dependencies = [
  "engine_scene",
  "engine_script",
  "engine_sprite",
+ "engine_ui",
  "env_logger",
  "glam",
  "log",
@@ -1332,6 +1333,7 @@ dependencies = [
  "engine_playtest",
  "engine_save",
  "engine_scene",
+ "engine_ui",
  "serde",
  "serde_json",
  "tempfile",
@@ -1381,6 +1383,8 @@ dependencies = [
 name = "engine_platform"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
+ "accesskit_winit",
  "engine_core",
  "futures-lite",
  "glam",
@@ -1565,6 +1569,7 @@ dependencies = [
  "glam",
  "serde",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

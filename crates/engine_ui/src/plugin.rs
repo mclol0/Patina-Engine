@@ -88,6 +88,8 @@ pub fn canvas_for_window(
 /// stray events — behaves identically to an app without lifecycle events.
 #[derive(Debug, Default)]
 pub struct UiInputTracker {
+    #[cfg(feature = "accessibility")]
+    scan: crate::accessibility::preferences::SwitchScan,
     raw: EventReader<RawInputEvent>,
     lifecycle: EventReader<WindowLifecycleEvent>,
     held: Option<NavDirection>,
@@ -282,6 +284,14 @@ pub fn ui_update(res: &mut Resources, tracker: &mut UiInputTracker) {
 
     let fallback_theme = UiTheme::default();
     let fallback_fonts = Fonts::new();
+    #[cfg(feature = "accessibility")]
+    if let Some(bridge) = res.get::<crate::accessibility::Bridge>() {
+        for req in bridge.drain() {
+            tree.accessible_action(req);
+        }
+    }
+    #[cfg(feature = "modern-text")]
+    crate::modern::prepare_ui(res, &mut tree, &settings, &fallback_theme, &fallback_fonts);
     {
         let ctx = UiContext {
             theme: res.get::<UiTheme>().unwrap_or(&fallback_theme),
@@ -290,6 +300,17 @@ pub fn ui_update(res: &mut Resources, tracker: &mut UiInputTracker) {
             settings: &settings,
         };
         tree.update(dt, &input, &ctx);
+    }
+    #[cfg(feature = "accessibility")]
+    if let Some(bridge) = res.get::<crate::accessibility::Bridge>() {
+        let title = res
+            .get::<engine_core::AppConfig>()
+            .map_or("Game", |c| c.title.as_str());
+        let interval = res
+            .get::<crate::accessibility::preferences::PlayerPreferences>()
+            .and_then(|p| p.scan_interval_ms);
+        tracker.scan.update(interval, dt, &mut tree);
+        bridge.publish(tree.accessibility_tree(title));
     }
     let events = tree.drain_events();
     res.insert(tree);
@@ -340,6 +361,9 @@ impl Plugin for UiPlugin {
         if !app.resources.contains::<Fonts>() {
             app.insert_resource(Fonts::new());
         }
+        #[cfg(feature = "accessibility")]
+        app.resources
+            .get_or_insert_default::<crate::accessibility::Bridge>();
         app.add_event::<UiEvent>();
         let mut tracker = UiInputTracker::default();
         app.add_system(Stage::Update, move |_world, res| {

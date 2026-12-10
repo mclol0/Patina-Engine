@@ -435,6 +435,7 @@ impl Session {
                 );
                 Ok(report)
             }
+            "ui_accessibility" => crate::accessibility::read(&self.doc, args),
             "ai_explain" => self.ai.explain(args),
             "timeline_sample" => {
                 crate::timeline::sample(&self.doc, &self.registry, &self.prefabs, args)
