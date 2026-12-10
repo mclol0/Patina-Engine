@@ -69,6 +69,16 @@ tools/proxy_fit (`patina-proxy-fit` ADR-0007 L2 proxy sidecar CLI) ──► eng
 
 ---
 
+### 2D authoring and runtime boundaries
+
+Studio, the local stdio server and headless tests use `engine_scene`'s reflection registry and revisioned scene commands. The server lives in the `engine_mcp` host crate. The runtime's `engine` facade never needs that host. [Command interface](docs/adr/0012-local-scene-command-transport.md)
+
+A game chooses optional systems with Cargo features. For example, a game that uses sprites and audio can disable default features and enable `sprites` and `audio`. The `mesh3d` feature brings in the mesh renderer. `i18n` adds Fluent locale data and formatting to retained UI, dialogue and world labels. [Localization guide](docs/LOCALIZATION.md)
+
+LDtk IntGrid and painted scene layers can supply fixed-step collision tiles, sensors and streaming regions. The 2D proxy pass adds shadows and colored lighting to sprites. The high tier can present high-resolution artwork while the authored reference pixels stay neutral at the reference light. Weather and fog read the same fixed-tick environment. [Lighting](docs/adr/0007-lighting-v1.md) · [World space and environment](docs/adr/0008-world-space-clock-environment.md)
+
+Networking currently provides binary WebSocket and loopback transports. The multiplayer design describes later replication work. The desktop Steam integration detects Steam and Steam Deck environment flags.
+
 ## Execution Frame Lifecycle
 
 Each frame runs deterministic ordered stages so fixed simulation, UI, and GPU presentation stay decoupled:
