@@ -14,6 +14,7 @@ engine_core.workspace = true
 engine_platform.workspace = true
 engine_assets.workspace = true
 lewton.workspace = true
+ogg = "0.8"
 hound.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1125,6 +1125,7 @@ dependencies = [
  "js-sys",
  "lewton",
  "log",
+ "ogg",
  "serde",
  "serde_json",
  "wasm-bindgen",

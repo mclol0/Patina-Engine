@@ -311,7 +311,9 @@ pub(crate) mod web {
                 if !running
                     && matches!(
                         cmd,
-                        MixerCommand::PlaySfx { .. } | MixerCommand::PlayStinger { .. }
+                        MixerCommand::PlaySfx { .. }
+                            | MixerCommand::PlaySpatialSfx { .. }
+                            | MixerCommand::PlayStinger { .. }
                     )
                 {
                     continue;

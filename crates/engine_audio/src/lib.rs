@@ -24,7 +24,8 @@
 //!
 //! Sounds are decoded as soon as their `AudioAsset` loads: on a background
 //! `engine-audio-decode` thread natively, inline on the main thread on the web. Whole files
-//! are decoded; stream-decoding long music on the web (see `TODO.md`) is deferred.
+//! are decoded for resident effects up to the configured byte cap. Web music decodes Vorbis
+//! packets as the mixer advances, retaining compressed data and two interpolation packets per voice.
 //!
 //! # Example
 //!
@@ -41,11 +42,15 @@ mod audio;
 mod mixer;
 mod output;
 mod sound;
+mod spatial;
+mod stream;
 mod types;
 
 pub use audio::Audio;
 pub use mixer::{Mixer, MixerCommand, equal_power_crossfade};
 pub use sound::{AudioError, Sound, decode_audio, encode_wav};
+pub use spatial::AudioEmitter2d;
+pub use stream::VorbisMusic;
 pub use types::{AudioStatus, Bus, BusVolumes, Fade, MusicCue, SfxParams, StingerParams, VoiceId};
 
 use engine_assets::{AssetEvent, AudioAsset};
@@ -61,6 +66,9 @@ pub struct AudioSettings {
     pub enabled: bool,
     /// Maximum simultaneous voices (default `32`); new SFX beyond it steal the oldest SFX.
     pub max_voices: u32,
+    /// Maximum resident decoded PCM bytes across the asset cache and voices still playing.
+    /// Web Vorbis music uses packet decoding outside the resident clip cache.
+    pub max_decoded_bytes: usize,
     /// Initial bus volumes.
     pub bus_volumes: BusVolumes,
     /// Default music fade, returned by [`Audio::default_fade`] (600 ms).
@@ -72,6 +80,7 @@ impl Default for AudioSettings {
         Self {
             enabled: true,
             max_voices: 32,
+            max_decoded_bytes: 32 * 1024 * 1024,
             bus_volumes: BusVolumes::default(),
             default_fade: Fade::DEFAULT,
         }

@@ -46,27 +46,39 @@ impl Sound {
     /// Applies sidecar loop points and gain. Sample indices (frames) win over seconds; a start
     /// without an end loops to the end of the sound; invalid or empty ranges are ignored.
     pub fn apply_loop_meta(&mut self, meta: &AudioLoopMeta) {
-        let frames = self.frames();
-        let rate = f64::from(self.sample_rate);
-        let to_frames = |secs: f64| (secs.max(0.0) * rate).round() as u64;
-        let start = meta
-            .loop_start_samples
-            .or_else(|| meta.loop_start_secs.map(to_frames));
-        let end = meta
-            .loop_end_samples
-            .or_else(|| meta.loop_end_secs.map(to_frames));
-        self.loop_frames = match (start, end) {
-            (None, None) => None,
-            (start, end) => {
-                let start = start.unwrap_or(0);
-                let end = end.unwrap_or(frames).min(frames);
-                (start < end).then_some((start, end))
-            }
-        };
-        if let Some(db) = meta.volume_db.filter(|db| db.is_finite()) {
-            self.gain = 10f32.powf(db / 20.0);
-        }
+        (self.loop_frames, self.gain) = loop_metadata(Some(meta), self.frames(), self.sample_rate);
     }
+}
+
+pub(crate) fn loop_metadata(
+    meta: Option<&AudioLoopMeta>,
+    frames: u64,
+    sample_rate: u32,
+) -> (Option<(u64, u64)>, f32) {
+    let Some(meta) = meta else {
+        return (None, 1.0);
+    };
+    let rate = f64::from(sample_rate);
+    let to_frames = |secs: f64| (secs.max(0.0) * rate).round() as u64;
+    let start = meta
+        .loop_start_samples
+        .or_else(|| meta.loop_start_secs.map(to_frames));
+    let end = meta
+        .loop_end_samples
+        .or_else(|| meta.loop_end_secs.map(to_frames));
+    let looping = match (start, end) {
+        (None, None) => None,
+        (start, end) => {
+            let start = start.unwrap_or(0);
+            let end = end.unwrap_or(frames).min(frames);
+            (start < end).then_some((start, end))
+        }
+    };
+    let gain = meta
+        .volume_db
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |db| 10f32.powf(db / 20.0));
+    (looping, gain)
 }
 
 /// Why decoding or encoding a sound failed.
@@ -78,6 +90,8 @@ pub enum AudioError {
     Ogg(String),
     /// The stream decoded to no usable audio (zero channels, zero rate, or no frames).
     Empty,
+    /// Insufficient room in the configured decoded PCM budget.
+    PcmBudget,
 }
 
 impl fmt::Display for AudioError {
@@ -85,6 +99,7 @@ impl fmt::Display for AudioError {
         match self {
             Self::Wav(e) => write!(f, "WAV decode error: {e}"),
             Self::Ogg(e) => write!(f, "OGG Vorbis decode error: {e}"),
+            Self::PcmBudget => write!(f, "decoded PCM budget exceeded"),
             Self::Empty => write!(f, "the audio stream contains no samples"),
         }
     }
@@ -101,9 +116,19 @@ pub fn decode_audio(
     format: AudioFormat,
     meta: Option<&AudioLoopMeta>,
 ) -> Result<Sound, AudioError> {
+    decode_bounded(bytes, format, meta, usize::MAX)
+}
+
+pub(crate) fn decode_bounded(
+    bytes: &[u8],
+    format: AudioFormat,
+    meta: Option<&AudioLoopMeta>,
+    max_bytes: usize,
+) -> Result<Sound, AudioError> {
+    let max_samples = max_bytes / size_of::<f32>();
     let mut sound = match format {
-        AudioFormat::Wav => decode_wav(bytes)?,
-        AudioFormat::OggVorbis => decode_ogg(bytes)?,
+        AudioFormat::Wav => decode_wav(bytes, max_samples)?,
+        AudioFormat::OggVorbis => decode_ogg(bytes, max_samples)?,
     };
     if sound.samples.is_empty() {
         return Err(AudioError::Empty);
@@ -114,32 +139,46 @@ pub fn decode_audio(
     Ok(sound)
 }
 
-fn decode_wav(bytes: &[u8]) -> Result<Sound, AudioError> {
+fn decode_wav(bytes: &[u8], max_samples: usize) -> Result<Sound, AudioError> {
     let mut reader =
         hound::WavReader::new(Cursor::new(bytes)).map_err(|e| AudioError::Wav(e.to_string()))?;
     let spec = reader.spec();
     if spec.channels == 0 || spec.sample_rate == 0 {
         return Err(AudioError::Empty);
     }
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<_, _>>()
-            .map_err(|e| AudioError::Wav(e.to_string()))?,
-        hound::SampleFormat::Int => {
-            let bits = u32::from(spec.bits_per_sample.clamp(1, 32));
-            let scale = 1.0 / (1u64 << (bits - 1)) as f64;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| (f64::from(v) * scale) as f32))
-                .collect::<Result<_, _>>()
-                .map_err(|e| AudioError::Wav(e.to_string()))?
+    let channels = spec.channels.min(2);
+    let count = (reader.duration() as usize)
+        .checked_mul(usize::from(channels))
+        .filter(|n| *n <= max_samples)
+        .ok_or(AudioError::PcmBudget)?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(count)
+        .map_err(|_| AudioError::PcmBudget)?;
+    let keep = |i: usize| i % usize::from(spec.channels) < usize::from(channels);
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            for (i, s) in reader.samples::<f32>().enumerate() {
+                let s = s.map_err(|e| AudioError::Wav(e.to_string()))?;
+                if keep(i) {
+                    samples.push(s);
+                }
+            }
         }
-    };
-    Ok(keep_two_channels(samples, spec.channels, spec.sample_rate))
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f64;
+            for (i, s) in reader.samples::<i32>().enumerate() {
+                let s = s.map_err(|e| AudioError::Wav(e.to_string()))?;
+                if keep(i) {
+                    samples.push((f64::from(s) * scale) as f32);
+                }
+            }
+        }
+    }
+    Ok(Sound::from_samples(samples, channels, spec.sample_rate))
 }
 
-fn decode_ogg(bytes: &[u8]) -> Result<Sound, AudioError> {
+fn decode_ogg(bytes: &[u8], max_samples: usize) -> Result<Sound, AudioError> {
     let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(bytes))
         .map_err(|e| AudioError::Ogg(e.to_string()))?;
     let channels = u16::from(reader.ident_hdr.audio_channels);
@@ -152,25 +191,30 @@ fn decode_ogg(bytes: &[u8]) -> Result<Sound, AudioError> {
         .read_dec_packet_itl()
         .map_err(|e| AudioError::Ogg(e.to_string()))?
     {
-        samples.extend(packet.into_iter().map(|s| f32::from(s) / 32_768.0));
+        let stride = usize::from(channels);
+        let count = packet.len() / stride * stride.min(2);
+        let next = samples
+            .len()
+            .checked_add(count)
+            .filter(|n| *n <= max_samples)
+            .ok_or(AudioError::PcmBudget)?;
+        if next > samples.capacity() {
+            let capacity = next
+                .max(samples.capacity().saturating_mul(2))
+                .min(max_samples);
+            samples
+                .try_reserve_exact(capacity - samples.len())
+                .map_err(|_| AudioError::PcmBudget)?;
+        }
+        for frame in packet.chunks_exact(stride) {
+            samples.extend(
+                frame[..stride.min(2)]
+                    .iter()
+                    .map(|s| f32::from(*s) / 32768.0),
+            );
+        }
     }
-    Ok(keep_two_channels(samples, channels, rate))
-}
-
-/// Keeps the first two channels of an interleaved stream (mono and stereo pass through).
-fn keep_two_channels(samples: Vec<f32>, channels: u16, sample_rate: u32) -> Sound {
-    if channels <= 2 {
-        let frames = samples.len() / usize::from(channels);
-        let mut samples = samples;
-        samples.truncate(frames * usize::from(channels));
-        return Sound::from_samples(samples, channels, sample_rate);
-    }
-    let stride = usize::from(channels);
-    let stereo = samples
-        .chunks_exact(stride)
-        .flat_map(|frame| [frame[0], frame[1]])
-        .collect();
-    Sound::from_samples(stereo, 2, sample_rate)
+    Ok(Sound::from_samples(samples, channels.min(2), rate))
 }
 
 /// Encodes interleaved `f32` samples (clamped to `[-1, 1]`) as a 16-bit PCM WAV file in memory.

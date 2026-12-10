@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Positional audio voices track emitter/listener distance and direction in world pixels. Web Vorbis music retains compressed packets, decoding across resampled loop seams. A configurable resident PCM budget counts clips held by active voices after eviction.
+
 - Medium and High 2D lighting build world-aligned directional occlusion maps with packed height and group IDs for receiver self-shadow tests.
 
 - Fixed-step 2D characters slide against static colliders and selected IntGrid tiles. Sensor events report fast crossings, and queries expose overlaps and nearest segment hits in world pixels.

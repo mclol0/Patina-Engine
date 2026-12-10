@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use engine_assets::{
     AssetEvent, AssetLoadState, AssetServer, AudioAsset, AudioFormat, AudioLoopMeta, Handle,
@@ -14,7 +14,7 @@ use engine_core::{EventReader, Resources, Time};
 use crate::AudioSettings;
 use crate::mixer::MixerCommand;
 use crate::output::OutputLink;
-use crate::sound::{AudioError, Sound, decode_audio};
+use crate::sound::{AudioError, Sound, decode_bounded};
 use crate::types::{
     AudioStatus, Bus, BusVolumes, Fade, MusicCue, SfxParams, StingerParams, VoiceId,
 };
@@ -25,7 +25,8 @@ const SFX_QUEUE_SECS: f64 = 0.25;
 const STINGER_QUEUE_SECS: f64 = 1.0;
 
 enum SoundSlot {
-    Decoding,
+    Decoding(u64),
+    OverBudget,
     Ready(Arc<Sound>),
     Failed,
 }
@@ -38,6 +39,7 @@ enum PendingKind {
         pitch: f32,
         bus: Bus,
         max_polyphony: u32,
+        channels: Option<[f32; 2]>,
     },
     Music {
         fade_secs: f32,
@@ -58,6 +60,27 @@ impl PendingKind {
                 pitch,
                 bus,
                 max_polyphony,
+                channels: Some(channels),
+            } => MixerCommand::PlaySpatialSfx {
+                id,
+                sound,
+                key,
+                channels,
+                params: SfxParams {
+                    volume: gain,
+                    pitch,
+                    bus,
+                    max_polyphony,
+                    ..Default::default()
+                },
+            },
+            Self::Sfx {
+                id,
+                gain,
+                pitch,
+                bus,
+                max_polyphony,
+                channels: None,
             } => MixerCommand::PlaySfx {
                 id,
                 sound,
@@ -96,8 +119,26 @@ struct PendingPlay {
     requested_at: f64,
 }
 
+/// Weak references include samples still held by an output command or fading voice after eviction.
+/// Decode jobs are serialized by the worker (or the web main thread).
+#[derive(Default)]
+struct PcmBudget {
+    clips: Mutex<Vec<(Weak<Sound>, usize)>>,
+}
+
+impl PcmBudget {
+    fn bytes(&self) -> usize {
+        let mut clips = self.clips.lock().expect("PCM budget");
+        clips.retain(|(clip, _)| clip.strong_count() > 0);
+        clips.iter().map(|(_, bytes)| bytes).sum()
+    }
+}
+
 struct DecodeJob {
     key: u64,
+    request: u64,
+    budget: Arc<PcmBudget>,
+    max_bytes: usize,
     bytes: Vec<u8>,
     format: AudioFormat,
     meta: Option<AudioLoopMeta>,
@@ -105,20 +146,34 @@ struct DecodeJob {
 
 struct DecodeDone {
     key: u64,
-    result: Result<Sound, AudioError>,
+    request: u64,
+    result: Result<Arc<Sound>, AudioError>,
 }
 
 impl DecodeJob {
     fn run(self) -> DecodeDone {
+        let free = self.max_bytes.saturating_sub(self.budget.bytes());
+        let result =
+            decode_bounded(&self.bytes, self.format, self.meta.as_ref(), free).map(|sound| {
+                let bytes = sound.samples.capacity() * size_of::<f32>();
+                let sound = Arc::new(sound);
+                self.budget
+                    .clips
+                    .lock()
+                    .expect("PCM budget")
+                    .push((Arc::downgrade(&sound), bytes));
+                sound
+            });
         DecodeDone {
             key: self.key,
-            result: decode_audio(&self.bytes, self.format, self.meta.as_ref()),
+            request: self.request,
+            result,
         }
     }
 }
 
 /// Decodes off the audio thread: on a background worker natively, inline on the web
-/// (wasm has no threads; stream-decoding music on the web is deferred).
+/// (resident clips only; web music is decoded in packets by the WebAudio pump).
 #[derive(Default)]
 struct Decoder {
     #[cfg(not(target_arch = "wasm32"))]
@@ -201,7 +256,11 @@ pub struct Audio {
     volumes: BusVolumes,
     out: OutputLink,
     decoder: Decoder,
+    decode_request: u64,
+    budget: Arc<PcmBudget>,
     sounds: HashMap<u64, SoundSlot>,
+    vorbis_music: HashMap<u64, Arc<crate::VorbisMusic>>,
+    stream_vorbis: bool,
     pending: Vec<PendingPlay>,
     music_states: HashMap<String, Handle<AudioAsset>>,
     current_music: Option<MusicCue>,
@@ -241,7 +300,11 @@ impl Audio {
             volumes,
             out,
             decoder: Decoder::default(),
+            decode_request: 0,
+            budget: Arc::default(),
             sounds: HashMap::new(),
+            vorbis_music: HashMap::new(),
+            stream_vorbis: cfg!(target_arch = "wasm32"),
             pending: Vec::new(),
             music_states: HashMap::new(),
             current_music: None,
@@ -260,6 +323,49 @@ impl Audio {
     /// Plays a one-shot sound effect and returns its voice id. Pitch variation draws a random
     /// offset in `±params.pitch_variation` semitones.
     pub fn play_sfx(&mut self, sound: &Handle<AudioAsset>, params: SfxParams) -> VoiceId {
+        self.start_sfx(sound, params, None)
+    }
+
+    /// Play a positional effect in world pixels. Call update_emitter when either endpoint moves.
+    pub fn play_sfx_at(
+        &mut self,
+        sound: &Handle<AudioAsset>,
+        params: SfxParams,
+        emitter: crate::AudioEmitter2d,
+        listener: [f32; 3],
+    ) -> VoiceId {
+        self.start_sfx(sound, params, Some(emitter.gains(listener)))
+    }
+
+    /// Reposition a playing or still-loading voice.
+    pub fn update_emitter(
+        &mut self,
+        id: VoiceId,
+        emitter: crate::AudioEmitter2d,
+        listener: [f32; 3],
+    ) {
+        let gains = emitter.gains(listener);
+        for p in &mut self.pending {
+            if let PendingKind::Sfx {
+                id: queued,
+                channels,
+                ..
+            } = &mut p.kind
+                && *queued == id
+            {
+                *channels = Some(gains);
+                return;
+            }
+        }
+        self.out.send(MixerCommand::MoveSfx(id, gains));
+    }
+
+    fn start_sfx(
+        &mut self,
+        sound: &Handle<AudioAsset>,
+        params: SfxParams,
+        channels: Option<[f32; 2]>,
+    ) -> VoiceId {
         let id = VoiceId(self.next_voice);
         self.next_voice += 1;
         let variation = params.pitch_variation.abs();
@@ -277,6 +383,7 @@ impl Audio {
                 pitch,
                 bus: params.bus,
                 max_polyphony: params.max_polyphony.max(1),
+                channels,
             },
         );
         id
@@ -379,12 +486,22 @@ impl Audio {
         self.settings.default_fade
     }
 
+    /// Resident PCM bytes, including samples held by voices fading out after asset unload.
+    pub fn resident_decoded_bytes(&self) -> usize {
+        self.budget.bytes()
+    }
+
     /// Whether `sound` is decoded and ready to play without queueing.
     pub fn is_ready(&self, sound: &Handle<AudioAsset>) -> bool {
         matches!(
             self.sounds.get(&sound.id().raw()),
             Some(SoundSlot::Ready(_))
         )
+    }
+
+    /// A music cue can start from resident PCM or an indexed Vorbis stream.
+    pub fn is_music_ready(&self, sound: &Handle<AudioAsset>) -> bool {
+        self.vorbis_music.contains_key(&sound.id().raw()) || self.is_ready(sound)
     }
 
     /// Per-frame work (run by `AudioPlugin` in `Stage::Update`): decodes newly loaded or
@@ -404,6 +521,7 @@ impl Audio {
                     }
                     AssetEvent::Unloaded(id) => {
                         self.sounds.remove(&id.raw());
+                        self.vorbis_music.remove(&id.raw());
                     }
                     AssetEvent::Failed { handle, error } => {
                         log::warn!("engine_audio: audio asset failed to load: {error}");
@@ -416,7 +534,11 @@ impl Audio {
             let unrequested: Vec<Handle<AudioAsset>> = self
                 .pending
                 .iter()
-                .filter(|p| !self.sounds.contains_key(&p.handle.id().raw()))
+                .filter(|p| {
+                    !self.sounds.contains_key(&p.handle.id().raw())
+                        && !(matches!(p.kind, PendingKind::Music { .. })
+                            && self.vorbis_music.contains_key(&p.handle.id().raw()))
+                })
                 .map(|p| p.handle.clone())
                 .collect();
             for handle in unrequested {
@@ -434,9 +556,42 @@ impl Audio {
         }
         match assets.get(handle) {
             Some(asset) => {
-                self.sounds.insert(key, SoundSlot::Decoding);
+                if self.stream_vorbis && asset.format == AudioFormat::OggVorbis {
+                    if force || !self.vorbis_music.contains_key(&key) {
+                        match crate::VorbisMusic::from_bytes(&asset.bytes, asset.loop_meta.as_ref())
+                        {
+                            Ok(track) => {
+                                self.vorbis_music.insert(key, Arc::new(track));
+                            }
+                            Err(error) => {
+                                log::warn!("engine_audio: {error}");
+                                self.vorbis_music.remove(&key);
+                                self.sounds.insert(key, SoundSlot::Failed);
+                                return;
+                            }
+                        }
+                    }
+                    // Resident PCM is needed only by one-shots. Retain the compressed
+                    // music representation even when the same file is used as an effect.
+                    if !self.pending.iter().any(|p| {
+                        p.handle.id().raw() == key && !matches!(p.kind, PendingKind::Music { .. })
+                    }) {
+                        if force {
+                            self.sounds.remove(&key);
+                        }
+                        return;
+                    }
+                } else {
+                    self.vorbis_music.remove(&key);
+                }
+                self.decode_request = self.decode_request.wrapping_add(1);
+                self.sounds
+                    .insert(key, SoundSlot::Decoding(self.decode_request));
                 self.decoder.submit(DecodeJob {
                     key,
+                    request: self.decode_request,
+                    budget: Arc::clone(&self.budget),
+                    max_bytes: self.settings.max_decoded_bytes,
                     bytes: asset.bytes.clone(),
                     format: asset.format,
                     meta: asset.loop_meta.clone(),
@@ -453,8 +608,19 @@ impl Audio {
 
     fn collect_decodes(&mut self) {
         for done in self.decoder.drain() {
+            if !matches!(self.sounds.get(&done.key), Some(SoundSlot::Decoding(request)) if *request==done.request)
+            {
+                continue;
+            }
             let slot = match done.result {
-                Ok(sound) => SoundSlot::Ready(Arc::new(sound)),
+                Ok(sound) => SoundSlot::Ready(sound),
+                Err(AudioError::PcmBudget) => {
+                    log::warn!(
+                        "engine_audio: decoded PCM cap reached for asset {}",
+                        done.key
+                    );
+                    SoundSlot::OverBudget
+                }
                 Err(error) => {
                     log::warn!("engine_audio: cannot decode sound: {error}");
                     SoundSlot::Failed
@@ -464,19 +630,41 @@ impl Audio {
         }
     }
 
+    fn start_stream(&self, key: u64, kind: PendingKind) -> bool {
+        if let PendingKind::Music { fade_secs } = kind
+            && let Some(track) = self.vorbis_music.get(&key)
+        {
+            self.out.send(MixerCommand::PlayVorbisMusic {
+                track: Arc::clone(track),
+                fade_secs,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     fn start_or_queue(&mut self, handle: &Handle<AudioAsset>, kind: PendingKind) {
         let key = handle.id().raw();
+        if self.start_stream(key, kind) {
+            return;
+        }
         match self.sounds.get(&key) {
             Some(SoundSlot::Ready(sound)) => {
                 let cmd = kind.command(Arc::clone(sound), key);
                 self.out.send(cmd);
             }
             Some(SoundSlot::Failed) => {}
-            Some(SoundSlot::Decoding) | None => self.pending.push(PendingPlay {
-                handle: handle.clone(),
-                kind,
-                requested_at: self.clock,
-            }),
+            Some(SoundSlot::Decoding(_)) | Some(SoundSlot::OverBudget) | None => {
+                if matches!(self.sounds.get(&key), Some(SoundSlot::OverBudget)) {
+                    self.sounds.remove(&key);
+                }
+                self.pending.push(PendingPlay {
+                    handle: handle.clone(),
+                    kind,
+                    requested_at: self.clock,
+                });
+            }
         }
     }
 
@@ -487,12 +675,15 @@ impl Audio {
         let pending = std::mem::take(&mut self.pending);
         for play in pending {
             let key = play.handle.id().raw();
+            if self.start_stream(key, play.kind) {
+                continue;
+            }
             match self.sounds.get(&key) {
                 Some(SoundSlot::Ready(sound)) => {
                     let cmd = play.kind.command(Arc::clone(sound), key);
                     self.out.send(cmd);
                 }
-                Some(SoundSlot::Failed) => {}
+                Some(SoundSlot::Failed | SoundSlot::OverBudget) => {}
                 _ if play.kind.expired(self.clock - play.requested_at) => {}
                 _ => self.pending.push(play),
             }
@@ -642,6 +833,88 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn moving_positional_voice_reaches_stereo_output_before_and_after_decode() {
+        let (mut audio, rx, mut res, mut server) = setup();
+        let blip = server.insert(wav_asset(0.5, 100, 1_000));
+        let mut emitter = crate::AudioEmitter2d {
+            position: [4., 0., 0.],
+            near_px: 0.,
+            far_px: 8.,
+        };
+        let id = audio.play_sfx_at(&blip, SfxParams::default(), emitter, [0.; 3]);
+        emitter.position[0] = -4.;
+        audio.update_emitter(id, emitter, [0.; 3]);
+        run_until(
+            &mut audio,
+            &mut res,
+            &mut server,
+            &mut EventReader::default(),
+            |a| a.pending_len() == 0,
+        );
+        let mut mixer = Mixer::new(1_000, 2, 8);
+        mixer.apply(rx.try_recv().unwrap());
+        let mut frame = [0.; 2];
+        mixer.render(&mut frame);
+        assert!((frame[0] - 0.25).abs() < 1e-4 && frame[1] == 0.);
+        audio.update_emitter(id, emitter, [-8., 0., 0.]);
+        mixer.apply(rx.try_recv().unwrap());
+        mixer.render(&mut frame);
+        assert!(frame[0] == 0. && (frame[1] - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn streaming_music_never_allocates_resident_pcm_even_before_cue_selection() {
+        let (mut audio, rx, mut res, mut server) = setup();
+        audio.stream_vorbis = true; // Exercise the WebAudio code path on a headless mixer.
+        audio.settings.max_decoded_bytes = 0;
+        let track = server.insert(AudioAsset {
+            path: "music.ogg".into(),
+            format: AudioFormat::OggVorbis,
+            bytes: include_bytes!("../tests/fixtures/tone.ogg").to_vec(),
+            loop_meta: None,
+        });
+        let mut events = EventReader::default();
+        run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+            a.is_music_ready(&track)
+        });
+        audio.set_music(&track, Fade::NONE);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerCommand::PlayVorbisMusic { .. }
+        ));
+        assert_eq!(audio.resident_decoded_bytes(), 0);
+        assert!(!audio.is_ready(&track));
+    }
+
+    #[test]
+    fn pcm_cap_counts_live_voice_after_eviction_and_retries_after_release() {
+        let (mut audio, rx, mut res, mut server) = setup();
+        audio.settings.max_decoded_bytes = 400;
+        let first = server.insert(wav_asset(0.4, 100, 1000));
+        let mut events = EventReader::default();
+        audio.play_sfx(&first, SfxParams::default());
+        run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+            a.is_ready(&first)
+        });
+        let voice = rx.try_recv().unwrap();
+        assert!(server.unload(first.id()));
+        let second = server.insert(wav_asset(0.2, 100, 1000));
+        audio.play_sfx(&second, SfxParams::default());
+        run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+            a.pending.is_empty()
+        });
+        assert!(rx.try_recv().is_err());
+        assert_eq!(audio.resident_decoded_bytes(), 400);
+        drop(voice);
+        assert_eq!(audio.resident_decoded_bytes(), 0);
+        audio.play_sfx(&second, SfxParams::default());
+        run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+            a.is_ready(&second)
+        });
+        assert_eq!(audio.resident_decoded_bytes(), 400);
     }
 
     #[test]

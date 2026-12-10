@@ -49,6 +49,16 @@ pub enum MixerCommand {
         /// Maximum simultaneous voices of `key`; the oldest is stolen beyond it.
         max_polyphony: u32,
     },
+    /// One-shot at world-space stereo gains, applied from its first sample.
+    PlaySpatialSfx {
+        id: VoiceId,
+        sound: Arc<Sound>,
+        key: u64,
+        params: crate::SfxParams,
+        channels: [f32; 2],
+    },
+    /// Update the gains of an existing positional voice.
+    MoveSfx(VoiceId, [f32; 2]),
     /// Crossfade to a new looping music track (equal-power over `fade_secs`).
     PlayMusic {
         /// Decoded track; loops over `Sound::loop_frames`, or the whole track without one.
@@ -57,6 +67,11 @@ pub enum MixerCommand {
         fade_secs: f32,
         /// Linear track gain.
         gain: f32,
+    },
+    /// Crossfade to packet-decoded Vorbis music. Uses the same bus and envelopes as PCM.
+    PlayVorbisMusic {
+        track: Arc<crate::VorbisMusic>,
+        fade_secs: f32,
     },
     /// Fade the music out.
     StopMusic {
@@ -80,6 +95,16 @@ pub enum MixerCommand {
     SetBusGain(Bus, f32),
     /// Stop every voice (short release).
     StopAll,
+}
+
+fn clean_channels(gains: [f32; 2]) -> [f32; 2] {
+    gains.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,12 +181,30 @@ enum Role {
 }
 
 #[derive(Debug)]
+enum VoiceSource {
+    Pcm(Arc<Sound>),
+    Vorbis(Box<crate::stream::MusicCursor>),
+}
+impl VoiceSource {
+    fn info(&self) -> (u64, u32, f32, Option<(u64, u64)>) {
+        match self {
+            Self::Pcm(s) => (s.frames(), s.sample_rate, s.gain, s.loop_frames),
+            Self::Vorbis(c) => {
+                let t = c.track();
+                (t.frames, t.rate, t.gain, t.looping)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Voice {
     id: Option<VoiceId>,
     role: Role,
     bus: Bus,
-    sound: Arc<Sound>,
+    source: VoiceSource,
     frames: u64,
+    channel_gain: [f32; 2],
     pos: f64,
     step: f64,
     gain: f32,
@@ -174,12 +217,22 @@ struct Voice {
 }
 
 impl Voice {
-    fn frame(&self, index: u64) -> (f32, f32) {
+    fn frame(&mut self, index: u64) -> (f32, f32) {
         if index >= self.frames {
             return (0.0, 0.0);
         }
-        let s = &self.sound.samples;
-        if self.sound.channels >= 2 {
+        let sound = match &mut self.source {
+            VoiceSource::Pcm(sound) => sound,
+            VoiceSource::Vorbis(cursor) => {
+                return cursor.frame(index).unwrap_or_else(|error| {
+                    log::warn!("engine_audio: streaming Vorbis decode stopped: {error}");
+                    self.finished = true;
+                    (0.0, 0.0)
+                });
+            }
+        };
+        let s = &sound.samples;
+        if sound.channels >= 2 {
             let i = (index * 2) as usize;
             (s[i], s[i + 1])
         } else {
@@ -190,7 +243,7 @@ impl Voice {
 
     /// Linearly interpolated stereo sample at the current position. Looping voices read across
     /// the loop seam from the loop start.
-    fn sample(&self) -> (f32, f32) {
+    fn sample(&mut self) -> (f32, f32) {
         let base = self.pos.floor();
         let frac = (self.pos - base) as f32;
         let i0 = base as u64;
@@ -303,12 +356,38 @@ impl Mixer {
                 pitch,
                 bus,
                 max_polyphony,
-            } => self.play_sfx(id, sound, key, gain, pitch, bus, max_polyphony),
+            } => self.play_sfx(id, sound, key, gain, pitch, bus, max_polyphony, [1.0; 2]),
+            MixerCommand::PlaySpatialSfx {
+                id,
+                sound,
+                key,
+                params,
+                channels,
+            } => self.play_sfx(
+                id,
+                sound,
+                key,
+                params.volume,
+                params.pitch,
+                params.bus,
+                params.max_polyphony,
+                channels,
+            ),
+            MixerCommand::MoveSfx(id, channels) => {
+                if let Some(v) = self.voices.iter_mut().find(|v| v.id == Some(id)) {
+                    v.channel_gain = clean_channels(channels);
+                }
+            }
             MixerCommand::PlayMusic {
                 sound,
                 fade_secs,
                 gain,
-            } => self.play_music(sound, fade_secs, gain),
+            } => self.play_music(VoiceSource::Pcm(sound), fade_secs, gain),
+            MixerCommand::PlayVorbisMusic { track, fade_secs } => self.play_music(
+                VoiceSource::Vorbis(Box::new(crate::stream::MusicCursor::new(track))),
+                fade_secs,
+                1.0,
+            ),
             MixerCommand::StopMusic { fade_secs } => {
                 let frames = secs_to_frames(fade_secs, self.rate);
                 for v in self.voices.iter_mut().filter(|v| v.role == Role::Music) {
@@ -331,7 +410,7 @@ impl Mixer {
                     None,
                     Role::Stinger { duck_to },
                     bus,
-                    sound,
+                    VoiceSource::Pcm(sound),
                     gain,
                     1.0,
                     None,
@@ -366,6 +445,7 @@ impl Mixer {
         pitch: f32,
         bus: Bus,
         max_polyphony: u32,
+        channels: [f32; 2],
     ) {
         if sound.frames() == 0 {
             return;
@@ -393,24 +473,29 @@ impl Mixer {
             Some(id),
             Role::Sfx { key },
             bus,
-            sound,
+            VoiceSource::Pcm(sound),
             gain,
             pitch,
             None,
             Envelope::constant(1.0),
         );
+        // Empty sounds and capacity failures return before push_voice.
+        self.voices
+            .last_mut()
+            .expect("voice just pushed")
+            .channel_gain = clean_channels(channels);
     }
 
-    fn play_music(&mut self, sound: Arc<Sound>, fade_secs: f32, gain: f32) {
+    fn play_music(&mut self, source: VoiceSource, fade_secs: f32, gain: f32) {
         let frames = secs_to_frames(fade_secs, self.rate);
         for v in self.voices.iter_mut().filter(|v| v.role == Role::Music) {
             v.release(frames, Curve::EqualPower);
         }
-        let total = sound.frames();
+        let (total, _, _, range) = source.info();
         if total == 0 {
             return;
         }
-        let looping = sound.loop_frames.unwrap_or((0, total));
+        let looping = range.unwrap_or((0, total));
         let env = if frames == 0 {
             Envelope::constant(1.0)
         } else {
@@ -420,7 +505,7 @@ impl Mixer {
             None,
             Role::Music,
             Bus::Music,
-            sound,
+            source,
             gain,
             1.0,
             Some(looping),
@@ -461,13 +546,13 @@ impl Mixer {
         id: Option<VoiceId>,
         role: Role,
         bus: Bus,
-        sound: Arc<Sound>,
+        source: VoiceSource,
         gain: f32,
         pitch: f32,
         looping: Option<(u64, u64)>,
         env: Envelope,
     ) {
-        let frames = sound.frames();
+        let (frames, rate, source_gain, _) = source.info();
         if frames == 0 {
             return;
         }
@@ -476,9 +561,9 @@ impl Mixer {
         } else {
             1.0
         };
-        let step = f64::from(sound.sample_rate) / f64::from(self.rate) * f64::from(pitch);
+        let step = f64::from(rate) / f64::from(self.rate) * f64::from(pitch);
         let gain = if gain.is_finite() {
-            gain.max(0.0) * sound.gain
+            gain.max(0.0) * source_gain
         } else {
             0.0
         };
@@ -488,8 +573,9 @@ impl Mixer {
             id,
             role,
             bus,
-            sound,
+            source,
             frames,
+            channel_gain: [1.0; 2],
             pos: 0.0,
             step,
             gain,
@@ -548,8 +634,8 @@ impl Mixer {
                     g *= duck;
                 }
                 let (a, b) = v.sample();
-                l += a * g;
-                r += b * g;
+                l += a * g * v.channel_gain[0];
+                r += b * g * v.channel_gain[1];
                 v.env.advance();
                 if (v.stop_after_env && v.env.done()) || !v.advance() {
                     v.finished = true;
