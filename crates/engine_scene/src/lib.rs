@@ -30,6 +30,8 @@ pub mod registry;
 pub mod save_edit;
 #[cfg(feature = "terrain")]
 pub mod terrain;
+#[cfg(feature = "timeline")]
+pub mod timeline;
 pub mod tween;
 pub use proxy::SceneProxySource;
 

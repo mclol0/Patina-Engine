@@ -330,3 +330,6 @@ mod terrain;
 
 #[path = "cases/material.rs"]
 mod material;
+
+#[path = "cases/timeline.rs"]
+mod timeline;

@@ -1,0 +1,14 @@
+{
+  "duration":1800,
+  "tracks":[
+    {"type":"transform","actor":"ranger","clips":[{"at":0,"ticks":480,"from":[40,108],"to":[124,108],"ease":"smooth_step"},{"at":1200,"ticks":420,"from":[124,108],"to":[174,108],"ease":"linear"}]},
+    {"type":"transform","actor":"warden","clips":[{"at":0,"ticks":600,"from":[266,87],"to":[266,87],"ease":"linear"},{"at":600,"ticks":360,"from":[266,87],"to":[215,97],"ease":{"out":"quadratic"}}]},
+    {"type":"sprite","actor":"ranger","clips":[{"at":0,"value":"walk"},{"at":480,"value":"idle"},{"at":1200,"value":"walk"},{"at":1620,"value":"idle"}]},
+    {"type":"sprite","actor":"warden","clips":[{"at":0,"value":"wait"},{"at":600,"value":"emerge"},{"at":960,"value":"guard"}]},
+    {"type":"camera","clips":[{"at":0,"ticks":1799,"focus":[155,84],"priority":1},{"at":360,"ticks":620,"focus":[232,79],"enter_ticks":80,"exit_ticks":80,"priority":2},{"at":1190,"ticks":410,"focus":[151,98],"enter_ticks":45,"exit_ticks":65,"priority":2},{"at":1700,"ticks":100,"focus":[185,90],"enter_ticks":45,"exit_ticks":60,"priority":3}]},
+    {"type":"weather","clips":[{"at":0,"value":[{"weather":{"cloud_cover":0.25},"hold_ticks":360,"blend_ticks":180},{"weather":{"cloud_cover":0.9,"precipitation":"rain","precipitation_rate":0.72,"fog_density":0.2},"hold_ticks":2000,"blend_ticks":0}]},{"at":1560,"value":[{"weather":{"cloud_cover":0.38,"fog_density":0.08},"hold_ticks":1,"blend_ticks":0}]}]},
+    {"type":"subtitle","clips":[{"at":120,"ticks":235,"message":{"key":"gate-intro-arrival"}},{"at":625,"ticks":250,"message":{"key":"gate-intro-warning"}},{"at":1030,"ticks":250,"message":{"key":"gate-intro-answer"}},{"at":1510,"ticks":200,"message":{"key":"gate-intro-open"}}]},
+    {"type":"audio","clips":[{"at":90,"value":"gate-bell"},{"at":610,"value":"stone-step"},{"at":1030,"value":"gate-bell"},{"at":1570,"value":"gate-latch"}]},
+    {"type":"script","clips":[{"at":605,"actor":"warden","trigger":"warden.arrived","required":false},{"at":1580,"actor":"gate","trigger":"gate.unlock","required":true},{"at":1800,"actor":"ranger","trigger":"intro.complete","required":true}]}
+  ]
+}

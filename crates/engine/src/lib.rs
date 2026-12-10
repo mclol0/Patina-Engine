@@ -6,6 +6,10 @@
 
 #[cfg(feature = "ai")]
 pub use engine_ai as ai;
+#[cfg(feature = "timeline")]
+pub use engine_timeline as timeline;
+#[cfg(feature = "timeline")]
+pub mod cinematics;
 pub use engine_core as core;
 pub use engine_ecs as ecs;
 pub use engine_ecs::physics2d;

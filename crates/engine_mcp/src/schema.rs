@@ -141,6 +141,15 @@ pub fn tools() -> Vec<Tool> {
             input: object(json!({"entity":decimal()}), &["entity"]),
         },
         Tool {
+            name: "timeline_sample",
+            description: "Silently scrub the selected authored cutscene to an absolute fixed tick and read its camera, actors, animation, weather and localized subtitle.",
+            access: Access::Read,
+            input: object(
+                json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),
+                &["entity", "tick"],
+            ),
+        },
+        Tool {
             name: "nav_path",
             description: "Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
             access: Access::Read,

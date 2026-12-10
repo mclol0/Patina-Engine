@@ -436,6 +436,9 @@ impl Session {
                 Ok(report)
             }
             "ai_explain" => self.ai.explain(args),
+            "timeline_sample" => {
+                crate::timeline::sample(&self.doc, &self.registry, &self.prefabs, args)
+            }
             "nav_path" => crate::navigation::path(&self.doc, args),
             "tile_get" => {
                 let a: Tile = arguments(args)?;

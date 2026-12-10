@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - example: harbor_menu
+            verify: tools/accessibility_verify/harbor.mjs
           - example: oblique_world2d
             verify: tools/lighting_verify/oblique.mjs
           - example: town_day
@@ -28,6 +30,8 @@ jobs:
             verify: tools/terrain_verify/yard.mjs
           - example: saltworks
             verify: tools/material_verify/saltworks.mjs
+          - example: gate_intro
+            verify: tools/timeline_verify/gate.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

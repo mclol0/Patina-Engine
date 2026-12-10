@@ -1,0 +1,19 @@
+[package]
+name = "engine_timeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fixed-tick 2D cutscenes with seekable state and ordered presentation and script cues."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_core.workspace = true
+engine_camera.workspace = true
+serde.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

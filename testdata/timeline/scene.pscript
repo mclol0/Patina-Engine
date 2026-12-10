@@ -1,0 +1,14 @@
+object Floodgate
+  state arrived: Bool = false
+  state unlocked: Bool = false
+  state finished: Bool = false
+  on arrival()
+    set arrived = true
+  end
+  on unlock()
+    set unlocked = true
+  end
+  on finish_intro()
+    set finished = true
+  end
+end

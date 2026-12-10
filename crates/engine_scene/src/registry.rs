@@ -317,6 +317,8 @@ impl ComponentRegistry {
         reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());
         reg.register(crate::localized_text::descriptor());
         reg.register(crate::proxy::descriptor());
+        #[cfg(feature = "timeline")]
+        reg.register(crate::timeline::descriptor());
         reg.register(crate::tween::descriptor());
         #[cfg(feature = "ai")]
         reg.register(crate::brain::descriptor());

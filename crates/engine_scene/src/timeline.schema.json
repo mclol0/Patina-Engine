@@ -1,0 +1,522 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "duration": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 36000
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/track"
+      },
+      "maxItems": 64
+    }
+  },
+  "required": [
+    "duration",
+    "tracks"
+  ],
+  "$id": "urn:patina:timeline",
+  "$defs": {
+    "unit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "family": {
+      "enum": [
+        "quadratic",
+        "cubic",
+        "quartic",
+        "quintic",
+        "sine",
+        "circular",
+        "exponential",
+        "bounce",
+        "back",
+        "elastic"
+      ]
+    },
+    "key": {
+      "type": "object",
+      "required": [
+        "at",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/unit"
+        },
+        "value": {
+          "$ref": "#/$defs/unit"
+        }
+      }
+    },
+    "ease": {
+      "oneOf": [
+        {
+          "enum": [
+            "linear",
+            "smooth_step"
+          ]
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "in": {
+              "$ref": "#/$defs/family"
+            },
+            "out": {
+              "$ref": "#/$defs/family"
+            },
+            "in_out": {
+              "$ref": "#/$defs/family"
+            },
+            "curve": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 65536,
+              "items": {
+                "$ref": "#/$defs/key"
+              },
+              "description": "Strictly increasing positions from (0, 0) to (65535, 65535)."
+            }
+          }
+        }
+      ]
+    },
+    "name": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 160
+    },
+    "tick": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 36000
+    },
+    "length": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 36000
+    },
+    "vec": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "track": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "transform"
+            },
+            "actor": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 160
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "ticks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 36000
+                  },
+                  "from": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "to": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "ease": {
+                    "$ref": "#/$defs/ease"
+                  }
+                },
+                "required": [
+                  "at",
+                  "ticks",
+                  "from",
+                  "to",
+                  "ease"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "actor",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "sprite"
+            },
+            "actor": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 160
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "value": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "maxLength": 160
+                  }
+                },
+                "required": [
+                  "at",
+                  "value"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "actor",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "camera"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "ticks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 36000
+                  },
+                  "focus": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "enter_ticks": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "exit_ticks": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "required": [
+                  "at",
+                  "ticks",
+                  "focus"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "weather"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "value": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "weather": {
+                          "type": "object",
+                          "properties": {
+                            "precipitation": {
+                              "enum": [
+                                "none",
+                                "rain",
+                                "snow",
+                                "sleet",
+                                "hail"
+                              ]
+                            },
+                            "precipitation_rate": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            },
+                            "cloud_cover": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            },
+                            "fog_density": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            }
+                          }
+                        },
+                        "hold_ticks": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 4294967295
+                        },
+                        "blend_ticks": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 4294967295
+                        }
+                      },
+                      "required": [
+                        "weather",
+                        "hold_ticks",
+                        "blend_ticks"
+                      ]
+                    },
+                    "maxItems": 64
+                  }
+                },
+                "required": [
+                  "at",
+                  "value"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "subtitle"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "ticks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 36000
+                  },
+                  "message": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "pattern": "\\S",
+                        "maxLength": 160
+                      },
+                      "args": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": [
+                            "string",
+                            "number"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ]
+                  }
+                },
+                "required": [
+                  "at",
+                  "ticks",
+                  "message"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "audio"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "value": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "maxLength": 160
+                  }
+                },
+                "required": [
+                  "at",
+                  "value"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "clips"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "script"
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36000
+                  },
+                  "actor": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "maxLength": 160
+                  },
+                  "trigger": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "maxLength": 160
+                  },
+                  "required": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "at",
+                  "actor",
+                  "trigger"
+                ]
+              },
+              "maxItems": 2048
+            }
+          },
+          "required": [
+            "type",
+            "clips"
+          ]
+        }
+      ]
+    }
+  }
+}
