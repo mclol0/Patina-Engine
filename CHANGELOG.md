@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Medium and High World2d lighting reconstruct receiver height and shade props with snapped local lamps, spot cones, occlusion, emissive floors and per-sprite receiver masks. Reference lighting preserves painted RGBA bytes on Vulkan and GL. The dense-scene browser benchmark can enforce a device-specific p95 budget.
+
 - A shared post registry runs programmable stages, 2D contact darkening and a ground-plane focus band. Scene transitions include fade, wipe, pixel mosaic, rate-limited flash and custom WGSL. Shake, zoom, flash and UI pulse have independent preferences.
 
 - Seeded 2D particle emitters support fixed-tick bursts, weather wind and GPU-interpolated lifetime curves. Alpha and additive particles draw before scene grading and UI.

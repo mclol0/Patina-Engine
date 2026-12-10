@@ -306,6 +306,9 @@ impl OcclusionPass {
     pub fn len(&self) -> usize {
         self.active
     }
+    pub fn view(&self, index: usize) -> Option<&wgpu::TextureView> {
+        self.maps[..self.active].get(index).map(|m| &m.color.view)
+    }
     pub fn texture(&self, index: usize) -> Option<(IRect, Vec2, u64, &wgpu::Texture)> {
         let map = self.maps.get(..self.active)?.get(index)?;
         Some((
@@ -366,7 +369,9 @@ impl OcclusionPass {
                 if overlaps(min, max, vmin, vmax) {
                     let height = match mode {
                         LitMode::Ground => surface.base_height,
-                        LitMode::Card | LitMode::Proxy => (sprite.pivot.y * scale).max(max_part),
+                        LitMode::Card | LitMode::Proxy | LitMode::Absolute => {
+                            (sprite.pivot.y * scale).max(max_part)
+                        }
                         _ => 0.0,
                     };
                     receiver_height = receiver_height.max(f64::from(height));

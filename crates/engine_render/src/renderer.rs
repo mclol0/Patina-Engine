@@ -664,9 +664,14 @@ impl Renderer {
                     l.settings.shadows.receivers_below.0
                 })
             });
-        let sprite_stats =
-            self.sprites
-                .prepare_split(&self.gpu, &view, sprites, assets, shadow_split);
+        let sprite_stats = self.sprites.prepare_frame(
+            &self.gpu,
+            &view,
+            sprites,
+            assets,
+            shadow_split,
+            active.lighting == LightingTier::Lit,
+        );
         #[cfg(feature = "mesh3d")]
         let (active, lights) = Self::filter_look_for_route_a2(active, lights, route_a2);
         let particle_data = render_world
@@ -806,6 +811,25 @@ impl Renderer {
                     if let Some(maps) = &self.look.occlusion {
                         draw_calls += maps.encode(&mut encoder, &self.sprites);
                     }
+                }
+                RenderPhase::World2d if self.look.lit_ready => {
+                    if let Some(contacts) = self.look.shadow.as_ref().filter(|p| p.has_work()) {
+                        let calls = contacts.encode_mask(&mut encoder, &self.sprites);
+                        self.look.stats.shadow_draws = calls;
+                        self.look.stats.extra_passes += 1;
+                        draw_calls += calls;
+                    }
+                    let mut pass = begin_world_2d_pass(
+                        &mut encoder,
+                        self.scene.current(),
+                        viewport.clear_color,
+                    );
+                    draw_calls += self
+                        .look
+                        .lit
+                        .as_ref()
+                        .expect("prepared lit pipeline")
+                        .draw(&mut pass, &self.sprites);
                 }
                 RenderPhase::World2d => {
                     let clear = viewport.clear_color;

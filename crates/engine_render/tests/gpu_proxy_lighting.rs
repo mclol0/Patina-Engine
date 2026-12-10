@@ -1,33 +1,48 @@
-//! ADR-0007. Read the production World2d R8 mask and compare against the CPU
-//! mirror on synthetic objects whose shapes and carve decisions are pinned to L0.
+//! Read production World2d masks, packed height maps, and shaded sprite bytes
+//! against the CPU mirror on the authored L0 reference objects and lighting rigs.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod common;
 mod lighting_fixture;
 
 use engine_assets::{AssetServer, ImageAsset, PaletteAsset};
-use engine_core::{Resources, Transform, ViewportConfig, World};
+use engine_core::{Color, Resources, Transform, ViewportConfig, World};
 use engine_render::lighting::cpu::{
     IRect,
     contact::{ContactGeometry, ContactMaskCpu, contact_from_footprint, footprint_x},
     occlusion::{CpuCaster, MapBuild, OcclusionMapCpu, SpriteAlpha, proxy_mask},
+    receive::{
+        CpuEmissive, ExitSets, LitFrameCpu, ReceiverMaskCpu, ReceiverMode, SpriteReceiver,
+        light_sprite,
+    },
+    shade::{CpuLamp, CpuShadeSettings},
+    srgb::{decode, unit_tint},
 };
 use engine_render::{
-    Camera2d, DirectionalLight, ExternalTarget, LightProxy, LookQuality, LookSettings,
-    RenderTarget, Renderer, Sprite, extract_lighting, extract_look, extract_sprites,
-    read_texture_r8,
+    Camera2d, DirectionalLight, ExternalTarget, LightHeight, LightProxy, LightReference, LitMode,
+    LitSurface, LookQuality, LookSettings, PointLight2d, ReceiverMask, RenderTarget, Renderer,
+    SkyLight, Sprite, extract_lighting, extract_look, extract_sprites, read_texture_r8,
 };
 use glam::{IVec2, UVec2, Vec2, Vec3};
 
+// These tests create independent adapters and devices. Keep Mesa shader compilation
+// and teardown serial within this process on software Vulkan runners.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
+fn world2d_mask_maps_and_lit_receivers_match_four_reference_rigs() {
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let logical = UVec2::new(400, 300);
     let vp = ViewportConfig {
         internal_size: logical,
         ..ViewportConfig::default()
     };
     let mut renderer = Renderer::new(common::gpu(), None, &vp);
+    let dense_targets = [
+        target(&renderer, logical * 2),
+        target(&renderer, logical * 3),
+    ];
     let target = target(&renderer, logical);
     let rigs = lighting_fixture::load_rigs().0;
     let mut look = LookSettings {
@@ -46,6 +61,19 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
     res.insert(vp.clone());
     res.insert(look.clone());
     res.insert(AssetServer::new(""));
+    let sun_for = |r: &lighting_fixture::Rig| {
+        DirectionalLight::new(Vec3::from_array(r.rig.lights[0].l))
+            .with_color(Vec3::from_array(r.color))
+            .with_intensity(r.intensity)
+    };
+    let sky_for = |r: &lighting_fixture::Rig| {
+        SkyLight::new(
+            Vec3::from_array(r.rig.sky.sky),
+            Vec3::from_array(r.rig.sky.bounce),
+        )
+    };
+    res.insert(LightReference::new(&sun_for(&rigs[0]), sky_for(&rigs[0])));
+    let mut neutral = 0;
     for o in lighting_fixture::load_objects()
         .values()
         .filter(|o| !o.parts.is_empty())
@@ -56,11 +84,58 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
             rgba8: o.rgba.clone(),
         });
         let mut world = World::new();
-        world.spawn((
+        let mut proxy = LightProxy::new(o.parts.clone())
+            .with_alpha_cutoff(o.cutoff)
+            .with_wrap(o.wrap)
+            .with_normal_strength(o.ns);
+        if let Some(mask) = &o.rmask {
+            let handle = res.get_mut::<AssetServer>().unwrap().insert(ImageAsset {
+                width: o.w,
+                height: o.h,
+                rgba8: mask
+                    .iter()
+                    .flat_map(|v| if *v { [255; 4] } else { [0, 0, 0, 255] })
+                    .collect(),
+            });
+            proxy = proxy.with_receiver_mask(ReceiverMask::new(handle, o.rmask_group.unwrap()));
+        }
+        let entity = world.spawn((
             Sprite::new(image).with_pivot(IVec2::from_array(o.pivot).as_vec2()),
             Transform::from_xy(foot.x as f32, foot.y as f32),
-            LightProxy::new(o.parts.clone()).with_alpha_cutoff(o.cutoff),
+            proxy,
+            LitSurface::new(if o.ground {
+                LitMode::Ground
+            } else {
+                LitMode::Proxy
+            })
+            .with_readability_floor(o.floor),
         ));
+        if let Some(emissive) = &o.emissive {
+            world.insert_one(entity, emissive.clone()).unwrap();
+        }
+        let mut lamps = Vec::new();
+        for lamp in &o.lights {
+            let pos = [
+                foot.x as f32 + lamp.pos[0],
+                foot.y as f32 + lamp.pos[1],
+                lamp.pos[2],
+            ];
+            let [r, g, b] = lamp.color;
+            world.spawn((
+                PointLight2d::new(Color::from_rgba8(r, g, b, 255), lamp.radius)
+                    .with_intensity(lamp.intensity)
+                    .with_bands(lamp.bands),
+                Transform::from_xy(pos[0], pos[1]),
+                LightHeight::ground(pos[2]),
+            ));
+            lamps.push(CpuLamp {
+                pos,
+                color: lamp.color.map(decode),
+                intensity: lamp.intensity,
+                radius: lamp.radius,
+                bands: lamp.bands,
+            });
+        }
         let light = world.spawn((DirectionalLight::new(Vec3::Z),));
         let alpha = o.alpha();
         let caster = CpuCaster {
@@ -77,8 +152,8 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
         };
         for rig in &rigs {
             let l = rig.rig.lights[0];
-            *world.get::<&mut DirectionalLight>(light).unwrap() =
-                DirectionalLight::new(Vec3::from_array(l.l));
+            *world.get::<&mut DirectionalLight>(light).unwrap() = sun_for(rig);
+            res.insert(sky_for(rig));
             extract_look(&world, &res, &mut rw);
             extract_lighting(&world, &res, &mut rw);
             extract_sprites(&world, &res, &mut rw);
@@ -122,6 +197,8 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
             // The same scene at Medium writes packed world-height and group texels.
             let mut medium = look.clone();
             medium.quality = LookQuality::Medium;
+            medium.lighting.exposure = rig.rig.exposure;
+            medium.lights.intensity = rig.rig.lamp_scale;
             res.insert(medium);
             extract_look(&world, &res, &mut rw);
             extract_lighting(&world, &res, &mut rw);
@@ -181,9 +258,173 @@ fn proxy_mask_matches_reference_objects_and_all_four_shadow_directions() {
                 o.name,
                 rig.name
             );
+            let specs: Vec<_> = footprint_x(&o.parts)
+                .map(|x| contact_from_footprint(x, foot.to_array(), &ContactGeometry::REFERENCE))
+                .into_iter()
+                .collect();
+            let contact = ContactMaskCpu::new(&specs, rect);
+            let mut live = rig.rig.clone();
+            live.lights[0].d = offset.to_array();
+            let frame = LitFrameCpu {
+                rig: &live,
+                maps: &[Some(&mirror)],
+                perturbed: &[],
+                contact: &contact,
+                lamps: &lamps,
+                settings: &CpuShadeSettings::from_settings(&look.lighting),
+            };
+            let recv = SpriteReceiver {
+                foot: foot.to_array(),
+                pivot: o.pivot,
+                width: o.w,
+                height: o.h,
+                group: 1,
+                mode: if o.ground {
+                    ReceiverMode::Ground
+                } else {
+                    ReceiverMode::Proxy
+                },
+                parts: &o.parts,
+                exits: &ExitSets::new(&o.parts),
+                mask: o.rmask.as_deref().map(|m| ReceiverMaskCpu {
+                    inside: m,
+                    group: o.rmask_group.unwrap(),
+                }),
+                normal_strength: o.ns,
+                wrap: o.wrap,
+                readability_floor: o.floor,
+                emissive: o.emissive.as_ref().map(|e| CpuEmissive {
+                    emissive: e,
+                    tint_unit: o.tint.map(unit_tint),
+                }),
+            };
+            let texels = light_sprite(&recv, &o.rgba, &frame);
+            // Exercise reconstruction, receiver masks and emissive on fractional
+            // cameras at D = 1 and on both HD grids.
+            for (i, output) in [&target, &dense_targets[0], &dense_targets[1]]
+                .into_iter()
+                .enumerate()
+            {
+                let density = i as u32 + 1;
+                if density > 1 && !matches!(o.name, "hut_y" | "gable_house" | "tree_drape") {
+                    break;
+                }
+                let view = engine_render::SceneView::new(camera, density, logical * density);
+                if density > 1 {
+                    res.insert(ViewportConfig {
+                        scene_density: density,
+                        ..vp.clone()
+                    });
+                    extract_lighting(&world, &res, &mut rw);
+                    extract_sprites(&world, &res, &mut rw);
+                    renderer.render_frame(&rw, &res, output);
+                }
+                assert_eq!(renderer.scene_target().size(), view.target_size());
+                let scene = engine_render::read_texture_rgba8(
+                    renderer.gpu(),
+                    renderer.scene_target().color_texture(),
+                )
+                .unwrap();
+                let painted_frame = if rig.rig.is_reference {
+                    let active = res.get::<LookSettings>().unwrap().clone();
+                    let mut off = active.clone();
+                    off.lighting.enabled = false;
+                    res.insert(off);
+                    extract_look(&world, &res, &mut rw);
+                    extract_lighting(&world, &res, &mut rw);
+                    extract_sprites(&world, &res, &mut rw);
+                    renderer.render_frame(&rw, &res, output);
+                    let bytes = engine_render::read_texture_rgba8(
+                        renderer.gpu(),
+                        renderer.scene_target().color_texture(),
+                    )
+                    .unwrap();
+                    res.insert(active);
+                    extract_look(&world, &res, &mut rw);
+                    Some(bytes)
+                } else {
+                    None
+                };
+                neutral += compare_receivers(
+                    &scene,
+                    painted_frame.as_deref(),
+                    &texels,
+                    o,
+                    rig.name,
+                    view,
+                    foot,
+                    density,
+                );
+            }
+            res.insert(vp.clone());
             res.insert(look.clone());
         }
     }
+    assert!(
+        neutral > 1000,
+        "reference rig passthrough coverage: {neutral}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_receivers(
+    pixels: &[u8],
+    baseline: Option<&[u8]>,
+    texels: &[engine_render::lighting::cpu::receive::LitTexel],
+    o: &lighting_fixture::Object,
+    rig: &str,
+    view: engine_render::SceneView,
+    foot: IVec2,
+    density: u32,
+) -> usize {
+    let origin = view.target_origin_texels();
+    let size = view.target_size().as_ivec2();
+    let mut neutral = 0;
+    let mut ties = 0;
+    let mut opaque = 0;
+    for t in texels {
+        let p = foot - IVec2::from_array(o.pivot) + IVec2::new(t.col as i32, t.row as i32);
+        let painted = &o.rgba[(t.row * o.w + t.col) as usize * 4..][..4];
+        for y in 0..density as i32 {
+            for x in 0..density as i32 {
+                let at = p * density as i32 - origin + IVec2::new(x, y);
+                if at.min_element() < 0 || at.cmpge(size).any() {
+                    continue;
+                }
+                let i = (at.y * size.x + at.x) as usize * 4;
+                let got = &pixels[i..i + 3];
+                if t.shade.passthrough {
+                    let base = baseline.expect("passthrough only for the reference rig");
+                    assert_eq!(
+                        &pixels[i..i + 4],
+                        &base[i..i + 4],
+                        "{} {rig} D={density} neutral {p:?}",
+                        o.name
+                    );
+                    neutral += 1;
+                }
+                if painted[3] != 255 {
+                    continue;
+                }
+                if got != t.shade.out {
+                    assert!(
+                        t.margins.encode < engine_render::lighting::cpu::TIE_EPS_BAND
+                            && got.iter().zip(t.shade.out).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "{} {rig} D={density} at {p:?} GPU {got:?} CPU {t:?}",
+                        o.name
+                    );
+                    ties += 1;
+                }
+                opaque += 1;
+            }
+        }
+    }
+    assert!(
+        opaque > 0 && ties * 1000 <= opaque,
+        "{} {rig} D={density} {ties} ties in {opaque} opaque texels",
+        o.name
+    );
+    neutral
 }
 
 fn target(renderer: &Renderer, logical: UVec2) -> RenderTarget {
@@ -214,6 +455,7 @@ fn target(renderer: &Renderer, logical: UVec2) -> RenderTarget {
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn flipped_hd_atlas_palette_carving_under_scene_density_three() {
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     use engine_render::{ShadowCaster, SpriteRect};
     let logical = UVec2::new(84, 64);
     let vp = ViewportConfig {
@@ -339,6 +581,7 @@ fn flipped_hd_atlas_palette_carving_under_scene_density_three() {
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() {
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     use engine_render::{LightGroup, PartShape, ProxyPart};
     let size = UVec2::new(32, 24);
     let vp = ViewportConfig {
@@ -429,4 +672,158 @@ fn high_maps_follow_two_brightest_suns_and_share_ids_across_equal_height_ties() 
     res.insert(look);
     render(&mut renderer, &world, &res, &mut rw);
     assert!(renderer.proxy_occlusion_map(0).is_none());
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn snapped_ground_lamp_spot_cone_and_absolute_reference_match_shading() {
+    use engine_render::{
+        SpotLight,
+        lighting::cpu::{
+            CARD_NORMAL, UP,
+            shade::{ShadeIn, shade},
+        },
+    };
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let size = UVec2::new(36, 24);
+    let vp = ViewportConfig {
+        internal_size: size,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new(common::gpu(), None, &vp);
+    let out = target(&renderer, size);
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    let mut world = World::new();
+    let mut assets = AssetServer::new("");
+    let albedo = [95, 114, 151];
+    let img = assets.insert(ImageAsset::solid(
+        size.x,
+        size.y,
+        [albedo[0], albedo[1], albedo[2], 255],
+    ));
+    let sprite = world.spawn((
+        Sprite::new(img).with_pivot(Vec2::ZERO),
+        LitSurface::new(LitMode::Ground),
+        Transform::from_xy(0.0, 0.0),
+    ));
+    let reference = lighting_fixture::load_rigs().0.remove(0);
+    let sun = DirectionalLight::new(Vec3::from_array(reference.rig.lights[0].l))
+        .with_color(Vec3::from_array(reference.color))
+        .with_intensity(reference.intensity)
+        .with_shadows(false);
+    world.spawn((sun,));
+    let sky = SkyLight::new(
+        Vec3::from_array(reference.rig.sky.sky),
+        Vec3::from_array(reference.rig.sky.bounce),
+    );
+    res.insert(LightReference::new(&sun, sky));
+    res.insert(sky);
+    let lamp_color = Color::from_rgba8(252, 105, 65, 255);
+    let light = PointLight2d::new(lamp_color, 8.0).with_intensity(2.0);
+    world.spawn((
+        light,
+        LightHeight::ground(0.0),
+        Transform::from_xy(6.35, 8.125),
+    ));
+    let spot = SpotLight::new(lamp_color, 9.0, Vec3::X)
+        .with_intensity(2.0)
+        .with_cone(10.0, 25.0);
+    world.spawn((
+        spot,
+        LightHeight::ground(0.0),
+        Transform::from_xy(20.6, 8.125),
+    ));
+    let mut look = LookSettings {
+        quality: LookQuality::High,
+        gl_quality_cap: LookQuality::High,
+        ..Default::default()
+    };
+    look.lighting.enabled = true;
+    look.lights.intensity = 1.0;
+    let settings = CpuShadeSettings::from_settings(&look.lighting);
+    res.insert(assets);
+    res.insert(look);
+    res.insert(vp);
+    res.insert(Camera2d::new(size.as_vec2() * 0.5));
+    let mut rig = reference.rig.clone();
+    rig.lamp_scale = 1.0;
+    let lamp = CpuLamp {
+        pos: [6.0, 8.0, 0.0],
+        color: [252, 105, 65].map(decode),
+        intensity: 2.0,
+        radius: 8.0,
+        bands: 4,
+    };
+    let origin =
+        engine_render::SceneView::new(size.as_vec2() * 0.5, 1, size).target_origin_texels();
+    for mode in [LitMode::Ground, LitMode::Absolute, LitMode::Unlit] {
+        *world.get::<&mut LitSurface>(sprite).unwrap() = LitSurface::new(mode);
+        extract_look(&world, &res, &mut rw);
+        extract_lighting(&world, &res, &mut rw);
+        extract_sprites(&world, &res, &mut rw);
+        renderer.render_frame(&rw, &res, &out);
+        let data = engine_render::read_texture_rgba8(
+            renderer.gpu(),
+            renderer.scene_target().color_texture(),
+        )
+        .unwrap();
+        let mut reached = 0;
+        for y in 0..size.y {
+            for x in 0..size.x {
+                let p = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 0.0);
+                let cone_ray = p - Vec3::new(21.0, 8.0, 0.0);
+                let lo = 25f32.to_radians().cos();
+                let hi = 10f32.to_radians().cos();
+                let u = ((cone_ray.normalize().x - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let spot_lamp = CpuLamp {
+                    pos: [21.0, 8.0, 0.0],
+                    radius: 9.0,
+                    intensity: 2.0 * u * u * (3.0 - 2.0 * u),
+                    ..lamp
+                };
+                let lights = if u > 0.0 {
+                    [lamp, spot_lamp].to_vec()
+                } else {
+                    vec![lamp]
+                };
+                let expected = shade(
+                    &ShadeIn {
+                        albedo,
+                        n: if mode == LitMode::Ground {
+                            UP
+                        } else {
+                            CARD_NORMAL
+                        },
+                        p: p.to_array(),
+                        h: 0.0,
+                        vis: &[1.0],
+                        ao_contact: false,
+                        wrap: settings.ground_wrap,
+                        emissive: 0.0,
+                        floor: 0.0,
+                        relative: mode != LitMode::Absolute,
+                        tint_unit: None,
+                    },
+                    &rig,
+                    &lights,
+                    &settings,
+                );
+                let idx = ((y as i32 - origin.y) * renderer.scene_target().size().x as i32
+                    + x as i32
+                    - origin.x) as usize
+                    * 4;
+                let want = if mode == LitMode::Unlit {
+                    albedo
+                } else {
+                    expected.out
+                };
+                assert_eq!(&data[idx..idx + 3], want, "{mode:?} at {p:?}");
+                reached += usize::from(want != albedo);
+            }
+        }
+        if mode != LitMode::Unlit {
+            assert!(reached > 10);
+        }
+    }
 }

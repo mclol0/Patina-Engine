@@ -387,7 +387,7 @@ fn lighting_disabled_with_proxies_present_is_byte_identical() {
     assert_eq!(got.look.extra_passes, 0);
 }
 
-/// The ProxyMask tier replaces silhouettes. Higher tiers keep the legacy resolve until Lit lands.
+/// ProxyMask projects shapes, while Lit shades receivers and only draws glow-marked halos.
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
@@ -412,15 +412,13 @@ fn lighting_tiers_select_proxy_mask_and_report_extracted_rig() {
             assert_ne!(got.scene, base.scene, "{label}");
             assert!(!got.look.active.silhouettes);
         } else {
-            assert_same(
-                &got.scene,
-                &base.scene,
-                renderer.scene_target().size().x,
-                &label,
-            );
+            assert_ne!(got.scene, base.scene);
             assert_eq!(got.look.lighting.occlusion_maps, 1);
-            assert!(got.stats.draw_calls > base.stats.draw_calls);
-            assert_eq!(got.look.active.silhouettes, got.look.active.shadows);
+            assert_eq!(
+                got.look.lights_drawn, 1,
+                "only the authored halo is drawn after grade"
+            );
+            assert!(!got.look.active.silhouettes);
         }
         assert_eq!(got.look.active.lighting, tier, "{label}");
         assert!(got.has_lighting && got.has_lit_sprites, "{label}");

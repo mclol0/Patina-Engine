@@ -850,6 +850,9 @@ impl ShadowPass {
                 || self.proxy.as_ref().is_some_and(|p| p.stream.len() > 0))
     }
 
+    pub(crate) fn mask_view(&self) -> Option<&wgpu::TextureView> {
+        self.masks.get(self.current).map(|m| &m.view)
+    }
     pub(crate) fn mask_texture(&self) -> Option<&wgpu::Texture> {
         self.masks.get(self.current).map(|m| &m.texture)
     }

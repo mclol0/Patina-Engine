@@ -9,6 +9,7 @@ use crate::extract::ExtractedSprite;
 use crate::gpu::GpuContext;
 use crate::grade::GradePass;
 use crate::lighting::gpu_proxy::ProxyFrame;
+use crate::lighting::lit_pass::LitPass;
 use crate::lighting::occlusion_pass::OcclusionPass;
 use crate::lighting::{ExtractedLighting, ExtractedLitSprite, LightingFrameStats, LightingTier};
 use crate::look::{
@@ -53,6 +54,9 @@ pub(crate) struct LookPasses {
     pub(crate) grade: Option<GradePass>,
     grade_ready: bool,
     pub(crate) occlusion: Option<OcclusionPass>,
+    pub(crate) lit: Option<LitPass>,
+    pub(crate) lit_ready: bool,
+    glows: Vec<ExtractedLight>,
     pub(crate) post: PostStack,
 }
 
@@ -77,8 +81,7 @@ impl LookPasses {
             Some(look)
                 if f.active.shadows
                     && (!f.casters.is_empty()
-                        || (f.active.lighting == LightingTier::ProxyMask
-                            && f.lighting.proxies > 0)) =>
+                        || (f.active.lighting != LightingTier::Off && f.lighting.proxies > 0)) =>
             {
                 let pass = self
                     .shadow
@@ -91,13 +94,13 @@ impl LookPasses {
                         scene_size: scene.size(),
                         scene_density: f.plan.layout.scene_density.max(1),
                         settings: &look.settings.shadows,
-                        proxy: (f.active.lighting == LightingTier::ProxyMask).then_some(
-                            ProxyFrame {
-                                rig: f.rig,
-                                lit: f.lit,
-                                settings: &look.settings.lighting,
-                            },
-                        ),
+                        proxy: (f.active.lighting != LightingTier::Off).then_some(ProxyFrame {
+                            rig: f
+                                .rig
+                                .filter(|_| f.active.lighting == LightingTier::ProxyMask),
+                            lit: f.lit,
+                            settings: &look.settings.lighting,
+                        }),
                         casters: f.casters,
                         sprites: f.sprites,
                         batcher,
@@ -131,6 +134,22 @@ impl LookPasses {
         } else if let Some(pass) = &mut self.occlusion {
             pass.clear();
         }
+        self.lit_ready = f.world2d
+            && f.active.lighting == LightingTier::Lit
+            && !batcher.instances().is_empty()
+            && {
+                let pass = self.lit.get_or_insert_with(|| LitPass::new(gpu, batcher));
+                pass.prepare(
+                    gpu,
+                    f,
+                    batcher,
+                    self.occlusion.as_ref(),
+                    self.shadow
+                        .as_ref()
+                        .filter(|s| s.has_work())
+                        .and_then(ShadowPass::mask_view),
+                )
+            };
         self.grade_ready = false;
         if f.active.grade
             && let Some(look) = f.look
@@ -140,8 +159,30 @@ impl LookPasses {
             self.stats.graded = self.grade_ready;
             self.stats.extra_passes += u32::from(self.grade_ready);
         }
+        self.glows.clear();
+        let mut post_active = f.active;
+        let post_lights = if f.world2d && f.active.lighting == LightingTier::Lit && f.active.lights
+        {
+            if let Some(rig) = f.rig {
+                for p in &rig.point_lights {
+                    if let Some(glow) = p.glow.filter(|g| g.intensity > 0.0 && g.radius > 0.0) {
+                        let scale = p.intensity * glow.intensity;
+                        self.glows.push(ExtractedLight {
+                            position: engine_core::world_space::to_plane(p.center),
+                            color: [p.color.r * scale, p.color.g * scale, p.color.b * scale, 1.0],
+                            radius: glow.radius,
+                            bands: glow.bands.max(1),
+                        });
+                    }
+                }
+            }
+            post_active.lights = !self.glows.is_empty();
+            self.glows.as_slice()
+        } else {
+            f.lights
+        };
         let use_post = match f.look {
-            Some(look) if f.active.needs_post_target() => self.post.prepare(
+            Some(look) if post_active.needs_post_target() => self.post.prepare(
                 gpu,
                 &PostFrame {
                     layout: &f.plan.layout,
@@ -153,8 +194,8 @@ impl LookPasses {
                     shift: f.shift,
                     scene_target_size: scene.size(),
                     look,
-                    active: &f.active,
-                    lights: f.lights,
+                    active: &post_active,
+                    lights: post_lights,
                     assets: f.assets,
                 },
             ),
@@ -204,6 +245,9 @@ impl LookPasses {
     }
 
     pub(crate) fn invalidate_image(&mut self, image: u64) {
+        if let Some(pass) = &mut self.lit {
+            pass.invalidate_image(image);
+        }
         if let Some(pass) = &mut self.occlusion {
             pass.bounds.invalidate_image(image);
         }

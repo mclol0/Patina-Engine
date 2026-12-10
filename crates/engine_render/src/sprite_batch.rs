@@ -84,6 +84,7 @@ pub struct SpriteBatcher {
     rejected_palettes: HashSet<u64>,
     palette_bind_groups: HashMap<(u64, u64), wgpu::BindGroup>,
     order: Vec<u32>,
+    visible: Vec<u32>,
     instances: Vec<SpriteInstance>,
     batches: Vec<SpriteBatch>,
     split_batch: usize,
@@ -196,6 +197,7 @@ impl SpriteBatcher {
             rejected_palettes: HashSet::new(),
             palette_bind_groups: HashMap::new(),
             order: Vec::new(),
+            visible: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
             split_batch: 0,
@@ -261,6 +263,24 @@ impl SpriteBatcher {
         assets: &AssetServer,
         split_layer: Option<i16>,
     ) -> SpritePrepareStats {
+        self.prepare_frame(gpu, view, sprites, assets, split_layer, false)
+    }
+    pub(crate) fn visible_indices(&self) -> &[u32] {
+        &self.visible
+    }
+    pub(crate) fn instance_buffer(&self) -> &wgpu::Buffer {
+        &self.instance_buffer
+    }
+    pub(crate) fn prepare_frame(
+        &mut self,
+        gpu: &GpuContext,
+        view: &SceneView,
+        sprites: &[ExtractedSprite],
+        assets: &AssetServer,
+        split_layer: Option<i16>,
+        keep_visible: bool,
+    ) -> SpritePrepareStats {
+        self.visible.clear();
         let mut stats = SpritePrepareStats {
             submitted: sprites.len() as u32,
             ..SpritePrepareStats::default()
@@ -301,6 +321,9 @@ impl SpriteBatcher {
             }
             let slot = self.instances.len() as u32;
             self.instances.push(instance);
+            if keep_visible {
+                self.visible.push(index);
+            }
             append_batched(
                 &mut self.batches,
                 &mut split,

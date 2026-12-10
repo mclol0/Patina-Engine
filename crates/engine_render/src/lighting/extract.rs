@@ -783,7 +783,7 @@ mod tests {
             // Silhouettes keep their ADR-0006 meaning until a pass honours the flag (ADR-0007 §7).
             assert_eq!(
                 active.silhouettes,
-                active.shadows && tier != LightingTier::ProxyMask
+                active.shadows && tier == LightingTier::Off
             );
 
             let sprites = &rw.get::<ExtractedSprites>().unwrap().sprites;
@@ -806,7 +806,7 @@ mod tests {
         run_extract(&world, &res, &mut rw);
         let active = ActiveLook::resolve(rw.get::<ExtractedLook>().unwrap(), None);
         assert_eq!(active.lighting, LightingTier::Lit);
-        assert!(!active.shadows && !active.silhouettes);
+        assert!(active.shadows && !active.silhouettes);
         assert_eq!(rw.get::<ExtractedShadowCasters>().unwrap().casters.len(), 2);
     }
 

@@ -34,6 +34,7 @@ mod components;
 pub mod cpu;
 mod extract;
 pub(crate) mod gpu_proxy;
+pub(crate) mod lit_pass;
 pub(crate) mod occlusion_pass;
 mod proxy;
 mod settings;

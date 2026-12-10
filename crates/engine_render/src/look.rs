@@ -312,8 +312,8 @@ impl ActiveLook {
             lighting: s.lighting.tier(gpu),
             silhouettes: false,
         };
-        active.silhouettes = active.shadows && active.lighting != LightingTier::ProxyMask;
-        active.shadows |= active.lighting == LightingTier::ProxyMask;
+        active.silhouettes = active.shadows && active.lighting == LightingTier::Off;
+        active.shadows |= active.lighting != LightingTier::Off;
         active
     }
     pub fn needs_post_target(&self) -> bool {
@@ -839,7 +839,7 @@ mod tests {
                                     look.settings.lighting.mode_cap = mode_cap;
                                     let got = ActiveLook::resolve(&look, backend);
                                     let mut expected = LegacyGates(legacy.0);
-                                    expected.0[0] |= got.lighting == LightingTier::ProxyMask;
+                                    expected.0[0] |= got.lighting != LightingTier::Off;
                                     assert_eq!(
                                         legacy_fields(&got),
                                         expected,
@@ -848,7 +848,7 @@ mod tests {
                                     assert_eq!(got.needs_post_target(), legacy_post);
                                     assert_eq!(
                                         got.silhouettes,
-                                        got.shadows && got.lighting != LightingTier::ProxyMask
+                                        got.shadows && got.lighting == LightingTier::Off
                                     );
                                     assert_eq!(
                                         got.lighting,

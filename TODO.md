@@ -43,11 +43,13 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 - [x] **`L3`–`L5` — GPU Proxy Occlusion Prepass & `ProxyMask` Low Tier (`crates/engine_render/src/lighting/`):**
   - [x] Low-tier R8 mask and contact resolve. CPU-oracle mask readback passes on Vulkan and GL, including indexed/atlas sprites.
   - [x] Render `LightProxy` parts (`Box`, `Gable`, `Cylinder`, `Ellipsoid`, `Capsule`, `Silhouette`) into per-shadowed-light occlusion maps matching `lighting::cpu::occlusion`.
-- [ ] **`L6`–`L8` — Lit `World2d` Medium/High Tier & Reference Neutrality (`crates/engine_render/src/lighting/`):**
+- [x] **`L6`–`L8` — Lit `World2d` Medium/High Tier & Reference Neutrality (`crates/engine_render/src/lighting/`):**
   - Implement camera-ray height reconstruction, `ReceiverMask` / `ExitGroup` self-shadow exit, banded ambient occlusion, `PointLight2d + LightHeight` & `SpotLight` 2.5D shading, and `SpriteEmissive` floor/tint.
   - Enforce the `ADR-0007` reference-rig invariant: under the scene's `LightReference`, lit output reproduces painted pixel art byte-for-byte, verified `reference -> CPU mirror -> GPU readback` on Vulkan and GL.
 - [ ] **`L9`–`L10` — WebGL2 Performance Gate & Studio Lighting Gizmos:**
-  - Verify 1080p & mobile-browser frame-time budgets under WebGL2 and expose proxy/light cone gizmos in Patina Studio.
+  - [x] Reproducible WebGL2 dense-scene gate in `tools/lighting_verify/webgl2.mjs` with backend identity, image checks and optional failing p95 threshold.
+  - [ ] Target-device timing is blocked on access to a physical mobile browser and representative GPU. Headless Chromium 159 / SwiftShader p95 (Off, Low, Lit) was 83.4 / 133.4 / 216.6 ms at 1920×1080 and 16.8 / 33.4 / 83.3 ms at 800×450. Software timing does not certify the mobile budget.
+  - [ ] Expose proxy and light cone gizmos in Patina Studio.
 
 ---
 

@@ -25,6 +25,8 @@ pub(super) const SHADER: &str = concat!(
     "\n",
     include_str!("../shaders/shadow.wgsl"),
     "\n",
+    include_str!("shape_interval.wgsl"),
+    "\n",
     include_str!("proxy_mask.wgsl")
 );
 
@@ -93,6 +95,11 @@ impl Instance {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &ATTRS,
         }
+    }
+    pub(super) fn shape_words(shape: PartShape) -> [[f32; 4]; 3] {
+        let mut instance = Self::zeroed();
+        instance.set_shape(shape);
+        [instance.a, instance.b, instance.roof]
     }
     fn set_shape(&mut self, shape: PartShape) {
         match shape {
