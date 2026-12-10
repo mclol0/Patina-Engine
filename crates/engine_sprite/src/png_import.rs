@@ -44,6 +44,12 @@ pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> An
             events: f.events,
         });
     }
+    #[cfg(feature = "animator")]
+    let source_clips = cooked
+        .clips
+        .iter()
+        .map(|c| (c.id.clone(), c.name.clone()))
+        .collect();
     let tags = cooked
         .clips
         .into_iter()
@@ -73,7 +79,14 @@ pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> An
         image: None,
         image_size: Some(UVec2::new(cooked.width, cooked.height)),
     };
-    AnimationSet::from_sheet(sheet, image, &AsepriteImportOptions::default())
+    let set = AnimationSet::from_sheet(sheet, image, &AsepriteImportOptions::default());
+    #[cfg(feature = "animator")]
+    let set = {
+        let mut set = set;
+        set.source_clips = source_clips;
+        set
+    };
+    set
 }
 
 #[cfg(feature = "scene")]

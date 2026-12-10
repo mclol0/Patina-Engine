@@ -105,11 +105,18 @@ impl Server {
                 if !args.is_object() {
                     return Some(error(id, -32602, "Tool arguments must be an object"));
                 }
-                let (is_error, data) = match self.session.call(tool.name, tool.access, args) {
+                let (is_error, mut data) = match self.session.call(tool.name, tool.access, args) {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
-                json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}],"isError":is_error})
+                let image = if tool.name == "animator_sample" && !is_error {
+                    data.as_object_mut().and_then(|v| v.remove("image"))
+                } else {
+                    None
+                };
+                let mut content = vec![json!({"type":"text","text":data.to_string()})];
+                content.extend(image);
+                json!({"structuredContent":data,"content":content,"isError":is_error})
             }
             _ => return Some(error(id, -32601, "Method not found")),
         };

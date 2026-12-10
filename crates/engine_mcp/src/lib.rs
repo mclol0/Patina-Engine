@@ -5,6 +5,7 @@
 
 mod accessibility;
 mod ai;
+mod animator;
 mod material;
 mod navigation;
 mod playtest;

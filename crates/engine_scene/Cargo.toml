@@ -10,6 +10,7 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 workspace = true
 
 [features]
+animator = ["engine_core/animator"]
 dynamic-physics = ["dep:engine_physics_rapier2d"]
 sprite-source = []
 accessibility = ["engine_core/accessibility"]

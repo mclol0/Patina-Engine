@@ -14,6 +14,8 @@
 //! - [`SpriteAnimationPlugin`] advances players in `FixedUpdate` and writes the current frame
 //!   into each entity's `engine_render::Sprite` (image, source rect, pivot, flips).
 
+#[cfg(feature = "animator")]
+pub mod animator;
 mod aseprite;
 mod fallback;
 #[cfg(feature = "aseprite-native")]
@@ -65,6 +67,11 @@ impl Plugin for SpriteAnimationPlugin {
         native::NativeSpritePlugin.build(app);
         app.add_event::<engine_assets::AssetEvent<AnimationSet>>();
         app.add_event::<SpriteAnimationEvent>();
+        #[cfg(feature = "animator")]
+        {
+            app.add_system(Stage::FixedPreUpdate, animator::initialize);
+            app.add_system(Stage::FixedUpdate, animator::select);
+        }
         app.add_system(Stage::FixedUpdate, advance_animations);
         #[cfg(all(feature = "sprite-import", feature = "scene"))]
         png_import::install(app);
@@ -81,18 +88,20 @@ pub fn advance_animations(world: &mut World, res: &mut Resources) {
     let hz = res
         .get::<Time>()
         .map_or(60.0, |t| fixed_hz_from_delta(t.fixed_delta_secs()));
-    run_players(world, res, |player, set, transform| match player.timing {
-        AnimationTiming::Ticks => {
-            player.tick(set, hz);
-        }
-        AnimationTiming::Distance { .. } => {
-            let position = transform.map(|t| t.position.truncate());
-            let moved = match (player.last_position, position) {
-                (Some(a), Some(b)) => a.distance(b),
-                _ => 0.0,
-            };
-            player.last_position = position;
-            player.advance_distance(set, moved);
+    run_players(world, res, true, |player, set, transform| {
+        match player.timing {
+            AnimationTiming::Ticks => {
+                player.tick(set, hz);
+            }
+            AnimationTiming::Distance { .. } => {
+                let position = transform.map(|t| t.position.truncate());
+                let moved = match (player.last_position, position) {
+                    (Some(a), Some(b)) => a.distance(b),
+                    _ => 0.0,
+                };
+                player.last_position = position;
+                player.advance_distance(set, moved);
+            }
         }
     });
 }
@@ -101,7 +110,7 @@ pub fn advance_animations(world: &mut World, res: &mut Resources) {
 /// `Sprite`, without advancing time, so a newly spawned or switched sprite is correct on the
 /// very next render.
 pub fn sync_animations(world: &mut World, res: &mut Resources) {
-    run_players(world, res, |player, set, _| {
+    run_players(world, res, false, |player, set, _| {
         player.resolve(set);
     });
 }
@@ -109,6 +118,7 @@ pub fn sync_animations(world: &mut World, res: &mut Resources) {
 fn run_players(
     world: &mut World,
     res: &mut Resources,
+    fixed: bool,
     mut step: impl FnMut(&mut AnimationPlayer, &AnimationSet, Option<&Transform>),
 ) {
     let mut out = Vec::new();
@@ -122,9 +132,14 @@ fn run_players(
             Option<&Transform>,
             Option<&mut Sprite>,
         )>();
-        for (entity, player, transform, sprite) in query {
+        let apply = |(entity, player, transform, sprite): (
+            Entity,
+            &mut AnimationPlayer,
+            Option<&Transform>,
+            Option<&mut Sprite>,
+        )| {
             let Some(set) = server.get(&player.set) else {
-                continue;
+                return;
             };
             #[cfg(feature = "aseprite-native")]
             if let Some(revision) = server.revision(&player.set) {
@@ -139,6 +154,25 @@ fn run_players(
                     .drain_events()
                     .map(|event| SpriteAnimationEvent { entity, event }),
             );
+        };
+        #[cfg(feature = "animator")]
+        {
+            let query = query.without::<&animator::AnimatorIssue>();
+            if fixed {
+                query.into_iter().for_each(apply);
+            } else {
+                // Imported bindings can resolve a default clip during Update. Enrolled actors
+                // only publish the clip selected at their next fixed decision tick.
+                query
+                    .without::<&animator::Controller>()
+                    .into_iter()
+                    .for_each(apply);
+            }
+        }
+        #[cfg(not(feature = "animator"))]
+        {
+            let _ = fixed;
+            query.into_iter().for_each(apply);
         }
     }
     for event in out {

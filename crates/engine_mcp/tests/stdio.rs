@@ -342,3 +342,6 @@ mod sprite;
 
 #[path = "cases/dynamics.rs"]
 mod dynamics;
+
+#[path = "cases/animator.rs"]
+mod animator;

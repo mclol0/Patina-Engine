@@ -533,6 +533,14 @@ fn build_web_example_target(
     }
 
     web_bundle::write(&out_dir, example).map_err(|e| e.to_string())?;
+    if example == "courier_states" {
+        let dest = out_dir.join("assets");
+        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        for name in ["courier.png", "courier.sprite.json"] {
+            fs::copy(root.join("testdata/animator").join(name), dest.join(name))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     if example == "aseprite_desk" {
         let dest = out_dir.join("assets");
         fs::create_dir_all(&dest).map_err(|e| e.to_string())?;

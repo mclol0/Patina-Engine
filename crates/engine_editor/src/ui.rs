@@ -9,6 +9,8 @@
 
 #[path = "ai_preview.rs"]
 mod ai_preview;
+#[path = "animator_panel.rs"]
+mod animator_panel;
 #[path = "material_editor.rs"]
 mod material_editor;
 #[path = "menu_access.rs"]
@@ -69,6 +71,7 @@ pub struct StudioUiInteraction {
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
     ai_preview: ai_preview::Panel,
+    animator_panel: animator_panel::Panel,
     menu_access: menu_access::Panel,
     timeline_preview: timeline_preview::Panel,
     materials: material_editor::MaterialEditor,
@@ -2764,6 +2767,16 @@ fn draw_inspector_panel(
 
     // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
     crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
+
+    ui_state.animator_panel.draw(
+        ui,
+        studio,
+        entity_id,
+        resolved
+            .get("engine.animator")
+            .and_then(|v| v.get("definition")),
+        resolved.get("engine.sprite_source"),
+    );
 
     if let Some(definition) = resolved
         .get("engine.timeline")

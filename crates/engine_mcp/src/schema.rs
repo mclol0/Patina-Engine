@@ -111,6 +111,15 @@ pub fn tools() -> Vec<Tool> {
     let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property,sprite,tilemap]}});
     let mut tools = vec![
         Tool {
+            name: "animator_sample",
+            description: "Replay a selected sprite animator using its project source, tick-scheduled parameters and the real AnimationPlayer. Read the state, transition, frame events and pixel digest.",
+            access: Access::Read,
+            input: object(
+                json!({"entity":decimal(),"definition":{"type":"object","description":"Optional validated draft animator definition."},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
+                &["entity", "ticks"],
+            ),
+        },
+        Tool {
             name: "scene_export_web",
             description: "Write the current authored sprite/tilemap scene and its validated project assets to a standalone, playable web directory.",
             access: Access::Write,

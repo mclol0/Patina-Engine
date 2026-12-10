@@ -78,6 +78,7 @@ pub fn export_web(
                     | "engine.transform"
                     | "engine.visibility"
                     | "engine.name"
+                    | "engine.animator"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",

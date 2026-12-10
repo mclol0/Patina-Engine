@@ -130,6 +130,8 @@ pub struct AnimationSet {
     frames: Vec<AnimationFrame>,
     clips: Vec<AnimationClip>,
     clip_index: HashMap<Arc<str>, usize>,
+    #[cfg(feature = "animator")]
+    pub(crate) source_clips: std::collections::BTreeMap<String, String>,
     slices: Vec<AsepriteSlice>,
     pivots: Vec<Vec2>,
 }
@@ -233,6 +235,8 @@ impl AnimationSet {
             frames,
             clips,
             clip_index,
+            #[cfg(feature = "animator")]
+            source_clips: Default::default(),
             slices: sheet.slices,
             pivots,
         }
@@ -270,6 +274,16 @@ impl AnimationSet {
     pub fn with_fallbacks(mut self, fallbacks: ClipFallbackTable) -> Self {
         self.fallbacks = fallbacks;
         self
+    }
+
+    /// PNG recipes resolve stable clip IDs independently of display names. Native tags
+    /// and fixed-grid clips use their game-authored names and configured fallbacks.
+    #[cfg(feature = "animator")]
+    pub fn state_clip<'a>(&'a self, key: &'a str) -> Option<&'a str> {
+        if !self.source_clips.is_empty() {
+            return self.source_clips.get(key).map(String::as_str);
+        }
+        self.resolve_clip(key).map(|_| key)
     }
 
     /// All frames in sheet order.

@@ -1,6 +1,8 @@
 //! Project sprite documents shared by the Studio drop wizard and MCP authoring sessions.
 //! Native settings sit beside their .ase/.aseprite source; PNG .sprite.json files reference
 //! ordinary PNGs by project-relative path. The runtime cooks the same authoritative inputs.
+#[cfg(all(feature = "animator", feature = "sprite-import"))]
+pub mod animator;
 mod bundle;
 pub mod export;
 mod files;

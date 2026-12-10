@@ -15,6 +15,7 @@ categories = ["game-engines", "rendering", "wasm"]
 workspace = true
 
 [features]
+animator = ["sprites", "engine_sprite/animator", "engine_scene?/animator"]
 dynamic-physics = ["dep:engine_physics_rapier2d", "engine_physics_rapier2d/solver", "engine_scene?/dynamic-physics"]
 default = ["platform", "assets", "input", "scene", "script", "camera", "render", "sprites", "tilemap", "text", "ui", "audio"]
 platform = ["dep:engine_platform"]
@@ -148,8 +149,12 @@ required-features = ["dynamic-physics", "scene", "render", "input"]
 
 [[example]]
 name = "authored_scene"
-required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap"]
+required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator"]
 
 [[example]]
 name = "signal_ferry"
 required-features = ["local-players", "script", "render"]
+
+[[example]]
+name = "courier_states"
+required-features = ["animator", "sprite-import", "input", "scene", "render"]

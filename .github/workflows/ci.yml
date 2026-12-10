@@ -72,6 +72,9 @@ jobs:
           cargo test --locked -p engine_audio --features adaptive --test adaptive
           cargo test --locked -p engine --features adaptive-audio --lib acoustics
 
+      - name: Verify imported animation-state playback and frame events
+        run: cargo test --locked -p engine_sprite --features animator,sprite-import --test animator_binding
+
       - name: Build Linux desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug
 

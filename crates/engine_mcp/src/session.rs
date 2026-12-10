@@ -465,6 +465,9 @@ impl Session {
                 }
                 Ok(json!({"matches":hits}))
             }
+            "animator_sample" => {
+                crate::animator::read(&self.root, &self.doc, &self.registry, &self.prefabs, args)
+            }
             "entity_get" => {
                 let a: Entity = arguments(args)?;
                 let id = SceneEntityId(decimal(&a.entity, "entity")?);

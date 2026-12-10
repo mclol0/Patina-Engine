@@ -22,7 +22,7 @@ path = "src/main.rs"
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_net.workspace = true
-engine_scene = { workspace = true, features = ["dynamic-physics", "timeline", "nav", "terrain", "ai"] }
+engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "nav", "terrain", "ai"] }
 engine_script.workspace = true
 glam.workspace = true
 serde.workspace = true
@@ -38,7 +38,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 engine_audio.workspace = true
 engine_debug.workspace = true
 engine_assets.workspace = true
-engine_sprite = { workspace = true, features = ["import-authoring"] }
+engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import"] }
 engine_sprite_import.workspace = true
 engine_render.workspace = true
 bytemuck.workspace = true

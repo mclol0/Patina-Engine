@@ -1364,6 +1364,7 @@ dependencies = [
 name = "engine_mcp"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "engine_ai",
  "engine_editor",
  "engine_nav",
@@ -1372,6 +1373,7 @@ dependencies = [
  "engine_scene",
  "engine_sprite",
  "engine_ui",
+ "png",
  "serde",
  "serde_json",
  "tempfile",

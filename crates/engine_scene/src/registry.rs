@@ -317,6 +317,8 @@ impl ComponentRegistry {
         #[cfg(feature = "materials")]
         reg.register(crate::material::descriptor());
         reg.register(crate::collider::descriptor());
+        #[cfg(feature = "animator")]
+        reg.register(crate::animator::descriptor());
         #[cfg(feature = "dynamic-physics")]
         {
             reg.register(crate::dynamics::body());

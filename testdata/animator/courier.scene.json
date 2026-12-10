@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "name": "Signal yard",
+  "tile_size": 8,
+  "next_entity_id": 2,
+  "tile_layers": [],
+  "entities": {
+    "1": {
+      "id": 1,
+      "components": {
+        "engine.transform": {
+          "xy": [
+            89,
+            117
+          ]
+        },
+        "engine.sprite_source": {
+          "source": "courier.sprite.json",
+          "sheet": "merged",
+          "clip": "idle"
+        },
+        "engine.animator": {
+          "definition": {
+            "initial": "idle",
+            "states": {
+              "idle": {
+                "clip": "idle",
+                "mode": "loop"
+              },
+              "walk": {
+                "clip": "walk",
+                "mode": "loop"
+              },
+              "signal": {
+                "clip": "signal",
+                "mode": "once"
+              }
+            },
+            "parameters": {
+              "moving": {
+                "kind": "bool",
+                "default": false
+              },
+              "energy": {
+                "kind": "int",
+                "default": 2
+              },
+              "wave": {
+                "kind": "trigger"
+              }
+            },
+            "transitions": [
+              {
+                "id": "signal",
+                "to": "signal",
+                "priority": 20,
+                "conditions": [
+                  {
+                    "kind": "trigger",
+                    "parameter": "wave"
+                  },
+                  {
+                    "kind": "int",
+                    "parameter": "energy",
+                    "op": "gt",
+                    "value": 0
+                  }
+                ]
+              },
+              {
+                "id": "start_walk",
+                "from": "idle",
+                "to": "walk",
+                "conditions": [
+                  {
+                    "kind": "bool",
+                    "parameter": "moving",
+                    "equals": true
+                  }
+                ]
+              },
+              {
+                "id": "stop_walk",
+                "from": "walk",
+                "to": "idle",
+                "conditions": [
+                  {
+                    "kind": "bool",
+                    "parameter": "moving",
+                    "equals": false
+                  }
+                ]
+              },
+              {
+                "id": "finish_moving",
+                "from": "signal",
+                "to": "walk",
+                "priority": 5,
+                "on_finished": true,
+                "conditions": [
+                  {
+                    "kind": "bool",
+                    "parameter": "moving",
+                    "equals": true
+                  }
+                ]
+              },
+              {
+                "id": "finish_idle",
+                "from": "signal",
+                "to": "idle",
+                "on_finished": true
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
