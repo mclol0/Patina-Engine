@@ -8,7 +8,7 @@ The `tween_gatehouse` example runs reflected tween tracks from a script interact
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
-Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows have each passed an SDK download, replay and game export. A fully green run at one revision is required for the first preview.
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fe69944`. A fully green run at one revision is required for the first preview.
 
 ---
 
@@ -64,5 +64,8 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
 | `town_day` | `ai`, town example | 4,208.7 KiB | 923.5 KiB (0.902 MiB) | PASS |
 | `terrain_painter` | Terrain, navigation, tilemap | 4,619.9 KiB | 1,018.5 KiB (0.995 MiB) | PASS |
 | `saltworks` | `materials,input` | 4,320.7 KiB | 952.7 KiB (0.930 MiB) | PASS |
+| `gate_intro` | Timeline, script, audio and i18n | 5,020.3 KiB | 1,150.3 KiB (1.123 MiB) | PASS |
+| `polyglot_menu` | Modern text, i18n and accessibility | 11,139.8 KiB | 2,023.2 KiB (1.976 MiB) | PASS |
+| `harbor_menu` | Accessibility and audio | 8,071.9 KiB | 1,424.5 KiB (1.391 MiB) | PASS |
 | `localized_menu` | i18n | 4,840.9 KiB | 1,089.4 KiB (1.064 MiB) | PASS |
 | `ui_audio` | Default | 4,652.8 KiB | 1,050.9 KiB (1.026 MiB) | PASS |

@@ -6,6 +6,11 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Retained menus and world text support OpenType shaping, font fallback and bounded raster or MSDF glyph atlases. The Lending Counter supports English, Japanese and Arabic with editable player names at two text sizes.
+- Harbor Menu supports native AccessKit and browser accessibility actions, switch and keyboard navigation, IME composition, captions and saved player preferences.
+
+- Games can play, rewind, scrub and skip a fixed-tick cutscene. The Floodgate exercises moving actors, a scripted storm, localized subtitles and sound. Studio and MCP can sample the same authored timeline.
+
 - NPCs can choose actions from perception, schedules and remembered events. Town Day exposes the decisions in the game, Studio and MCP.
 - Painting terrain updates neighbouring tiles, collision and navigation. Terrain Painter lets a player block a route, take a detour and reopen it.
 - Games can declare and prewarm custom WGSL post materials. Saltworks shows water, heat and damage effects. Studio and MCP can preview, edit and undo changes, and failed desktop reloads retain the last valid shader.

@@ -31,6 +31,9 @@ The initial lighting, collision, streaming and editor work predates this expansi
 | 2D-E Feel and optional dynamics | Isolated Rapier2D evaluation, occlusion/beat-aware audio, haptics and local player slots | Compare kinematic and optional dynamics on the fixed replay and size budgets. Exercise a door filter, musical transition and two independent controllers. |
 | 2D-F Shipping proof | Per-system frame budgets, privacy-allowlisted local crash bundles and play-test bots | CI catches a slowed system and broken route, and a local crash can be reproduced from its bundle. |
 
+- [x] Shaped text, fallback fonts and bounded raster/MSDF glyph atlases in world and retained UI. English, Japanese and Arabic play at 100% and 200% scale on WebGPU and WebGL2. [Lending Counter](crates/engine/examples/polyglot_menu/README.md)
+- [x] Authored accessible menus, keyboard/gamepad focus, switch scanning, IME and captions with a native AT-SPI and browser ARIA gate. Physical screen-reader and controller trials remain open. [Game accessibility](docs/game-accessibility.md)
+- [x] Authored 2D cinematics bind camera, actor, weather, sound and translated subtitle tracks. Studio and MCP share silent tick sampling. [The Floodgate](crates/engine/examples/gate_intro/README.md)
 - [x] Deterministic NPC decisions, perception and schedules, with a 1,500-tick native/WASI playthrough and clickable browser inspection. [Town Day](crates/engine/examples/town_day/README.md)
 - [x] Runtime autotiling and undoable painting update rendered chunks, collisions and routes. Studio, MCP and the playable game use the same definition. [Terrain Painter](crates/engine/examples/terrain_painter/README.md)
 - [x] Game-authored post shaders with typed bindings, pipeline warm-up, reload recovery, and Studio/MCP editing. [Material authoring](docs/material-authoring.md)
