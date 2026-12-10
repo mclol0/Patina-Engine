@@ -4,6 +4,8 @@
 //! - `cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]`
 //! - `cargo xtask web-serve [--example <name>] [--release] [--port 8080]`
 
+mod web_bundle;
+
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -78,36 +80,19 @@ fn main() -> ExitCode {
             max_brotli_bytes,
         } => {
             let root = workspace_root();
-            let examples = match query_package_examples(&root, ENGINE_PACKAGE_NAME) {
-                Ok(examples) => examples,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut rows = Vec::with_capacity(examples.len());
-            for ex in &examples {
-                match build_web_example_target(&root, ex, release) {
-                    Ok(stats) => rows.push(stats),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            match evaluate_size_report(&rows, max_brotli_bytes) {
-                Ok(table) => {
-                    print!("{table}");
-                    ExitCode::SUCCESS
-                }
-                Err((table, summary)) => {
-                    if !table.is_empty() {
-                        print!("{table}");
-                    }
-                    eprintln!("error: {summary}");
-                    ExitCode::FAILURE
-                }
-            }
+            let rows = query_package_examples(&root, ENGINE_PACKAGE_NAME).and_then(|examples| {
+                examples
+                    .iter()
+                    .map(|ex| build_web_example_target(&root, ex, release))
+                    .collect()
+            });
+            emit_size_report(
+                rows,
+                max_brotli_bytes,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )
+            .unwrap_or(ExitCode::FAILURE)
         }
         CliCommand::WebServe {
             example,
@@ -269,6 +254,30 @@ fn parse_max_brotli_bytes(raw: &str) -> Result<usize, String> {
     raw.parse::<usize>().map_err(|_| {
         format!("Invalid `--max-brotli-bytes` value `{raw}`: expected non-negative integer bytes")
     })
+}
+
+/// Finish stdout before emitting a failure, including when the two streams are redirected together.
+fn emit_size_report(
+    rows: Result<Vec<BuildStats>, String>,
+    budget: usize,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> std::io::Result<ExitCode> {
+    let result = rows
+        .map_err(|e| (String::new(), e))
+        .and_then(|rows| evaluate_size_report(&rows, budget));
+    let (table, error) = match result {
+        Ok(table) => (table, None),
+        Err((table, msg)) => (table, Some(msg)),
+    };
+    out.write_all(table.as_bytes())?;
+    out.flush()?;
+    if let Some(error) = error {
+        writeln!(err, "error: {error}")?;
+        Ok(ExitCode::FAILURE)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 fn evaluate_size_report(
@@ -459,50 +468,7 @@ fn build_web_example_target(
         }
     }
 
-    let index_html = format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>Engine — {example}</title>
-  <style>
-    html, body {{
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #121620;
-      touch-action: none;
-      user-select: none;
-      -webkit-user-select: none;
-    }}
-    canvas {{
-      display: block;
-      width: 100vw;
-      height: 100vh;
-      image-rendering: pixelated;
-      image-rendering: crisp-edges;
-      outline: none;
-    }}
-  </style>
-</head>
-<body>
-  <canvas id="engine-canvas"></canvas>
-  <script type="module">
-    import init from './{example}.js';
-    init().catch((err) => {{
-      if (!String(err).includes("Using exceptions for control flow")) {{
-        console.error("Wasm init error:", err);
-      }}
-    }});
-  </script>
-</body>
-</html>
-"#
-    );
-    fs::write(out_dir.join("index.html"), index_html).map_err(|e| e.to_string())?;
+    web_bundle::write(&out_dir, example).map_err(|e| e.to_string())?;
 
     let wasm_bytes = fs::read(&wasm_out).map_err(|e| e.to_string())?;
     let mut brotli_out = Vec::new();
@@ -562,6 +528,7 @@ fn serve_directory(dir: &Path, port: u16) -> Result<(), String> {
                 let mime = match file_path.extension().and_then(|e| e.to_str()) {
                     Some("html") => "text/html; charset=utf-8",
                     Some("js" | "mjs") => "application/javascript; charset=utf-8",
+                    Some("webmanifest") => "application/manifest+json",
                     Some("wasm") => "application/wasm",
                     Some("json" | "ldtk") => "application/json; charset=utf-8",
                     Some("png") => "image/png",
@@ -778,12 +745,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempDirGuard {
+    pub(super) struct TempDirGuard {
         path: PathBuf,
     }
 
     impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
+        pub(super) fn new(prefix: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -796,7 +763,7 @@ mod tests {
             Self { path }
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.path
         }
     }
@@ -969,7 +936,9 @@ mod tests {
         fs::create_dir_all(tmp.path().join("examples/dir_demo")).unwrap();
         fs::create_dir_all(tmp.path().join("examples/auto_dir")).unwrap();
 
-        let manifest = r#"[package]
+        let manifest = r#"[workspace]
+
+[package]
 name = "xtask_meta_fixture"
 version = "0.1.0"
 edition = "2024"
@@ -1019,6 +988,7 @@ required-features = ["feat_a", "feat_b"]
 
     #[test]
     fn size_report_enforces_strict_five_mib_boundary() {
+        assert_eq!(DEFAULT_MAX_BROTLI_BYTES, 5_242_880);
         let under = [make_stats(
             "just_under",
             8 * 1024 * 1024,
@@ -1071,6 +1041,29 @@ required-features = ["feat_a", "feat_b"]
             !summary.contains("`lean_second`"),
             "PASS row must not appear in over-budget error summary: {summary}"
         );
+    }
+
+    #[test]
+    fn size_report_cli_returns_status_after_reporting_all_built_rows() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rows = Ok(vec![make_stats("early", 10, 5), make_stats("later", 8, 4)]);
+        assert_eq!(
+            super::emit_size_report(rows, 5, &mut out, &mut err).unwrap(),
+            std::process::ExitCode::FAILURE
+        );
+        let table = String::from_utf8(out).unwrap();
+        assert!(table.find("OVER").unwrap() < table.find("later").unwrap());
+        assert!(String::from_utf8(err).unwrap().contains("early"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let missing = TempDirGuard::new("patina_missing_manifest");
+        let metadata = query_package_examples(missing.path(), "missing").map(|_| Vec::new());
+        assert_eq!(
+            super::emit_size_report(metadata, 5, &mut out, &mut err).unwrap(),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("cargo metadata"));
     }
 
     #[test]

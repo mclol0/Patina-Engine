@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Web builds emit an install manifest and home screen icons. The canvas follows its own CSS box through the native device-pixel observer or DPR fallback. Controller prompts follow remapped actions with an optional handheld lock. Diagnostics expose peak Wasm pages, and size-report prints the entire budget table before returning its exit status.
+
 - Studio authors scene triggers and dialogue and previews sprite clips and audio loop points. Entering an authored sensor fires its script in play mode. Saved audio loop points use sample frames.
 
 - Medium and High World2d lighting reconstruct receiver height and shade props with snapped local lamps, spot cones, occlusion, emissive floors and per-sprite receiver masks. Reference lighting preserves painted RGBA bytes on Vulkan and GL. The dense-scene browser benchmark can enforce a device-specific p95 budget.

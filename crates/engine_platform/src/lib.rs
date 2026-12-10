@@ -13,7 +13,9 @@ use engine_core::{App, AppConfig, DebugPause, Plugin, Resources, Stage, Time};
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -435,7 +437,7 @@ impl Plugin for PlatformPlugin {
             }
 
             #[cfg(target_arch = "wasm32")]
-            sync_web_visibility_and_canvas_size(res);
+            sync_web_visibility(res);
         });
 
         app.set_runner(run_winit_app);
@@ -468,15 +470,21 @@ impl ApplicationHandler for WinitAppHandler {
 
         let mut attrs = WindowAttributes::default()
             .with_title(title)
-            .with_resizable(win_cfg.resizable)
-            .with_inner_size(LogicalSize::new(
-                f64::from(win_cfg.initial_size.x),
-                f64::from(win_cfg.initial_size.y),
-            ))
-            .with_min_inner_size(LogicalSize::new(
-                f64::from(win_cfg.min_size.x),
-                f64::from(win_cfg.min_size.y),
-            ));
+            .with_resizable(win_cfg.resizable);
+        // On web the host page owns CSS layout. Winit observes the canvas device-pixel content box,
+        // falling back to its content rect times DPR, and sends WindowEvent::Resized.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            attrs = attrs
+                .with_inner_size(LogicalSize::new(
+                    f64::from(win_cfg.initial_size.x),
+                    f64::from(win_cfg.initial_size.y),
+                ))
+                .with_min_inner_size(LogicalSize::new(
+                    f64::from(win_cfg.min_size.x),
+                    f64::from(win_cfg.min_size.y),
+                ));
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(
@@ -745,7 +753,7 @@ fn attach_or_create_web_canvas(attrs: WindowAttributes, canvas_id: &str) -> Wind
 }
 
 #[cfg(target_arch = "wasm32")]
-fn sync_web_visibility_and_canvas_size(res: &mut engine_core::Resources) {
+fn sync_web_visibility(res: &mut engine_core::Resources) {
     let Some(web_win) = web_sys::window() else {
         return;
     };
@@ -754,51 +762,11 @@ fn sync_web_visibility_and_canvas_size(res: &mut engine_core::Resources) {
     };
 
     let is_visible = doc.visibility_state() != web_sys::VisibilityState::Hidden;
-    let mut vis_changed = false;
-    let mut resize_event: Option<(UVec2, f64)> = None;
-
-    if let Some(win_res) = res.get_mut::<WindowResource>() {
-        if win_res.visible != is_visible {
-            win_res.visible = is_visible;
-            vis_changed = true;
-        }
-        let dpr = web_win.device_pixel_ratio().max(1.0);
-        let css_w = web_win
-            .inner_width()
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1280.0);
-        let css_h = web_win
-            .inner_height()
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(720.0);
-        let target_phys = UVec2::new(
-            ((css_w * dpr).round() as u32).max(1),
-            ((css_h * dpr).round() as u32).max(1),
-        );
-        if target_phys != win_res.physical_size {
-            let _ = win_res
-                .window
-                .request_inner_size(PhysicalSize::new(target_phys.x, target_phys.y));
-            win_res.physical_size = target_phys;
-            win_res.scale_factor = dpr;
-            resize_event = Some((target_phys, dpr));
-        }
-    }
-
-    if vis_changed {
-        let debug_paused = DebugPause::is_active(res);
-        if let Some(time) = res.get_mut::<Time>() {
-            time.set_paused(!is_visible || debug_paused);
-        }
-        res.send_event(WindowLifecycleEvent::VisibilityChanged(is_visible));
-    }
-    if let Some((physical_size, scale_factor)) = resize_event {
-        res.send_event(WindowLifecycleEvent::Resized {
-            physical_size,
-            scale_factor,
-        });
+    if res
+        .get::<WindowResource>()
+        .is_some_and(|win| win.visible != is_visible)
+    {
+        apply_window_visibility(res, is_visible);
     }
 }
 

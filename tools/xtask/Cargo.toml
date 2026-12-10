@@ -14,3 +14,4 @@ workspace = true
 wasm-bindgen-cli-support.workspace = true
 brotli.workspace = true
 serde_json.workspace = true
+png.workspace = true

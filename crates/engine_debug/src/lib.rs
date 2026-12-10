@@ -43,6 +43,8 @@ pub struct FrameDiagnostics {
     pub last_frame_ms: f32,
     /// 95th-percentile frame time in milliseconds over the rolling window.
     pub p95_frame_ms: f32,
+    /// Largest sampled Wasm linear memory in 64 KiB pages. Native processes report None.
+    pub peak_wasm_pages: Option<usize>,
     /// Live ECS entity count.
     pub entity_count: usize,
     /// Snapshot of up to 64 named entities for quick scene inspection.
@@ -66,6 +68,7 @@ impl FrameDiagnostics {
             fps: 60.0,
             last_frame_ms: 16.67,
             p95_frame_ms: 16.67,
+            peak_wasm_pages: None,
             entity_count: 0,
             inspected_entities: Vec::new(),
             show_collision_gizmos: true,
@@ -74,6 +77,11 @@ impl FrameDiagnostics {
 
     /// Records a frame duration in milliseconds and updates `p95_frame_ms`.
     pub fn push_frame_ms(&mut self, ms: f32, fps: f32) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let pages = core::arch::wasm32::memory_size::<0>();
+            self.peak_wasm_pages = Some(self.peak_wasm_pages.unwrap_or_default().max(pages));
+        }
         self.last_frame_ms = ms;
         self.fps = fps;
         if self.frame_times_ms.len() >= self.capacity {
@@ -195,5 +203,26 @@ impl Plugin for DebugPlugin {
                 gizmos.clear();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::FrameDiagnostics;
+
+    #[test]
+    fn frame_diagnostics_report_linear_memory_pages_only_on_wasm() {
+        let mut diagnostics = FrameDiagnostics::default();
+        diagnostics.push_frame_ms(16., 60.);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(diagnostics.peak_wasm_pages, None);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let pages = core::arch::wasm32::memory_size::<0>();
+            assert_eq!(diagnostics.peak_wasm_pages, Some(pages));
+            assert_ne!(core::arch::wasm32::memory_grow::<0>(1), usize::MAX);
+            diagnostics.push_frame_ms(16., 60.);
+            assert!(diagnostics.peak_wasm_pages.is_some_and(|p| p > pages));
+        }
     }
 }

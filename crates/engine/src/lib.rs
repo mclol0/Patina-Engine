@@ -104,8 +104,8 @@ pub mod prelude {
 
     #[cfg(feature = "input")]
     pub use crate::input::{
-        ActionMap, ActiveInputDevice, GamepadButtonKind, InputBinding, InputPlugin, InputState,
-        KeyCode, MouseButton, VirtualTouchControls,
+        ActionMap, ActionPrompt, ActiveInputDevice, ControllerFamily, GamepadButtonKind,
+        InputBinding, InputPlugin, InputState, KeyCode, MouseButton, VirtualTouchControls,
     };
 
     #[cfg(feature = "net")]

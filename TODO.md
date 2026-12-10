@@ -110,12 +110,13 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 
 ### 6. Build Tooling, Asset Bundler & Platform Polish
 
-- [ ] **`xtask` Isolation & `size-report` End-Behaviour Unit Tests (`tools/xtask`):**
+- [x] **`xtask` Isolation & `size-report` End-Behaviour Unit Tests (`tools/xtask`):**
   - Add an isolated empty `[workspace]` table to temp-dir `cargo metadata` test fixtures, refactor `size-report` table printing/evaluation into a pure unit-tested function (verifying non-zero exit *after* full table output on `OVER` and closed failure on metadata errors), and pin literal `5_242_880 B` budget boundaries.
 - [ ] **Offline Atlas Packer & Web Memory Telemetry (`tools/xtask`, `crates/engine_assets`, `crates/engine_debug`):**
   - Add build-time sprite atlas packing (`0` rotation, `2 px` padding + `1 px` edge extrusion, transparent-border trimming, fail-closed `2048×2048` WebGL2 texture cap).
-  - Use browser-native image decoding on `wasm32` where applicable and report peak Wasm linear memory pages in `FrameDiagnostics`.
-- [ ] **Web Canvas, PWA & Controller Prompt Polish (`crates/engine_platform`, `crates/engine_input`, `tools/xtask`):**
+  - [ ] Use browser-native image decoding on `wasm32` where applicable.
+  - [x] Sample peak Wasm linear memory in 64 KiB pages in `FrameDiagnostics`.
+- [x] **Web Canvas, PWA & Controller Prompt Polish (`crates/engine_platform`, `crates/engine_input`, `tools/xtask`):**
   - Upgrade web canvas sizing to `ResizeObserver` `devicePixelContentBoxSize` with DPR fallback.
   - Emit a PWA `manifest.webmanifest` from `xtask web-build` (`fullscreen`/`standalone`) with iOS Safari "Add to Home Screen" fallback hooks.
   - Add controller glyph family classification (`Steam Deck`, `Xbox`, `PlayStation`, `Generic`) and an optional platform lock keeping gamepad glyphs active on Steam Deck when touch/trackpad mouse events fire.

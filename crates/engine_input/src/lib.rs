@@ -53,6 +53,9 @@
 //! `Events<WindowLifecycleEvent>` bus. After a loss, a later frame differs only in the `Moved`
 //! events of the contacts that loss forgot, which no longer make them active (see 3 above).
 
+mod prompts;
+pub use prompts::{ActionPrompt, ControllerFamily};
+
 use std::collections::{HashMap, HashSet};
 
 use engine_core::{App, EventReader, Events, Plugin, Resources, Stage};
@@ -280,6 +283,8 @@ pub struct InputState {
     left_stick: Vec2,
     active_touches: HashMap<u64, Vec2>,
     active_device: ActiveInputDevice,
+    controller_family: ControllerFamily,
+    prompt_lock: Option<ControllerFamily>,
 }
 
 impl InputState {
@@ -679,6 +684,7 @@ fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
         let ly = -pad.value(Axis::LeftStickY);
         if lx.abs() > 0.2 || ly.abs() > 0.2 {
             input.active_device = ActiveInputDevice::Gamepad;
+            input.controller_family = ControllerFamily::classify(pad.name(), pad.vendor_id());
         }
         input.left_stick = Vec2::new(lx, ly);
         break;
@@ -689,7 +695,10 @@ fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
 fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
     use gilrs::{Axis, Button, EventType};
 
-    while let Some(gilrs::Event { event, .. }) = gilrs.next_event() {
+    while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
+        if let Some(pad) = gilrs.connected_gamepad(id) {
+            input.controller_family = ControllerFamily::classify(pad.name(), pad.vendor_id());
+        }
         let map_btn = |b: Button| -> Option<GamepadButtonKind> {
             match b {
                 Button::South => Some(GamepadButtonKind::South),
@@ -783,6 +792,7 @@ fn poll_web_gamepads(input: &mut InputState) {
             continue;
         }
 
+        input.controller_family = ControllerFamily::classify(&pad.id(), None);
         let buttons = pad.buttons();
         for (btn_idx, kind) in STANDARD_MAP {
             if btn_idx < buttons.length()
