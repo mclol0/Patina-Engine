@@ -241,10 +241,10 @@ impl Decoder {
 
 /// The game-facing audio API, inserted as a resource by [`AudioPlugin`](crate::AudioPlugin).
 ///
-/// Sounds are `Handle<AudioAsset>`s from the `AssetServer`. They are decoded as soon as they
-/// load (off the audio thread), so playing them later has no decode cost. Calls made before a
-/// sound is decoded are queued: SFX are dropped if the sound is not ready within ~250 ms
-/// (stingers ~1 s), music always starts once ready.
+/// Sounds use `Handle<AudioAsset>` from the `AssetServer`. Web Vorbis music decodes packets
+/// during playback. A one-shot using a web Vorbis asset requests resident PCM on first play.
+/// Calls made while loading are queued. SFX expire after about 250 ms and stingers after
+/// about one second. Music starts once its clip or stream is ready.
 ///
 /// ```ignore
 /// audio.play_sfx(&blip, SfxParams { pitch_variation: 0.5, ..SfxParams::default() });
@@ -264,6 +264,7 @@ pub struct Audio {
     pending: Vec<PendingPlay>,
     music_states: HashMap<String, Handle<AudioAsset>>,
     current_music: Option<MusicCue>,
+    current_track: Option<u64>,
     next_voice: u64,
     rng: u32,
     clock: f64,
@@ -308,6 +309,7 @@ impl Audio {
             pending: Vec::new(),
             music_states: HashMap::new(),
             current_music: None,
+            current_track: None,
             next_voice: 1,
             rng: 0x9E37_79B9,
             clock: 0.0,
@@ -396,15 +398,12 @@ impl Audio {
         self.out.send(MixerCommand::StopVoice(id));
     }
 
-    /// Changes the music: a named state, a track, or [`MusicCue::Silence`], crossfading with an
-    /// equal-power curve over `fade`. Asking for the cue that is already current does nothing;
-    /// an unknown state name is ignored with a warning.
+    /// Crossfades to a named state, track, or [`MusicCue::Silence`] over `fade` with an
+    /// equal-power curve. Repeating the same cue keeps its playhead. After a track reload
+    /// the active voice keeps its original loop and gain until the next cue, including an
+    /// explicit replay of that track. Unknown state names are ignored with a warning.
     pub fn set_music(&mut self, cue: impl Into<MusicCue>, fade: Fade) {
         let cue = cue.into();
-        if self.current_music.as_ref() == Some(&cue) {
-            return;
-        }
-        let fade_secs = sanitize(fade.secs);
         let track = match &cue {
             MusicCue::Silence => None,
             MusicCue::Track(track) => Some(track.clone()),
@@ -416,6 +415,12 @@ impl Audio {
                 }
             },
         };
+        let key = track.as_ref().map(|track| track.id().raw());
+        if self.current_music.as_ref() == Some(&cue) && self.current_track == key {
+            return;
+        }
+        self.current_track = key;
+        let fade_secs = sanitize(fade.secs);
         self.pending
             .retain(|p| !matches!(p.kind, PendingKind::Music { .. }));
         match track {
@@ -458,6 +463,7 @@ impl Audio {
     pub fn stop_all(&mut self) {
         self.pending.clear();
         self.current_music = None;
+        self.current_track = None;
         self.out.send(MixerCommand::StopAll);
     }
 
@@ -515,6 +521,15 @@ impl Audio {
             for event in reader.read(events) {
                 match event {
                     AssetEvent::Loaded(handle) | AssetEvent::Modified(handle) => {
+                        if matches!(event, AssetEvent::Modified(_))
+                            && self.current_track == Some(handle.id().raw())
+                            && !self.pending.iter().any(|p| {
+                                p.handle == *handle && matches!(p.kind, PendingKind::Music { .. })
+                            })
+                        {
+                            // A queued cue will already start the new revision when ready.
+                            self.current_track = None;
+                        }
                         if let Some(assets) = assets {
                             self.request_decode(handle, assets, true);
                         }
@@ -955,6 +970,74 @@ mod tests {
         audio.stop_all();
         assert_eq!(audio.current_music(), None);
         assert!(matches!(rx.try_recv().unwrap(), MixerCommand::StopAll));
+    }
+
+    #[test]
+    fn active_music_keeps_its_loop_and_replay_uses_the_reloaded_loop() {
+        fn loop_range(start: u64, end: u64) -> Option<AudioLoopMeta> {
+            Some(AudioLoopMeta {
+                loop_start_samples: Some(start),
+                loop_end_samples: Some(end),
+                ..Default::default()
+            })
+        }
+
+        for format in [AudioFormat::Wav, AudioFormat::OggVorbis] {
+            let (mut audio, rx, mut res, mut server) = setup();
+            let mut events = EventReader::default();
+            audio.stream_vorbis = format == AudioFormat::OggVorbis;
+            let (path, bytes) = match format {
+                AudioFormat::OggVorbis => (
+                    "tone.ogg",
+                    include_bytes!("../tests/fixtures/tone.ogg").to_vec(),
+                ),
+                AudioFormat::Wav => {
+                    let ramp: Vec<_> = (0..64).map(|i| i as f32 / 64.).collect();
+                    ("ramp.wav", encode_wav(&ramp, 1, 1_000))
+                }
+            };
+            let pcm = crate::sound::decode_audio(&bytes, format, None).unwrap();
+            assert_eq!(pcm.channels, 1);
+            let mut mixer = Mixer::new(pcm.sample_rate, 1, 4);
+            let expected = |start: usize, end: usize, offset: usize| -> Vec<f32> {
+                (0..end)
+                    .chain((start..end).cycle())
+                    .skip(offset)
+                    .take(32)
+                    .map(|i| pcm.samples[i])
+                    .collect()
+            };
+            let track = server.insert(AudioAsset {
+                path: path.into(),
+                format,
+                bytes,
+                loop_meta: loop_range(2, 8),
+            });
+            run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+                a.is_music_ready(&track)
+            });
+            audio.set_music(&track, Fade::NONE);
+            mixer.apply(rx.try_recv().unwrap());
+            let mut block = [0.; 32];
+            mixer.render(&mut block);
+            assert_eq!(block.as_slice(), expected(2, 8, 0));
+
+            server.get_mut(&track).unwrap().loop_meta = loop_range(12, 20);
+            run_until(&mut audio, &mut res, &mut server, &mut events, |a| {
+                a.is_music_ready(&track)
+            });
+            assert!(rx.try_recv().is_err());
+            mixer.render(&mut block);
+            assert_eq!(block.as_slice(), expected(2, 8, 32));
+
+            audio.set_music(&track, Fade::NONE);
+            audio.set_music(&track, Fade::NONE);
+            mixer.apply(rx.try_recv().unwrap());
+            assert!(rx.try_recv().is_err());
+            mixer.render(&mut block);
+            assert_ne!(expected(2, 8, 0), expected(12, 20, 0));
+            assert_eq!(block.as_slice(), expected(12, 20, 0));
+        }
     }
 
     #[test]

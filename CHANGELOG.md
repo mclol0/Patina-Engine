@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Fixed
 
+- Editing, adding or deleting loop metadata reloads the existing audio handle. A playing voice finishes with its original settings. Replaying that handle adopts the new loop and gain.
+
 - HD lighting samples align with sprite texels across atlas flips and foliage sway. Spotlights respect cone and receiver masks, particles retain the correct share of local light under grading, and switching lighting Off releases its GPU targets.
 
 - The desktop CI decoder corpus checks its allocation budget on platforms with memory telemetry. macOS and Windows keep running all functional checks. Linux still requires readable VmRSS and VmHWM values, and Wasm retains its linear-memory budget.

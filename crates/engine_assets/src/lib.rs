@@ -583,13 +583,33 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
 type CompletedFetch = Box<dyn FnOnce(&mut AssetServer) + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
-type ReloadFn = Box<dyn FnMut(&Path) -> Option<CompletedFetch> + Send + Sync>;
+type ReloadFn = Box<dyn FnMut(&Path, Option<&Path>) -> Option<CompletedFetch> + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamps(path: &Path, sidecar: Option<&Path>) -> [Option<FileStamp>; 2] {
+    let stamp = |p: &Path| {
+        let meta = std::fs::metadata(p).ok()?;
+        Some(FileStamp {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    };
+    [stamp(path), sidecar.and_then(stamp)]
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct WatchedFile {
     asset_id: u64,
     disk_path: PathBuf,
-    last_modified: Option<SystemTime>,
+    sidecar: Option<PathBuf>,
+    observed: [Option<FileStamp>; 2],
     reload: ReloadFn,
 }
 
@@ -847,6 +867,7 @@ impl AssetServer {
         {
             let disk_path = PathBuf::from(&full_url_or_path);
             let sidecar_path = sidecar_full.as_ref().map(PathBuf::from);
+            let observed = file_stamps(&disk_path, sidecar_path.as_deref());
             let initial_res = std::fs::read(&disk_path)
                 .map(|bytes| {
                     let meta = sidecar_path.as_ref().and_then(|sp| std::fs::read(sp).ok());
@@ -866,20 +887,17 @@ impl AssetServer {
                     });
                 }));
 
-            // Register desktop hot-reload file watcher entry!
-            let mtime = std::fs::metadata(&disk_path)
-                .and_then(|m| m.modified())
-                .ok();
             let handle_watch = handle.id();
             let decoder_watch = Arc::clone(&decoder);
             let path_watch = logical_owned;
             self.watched_files.push(WatchedFile {
                 asset_id: handle.id().raw,
                 disk_path,
-                last_modified: mtime,
-                reload: Box::new(move |p: &Path| {
+                sidecar: sidecar_path,
+                observed,
+                reload: Box::new(move |p: &Path, sidecar: Option<&Path>| {
                     let bytes = std::fs::read(p).ok()?;
-                    let meta = sidecar_path.as_ref().and_then(|sp| std::fs::read(sp).ok());
+                    let meta = sidecar.and_then(|sp| std::fs::read(sp).ok());
                     let h = handle_watch;
                     let dec = Arc::clone(&decoder_watch);
                     let pw = path_watch.clone();
@@ -995,14 +1013,16 @@ impl AssetServer {
         {
             let mut reloads = Vec::new();
             for wf in &mut self.watched_files {
-                if let Ok(meta) = std::fs::metadata(&wf.disk_path)
-                    && let Ok(mtime) = meta.modified()
-                    && wf.last_modified != Some(mtime)
-                {
-                    wf.last_modified = Some(mtime);
-                    if let Some(done) = (wf.reload)(&wf.disk_path) {
-                        reloads.push(done);
-                    }
+                let stamp = file_stamps(&wf.disk_path, wf.sidecar.as_deref());
+                if stamp == wf.observed {
+                    continue;
+                }
+                if stamp[0].is_none() {
+                    // Keep a resident asset while its primary file is being replaced.
+                    wf.observed = stamp;
+                } else if let Some(done) = (wf.reload)(&wf.disk_path, wf.sidecar.as_deref()) {
+                    wf.observed = stamp;
+                    reloads.push(done);
                 }
             }
             if !reloads.is_empty() {

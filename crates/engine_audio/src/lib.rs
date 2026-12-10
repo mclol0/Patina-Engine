@@ -22,10 +22,12 @@
 //!
 //! # Decoding
 //!
-//! Sounds are decoded as soon as their `AudioAsset` loads: on a background
-//! `engine-audio-decode` thread natively, inline on the main thread on the web. Whole files
-//! are decoded for resident effects up to the configured byte cap. Web music decodes Vorbis
-//! packets as the mixer advances, retaining compressed data and two interpolation packets per voice.
+//! On the web, loading a Vorbis asset indexes its compressed packets. Music voices decode
+//! packets as playback advances and keep two decoded packets for interpolation and loop seeks.
+//! Playing the same asset as a sound effect requests resident PCM. WAV assets on the web and
+//! WAV/Vorbis assets on desktop decode to resident PCM at load time. Desktop decoding runs on
+//! the `engine-audio-decode` thread, web decoding on the main thread. [`AudioSettings::max_decoded_bytes`]
+//! caps resident PCM, including clips still held by playing voices after asset unload.
 //!
 //! # Example
 //!
