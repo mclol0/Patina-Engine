@@ -2,9 +2,11 @@
 // node tools/lighting_verify/webgl2.mjs <bundle-dir> [p95-budget-ms]
 // Set PATINA_PLAYWRIGHT_ROOT to a directory with an installed Playwright.
 // The optional p95 threshold is for a specific device/driver. Results include
-// renderer identity and viewport so software runs can be kept separate.
+// renderer identity, canvas resolution and viewport so software runs can be kept separate.
+// PATINA_CHROME_CDP=http://127.0.0.1:9222 runs on an existing Chrome device at
+// its own display size (Android: adb forward tcp:9222 localabstract:chrome_devtools_remote).
+// The local bundle is routed over the debug connection. Only the test tab is closed.
 import {createHash} from 'node:crypto';
-import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
@@ -16,23 +18,32 @@ if (limit !== undefined && !(Number.isFinite(limit) && limit > 0))
   throw new Error('Expected a positive p95 frame-time budget in milliseconds.');
 const require = createRequire(resolve(process.env.PATINA_PLAYWRIGHT_ROOT || '.', 'package.json'));
 const {chromium} = require('playwright');
-const server = createServer(async (request, response) => {
-  const file = new URL(request.url, 'http://localhost').pathname;
-  const types = {'/':'text/html','/index.html':'text/html','/proxy_lighting.js':'text/javascript','/proxy_lighting_bg.wasm':'application/wasm','/manifest.webmanifest':'application/manifest+json','/icon-192.png':'image/png','/icon-512.png':'image/png'};
-  if (!Object.hasOwn(types,file)) { response.writeHead(404).end(); return; }
-  try {
-    const bytes = await readFile(resolve(dir, file === '/' ? 'index.html' : file.slice(1)));
-    response.writeHead(200, {'Content-Type':types[file]}).end(bytes);
-  } catch { response.writeHead(404).end(); }
-});
-await new Promise(resolve => server.listen(0, '127.0.0.1',resolve));
-let browser;
+const origin = 'http://127.0.0.1:7315';
+const types = {
+  '/':'text/html', '/index.html':'text/html', '/proxy_lighting.js':'text/javascript',
+  '/proxy_lighting_bg.wasm':'application/wasm', '/manifest.webmanifest':'application/manifest+json',
+  '/icon-192.png':'image/png', '/icon-512.png':'image/png',
+};
+const endpoint = process.env.PATINA_CHROME_CDP;
+const args = ['--disable-features=WebGPU','--disable-webgpu','--enable-webgl'];
+if (process.env.PATINA_SOFTWARE_GL === '1') args.push('--use-angle=swiftshader','--enable-unsafe-swiftshader');
+const browser = endpoint ? await chromium.connectOverCDP(endpoint) : await chromium.launch({args});
+let page;
 try {
-  const args=['--disable-features=WebGPU','--disable-webgpu','--enable-webgl'];
-  if (process.env.PATINA_SOFTWARE_GL === '1') args.push('--use-angle=swiftshader','--enable-unsafe-swiftshader');
-  browser=await chromium.launch({args});
-  for (const viewport of [{width:1920,height:1080},{width:800,height:450}]) {
-    const page=await browser.newPage({viewport});
+  const viewports = endpoint ? [null] : [{width:1920,height:1080},{width:800,height:450}];
+  for (const size of viewports) {
+    page = endpoint ? await browser.contexts()[0].newPage() : await browser.newPage({viewport:size});
+    // Exercise the renderer's real WebGL2 fallback even on devices offering WebGPU.
+    await page.addInitScript(()=>Object.defineProperty(navigator, 'gpu', {value:undefined}));
+    await page.route(origin+'/**', async route=>{
+      const path = new URL(route.request().url()).pathname;
+      if (!Object.hasOwn(types,path)) {
+        await route.fulfill({status:404});
+        return;
+      }
+      const body = await readFile(resolve(dir, path === '/' ? 'index.html' : path.slice(1)));
+      await route.fulfill({contentType:types[path],body});
+    });
     const messages=[];
     const errors=[];
     page.on('pageerror', err=>errors.push(err.message));
@@ -41,9 +52,13 @@ try {
       if (line.includes('[proxy_lighting]')) messages.push(line);
       if (msg.type()==='error' || /GL_INVALID|shader compilation failed/i.test(line)) errors.push(line);
     });
-    await page.goto('http://127.0.0.1:'+server.address().port);
+    await page.goto(origin);
     const canvas=page.locator('canvas');
     await canvas.click();
+    const viewport = await canvas.evaluate(node=>({
+      width:window.innerWidth, height:window.innerHeight, dpr:window.devicePixelRatio,
+      canvas_width:node.width, canvas_height:node.height,
+    }));
     const hashes = new Set();
     for (const [key,tier,maps] of [['1','Off',0],['2','ProxyMask',0],['3','Lit',1],['4','Lit',1]]) {
       await page.keyboard.press(key);
@@ -94,8 +109,10 @@ try {
       if(limit!==undefined && p95>limit) throw new Error(tier+' exceeded p95 budget '+limit+' ms');
     }
     await page.close();
+    page = undefined;
   }
 } finally {
-  await browser?.close();
-  server.close();
+  await page?.close();
+  // Playwright disconnects from a browser attached over CDP.
+  await browser.close();
 }
