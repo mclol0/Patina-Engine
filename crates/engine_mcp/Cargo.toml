@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 engine_ai = { workspace = true, features = ["town-example"] }
-engine_playtest = { path = "../engine_playtest" }
+engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
 engine_nav.workspace = true
 engine_scene = { workspace = true, features = ["save", "nav", "terrain", "ai"] }
 engine_save.workspace = true
