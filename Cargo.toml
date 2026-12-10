@@ -32,6 +32,7 @@ engine_mesh = { version = "0.1.0", path = "crates/engine_mesh" }
 engine_input = { version = "0.1.0", path = "crates/engine_input" }
 engine_ai = { version = "0.1.0", path = "crates/engine_ai" }
 engine_terrain = { version = "0.1.0", path = "crates/engine_terrain" }
+engine_material = { version = "0.1.0", path = "crates/engine_material" }
 engine_nav = { version = "0.1.0", path = "crates/engine_nav" }
 engine_net = { version = "0.1.0", path = "crates/engine_net" }
 engine_save = { version = "0.1.0", path = "crates/engine_save" }

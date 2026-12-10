@@ -1,0 +1,24 @@
+[package]
+name = "engine_material"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable definitions and typed instance parameters for authored 2D materials."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+compiler = ["dep:naga"]
+
+[dependencies.naga]
+version = "30"
+features = ["wgsl-in", "glsl-out"]
+optional = true
