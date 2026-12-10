@@ -17,7 +17,7 @@ env:
 jobs:
   check-and-test:
     name: Format, Clippy, Tests & License Audit
-    runs-on: [self-hosted, homebase]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -112,7 +112,7 @@ jobs:
     # (from P1a-1) camera Off pins, the gpu_ui and gpu_text suites, and the engine_tilemap
     # chunked-batching and palette-cycle readbacks (gpu_chunk, gpu_palette_cycle).
     name: GPU readback tests on Mesa (${{ matrix.backend }})
-    runs-on: [self-hosted, homebase]
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +166,7 @@ jobs:
     # under `wasmtime`. `--lib --tests` skips doctests: wasip1 has no host filesystem by default
     # and aborts on panic.
     name: engine_camera & engine_mesh on wasm32-wasip1 (wasmtime)
-    runs-on: [self-hosted, homebase]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
