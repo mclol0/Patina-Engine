@@ -143,6 +143,7 @@ pub struct Session {
     playtest: crate::playtest::Captures,
     ai: crate::ai::Captures,
     materials: crate::material::Materials,
+    sprites: crate::sprite::Sprites,
     retries: VecDeque<Retry>,
 }
 impl Session {
@@ -219,6 +220,7 @@ impl Session {
             playtest: Default::default(),
             ai: Default::default(),
             materials: Default::default(),
+            sprites: Default::default(),
             retries: VecDeque::new(),
         })
     }
@@ -269,6 +271,27 @@ impl Session {
         }
         if matches!(access, Access::Write) {
             self.require_writer()?;
+        }
+        if name == "sprite_bind" {
+            let args = crate::sprite::binding_args(&self.root, args)?;
+            return self.transaction(args);
+        }
+        if name.starts_with("sprite_") {
+            let writable = self.writable();
+            let result = self.sprites.call(&self.root, name, args, writable)?;
+            if name == "sprite_import_history"
+                || (name == "sprite_import_edit" && result["dry_run"] == false)
+            {
+                self.record(
+                    name,
+                    &format!(
+                        "{} · sprite revision {}",
+                        result["source"].as_str().unwrap_or_default(),
+                        result["revision"].as_str().unwrap_or_default()
+                    ),
+                );
+            }
+            return Ok(result);
         }
         if name.starts_with("material_") {
             let writable = self.writable();

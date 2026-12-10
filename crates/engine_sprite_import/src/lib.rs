@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod cook;
 mod grid;
-pub use cook::{catalog, cook, cook_with_images, decode_png};
+pub use cook::{catalog, catalog_with_images, cook, cook_with_images, decode_png};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

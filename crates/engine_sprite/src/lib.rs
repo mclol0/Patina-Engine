@@ -211,3 +211,6 @@ mod tests {
         assert_eq!(pivot, Vec2::ZERO);
     }
 }
+
+#[cfg(all(feature = "import-authoring", not(target_family = "wasm")))]
+pub mod project;

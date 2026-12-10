@@ -14,6 +14,7 @@ name = "patina-mcp"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_sprite = { workspace = true, features = ["import-authoring"] }
 engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
 engine_playtest = { version = "0.1.0", path = "../engine_playtest" }

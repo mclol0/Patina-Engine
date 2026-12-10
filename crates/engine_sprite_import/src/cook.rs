@@ -59,6 +59,22 @@ pub fn catalog(
     let images = load(recipe, read)?;
     grid::enumerate(recipe, |path| images.get(path))
 }
+/// Looks up source frames in pixel buffers the caller has already decoded and bounded.
+pub fn catalog_with_images<'a>(
+    recipe: &Recipe,
+    image: impl Fn(&str) -> Option<&'a ImageAsset>,
+) -> Result<Vec<SourceFrame>, String> {
+    recipe.validate()?;
+    for source in &recipe.sources {
+        let im =
+            image(&source.path).ok_or_else(|| format!("missing PNG source {}", source.path))?;
+        if im.width == 0 || im.height == 0 || im.width > MAX_SIDE || im.height > MAX_SIDE {
+            return Err(format!("invalid PNG dimensions {}", source.path));
+        }
+    }
+    grid::enumerate(recipe, image)
+}
+
 pub fn cook(
     recipe: &Recipe,
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,

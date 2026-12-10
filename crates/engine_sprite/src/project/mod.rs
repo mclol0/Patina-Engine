@@ -1,0 +1,322 @@
+//! Project sprite documents shared by the Studio drop wizard and MCP authoring sessions.
+//! Native settings sit beside their .ase/.aseprite source; PNG .sprite.json files reference
+//! ordinary PNGs by project-relative path. The runtime cooks the same authoritative inputs.
+mod bundle;
+mod files;
+pub use bundle::SourceFile;
+mod preview;
+use engine_aseprite::import::ImportSettings;
+use engine_scene::{
+    ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
+    sprite_source::{asset_path, native},
+};
+use engine_sprite_import::{Clip, Recipe};
+pub use preview::Preview;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    any::Any,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Edit {
+    Replace { definition: Value },
+    SetClip { clip: Clip },
+    RemoveClip { id: String },
+}
+struct Replace {
+    before: Option<Value>,
+    after: Value,
+}
+impl EditorCommand<Option<Value>> for Replace {
+    fn label(&self) -> &str {
+        "Edit sprite import"
+    }
+    fn apply(
+        &mut self,
+        doc: &mut Option<Value>,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if *doc != self.before {
+            return Err(SceneSdkError::Io("sprite import document changed".into()));
+        }
+        *doc = Some(self.after.clone());
+        Ok(())
+    }
+    fn undo(
+        &mut self,
+        doc: &mut Option<Value>,
+        _: &ComponentRegistry,
+        _: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if doc.as_ref() != Some(&self.after) {
+            return Err(SceneSdkError::Io("sprite import document changed".into()));
+        }
+        doc.clone_from(&self.before);
+        Ok(())
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+pub struct SpriteDocument {
+    root: PathBuf,
+    source: String,
+    metadata: String,
+    baseline: Option<Vec<u8>>,
+    value: Option<Value>,
+    history: UndoStack<Option<Value>>,
+    verified_sources: Option<String>,
+    bundle: Option<bundle::Bundle>,
+}
+impl SpriteDocument {
+    pub fn open(root: &Path, source: &str) -> Result<Self, String> {
+        if !asset_path(source) {
+            return Err("expected a project-relative .sprite.json, .ase or .aseprite".into());
+        }
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let metadata = if native(source) {
+            files::resolve(&root, source, false)?;
+            ImportSettings::sidecar_path(source)
+        } else {
+            source.into()
+        };
+        let baseline = files::json(&root, &metadata)?;
+        let value = baseline
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|e| format!("{metadata}: {e}"))?;
+        Ok(Self {
+            root,
+            source: source.into(),
+            metadata,
+            baseline,
+            value,
+            history: UndoStack::new(),
+            verified_sources: None,
+            bundle: None,
+        })
+    }
+    pub fn revision(&self) -> u64 {
+        self.history.revision()
+    }
+    pub fn definition(&self) -> Option<Value> {
+        self.value
+            .clone()
+            .or_else(|| self.bundle.as_ref().map(|b| b.initial.clone()))
+            .or_else(|| native(&self.source).then(|| json!(ImportSettings::default())))
+    }
+    pub fn inspect(&self) -> Value {
+        json!({"source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),"dirty":self.history.is_dirty(),"definition":self.definition(),"undo_count":self.history.undo_len(),"redo_count":self.history.redo_len()})
+    }
+    pub fn preview(&self) -> Result<Preview, String> {
+        self.cook(
+            &self
+                .definition()
+                .ok_or("choose a PNG layout before previewing the sprite")?,
+        )
+    }
+    fn cook(&self, definition: &Value) -> Result<Preview, String> {
+        preview::cook(&self.source, definition, |name, max| {
+            if let Some(b) = &self.bundle
+                && !b.installed
+                && let Some(bytes) = b.media.get(name)
+            {
+                if bytes.len() > max {
+                    return Err(format!("{name} exceeds source limit"));
+                }
+                return Ok(bytes.clone());
+            }
+            files::read(&self.root, name, max)
+        })
+    }
+    fn require(&self, revision: u64) -> Result<(), String> {
+        if self.revision() != revision {
+            return Err(format!(
+                "stale sprite revision; expected {revision}, current {}",
+                self.revision()
+            ));
+        }
+        Ok(())
+    }
+    fn revised(&self, edit: Edit) -> Result<Value, String> {
+        let mut value = match edit {
+            Edit::Replace { definition } => definition,
+            other => {
+                if native(&self.source) {
+                    return Err("native clips are the source file’s frame tags; edit custom clips in a PNG recipe".into());
+                }
+                let mut recipe: Recipe = serde_json::from_value(
+                    self.value
+                        .clone()
+                        .ok_or("create a PNG recipe before editing its clips")?,
+                )
+                .map_err(|e| e.to_string())?;
+                match other {
+                    Edit::SetClip { clip } => {
+                        if let Some(current) = recipe.clips.iter_mut().find(|c| c.id == clip.id) {
+                            *current = clip;
+                        } else {
+                            recipe.clips.push(clip);
+                        }
+                    }
+                    Edit::RemoveClip { id } => {
+                        let index = recipe
+                            .clips
+                            .iter()
+                            .position(|c| c.id == id)
+                            .ok_or("unknown clip ID")?;
+                        recipe.clips.remove(index);
+                    }
+                    Edit::Replace { .. } => unreachable!(),
+                }
+                json!(recipe)
+            }
+        };
+        if native(&self.source) {
+            let typed: ImportSettings = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            typed.validate().map_err(|e| e.to_string())?;
+            value = json!(typed);
+        } else {
+            let typed: Recipe = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            typed.validate()?;
+            value = json!(typed);
+        }
+        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
+            > engine_sprite_import::MAX_RECIPE_BYTES
+        {
+            return Err("import settings exceed 1 MiB".into());
+        }
+        Ok(value)
+    }
+    pub fn edit(
+        &mut self,
+        revision: u64,
+        edit: Edit,
+        dry_run: bool,
+        expected_sources: Option<&str>,
+    ) -> Result<Preview, String> {
+        self.require(revision)?;
+        let after = self.revised(edit)?;
+        let preview = self.cook(&after)?;
+        let digest = preview.source_digest();
+        if expected_sources.is_some_and(|s| s != digest) {
+            return Err("source media changed since preview; preview the import again".into());
+        }
+        if !dry_run {
+            if self.value.as_ref() != Some(&after) {
+                let cmd = Replace {
+                    before: self.value.clone(),
+                    after,
+                };
+                self.history
+                    .execute(
+                        &mut self.value,
+                        &ComponentRegistry::new(),
+                        &PrefabRegistry::new(),
+                        cmd,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            self.verified_sources = Some(digest);
+        }
+        Ok(preview)
+    }
+    pub fn undo_redo(&mut self, revision: u64, redo: bool) -> Result<(), String> {
+        self.require(revision)?;
+        let reg = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let op = if redo {
+            self.history.redo(&mut self.value, &reg, &prefabs)
+        } else {
+            self.history.undo(&mut self.value, &reg, &prefabs)
+        };
+        op.map_err(|e| e.to_string())?
+            .ok_or("no sprite history in that direction")?;
+        self.verified_sources = None;
+        Ok(())
+    }
+    pub fn save(&mut self, revision: u64) -> Result<(), String> {
+        self.require(revision)?;
+        let _lock = files::lock(&self.root)?;
+        if self.value.is_some() {
+            let digest = self.preview()?.source_digest();
+            if self.verified_sources.as_ref().is_some_and(|s| s != &digest) {
+                return Err(
+                    "source media changed since editing; preview and apply the revision again"
+                        .into(),
+                );
+            }
+        }
+        let next = self
+            .value
+            .as_ref()
+            .map(|v| -> Result<Vec<u8>, String> {
+                let mut text = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
+                text.push(b'\n');
+                if text.len() > engine_sprite_import::MAX_RECIPE_BYTES {
+                    return Err("formatted sprite recipe exceeds 1 MiB".into());
+                }
+                Ok(text)
+            })
+            .transpose()?;
+        if let Some(bundle) = &mut self.bundle
+            && bundle.persist(&self.root, &self.metadata, &self.baseline, &next)?
+        {
+            self.baseline = next;
+            self.history.mark_saved();
+            return Ok(());
+        }
+        self.baseline = files::save(&self.root, &self.metadata, &self.baseline, next)?;
+        self.history.mark_saved();
+        Ok(())
+    }
+}
+
+pub fn schema(native: bool) -> Value {
+    if !native {
+        return engine_sprite_import::schema();
+    }
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "schema_version":{"const":1},"layers":{"oneOf":[{"enum":["merged","individual"]},{"type":"object","required":["selected"],"additionalProperties":false,"properties":{"selected":{"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string"}}}}]},
+        "include_hidden":{"type":"boolean"},"trim":{"type":"boolean"},"padding":{"type":"integer","minimum":0,"maximum":64},"pixels_per_unit":{"type":"number","exclusiveMinimum":0},
+        "pivot_space":{"enum":["canvas","local"]},"pivot":{"oneOf":[{"enum":["top_left","top","top_right","left","center","right","bottom_left","bottom","bottom_right"]},{"type":"object","required":["pixels"],"additionalProperties":false,"properties":{"pixels":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}}}]},
+        "pivot_slice":{"type":["string","null"]}}})
+}
+
+/// Validate a persistent reference against the on-disk inputs used by games, then emit one
+/// atomic scene transaction. A renamed PNG display clip still binds by its authored ID.
+pub fn binding(
+    root: &Path,
+    entity: engine_scene::SceneEntityId,
+    selection: &engine_scene::sprite_source::SpriteSource,
+) -> Result<Vec<engine_scene::command_bus::SceneEdit>, String> {
+    selection.validate()?;
+    let preview = SpriteDocument::open(root, &selection.source)?.preview()?;
+    if !preview
+        .clips
+        .iter()
+        .any(|c| c["sheet"] == selection.sheet && c["id"] == selection.clip)
+    {
+        return Err(format!(
+            "no clip {} on sheet {} in {}",
+            selection.clip, selection.sheet, selection.source
+        ));
+    }
+    Ok([
+        ("source", &selection.source),
+        ("sheet", &selection.sheet),
+        ("clip", &selection.clip),
+    ]
+    .map(|(field, v)| engine_scene::command_bus::SceneEdit::Set {
+        entity,
+        component: engine_scene::sprite_source::COMPONENT.into(),
+        field: field.into(),
+        value: json!(v),
+    })
+    .into())
+}

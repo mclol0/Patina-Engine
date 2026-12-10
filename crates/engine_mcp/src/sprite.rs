@@ -1,0 +1,250 @@
+//! The same versioned authoring documents used in the native Studio sprite importer.
+use crate::{
+    schema::{Access, Tool},
+    session::{ToolResult, arguments, conflict, decimal, failure},
+};
+use engine_sprite::project::{Edit, SpriteDocument};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Default)]
+pub struct Sprites(BTreeMap<String, SpriteDocument>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    source: String,
+    #[serde(default)]
+    offset: u32,
+    limit: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Apply {
+    source: String,
+    expected_revision: String,
+    dry_run: bool,
+    expected_source_digest: Option<String>,
+    edit: Edit,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    source: String,
+    expected_revision: String,
+    operation: String,
+}
+fn issue(path: &str, e: impl ToString) -> Value {
+    failure(
+        "sprite_import_error",
+        e,
+        path,
+        "Check the source path, import schema, selected clip or frame ID, and source digest; reopen after external metadata changes.",
+    )
+}
+impl Sprites {
+    fn doc(&mut self, root: &Path, source: &str) -> Result<&mut SpriteDocument, Value> {
+        match self.0.entry(source.into()) {
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                Ok(entry.insert(SpriteDocument::open(root, source).map_err(|e| issue(source, e))?))
+            }
+        }
+    }
+    pub fn call(&mut self, root: &Path, name: &str, args: Value, writer: bool) -> ToolResult {
+        match name {
+            "sprite_import_stage" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Stage {
+                    name: String,
+                    paths: Vec<String>,
+                }
+                let a: Stage = arguments(args)?;
+                let doc = SpriteDocument::stage_project_files(root, &a.name, &a.paths)
+                    .map_err(|e| issue(&a.name, e))?;
+                if self.0.contains_key(doc.source()) {
+                    return Err(issue(
+                        &a.name,
+                        "this sprite is already open in this session",
+                    ));
+                }
+                let mut result = doc.inspect();
+                result["preview"] = doc.preview().map_err(|e| issue(&a.name, e))?.report(0, 64);
+                self.0.insert(doc.source().into(), doc);
+                Ok(result)
+            }
+            "sprite_import_schema" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Format {
+                    format: String,
+                }
+                let a: Format = arguments(args)?;
+                match a.format.as_str() {
+                    "native" | "png" => Ok(engine_sprite::project::schema(a.format == "native")),
+                    _ => Err(issue("format", "choose native or png")),
+                }
+            }
+            "sprite_import_read" | "sprite_reimport" => {
+                let a: Read = arguments(args)?;
+                let d = self.doc(root, &a.source)?;
+                let mut result = d.inspect();
+                if name == "sprite_reimport" {
+                    let limit = a.limit.unwrap_or(64);
+                    if !(1..=256).contains(&limit) {
+                        return Err(issue("limit", "use 1..256"));
+                    }
+                    result["preview"] = d
+                        .preview()
+                        .map_err(|e| issue(&a.source, e))?
+                        .report(a.offset as usize, limit as usize);
+                }
+                Ok(result)
+            }
+            "sprite_import_edit" => {
+                let a: Apply = arguments(args)?;
+                if !a.dry_run && !writer {
+                    return Err(failure(
+                        "permission_denied",
+                        "Sprite commit needs project write scope",
+                        "session",
+                        "Use dry_run or grant --write.",
+                    ));
+                }
+                let d = self.doc(root, &a.source)?;
+                let version = decimal(&a.expected_revision, "expected_revision")?;
+                if version != d.revision() {
+                    return Err(conflict(version, d.revision()));
+                }
+                let preview = d
+                    .edit(
+                        version,
+                        a.edit,
+                        a.dry_run,
+                        a.expected_source_digest.as_deref(),
+                    )
+                    .map_err(|e| issue(&a.source, e))?;
+                let mut result = d.inspect();
+                result["dry_run"] = json!(a.dry_run);
+                result["preview"] = preview.report(0, 64);
+                Ok(result)
+            }
+            "sprite_import_history" => {
+                let a: History = arguments(args)?;
+                let d = self.doc(root, &a.source)?;
+                let v = decimal(&a.expected_revision, "expected_revision")?;
+                if v != d.revision() {
+                    return Err(conflict(v, d.revision()));
+                }
+                match a.operation.as_str() {
+                    "persist" => d.save(v),
+                    "undo" | "redo" => d.undo_redo(v, a.operation == "redo"),
+                    _ => Err("expected undo, redo or persist".into()),
+                }
+                .map_err(|e| issue(&a.source, e))?;
+                Ok(d.inspect())
+            }
+            _ => Err(issue("tool", "unknown sprite import tool")),
+        }
+    }
+}
+pub fn tools() -> Vec<Tool> {
+    let path = json!({"type":"string","minLength":1,"maxLength":1024});
+    let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]*)$"});
+    let object = |props, required: Vec<&str>| json!({"type":"object","properties":props,"required":required,"additionalProperties":false});
+    let read = object(
+        json!({"source":path,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}}),
+        vec!["source"],
+    );
+    vec![
+        Tool {
+            name: "sprite_import_stage",
+            description: "Prepare one native source or ordered project PNGs in a new sprites/name asset bundle; save publishes all original files and metadata together.",
+            access: Access::Read,
+            input: object(
+                json!({"name":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":256,"items":path}}),
+                vec!["name", "paths"],
+            ),
+        },
+        Tool {
+            name: "sprite_bind",
+            description: "Validate a saved sprite sheet/clip and preview or commit one scene entity binding.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"entity":rev,"source":path,"sheet":{"type":"string"},"clip":{"type":"string"},"expected_revision":rev,"dry_run":{"type":"boolean"}}),
+                vec![
+                    "entity",
+                    "source",
+                    "sheet",
+                    "clip",
+                    "expected_revision",
+                    "dry_run",
+                ],
+            ),
+        },
+        Tool {
+            name: "sprite_import_schema",
+            description: "Get the complete native Aseprite settings or PNG recipe schema.",
+            access: Access::Read,
+            input: object(json!({"format":{"enum":["native","png"]}}), vec!["format"]),
+        },
+        Tool {
+            name: "sprite_import_read",
+            description: "Read authoritative sprite settings and the current revision.",
+            access: Access::Read,
+            input: read.clone(),
+        },
+        Tool {
+            name: "sprite_reimport",
+            description: "Re-cook current source images and return stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+            access: Access::Read,
+            input: read,
+        },
+        Tool {
+            name: "sprite_import_edit",
+            description: "Preview or commit sprite settings, replace a PNG clip by stable ID, or remove it. Original pixels stay in source files.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"source":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"expected_source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"edit":{"oneOf":[
+        object(json!({"op":{"const":"replace"},"definition":{"type":"object"}}),vec!["op","definition"]),
+        object(json!({"op":{"const":"set_clip"},"clip":{"type":"object"}}),vec!["op","clip"]),
+        object(json!({"op":{"const":"remove_clip"},"id":{"type":"string"}}),vec!["op","id"])]}}),
+                vec!["source", "expected_revision", "dry_run", "edit"],
+            ),
+        },
+        Tool {
+            name: "sprite_import_history",
+            description: "Undo, redo or atomically persist the current import document.",
+            access: Access::Write,
+            input: object(
+                json!({"source":path,"expected_revision":rev,"operation":{"enum":["undo","redo","persist"]}}),
+                vec!["source", "expected_revision", "operation"],
+            ),
+        },
+    ]
+}
+
+pub fn binding_args(root: &Path, args: Value) -> ToolResult {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Bind {
+        entity: String,
+        source: String,
+        sheet: String,
+        clip: String,
+        expected_revision: String,
+        dry_run: bool,
+    }
+    let a: Bind = arguments(args)?;
+    let id = engine_scene::SceneEntityId(decimal(&a.entity, "entity")?);
+    let r = engine_scene::sprite_source::SpriteSource {
+        source: a.source,
+        sheet: a.sheet,
+        clip: a.clip,
+    };
+    let edits = engine_sprite::project::binding(root, id, &r).map_err(|e| issue(&r.source, e))?;
+    Ok(
+        json!({"label":"Bind sprite animation","expected_revision":a.expected_revision,"dry_run":a.dry_run,"edits":edits}),
+    )
+}

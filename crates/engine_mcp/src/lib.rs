@@ -12,6 +12,7 @@ mod progress;
 mod protocol;
 mod schema;
 mod session;
+mod sprite;
 mod timeline;
 
 use engine_scene::ComponentRegistry;

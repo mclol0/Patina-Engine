@@ -336,3 +336,6 @@ mod timeline;
 
 #[path = "cases/accessibility.rs"]
 mod accessibility;
+
+#[path = "cases/sprite.rs"]
+mod sprite;

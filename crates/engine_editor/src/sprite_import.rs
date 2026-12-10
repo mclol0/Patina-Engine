@@ -152,6 +152,8 @@ fn safe_png_name(name: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct SpriteImportWizard {
+    source_panel: super::sprite_author::Panel,
+    legacy: bool,
     pub open: bool,
     png: String,
     json: String,
@@ -216,7 +218,26 @@ impl SpriteImportWizard {
                 .collect::<Vec<_>>()
         });
         if !paths.is_empty() {
-            self.drop_paths(&paths);
+            let legacy = paths.iter().any(|p| {
+                p.extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+                    && !p.to_string_lossy().ends_with(".sprite.json")
+            }) || (paths.len() == 1
+                && paths[0]
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+                && paths[0].with_extension("json").is_file());
+            self.legacy = legacy;
+            if legacy {
+                self.drop_paths(&paths);
+            } else {
+                self.open = true;
+                if let Some(root) = &studio.files.project_root
+                    && let Err(e) = self.source_panel.drop_files(root, &paths)
+                {
+                    self.source_panel.error(e);
+                }
+            }
         }
         if !self.open {
             return;
@@ -224,7 +245,17 @@ impl SpriteImportWizard {
         let mut visible = true;
         egui::Window::new("Import sprite")
             .open(&mut visible)
+            .vscroll(true)
+            .default_width(570.)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.legacy, false, "Source import");
+                    ui.selectable_value(&mut self.legacy, true, "Exported PNG + JSON");
+                });
+                if !self.legacy {
+                    self.source_panel.draw(ui, studio, dt);
+                    return;
+                }
                 ui.label("Drop a PNG and optional Aseprite JSON, or enter their paths.");
                 ui.label("PNG");
                 let changed_png = ui.text_edit_singleline(&mut self.png).changed();
@@ -278,7 +309,11 @@ impl SpriteImportWizard {
                 }
             });
         if !visible || !self.open {
-            *self = Self::default();
+            let panel = std::mem::take(&mut self.source_panel);
+            *self = Self {
+                source_panel: panel,
+                ..Default::default()
+            };
         }
     }
 }

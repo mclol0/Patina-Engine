@@ -1290,6 +1290,7 @@ dependencies = [
  "engine_scene",
  "engine_script",
  "engine_sprite",
+ "engine_sprite_import",
  "engine_ui",
  "env_logger",
  "glam",
@@ -1342,6 +1343,7 @@ dependencies = [
  "engine_playtest",
  "engine_save",
  "engine_scene",
+ "engine_sprite",
  "engine_ui",
  "serde",
  "serde_json",
@@ -1502,6 +1504,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,490 @@
+//! Project sprite import, reimport, frame picking and preview for the Studio drop wizard.
+mod clips;
+mod layout;
+use crate::StudioState;
+use engine_scene::{
+    command_bus::SceneTransaction,
+    sprite_source::{SpriteSource, asset_path, native},
+};
+use engine_sprite::project::{Edit, Preview, SourceFile, SpriteDocument};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+struct Draft {
+    doc: SpriteDocument,
+    synchronized: Value,
+    previewed: Value,
+    definition: Value,
+    preview: Option<Preview>,
+    textures: BTreeMap<usize, egui::TextureHandle>,
+    clip: usize,
+    play_ms: f64,
+    playing: bool,
+    picks: clips::Picks,
+    json: String,
+}
+impl Draft {
+    fn new(doc: SpriteDocument) -> Self {
+        let definition = doc.definition().unwrap_or(Value::Null);
+        Self {
+            doc,
+            synchronized: definition.clone(),
+            previewed: Value::Null,
+            definition,
+            preview: None,
+            textures: Default::default(),
+            clip: 0,
+            play_ms: 0.,
+            playing: true,
+            picks: Default::default(),
+            json: String::new(),
+        }
+    }
+    fn apply(&mut self, dry_run: bool) -> Result<(), String> {
+        let expected = (!dry_run && self.previewed == self.definition)
+            .then(|| self.preview.as_ref().map(Preview::source_digest))
+            .flatten();
+        let result = self.doc.edit(
+            self.doc.revision(),
+            Edit::Replace {
+                definition: self.definition.clone(),
+            },
+            dry_run,
+            expected.as_deref(),
+        )?;
+        self.previewed = self.definition.clone();
+        if !dry_run {
+            self.synchronized = self.definition.clone();
+        }
+        self.preview = Some(result);
+        self.textures.clear();
+        self.play_ms = 0.;
+        Ok(())
+    }
+    fn save(&mut self) -> Result<(), String> {
+        if self.definition != self.synchronized || self.doc.revision() == 0 {
+            self.apply(false)?;
+        }
+        self.doc.save(self.doc.revision())
+    }
+    fn reload(&mut self) -> Result<(), String> {
+        self.definition = self.doc.definition().unwrap_or(Value::Null);
+        self.synchronized = self.definition.clone();
+        self.previewed = self.definition.clone();
+        self.textures.clear();
+        self.play_ms = 0.;
+        self.preview = None;
+        if self.definition != Value::Null {
+            self.preview = Some(self.doc.preview()?);
+        }
+        Ok(())
+    }
+    fn texture(&mut self, ctx: &egui::Context, page: usize) -> Option<&egui::TextureHandle> {
+        let image = self.preview.as_ref()?.pages.get(page)?;
+        Some(self.textures.entry(page).or_insert_with(|| {
+            ctx.load_texture(
+                format!("sprite-import-{}-{page}", self.doc.source()),
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.rgba8,
+                ),
+                egui::TextureOptions::NEAREST,
+            )
+        }))
+    }
+    fn draw_frame(&mut self, ui: &mut egui::Ui, dt: f32) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        if preview.clips.is_empty() {
+            return;
+        }
+        self.clip = self.clip.min(preview.clips.len() - 1);
+        let mut clip = self.clip;
+        egui::ComboBox::from_label("Animation preview")
+            .selected_text(clip_label(&preview.clips[clip]))
+            .show_ui(ui, |ui| {
+                for (i, c) in preview.clips.iter().enumerate() {
+                    ui.selectable_value(&mut clip, i, clip_label(c));
+                }
+            });
+        if clip != self.clip {
+            self.clip = clip;
+            self.play_ms = 0.;
+        }
+        if ui
+            .button(if self.playing {
+                "Pause animation"
+            } else {
+                "Play animation"
+            })
+            .clicked()
+        {
+            self.playing = !self.playing;
+        }
+        let info = &preview.clips[clip];
+        let first = info["from"].as_u64().unwrap_or_default() as usize;
+        let last = info["to"].as_u64().unwrap_or_default() as usize;
+        if last >= preview.frames.len() || first > last {
+            return;
+        }
+        let direction = info["direction"]
+            .as_str()
+            .unwrap_or("forward")
+            .to_ascii_lowercase()
+            .replace('_', "");
+        let mut order: Vec<usize> = (first..=last).collect();
+        if direction == "reverse" || direction == "pingpongreverse" {
+            order.reverse();
+        }
+        if order.len() > 2 && direction.starts_with("pingpong") {
+            let back: Vec<_> = order[1..order.len() - 1].iter().rev().copied().collect();
+            order.extend(back);
+        }
+        let duration = |i: usize| {
+            preview.frames[i]["duration_ms"]
+                .as_u64()
+                .unwrap_or(100)
+                .max(1)
+        };
+        let cycle: u64 = order.iter().map(|i| duration(*i)).sum();
+        if self.playing {
+            self.play_ms += f64::from(dt.clamp(0., 0.25)) * 1000.;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let repeat = info["repeat"].as_u64().unwrap_or(0);
+        let mut ms = if repeat > 0 && self.play_ms >= cycle as f64 * repeat as f64 {
+            cycle - 1
+        } else {
+            (self.play_ms as u64) % cycle
+        };
+        let i = order
+            .iter()
+            .copied()
+            .find(|i| {
+                let d = duration(*i);
+                if ms < d {
+                    true
+                } else {
+                    ms -= d;
+                    false
+                }
+            })
+            .unwrap_or(first);
+        let frame = &preview.frames[i];
+        let [x, y, w, h]: [u32; 4] =
+            serde_json::from_value(frame["rect"].clone()).unwrap_or_default();
+        let page = frame["page"].as_u64().unwrap_or_default() as usize;
+        ui.label(format!(
+            "{} · {} ms · {} × {} px",
+            frame["id"].as_str().unwrap_or(""),
+            duration(i),
+            w,
+            h
+        ));
+        let Some(tex) = self.texture(ui.ctx(), page) else {
+            return;
+        };
+        let size = tex.size_vec2();
+        let uv = egui::Rect::from_min_max(
+            egui::pos2(x as f32 / size.x, y as f32 / size.y),
+            egui::pos2((x + w) as f32 / size.x, (y + h) as f32 / size.y),
+        );
+        let px = egui::vec2(w.max(1) as f32, h.max(1) as f32);
+        let scale = (128. / px.max_elem()).clamp(0.05, 8.);
+        ui.add(egui::Image::new((tex.id(), px * scale)).uv(uv));
+    }
+}
+fn clip_label(c: &Value) -> String {
+    format!(
+        "{} · {}",
+        c["sheet"].as_str().unwrap_or(""),
+        c["name"].as_str().unwrap_or("")
+    )
+}
+#[derive(Default)]
+pub(super) struct Panel {
+    docs: BTreeMap<(PathBuf, String), Draft>,
+    selected: Option<(PathBuf, String)>,
+    target: String,
+    status: String,
+}
+impl Panel {
+    fn select(&mut self, root: &Path, doc: SpriteDocument) -> Result<(), String> {
+        let key = (root.to_owned(), doc.source().to_owned());
+        let d = self
+            .docs
+            .entry(key.clone())
+            .or_insert_with(|| Draft::new(doc));
+        if d.preview.is_none() && d.definition != Value::Null {
+            d.apply(true)?;
+        }
+        self.target = key.1.clone();
+        self.selected = Some(key);
+        Ok(())
+    }
+    pub(super) fn drop_files(&mut self, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+        if paths.is_empty() || paths.len() > 256 {
+            return Err("drop 1..256 sprite sources".into());
+        }
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        if paths.len() == 1
+            && let Ok(inside) = paths[0]
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .strip_prefix(&root)
+        {
+            let logical = inside.to_string_lossy().replace('\\', "/");
+            if asset_path(&logical) {
+                return self.select(&root, SpriteDocument::open(&root, &logical)?);
+            }
+        }
+        let mut files = Vec::new();
+        let mut left = 64 * 1024 * 1024usize;
+        for path in paths {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("source filename is not UTF-8")?
+                .to_owned();
+            let mut bytes = vec![];
+            File::open(path)
+                .and_then(|f| f.take(left as u64 + 1).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            left = left.checked_sub(bytes.len()).ok_or("drop exceeds 64 MiB")?;
+            files.push(SourceFile { name, bytes });
+        }
+        let id = paths[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid sprite name")?
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let doc = SpriteDocument::stage(&root, &id, files)?;
+        self.select(&root, doc)
+    }
+    pub(super) fn error(&mut self, error: String) {
+        self.status = error;
+    }
+    pub(super) fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState, dt: f32) {
+        let Some(root) = studio
+            .files
+            .project_root
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+        else {
+            ui.label("Open a project folder to import a sprite.");
+            return;
+        };
+        ui.label("Drop a native Aseprite file, a PNG sheet, or an ordered set of PNG frames.");
+        ui.horizontal(|ui| {
+            ui.label("Project asset");
+            ui.text_edit_singleline(&mut self.target);
+            if ui.button("Open sprite").clicked() {
+                let result = SpriteDocument::open(&root, &self.target)
+                    .and_then(|doc| self.select(&root, doc));
+                self.status = result.err().unwrap_or_default();
+            }
+        });
+        if let Some(key) = &self.selected
+            && key.0 == root
+            && let Some(d) = self.docs.get_mut(key)
+        {
+            ui.label(d.doc.source());
+            if native(d.doc.source()) {
+                layout::native(ui, &mut d.definition, d.preview.as_ref());
+            } else {
+                layout::png(ui, &mut d.definition);
+                d.picks.draw(ui, &mut d.definition, d.preview.as_ref());
+            }
+            ui.collapsing("Import JSON", |ui| {
+                if ui.button("Load current settings as JSON").clicked() {
+                    d.json = serde_json::to_string_pretty(&d.definition).unwrap_or_default();
+                }
+                ui.text_edit_multiline(&mut d.json);
+                if ui.button("Use these settings").clicked() {
+                    match serde_json::from_str(&d.json) {
+                        Ok(v) => d.definition = v,
+                        Err(e) => self.status = e.to_string(),
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Preview import").clicked() {
+                    self.status = d.apply(true).err().unwrap_or_default();
+                }
+                if ui.button("Apply settings").clicked() {
+                    self.status = d
+                        .apply(false)
+                        .map(|()| "Changes applied".to_owned())
+                        .unwrap_or_else(|e| e);
+                }
+                if ui.button("Save sprite").clicked() {
+                    self.status = d
+                        .save()
+                        .map(|()| format!("Saved {}", d.doc.source()))
+                        .unwrap_or_else(|e| e);
+                }
+                for (button, redo) in [("Undo import", false), ("Redo import", true)] {
+                    if ui.button(button).clicked() {
+                        self.status = d
+                            .doc
+                            .undo_redo(d.doc.revision(), redo)
+                            .and_then(|()| d.reload())
+                            .err()
+                            .unwrap_or_default();
+                    }
+                }
+                if ui.button("Reimport source").clicked() {
+                    self.status = d.apply(true).err().unwrap_or_default();
+                }
+            });
+            d.draw_frame(ui, dt);
+            if let Some(id) = studio.selected_entity
+                && let Some(clip) = d.preview.as_ref().and_then(|p| p.clips.get(d.clip))
+                && ui
+                    .add_enabled(
+                        studio.pie.is_none(),
+                        egui::Button::new("Assign clip to selected entity"),
+                    )
+                    .clicked()
+            {
+                let s = SpriteSource {
+                    source: d.doc.source().into(),
+                    sheet: clip["sheet"].as_str().unwrap_or_default().into(),
+                    clip: clip["id"].as_str().unwrap_or_default().into(),
+                };
+                self.status = bind(studio, &root, id, &s)
+                    .err()
+                    .unwrap_or_else(|| "Assigned sprite animation".into());
+            }
+        }
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+        }
+    }
+}
+fn bind(
+    studio: &mut StudioState,
+    root: &Path,
+    entity: engine_scene::SceneEntityId,
+    selection: &SpriteSource,
+) -> Result<(), String> {
+    let edits = engine_sprite::project::binding(root, entity, selection)?;
+    let tx = SceneTransaction {
+        expected_revision: studio.undo.revision(),
+        label: "Bind sprite animation",
+        edits: &edits,
+    };
+    tx.run(
+        &mut studio.doc,
+        &mut studio.undo,
+        &studio.registry,
+        &studio.prefabs,
+        false,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const ASE: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.aseprite");
+    const PNG: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.png");
+
+    #[test]
+    fn dropped_aseprite_reimports_the_actual_export_and_persists_a_clip_binding() {
+        let project = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let src = inbox.path().join("pilot.aseprite");
+        std::fs::write(&src, ASE).unwrap();
+        let mut panel = Panel::default();
+        panel.drop_files(project.path(), &[src]).unwrap();
+        let draft = panel
+            .docs
+            .get_mut(panel.selected.as_ref().unwrap())
+            .unwrap();
+        draft.definition["trim"] = json!(false);
+        draft.definition["padding"] = json!(0);
+        draft.apply(true).unwrap();
+        assert!(!project.path().join(draft.doc.source()).exists());
+        draft.save().unwrap();
+        let p = draft.doc.preview().unwrap();
+        let frame = &p.frames[0];
+        let [x, y, w, h]: [u32; 4] = serde_json::from_value(frame["rect"].clone()).unwrap();
+        let reference = engine_assets::ImageAsset::from_png_bytes(PNG).unwrap();
+        assert_eq!((w, h), (16, 16));
+        let page = &p.pages[frame["page"].as_u64().unwrap() as usize];
+        for iy in 0..h {
+            let row = ((iy + y) * page.width + x) as usize * 4;
+            for ix in 0..w as usize {
+                let offset = (iy as usize * w as usize + ix) * 4;
+                let expected = &reference.rgba8[offset..offset + 4];
+                let got = &page.rgba8[row + ix * 4..row + ix * 4 + 4];
+                assert_eq!(got[3], expected[3]);
+                if expected[3] > 0 {
+                    assert_eq!(got, expected);
+                }
+            }
+        }
+        let mut studio = StudioState::new_with_sample();
+        let entity = *studio.doc.entities.keys().next().unwrap();
+        let selection = SpriteSource {
+            source: draft.doc.source().into(),
+            sheet: "merged".into(),
+            clip: p.clips[0]["id"].as_str().unwrap().into(),
+        };
+        bind(&mut studio, project.path(), entity, &selection).unwrap();
+        assert_eq!(
+            studio.doc.entities[&entity].components[engine_scene::sprite_source::COMPONENT],
+            json!(selection)
+        );
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| draft.draw_frame(ui, 0.016));
+        output.textures_delta.clear();
+        assert_eq!(draft.textures.len(), 1);
+    }
+
+    #[test]
+    fn dropped_png_sheet_uses_row_columns_margins_and_stable_ordered_timing() {
+        let project = tempfile::tempdir().unwrap();
+        let png = project.path().join("tiles.png");
+        std::fs::write(&png, PNG).unwrap();
+        let mut panel = Panel::default();
+        panel.drop_files(project.path(), &[png]).unwrap();
+        let draft = panel
+            .docs
+            .get_mut(panel.selected.as_ref().unwrap())
+            .unwrap();
+        draft.definition["layout"] =
+            json!({"kind":"sheet","source":"image_0","grid":{"kind":"count","columns":2,"rows":2}});
+        draft.definition["clips"] = json!([{"id":"turn","name":"Turn","frames":[{"frame":"image_0@1,1","duration_ms":30},{"frame":"image_0@0,0","duration_ms":90}]}]);
+        draft.apply(true).unwrap();
+        let p = draft.preview.as_ref().unwrap();
+        assert_eq!(p.catalog.len(), 4);
+        assert_eq!(p.frames[0]["id"], "image_0@1,1");
+        assert_eq!(p.frames[1]["duration_ms"], 90);
+        draft.save().unwrap();
+        let asset = project.path().join(draft.doc.source());
+        assert!(asset.exists());
+        draft.doc.undo_redo(draft.doc.revision(), false).unwrap();
+        draft.reload().unwrap();
+        draft.save().unwrap();
+        assert!(!asset.exists());
+    }
+}
