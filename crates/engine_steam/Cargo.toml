@@ -9,7 +9,15 @@ description = "Optional desktop-only Steam / Steam Deck runtime integration."
 [lints]
 workspace = true
 
+[features]
+saves = ["dep:engine_save"]
+
 [dependencies]
+engine_save = { workspace = true, optional = true }
 engine_core.workspace = true
 log.workspace = true
 serde.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+pollster.workspace = true
+tempfile = "3"

@@ -5,6 +5,9 @@
 //! desktop builds have zero Steam runtime coupling, and CI compiles cleanly without
 //! proprietary Valve SDK binaries installed.
 
+#[cfg(all(feature = "saves", not(target_family = "wasm")))]
+pub mod cloud;
+
 use engine_core::{App, Plugin, Stage};
 use serde::{Deserialize, Serialize};
 

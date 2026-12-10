@@ -1,5 +1,5 @@
 //! Cross-platform local key-value settings storage (JSON file on desktop, `localStorage` on web).
-//! Authoritative game saves live on the server; this stores client preferences (audio volume,
+//! Game progress uses `engine_save` slots. This store holds client preferences (audio volume,
 //! keybinds, reduced-motion, window/scaling mode).
 
 use std::collections::HashMap;

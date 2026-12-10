@@ -1338,6 +1338,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_save"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "js-sys",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "engine_scene"
 version = "0.1.0"
 dependencies = [
@@ -1382,8 +1397,11 @@ name = "engine_steam"
 version = "0.1.0"
 dependencies = [
  "engine_core",
+ "engine_save",
  "log",
+ "pollster",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
