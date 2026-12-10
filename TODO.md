@@ -135,6 +135,10 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 ---
 
+### Networking order
+
+Record the QUIC/WebTransport local loopback, certificate, datagram-size and throughput spike while 2D work proceeds. After expanded 2D, land bounded framing, transport negotiation and adverse-network tooling first, then replication and a playable co-op sample. Authoritative FPS, rollback, lockstep/RTS, turn-based and MMO sharding each require mode-specific acceptance and measured density. Keep transport, mode and hosting independent. Built-in and custom backends use one public conformance kit. Presets must be easy to select from code, Studio or MCP. [Contributor rules](AGENTS.md)
+
 ### 4. Modular Sans-I/O Multiplayer Stack (`docs/design/NETWORKING_DESIGN.md`)
 
 - [ ] **`N1` — Sans-I/O Protocol Core & WebSocket Replication (`crates/engine_net`):**

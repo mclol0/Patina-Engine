@@ -186,6 +186,12 @@ WebGPU is Patina’s primary browser renderer. Maintain WebGL2 as the fallback f
 
 Exercise both backends in a real browser and assert which backend wgpu selected. Run image checks for each relevant 2D rendering change. A native Vulkan or GL test supplements those browser checks. Publish any unavailable browser or physical-device gate in the handoff. Compute is available to measured WebGPU optimizations with a working WebGL2 presentation path.
 
+## Hard rules for networking
+
+Keep transport, simulation mode and hosting independently selectable. Use native QUIC and browser WebTransport as the primary real-network paths with an explicitly degraded WebSocket fallback. Preserve an offline mode. Built-in presets and game-provided implementations must use the same versioned public transport, mode, codec and authentication interfaces. Offer a one-line preset in code and equivalent Studio and MCP commands.
+
+Treat speed as a release requirement. Publish measured per-mode budgets on named hardware for transport overhead, p95/p99 tick time, bandwidth, memory and allocation. Test adverse networks, bounded decoding, reconnects and custom backends. Redesign any protection that misses its budget and rerun both performance and security tests. Use reviewed TLS 1.3 and authenticated encryption for network traffic. The server validates player intent and controls state, interest and resource limits. Authentication belongs to the game. Keep the engine standalone.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
