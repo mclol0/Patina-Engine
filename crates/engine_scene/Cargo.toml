@@ -10,12 +10,15 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 workspace = true
 
 [features]
+materials = ["dep:engine_material"]
+material-authoring = ["materials", "engine_material/compiler"]
 ai = ["dep:engine_ai"]
 terrain = ["dep:engine_terrain", "nav"]
 nav = ["dep:engine_nav"]
 save = ["dep:engine_save"]
 
 [dependencies]
+engine_material = { workspace = true, optional = true }
 engine_ai = { workspace = true, optional = true }
 engine_terrain = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }

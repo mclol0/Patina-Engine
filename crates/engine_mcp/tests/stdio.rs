@@ -327,3 +327,6 @@ mod ai_live;
 
 #[path = "cases/terrain.rs"]
 mod terrain;
+
+#[path = "cases/material.rs"]
+mod material;

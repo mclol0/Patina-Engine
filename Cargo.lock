@@ -1416,6 +1416,7 @@ dependencies = [
  "engine_ai",
  "engine_core",
  "engine_ecs",
+ "engine_material",
  "engine_nav",
  "engine_save",
  "engine_terrain",

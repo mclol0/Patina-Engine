@@ -1,0 +1,157 @@
+use crate::{
+    schema::{Access, Tool},
+    session::{ToolResult, arguments, conflict, decimal, failure},
+};
+use engine_scene::material::{
+    definition_schema,
+    project::{MaterialEdit, ProjectMaterial},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathArgs {
+    path: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Version {
+    path: String,
+    expected_revision: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    path: String,
+    expected_revision: String,
+    dry_run: bool,
+    edit: MaterialEdit,
+}
+
+#[derive(Default)]
+pub struct Materials(BTreeMap<String, ProjectMaterial>);
+fn issue(path: &str, message: impl ToString) -> Value {
+    failure(
+        "material_error",
+        message,
+        path,
+        "Check the material schema, project-relative asset paths, WGSL hook and current file contents.",
+    )
+}
+impl Materials {
+    fn open(&mut self, root: &Path, path: &str) -> Result<&mut ProjectMaterial, Value> {
+        if !self.0.contains_key(path) {
+            let doc = ProjectMaterial::open(root, path).map_err(|e| issue(path, e))?;
+            self.0.insert(path.into(), doc);
+        }
+        Ok(self.0.get_mut(path).expect("opened material"))
+    }
+    pub fn call(&mut self, root: &Path, name: &str, args: Value, writable: bool) -> ToolResult {
+        match name {
+            "material_list" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Empty {}
+                let _: Empty = arguments(args)?;
+                Ok(
+                    json!({"assets":engine_scene::material::project::discover(root).map_err(|e|issue("project",e))?}),
+                )
+            }
+            "material_read" => {
+                let a: PathArgs = arguments(args)?;
+                let doc = self.open(root, &a.path)?;
+                let mut v = doc.inspect();
+                match doc.source() {
+                    Ok(source) => v["shader_source"] = json!(source),
+                    Err(reason) => v["shader_error"] = json!(reason),
+                }
+                v["schema"] = definition_schema();
+                Ok(v)
+            }
+            "material_edit" => {
+                let a: Edit = arguments(args)?;
+                if !a.dry_run && !writable {
+                    return Err(failure(
+                        "permission_denied",
+                        "Read-only session",
+                        "material",
+                        "Launch with --write to commit material edits.",
+                    ));
+                }
+                let d = self.open(root, &a.path)?;
+                let revision = decimal(&a.expected_revision, "expected_revision")?;
+                if revision != d.revision() {
+                    return Err(conflict(revision, d.revision()));
+                }
+                let changes = d
+                    .edit(revision, a.edit, a.dry_run)
+                    .map_err(|e| issue(&a.path, e))?;
+                let mut v = d.inspect();
+                v["changes"] = changes;
+                v["dry_run"] = json!(a.dry_run);
+                Ok(v)
+            }
+            "material_undo" | "material_redo" | "material_persist" => {
+                let a: Version = arguments(args)?;
+                let doc = self.open(root, &a.path)?;
+                let revision = decimal(&a.expected_revision, "expected_revision")?;
+                if revision != doc.revision() {
+                    return Err(conflict(revision, doc.revision()));
+                }
+                if name == "material_persist" {
+                    doc.save(revision)
+                } else {
+                    doc.history(revision, name == "material_redo")
+                }
+                .map_err(|e| issue(&a.path, e))?;
+                Ok(doc.inspect())
+            }
+            _ => Err(issue("name", "unknown material operation")),
+        }
+    }
+}
+pub fn tools() -> Vec<Tool> {
+    let path = json!({"type":"string","description":"Project-relative .material.json filename."});
+    let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
+    let expected = json!({"type":"object","properties":{"path":path,"expected_revision":rev},"required":["path","expected_revision"],"additionalProperties":false});
+    vec![
+        Tool {
+            name: "material_list",
+            description: "List material assets at the project root and under Materials/ and Assets/.",
+            access: Access::Read,
+            input: json!({"type":"object","properties":{},"additionalProperties":false}),
+        },
+        Tool {
+            name: "material_read",
+            description: "Read a 2D material asset, shader source, reflected definition schema, revision and undo counts. An unused filename opens an empty document.",
+            access: Access::Read,
+            input: json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false}),
+        },
+        Tool {
+            name: "material_edit",
+            description: "Create or replace a 2D material definition after validating its WGSL hooks for WebGPU and WebGL2. Dry-run returns the planned before/after change.",
+            access: Access::PreviewOrWrite,
+            input: json!({"type":"object","properties":{"path":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"edit":{"type":"object","properties":{"op":{"const":"material.replace"},"definition":definition_schema()},"required":["op","definition"],"additionalProperties":false}},"required":["path","expected_revision","dry_run","edit"],"additionalProperties":false}),
+        },
+        Tool {
+            name: "material_undo",
+            description: "Undo a material asset edit.",
+            access: Access::Write,
+            input: expected.clone(),
+        },
+        Tool {
+            name: "material_redo",
+            description: "Redo a material asset edit.",
+            access: Access::Write,
+            input: expected.clone(),
+        },
+        Tool {
+            name: "material_persist",
+            description: "Atomically save the current material definition with an external-change check.",
+            access: Access::Write,
+            input: expected,
+        },
+    ]
+}

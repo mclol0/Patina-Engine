@@ -11,6 +11,10 @@ impl PrefabRegistry {
     /// Nested paths are sorted so conflicting IDs resolve identically on every host.
     /// A broken asset is reported independently and the remaining files are still usable.
     pub fn load_project_prefabs(&mut self, root: &Path) -> Vec<String> {
+        #[cfg(feature = "material-authoring")]
+        {
+            self.project_root = Some(root.to_path_buf());
+        }
         let mut errors = Vec::new();
         let mut dirs = Vec::new();
         let mut files = Vec::new();

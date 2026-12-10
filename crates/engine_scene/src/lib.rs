@@ -14,6 +14,8 @@ pub mod document;
 pub mod ldtk;
 pub mod lights2d;
 mod localized_text;
+#[cfg(feature = "materials")]
+pub mod material;
 pub mod metadata;
 #[cfg(feature = "nav")]
 pub mod navigation;

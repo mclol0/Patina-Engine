@@ -26,6 +26,8 @@ jobs:
             verify: tools/ai_verify/town.mjs
           - example: terrain_painter
             verify: tools/terrain_verify/yard.mjs
+          - example: saltworks
+            verify: tools/material_verify/saltworks.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

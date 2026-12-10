@@ -190,6 +190,14 @@ impl SceneEdit {
         prefabs: &PrefabRegistry,
         gesture: Option<u64>,
     ) -> Result<(), SceneSdkError> {
+        #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+        crate::material::project::validate_bindings(
+            doc,
+            std::slice::from_ref(self),
+            registry,
+            prefabs,
+        )
+        .map_err(|(_, e)| e)?;
         history.execute_boxed(doc, registry, prefabs, self.command(gesture))
     }
 }
@@ -284,6 +292,9 @@ impl SceneTransaction<'_> {
         }
         let revision = history.next_revision()?;
         let mut staged = doc.clone();
+        #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+        crate::material::project::validate_bindings(doc, self.edits, registry, prefabs)
+            .map_err(|(index, source)| TransactionError::InvalidEdit { index, source })?;
         let mut commands = Vec::with_capacity(self.edits.len());
         let mut changes = Vec::with_capacity(self.edits.len());
         for (index, edit) in self.edits.iter().enumerate() {

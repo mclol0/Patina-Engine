@@ -92,6 +92,8 @@ impl PrefabDocument {
 /// In-memory lookup table of loaded `PrefabDocument`s.
 #[derive(Debug, Clone, Default)]
 pub struct PrefabRegistry {
+    #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+    pub(crate) project_root: Option<std::path::PathBuf>,
     prefabs: BTreeMap<String, PrefabDocument>,
 }
 
@@ -100,6 +102,8 @@ impl PrefabRegistry {
     pub const fn new() -> Self {
         Self {
             prefabs: BTreeMap::new(),
+            #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+            project_root: None,
         }
     }
 

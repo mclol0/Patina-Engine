@@ -9,6 +9,8 @@
 
 #[path = "ai_preview.rs"]
 mod ai_preview;
+#[path = "material_editor.rs"]
+mod material_editor;
 
 use egui::accesskit::Role;
 use egui::{
@@ -62,6 +64,7 @@ pub struct StudioUiInteraction {
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
     ai_preview: ai_preview::Panel,
+    materials: material_editor::MaterialEditor,
     media_preview: crate::media_editor::MediaPreview,
     lighting_gizmos: crate::lighting_gizmos::LightingGizmos,
     pub(crate) comments: crate::comments::StudioComments,
@@ -223,6 +226,7 @@ pub fn draw_studio_ui(
 
     draw_title_menu_bar(root_ui, studio, ui_state);
     ui_state.sprite_import.show(&ctx, studio, dt_secs);
+    ui_state.materials.show(&ctx, studio);
 
     if matches!(studio.modal, Some(StudioModal::StartScreen)) {
         draw_status_footer(root_ui, studio, ui_state, compact_width);
@@ -649,6 +653,10 @@ fn draw_title_menu_bar(
 
                 MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("2D materials…").clicked() {
+                            ui_state.materials.open = true;
+                            ui.close();
+                        }
                         if ui.button("Import sprite…").clicked() {
                             ui_state.sprite_import.open = true;
                             ui.close();

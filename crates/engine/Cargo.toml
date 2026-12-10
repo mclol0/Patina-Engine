@@ -41,6 +41,7 @@ net = ["dep:engine_net"]
 debug = ["dep:engine_debug"]
 debug_overlay = ["debug", "engine_debug/egui_overlay"]
 steam = ["dep:engine_steam"]
+materials = ["render", "engine_render/materials", "engine_scene?/materials"]
 mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
 
 [dependencies]
@@ -106,3 +107,7 @@ required-features = ["town-example", "render", "input"]
 [[example]]
 name = "terrain_painter"
 required-features = ["terrain", "scene", "nav", "render", "input"]
+
+[[example]]
+name = "saltworks"
+required-features = ["materials", "input"]

@@ -1,0 +1,181 @@
+use super::*;
+use engine_scene::material::project::{MaterialEdit, ProjectMaterial};
+const WATER: &str = include_str!("../../../../testdata/materials/water.material.json");
+const SHADER: &str = include_str!("../../../../testdata/materials/water.wgsl");
+fn fixture(root: &Path) {
+    initial()
+        .save_to_path(&root.join("map.scene.json"))
+        .unwrap();
+    fs::write(root.join("water.wgsl"), SHADER).unwrap();
+    fs::create_dir(root.join("Materials")).unwrap();
+    fs::write(root.join("Materials/water.material.json"), WATER).unwrap();
+}
+#[test]
+fn shader_validated_asset_creation_matches_studio_command_and_survives_undo_redo() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let mut client = Client::new(tmp.path(), true);
+    let path = "Materials/fountain.material.json";
+    let read = json!({"path":path});
+    let asset: Value = serde_json::from_str(WATER).unwrap();
+    let request = |dry_run| json!({"path":path,"expected_revision":"0","dry_run":dry_run,"edit":{"op":"material.replace","definition":asset}});
+    let ver = |r: u64| json!({"path":path,"expected_revision":r.to_string()});
+    assert_eq!(
+        client.call("material_list", json!({}), true)["assets"],
+        json!(["Materials/water.material.json"])
+    );
+    let empty = client.call("material_read", read.clone(), true);
+    assert!(empty["definition"].is_null());
+    assert!(empty["schema"]["properties"]["uniforms"].is_object());
+    assert!(
+        client
+            .call("docs_search", json!({"query":"material_edit"}), true)
+            .to_string()
+            .contains("WebGL2")
+    );
+    let preview = client.call("material_edit", request(true), true);
+    assert_eq!(preview["revision"], "0");
+    assert_eq!(preview["changes"]["after"]["id"], "water");
+    assert!(!tmp.path().join(path).exists());
+    let mut ui_doc = ProjectMaterial::open(tmp.path(), path).unwrap();
+    let edit = serde_json::from_value::<MaterialEdit>(request(false)["edit"].clone()).unwrap();
+    assert_eq!(
+        ui_doc.edit(0, edit.clone(), true).unwrap(),
+        preview["changes"]
+    );
+    ui_doc.edit(0, edit, false).unwrap();
+    let commit = client.call("material_edit", request(false), true);
+    assert_eq!(ui_doc.inspect()["definition"], commit["definition"]);
+    assert_eq!(commit["revision"], "1");
+    assert_eq!(
+        client.call("material_read", read.clone(), true)["shader_source"],
+        SHADER
+    );
+    assert_eq!(
+        client.call("material_edit", request(false), false)["code"],
+        "revision_conflict"
+    );
+    client.call("material_persist", ver(1), true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(tmp.path().join(path)).unwrap()).unwrap(),
+        commit["definition"]
+    );
+    assert!(ui_doc.save(1).unwrap_err().contains("changed on disk"));
+    client.call("material_undo", ver(1), true);
+    client.call("material_persist", ver(2), true);
+    assert!(!tmp.path().join(path).exists());
+    client.call("material_redo", ver(2), true);
+    client.call("material_persist", ver(3), true);
+    assert_eq!(
+        client.call("material_list", json!({}), true)["assets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(tmp.path().join(path), WATER).unwrap();
+    assert!(
+        client.call("material_persist", ver(3), false)["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk")
+    );
+}
+#[test]
+fn scene_instances_validate_final_parameter_types_scope_and_real_wgsl_over_stdio() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let path = "Materials/water.material.json";
+    let asset: Value = serde_json::from_str(WATER).unwrap();
+    let mut reader = Client::new(tmp.path(), false);
+    let edit = |d: Value, dry_run: bool| json!({"path":path,"expected_revision":"0","dry_run":dry_run,"edit":{"op":"material.replace","definition":d}});
+    assert_eq!(
+        reader.call("material_edit", edit(asset.clone(), false), false)["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        reader.call("material_edit", edit(asset.clone(), true), true)["revision"],
+        "0"
+    );
+    assert_eq!(
+        reader.call(
+            "material_read",
+            json!({"path":"../other.material.json"}),
+            false
+        )["code"],
+        "material_error"
+    );
+    fs::write(tmp.path().join("invalid.wgsl"), "fn broken( not WGSL").unwrap();
+    let mut bad = asset;
+    bad["shader"] = json!("invalid.wgsl");
+    let result = reader.call("material_edit", edit(bad, true), false);
+    assert!(result["message"].as_str().unwrap().contains("invalid.wgsl"));
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().join("external.wgsl");
+        fs::write(&real, SHADER).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("escape.wgsl")).unwrap();
+        let mut bad: Value = serde_json::from_str(WATER).unwrap();
+        bad["shader"] = json!("escape.wgsl");
+        assert!(
+            reader.call("material_edit", edit(bad, true), false)["message"]
+                .as_str()
+                .unwrap()
+                .contains("inside the project")
+        );
+    }
+    let mut client = Client::new(tmp.path(), true);
+    let id = (u64::MAX - 1).to_string();
+    let set = |field: &str, value: Value| json!({"op":"component.set","entity":id,"component":"engine.material2d","field":field,"value":value});
+    let mut tx = batch(json!([
+        set("overrides", json!({"shift":4})),
+        set("material", json!(path))
+    ]));
+    tx["dry_run"] = json!(true);
+    let mut wrong = tx.clone();
+    wrong["edits"][0]["value"] = json!({"shift":[1,2]});
+    assert_eq!(
+        client.call("transaction_apply", wrong, false)["code"],
+        "invalid_edit"
+    );
+    let mut missing = tx.clone();
+    missing["edits"][1]["value"] = json!("Materials/missing.material.json");
+    assert_eq!(
+        client.call("transaction_apply", missing, false)["code"],
+        "invalid_edit"
+    );
+    assert_eq!(
+        client.call("transaction_apply", tx.clone(), true)["revision"],
+        "0"
+    );
+    tx["dry_run"] = json!(false);
+    client.call("transaction_apply", tx, true);
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = initial();
+    studio.prefabs.load_project_prefabs(tmp.path());
+    let entity = SceneEntityId(u64::MAX - 1);
+    studio
+        .set_entity_property(entity, "engine.material2d", "material", json!(path), None)
+        .unwrap();
+    studio
+        .set_entity_property(
+            entity,
+            "engine.material2d",
+            "overrides",
+            json!({"shift":4}),
+            None,
+        )
+        .unwrap();
+    let queried = client.call("entity_get", json!({"entity":id}), true);
+    assert_eq!(
+        queried["components"]["engine.material2d"],
+        studio.resolve_effective_components(entity).unwrap()["engine.material2d"]
+    );
+    client.call("undo", revision(1), true);
+    assert!(
+        client.call("entity_get", json!({"entity":id}), true)["components"]
+            .get("engine.material2d")
+            .is_none()
+    );
+}

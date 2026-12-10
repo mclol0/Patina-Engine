@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 
-export async function openGame(name, logicalSize, bundle, backend) {
+export async function openGame(name, logicalSize, bundle, backend, beforeLoad) {
     assert.ok(bundle && ['webgpu','webgl2'].includes(backend), 'supply web bundle and webgpu or webgl2');
     const require = createRequire(resolve(process.env.PATINA_PLAYWRIGHT_ROOT || '.', 'package.json'));
     const {chromium} = require('playwright');
@@ -23,6 +23,7 @@ export async function openGame(name, logicalSize, bundle, backend) {
         page.on('pageerror',e=>errors.push(e.message));
         page.on('console',m=>{logs.push(m.text());if(logs.length>256)logs.shift();if(/GL_INVALID|shader compilation failed|uncaptured GPU error/i.test(m.text())) errors.push(m.text());});
         if (backend==='webgl2') await page.addInitScript(()=>Object.defineProperty(navigator,'gpu',{value:undefined}));
+        if (beforeLoad) await beforeLoad(page);
         await page.route(origin+'/**',async route=>{
             const path=new URL(route.request().url()).pathname;
             if(!files.has(path))return route.fulfill({status:404});

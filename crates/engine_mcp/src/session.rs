@@ -142,6 +142,7 @@ pub struct Session {
     execute: bool,
     playtest: crate::playtest::Captures,
     ai: crate::ai::Captures,
+    materials: crate::material::Materials,
     retries: VecDeque<Retry>,
 }
 impl Session {
@@ -217,6 +218,7 @@ impl Session {
             execute: permissions.execute,
             playtest: Default::default(),
             ai: Default::default(),
+            materials: Default::default(),
             retries: VecDeque::new(),
         })
     }
@@ -267,6 +269,23 @@ impl Session {
         }
         if matches!(access, Access::Write) {
             self.require_writer()?;
+        }
+        if name.starts_with("material_") {
+            let writable = self.writable();
+            let result = self.materials.call(&self.root, name, args, writable)?;
+            if matches!(name, "material_undo" | "material_redo" | "material_persist")
+                || (name == "material_edit" && result["dry_run"] == false)
+            {
+                self.record(
+                    name,
+                    &format!(
+                        "{} · material revision {}",
+                        result["path"].as_str().unwrap_or(""),
+                        result["revision"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+            return Ok(result);
         }
         if name.starts_with("save_archive_") {
             let writable = self.writable();

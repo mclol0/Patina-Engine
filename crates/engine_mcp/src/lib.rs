@@ -4,6 +4,8 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod ai;
+#[cfg(not(target_family = "wasm"))]
+mod material;
 mod navigation;
 mod playtest;
 mod progress;

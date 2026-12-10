@@ -208,5 +208,6 @@ pub fn tools() -> Vec<Tool> {
         },
     ];
     tools.extend(crate::ai::tools());
+    tools.extend(crate::material::tools());
     tools
 }
