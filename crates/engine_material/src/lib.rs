@@ -10,6 +10,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// Shade an individual sprite frame or selected tile before World2d lighting.
+    Surface,
     PostLights,
     PostContactShadows,
     PostBloom,
@@ -199,5 +201,28 @@ pub struct MaterialInstance2d {
 impl MaterialInstance2d {
     pub fn parameters(&self, def: &MaterialDef) -> Result<[[f32; 4]; 2], String> {
         def.parameters(&self.overrides)
+    }
+}
+
+/// Optional selection attached to a tilemap with a surface material. Empty layer means all
+/// layers, and -1 selects every authored tile ID. IDs follow the source tileset numbering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TileSurfaceFilter {
+    pub layer: String,
+    pub tile_id: i32,
+}
+impl Default for TileSurfaceFilter {
+    fn default() -> Self {
+        Self {
+            layer: String::new(),
+            tile_id: -1,
+        }
+    }
+}
+impl TileSurfaceFilter {
+    pub fn matches(&self, layer: &str, tile: i32) -> bool {
+        (self.layer.is_empty() || self.layer == layer)
+            && (self.tile_id == -1 || self.tile_id == tile)
     }
 }

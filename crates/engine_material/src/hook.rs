@@ -1,4 +1,4 @@
-use crate::MaterialDef;
+use crate::{MaterialDef, Stage};
 const HOST: &str = include_str!("host.wgsl");
 const ENTRIES: &str = r#"
 @vertex
@@ -35,7 +35,12 @@ impl MaterialDef {
         if shader.len() > 256 * 1024 {
             return Err("material hook exceeds 256 KiB".into());
         }
-        let mut wgsl = String::from(HOST);
+        let surface = self.stage == Stage::Surface;
+        let mut wgsl = String::from(if surface {
+            include_str!("surface.wgsl")
+        } else {
+            HOST
+        });
         wgsl.push_str(&self.shader_bindings()?);
         if !self.vertex_hook {
             wgsl.push_str("fn material_vertex(uv: vec2<f32>) -> vec2<f32> { return uv; }\n");
@@ -43,7 +48,11 @@ impl MaterialDef {
         let first_line = wgsl.lines().count() as u32 + 1;
         wgsl.push_str(shader);
         wgsl.push('\n');
-        wgsl.push_str(ENTRIES);
+        wgsl.push_str(if surface {
+            include_str!("surface_entries.wgsl")
+        } else {
+            ENTRIES
+        });
         Ok(HookSource {
             wgsl,
             first_line,
@@ -81,7 +90,7 @@ impl MaterialDef {
                 .iter()
                 .filter(|(_, v)| v.binding.is_some())
                 .count()
-                != 2 + self.textures.len()
+                != 2 + usize::from(self.stage == Stage::Surface) + self.textures.len()
         {
             return Err(report(None,"declare textures and uniforms in the material definition; entry points belong to the host".into()));
         }

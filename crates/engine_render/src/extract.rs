@@ -209,6 +209,14 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         l.invalid_proxies = 0;
     }
 
+    #[cfg(feature = "materials")]
+    let mut surfaces = render_world
+        .remove::<crate::material::ExtractedSurfaces>()
+        .unwrap_or_default();
+    #[cfg(feature = "materials")]
+    surfaces.clear();
+    #[cfg(feature = "materials")]
+    let materials = res.get::<crate::material::MaterialLibrary>();
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     out.sprites.clear();
 
@@ -259,6 +267,11 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         if let (Some(clock), Some(sway)) = (&sway_clock, sway) {
             sway_sprite(&mut extracted, sway.amplitude, clock, assets);
         }
+        #[cfg(feature = "materials")]
+        if let Some(binding) = materials.and_then(|m| m.entity_surface(entity)) {
+            let i = out.sprites.len();
+            surfaces.bind(i..i + 1, binding);
+        }
         out.sprites.push(extracted);
         if want_casters && let Some(caster) = caster {
             casters.casters.push(ExtractedShadowCaster {
@@ -270,6 +283,8 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
             lit.push_components((out.sprites.len() - 1) as u32, lighting);
         }
     }
+    #[cfg(feature = "materials")]
+    render_world.insert(surfaces);
     render_world.insert(casters);
     if let Some(lit) = lit {
         render_world.insert(lit);

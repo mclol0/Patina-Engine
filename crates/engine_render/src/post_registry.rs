@@ -96,41 +96,59 @@ pub(crate) struct CustomProgram {
 }
 struct Programs {
     layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "materials")]
+    surface_layout: wgpu::BindGroupLayout,
     builtin: wgpu::RenderPipeline,
     custom: HashMap<String, CustomProgram>,
+    #[cfg(feature = "materials")]
+    surface_programs: crate::material::SurfacePrograms,
 }
 impl Programs {
     fn new(device: &wgpu::Device) -> Self {
+        let entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("screen effect"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &entries,
         });
+        #[cfg(feature = "materials")]
+        let surface_layout = {
+            let mut palette = entries[0];
+            palette.binding = 2;
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("sprite/tile surface"),
+                entries: &[entries[0], entries[1], palette],
+            })
+        };
         let builtin = Self::compile(device, &layout, "", "fs_effect");
         Self {
             layout,
+            #[cfg(feature = "materials")]
+            surface_layout,
             builtin,
             custom: HashMap::new(),
+            #[cfg(feature = "materials")]
+            surface_programs: Default::default(),
         }
     }
     fn compile(
@@ -217,12 +235,30 @@ impl PostPassRegistry {
         &mut self,
         gpu: &GpuContext,
         library: &crate::material::MaterialLibrary,
+        active: Option<&crate::material::ExtractedSurfaces>,
     ) {
         let programs = self
             .programs
             .get_or_insert_with(|| Programs::new(&gpu.device));
-        self.materials
-            .update(gpu, &programs.layout, &mut programs.custom, library);
+        self.materials.update(
+            gpu,
+            &programs.layout,
+            &programs.surface_layout,
+            &mut programs.custom,
+            &mut programs.surface_programs,
+            library,
+        );
+        programs.surface_programs.finish_install(active);
+    }
+
+    #[cfg(feature = "materials")]
+    pub(crate) fn surface_program(
+        &self,
+        id: &str,
+        version: u64,
+    ) -> Option<(&wgpu::BindGroupLayout, &CustomProgram)> {
+        let p = self.programs.as_ref()?;
+        Some((&p.surface_layout, p.surface_programs.get(id, version)?))
     }
 
     pub(crate) async fn register(

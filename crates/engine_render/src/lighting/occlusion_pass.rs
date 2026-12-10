@@ -354,7 +354,7 @@ impl OcclusionPass {
         let view = IRect::new(origin.x, origin.y, end.x, end.y);
         let mut receiver_height = 0.0f64;
         let mut depth_range = 1.0f32;
-        for (i, sprite) in f.sprites.iter().enumerate() {
+        for (i, sprite) in f.caster_sprites().iter().enumerate() {
             let Some(size) = batcher.resident_size(
                 sprite.image.id().raw(),
                 sprite.palette.as_ref().map(|p| p.palette.id().raw()),

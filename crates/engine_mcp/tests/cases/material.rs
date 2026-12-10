@@ -179,3 +179,64 @@ fn scene_instances_validate_final_parameter_types_scope_and_real_wgsl_over_stdio
             .is_none()
     );
 }
+
+#[test]
+fn authored_surface_and_tile_selection_match_studio_and_survive_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    const PATH: &str = "Materials/ink.material.json";
+    fs::write(
+        tmp.path().join(PATH),
+        include_str!("../../../../testdata/materials/ink.material.json"),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("ink.wgsl"),
+        include_str!("../../../../testdata/materials/ink.wgsl"),
+    )
+    .unwrap();
+    let mut client = Client::new(tmp.path(), true);
+    let info = client.call("material_read", json!({"path":PATH}), true);
+    assert_eq!(info["definition"]["stage"], "surface");
+    assert!(
+        info["schema"]["properties"]["stage"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("surface"))
+    );
+    let id = SceneEntityId(u64::MAX - 1);
+    let fields = [
+        ("engine.material2d", "material", json!(PATH)),
+        (
+            "engine.material2d",
+            "overrides",
+            json!({"color":[0.25,0.75,1,1],"mirror":1}),
+        ),
+        ("engine.tile_surface_filter", "layer", json!("Weave")),
+        ("engine.tile_surface_filter", "tile_id", json!(1)),
+    ];
+    let edits = fields.iter().map(|(component,field,value)|json!({"op":"component.set","entity":id.0.to_string(),"component":component,"field":field,"value":value})).collect::<Vec<_>>();
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = initial();
+    studio.prefabs.load_project_prefabs(tmp.path());
+    for (component, field, value) in fields {
+        studio
+            .set_entity_property(id, component, field, value, None)
+            .unwrap();
+    }
+    client.call("transaction_apply", batch(json!(edits)), true);
+    let entity = json!({"entity":id.0.to_string()});
+    let committed = client.call("entity_get", entity.clone(), true);
+    let expected = studio.resolve_effective_components(id).unwrap();
+    for component in ["engine.material2d", "engine.tile_surface_filter"] {
+        assert_eq!(committed["components"][component], expected[component]);
+    }
+    client.call("undo", revision(1), true);
+    let reverted = client.call("entity_get", entity, true);
+    assert!(
+        reverted["components"]
+            .get("engine.tile_surface_filter")
+            .is_none()
+    );
+    assert!(reverted["components"].get("engine.material2d").is_none());
+}

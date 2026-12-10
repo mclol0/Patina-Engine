@@ -84,6 +84,8 @@ pub struct SpriteBatcher {
     instance_capacity: usize,
     images: HashMap<u64, GpuImage>,
     rejected_images: HashSet<u64>,
+    #[cfg(feature = "materials")]
+    source_keys: HashMap<u64, (u64, Option<u64>)>,
     index_images: HashMap<u64, GpuTexture>,
     rejected_index_images: HashSet<u64>,
     palettes: HashMap<u64, GpuTexture>,
@@ -225,6 +227,8 @@ impl SpriteBatcher {
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
             images: HashMap::new(),
             rejected_images: HashSet::new(),
+            #[cfg(feature = "materials")]
+            source_keys: HashMap::new(),
             index_images: HashMap::new(),
             rejected_index_images: HashSet::new(),
             palettes: HashMap::new(),
@@ -242,6 +246,8 @@ impl SpriteBatcher {
     /// use). Call on `AssetEvent::Modified` / `Unloaded`.
     pub fn invalidate_image(&mut self, image: u64) {
         self.images.remove(&image);
+        #[cfg(feature = "materials")]
+        self.source_keys.remove(&image);
         self.rejected_images.remove(&image);
         self.index_images.remove(&image);
         self.rejected_index_images.remove(&image);
@@ -325,6 +331,14 @@ impl SpriteBatcher {
             bytemuck::cast_slice(&view.view_proj().to_cols_array()),
         );
 
+        #[cfg(feature = "materials")]
+        sort_by_binding(sprites, &mut self.order, |s| {
+            self.source_keys
+                .get(&s.image.id().raw())
+                .copied()
+                .unwrap_or_else(|| original_binding(s))
+        });
+        #[cfg(not(feature = "materials"))]
         sort_draw_order(sprites, &mut self.order);
 
         let (view_min, view_max) = view.world_bounds();
@@ -527,6 +541,78 @@ impl SpriteBatcher {
         }
     }
 
+    #[cfg(feature = "materials")]
+    pub(crate) fn surface_inputs(
+        &mut self,
+        gpu: &GpuContext,
+        assets: &AssetServer,
+        s: &ExtractedSprite,
+    ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        let image = s.image.id().raw();
+        if let Some(p) = &s.palette {
+            self.ensure_indexed(gpu, &s.image, &p.palette, assets)?;
+            Some((
+                self.index_images[&image].view.clone(),
+                self.palettes[&p.palette.id().raw()].view.clone(),
+            ))
+        } else {
+            self.ensure_plain_image(gpu, &s.image, assets)?;
+            let view = self.images[&image]
+                ._texture
+                .create_view(&Default::default());
+            Some((view.clone(), view))
+        }
+    }
+    #[cfg(feature = "materials")]
+    pub(crate) fn surface_page(
+        &mut self,
+        gpu: &GpuContext,
+        h: &Handle<ImageAsset>,
+        size: UVec2,
+        sort: (u64, Option<u64>),
+    ) -> wgpu::TextureView {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material albedo atlas"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material albedo"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.images.insert(
+            h.id().raw(),
+            GpuImage {
+                _texture: texture,
+                bind_group,
+                size,
+                #[cfg(feature = "glyph-atlas")]
+                msdf: false,
+            },
+        );
+        self.source_keys.insert(h.id().raw(), sort);
+        view
+    }
     fn upload(
         &self,
         gpu: &GpuContext,
@@ -773,16 +859,28 @@ fn create_sprite_pipeline(
 /// Fills `order` with indices into `sprites` in draw order:
 /// `(sort_key, image id, palette id, stable id)` (plain RGBA before indexed for the same
 /// image), with a stable sort so fully identical entries keep extraction order.
+fn original_binding(s: &ExtractedSprite) -> (u64, Option<u64>) {
+    (
+        s.image.id().raw(),
+        s.palette.as_ref().map(|p| p.palette.id().raw()),
+    )
+}
+#[cfg(any(test, not(feature = "materials")))]
 fn sort_draw_order(sprites: &[ExtractedSprite], order: &mut Vec<u32>) {
+    sort_by_binding(sprites, order, original_binding);
+}
+fn sort_by_binding(
+    sprites: &[ExtractedSprite],
+    order: &mut Vec<u32>,
+    binding: impl Fn(&ExtractedSprite) -> (u64, Option<u64>),
+) {
     order.clear();
     order.extend(0..sprites.len() as u32);
     order.sort_by(|&a, &b| {
         let (a, b) = (&sprites[a as usize], &sprites[b as usize]);
-        let palette = |s: &ExtractedSprite| s.palette.as_ref().map(|p| p.palette.id().raw());
         a.sort_key
             .cmp(&b.sort_key)
-            .then_with(|| a.image.id().raw().cmp(&b.image.id().raw()))
-            .then_with(|| palette(a).cmp(&palette(b)))
+            .then_with(|| binding(a).cmp(&binding(b)))
             .then_with(|| a.stable_id.cmp(&b.stable_id))
     });
 }

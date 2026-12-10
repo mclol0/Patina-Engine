@@ -1376,3 +1376,173 @@ fn scene_material_entity_loads_applies_overrides_and_detaches_when_hidden() {
     app.tick_frame_with_dt(std::time::Duration::from_millis(16));
     assert_eq!(sample(&app), raw);
 }
+
+#[cfg(feature = "materials")]
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs GPU readback")]
+fn surface_material_isolated_frames_use_palette_row_uv_hook_and_stable_painter_order() {
+    use engine_render::material::{
+        ExtractedSurfaces, MaterialDef, MaterialLibrary, Parameter, SurfaceBudget,
+    };
+    let vp = tiny_viewport();
+    let mut rw = Resources::new();
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: TINY_LOGICAL.as_vec2() * 0.5,
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+    let mut server = AssetServer::new("");
+    let image = server.insert(image(4, 1, &[R, W, G, B]));
+    let index = server.insert(ImageAsset {
+        width: 2,
+        height: 1,
+        rgba8: vec![0, 0, 0, 255, 1, 0, 0, 255],
+    });
+    let palette = server.insert(engine_assets::PaletteAsset {
+        colors_per_row: 2,
+        row_count: 2,
+        rgba8: [B, R, G, W].into_iter().flatten().collect(),
+    });
+    let first = |x, id| {
+        let mut s = sprite(&image, x, 4., RenderLayer::ACTORS, id);
+        s.source_rect = Some(SpriteRect::new(0, 0, 2, 1));
+        s
+    };
+    let mut neighbor = first(12., 3);
+    neighbor.source_rect = Some(SpriteRect::new(2, 0, 2, 1));
+    let mut indexed = sprite(&index, 16., 4., RenderLayer::ACTORS, 4);
+    indexed.palette = Some(engine_render::SpritePalette::new(palette, 1));
+    rw.insert(ExtractedSprites {
+        sprites: vec![
+            first(4., 1),
+            first(8., 2),
+            neighbor,
+            indexed,
+            first(20., 5),
+            first(20., 6),
+        ],
+    });
+    let mut lib = MaterialLibrary::default();
+    let def: MaterialDef = serde_json::from_str(include_str!(
+        "../../../testdata/materials/ink.material.json"
+    ))
+    .unwrap();
+    let hook = include_str!("../../../testdata/materials/ink.wgsl");
+    lib.queue(def.clone(), hook.into(), vec![]).unwrap();
+    let mut res = Resources::new();
+    res.insert(server);
+    res.insert(lib);
+    let mut r = Renderer::new(gpu(), None, &vp);
+    let frame = |r: &mut Renderer, rw: &Resources, res: &Resources| {
+        render_to(r, rw, res, TINY_LOGICAL, wgpu::TextureFormat::Rgba8Unorm).1
+    };
+    let baseline = frame(&mut r, &rw, &res);
+    let lib = res.get::<MaterialLibrary>().unwrap();
+    let binding = lib
+        .surface(
+            "ink",
+            &[
+                ("color".into(), Parameter::Vec4([0.5, 1., 0.25, 1.])),
+                ("mirror".into(), Parameter::Float(1.)),
+            ]
+            .into(),
+        )
+        .unwrap();
+    let mut selected = ExtractedSurfaces::default();
+    selected.bind(0..1, &binding);
+    selected.bind(2..5, &binding);
+    rw.insert(selected);
+    let result = frame(&mut r, &rw, &res);
+    for (x, expected) in [
+        (4, [128, 255, 64, 255]),
+        (5, [128, 0, 0, 255]),
+        (8, R),
+        (9, W),
+        (12, [0, 0, 64, 255]),
+        (13, G),
+        (16, [128, 255, 64, 255]),
+        (17, G),
+        (20, R),
+        (21, W),
+    ] {
+        assert_eq!(pixel(&result, TINY_LOGICAL.x, x, 4), expected, "x={x}");
+    }
+    assert_eq!(frame(&mut r, &rw, &res), result);
+    assert_eq!(res.get::<MaterialLibrary>().unwrap().compile_count(), 1);
+
+    let mut look = ExtractedLook {
+        settings: LookSettings::default(),
+        globals: FrameGlobals::default(),
+        reduced_motion: false,
+    };
+    look.settings.lighting.enabled = true;
+    rw.insert(look.clone());
+    rw.insert(engine_render::ExtractedLighting {
+        rig_is_reference: true,
+        ..Default::default()
+    });
+    assert_eq!(frame(&mut r, &rw, &res), result);
+    assert_eq!(
+        r.look_stats().active.lighting,
+        engine_render::LightingTier::Lit
+    );
+
+    look.settings.lighting.enabled = false;
+    look.settings.shadows.enabled = true;
+    rw.insert(look);
+    rw.insert(engine_render::ExtractedShadowCasters {
+        casters: vec![engine_render::ExtractedShadowCaster {
+            sprite: 0,
+            caster: engine_render::ShadowCaster::contact_only(),
+        }],
+    });
+    frame(&mut r, &rw, &res);
+    assert_eq!(r.look_stats().shadow_casters, 1);
+    let mask = engine_render::read_texture_r8(r.gpu(), r.shadow_mask().unwrap()).unwrap();
+    assert!(mask.iter().any(|x| *x != 0));
+    rw.remove::<ExtractedLook>();
+    res.get_mut::<MaterialLibrary>()
+        .unwrap()
+        .queue(def.clone(), "invalid token".into(), vec![])
+        .unwrap();
+    assert_eq!(frame(&mut r, &rw, &res), result);
+    assert!(res.get::<MaterialLibrary>().unwrap().error("ink").is_some());
+    let count = r.sprite_batcher().cached_image_count();
+    assert_eq!(count, 4, "two original uploads and two generated pages");
+    res.insert(SurfaceBudget(0));
+    assert_eq!(frame(&mut r, &rw, &res), baseline);
+    assert_eq!(
+        r.sprite_batcher().cached_image_count(),
+        2,
+        "generated handles retired"
+    );
+    res.remove::<SurfaceBudget>();
+    res.get_mut::<MaterialLibrary>()
+        .unwrap()
+        .queue(def, hook.into(), vec![])
+        .unwrap();
+    assert_eq!(
+        frame(&mut r, &rw, &res),
+        result,
+        "the corrected revision never flashes raw source"
+    );
+    let repaired = res.get::<MaterialLibrary>().unwrap();
+    assert!(repaired.error("ink").is_none());
+    assert_eq!(repaired.compile_count(), 3);
+    let replacement = repaired.surface("ink", &Default::default()).unwrap();
+    let mut bound = ExtractedSurfaces::default();
+    bound.bind(0..1, &replacement);
+    rw.insert(bound);
+    frame(&mut r, &rw, &res);
+    assert_eq!(r.sprite_batcher().cached_image_count(), 3);
+    let gigantic = res.get_mut::<AssetServer>().unwrap().insert(ImageAsset {
+        width: u32::MAX,
+        height: u32::MAX,
+        rgba8: Vec::new(),
+    });
+    rw.get_mut::<ExtractedSprites>().unwrap().sprites[0].image = gigantic;
+    frame(&mut r, &rw, &res);
+    assert_eq!(r.sprite_batcher().cached_image_count(), 2);
+}

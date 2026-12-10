@@ -315,7 +315,10 @@ impl ComponentRegistry {
             reg.register(crate::sprite_source::tile_descriptor());
         }
         #[cfg(feature = "materials")]
-        reg.register(crate::material::descriptor());
+        {
+            reg.register(crate::material::descriptor());
+            reg.register(crate::material::tile_filter_descriptor());
+        }
         reg.register(crate::collider::descriptor());
         #[cfg(feature = "animator")]
         reg.register(crate::animator::descriptor());

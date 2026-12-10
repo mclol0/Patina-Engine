@@ -1,4 +1,4 @@
-//! Reflected 2D post-material bindings on authored scene entities.
+//! Reflected 2D sprite, tile and post-material bindings on authored scene entities.
 use crate::{ComponentDescriptor, FieldKind, FieldSpec, registry::JsonField};
 use engine_material::Parameter;
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ pub fn definition_schema() -> Value {
     let name = json!({"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_]{0,79}$"});
     json!({"type":"object","required":["id","shader","stage"],"additionalProperties":false,"properties":{
         "id":name,"shader":{"type":"string","description":"Project-relative .wgsl path."},
-        "stage":{"enum":["post_lights","post_contact_shadows","post_bloom","post_depth_of_field","post_fog"]},
+        "stage":{"enum":["surface","post_lights","post_contact_shadows","post_bloom","post_depth_of_field","post_fog"]},
         "blend":{"enum":["replace","alpha","add"],"default":"replace"},"vertex_hook":{"type":"boolean","default":false},
         "uniforms":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["name","default"],"properties":{"name":name,"default":parameter_schema()}}},
         "textures":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{"name":name,"path":{"type":"string"}}}}
@@ -35,7 +35,7 @@ pub fn descriptor() -> ComponentDescriptor {
                 name: "material",
                 label: "Material asset",
                 category: "Rendering",
-                tooltip: "Project-relative *.material.json defining this post effect.",
+                tooltip: "Project-relative .material.json defining a sprite/tile surface or a post effect.",
                 default_value: || json!(""),
                 step: None,
                 hidden: false,
@@ -83,6 +83,53 @@ pub fn descriptor() -> ComponentDescriptor {
                 return Err("invalid material asset path".into());
             }
             world.insert_one(e, data).map_err(|e| e.to_string())
+        },
+    }
+}
+
+pub const TILE_FILTER: &str = "engine.tile_surface_filter";
+pub fn tile_filter_descriptor() -> ComponentDescriptor {
+    use engine_material::TileSurfaceFilter;
+    ComponentDescriptor {
+        stable_id: TILE_FILTER,
+        display_name: "Surface material tile selection",
+        category: "Rendering",
+        fields: &[
+            FieldSpec {
+                name: "layer",
+                label: "Tile layer",
+                category: "Rendering",
+                tooltip: "Authored layer name, or empty for all layers.",
+                step: None,
+                hidden: false,
+                default_value: || json!(""),
+                kind: FieldKind::String,
+            },
+            FieldSpec {
+                name: "tile_id",
+                label: "Tile ID",
+                category: "Rendering",
+                tooltip: "Authored tileset ID to shade. -1 selects every tile.",
+                step: None,
+                hidden: false,
+                default_value: || json!(-1),
+                kind: FieldKind::Int {
+                    min: Some(-1),
+                    max: Some(i32::MAX as i64),
+                },
+            },
+        ],
+        default_json: || json!(TileSurfaceFilter::default()),
+        serialize_entity: |world, e| {
+            serde_json::to_value(&*world.get::<&TileSurfaceFilter>(e).ok()?).ok()
+        },
+        apply_to_entity: |world, e, v| {
+            let filter: TileSurfaceFilter =
+                serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+            if filter.tile_id < -1 {
+                return Err("expected an authored tile ID or -1".into());
+            }
+            world.insert_one(e, filter).map_err(|e| e.to_string())
         },
     }
 }

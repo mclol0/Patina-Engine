@@ -207,6 +207,8 @@ pub struct Renderer {
     oblique: Option<crate::oblique::ObliquePass>,
     look: LookPasses,
     post_registry: crate::post_registry::PostPassRegistry,
+    #[cfg(feature = "materials")]
+    surfaces: crate::material::SurfaceCache,
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
     ui_layer: Option<UiLayer>,
@@ -261,6 +263,8 @@ impl Renderer {
             oblique: None,
             look: LookPasses::default(),
             post_registry: Default::default(),
+            #[cfg(feature = "materials")]
+            surfaces: Default::default(),
             composites: Vec::new(),
             ui_target: None,
             ui_layer: None,
@@ -657,9 +661,25 @@ impl Renderer {
         let oblique_data = oblique_data.filter(|_| !route_a2);
         #[cfg(feature = "materials")]
         if let Some(library) = res.get::<crate::material::MaterialLibrary>() {
-            self.post_registry.warm_materials(&self.gpu, library);
+            self.post_registry
+                .warm_materials(&self.gpu, library, render_world.get());
         }
         let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
+        #[cfg(feature = "materials")]
+        let surface_sprites = self.surfaces.prepare(
+            &self.gpu,
+            &self.post_registry,
+            &mut self.sprites,
+            assets,
+            sprites,
+            render_world.get(),
+            res.get::<crate::material::SurfaceBudget>()
+                .map_or_else(|| crate::material::SurfaceBudget::default().0, |b| b.0),
+        );
+        #[cfg(feature = "materials")]
+        let source_sprites = sprites;
+        #[cfg(feature = "materials")]
+        let sprites = surface_sprites.as_deref().unwrap_or(sprites);
         let extras = res.get::<crate::PostEffects>();
         #[cfg(feature = "materials")]
         let merged = res
@@ -760,6 +780,8 @@ impl Renderer {
                 casters,
                 lights,
                 sprites,
+                #[cfg(feature = "materials")]
+                source_sprites,
                 assets,
                 lighting,
                 oblique: oblique_data,
@@ -847,6 +869,9 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("engine_render_frame"),
             });
+        #[cfg(feature = "materials")]
+        let mut draw_calls = self.surfaces.draws;
+        #[cfg(not(feature = "materials"))]
         let mut draw_calls = 0;
         let mut ui_stats = SpritePrepareStats::default();
         for phase in RenderPhase::ORDERED {

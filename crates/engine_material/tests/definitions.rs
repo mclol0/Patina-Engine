@@ -1,6 +1,6 @@
 use engine_material::{MaterialDef, Parameter};
 use std::collections::BTreeMap;
-const DEMOS: [(&str, &str); 3] = [
+const DEMOS: [(&str, &str); 4] = [
     (
         include_str!("../../../testdata/materials/water.material.json"),
         include_str!("../../../testdata/materials/water.wgsl"),
@@ -12,6 +12,10 @@ const DEMOS: [(&str, &str); 3] = [
     (
         include_str!("../../../testdata/materials/damage.material.json"),
         include_str!("../../../testdata/materials/damage.wgsl"),
+    ),
+    (
+        include_str!("../../../testdata/materials/ink.material.json"),
+        include_str!("../../../testdata/materials/ink.wgsl"),
     ),
 ];
 #[test]

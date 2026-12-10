@@ -2,20 +2,25 @@
 //! registered pass using typed overrides. Desktop asset revisions use the same path.
 mod assets;
 mod gpu;
+mod surface;
 use crate::{RegisteredPostPass, RenderPhase};
 pub use assets::MaterialPlugin;
 use engine_assets::ImageAsset;
 use engine_core::Color;
 pub use engine_material::{
-    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, UniformDef,
+    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, TileSurfaceFilter,
+    UniformDef,
 };
-pub(crate) use gpu::PipelineUpdates;
+pub(crate) use gpu::{PipelineUpdates, SurfacePrograms};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+pub(crate) use surface::SurfaceCache;
+pub use surface::{ExtractedSurfaces, SurfaceBinding, SurfaceBudget};
 
 pub(super) struct Request {
+    preloaded: bool,
     revision: u64,
     def: MaterialDef,
     source: String,
@@ -25,6 +30,7 @@ pub(super) struct Request {
 #[derive(Default)]
 struct Receipt {
     installed: Option<MaterialDef>,
+    generation: u64,
     error: Option<String>,
 }
 #[derive(Default)]
@@ -37,6 +43,7 @@ struct Reports {
 pub struct MaterialLibrary {
     requests: BTreeMap<String, Request>,
     files: BTreeMap<String, assets::TrackedFile>,
+    pub(crate) surface_entities: BTreeMap<u64, SurfaceBinding>,
     pub(crate) scene_passes: BTreeMap<RenderPhase, RegisteredPostPass>,
     reports: Arc<Mutex<Reports>>,
 }
@@ -49,6 +56,16 @@ impl MaterialLibrary {
         source: String,
         images: Vec<ImageAsset>,
     ) -> Result<(), String> {
+        self.enqueue(def, source, images, true)
+    }
+
+    fn enqueue(
+        &mut self,
+        def: MaterialDef,
+        source: String,
+        images: Vec<ImageAsset>,
+        preloaded: bool,
+    ) -> Result<(), String> {
         def.validate()?;
         if images.len() != def.textures.len() {
             return Err(format!(
@@ -58,7 +75,8 @@ impl MaterialLibrary {
                 images.len()
             ));
         }
-        if let Some(old) = self.requests.get(&def.id)
+        let preloaded = preloaded || self.requests.get(&def.id).is_some_and(|r| r.preloaded);
+        if let Some(old) = self.requests.get_mut(&def.id)
             && old.def == def
             && old.source == source
             && old
@@ -67,11 +85,13 @@ impl MaterialLibrary {
                 .zip(&images)
                 .all(|(a, b)| a.width == b.width && a.height == b.height && a.rgba8 == b.rgba8)
         {
+            old.preloaded = preloaded;
             return Ok(());
         }
         self.requests.insert(
             def.id.clone(),
             Request {
+                preloaded,
                 revision: crate::post::next_generation(),
                 def,
                 source,
@@ -114,6 +134,7 @@ impl MaterialLibrary {
             .ok_or_else(|| format!("{id} is not ready"))?;
         let [parameters, [r, g, b, a]] = def.parameters(overrides)?;
         let phase = match def.stage {
+            Stage::Surface => return Err(format!("{id} is a sprite or tile surface material")),
             Stage::PostLights => RenderPhase::PostLights,
             Stage::PostBloom => RenderPhase::PostBloom,
             Stage::PostFog => RenderPhase::PostFog,

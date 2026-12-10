@@ -10,6 +10,7 @@ description = "LDtk tilemap loader, multi-layer chunked rendering, animated tile
 workspace = true
 
 [features]
+materials = ["engine_render/materials"]
 scene = ["dep:engine_scene"]
 aseprite-native = ["dep:engine_aseprite", "engine_scene?/sprite-source"]
 terrain = ["engine_scene/terrain"]

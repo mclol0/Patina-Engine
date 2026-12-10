@@ -240,6 +240,8 @@ impl TilemapConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ChunkTile {
+    #[cfg(feature = "materials")]
+    tile_id: i32,
     #[cfg(feature = "terrain")]
     cell: IVec2,
     position: Vec2,
@@ -416,6 +418,8 @@ impl Tilemap {
                     chunk.min = chunk.min.min(position);
                     chunk.max = chunk.max.max(position + size);
                     chunk.tiles.push(ChunkTile {
+                        #[cfg(feature = "materials")]
+                        tile_id: tile.tile_id,
                         #[cfg(feature = "terrain")]
                         cell: IVec2::new(
                             (i64::from(tile.px.x).div_euclid(i64::from(layer.grid_size.max(1))))
@@ -528,6 +532,23 @@ impl Tilemap {
         out: &mut Vec<ExtractedSprite>,
         params: &TileExtractParams,
     ) -> usize {
+        self.extract_selected(
+            out,
+            params,
+            #[cfg(feature = "materials")]
+            None,
+        )
+    }
+    pub(super) fn extract_selected(
+        &self,
+        out: &mut Vec<ExtractedSprite>,
+        params: &TileExtractParams,
+        #[cfg(feature = "materials")] mut material: Option<(
+            &engine_render::material::SurfaceBinding,
+            &engine_render::material::TileSurfaceFilter,
+            &mut engine_render::material::ExtractedSurfaces,
+        )>,
+    ) -> usize {
         let mut drawn = 0;
         let atlas_scale = self.config.atlas_scale.max(1);
         let tile_linear = if atlas_scale == 1 {
@@ -588,6 +609,12 @@ impl Tilemap {
                     let pivot = rect.size().as_vec2() * 0.5;
                     let logical_half = logical_size * 0.5;
                     let sort_key = settings.sort_key(position.y + logical_size.y, layer.draw_index);
+                    #[cfg(feature = "materials")]
+                    if let Some((binding, filter, output)) = &mut material
+                        && filter.matches(&layer.identifier, tile.tile_id)
+                    {
+                        output.bind(out.len()..out.len() + 1, binding);
+                    }
                     out.push(ExtractedSprite {
                         image: image.clone(),
                         source_rect: Some(rect),

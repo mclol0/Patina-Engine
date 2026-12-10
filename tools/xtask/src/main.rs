@@ -541,6 +541,14 @@ fn build_web_example_target(
                 .map_err(|e| e.to_string())?;
         }
     }
+    if example == "dye_house" {
+        let dest = out_dir.join("assets");
+        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        for name in ["ink.material.json", "ink.wgsl"] {
+            fs::copy(root.join("testdata/materials").join(name), dest.join(name))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     if example == "aseprite_desk" {
         let dest = out_dir.join("assets");
         fs::create_dir_all(&dest).map_err(|e| e.to_string())?;

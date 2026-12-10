@@ -10,6 +10,35 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Keep a replaced surface only as long as an already-extracted draw still needs
+/// its old parameter layout. The next extraction uses the newly installed revision.
+#[derive(Default)]
+pub(crate) struct SurfacePrograms {
+    current: HashMap<String, (u64, CustomProgram)>,
+    replaced: HashMap<String, (u64, CustomProgram)>,
+}
+impl SurfacePrograms {
+    pub(crate) fn get(&self, name: &str, revision: u64) -> Option<&CustomProgram> {
+        [self.current.get(name), self.replaced.get(name)]
+            .into_iter()
+            .flatten()
+            .find_map(|(v, p)| (*v == revision).then_some(p))
+    }
+    pub(crate) fn finish_install(&mut self, active: Option<&super::ExtractedSurfaces>) {
+        self.replaced
+            .retain(|name, (revision, _)| active.is_some_and(|s| s.uses(name, *revision)));
+    }
+    fn install(&mut self, name: String, revision: u64, program: CustomProgram) {
+        if let Some(old) = self.current.insert(name.clone(), (revision, program)) {
+            self.replaced.insert(name, old);
+        }
+    }
+    fn remove(&mut self, name: &str) {
+        self.current.remove(name);
+        self.replaced.remove(name);
+    }
+}
+
 struct Completion {
     id: String,
     revision: u64,
@@ -26,9 +55,20 @@ impl PipelineUpdates {
         &mut self,
         gpu: &GpuContext,
         layout: &wgpu::BindGroupLayout,
+        surface_layout: &wgpu::BindGroupLayout,
         programs: &mut HashMap<String, CustomProgram>,
+        surfaces: &mut SurfacePrograms,
         lib: &MaterialLibrary,
     ) {
+        self.seen.retain(|id, _| {
+            if lib.requests.contains_key(id) {
+                return true;
+            }
+            let name = format!("material/{id}");
+            programs.remove(&name);
+            surfaces.remove(&name);
+            false
+        });
         for (id, req) in &lib.requests {
             if self.seen.get(id) == Some(&req.revision) {
                 continue;
@@ -38,7 +78,12 @@ impl PipelineUpdates {
             let ready = Arc::clone(&self.complete);
             let id = id.clone();
             let revision = req.revision;
-            let result = compile(gpu, layout, req);
+            let group = if req.def.stage == engine_material::Stage::Surface {
+                surface_layout
+            } else {
+                layout
+            };
+            let result = compile(gpu, group, req);
             let finish = async move {
                 let result = match result {
                     Ok(f) => f.await,
@@ -67,7 +112,15 @@ impl PipelineUpdates {
             let receipt = reports.entries.entry(done.id.clone()).or_default();
             match done.result {
                 Ok(program) => {
-                    programs.insert(format!("material/{}", done.id), program);
+                    let name = format!("material/{}", done.id);
+                    if req.def.stage == engine_material::Stage::Surface {
+                        programs.remove(&name);
+                        surfaces.install(name, req.revision, program);
+                    } else {
+                        surfaces.remove(&name);
+                        programs.insert(name, program);
+                    }
+                    receipt.generation = req.revision;
                     receipt.installed = Some(req.def.clone());
                     receipt.error = None;
                 }
@@ -166,7 +219,11 @@ fn compile(
         &layouts[..1 + usize::from(group.is_some())],
         "fs_material",
         PostTarget::FORMAT,
-        blend,
+        if def.stage == engine_material::Stage::Surface {
+            None
+        } else {
+            blend
+        },
     );
     let validation = scope.pop();
     let name = format!("{} ({})", def.id, def.shader);

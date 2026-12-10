@@ -39,6 +39,8 @@ pub(crate) struct LookFrame<'a> {
     pub casters: &'a [ExtractedShadowCaster],
     pub lights: &'a [ExtractedLight],
     pub sprites: &'a [ExtractedSprite],
+    #[cfg(feature = "materials")]
+    pub source_sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
     pub world2d: bool,
     pub period: i64,
@@ -47,6 +49,17 @@ pub(crate) struct LookFrame<'a> {
     pub lit: &'a [ExtractedLitSprite],
     /// Lighting counters of the extracted data.
     pub lighting: LightingFrameStats,
+}
+
+impl<'a> LookFrame<'a> {
+    /// Proxy geometry and implicit alpha bounds belong to the authored art. Surface
+    /// shading changes its displayed albedo independently of the physical caster.
+    pub fn caster_sprites(&self) -> &'a [ExtractedSprite] {
+        #[cfg(feature = "materials")]
+        return self.source_sprites;
+        #[cfg(not(feature = "materials"))]
+        self.sprites
+    }
 }
 
 #[derive(Debug, Default)]
@@ -136,7 +149,7 @@ impl LookPasses {
                             settings: &look.settings.lighting,
                         }),
                         casters: f.casters,
-                        sprites: f.sprites,
+                        sprites: f.caster_sprites(),
                         batcher,
                         assets: f.assets,
                     },

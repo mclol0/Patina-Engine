@@ -686,8 +686,13 @@ impl AssetServer {
         &self.manifest
     }
 
-    /// Inserts an already-constructed `Asset` (procedural placeholder art, unit-test fixtures)
-    /// and immediately queues `AssetEvent::Loaded`.
+    /// Allocate a unique texture identity for a renderer-owned GPU image. The renderer
+    /// stores and releases the texture; it has no CPU image payload or load events.
+    pub fn gpu_image_handle(&self) -> Handle<ImageAsset> {
+        Handle::new(self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Inserts a constructed asset and immediately queues `AssetEvent::Loaded`.
     pub fn insert<T: Asset>(&mut self, asset: T) -> Handle<T> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = Handle::new(id);

@@ -193,6 +193,12 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
         (t.fixed_tick_count(), fixed_hz(t.fixed_delta_secs()))
     });
     let animate_palettes = palette_cycles_enabled(res, render_world);
+    #[cfg(feature = "materials")]
+    let mut surfaces = render_world
+        .remove::<engine_render::material::ExtractedSurfaces>()
+        .unwrap_or_default();
+    #[cfg(feature = "materials")]
+    let library = res.get::<engine_render::material::MaterialLibrary>();
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     let before = out.sprites.len();
     let mut chunks = 0;
@@ -215,9 +221,25 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
             id_salt: u64::from(entity.id()),
             animate_palettes,
         };
+        #[cfg(feature = "materials")]
+        if let Some(binding) = library.and_then(|l| l.entity_surface(entity)) {
+            let default = engine_render::material::TileSurfaceFilter::default();
+            let selection = world
+                .get::<&engine_render::material::TileSurfaceFilter>(entity)
+                .ok();
+            let filter = selection.as_deref().unwrap_or(&default);
+            chunks += tilemap.extract_selected(
+                &mut out.sprites,
+                &params,
+                Some((binding, filter, &mut surfaces)),
+            );
+            continue;
+        }
         chunks += tilemap.extract_into(&mut out.sprites, &params);
     }
     let tiles = out.sprites.len() - before;
+    #[cfg(feature = "materials")]
+    render_world.insert(surfaces);
     render_world.insert(TilemapExtractStats { chunks, tiles });
 }
 

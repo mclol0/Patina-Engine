@@ -85,6 +85,8 @@ impl Tilemap {
                     raw.grid_size,
                 );
                 Some(ChunkTile {
+                    #[cfg(feature = "materials")]
+                    tile_id: tile - 1,
                     cell,
                     position: cell.as_vec2() * tile_size,
                     rect,

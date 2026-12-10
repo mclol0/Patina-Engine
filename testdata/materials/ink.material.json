@@ -1,0 +1,11 @@
+{
+  "id": "ink",
+  "shader": "ink.wgsl",
+  "stage": "surface",
+  "blend": "replace",
+  "vertex_hook": true,
+  "uniforms": [
+    {"name": "color", "default": [0.78, 0.31, 0.18, 1.0]},
+    {"name": "mirror", "default": 0.0}
+  ]
+}

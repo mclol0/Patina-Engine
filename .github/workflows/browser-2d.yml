@@ -26,6 +26,8 @@ jobs:
             verify: tools/animator_verify/courier.mjs
           - example: signal_ferry
             verify: tools/input_verify/ferry.mjs
+          - example: dye_house
+            verify: tools/material_verify/dye.mjs
           - example: echo_quarry
             verify: tools/audio_verify/quarry.mjs
           - example: authored_scene
