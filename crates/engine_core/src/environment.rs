@@ -4,11 +4,10 @@
 //! camera read for "what time is it and what is the weather like here".
 //!
 //! - [`EnvironmentPlugin`] writes the clock part from the [`WorldClock`] resource.
-//! - The atmosphere system (planned; server-simulated and deterministic) will write the weather
-//!   part through [`Environment::set_weather`]. Until then the weather stays clear and calm.
+//! - [`crate::AtmospherePlugin`] writes weather from game-authored fixed-tick fronts.
 //! - The weather here is the summary at the view's location; per-region state stays inside the
 //!   atmosphere system.
-//! - 2D passes do not read it yet; from ADR-0010 M6 on, 3D atmosphere (`mesh3d`) reads `fog_density`, `cloud_cover`, and `clock()`, so without an active `Camera3d` adding the plugin changes no pixel.
+//! - Configured 2D atmosphere scales scene fog by weather density (ADR-0008 §9).
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -53,6 +52,8 @@ pub struct WeatherState {
     pub precipitation_rate: f32,
     /// Fog density, `0` clear ..= `1` the densest the game renders. Default `0`.
     pub fog_density: f32,
+    /// Optional artist sRGB fog tint. Older presets fall back to the scene fog colour.
+    pub fog_tint: Option<[u8; 3]>,
     /// Wind in lighting space (X, Y, H), in world px per second. Default zero.
     pub wind: Vec3,
     /// Air temperature in degrees Celsius. Default `15.0` (the ISA standard atmosphere).
@@ -72,6 +73,7 @@ impl WeatherState {
         precipitation: PrecipitationKind::None,
         precipitation_rate: 0.0,
         fog_density: 0.0,
+        fog_tint: None,
         wind: Vec3::ZERO,
         temperature_c: 15.0,
         humidity: 0.5,
@@ -101,6 +103,7 @@ impl WeatherState {
             precipitation: self.precipitation,
             precipitation_rate,
             fog_density: unit(self.fog_density, clear.fog_density),
+            fog_tint: self.fog_tint,
             wind: if self.wind.is_finite() {
                 self.wind
             } else {
@@ -177,7 +180,7 @@ impl Default for ClockSnapshot {
 ///
 /// Consumers only read it. Writers go through [`set_clock`](Self::set_clock) and
 /// [`set_weather`](Self::set_weather) so the change counters stay honest: the
-/// [`EnvironmentPlugin`] writes the clock, and the atmosphere system (planned) the weather.
+/// [`EnvironmentPlugin`] writes the clock, and the atmosphere system the weather.
 ///
 /// Deserialising re-sanitises the weather; the clock snapshot is taken as is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,7 +337,11 @@ struct EnvironmentSystemsInstalled;
 
 impl Plugin for EnvironmentPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Environment::from_clock(&self.clock));
+        let weather = app
+            .resources
+            .get::<crate::Atmosphere>()
+            .map_or(WeatherState::CLEAR, crate::Atmosphere::weather);
+        app.insert_resource(Environment::new(self.clock.snapshot(), weather));
         app.insert_resource(self.clock.clone());
         if app.resources.contains::<EnvironmentSystemsInstalled>() {
             log::warn!(

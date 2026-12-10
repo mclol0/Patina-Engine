@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Game-authored, deterministic 2D weather fronts with fixed-tick holds, blends and replay seeks. Installing `AtmospherePlugin` applies the simulated fog density and optional sRGB fog tint during look extraction.
+
 ### Changed — Repository Renamed to **Patina Engine** (`Patina-Engine`) & Documentation Refresh
 - **Repository & Metadata (`Cargo.toml`, `crates/engine/Cargo.toml`):** Updated repository and homepage URLs from `RustEngine` to <https://github.com/mclol0/Patina-Engine> and added searchable crate description, keywords, categories, and `README.md` linkage.
 - **Documentation & Stale-File Cleanup:** Added [`README.md`](README.md) (searchable overview, quick start, Cargo feature flags, 20-crate + 2-tool workspace guide, Brotli `.wasm` table, and ADR index) and [`TODO.md`](TODO.md) (prioritized roadmap across Phase 2 3D `M7`–`M9`, 2D proxy lighting `L2b`–`L10`, atmosphere/particles/post-FX v2, sans-I/O multiplayer `N1`–`N3`, Patina Studio `E2`–`E4`, and rolling debugger `S2`–`S4`); refreshed [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`STATUS.md`](STATUS.md); removed obsolete Nov 30 bootstrap files (`carbon-engine-prompt.md` and `ENGINE_REQUESTS.md`).

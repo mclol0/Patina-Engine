@@ -87,9 +87,9 @@ Lighting, particles, weather, positional audio, camera feel and the future mesh 
 Adopted 2026-12-08 (hub #2186, ruled in #2188).
 
 - **What `fog_density` means:** `WeatherState::fog_density` is a normalised scalar with no physical unit. 0 is clear and 1 is the densest fog the game renders. Each renderer maps it with its own settings:
-  - **2D:** effective `PostFog` opacity is `FogSettings::opacity × WeatherState::fog_density`. This mapping lands with P5; until then 2D `PostFog` does not read `WeatherState`.
+  - **2D:** effective `PostFog` opacity is `FogSettings::opacity × WeatherState::fog_density`. `AtmospherePlugin` opts into this mapping. A clock-only environment retains authored fog. Games supply a sequence of weather presets with hold and transition durations in fixed ticks through `Atmosphere::new`. The advance/seek API also runs on headless authorities.
   - **3D:** extinction is `max_extinction × fog_density`, with exponential height falloff (ADR-0010 M6).
-- **Height and colour:** fog height and falloff, and fog colour, are scene or look settings, not weather fields, until P5 promotes them into `WeatherState` v2. Fog colour follows `SkyLight` unless set.
+- **Height and colour:** 2D presets can supply an sRGB `WeatherState::fog_tint` override. Its default preserves the authored look colour. Height and falloff remain scene settings.
 - **CPU mirror:** M6 adds a GPU-free CPU mirror of its 3D fog formula, pinned with `f32::to_bits` on native and `wasm32-wasip1`, as M4 did for its shadow planner.
 - **Sun and sky:** §8 is unchanged. Renderers read `DirectionalLight` and `SkyLight` for sun, moon and sky colour and compute no sun arc from `WorldClock`. `WorldClock` may drive procedural phase, such as star rotation.
 - **One writer, many readers:**

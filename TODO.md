@@ -51,6 +51,15 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 
 ---
 
+### 2a. Fixed-step 2D collision and character movement
+
+- [ ] Implement a headless kinematic system in `engine_ecs` with subpixel AABBs, swept tile and static-body collision, wall sliding and character movement helpers.
+- [ ] Emit sensor enter/exit events and support overlap queries and nearest-hit raycasts with deterministic ordering.
+- [ ] Import caller-selected solid and sensor IntGrid codes from LDtk levels and scene documents, preserving signed origins and layer offsets.
+- [ ] Verify fixed-step ECS integration, high-speed movement, contact boundaries, triggers and deterministic replay on native and Wasm.
+
+---
+
 ### 3. Atmosphere Simulator, Shared GPU Particles, Post-FX v2 & Audio/Streaming (`ADR-0006`, `ADR-0008`)
 
 - [ ] **Post-FX v2 Unified Pass Registry & Transitions (`crates/engine_render/src/post.rs`, `phases.rs`):**
@@ -59,9 +68,9 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - Implement optional `PostContactShadows` and `PostDepthOfField` passes.
 - [ ] **Shared 2D/3D GPU Particle System (`crates/engine_render`):**
   - Build a WebGL2-safe instanced particle renderer (zero compute shaders, zero storage buffers) supporting 2D sprite & 3D billboard emitters, lifetime curves, bursts, and alpha/additive blending.
-- [ ] **Deterministic Atmosphere & Weather Simulator (`WeatherState` v2, `crates/engine_core`, `crates/engine_render`):**
-  - Ship the authoritative deterministic weather simulator (the sole runtime writer calling `Environment::set_weather`).
-  - Gate and wire 2D `PostFog` effective opacity (`FogSettings::opacity * WeatherState::fog_density`) without zeroing legacy static scene fog when weather is unconfigured, and finalize `M8` wetness/snow rules.
+- [x] **Deterministic 2D Atmosphere & Weather Simulator (`WeatherState` v2, `crates/engine_core`, `crates/engine_render`):**
+  - `AtmospherePlugin` publishes game-authored weather fronts in fixed ticks. Serialized forecasts can seek to an authority tick or resume across a loop.
+  - 2D fog uses authored opacity × weather density with an optional sRGB tint. Static scene fog is preserved when atmosphere is unconfigured. 3D material responses remain on track 1 (M8).
 - [ ] **Positional Audio & Web Streaming Music Decode (`crates/engine_audio`):**
   - Add 2D/2.5D listener distance attenuation and stereo panning.
   - Add chunked/streaming OGG Vorbis music decode on `wasm32` (preventing whole-track PCM allocation from growing the non-shrinking Wasm linear memory heap) and enforce a configurable resident decoded SFX byte cap.

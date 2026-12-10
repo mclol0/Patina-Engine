@@ -821,6 +821,44 @@ fn post_fog_and_vignette_match_mirror() {
         }
     }
 
+    // Authored opacity survives an EnvironmentPlugin-only game. Installing the
+    // simulator selects weather-scaled opacity, including a completely clear day.
+    {
+        use engine_core::{Atmosphere, Environment, WeatherState, World};
+
+        let mut rw = base_rw();
+        let mut settings = LookSettings {
+            quality: LookQuality::Medium,
+            ..Default::default()
+        };
+        settings.fog.enabled = true;
+        settings.fog.opacity = 0.5;
+        settings.fog.color = Color::BLACK;
+        res.insert(settings);
+        res.insert(Environment::default());
+        for (density, expected) in [(None, 128u8), (Some(0.0), 255), (Some(0.5), 191)] {
+            if let Some(density) = density {
+                let mut weather = WeatherState::CLEAR;
+                weather.fog_density = density;
+                weather.fog_tint = Some([0, 255, 0]);
+                res.get_mut::<Environment>().unwrap().set_weather(weather);
+                res.insert(Atmosphere::stationary(weather));
+            }
+            engine_render::extract_look(&World::new(), &res, &mut rw);
+            let (_, out) = render_to(
+                &mut renderer,
+                &rw,
+                &res,
+                TINY_OUT,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let p = pixel(&out, TINY_OUT.x, 30, 60);
+            assert!(p[0].abs_diff(expected) <= 1, "{density:?} {p:?}");
+            assert!(p[1].abs_diff(if density.is_some() { 255 } else { expected }) <= 1);
+            assert_eq!(res.get::<LookSettings>().unwrap().fog.opacity, 0.5);
+        }
+    }
+
     // 3. Noise fog + constant per art block + reduced_motion freeze + Modified re-upload:
     {
         let mut rw = base_rw();

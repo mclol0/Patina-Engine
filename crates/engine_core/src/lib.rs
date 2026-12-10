@@ -6,6 +6,7 @@
 //! key-value storage.
 
 pub mod app;
+pub mod atmosphere;
 pub mod color;
 pub mod debug_pause;
 pub mod environment;
@@ -22,6 +23,7 @@ pub mod world_clock;
 pub mod world_space;
 
 pub use app::{App, AppConfig, ExtractSystem, Plugin, RenderSystem, RunnerFn, SimSystem, Stage};
+pub use atmosphere::{Atmosphere, AtmospherePlugin, WeatherFront};
 pub use color::Color;
 pub use debug_pause::DebugPause;
 pub use environment::{

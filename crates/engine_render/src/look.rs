@@ -351,8 +351,18 @@ pub fn extract_look(world: &World, res: &Resources, render_world: &mut Resources
         render_world.remove::<ExtractedLook>();
         return;
     };
+    let mut settings = settings.clone();
+    if res.contains::<engine_core::Atmosphere>()
+        && let Some(env) = res.get::<engine_core::Environment>()
+    {
+        let weather = env.weather();
+        settings.fog.opacity *= weather.fog_density;
+        if let Some([r, g, b]) = weather.fog_tint {
+            settings.fog.color = Color::from_rgba8(r, g, b, 255);
+        }
+    }
     let look = ExtractedLook {
-        settings: settings.clone(),
+        settings,
         globals: FrameGlobals::from_time(res.get::<Time>()),
         reduced_motion: res
             .get::<ViewportConfig>()
