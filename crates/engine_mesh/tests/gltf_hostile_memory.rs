@@ -12,6 +12,8 @@
 //!   [`decode_glb_bytes_with_stats`] (while keeping any `Ok` result live!), and asserts tight peak
 //!   delta and absolute `VmHWM` bounds — calibrated first by an `8 MiB` positive-control case
 //!   proving `hwm_delta >= 7 MiB` so the meter is proven non-blind.
+//!   Desktop platforms without a peak-memory meter run the same functional corpus and report
+//!   that memory telemetry is unavailable.
 //! - **32-bit `wasm32-wasip1` fresh-instance runner (`tools/m2_verify/wasi_hostile_mem_m3.mjs`):**
 //!   Instantiates a **brand-new `WebAssembly.Instance` + `WASI`** per case against the same
 //!   pre-written `.glb` files (`PATINA_HOSTILE_CHILD_CASE`, `PATINA_HOSTILE_CHILD_GLB`), measuring
@@ -721,61 +723,68 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
 }
 
 /// Returns `(current_rss_or_wasm_bytes, high_water_mark_bytes)` without `unsafe`.
-fn current_memory_footprint_bytes() -> (usize, usize) {
+fn current_memory_footprint_bytes() -> Option<(usize, usize)> {
     #[cfg(target_arch = "wasm32")]
     {
         let bytes = core::arch::wasm32::memory_size::<0>().saturating_mul(65_536);
-        (bytes, bytes)
+        Some((bytes, bytes))
     }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
     {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let mut rss_bytes: usize = 0;
-        let mut hwm_bytes: usize = 0;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                let kb: usize = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                rss_bytes = kb.saturating_mul(1024);
-            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                let kb: usize = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                hwm_bytes = kb.saturating_mul(1024);
-            }
-        }
-        (rss_bytes, hwm_bytes)
+        let status = std::fs::read_to_string("/proc/self/status")
+            .expect("Linux memory gate needs /proc/self/status");
+        let bytes = |field: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|kb| kb.parse::<usize>().ok())
+                .and_then(|kb| kb.checked_mul(1024))
+                .unwrap_or_else(|| panic!("missing or invalid {field} in /proc/self/status"))
+        };
+        Some((bytes("VmRSS:"), bytes("VmHWM:")))
     }
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "linux")))]
     {
-        (0, 0)
+        None
     }
 }
 
+fn report_memory_delta(
+    case_name: &str,
+    file_bytes: usize,
+    before: Option<(usize, usize)>,
+) -> Option<usize> {
+    let Some(((rss_b, hwm_b), (rss_a, hwm_a))) = before.zip(current_memory_footprint_bytes())
+    else {
+        println!(
+            "[hostile_mem_child] case={case_name} file_bytes={file_bytes} memory_meter=unavailable on {}",
+            std::env::consts::OS
+        );
+        return None;
+    };
+    let rss_delta = rss_a.saturating_sub(rss_b);
+    let hwm_delta = hwm_a.saturating_sub(hwm_b);
+    println!(
+        "[hostile_mem_child] case={case_name} file_bytes={file_bytes} rss_before={rss_b} rss_after={rss_a} rss_delta={rss_delta} hwm_before={hwm_b} hwm_after={hwm_a} hwm_delta={hwm_delta}"
+    );
+    Some(hwm_delta)
+}
+
 fn run_calibration_8mib_child() {
-    let (rss_b, hwm_b) = current_memory_footprint_bytes();
+    let before = current_memory_footprint_bytes();
     let mut probe = vec![0x5Au8; 8 * 1024 * 1024];
     for i in (0..probe.len()).step_by(4096) {
         probe[i] = probe[i].wrapping_add(1);
     }
     std::hint::black_box(probe.as_slice());
-    let (rss_a, hwm_a) = current_memory_footprint_bytes();
+    if let Some(hwm_delta) = report_memory_delta("calibration_8mib", 0, before) {
+        assert!(
+            hwm_delta >= 7 * 1024 * 1024,
+            "8 MiB calibration measured only {hwm_delta} bytes"
+        );
+    }
     drop(probe);
-    let rss_delta = rss_a.saturating_sub(rss_b);
-    let hwm_delta = hwm_a.saturating_sub(hwm_b);
-    println!(
-        "[hostile_mem_child] case=calibration_8mib file_bytes=0 rss_before={rss_b} rss_after={rss_a} rss_delta={rss_delta} hwm_before={hwm_b} hwm_after={hwm_a} hwm_delta={hwm_delta}"
-    );
-    #[cfg(any(target_arch = "wasm32", target_os = "linux"))]
-    assert!(
-        hwm_delta >= 7 * 1024 * 1024,
-        "positive-control 8 MiB allocation calibration failed: meter reported hwm_delta={hwm_delta} B (< 7 MiB)!"
-    );
 }
 
 fn run_single_child_case(case_name: &str, glb_path: &Path) {
@@ -788,36 +797,31 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
         .unwrap_or_else(|e| panic!("failed to read child fixture {}: {e}", glb_path.display()));
     let file_bytes = glb_bytes.len();
 
-    let (rss_b, hwm_b) = current_memory_footprint_bytes();
+    let before = current_memory_footprint_bytes();
     let res = decode_glb_bytes_with_stats(&glb_bytes);
     std::hint::black_box(&res);
-    let (rss_a, hwm_a) = current_memory_footprint_bytes();
-
-    let rss_delta = rss_a.saturating_sub(rss_b);
-    let hwm_delta = hwm_a.saturating_sub(hwm_b);
-    println!(
-        "[hostile_mem_child] case={case_name} file_bytes={file_bytes} rss_before={rss_b} rss_after={rss_a} rss_delta={rss_delta} hwm_before={hwm_b} hwm_after={hwm_a} hwm_delta={hwm_delta}"
-    );
-
-    const MAX_HOSTILE_DECODER_DELTA: usize = 16 * 1024 * 1024; // 16 MiB strict decoder delta cap!
+    let peak = report_memory_delta(case_name, file_bytes, before);
+    let check_peak = |range: std::ops::RangeInclusive<usize>| {
+        if let Some(delta) = peak {
+            assert!(
+                range.contains(&delta),
+                "{case_name} measured {delta} peak bytes; expected {range:?}"
+            );
+        }
+    };
+    const MIB: usize = 1024 * 1024;
     match case_name {
         "extras_16mib" => {
             let (doc, _) = res.expect("extras_16mib must succeed via streaming IgnoredAny");
             assert!(doc.nodes.is_empty());
-            assert!(
-                hwm_delta < MAX_HOSTILE_DECODER_DELTA,
-                "extras_16mib hwm_delta {hwm_delta} >= {MAX_HOSTILE_DECODER_DELTA}"
-            );
+            check_peak(0..=16 * MIB - 1);
         }
         "aliased_1024_views_valid_png" => {
             let (doc, stats) =
                 res.expect("1,024 aliased bufferViews over valid 2x2 PNG must succeed");
             assert_eq!(doc.images.len(), MAX_GLTF_IMAGES);
             assert_eq!(stats.unique_png_decodes, 1);
-            assert!(
-                hwm_delta < MAX_HOSTILE_DECODER_DELTA,
-                "aliased_1024_views_valid_png hwm_delta {hwm_delta} >= {MAX_HOSTILE_DECODER_DELTA}"
-            );
+            check_peak(0..=16 * MIB - 1);
         }
         "nodes_16mib"
         | "children_4079x2049"
@@ -832,10 +836,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
                 matches!(err, GltfError::LimitExceeded(_) | GltfError::ImageDecode(_)),
                 "unexpected error variant on {case_name}: {err:?}"
             );
-            assert!(
-                hwm_delta < MAX_HOSTILE_DECODER_DELTA,
-                "{case_name} exceeded strict 16 MiB decoder delta cap: hwm_delta={hwm_delta} B"
-            );
+            check_peak(0..=16 * MIB - 1);
         }
         "max_budget_valid_glb" => {
             let (doc, stats) = res.expect("max_budget_valid_glb must decode cleanly");
@@ -844,10 +845,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             assert_eq!(doc.meshes[0].vertices.len(), MAX_GLTF_TOTAL_VERTICES);
             assert_eq!(doc.meshes[0].indices.len(), MAX_GLTF_TOTAL_INDICES);
             // Live payload = 272.96 MiB (`286,217,728 B`) -> decoder delta bounded to `270..=292 MiB`.
-            assert!(
-                (270 * 1024 * 1024..=292 * 1024 * 1024).contains(&hwm_delta),
-                "max_budget_valid_glb expected 270..=292 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
-            );
+            check_peak(270 * MIB..=292 * MIB);
         }
         "max_budget_no_tangent_consistent_uv" => {
             let (doc, stats) =
@@ -870,10 +868,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             );
             // Theoretical: `272.96 MiB` live + `27.66 MiB` single-orient weld-by-sort = `300.62 MiB`
             // (vs `440.7 MiB` native / `429.4 MiB` Wasm in R3's `HashMap`!). Enforce `295..=320 MiB`!
-            assert!(
-                (295 * 1024 * 1024..=320 * 1024 * 1024).contains(&hwm_delta),
-                "max_budget_no_tangent_consistent_uv expected 295..=320 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
-            );
+            check_peak(295 * MIB..=320 * MIB);
         }
         "max_budget_no_tangent_mixed_uv" => {
             let (doc, stats) = res
@@ -895,10 +890,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             );
             // Theoretical: `272.96 MiB` live + `50.55 MiB` dual-orient weld-by-sort = `323.51 MiB`
             // (vs `~670 MiB` delta / `~805 MiB` total in R3's `HashMap`!). Enforce `318..=345 MiB`!
-            assert!(
-                (318 * 1024 * 1024..=345 * 1024 * 1024).contains(&hwm_delta),
-                "max_budget_no_tangent_mixed_uv expected 318..=345 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
-            );
+            check_peak(318 * MIB..=345 * MIB);
         }
         "max_budget_no_tangent_mixed_uv_data_uri_png" => {
             let (doc, stats) = res.expect(
@@ -916,10 +908,7 @@ fn run_single_child_case(case_name: &str, glb_path: &Path) {
             // Exercises full `~143.6 MiB` `.glb` (`~15.6 MiB` Base64 JSON + `128 MiB` BIN) with
             // `data:`-URI PNG Stage 1 staging + `2M`-vertex mixed-UV MikkTSpace synthesis; must
             // stay within `ADR-0010` §3.2's `318..=356 MiB` general theoretical decoder delta cap!
-            assert!(
-                (318 * 1024 * 1024..=356 * 1024 * 1024).contains(&hwm_delta),
-                "max_budget_no_tangent_mixed_uv_data_uri_png expected 318..=356 MiB decoder delta, got hwm_delta={hwm_delta} B (hwm_after={hwm_a} B)"
-            );
+            check_peak(318 * MIB..=356 * MIB);
         }
         other => panic!("unexpected child case {other}"),
     }

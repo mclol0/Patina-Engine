@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- The desktop CI decoder corpus checks its allocation budget on platforms with memory telemetry. macOS and Windows keep running all functional checks. Linux still requires readable VmRSS and VmHWM values, and Wasm retains its linear-memory budget.
+
 ### Added
 
 - Studio’s Comments dock records its 20 Hz play session, freezes on F9, and pins a note to a 2D scene entity. Reopening a pin selects its stable entity ID. Local bundles include the pinned gameplay journal when replayable.
