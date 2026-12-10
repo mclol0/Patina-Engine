@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine_assets::{AnimationSetAsset, Asset, Handle, ImageAsset};
-use engine_render::SpriteRect;
+use engine_render::{Sprite, SpriteRect};
 use glam::{UVec2, Vec2};
 
 use crate::aseprite::{AsepriteError, AsepriteSheet, AsepriteSlice, PlayDirection};
@@ -260,6 +260,19 @@ impl AnimationSet {
     /// Whether the set has a clip called `name` (no fallback).
     pub fn has_clip(&self, name: &str) -> bool {
         self.clip_index.contains_key(name)
+    }
+
+    /// A static sprite from a named clip or packed atlas entry. It shares the
+    /// atlas image and anchors the first frame in its original untrimmed canvas.
+    pub fn sprite_for_clip(&self, name: &str) -> Option<Sprite> {
+        let clip = self.resolve_clip(name)?;
+        let frame = self.clips[clip.clip].from;
+        Some(
+            Sprite::new(self.image.clone())
+                .with_source_rect(self.frame(frame)?.rect)
+                .with_pivot(self.sprite_pivot(frame)?)
+                .with_flip(clip.flip_x, clip.flip_y),
+        )
     }
 
     /// Resolves `name` through the fallback table (an existing clip resolves to itself).

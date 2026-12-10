@@ -11,7 +11,12 @@ description = "Workspace build, wasm32 bundler, Brotli size reporter, and local 
 workspace = true
 
 [dependencies]
+engine_assets.workspace = true
+tempfile = "3"
 wasm-bindgen-cli-support.workspace = true
 brotli.workspace = true
 serde_json.workspace = true
 png.workspace = true
+
+[dev-dependencies]
+engine_sprite.workspace = true

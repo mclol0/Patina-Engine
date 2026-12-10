@@ -4665,8 +4665,11 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "brotli",
+ "engine_assets",
+ "engine_sprite",
  "png",
  "serde_json",
+ "tempfile",
  "wasm-bindgen-cli-support",
 ]
 

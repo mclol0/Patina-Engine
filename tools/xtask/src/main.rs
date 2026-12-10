@@ -4,6 +4,7 @@
 //! - `cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]`
 //! - `cargo xtask web-serve [--example <name>] [--release] [--port 8080]`
 
+mod atlas;
 mod web_bundle;
 
 use std::env;
@@ -27,6 +28,10 @@ struct ExampleTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
+    AtlasPack {
+        output: PathBuf,
+        input: PathBuf,
+    },
     Help,
     WebBuild {
         example: String,
@@ -54,6 +59,13 @@ fn main() -> ExitCode {
     };
 
     match cmd {
+        CliCommand::AtlasPack { output, input } => match atlas::run(&output, &input) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         CliCommand::Help => {
             println!("{}", usage_text());
             ExitCode::SUCCESS
@@ -116,7 +128,7 @@ fn main() -> ExitCode {
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  cargo xtask web-build [--example <name>] [--release]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
+    "Usage:\n  cargo xtask atlas-pack <output.json> <input-directory>\n  cargo xtask web-build [--example <name>] [--release]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
@@ -131,6 +143,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             Ok(CliCommand::Help)
         }
+        "atlas-pack" => match &args[1..] {
+            [help] if matches!(help.as_str(), "-h" | "--help") => Ok(CliCommand::Help),
+            [output, input] => Ok(CliCommand::AtlasPack {
+                output: PathBuf::from(output),
+                input: PathBuf::from(input),
+            }),
+            _ => Err("Expected atlas-pack <output.json> <input-directory>".to_owned()),
+        },
         "web-build" => {
             let mut release = false;
             let mut example = DEFAULT_EXAMPLE.to_owned();

@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- `cargo xtask atlas-pack <output.json> <input-directory>` packs trimmed PNGs without rotation into a bounded WebGL2 atlas. Runtime frame origins are preserved, including for empty sprites.
+
 - Local replay journals hold sparse gameplay inputs and ordered intents. Studio can replay a pinned session from tick zero against the original authored project and report the first divergent 60-tick state hash.
 
 - The local debug capture helper polls three GPU readback buffers and maintains a rolling 30-second H.264 clip. F9 freezes the clip at the pause boundary and the local ZIP exporter verifies the captured MP4 digest.
