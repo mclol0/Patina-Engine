@@ -14,6 +14,8 @@ Linux verified the December 10 2D batch locally. The full workspace with `mesh3d
 
 Town Day replays 1,500 ticks of NPC decisions identically on native and WASI. Terrain Painter updates collisions and paths when a player paints or removes a wall. Saltworks previews game-authored post shaders and retains the last valid shader after a broken edit. All three games ran on Chromium WebGPU and WebGL2. [Town Day](crates/engine/examples/town_day/README.md) · [Terrain Painter](crates/engine/examples/terrain_painter/README.md) · [Saltworks](crates/engine/examples/saltworks/README.md)
 
+Studio and MCP share sprite import, clip selection and reimport history. Aseprite Desk plays native indexed artwork and PNG recipes. Echo Quarry uses the collision map for wall filtering and the LDtk floor surface for footsteps. Both games passed Chromium WebGPU and WebGL2 checks. Echo Quarry measured peaks of 0.53 and 0.41 respectively after entering the cave with combat music and rain.
+
 ## Subsystem & Milestone Matrix
 
 | Track / Subsystem | Crates & Tools | Native Desktop (Windows / Linux) | WebAssembly (`wasm32-unknown-unknown` / `wasip1`) | Status |
@@ -64,6 +66,7 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
 | `town_day` | `ai`, town example | 4,208.7 KiB | 923.5 KiB (0.902 MiB) | PASS |
 | `terrain_painter` | Terrain, navigation, tilemap | 4,619.9 KiB | 1,018.5 KiB (0.995 MiB) | PASS |
 | `saltworks` | `materials,input` | 4,320.7 KiB | 952.7 KiB (0.930 MiB) | PASS |
+| `echo_quarry` | Adaptive audio, weather and tile acoustics | 4,589.6 KiB | 1,096.7 KiB (1.071 MiB) | PASS |
 | `gate_intro` | Timeline, script, audio and i18n | 5,020.3 KiB | 1,150.3 KiB (1.123 MiB) | PASS |
 | `polyglot_menu` | Modern text, i18n and accessibility | 11,139.8 KiB | 2,023.2 KiB (1.976 MiB) | PASS |
 | `harbor_menu` | Accessibility and audio | 8,071.9 KiB | 1,424.5 KiB (1.391 MiB) | PASS |

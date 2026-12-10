@@ -8,9 +8,11 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 
 ## 2D creator workflow
 
+- [x] Load and play native Aseprite and PNG recipes in World2d. Native/WASI file and composition tests, independent reference pixels, desktop last-good reload and Chromium WebGPU/WebGL2 rendering passed.
+
 - [ ] Finish the first-hour path from an empty project through import, Sprite Editor, animation states, collision and playable export. Verify the same workflow in Studio, MCP and code.
 - [ ] Read native Aseprite files with bounded input and lossless RGBA, grayscale and indexed palettes. Preserve frame timings, tags/repeats, layers/groups, linked cels, blend modes, user data, keyed slices/nine-patches and pivots. Support embedded tilesets, safe external references, saved import settings and stable IDs on reimport. Test licensed real files and malformed inputs, including browser rendering and desktop hot reload.
-- [ ] Support grid slicing by cell size or rows/columns, per-frame source images, frame picking and timing with named clips. Preserve the PNG and Aseprite JSON paths. Carry these settings through Studio and MCP.
+- [x] Support grid slicing by cell size or rows/columns, per-frame source images, frame picking and timing with named clips. Preserve the PNG and Aseprite JSON paths. Carry these settings through Studio and MCP.
 - [ ] Complete the Sprite Editor, animation state machine, dynamic physics, sprite masks and sorting groups. Extend UI, audio, particle and material authoring against playable samples after terrain painting.
 - [ ] Follow with 2D bones, skinning, IK and sprite swapping, layered PSD import and spline terrain. Track console/XR/store programmes separately. The [contributor rules](AGENTS.md) define acceptance.
 
@@ -43,6 +45,8 @@ The initial lighting, collision, streaming and editor work predates this expansi
 - [x] Weighted navigation, dynamic blockers, deterministic physics followers and shared flow fields. The playable town includes a door and a ladder. Scene, LDtk, Studio and MCP paths use the same navigation definition. [Run the town](crates/engine/examples/navigation_town/README.md)
 - [x] 2D-A localized UI and script dialogue. English and Spanish menu switching, pseudo-layout, English/Polish plurals, MCP property edits and WebGL2 rendering are verified. [Localization guide](docs/LOCALIZATION.md).
 - [x] 2D-A fixed-tick tween curves, sequences, parallel tracks and script cues. Play `cargo run -p engine --example tween_gatehouse --features script,ui,render`. Native and WASI replay the same digest.
+
+- [x] 2D-E adaptive music and environment mix. Echo Quarry exercises bar transitions, independent stem buses, filtered wall occlusion, room echo, surfaced footsteps and weather. Sample-clock and offline mixer tests plus live browser audio passed. Physical listening acceptance remains open.
 
 **Shared world contracts.** An area has a persistent authored ID; a persistent entity is keyed by area and authored scene/entity ID. A save records mutations, removals and creations as an area delta, even after eviction. Reapply it only after the base assets load. Store neither transient ECS handles nor artwork in that delta. Audio uses the listener/emitter segment for a per-voice occlusion and filter hook and exposes a sample clock and beat position. Navigation reads tile costs, blockers and dirty chunks from the collision layer. Doors change blocker state, and the same segment queries serve line of sight and audio.
 

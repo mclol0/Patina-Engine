@@ -6,6 +6,10 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Studio and MCP share source import, preview, clip editing and undoable reimport for native Aseprite, PNG sheets and individual PNG frames.
+- Games can load native Aseprite artwork with indexed palette switching, playback and desktop hot reload. PNG recipes retain stable frame and clip IDs across slicing and reimport. The Aseprite Desk exercises both paths.
+- Echo Quarry mixes synchronized music stems and stingers, raycast-based wall filtering, room echoes, weather ambience and footsteps. Games can read the audio sample clock and protect priority voices.
+
 - Retained menus and world text support OpenType shaping, font fallback and bounded raster or MSDF glyph atlases. The Lending Counter supports English, Japanese and Arabic with editable player names at two text sizes.
 - Harbor Menu supports native AccessKit and browser accessibility actions, switch and keyboard navigation, IME composition, captions and saved player preferences.
 
