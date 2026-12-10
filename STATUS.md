@@ -8,7 +8,7 @@ The `tween_gatehouse` example runs reflected tween tracks from a script interact
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
-Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fa0551e`. All core and browser jobs passed on that revision, and the preview tag points to it.
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fa0551e`. All core and browser jobs passed on that revision, and Preview 1 is published. All three downloaded archive hashes matched. The extracted Linux SDK rendered Studio, replayed 60 ticks and exported a new game. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
 ---
 
@@ -21,6 +21,10 @@ The optional 2D dynamics backend adds 363,596 Brotli bytes to the depot comparis
 An authored project can now export imported sprite and tilemap content to a relocatable browser player. The release player compressed to 1.210 MiB. The same placed artwork matched its source pixels in Studio and both browser renderers. [Sprite import and export](docs/sprite-import.md)
 
 Signal Ferry pairs a keyboard and up to four total local seats with independent bindings, prompts and haptic intensity. Browser tests checked device routing, movement, a script-generated motor request, muting and reconnection. Physical controller evaluation is open. [Play Signal Ferry](crates/engine/examples/signal_ferry/README.md)
+
+The Courier States and Dye House examples exercise authored animation graphs and sprite/tile surface materials. Both browser backends matched their pixel and event checks.
+
+Native Rust crash capture replays the last completed game tick after an actual process panic. Its journal, save and settings are bounded and explicitly allowed by the game's policy. Studio and MCP can inspect a completed capture. [Crash replay](docs/crash-replay.md)
 
 ## Subsystem & Milestone Matrix
 

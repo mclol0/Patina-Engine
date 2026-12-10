@@ -6,6 +6,11 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Games can capture a local Rust panic with a bounded journal, approved save/settings and hashed panic frames. Studio and MCP inspect the recovered session.
+
+- Games can drive sprite animations with deterministic named states, typed parameters and buffered triggers. Studio and MCP sample the same source clips and frame events.
+- World2d draws authored WGSL materials on individual sprites and selected tiles. Dye House verifies that adjacent unbound art, reference lighting, palette selection and fractional opacity survive a material edit.
+
 - Four local players can pair controllers, rebind actions, reconnect, share a camera and set their own haptic intensity. Signal Ferry uses the normal gamepad API and routes scripted bell cues to one player's motors.
 
 - Studio and MCP place imported sprites and Aseprite tile layers in a new scene. The SDK exports that scene to a standalone web player. Linked tilesets reload through an explicit project dependency list.

@@ -6,6 +6,10 @@ Patina is a Rust game engine for pixel-art games on Windows, macOS, Linux and th
 
 In Studio you can paint tilemaps, import sprites, edit prefabs, attach dialogue and play the result. The 2D runtime includes fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting. The examples include a playable overworld, an animated gatehouse and a menu that switches language during play.
 
+## Download Patina Studio
+
+Preview 1 includes Studio, the engine SDK, project tools and a starter scene for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
+
 ## Run from source
 
 Install Rust 1.95 or later. On Ubuntu or Debian, install the desktop build libraries first.
