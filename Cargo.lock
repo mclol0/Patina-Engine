@@ -1160,6 +1160,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_aseprite"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "png",
+ "serde",
+]
+
+[[package]]
 name = "engine_assets"
 version = "0.1.0"
 dependencies = [

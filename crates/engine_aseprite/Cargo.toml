@@ -1,0 +1,20 @@
+[package]
+name = "engine_aseprite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded native Aseprite decoding and 2D frame composition."
+
+[lints]
+workspace = true
+
+[features]
+import = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+flate2 = "1"
+
+[dev-dependencies]
+png.workspace = true

@@ -27,6 +27,7 @@ all = { level = "warn", priority = -1 }
 engine_core = { version = "0.1.0", path = "crates/engine_core" }
 engine_ecs = { version = "0.1.0", path = "crates/engine_ecs" }
 engine_platform = { version = "0.1.0", path = "crates/engine_platform" }
+engine_aseprite = { version = "0.1.0", path = "crates/engine_aseprite" }
 engine_assets = { version = "0.1.0", path = "crates/engine_assets" }
 engine_mesh = { version = "0.1.0", path = "crates/engine_mesh" }
 engine_input = { version = "0.1.0", path = "crates/engine_input" }
