@@ -146,16 +146,17 @@ impl JournalWriter<File> {
             serde_json::to_vec(&redact_save_json(save, allowed_keys)).map_err(|e| e.to_string())?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let save_path = dir.join(SAVE);
-        let mut file = File::create_new(&save_path).map_err(|e| e.to_string())?;
-        let journal = dir.join(JOURNAL);
-        let result = (|| {
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
+        let saved = {
+            let mut file = File::create_new(&save_path).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).map_err(|e| e.to_string())
+        };
+        let result = saved.and_then(|()| {
+            let journal = dir.join(JOURNAL);
             let out = File::create_new(&journal).map_err(|e| e.to_string())?;
             Self::new(out, header).inspect_err(|_| {
                 let _ = fs::remove_file(&journal);
             })
-        })();
-        drop(file);
+        });
         if result.is_err() {
             let _ = fs::remove_file(save_path);
         }

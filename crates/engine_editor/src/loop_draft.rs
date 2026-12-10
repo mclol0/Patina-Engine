@@ -2,6 +2,9 @@
 pub(crate) struct LoopDraft {
     pub range: [u64; 2],
     saved: [u64; 2],
+    undo: std::collections::VecDeque<[u64; 2]>,
+    redo: Vec<[u64; 2]>,
+    editing: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
     frames: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +23,9 @@ impl LoopDraft {
         Self {
             range,
             saved: range,
+            undo: Default::default(),
+            redo: Vec::new(),
+            editing: None,
             frames,
             original,
             sidecar,
@@ -30,6 +36,48 @@ impl LoopDraft {
     }
     pub fn discard(&mut self) {
         self.range = self.saved;
+        self.undo.clear();
+        self.redo.clear();
+        self.editing = None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn edit(&mut self, index: usize, value: u64, dragging: bool) {
+        if self.range[index] != value {
+            if self.editing != Some(index) {
+                if self.undo.len() == 128 {
+                    self.undo.pop_front();
+                }
+                self.undo.push_back(self.range);
+            }
+            self.redo.clear();
+            self.range[index] = value;
+            self.editing = dragging.then_some(index);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_drag(&mut self) {
+        self.editing = None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn history(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
+    pub fn undo(&mut self) -> Option<String> {
+        let prev = self.undo.pop_back()?;
+        self.editing = None;
+        self.redo.push(std::mem::replace(&mut self.range, prev));
+        Some("Edit loop points".into())
+    }
+    pub fn redo(&mut self) -> Option<String> {
+        let next = self.redo.pop()?;
+        self.editing = None;
+        self.undo
+            .push_back(std::mem::replace(&mut self.range, next));
+        Some("Edit loop points".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn relocate(&mut self, audio_path: &std::path::Path) {
+        self.sidecar = audio_path.with_added_extension("meta.json");
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn validate(&self) -> Result<(), String> {
@@ -63,6 +111,7 @@ impl LoopDraft {
         .map_err(|e| e.to_string())?;
         self.original = Some(json);
         self.saved = self.range;
+        self.editing = None;
         Ok(())
     }
 }

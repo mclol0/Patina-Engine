@@ -2980,11 +2980,54 @@ impl StudioState {
         best.map(|(id, _)| id)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn document_history_counts(&self) -> (usize, usize) {
+        if self.scripts.surface == WorkspaceSurface::Script {
+            return self
+                .scripts
+                .active_doc()
+                .map_or((0, 0), |doc| (doc.undo_len(), doc.redo_len()));
+        }
+        if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
+            self.files.open_tabs.get(self.files.active_tab)
+        {
+            if let Some(d) = self.prefab_drafts.get(rel_path) {
+                return d.history();
+            }
+            return self
+                .loop_drafts
+                .get(rel_path)
+                .map_or((0, 0), |d| d.history());
+        }
+        (self.undo.undo_len(), self.undo.redo_len())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn document_history_labels(&self) -> Vec<&str> {
+        if self.scripts.surface == WorkspaceSurface::Script {
+            return vec!["Edit script"; self.document_history_counts().0];
+        }
+        if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
+            self.files.open_tabs.get(self.files.active_tab)
+        {
+            let label = if self.prefab_drafts.contains_key(rel_path) {
+                "Edit prefab"
+            } else {
+                "Edit loop points"
+            };
+            return vec![label; self.document_history_counts().0];
+        }
+        self.undo.history_labels()
+    }
     /// Undoes the latest command (`Ctrl+Z`).
     pub fn undo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Undo")?;
         if let Some(draft) = self.active_prefab_draft() {
             return Ok(draft.undo());
+        }
+        if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
+            self.files.open_tabs.get(self.files.active_tab)
+        {
+            return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.undo()));
         }
         let res = self
             .undo
@@ -3009,6 +3052,11 @@ impl StudioState {
         self.guard_not_playing("Redo")?;
         if let Some(draft) = self.active_prefab_draft() {
             return Ok(draft.redo());
+        }
+        if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
+            self.files.open_tabs.get(self.files.active_tab)
+        {
+            return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.redo()));
         }
         let res = self
             .undo
@@ -4450,6 +4498,12 @@ end
                     input_path: default_path,
                 });
             }
+            CommandAction::Undo if self.scripts.surface == WorkspaceSurface::Script => {
+                self.undo_script();
+            }
+            CommandAction::Redo if self.scripts.surface == WorkspaceSurface::Script => {
+                self.redo_script();
+            }
             CommandAction::Undo => {
                 let _ = self.undo();
             }
@@ -5322,10 +5376,20 @@ end
         if base.is_empty() {
             return Err(SceneSdkError::Io("New name cannot be empty.".to_owned()));
         }
-        if old_norm.ends_with(".pscript") && !base.ends_with(".pscript") {
-            base.push_str(".pscript");
-        } else if old_norm.ends_with(".scene.json") && !base.ends_with(".scene.json") {
-            base.push_str(".scene.json");
+        let old_lower = old_norm.to_ascii_lowercase();
+        if let Some(suffix) = [
+            ".scene.json",
+            ".prefab.json",
+            ".pscript",
+            ".png",
+            ".wav",
+            ".ogg",
+        ]
+        .into_iter()
+        .find(|suffix| old_lower.ends_with(suffix))
+            && !base.to_ascii_lowercase().ends_with(suffix)
+        {
+            base.push_str(&old_norm[old_norm.len() - suffix.len()..]);
         }
         let new_rel = if let Some((dir, _)) = old_norm.rsplit_once('/') {
             format!("{dir}/{base}")
@@ -5414,31 +5478,8 @@ end
         let moved_disk = false;
         #[cfg(not(target_arch = "wasm32"))]
         let moved_disk = if let Some(ref root) = self.files.project_root {
-            let src = root.join(old_norm);
-            let dst = root.join(new_norm);
-            if !old_norm.eq_ignore_ascii_case(new_norm) && dst.exists() {
-                let msg = format!("Destination `{}` already exists on disk.", dst.display());
-                self.last_error_banner = Some(msg.clone());
-                return Err(SceneSdkError::Io(msg));
-            }
-            if src.exists() {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| SceneSdkError::Io(e.to_string()))?;
-                }
-                std::fs::rename(&src, &dst).map_err(|e| {
-                    let msg = format!(
-                        "Failed renaming `{}` -> `{}`: {e}",
-                        src.display(),
-                        dst.display()
-                    );
-                    self.last_error_banner = Some(msg.clone());
-                    SceneSdkError::Io(msg)
-                })?;
-                true
-            } else {
-                false
-            }
+            crate::file_relocation::relocate(root, old_norm, new_norm, old_entry.kind)
+                .inspect_err(|error| self.last_error_banner = Some(error.to_string()))?
         } else {
             false
         };
@@ -5468,6 +5509,18 @@ end
             self.scripts.recompile_all_package();
         }
 
+        if let Some(draft) = self.prefab_drafts.remove(old_norm) {
+            self.prefab_drafts.insert(new_norm.to_owned(), draft);
+        }
+        if let Some(draft) = self.loop_drafts.remove(old_norm) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut draft = draft;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(root) = &self.files.project_root {
+                draft.relocate(&root.join(new_norm));
+            }
+            self.loop_drafts.insert(new_norm.to_owned(), draft);
+        }
         // Update open tabs
         for tab in &mut self.files.open_tabs {
             match tab {
@@ -5667,19 +5720,37 @@ end
                 old_rel,
                 new_rel,
                 updated_entities,
-                moved_disk: _,
+                moved_disk,
             } => {
-                let Some(cur_entry) = self.files.entries.get(&new_rel).cloned() else {
-                    return Err(SceneSdkError::Io(format!(
-                        "Cannot undo rename: `{new_rel}` is no longer in project."
-                    )));
-                };
-                self.apply_relocate_internal(
-                    &new_rel,
-                    &old_rel,
-                    &cur_entry,
-                    Some(&updated_entities),
-                )?;
+                let result = self
+                    .files
+                    .entries
+                    .get(&new_rel)
+                    .cloned()
+                    .ok_or_else(|| {
+                        SceneSdkError::Io(format!(
+                            "Cannot undo rename: `{new_rel}` is no longer in project."
+                        ))
+                    })
+                    .and_then(|entry| {
+                        self.apply_relocate_internal(
+                            &new_rel,
+                            &old_rel,
+                            &entry,
+                            Some(&updated_entities),
+                        )
+                    });
+                if let Err(error) = result {
+                    self.files
+                        .file_undo_stack
+                        .push(FileUndoRecord::RenamedOrMoved {
+                            old_rel,
+                            new_rel,
+                            updated_entities,
+                            moved_disk,
+                        });
+                    return Err(error);
+                }
                 let summary = format!("Undo move/rename `{new_rel}` -> `{old_rel}`");
                 self.log(LogLevel::Info, &summary);
                 Ok(Some(summary))

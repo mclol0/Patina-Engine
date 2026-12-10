@@ -29,6 +29,10 @@ impl PrefabDraft {
             last_group: None,
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn history(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
     pub fn dirty(&self) -> bool {
         self.saved != self.value
     }
@@ -95,6 +99,7 @@ impl StudioState {
             match std::fs::read_to_string(root.join(path)) {
                 Ok(data) => {
                     let document = PrefabDocument::from_json(&data)?;
+                    self.prefabs.register(document.clone());
                     self.prefab_drafts
                         .insert(path.into(), PrefabDraft::new(document, true));
                     return Ok(());
@@ -319,6 +324,12 @@ mod tests {
         edited.components.get_mut("sample.npc").unwrap()["display_name"] = json!("Changed default");
         draft.edit(edited.clone(), None);
         assert!(studio.is_project_path_dirty(path));
+        let renamed = studio.rename_project_file(path, "resident").unwrap();
+        assert_eq!(renamed, "prefabs/resident.prefab.json");
+        assert!(studio.is_project_path_dirty(&renamed));
+        assert_eq!(studio.document_history_counts(), (1, 0));
+        studio.undo_file_operation().unwrap();
+        assert!(studio.is_project_path_dirty(path));
         studio.undo().unwrap();
         assert!(!studio.is_project_path_dirty(path));
         studio.redo().unwrap();
@@ -366,6 +377,7 @@ mod tests {
         studio.force_discard_and_close_tab(tab);
         studio.open_project_file(path);
         assert_eq!(studio.active_prefab_draft().unwrap().value, initial);
+        assert_eq!(studio.prefabs.get(id), Some(&initial));
         fs::remove_dir_all(dir).unwrap();
     }
 }

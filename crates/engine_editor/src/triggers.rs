@@ -204,9 +204,10 @@ mod tests {
     fn visual_event_and_dialogue_edit_executes_in_a_real_fixed_step_sensor_preview() {
         let mut studio = StudioState::new_with_sample();
         let owner = studio.selected_entity.unwrap();
-        studio
+        let path = studio
             .attach_behavior_template(owner, BehaviorTemplateKind::TalkingCharacter, false)
             .unwrap();
+        studio.open_script_for_entity(owner, &path);
         let source = "# Area entrance\r\nobject WelcomeZone\r\nend\r\n";
         studio.update_active_script_source(source.into());
         studio.add_script_event("enter_zone").unwrap();
@@ -218,7 +219,13 @@ mod tests {
         );
         assert!(doc.source.contains("on enter_zone(player)\r\n"));
         let group = doc.cards[0].span;
+        let before_dialogue = doc.source.clone();
         studio.append_active_script_card_say(group, "You entered the zone.");
+        let authored_map = studio.doc.clone();
+        studio.execute_command_action(crate::CommandAction::Undo);
+        assert_eq!(studio.scripts.active_doc().unwrap().source, before_dialogue);
+        assert_eq!(studio.doc, authored_map);
+        studio.execute_command_action(crate::CommandAction::Redo);
         assert!(
             studio
                 .scripts

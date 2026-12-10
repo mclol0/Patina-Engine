@@ -22,6 +22,7 @@ enum Media {
     Sound(Box<LoopPanel>),
 }
 struct LoopPlayback {
+    range: [u64; 2],
     audio: Audio,
     res: Resources,
     reader: EventReader<AssetEvent<AudioAsset>>,
@@ -107,6 +108,7 @@ impl LoopPanel {
         });
         audio.set_music(handle, Fade::NONE);
         self.playback = Some(LoopPlayback {
+            range: draft.range,
             audio,
             res,
             reader: Default::default(),
@@ -127,11 +129,14 @@ impl LoopPanel {
                 .enumerate()
             {
                 ui.label(label);
-                if ui
-                    .add(egui::DragValue::new(&mut draft.range[i]).range(0..=self.sound.frames()))
-                    .changed()
-                {
-                    self.playback = None;
+                let mut value = draft.range[i];
+                let response =
+                    ui.add(egui::DragValue::new(&mut value).range(0..=self.sound.frames()));
+                if response.changed() {
+                    draft.edit(i, value, response.dragged());
+                }
+                if response.drag_stopped() {
+                    draft.finish_drag();
                 }
             }
         });
@@ -146,6 +151,13 @@ impl LoopPanel {
                 self.error = draft.save().err();
             }
         });
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.range != draft.range)
+        {
+            self.playback = None;
+        }
         if let Some(play) = &mut self.playback {
             play.audio.update(&play.res, &mut play.reader);
             if play.audio.status() == AudioStatus::Silent {
@@ -220,6 +232,84 @@ impl MediaPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loop_history_stays_in_its_tab_and_survives_files_rename_save_and_reopen() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("studio-audio-history-{}", std::process::id()));
+        let original = "sounds/pond.wav";
+        let renamed = "sounds/creek.wav";
+        let src = root.join(original);
+        let dst = root.join(renamed);
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        fs::write(&src, encode_wav(&[0.0; 8], 2, 8000)).unwrap();
+        let meta = src.with_added_extension("meta.json");
+        let new_meta = dst.with_added_extension("meta.json");
+        fs::write(&meta, r#"{"volume_db":-2}"#).unwrap();
+        studio.open_project_directory(&root).unwrap();
+        studio
+            .place_prefab_at("npc.villager", glam::Vec2::ZERO)
+            .unwrap();
+        let map_before = studio.doc.clone();
+        studio.open_project_file(original);
+        let (_, mut draft) = LoopPanel::load(&src).unwrap();
+        draft.edit(0, 1, true);
+        draft.edit(0, 2, true);
+        draft.finish_drag();
+        studio.loop_drafts.insert(original.into(), draft);
+        assert_eq!(studio.document_history_counts(), (1, 0));
+        assert_eq!(studio.document_history_labels(), ["Edit loop points"]);
+        studio.undo().unwrap();
+        assert_eq!(studio.loop_drafts[original].range, [0, 4]);
+        assert_eq!(studio.undo().unwrap(), None);
+        assert_eq!(studio.doc, map_before);
+        studio.redo().unwrap();
+        assert_eq!(studio.loop_drafts[original].range, [2, 4]);
+
+        fs::write(&new_meta, "occupied").unwrap();
+        assert!(studio.rename_project_file(original, "creek").is_err());
+        assert!(src.is_file() && meta.is_file() && !dst.exists());
+        assert_eq!(fs::read_to_string(&new_meta).unwrap(), "occupied");
+        fs::remove_file(&new_meta).unwrap();
+        assert_eq!(
+            studio.rename_project_file(original, "creek").unwrap(),
+            renamed
+        );
+        assert!(studio.is_project_path_dirty(renamed));
+        assert!(new_meta.is_file() && !meta.exists());
+        fs::write(&meta, "external file").unwrap();
+        assert!(studio.undo_file_operation().is_err());
+        assert!(dst.is_file() && new_meta.is_file());
+        fs::remove_file(&meta).unwrap();
+        studio.undo_file_operation().unwrap();
+        assert!(studio.is_project_path_dirty(original));
+        assert!(meta.is_file() && !new_meta.exists());
+        studio.rename_project_file(original, "creek").unwrap();
+        studio
+            .confirm_save_and_close_tab(studio.files.active_tab)
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&new_meta).unwrap()).unwrap();
+        assert_eq!(saved["volume_db"], -2);
+        let mut reopened = StudioState::new_with_sample();
+        reopened.open_project_directory(&root).unwrap();
+        reopened.open_project_file(renamed);
+        assert_eq!(
+            reopened.files.open_tabs[reopened.files.active_tab].canonical_path(),
+            renamed
+        );
+        assert_eq!(
+            LoopPanel::load(&dst).unwrap().0.sound.loop_frames,
+            Some((2, 4))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn loop_preview_and_saved_runtime_sidecar_use_identical_stereo_frame_bounds() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -529,11 +529,11 @@ fn handle_global_shortcuts(
             studio.execute_command_action(CommandAction::NewBlankScene);
         } else if !(wants_text_kb && !map_canvas_focused) && !files_tree_focused {
             if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
-                let _ = studio.redo();
+                studio.execute_command_action(CommandAction::Redo);
             } else if i.modifiers.command && i.key_pressed(Key::Z) {
-                let _ = studio.undo();
+                studio.execute_command_action(CommandAction::Undo);
             } else if i.modifiers.command && i.key_pressed(Key::Y) {
-                let _ = studio.redo();
+                studio.execute_command_action(CommandAction::Redo);
             } else if i.modifiers.alt && !i.modifiers.command {
                 if i.key_pressed(Key::Num1) {
                     studio.execute_command_action(CommandAction::SelectLayerGround);
@@ -696,20 +696,28 @@ fn draw_title_menu_bar(
                     });
 
                     ui.menu_button("Edit", |ui| {
-                        let undo_lbl = format!("Undo ({})  (Ctrl+Z)", studio.undo.undo_len());
+                        let undo_lbl =
+                            format!("Undo ({})  (Ctrl+Z)", studio.document_history_counts().0);
                         if ui
-                            .add_enabled(studio.undo.undo_len() > 0, egui::Button::new(undo_lbl))
+                            .add_enabled(
+                                studio.document_history_counts().0 > 0,
+                                egui::Button::new(undo_lbl),
+                            )
                             .clicked()
                         {
-                            let _ = studio.undo();
+                            studio.execute_command_action(CommandAction::Undo);
                             ui.close();
                         }
-                        let redo_lbl = format!("Redo ({})  (Ctrl+Y)", studio.undo.redo_len());
+                        let redo_lbl =
+                            format!("Redo ({})  (Ctrl+Y)", studio.document_history_counts().1);
                         if ui
-                            .add_enabled(studio.undo.redo_len() > 0, egui::Button::new(redo_lbl))
+                            .add_enabled(
+                                studio.document_history_counts().1 > 0,
+                                egui::Button::new(redo_lbl),
+                            )
                             .clicked()
                         {
-                            let _ = studio.redo();
+                            studio.execute_command_action(CommandAction::Redo);
                             ui.close();
                         }
                         ui.separator();
@@ -2160,7 +2168,7 @@ fn draw_advanced_bottom_dock(
                 );
                 let prob_label = format!("Problems ({})", studio.problems.len());
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::Problems, prob_label);
-                let undo_label = format!("Undo History ({})", studio.undo.undo_len());
+                let undo_label = format!("Undo History ({})", studio.document_history_counts().0);
                 ui.selectable_value(&mut studio.bottom_tab, BottomTab::UndoHistory, undo_label);
                 ui.selectable_value(
                     &mut studio.bottom_tab,
@@ -3081,28 +3089,27 @@ fn draw_undo_history_panel(ui: &mut Ui, studio: &mut StudioState) {
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
-                studio.undo.undo_len() > 0,
+                studio.document_history_counts().0 > 0,
                 egui::Button::new("Undo (Ctrl+Z)"),
             )
             .clicked()
         {
-            let _ = studio.undo();
+            studio.execute_command_action(CommandAction::Undo);
         }
         if ui
             .add_enabled(
-                studio.undo.redo_len() > 0,
+                studio.document_history_counts().1 > 0,
                 egui::Button::new("Redo (Ctrl+Y)"),
             )
             .clicked()
         {
-            let _ = studio.redo();
+            studio.execute_command_action(CommandAction::Redo);
         }
     });
     ui.separator();
 
     let labels: Vec<String> = studio
-        .undo
-        .history_labels()
+        .document_history_labels()
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -3211,22 +3218,30 @@ fn draw_central_workspace(
             // Compute logical world coordinate under pointer (or fall back to keyboard cursor_tile)
             let vp_px_vec = Vec2::new(px_w as f32, px_h as f32);
             let ts = studio.doc.tile_size.max(1) as f32;
-            ui_state.hovered_world_pos = response
-                .hover_pos()
-                .map(|hp| {
-                    let local_px = Vec2::new((hp.x - rect.min.x) * ppp, (hp.y - rect.min.y) * ppp);
-                    let w = studio.camera.screen_to_world(local_px, vp_px_vec, ts);
-                    studio.cursor_tile = studio.world_to_tile(w);
-                    w
+            let hovered = response.hover_pos().map(|hp| {
+                let local = Vec2::new((hp.x - rect.min.x) * ppp, (hp.y - rect.min.y) * ppp);
+                studio.camera.screen_to_world(local, vp_px_vec, ts)
+            });
+            // A parked pointer must not move a keyboard cursor, including when returning
+            // from another document. A fresh pointer movement or click takes over immediately.
+            if let Some(world) = hovered
+                && ctx.input(|i| {
+                    i.pointer.delta() != egui::Vec2::ZERO
+                        || i.pointer.any_down()
+                        || i.pointer.any_click()
                 })
-                .or_else(|| {
-                    (map_has_focus || response.has_focus()).then(|| {
-                        Vec2::new(
-                            studio.cursor_tile.x as f32 * ts + ts * 0.5,
-                            studio.cursor_tile.y as f32 * ts + ts * 0.5,
-                        )
-                    })
-                });
+            {
+                studio.cursor_tile = studio.world_to_tile(world);
+            }
+            let pointer_at_cursor =
+                hovered.is_some_and(|world| studio.world_to_tile(world) == studio.cursor_tile);
+            ui_state.hovered_world_pos = if map_has_focus || response.has_focus() {
+                hovered
+                    .filter(|_| pointer_at_cursor)
+                    .or_else(|| Some((studio.cursor_tile.as_vec2() + Vec2::splat(0.5)) * ts))
+            } else {
+                hovered
+            };
 
             // Viewport Pan (Middle-drag or Space + Left-drag) & Integer Wheel Zoom
             let space_held = ctx.input(|i| i.key_down(Key::Space));
@@ -3267,7 +3282,7 @@ fn draw_central_workspace(
                 studio,
                 ui_state,
                 map_focused_now,
-                response.hover_pos().is_some(),
+                pointer_at_cursor,
             );
         });
 }
@@ -3450,10 +3465,13 @@ fn draw_viewport_toolbar(
                                 "Collision Overlay  (C)",
                             );
                             if ui
-                                .button(format!("Redo ({})  (Ctrl+Y)", studio.undo.redo_len()))
+                                .button(format!(
+                                    "Redo ({})  (Ctrl+Y)",
+                                    studio.document_history_counts().1
+                                ))
                                 .clicked()
                             {
-                                let _ = studio.redo();
+                                studio.execute_command_action(CommandAction::Redo);
                                 ui.close();
                             }
                         });
@@ -3523,36 +3541,36 @@ fn draw_viewport_toolbar(
                             });
 
                         let redo_r = ui.add_enabled(
-                            studio.undo.redo_len() > 0 && studio.pie.is_none(),
+                            studio.document_history_counts().1 > 0 && studio.pie.is_none(),
                             egui::Button::new("Redo"),
                         );
                         redo_r.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
-                                studio.undo.redo_len() > 0,
+                                studio.document_history_counts().1 > 0,
                                 "Redo (Ctrl+Y)",
                             )
                         });
                         paint_focus_ring(ui, &redo_r, studio.theme);
                         if redo_r.on_hover_text("Redo (Ctrl+Y)").clicked() {
-                            let _ = studio.redo();
+                            studio.execute_command_action(CommandAction::Redo);
                         }
                     }
 
                     let undo_r = ui.add_enabled(
-                        studio.undo.undo_len() > 0 && studio.pie.is_none(),
+                        studio.document_history_counts().0 > 0 && studio.pie.is_none(),
                         egui::Button::new("Undo"),
                     );
                     undo_r.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
-                            studio.undo.undo_len() > 0,
+                            studio.document_history_counts().0 > 0,
                             "Undo (Ctrl+Z)",
                         )
                     });
                     paint_focus_ring(ui, &undo_r, studio.theme);
                     if undo_r.on_hover_text("Undo (Ctrl+Z)").clicked() {
-                        let _ = studio.undo();
+                        studio.execute_command_action(CommandAction::Undo);
                     }
                 });
             });

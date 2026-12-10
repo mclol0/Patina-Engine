@@ -429,6 +429,44 @@ mod tests {
     }
 
     #[test]
+    fn project_reopen_and_files_rename_preserve_sheet_image_frame_order_and_undo() {
+        let f = Fixture::new();
+        let source = f.0.join("test.json");
+        fs::write(&source, JSON).unwrap();
+        let sprite = ImportedSprite::load(&f.0.join("test.png"), Some(&source)).unwrap();
+        let original = sprite.install(&f.0).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&f.0.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(&f.0).unwrap();
+        studio.open_project_file(&original);
+        assert_eq!(studio.undo().unwrap(), None);
+        let renamed = studio.rename_project_file(&original, "walk").unwrap();
+        assert_eq!(renamed, "sprites/hero/walk.png");
+        let new_json = f.0.join(&renamed).with_extension("json");
+        let expected = JSON.replace("hero.png", "walk.png");
+        assert_eq!(fs::read_to_string(&new_json).unwrap(), expected);
+        let mut reopened = StudioState::new_with_sample();
+        reopened.open_project_directory(&f.0).unwrap();
+        assert!(reopened.files.entries.contains_key(&renamed));
+        reopened.open_project_file(&renamed);
+        assert_eq!(
+            reopened.files.open_tabs[reopened.files.active_tab].canonical_path(),
+            renamed
+        );
+        let atlas = ImportedSprite::load(&f.0.join(&renamed), Some(&new_json)).unwrap();
+        assert_eq!(atlas.animations.unwrap().1.current_frame(), Some(1));
+        studio.undo_file_operation().unwrap();
+        assert!(f.0.join(&original).is_file() && !new_json.exists());
+        assert_eq!(
+            fs::read_to_string(f.0.join(&original).with_extension("json")).unwrap(),
+            JSON
+        );
+    }
+
+    #[test]
     fn plain_png_imports_and_invalid_or_mismatched_metadata_clears_previous_preview() {
         let f = Fixture::new();
         let png = f.0.join("test.png");

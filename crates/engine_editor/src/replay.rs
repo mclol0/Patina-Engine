@@ -205,6 +205,16 @@ mod tests {
             starting_area: live.doc.name.clone(),
             build: BuildProvenanceV1::default(),
         };
+        fs::create_dir_all(&folder).unwrap();
+        let journal_path = folder.join("session_journal.jsonl");
+        fs::write(&journal_path, "previous recording").unwrap();
+        assert!(start_recording(&folder, &live, header.clone()).is_err());
+        assert!(!folder.join("starting_save_redacted.json").exists());
+        assert_eq!(
+            fs::read_to_string(&journal_path).unwrap(),
+            "previous recording"
+        );
+        fs::remove_file(journal_path).unwrap();
         let mut writer = start_recording(&folder, &live, header.clone()).unwrap();
         assert!(start_recording(&folder, &live, header).is_err());
         live.start_play().unwrap();

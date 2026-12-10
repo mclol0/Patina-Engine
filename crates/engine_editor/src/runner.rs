@@ -1317,6 +1317,15 @@ fn run_headless_patina_studio(
             .or_default()
             .native_pixels_per_point = Some(zoom);
 
+        // Exercise keyboard authoring with a stationary mouse over the map, as on desktop.
+        if frame_idx == 0
+            && (keyboard_baseline.is_some() || files_keyboard_case.is_some())
+            && let Some(bounds) = raw_input.screen_rect
+        {
+            raw_input
+                .events
+                .push(egui::Event::PointerMoved(bounds.center()));
+        }
         if keyboard_baseline.is_some() {
             inject_keyboard_acceptance_frame(
                 keyboard_step,
