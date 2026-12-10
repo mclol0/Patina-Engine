@@ -180,6 +180,12 @@ and surface it; do not quietly break the rule to make the code compile.
 Existing violations found while working nearby are fixed in the same change
 when small, or filed explicitly when not — never copied into new code.
 
+## Hard rule for browser graphics
+
+WebGPU is Patina’s primary browser renderer. Maintain WebGL2 as the fallback for devices without a usable WebGPU adapter. Select device limits and 2D quality from the active backend and adapter. A WebGL2 limit applies to the fallback. Keep simulation state, tick order, authored coordinates and saved data identical across both paths.
+
+Exercise both backends in a real browser and assert which backend wgpu selected. Run image checks for each relevant 2D rendering change. A native Vulkan or GL test supplements those browser checks. Publish any unavailable browser or physical-device gate in the handoff. Compute is available to measured WebGPU optimizations with a working WebGL2 presentation path.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.

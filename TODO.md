@@ -6,6 +6,10 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 
 ---
 
+## Browser renderer
+
+WebGPU is the primary web target. WebGL2 is the compatibility fallback. Keep the 2D quality and device-limit selection backend-aware, prove the actual WebGPU and GL adapter identities in Chromium, and retain the physical-device performance gates for both paths. [Contributor rules](AGENTS.md)
+
 ## Expanded 2D work
 
 The initial lighting, collision, streaming and editor work predates this expansion. Finish the 2D runtime first. Build the serializable command foundation alongside it so existing tools can gain parity before more Studio or scripting panels land. Use [the handoff](docs/HANDOFF.md) for the current slice.
