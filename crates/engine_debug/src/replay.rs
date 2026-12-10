@@ -53,14 +53,7 @@ enum Row {
     Tick(TickRecord),
 }
 
-/// Hash portable game state with map keys recursively sorted. Order meaningful arrays
-/// by stable scene or network IDs before passing them here.
-pub fn canonical_digest(mut state: Value) -> Result<String, String> {
-    state.sort_all_objects();
-    serde_json::to_vec(&state)
-        .map(|bytes| sha256_hex(&bytes))
-        .map_err(|e| e.to_string())
-}
+pub use engine_core::digest::canonical_digest;
 
 pub struct JournalWriter<W> {
     output: W,

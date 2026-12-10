@@ -9,6 +9,7 @@ pub mod app;
 pub mod atmosphere;
 pub mod color;
 pub mod debug_pause;
+pub mod digest;
 pub mod environment;
 pub mod events;
 pub mod jobs;
