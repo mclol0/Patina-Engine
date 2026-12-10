@@ -62,10 +62,10 @@ This document tracks what is **already shipped on `main`** and the **prioritized
 
 ### 3. Atmosphere Simulator, Shared GPU Particles, Post-FX v2 & Audio/Streaming (`ADR-0006`, `ADR-0008`)
 
-- [ ] **Post-FX v2 Unified Pass Registry & Transitions (`crates/engine_render/src/post.rs`, `phases.rs`):**
+- [x] **Post-FX v2 Unified Pass Registry & Transitions (`crates/engine_render/src/post.rs`, `phases.rs`):**
   - Introduce a single post-pass registry shared by 2D and 3D (preventing separate 2D/3D post chains).
   - Implement `RenderPhase::Transition` screen-space transitions (fade, wipe, pixel mosaic, flash, custom shader) and a global **WCAG `<= 3 Hz` photosensitivity flash limiter** + granular effect switches (shake, flash, zoom, pulse).
-  - Implement optional `PostContactShadows` and `PostDepthOfField` passes.
+  - Native contact ellipses and a 2D ground-plane focus band are optional. Vulkan and GL readbacks cover custom stage ordering, transition pixels, aperture edges and Off behavior. The rolling flash gate covers engine flash requests.
 - [x] **Instanced GPU particles for World2d** (`engine_render::particles`). Seeded fixed-tick sprite emitters support bursts, wind, size and color curves, and alpha and additive blending on WebGL2-class limits. 3D billboards and precipitation remain on track 1.
 - [x] **Deterministic 2D Atmosphere & Weather Simulator (`WeatherState` v2, `crates/engine_core`, `crates/engine_render`):**
   - `AtmospherePlugin` publishes game-authored weather fronts in fixed ticks. Serialized forecasts can seek to an authority tick or resume across a loop.

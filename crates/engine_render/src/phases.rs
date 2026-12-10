@@ -15,9 +15,7 @@ pub enum PhaseResolution {
     Ui,
 }
 
-/// Render phases in execution order. `World2d`, `LightingAndGrade`, `CompositeUpscale`,
-/// `PostLights`, `PostBloom`, `PostFog` and `Ui` are implemented; every other phase is a reserved,
-/// named, empty slot so later features slot in without API breaks (the enum is `#[non_exhaustive]`).
+/// Render phases in execution order. Optional effects record work only when enabled.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RenderPhase {
@@ -28,17 +26,17 @@ pub enum RenderPhase {
     World2d,
     /// Low-resolution 3D-LUT colour grade of the `SceneTarget` (`LookSettings::grade`).
     LightingAndGrade,
-    /// Low-resolution screen transitions (reserved).
+    /// Low-resolution screen transition before the upscale.
     Transition,
     /// Integer nearest upscale to the output with the sub-pixel camera shift.
     CompositeUpscale,
     /// Native-resolution post stack, step 1: additive 2D point lights into the `PostTarget`.
     PostLights,
-    /// Native-resolution post stack, step 2: reserved and disabled; contact shadows are drawn at internal resolution in `World2d`.
+    /// Native-resolution post stack, step 2: optional screen-space contact ellipses.
     PostContactShadows,
     /// Native-resolution post stack, step 3: world-anchored bloom chain, applied by `PostResolve`.
     PostBloom,
-    /// Native-resolution post stack, step 4: reserved; off in the overworld.
+    /// Native-resolution post stack, step 4: optional 2D ground-plane focus band.
     PostDepthOfField,
     /// Native-resolution post stack, step 5: fog + vignette + bloom add, recorded with `PostResolve` to the output.
     PostFog,
@@ -112,21 +110,7 @@ impl RenderPhase {
 
     /// Whether the phase records GPU work in this build configuration.
     pub const fn is_implemented(self) -> bool {
-        #[cfg(feature = "mesh3d")]
-        if matches!(self, Self::Opaque3d) {
-            return true;
-        }
-        matches!(
-            self,
-            Self::World2d
-                | Self::LightingAndGrade
-                | Self::CompositeUpscale
-                | Self::PostLights
-                | Self::PostBloom
-                | Self::PostFog
-                | Self::Ui
-                | Self::DebugOverlay
-        )
+        true
     }
 }
 
@@ -183,8 +167,8 @@ mod tests {
                 .iter()
                 .all(|p| p.resolution() == PhaseResolution::Native)
         );
-        assert!(!RenderPhase::PostContactShadows.is_implemented());
-        assert!(!RenderPhase::PostDepthOfField.is_implemented());
+        assert!(RenderPhase::PostContactShadows.is_implemented());
+        assert!(RenderPhase::PostDepthOfField.is_implemented());
         assert!(
             [
                 RenderPhase::PostLights,

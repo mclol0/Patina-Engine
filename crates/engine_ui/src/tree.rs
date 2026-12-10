@@ -55,6 +55,10 @@ pub struct UiSettings {
     pub text_scale: u32,
     /// Disable UI pulsing and bobbing (also on when `ViewportConfig::reduced_motion` is set).
     pub reduced_motion: bool,
+    /// Allow the theme focus pulse.
+    pub pulse: bool,
+    /// Allow brief button-activation highlights.
+    pub flash: bool,
     /// Moving the mouse over a focusable widget focuses it (one shared cursor).
     pub hover_focuses: bool,
     /// Navigation past the last widget wraps to the first.
@@ -79,6 +83,8 @@ impl Default for UiSettings {
             large_text: false,
             text_scale: 1,
             reduced_motion: false,
+            pulse: true,
+            flash: true,
             hover_focuses: true,
             nav_wrap: false,
             auto_focus: true,
@@ -1409,9 +1415,10 @@ impl UiTree {
         self.draw_list = out;
     }
 
-    fn is_pressed_look(&self, id: UiId) -> bool {
+    fn is_pressed_look(&self, id: UiId, flash: bool) -> bool {
         let pointer_down = self.pointer.is_some_and(|p| p.down);
-        (self.pressed == Some(id) && pointer_down) || self.press_flash.is_some_and(|(f, _)| f == id)
+        (self.pressed == Some(id) && pointer_down)
+            || (flash && self.press_flash.is_some_and(|(f, _)| f == id))
     }
 
     fn draw_node<'a>(
@@ -1452,7 +1459,8 @@ impl UiTree {
             }
             Widget::Button { style } => {
                 if let Some(button) = theme.buttons.get(style) {
-                    let pressed = self.is_pressed_look(id);
+                    let pressed = self
+                        .is_pressed_look(id, ctx.settings.flash && !ctx.settings.reduced_motion);
                     let focused = self.focused == Some(id);
                     let hovered = self.hovered == Some(id);
                     let (slice, tint) = if !node.enabled {
@@ -1617,8 +1625,10 @@ impl UiTree {
         let rect = node.rect.grow(Insets::all(focus.offset));
         let clip = node.clip.map(|c| c.grow(Insets::all(focus.offset.max(0))));
         let pulse = focus.pulse_hz.clamp(0.0, 2.0);
-        let use_alt =
-            pulse > 0.0 && !ctx.settings.reduced_motion && (self.time * pulse).fract() >= 0.5;
+        let use_alt = pulse > 0.0
+            && ctx.settings.pulse
+            && !ctx.settings.reduced_motion
+            && (self.time * pulse).fract() >= 0.5;
         let color_name = if use_alt {
             focus.alt_color.as_deref().unwrap_or(&focus.color)
         } else {

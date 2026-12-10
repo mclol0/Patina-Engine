@@ -1123,3 +1123,126 @@ fn post_stack_cost() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn programmable_post_stack_and_screen_transitions_preserve_aperture() {
+    use engine_render::{
+        GroundFocus, PostContact, PostEffects, RegisteredPostPass, RenderPhase, ScreenTransition,
+        TransitionDirection, TransitionKind,
+    };
+    use std::time::Duration;
+    let vp = tiny_viewport();
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    let mut assets = AssetServer::new("");
+    let ground = assets.insert(ImageAsset::solid(70, 42, [100, 120, 140, 255]));
+    let stripe = assets.insert(ImageAsset::solid(1, 36, W));
+    rw.insert(ExtractedSprites {
+        sprites: vec![
+            sprite(&ground, -2., -2., RenderLayer::GROUND, 1),
+            sprite(&stripe, 32., 0., RenderLayer::ACTORS, 2),
+        ],
+    });
+    res.insert(assets);
+    rw.insert(ExtractedView {
+        camera: ExtractedCamera {
+            position: Vec2::new(32., 18.),
+            zoom: 1,
+        },
+        viewport: vp.clone(),
+    });
+    let mut r = Renderer::new(gpu(), None, &vp);
+    let frame = |r: &mut Renderer, res: &Resources| {
+        render_to(r, &rw, res, TINY_OUT, wgpu::TextureFormat::Rgba8Unorm).1
+    };
+    let sample = |bytes: &[u8], x, y| pixel(bytes, TINY_OUT.x, x, y);
+    let base = frame(&mut r, &res);
+    let set = |kind, color| {
+        let mut t = ScreenTransition::new(
+            kind,
+            color,
+            TransitionDirection::Cover,
+            Duration::from_secs(1),
+        );
+        t.advance(Duration::from_millis(500));
+        t
+    };
+    res.insert(set(TransitionKind::Fade, Color::BLACK));
+    let fade = frame(&mut r, &res);
+    assert_eq!(sample(&fade, 30, 50), [50, 60, 70, 255]);
+    assert_eq!(sample(&fade, 0, 0), CLEAR);
+    res.insert(set(TransitionKind::Wipe, Color::BLACK));
+    let wipe = frame(&mut r, &res);
+    assert_eq!(sample(&wipe, 30, 50), [0, 0, 0, 255]);
+    assert_eq!(sample(&wipe, 155, 50), sample(&base, 155, 50));
+    res.insert(set(
+        TransitionKind::Mosaic { block_px: 8 },
+        Color::TRANSPARENT,
+    ));
+    let mosaic = frame(&mut r, &res);
+    assert_ne!(sample(&mosaic, 101, 21), sample(&base, 101, 21));
+    assert_eq!(sample(&mosaic, 0, 0), CLEAR);
+
+    let shader = "@fragment fn fs_custom(i: FullscreenOut) -> @location(0) vec4<f32> { let p=source_pixel(vec2<i32>(i.clip_position.xy)); return vec4(p.b,p.g,effect.values.y,p.a); }";
+    pollster::block_on(r.register_post_shader("swap", shader)).unwrap();
+    assert!(pollster::block_on(r.register_post_shader("swap", "invalid shader")).is_err());
+    res.insert(set(TransitionKind::Custom("swap".into()), Color::WHITE));
+    let out = frame(&mut r, &res);
+    assert_eq!(sample(&out, 30, 50), [140, 120, 128, 255]);
+    res.insert(engine_core::EffectPreferences {
+        flash: false,
+        ..Default::default()
+    });
+    res.insert(set(TransitionKind::Flash, Color::WHITE));
+    assert_eq!(frame(&mut r, &res), base);
+    res.remove::<engine_core::EffectPreferences>();
+    let make_flash = || {
+        ScreenTransition::new(
+            TransitionKind::Flash,
+            Color::WHITE,
+            TransitionDirection::Reveal,
+            Duration::from_secs(1),
+        )
+    };
+    res.insert(make_flash());
+    assert_eq!(sample(&frame(&mut r, &res), 30, 50), W);
+    res.remove::<ScreenTransition>();
+
+    let mut effects = PostEffects {
+        contacts: vec![PostContact {
+            center: Vec2::splat(0.5),
+            radius: Vec2::splat(0.20),
+        }],
+        contact_color: Color::BLACK,
+        ..Default::default()
+    };
+    effects.focus = Some(GroundFocus {
+        center_y: 0.5,
+        half_width: 0.1,
+        max_radius_px: 15.,
+    });
+    res.insert(effects);
+    let native = frame(&mut r, &res);
+    assert_eq!(sample(&native, 0, 0), CLEAR);
+    assert!(sample(&native, 101, 60)[0] < 4);
+    assert_eq!(sample(&native, 30, 60), sample(&base, 30, 60));
+    assert!(sample(&native, 101, 15)[0] < 250);
+    let passes = &mut res.get_mut::<PostEffects>().unwrap().passes;
+    for (phase, weight) in [
+        (RenderPhase::PostLights, 0.25),
+        (RenderPhase::PostFog, 0.75),
+    ] {
+        passes.insert(
+            phase,
+            RegisteredPostPass {
+                shader: "swap".into(),
+                color: Color::WHITE,
+                parameters: [0., weight, 0., 0.],
+            },
+        );
+    }
+    let native = frame(&mut r, &res);
+    assert_eq!(sample(&native, 30, 60), [64, 120, 191, 255]);
+    assert_eq!(sample(&native, 0, 0), CLEAR);
+}

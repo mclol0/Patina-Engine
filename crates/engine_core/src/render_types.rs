@@ -315,6 +315,26 @@ impl ViewportConfig {
     }
 }
 
+/// Independent player preferences shared by the camera, screen effects and retained UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EffectPreferences {
+    pub shake: bool,
+    pub flash: bool,
+    pub zoom: bool,
+    pub pulse: bool,
+}
+impl Default for EffectPreferences {
+    fn default() -> Self {
+        Self {
+            shake: true,
+            flash: true,
+            zoom: true,
+            pulse: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

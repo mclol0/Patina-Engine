@@ -110,6 +110,10 @@ pub mod palette;
 pub mod particles;
 mod phases;
 mod post;
+mod post_registry;
+mod transitions;
+pub use post_registry::{GroundFocus, PostContact, PostEffects, RegisteredPostPass};
+pub use transitions::{ScreenTransition, TransitionDirection, TransitionKind};
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 mod renderer;
@@ -225,6 +229,15 @@ pub struct RenderPlugin {
 
 impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
+        app.add_system(engine_core::Stage::PostUpdate, |_, res| {
+            let dt = res
+                .get::<engine_core::Time>()
+                .map(engine_core::Time::delta)
+                .unwrap_or_default();
+            if let Some(t) = res.get_mut::<ScreenTransition>() {
+                t.advance(dt);
+            }
+        });
         app.insert_render_resource(self.settings.clone());
         app.insert_render_resource(RenderFrameStats::default());
         app.add_extract_system(extract_look);

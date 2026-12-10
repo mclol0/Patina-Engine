@@ -493,12 +493,18 @@ pub fn camera_rig_step(world: &mut World, res: &mut Resources) {
     let tick = res.get::<Time>().map_or(0, Time::fixed_tick_count);
     let h = fixed_step_secs(res);
     let viewport = viewport_of(res);
-    let prefs =
+    let mut prefs =
         res.get::<CameraMotionPrefs>()
             .copied()
             .unwrap_or(CameraMotionPrefs::from_reduced_motion(
                 viewport.reduced_motion,
             ));
+    if let Some(effects) = res.get::<engine_core::EffectPreferences>() {
+        if !effects.shake {
+            prefs.shake = engine_camera::ShakeLevel::Off;
+        }
+        prefs.zoom &= effects.zoom;
+    }
     // Targets, in entity order.
     let mut entries = mem::take(&mut scratch.entries);
     entries.clear();

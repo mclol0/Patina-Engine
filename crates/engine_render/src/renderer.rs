@@ -192,6 +192,7 @@ pub struct Renderer {
     sprites: SpriteBatcher,
     particles: Option<crate::particles::ParticlePass>,
     look: LookPasses,
+    post_registry: crate::post_registry::PostPassRegistry,
     composites: Vec<CompositePass>,
     ui_target: Option<UiTarget>,
     ui_layer: Option<UiLayer>,
@@ -244,6 +245,7 @@ impl Renderer {
             sprites,
             particles: None,
             look: LookPasses::default(),
+            post_registry: Default::default(),
             composites: Vec::new(),
             ui_target: None,
             ui_layer: None,
@@ -261,6 +263,20 @@ impl Renderer {
     /// Device context (create external targets on `gpu().device`).
     pub fn gpu(&self) -> &GpuContext {
         &self.gpu
+    }
+
+    /// Install or replace a programmable screen pass for a transition or a native post stage. Supply a WGSL fragment entry
+    /// `fs_custom(in: FullscreenOut) -> @location(0) vec4<f32>` with `@fragment`.
+    /// `source_pixel(pixel)` samples the scene; `effect.values.y` is coverage in 0..1
+    /// and `effect.color` is the requested color. Validation failure preserves the previous shader.
+    pub async fn register_post_shader(
+        &mut self,
+        name: impl Into<String>,
+        shader: &str,
+    ) -> Result<(), wgpu::Error> {
+        self.post_registry
+            .register(&self.gpu.device, name.into(), shader)
+            .await
     }
 
     /// Window surface, if presenting to one.
@@ -613,10 +629,24 @@ impl Renderer {
             .get::<ExtractedSprites>()
             .map_or(&[][..], |s| s.sprites.as_slice());
         let assets = res.get::<AssetServer>().unwrap_or(&self.fallback_assets);
-        let look = render_world.get::<ExtractedLook>();
-        let active = look.map_or_else(ActiveLook::default, |l| {
+        let extras = res.get::<crate::PostEffects>().filter(|e| e.active());
+        let fallback;
+        let look = if let Some(look) = render_world.get::<ExtractedLook>() {
+            Some(look)
+        } else if extras.is_some() {
+            fallback = ExtractedLook {
+                settings: Default::default(),
+                globals: crate::FrameGlobals::from_time(res.get()),
+                reduced_motion: viewport.reduced_motion,
+            };
+            Some(&fallback)
+        } else {
+            None
+        };
+        let mut active = look.map_or_else(ActiveLook::default, |l| {
             ActiveLook::resolve(l, Some(self.gpu.backend()))
         });
+        active.force_post_target |= extras.is_some();
         let casters = render_world
             .get::<ExtractedShadowCasters>()
             .map_or(&[][..], |c| c.casters.as_slice());
@@ -818,18 +848,31 @@ impl Renderer {
                     self.composites[ci].encode(&mut encoder, target);
                     draw_calls += 1;
                 }
-                RenderPhase::PostLights if use_post => {
-                    draw_calls += self.look.post.encode_lights(&mut encoder);
+                RenderPhase::Transition => {
+                    if let Some(t) = res.get::<crate::ScreenTransition>() {
+                        let flash_enabled = !viewport.reduced_motion
+                            && res
+                                .get::<engine_core::EffectPreferences>()
+                                .is_none_or(|p| p.flash);
+                        draw_calls += self.post_registry.transition(
+                            &self.gpu,
+                            &mut encoder,
+                            self.scene.current(),
+                            t,
+                            flash_enabled,
+                        );
+                    }
                 }
-                RenderPhase::PostBloom if use_post => {
-                    draw_calls += self.look.post.encode_bloom(&mut encoder);
-                }
-                RenderPhase::PostFog if use_post => {
-                    // Bloom add + fog + vignette + the sRGB rule, fused into the resolve (D9).
-                    draw_calls +=
-                        self.look
-                            .post
-                            .encode_resolve(&mut encoder, output, output_format);
+                p if use_post && RenderPhase::POST_STACK.contains(&p) => {
+                    draw_calls += self.post_registry.native(
+                        &self.gpu,
+                        &mut encoder,
+                        p,
+                        &self.look.post,
+                        extras,
+                        output,
+                        output_format,
+                    );
                 }
                 RenderPhase::Ui => {
                     let ui = render_world.get::<ExtractedUi>();
@@ -872,9 +915,6 @@ impl Renderer {
                         );
                     }
                 }
-                // Reserved phases record nothing yet: Opaque3d (light-space prepasses, planned;
-                // ADR-0007 §8), Transition, PostContactShadows and PostDepthOfField.
-                // The post phases also record nothing here without a post target.
                 _ => {}
             }
         }

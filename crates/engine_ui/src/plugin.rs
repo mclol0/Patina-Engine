@@ -269,6 +269,10 @@ pub fn ui_update(res: &mut Resources, tracker: &mut UiInputTracker) {
     }
     let mut settings = res.get::<UiSettings>().cloned().unwrap_or_default();
     settings.reduced_motion |= viewport.reduced_motion;
+    if let Some(effects) = res.get::<engine_core::EffectPreferences>() {
+        settings.flash &= effects.flash;
+        settings.pulse &= effects.pulse;
+    }
     let actions = res.get::<UiActions>().cloned().unwrap_or_default();
     let input = tracker.build(res, &actions, &settings, tree.canvas().scale, dt);
 

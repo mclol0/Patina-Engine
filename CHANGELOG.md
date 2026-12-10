@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- A shared post registry runs programmable stages, 2D contact darkening and a ground-plane focus band. Scene transitions include fade, wipe, pixel mosaic, rate-limited flash and custom WGSL. Shake, zoom, flash and UI pulse have independent preferences.
+
 - Seeded 2D particle emitters support fixed-tick bursts, weather wind and GPU-interpolated lifetime curves. Alpha and additive particles draw before scene grading and UI.
 
 - Patina Studio imports PNG and Aseprite sheets with clip preview, edits prefab documents, and supports multi-entity selection and copy/paste tile stamps.
