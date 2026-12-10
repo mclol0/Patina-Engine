@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Patina Studio imports PNG and Aseprite sheets with clip preview, edits prefab documents, and supports multi-entity selection and copy/paste tile stamps.
+
 - Camera-driven area bundles prefetch scenes, prefabs, LDtk chunks and tilesets. Publication waits for dependencies, failed arrivals can be retried, and shared assets survive while handles are live.
 
 - Positional audio voices track emitter/listener distance and direction in world pixels. Web Vorbis music retains compressed packets, decoding across resampled loop seams. A configurable resident PCM budget counts clips held by active voices after eviction.

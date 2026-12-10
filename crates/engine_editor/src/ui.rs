@@ -58,6 +58,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
 }
@@ -194,6 +195,7 @@ pub fn draw_studio_ui(
     }
 
     draw_title_menu_bar(root_ui, studio, ui_state);
+    ui_state.sprite_import.show(&ctx, studio, dt_secs);
 
     if matches!(studio.modal, Some(StudioModal::StartScreen)) {
         draw_status_footer(root_ui, studio, ui_state, compact_width);
@@ -274,7 +276,9 @@ pub fn draw_studio_ui(
             None
         };
 
-        if let Some((rel_path, kind, is_missing)) = active_asset_preview {
+        if let Some((ref rel_path, crate::ProjectItemKind::Prefab, false)) = active_asset_preview {
+            crate::prefab_editor::draw_tab(root_ui, studio, ui_state, rel_path);
+        } else if let Some((rel_path, kind, is_missing)) = active_asset_preview {
             crate::files_ui::draw_asset_preview_tab_canvas(
                 root_ui,
                 studio,
@@ -550,6 +554,7 @@ fn handle_global_shortcuts(
                         (Key::Num8, 8),
                     ] {
                         if i.key_pressed(k) {
+                            studio.stamp_enabled = false;
                             studio.selected_tile_id = tid;
                             studio.active_tool = StudioTool::Brush;
                         }
@@ -605,6 +610,10 @@ fn draw_title_menu_bar(
 
                 MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("Import sprite…").clicked() {
+                            ui_state.sprite_import.open = true;
+                            ui.close();
+                        }
                         if ui.button("Welcome / Start Screen...").clicked() {
                             ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                             studio.open_modal(StudioModal::StartScreen);
@@ -1733,6 +1742,7 @@ fn draw_variant_and_extra_swatches(
                 );
                 if resp.clicked() {
                     if studio.selected_tile_id != 2 {
+                        studio.stamp_enabled = false;
                         studio.selected_tile_id = 3;
                     }
                     studio.active_tool = StudioTool::Brush;
@@ -1756,6 +1766,7 @@ fn draw_variant_and_extra_swatches(
 }
 
 fn select_palette_tile(studio: &mut StudioState, tile_id: i32) {
+    studio.stamp_enabled = false;
     studio.selected_tile_id = tile_id;
     studio.active_tool = StudioTool::Brush;
     if let Some(entry) = STUDIO_TILE_PALETTE.iter().find(|e| e.id == tile_id) {
@@ -1770,6 +1781,34 @@ fn select_palette_tile(studio: &mut StudioState, tile_id: i32) {
 }
 
 fn draw_footprint_selector(ui: &mut Ui, studio: &mut StudioState) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Mark stamp corner")
+            .on_hover_text("Use the map cursor as the first corner of a tile rectangle")
+            .clicked()
+        {
+            studio.stamp_corner = Some(studio.cursor_tile);
+        }
+        if ui
+            .add_enabled(
+                studio.stamp_corner.is_some(),
+                egui::Button::new("Copy to cursor"),
+            )
+            .clicked()
+            && let Some(from) = studio.stamp_corner.take()
+        {
+            studio.last_error_banner = studio
+                .copy_tile_stamp(from, studio.cursor_tile)
+                .err()
+                .map(|e| e.to_string());
+        }
+        if let Some(stamp) = &studio.tile_stamp {
+            ui.checkbox(
+                &mut studio.stamp_enabled,
+                format!("Stamp {} × {}", stamp.size.x, stamp.size.y),
+            );
+        }
+    });
     let p = palette_for(studio.theme);
     Frame::NONE
         .fill(p.bg_sunken)
@@ -1808,6 +1847,7 @@ fn draw_footprint_selector(ui: &mut Ui, studio: &mut StudioState) {
                     });
                     paint_focus_ring(ui, &r, studio.theme);
                     if r.clicked() {
+                        studio.stamp_enabled = false;
                         studio.brush_footprint = fp;
                         studio.active_tool = StudioTool::Brush;
                     }
@@ -2341,14 +2381,15 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
         })
         .collect();
 
+    let selected_ids = studio.selected_entities();
     for (id, label, kind, xy) in rows {
-        let selected = studio.selected_entity == Some(id);
+        let selected = selected_ids.contains(&id);
         let row_resp = ui.selectable_label(selected, format!("#{}  {}  ({})", id.0, label, kind));
         if row_resp.clicked() {
-            studio.selected_entity = Some(id);
+            studio.select_entity(Some(id), ui.input(|i| i.modifiers.command));
         }
         if row_resp.double_clicked() {
-            studio.selected_entity = Some(id);
+            studio.select_entity(Some(id), false);
             let ts = studio.doc.tile_size.max(1) as f32;
             studio.camera.center_world = studio.camera.logical_to_view(xy, ts);
         }
@@ -2602,7 +2643,7 @@ fn draw_inspector_panel(
     }
 }
 
-fn render_field_widget(
+pub(crate) fn render_field_widget(
     ui: &mut Ui,
     entity_id: SceneEntityId,
     comp_id: &str,
@@ -3554,6 +3595,21 @@ fn handle_viewport_authoring_pointer(
     world_pos: Vec2,
 ) {
     let shift_held = ctx.input(|i| i.modifiers.shift);
+    if studio.active_tool == StudioTool::Brush && ctx.input(|i| i.modifiers.command) {
+        let tile = studio.world_to_tile(world_pos);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            studio.stamp_corner = Some(tile);
+        }
+        if ctx.input(|i| i.pointer.primary_released())
+            && let Some(corner) = studio.stamp_corner.take()
+        {
+            studio.last_error_banner = studio
+                .copy_tile_stamp(corner, tile)
+                .err()
+                .map(|e| e.to_string());
+        }
+        return;
+    }
 
     if shift_held && response.clicked_by(egui::PointerButton::Primary) {
         let pid = studio.selected_prefab_id.clone();
@@ -3606,7 +3662,10 @@ fn handle_viewport_authoring_pointer(
         }
         StudioTool::Select => {
             if response.clicked_by(egui::PointerButton::Primary) {
-                studio.selected_entity = studio.pick_entity_at(world_pos);
+                studio.select_entity(
+                    studio.pick_entity_at(world_pos),
+                    ctx.input(|i| i.modifiers.command),
+                );
                 if studio.selected_entity.is_some() && studio.ui_mode == UiMode::Simple {
                     studio.simple_tab = SimpleTab::Inspector;
                 }
@@ -3615,7 +3674,9 @@ fn handle_viewport_authoring_pointer(
         StudioTool::Move => {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(hit) = studio.pick_entity_at(world_pos) {
-                    studio.selected_entity = Some(hit);
+                    if !studio.selected_entities().contains(&hit) {
+                        studio.select_entity(Some(hit), false);
+                    }
                     ui_state.dragging_entity = Some(hit);
                 } else if let Some(sel) = studio.selected_entity {
                     ui_state.dragging_entity = Some(sel);
@@ -3623,7 +3684,7 @@ fn handle_viewport_authoring_pointer(
             } else if response.clicked_by(egui::PointerButton::Primary)
                 && let Some(hit) = studio.pick_entity_at(world_pos)
             {
-                studio.selected_entity = Some(hit);
+                studio.select_entity(Some(hit), ctx.input(|i| i.modifiers.command));
             }
 
             if response.dragged_by(egui::PointerButton::Primary)
@@ -3656,6 +3717,19 @@ fn draw_viewport_overlays(
     let p = palette_for(studio.theme);
     let ts = studio.doc.tile_size.max(1) as f32;
 
+    if studio.pie.is_none() {
+        for id in &studio.secondary_selection {
+            if let Ok(data) = studio.resolve_effective_components(*id) {
+                let pos = extract_xy(&data);
+                let xy = studio.camera.world_to_screen(pos, vp_px_vec, ts) / ppp;
+                ui.painter().circle_stroke(
+                    rect.min + vec2(xy.x, xy.y),
+                    6.0,
+                    Stroke::new(2.0, p.accent),
+                );
+            }
+        }
+    }
     // 1. Selected entity floating name pill (`Rowan · Guide`) + X/Y lettered axis badges (`Select`/`Move` only)
     if studio.pie.is_none()
         && let Some(sel_id) = studio.selected_entity

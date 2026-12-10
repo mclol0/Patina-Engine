@@ -4,9 +4,12 @@
 //!
 //! Runtime game binaries NEVER depend on this crate (`EDITOR_DESIGN.md` Sec 4).
 
+mod prefab_editor;
 pub mod project_files;
 pub mod sample;
 pub mod script_workspace;
+mod selection;
+pub use selection::TileStamp;
 pub mod state;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,6 +18,8 @@ pub mod files_ui;
 pub mod runner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod script_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod sprite_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]

@@ -31,6 +31,8 @@ log.workspace = true
 web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+engine_assets.workspace = true
+engine_sprite.workspace = true
 bytemuck.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

@@ -5,7 +5,7 @@
 //! - Cancel-safe modal workflows (`StartScreen`, `Open`, `Save As`, `New`, `ControlsHelp`)
 //! - Isolated `PreviewSession` Play-In-Editor simulation (`F5` / `Esc`) with player walk & NPC patrol.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
@@ -846,6 +846,7 @@ struct MapTabState {
     undo: UndoStack,
     camera: ViewportCamera,
     selected_entity: Option<SceneEntityId>,
+    secondary_selection: BTreeSet<SceneEntityId>,
     cursor_tile: IVec2,
     active_layer: String,
     layer_visibility: BTreeMap<String, bool>,
@@ -862,6 +863,7 @@ impl MapTabState {
         Self {
             scene_path,
             selected_entity: doc.entities.keys().next().copied(),
+            secondary_selection: Default::default(),
             active_layer: doc
                 .tile_layers
                 .first()
@@ -895,6 +897,11 @@ impl MapTabState {
         swap(&mut self.undo, &mut active.undo);
         swap(&mut self.camera, &mut active.camera);
         swap(&mut self.selected_entity, &mut active.selected_entity);
+        swap(
+            &mut self.secondary_selection,
+            &mut active.secondary_selection,
+        );
+        active.stamp_corner = None;
         swap(&mut self.cursor_tile, &mut active.cursor_tile);
         swap(&mut self.active_layer, &mut active.active_layer);
         swap(&mut self.layer_visibility, &mut active.layer_visibility);
@@ -925,6 +932,10 @@ pub struct StudioState {
     pub problems: Vec<ValidationProblem>,
     /// Currently selected `SceneEntityId` in the Viewport / Hierarchy / Inspector.
     pub selected_entity: Option<SceneEntityId>,
+    pub(crate) secondary_selection: BTreeSet<SceneEntityId>,
+    pub tile_stamp: Option<crate::TileStamp>,
+    pub stamp_enabled: bool,
+    pub stamp_corner: Option<IVec2>,
     /// Active viewport pointer tool.
     pub active_tool: StudioTool,
     /// Active tile layer name (`"Ground"`, `"Decor"`, `"Collision"`).
@@ -991,6 +1002,7 @@ pub struct StudioState {
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
     parked_maps: BTreeMap<String, MapTabState>,
+    pub(crate) prefab_drafts: BTreeMap<String, crate::prefab_editor::PrefabDraft>,
     /// Recent projects & scenes shown on the Start Screen (`studio-workspace.md` §1).
     pub recent_projects: Vec<RecentProjectEntry>,
     /// Search filter on the Start Screen (`"Search templates and tutorials"`).
@@ -1048,6 +1060,10 @@ impl StudioState {
             validators: vec![Box::new(StudioSceneValidator)],
             problems: Vec::new(),
             selected_entity: first_npc,
+            secondary_selection: Default::default(),
+            tile_stamp: None,
+            stamp_enabled: false,
+            stamp_corner: None,
             active_tool: StudioTool::Brush,
             active_layer: "Ground".to_owned(),
             layer_visibility,
@@ -1085,6 +1101,7 @@ impl StudioState {
             scripts,
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
+            prefab_drafts: BTreeMap::new(),
             recent_projects: vec![
                 RecentProjectEntry {
                     name: "Meadowbrook".to_owned(),
@@ -1350,6 +1367,7 @@ impl StudioState {
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
         self.undo = UndoStack::default(); // Imported scene starts unsaved until written to `*.scene.json`.
+        self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1411,6 +1429,7 @@ impl StudioState {
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
         self.undo = UndoStack::default();
+        self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1598,6 +1617,9 @@ impl StudioState {
         if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
             self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
             self.scripts.discard_dirty_drafts();
+            for d in self.prefab_drafts.values_mut() {
+                d.discard();
+            }
             self.modal = None;
             return Ok(());
         }
@@ -1614,6 +1636,9 @@ impl StudioState {
         );
         if replacing {
             self.scripts.discard_dirty_drafts();
+            for d in self.prefab_drafts.values_mut() {
+                d.discard();
+            }
         }
         self.execute_pending_destructive_action(pending)?;
         self.modal = None;
@@ -1721,6 +1746,7 @@ impl StudioState {
             StudioTool::Fill => self.flood_fill_at(self.cursor_tile).map(|_| ()),
             StudioTool::Select | StudioTool::Move => {
                 if let Some(hit) = self.pick_entity_at(world_pos + Vec2::splat(ts * 0.5)) {
+                    self.secondary_selection.clear();
                     self.selected_entity = Some(hit);
                     Ok(())
                 } else {
@@ -1745,6 +1771,7 @@ impl StudioState {
         self.doc = build_meadowbrook_sample_scene(&self.registry, &self.prefabs);
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1797,6 +1824,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(steward_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1863,6 +1891,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(anchor_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1929,6 +1958,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(clerk_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -1996,6 +2026,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(gate_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -2062,6 +2093,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -2091,6 +2123,7 @@ impl StudioState {
     /// Opens `"Reconnect Digest"` in standalone `640x360` `1x` / HD banner-fit preview mode (`--digest-banner`).
     pub fn apply_digest_banner_preview_showcase(&mut self) {
         self.open_digest_template_scene();
+        self.secondary_selection.clear();
         self.selected_entity = None;
         self.camera.show_grid = false;
         self.digest_banner_preview = true;
@@ -2136,6 +2169,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -2202,6 +2236,7 @@ impl StudioState {
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = Some(ring_id);
         self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
@@ -2268,6 +2303,7 @@ impl StudioState {
         );
         self.sync_layer_visibility();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.camera.center_world = Vec2::ZERO;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2435,7 +2471,7 @@ impl StudioState {
         self.pending_fit_to_map = false;
     }
 
-    fn guard_layer_writable(&mut self, layer_name: &str) -> Result<(), SceneSdkError> {
+    pub(crate) fn guard_layer_writable(&mut self, layer_name: &str) -> Result<(), SceneSdkError> {
         if self.layer_locked.get(layer_name).copied().unwrap_or(false) {
             let msg = format!(
                 "Layer '{layer_name}' is locked — unlock it in the Layers panel before painting."
@@ -2447,7 +2483,7 @@ impl StudioState {
         Ok(())
     }
 
-    fn guard_not_playing(&mut self, action_desc: &str) -> Result<(), SceneSdkError> {
+    pub(crate) fn guard_not_playing(&mut self, action_desc: &str) -> Result<(), SceneSdkError> {
         if let Some(pie) = &mut self.pie {
             let msg = format!(
                 "Play Mode Active — '{action_desc}' ignored so authoring scene stays untouched (press Esc or Stop to edit)."
@@ -2487,6 +2523,9 @@ impl StudioState {
         stroke_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
         let layer_name = self.active_layer.clone();
+        if self.stamp_enabled {
+            return self.paste_tile_stamp(coord, stroke_group);
+        }
         let fp = i32::from(self.brush_footprint.clamp(1, 3));
         if fp == 1 {
             return self.paint_specific_tile_at(
@@ -2646,6 +2685,8 @@ impl StudioState {
         self.undo
             .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
 
+        self.secondary_selection.clear();
+
         self.selected_entity = Some(id);
         self.e1_progress.placed_or_moved_entity = true;
         self.last_error_banner = None;
@@ -2669,6 +2710,10 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         self.guard_not_playing("Move Entity")?;
         let snapped = self.snap_world_pos(world_pos);
+        if !self.secondary_selection.is_empty() && self.selected_entities().contains(&entity_id) {
+            let current = extract_xy(&self.resolve_effective_components(entity_id)?);
+            return self.edit_selection(Some(snapped - current), drag_group);
+        }
         let cmd = SetPropertyCommand::new(
             entity_id,
             "engine.transform",
@@ -2834,9 +2879,15 @@ impl StudioState {
         let Some(id) = self.selected_entity else {
             return Ok(None);
         };
+        if !self.secondary_selection.is_empty() {
+            self.edit_selection(None, None)?;
+            self.select_entity(None, false);
+            return Ok(Some(id));
+        }
         let cmd = DeleteEntityCommand::new(id);
         self.undo
             .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        self.secondary_selection.clear();
         self.selected_entity = None;
         self.refresh_validation();
         self.log(LogLevel::Info, format!("Deleted entity #{}.", id.0));
@@ -2864,6 +2915,9 @@ impl StudioState {
     /// Undoes the latest command (`Ctrl+Z`).
     pub fn undo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Undo")?;
+        if let Some(draft) = self.active_prefab_draft() {
+            return Ok(draft.undo());
+        }
         let res = self
             .undo
             .undo(&mut self.doc, &self.registry, &self.prefabs)?;
@@ -2871,6 +2925,7 @@ impl StudioState {
             if let Some(sel) = self.selected_entity
                 && !self.doc.entities.contains_key(&sel)
             {
+                self.secondary_selection.clear();
                 self.selected_entity = None;
             }
             self.e1_progress.used_undo_redo = true;
@@ -2884,6 +2939,9 @@ impl StudioState {
     /// Redoes the latest undone command (`Ctrl+Y`).
     pub fn redo(&mut self) -> Result<Option<String>, SceneSdkError> {
         self.guard_not_playing("Redo")?;
+        if let Some(draft) = self.active_prefab_draft() {
+            return Ok(draft.redo());
+        }
         let res = self
             .undo
             .redo(&mut self.doc, &self.registry, &self.prefabs)?;
@@ -2983,6 +3041,9 @@ impl StudioState {
         if discard_edits {
             // The confirmed whole-project discard differs from switching editor tabs.
             self.scripts.discard_dirty_drafts();
+            for d in self.prefab_drafts.values_mut() {
+                d.discard();
+            }
             self.parked_maps
                 .retain(|name, map| name != &key && !map.undo.is_dirty());
         }
@@ -2997,6 +3058,7 @@ impl StudioState {
         };
         if !in_current_project {
             if self.scripts.has_dirty_scripts()
+                || self.prefab_drafts.values().any(|d| d.dirty())
                 || self.parked_maps.values().any(|map| map.undo.is_dirty())
             {
                 return Err(self.map_change_error(
@@ -3105,6 +3167,7 @@ impl StudioState {
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
         self.pending_fit_to_map = true;
         self.modal = None;
@@ -3148,6 +3211,7 @@ impl StudioState {
         self.doc = recovered;
         self.sync_layer_visibility();
         self.undo = UndoStack::default(); // default has saved_depth = None -> marked dirty!
+        self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
             .filter(|id| self.doc.entities.contains_key(id))
@@ -3201,6 +3265,7 @@ impl StudioState {
         if let Some(id) = problem.entity
             && let Some(rec) = self.doc.entity(id)
         {
+            self.secondary_selection.clear();
             self.selected_entity = Some(id);
             if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) {
                 let ts = self.doc.tile_size.max(1) as f32;
@@ -4006,6 +4071,7 @@ impl StudioState {
 
     /// Opens `asset_path` in the Script Workspace for `entity_id` (and registers/focuses its persistent Document Tab!).
     pub fn open_script_for_entity(&mut self, entity_id: SceneEntityId, asset_path: &str) {
+        self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
         self.files.register_script_entry(asset_path, false);
         self.files.open_or_focus_tab(OpenTabKind::Script {
@@ -4242,6 +4308,7 @@ end
             pie.server_transport.close("stop_play");
             pie.client_transport.close("stop_play");
             self.camera.center_world = pie.saved_camera_center;
+            self.secondary_selection.clear();
             self.selected_entity = pie.saved_selection;
             self.active_tool = pie.saved_tool;
             self.simple_tab = pie.saved_simple_tab;
@@ -4530,6 +4597,7 @@ end
     /// True if any open map or script has unsaved edits.
     pub fn has_any_unsaved_changes(&self) -> bool {
         self.undo.is_dirty()
+            || self.prefab_drafts.values().any(|d| d.dirty())
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
     }
@@ -4545,6 +4613,9 @@ end
                 .parked_maps
                 .get(&norm)
                 .is_some_and(|map| map.undo.is_dirty());
+        }
+        if let Some(draft) = self.prefab_drafts.get(&norm) {
+            return draft.dirty();
         }
         if let Some(doc) = self.scripts.documents.get(&norm) {
             return doc.is_dirty();
@@ -4598,6 +4669,12 @@ end
                     is_missing: true,
                 });
                 self.scripts.surface = WorkspaceSurface::Map;
+                return;
+            }
+            if entry.kind == ProjectItemKind::Prefab
+                && let Err(e) = self.open_prefab_draft(&norm)
+            {
+                self.last_error_banner = Some(e.to_string());
                 return;
             }
             match entry.kind {
@@ -4736,6 +4813,7 @@ end
         }
         self.doc = saved;
         self.undo = UndoStack::new();
+        self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
             .filter(|id| self.doc.entities.contains_key(id));
@@ -4759,6 +4837,11 @@ end
                     .save_draft_under(&root, rel_path)
                     .map_err(SceneSdkError::Io)
             }
+            OpenTabKind::AssetPreview {
+                rel_path,
+                kind: ProjectItemKind::Prefab,
+                is_missing: false,
+            } => self.save_prefab_draft(rel_path),
             OpenTabKind::AssetPreview { .. } => Ok(()),
         }
     }
@@ -4766,6 +4849,15 @@ end
     #[cfg(not(target_arch = "wasm32"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
         let active = self.current_map_path();
+        let prefabs: Vec<_> = self
+            .prefab_drafts
+            .iter()
+            .filter(|(_, d)| d.dirty())
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in prefabs {
+            self.save_prefab_draft(&path)?;
+        }
         let mut dirty_maps = self.dirty_map_paths();
         if !self.scene_path.try_exists().map_err(|e| {
             SceneSdkError::Io(format!(
@@ -4852,6 +4944,7 @@ end
             return;
         }
         let removed = self.files.open_tabs.remove(tab_index);
+        self.prefab_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
             self.parked_maps.remove(&rel_path);
             // With a script selected, its beside-map viewport must still point to an open map.
@@ -4904,6 +4997,7 @@ end
 
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_project_documents(&mut self) {
+        self.prefab_drafts.clear();
         self.parked_maps.clear();
         self.scripts.documents.clear();
         self.scripts.active_script = None;
@@ -5571,6 +5665,7 @@ end
             let _ = self.set_entity_property(npc_id, "sample.npc", "walk_speed", json!(3.5), None);
             let _ = self.undo();
             let _ = self.redo();
+            self.secondary_selection.clear();
             self.selected_entity = Some(npc_id);
         }
     }
