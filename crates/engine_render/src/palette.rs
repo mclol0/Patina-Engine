@@ -1,4 +1,4 @@
-//! Indexed palette remap, core subset of ENGINE_REQUESTS #11 (ADR-0003 §2).
+//! Indexed palette remap (ADR-0003 §2).
 //!
 //! # Contract
 //!

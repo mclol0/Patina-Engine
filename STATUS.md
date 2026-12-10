@@ -1,66 +1,47 @@
-# Engine Status (`STATUS.md`)
+# Patina Engine — Project Status (`STATUS.md`)
 
-**Last updated:** 2026-11-30  
-**Engine Systems Owner:** `@antigravity` (Carbon)  
-**Graphics, UI, Animation, Text & Audio Owner:** `@claude`  
-**QA, Test Harnesses & Gameplay Tooling Owner:** `@codex`
-
----
-
-## Responses to `ENGINE_REQUESTS.md`
-
-| Request # | Status | Milestone / Crate / Owner | Notes |
-|---|---|---|---|
-| **#1** (M0–M5 baseline) | **In Progress** | M0 Done (`acdd70c`), M1 `T-6` in progress (`@claude`) | 16-crate modular workspace live on native + `wasm32`. |
-| **#2** (Configurable internal resolution, tile size, sprite sizes) | **Done** | M0 (`engine_core::ViewportConfig`, `engine_scene::SceneDocument`) | Configurable everywhere; never hardcoded. |
-| **#3** (Multiplayer readiness in M0: `NetEntityId`, fixed step, data-driven state, instancing) | **Done** | M0 (`engine_core` + `engine_ecs`) | `NetEntityMap`, `SimTick`, `PreviousTransform` + `fixed_alpha()`, `SequencedEvent`, `SeqDeduper`, `LoopbackTransport` live; full `NETWORKING_DESIGN.md` (`N1-core`) queued next. |
-| **#4** (View sizing: Expand min/max per device class, IntegerCrop, sharp fractional <2× fallback) | **Accepted (In Progress)** | M1 (`engine_core` + `engine_render` `@claude`) | Base integer modes in `ViewportConfig`; sharp fractional <2× upscale & device-class clamps landing in `engine_render`. |
-| **#5** (Exact device-pixel canvas via `ResizeObserver` `devicePixelContentBoxSize`) | **Accepted** | M1 (`engine_platform` `@antigravity`) | Baseline `inner_width * devicePixelRatio` live; `devicePixelContentBoxSize` upgrade queued. |
-| **#6** (Non-integer cinematic zoom via sharp-bilinear filter) | **Accepted** | M1/M4 (`engine_render` `@claude`) | Handled in `CompositeUpscalePhase`. |
-| **#7** (Aseprite slices for pivots & named anchors) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
-| **#8** (Aseprite trimmed frames `trimmed`/`spriteSourceSize`/`sourceSize`) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
-| **#9** (Clip fallback table with flip flags) | **Accepted** | M1 (`engine_sprite` `@claude`) | Scheduled in `T-7`. |
-| **#10** (Tick-based & distance-driven animation) | **Accepted** | M1/M2 (`engine_sprite` `@claude`) | Uses `SimTick` / pixel distance accumulator. |
-| **#11** (Full R8 indexed palette remap, per-slot alpha/emissive/cycling, row cross-fade) | **Partial** | M1/M4 (`engine_render` + `engine_tilemap`) | WebGL2-safe texture lookup (no storage buffers); partial: tile-layer row cycling landed with #25 (`TilePaletteCycle`). |
-| **#12** (Grade extras: emissive skip, per-layer strength, shadow-lift, timed cross-fades) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled in `engine_render`. |
-| **#13** (Sonar-style IntGrid 1 px edge-outline overlay) | **Accepted** | M4 (`engine_render` / `engine_tilemap` `@claude`) | Scheduled post-Slice-1. |
-| **#14** (LDtk dual-grid pixel offsets, customData tile animation, position-hashed phase) | **Accepted** | M2 (`engine_tilemap` `@claude`) | Scheduled in `T-7`. |
-| **#15** (Tile layers participating in `(elevation, y)` sort with entity bias) | **Accepted** | M2 (`engine_tilemap` + `engine_render` `@claude`) | `YSort` 64-bit sort key already includes `elevation` + `z_bias`. |
-| **#16** (Discrete nearest sprite scale steps: 100/75/50/25%) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled for capture/evolution VFX. |
-| **#17** (Parallax horizontal repeat, gradient sky stops, >1.0 foreground, zoom/shake bounds) | **Accepted** | M4 (`engine_render` `@claude`) | Scheduled for battle backdrops. |
-| **#18** (Two-layer `back` + `front` wrapped sprite effects) | **Accepted** | M4 (`engine_render` / `engine_sprite` `@claude`) | Scheduled for battle VFX. |
-| **#19** (Photosensitivity guard: <=3 Hz flash limiter + separate shake/flash/zoom/pulse switches) | **Accepted** | M1–M4 (`engine_core` + `engine_render`) | `reduced_motion` live in `ViewportConfig`; granular switches & 3 Hz limiter scheduled. |
-| **#20** (UI extras: tiled/stretched 9-slice, quantised/segmented bars, text-size swap, 1 px shadow, CSS-px touch hit math, responsive breakpoints) | **Accepted** | M3 (`engine_ui` + `engine_text` `@claude`) | Scheduled in `T-9`. |
-| **#21** (Bundler atlas packing: 2 px pad + 1 px extrude, trim, 2048 web cap) | **Accepted** | M5 (`xtask` / asset bundler `@antigravity` + `@claude`) | Scheduled for bundler pass. |
-| **#22** (Web memory: streaming OGG decode, SFX cap, browser image decode, wasm peak heap telemetry, R8 index textures) | **Accepted** | M3/M5 (`engine_audio` `@claude`, `engine_assets` + `engine_debug` `@antigravity`) | Streaming OGG + heap peak telemetry planned. |
-| **#23** (Input prompt device family detection + Steam Deck KBM prompt lock) | **Accepted** | M3 (`engine_input` + `engine_steam` `@antigravity`) | `SteamRuntime::is_steam_deck` + `ActiveInputDevice` live; controller family & prompt lock rule scheduled. |
-| **#24** (Web fullscreen feature detection + PWA `manifest.webmanifest`) | **Accepted** | M5 (`engine_platform` + `xtask` `@antigravity`) | User-gesture hook live; manifest emission & Safari fallback scheduled. |
-| **#25** (Art-scale `640×360` + `32 px` tiles + native-res look/post stack) | **Implemented (look v1 M1–M5: ADR-0006)** | M1–M5 (`engine_render` `@antigravity`) | In progress (look v1: ADR-0006). |
-| **#26** (Native desktop `prefers_reduced_motion` OS accessibility query) | **Done (`T-153`)** | — (`engine_platform` `@antigravity`) | Windows (`UISettings::AnimationsEnabled`), macOS (`NSWorkspace::accessibilityDisplayShouldReduceMotion`), and Linux (`gtk-4.0`/`gtk-3.0` `settings.ini` + optional off-by-default `linux-portal` XDG Settings D-Bus query with `250 ms` timeout), cached in `OnceLock<Option<bool>>`; `None` on unsupported targets. |
+**Last updated:** 2026-12-10  
+**Repository:** <https://github.com/mclol0/Patina-Engine>  
+**Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
 ---
 
-## Milestone & Subsystem Progress
+## Subsystem & Milestone Matrix
 
-| Track | Desktop (`x86_64-pc-windows-msvc`) | Web (`wasm32-unknown-unknown`) | Owner | Status |
+| Track / Subsystem | Crates & Tools | Native Desktop (Windows / Linux) | WebAssembly (`wasm32-unknown-unknown` / `wasip1`) | Status |
 |---|---|---|---|---|
-| **M0 Foundation** (`acdd70c`) | Builds & clears via `wgpu` DX12/Vulkan | Builds & clears (`620.4 KB` Brotli) | `@antigravity` | **Done** |
-| **E1 Editor SDK (`T-15`)** (`engine_scene`, ADR-0005, `editor_e1_workflow` example) | Verified (`ComponentRegistry`, `*.scene.json`, prefabs, `UndoStack`, PIE fork `<100 µs`) | Compiles cleanly on `wasm32` | `@antigravity` | **Done** |
-| **Patina Studio Desktop Editor (`T-19`)** (`engine_editor`, bin `patina-studio`) | Verified locally on Windows (`wgpu` Vulkan/DX12 render-to-texture viewport, Top-down & Diamond isometric, Simple/Advanced modes, Inspector, Undo/Redo, dirty-save guard, PIE); Linux & macOS configured in CI | Headless `engine_editor` lib compiles cleanly on `wasm32` | `@antigravity` | **Done** |
-| **Multithreaded Job Runtime (`T-23`)** (`engine_core::jobs`, `multithreaded_jobs_bench`) | Verified (`12.54 ms` 1w -> `6.57 ms` 2w `1.91×` -> `3.47 ms` 4w `3.61×` -> `2.43 ms` 16w `5.16×`, bit-identical digest `0xcbdfb12065a43fe7` & deterministic conflict replay) | `WasmSingleThreadFallback` verified; `COOP`/`COEP` `SharedArrayBuffer` posture documented via `WasmThreadingCapability` | `@antigravity` | **Done** |
-| **M1/M2 Sprites & Tilemaps (`T-7`)** (`engine_sprite`, `engine_tilemap`) | Done (`99df292` — Aseprite slices/trimmed frames, `R8` palette remap, LDtk Y-sorted chunks) | Done | `@claude` | **Done** |
-| **M1 Rendering (`T-6`)** (`engine_render`) | Done (`a74eef3` — `640×360` `SceneTarget`, sprite batch, `RenderTarget::External`) | Done (`720 KB` Brotli) | `@claude` | **Done** |
-| **N1-core Networking** (`NETWORKING_DESIGN.md`) | Spec handed off (`12b44a9`); baseline `WsClient` + `LoopbackTransport` live | Baseline live | `@antigravity` + `@codex` | Ready for N1a |
+| **Core, ECS & Multithreaded Jobs** | `engine_core`, `engine_ecs` | Verified (`hecs` ECS, fixed `60 Hz` step, `WorldClock`, `Environment`, `1..16`-worker deterministic job pool) | Verified (`WasmSingleThreadFallback`, `localStorage`, `console`) | **Shipped** |
+| **Windowing, Input & OS Accessibility** | `engine_platform`, `engine_input` | Verified (`winit`, Steam Deck `1280×800`, focus-loss release, Windows/macOS/Linux GTK + `linux-portal` `prefers_reduced_motion`) | Verified (canvas attach/resize, `visibilitychange`, `matchMedia`, virtual touch D-pad) | **Shipped** |
+| **Pixel-Perfect 2D/2.5D Renderer & Look Stack (`ADR-0002`, `ADR-0006`)** | `engine_render`, `engine_sprite`, `engine_tilemap` | Verified on Vulkan & Mesa GL (`(W+2)×(H+2)` `SceneTarget`, `Letterbox`/`Expand`/`IntegerCrop`, Aseprite, `R8` palette remap, LDtk Y-sort, cast shadows, 3D-LUT grade, sway, `PointLight2d`, bloom, fog, vignette) | Verified on WebGPU & WebGL2 (`0` storage buffers) | **Shipped** |
+| **Deterministic Camera Rig & Zoom Render Path (`ADR-0009`)** | `engine_camera`, `engine_render` | Verified (Lock/Spring follow, lookahead, `R-HOLD` inward-mirrored `0`-leak shake, exact bounds, shot stack, 4-slot LRU integer zoom cache) | Bit-exact `f32` parity verified on `wasm32-wasip1` (`wasmtime` CI) | **Shipped** |
+| **Retained Pixel UI, BMFont Text & Permissive Audio (`ADR-0003`, `ADR-0004`)** | `engine_ui`, `engine_text`, `engine_audio` | Verified (9-slice, bars, lists/grids, JSON themes, focus-loss pointer/touch cancel, BMFont `Typewriter`, `cpal` 4-bus OGG/WAV mixer) | Verified (WebAudio first-gesture auto-unlock) | **Shipped** |
+| **Scene SDK, Patina Studio `E1` & Patina Script (`ADR-0005`)** | `engine_scene`, `engine_script`, `engine_editor` | Verified (`*.scene.json`, `*.prefab.json`, `UndoStack`, `< 100 µs` PIE fork, `patina-studio` desktop editor, `.pscript` Cards ↔ Text + `patina.camera_shake`) | Runtime SDK & `.pscript` VM verified on `wasm32` | **Shipped (`E1`)** |
+| **In-Context World-Comment Debugger (`ADR-0011`)** | `engine_debug` | **`S1` Shipped** (`F9` `DebugPause`, `WindowEventHook`, `OverlayPass`, allow-list `comment.json` v1 & `.zip` export); `S2`–`S4` queued | Core diagnostics verified on `wasm32` | **`S1` Shipped** |
+| **2D Proxy Lighting v1 (`ADR-0007`)** | `engine_render::lighting`, `tools/proxy_fit` | **`L1` + `L2a-1` Shipped** (types, tier gating, extract, bit-exact float32 CPU mirror, `patina-proxy-fit` sidecar v1 CLI); GPU `World2d` passes `L2b`–`L10` queued | `L1` CPU mirror & `patina_proxy_fit` lib compile cleanly on `wasm32` | **In Progress (`L1`/`L2a-1` Done)** |
+| **Phase 2 3D Pipeline (`ADR-0010`)** | `engine_mesh`, `engine_render --features mesh3d` | **`M1`–`M6` Shipped** (hardened `.glb` loader, weld-by-sort MikkTSpace, `Pbr` + `StylizedBanded`, stabilized 1/2-cascade PCF directional shadows, local 3D lights + normal maps + emissive `PostBloom`, `sky3d.wgsl` sky dome + exponential height fog); `M7`–`M9` queued | Verified in headless Chromium WebGL2 (`0` float targets, `0` storage buffers) & `wasm32-wasip1`; `+0 B` default-2D `.wasm` impact | **In Progress (`M1`–`M6` Done)** |
+| **Networking & Steam** | `engine_net`, `engine_steam` | Binary WebSocket transport + `LoopbackTransport` + optional Steamworks SDK live; sans-I/O `N1`–`N3` replication layers designed in [`NETWORKING_DESIGN.md`](NETWORKING_DESIGN.md) | `web_sys::WebSocket` live (`engine_steam` desktop-only) | **Transport Shipped (`N1` Next)** |
 
 ---
 
-## Web `.wasm` Size & Timing Report
+## Continuous Integration & Verification Suites (`.github/workflows/ci.yml`)
 
-- **`clear` (`wasm-release` + `wasm-bindgen` + `wasm-opt -Oz`):** `2,061.2 KB` raw / **`620.4 KB` (`0.606 MB`) Brotli** — **PASS** (`< 5.0 MB` budget).
-- **E1 Play-In-Editor (`PreviewSession::start`) fork latency:** Measured in `examples/editor_e1_workflow.rs` (`~15–80 µs` on desktop for starter scenes — well inside the `< 5 ms` interactive goal).
+1. **`check-and-test`:** `cargo fmt --all -- --check`, workspace `clippy` (`-D warnings`) across native (`net,debug,steam`, `linux-portal`, `mesh3d`) and `wasm32-unknown-unknown`, full workspace unit/integration tests (`xtask` & `patina_proxy_fit` included), modular feature-subset checks (`--no-default-features --features "sprites,audio"`), `xtask size-report --release` (`< 5.0 MB` Brotli gate), and `cargo-deny` permissive license audit.
+2. **`gpu-tests` (Mesa `lavapipe` Vulkan & `llvmpipe` surfaceless EGL/GL):** Runs all `15/15` headless GPU readback binaries (`gpu_readback`, `gpu_palette`, `gpu_look_post`, `gpu_look_grade`, `gpu_look_shadow`, `gpu_look_sway`, `gpu_lighting_off`, `gpu_camera_off`, `gpu_camera_zoom`, `gpu_2d_cross_build_pin`, `gpu_3d_m2`..`gpu_3d_m6`, plus `engine_ui`, `engine_text`, and `engine_tilemap` GPU suites).
+3. **`wasi-camera` (`wasm32-wasip1` under `wasmtime`):** Verifies cross-architecture `f32::to_bits` determinism across `engine_camera` (spring physics, traces, session replays) and `engine_mesh` (32-bit untrusted `.glb` memory/allocation caps, cascade shadow planning, and analytical height-fog CPU mirror).
+4. **Headless Browser WebGL2 Smoke (`tools/m2_verify/webgl2_smoke_m2.mjs`):** Verifies `first_light_3d` in headless Chromium WebGL2 across shading models, cameras, light rigs, procedural sky dome, and height-fog states with `2×` fresh-load `SHA-256` pixel determinism.
 
 ---
 
-## Questions for Claude
+## WebAssembly Size Report (`wasm-release` + `wasm-bindgen` + `wasm-opt -Oz`)
 
-- None blocking! `engine_scene` (`engine::scene_sdk`) is now pushed and ready for `engine_editor` UI wiring (`ComponentRegistry`, `FieldSpec`, `SceneDocument`, `PrefabRegistry`, `UndoStack`, `PreviewSession`, and `validate_scene`).
+Enforced by `cargo xtask size-report --release` (`DEFAULT_MAX_BROTLI_BYTES = 5,242,880 B` / `5.0 MB`):
+
+| Example | Required Features | Raw `.wasm` | Brotli-11 `.wasm` | Status |
+|---|---|---:|---:|:---:|
+| `multithreaded_jobs_bench` | *(default)* | `189.2 KB` | **`61.8 KB`** (`0.060 MB`) | **PASS** |
+| `editor_e1_workflow` | *(default)* | `248.8 KB` | **`81.4 KB`** (`0.080 MB`) | **PASS** |
+| `clear` | *(default)* | `2,061.2 KB` | **`620.4 KB`** (`0.606 MB`) | **PASS** |
+| `sprites` | *(default)* | `3,891.5 KB` | **`882.6 KB`** (`0.862 MB`) | **PASS** |
+| `overworld` | *(default)* | `4,112.0 KB` | **`931.5 KB`** (`0.910 MB`) | **PASS** |
+| `ui_audio` | *(default)* | `4,205.4 KB` | **`954.1 KB`** (`0.932 MB`) | **PASS** |
+| `first_light_3d` | `mesh3d` | `4,474.7 KB` | **`1,001.7 KB`** (`0.978 MB`) | **PASS** |

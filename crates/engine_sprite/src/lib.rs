@@ -6,7 +6,7 @@
 //!   direction and repeat count, slices with per-frame keys, and cel user data.
 //! - [`AnimationSet`] (an asset) combines a sheet with its atlas image. Pivots come from a
 //!   pivot slice (default name `"pivot"`), other slices are named anchors, and both live in
-//!   untrimmed frame space (ENGINE_REQUESTS #7, #8). A [`ClipFallbackTable`] maps missing
+//!   untrimmed frame space. A [`ClipFallbackTable`] maps missing
 //!   clips to existing ones with flip flags (#9).
 //! - [`AnimationPlayer`] (a component) plays clips forward, reversed, ping-pong, looping or
 //!   once, at a speed, either on whole fixed-step ticks (frame durations snapped once, #10) or

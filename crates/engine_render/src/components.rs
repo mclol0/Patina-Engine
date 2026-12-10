@@ -80,7 +80,7 @@ impl SpriteRect {
     }
 }
 
-/// Indexed palette remap for one sprite (ENGINE_REQUESTS #11, ADR-0003 §2 red-channel mode).
+/// Indexed palette remap for one sprite (ADR-0003 §2 red-channel mode).
 ///
 /// When a [`Sprite`] carries a `SpritePalette`, its `image` is an **index image**: the red
 /// channel of every texel is a palette slot (`0..=255`), uploaded once as an `R8Unorm` texture

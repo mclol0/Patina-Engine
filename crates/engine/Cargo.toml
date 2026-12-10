@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Modular Rust 2D/2.5D (and future 3D) game engine targeting web (wasm32) and desktop."
+description = "Patina Engine — modular Rust 2D, 2.5D, and 3D game engine targeting WebAssembly (WebGPU/WebGL2) and desktop."
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["gamedev", "game-engine", "pixel-art", "wasm", "wgpu"]
+categories = ["game-engines", "rendering", "wasm"]
 
 [lints]
 workspace = true

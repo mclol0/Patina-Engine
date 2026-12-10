@@ -6,7 +6,7 @@
 //! end to end), `layerInstances` of type `Tiles`, `AutoLayer`, `IntGrid` and `Entities`
 //! (`gridTiles` / `autoLayerTiles` with `px`, `src`, flip bits `f` and alpha `a`,
 //! `intGridCsv`, `entityInstances` with typed `fieldInstances`), layer `__opacity`,
-//! `visible` and `__pxTotalOffsetX/Y` (ENGINE_REQUESTS #14), and level `fieldInstances`.
+//! `visible` and `__pxTotalOffsetX/Y`, and level `fieldInstances`.
 //!
 //! Levels saved as separate files (`externalLevels`) keep `external_rel_path` and no layers;
 //! the legacy `intGrid` array (pre-`intGridCsv`) is not read.

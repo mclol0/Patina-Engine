@@ -118,7 +118,7 @@ impl DecodeJob {
 }
 
 /// Decodes off the audio thread: on a background worker natively, inline on the web
-/// (wasm has no threads; stream-decoding music on the web, ENGINE_REQUESTS #22, is deferred).
+/// (wasm has no threads; stream-decoding music on the web is deferred).
 #[derive(Default)]
 struct Decoder {
     #[cfg(not(target_arch = "wasm32"))]

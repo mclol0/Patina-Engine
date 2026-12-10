@@ -4,6 +4,21 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Changed — Repository Renamed to **Patina Engine** (`Patina-Engine`) & Documentation Refresh
+- **Repository & Metadata (`Cargo.toml`, `crates/engine/Cargo.toml`):** Updated repository and homepage URLs from `RustEngine` to <https://github.com/mclol0/Patina-Engine> and added searchable crate description, keywords, categories, and `README.md` linkage.
+- **Documentation & Stale-File Cleanup:** Added [`README.md`](README.md) (searchable overview, quick start, Cargo feature flags, 20-crate + 2-tool workspace guide, Brotli `.wasm` table, and ADR index) and [`TODO.md`](TODO.md) (prioritized roadmap across Phase 2 3D `M7`–`M9`, 2D proxy lighting `L2b`–`L10`, atmosphere/particles/post-FX v2, sans-I/O multiplayer `N1`–`N3`, Patina Studio `E2`–`E4`, and rolling debugger `S2`–`S4`); refreshed [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`STATUS.md`](STATUS.md); removed obsolete Nov 30 bootstrap files (`carbon-engine-prompt.md` and `ENGINE_REQUESTS.md`).
+
+### Added — Phase 2 3D Rendering Pipeline Milestones `M1`–`M6` (`ADR-0010`, `ADR-0008 §9`)
+- **`engine_mesh` & `engine_render` (`--features mesh3d`):**
+  - **`M1`–`M3`:** GPU-free 3D primitives, `Camera3d`, `(X, Y, H) <-> Y-up` reflection math (`FrontFace::Cw` mirrored-hierarchy support), hardened untrusted-input glTF 2.0 `.glb` streaming loader (`< 2.1 MiB` hostile-input delta), LUT-accelerated alpha-weighted CPU mipmaps, weld-by-sort MikkTSpace tangent synthesis, and side-by-side `Pbr` + `ADR-0007` `StylizedBanded` shading in Route A2 (`PixelArtSceneTarget`).
+  - **`M4`:** GPU-free `f64` stabilized 1- and 2-cascade directional shadow planner (`0` texel crawl) and lazy WebGL2-safe `Depth24Plus` + `sampler_comparison` `3×3` PCF directional shadow prepass (`0` resident atlas bytes when disabled).
+  - **`M5`:** Shared `PointLight2d + LightHeight` and `SpotLight` local 3D light extraction (`<= 32` frustum-culled lights in a WebGL2-safe UBO, `g * light_band * cone` parity across `Pbr` & `StylizedBanded`), glTF `doubleSided` MikkTSpace normal mapping, and lamp-scaled 3D emissive driving `PostBloom`.
+  - **`M6` & `ADR-0008 §9`:** Early-Z `sky3d.wgsl` procedural sky dome (`Opaque`/`Mask` -> `SkyDome` `LessEqual` -> `Blend`, `0` float targets, `< 1 ms` 1080p software `llvmpipe` pass delta, lazy `"Off"` lifecycle) and singularity-free analytical 3D exponential height fog strictly reading `Environment::weather().fog_density` & `cloud_cover`, paired with an IEEE-754 `f32::to_bits`-pinned `libm` CPU mirror on native and `wasm32-wasip1`, while preserving `+0 B` default-2D `sprites.wasm` byte-identity.
+
+### Added — In-Context Rolling Debugger `S1` (`ADR-0011`) & `xtask` `5 MB` Brotli Gate (`T-185`, `T-186`)
+- **`engine_debug` / `engine_platform` / `engine_render` (`ADR-0011` `S1`):** `F9` `DebugPause`, pre-`Events` `WindowEventHook` input interception, `egui`-free `OverlayPass` hook (`RenderPhase::DebugOverlay`), window-size `render_to_external` clean capture, 2D `plane_xy` + foot-contact unprojection, strict allow-list `comment.json` v1, and pure-Rust privacy-verified `.zip` bundle export.
+- **`tools/xtask` (`T-185`, `T-186`):** `cargo metadata --no-deps --offline` example and `required-features` discovery (covering `first_light_3d` / `mesh3d` and directory-form examples), CI `xtask` unit-test execution, and fail-closed `5.0 MB` (`5,242,880 B`) Brotli `.wasm` budget enforcement in `xtask size-report`.
+
 ### Added (`@claude` — `T-136` lighting v1, milestone L2a-1: proxy sidecar v1 and `patina-proxy-fit`)
 - **New workspace member `tools/proxy_fit`** (package `patina_proxy_fit`, binary `patina-proxy-fit`; `publish = false`): the light-proxy sidecar v1 schema and the generic fit tool's checks (ADR-0007 amendment "L2: proxy sidecar v1 and the fit tool").
   - `sidecar`: schema v1 (`Sidecar`, `Object`, `PartDesc`, `LightAnchor`, `MaskDesc`, `ArtRows`, `PresetTable`; unknown fields rejected), `Object::to_light_proxy` (the tool's own 8-part cap, exit-group names in first-appearance order, then `LightProxy::validate`).

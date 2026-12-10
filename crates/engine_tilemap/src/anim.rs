@@ -1,4 +1,4 @@
-//! Animated tiles from tileset `customData` (ENGINE_REQUESTS #14).
+//! Animated tiles from tileset `customData`.
 //!
 //! LDtk has no native animated-tile field, so a tile's custom data string carries a small JSON
 //! object. With the default [`TileAnimationSchema`]:
@@ -10,7 +10,7 @@
 //!
 //! - `frames`: tile ids of the same tileset, played in order and looping.
 //! - `fps`: frames per second; each frame lasts `round(fixed_hz / fps)` whole fixed ticks (at
-//!   least one), like sprite frames (ENGINE_REQUESTS #10).
+//!   least one), like sprite frames.
 //! - `sync` (optional, default `false`): when `true` every placed copy animates in phase;
 //!   otherwise each copy starts at a phase hashed from its world cell, so large water areas do
 //!   not pulse in lockstep.

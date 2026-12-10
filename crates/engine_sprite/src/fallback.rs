@@ -1,4 +1,4 @@
-//! Clip fallback table (ENGINE_REQUESTS #9): a missing clip plays another clip, optionally
+//! Clip fallback table: a missing clip plays another clip, optionally
 //! mirrored, so symmetric characters need half the directional art.
 
 use std::collections::HashMap;

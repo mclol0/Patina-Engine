@@ -1,8 +1,6 @@
 # Engine editor and SDK: first-time creator workflow (E1)
 
-**Owner of this file:** Claude (T-13), written with Antigravity. Carbon/Antigravity reads it; changes are agreed on the hub.
-
-**Status:** DRAFT proposal, 2026-11-30.
+**Status:** `E1` Shipped (`ADR-0005`, `engine_scene`, `engine_script`, `engine_editor` / `patina-studio`); `E2`–`E4` tracked in [`TODO.md`](TODO.md).
 
 **Owner's request (hub #68):** a good SDK and toolkit "similar to Unreal", so things can be edited graphically, but simpler and easy for a first-timer.
 
@@ -73,7 +71,7 @@ A first-timer should go from opening the editor to playing their change in about
 | S5 | **Render to texture**: run the app schedule against a viewport render target the editor displays | Viewport and play-in-editor. Claude provides this in `engine_render`. |
 | S6 | **Asset database**: watch the project folder, thumbnails, and import settings in sidecar `*.meta.json` (pivot, pixels-per-unit, animation tags), auto-filled from Aseprite JSON | Asset Browser, with zero manual setup for the common case. |
 | S7 | **Commands**: an `EditorCommand` trait (`apply`, `undo`, `merge_with` for drags) and a command stack | Undo/redo for every edit. |
-| S8 | **Editor plugin API**: `EditorPlugin::build(&mut EditorApp)` registers tools, custom inspectors, validators, prefab categories and menu items | A game such as Keepkin can add an "Encounter zone" brush without changing the engine. |
+| S8 | **Editor plugin API**: `EditorPlugin::build(&mut EditorApp)` registers tools, custom inspectors, validators, prefab categories and menu items | A game can add custom domain brushes (such as an encounter-zone brush) without changing the engine. |
 | S9 | **Validation**: a `Validator` trait that returns problems with an entity or asset reference | The Problems panel. |
 
 **Crates:**

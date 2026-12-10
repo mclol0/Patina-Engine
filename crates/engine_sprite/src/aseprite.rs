@@ -1,7 +1,7 @@
 //! Aseprite JSON sheet parsing (`File > Export Sprite Sheet`, "Hash" or "Array" frames).
 //!
 //! Covers `frames` (both layouts, document order preserved), `duration`, `trimmed`,
-//! `spriteSourceSize` and `sourceSize` (ENGINE_REQUESTS #8), `meta.frameTags` with
+//! `spriteSourceSize` and `sourceSize`, `meta.frameTags` with
 //! `direction` (`forward`, `reverse`, `pingpong`, `pingpong_reverse`), `repeat` and `data`,
 //! `meta.slices` with per-frame keys, `bounds` and `pivot` (#7), and cel user data
 //! (`meta.layers[].cels[].data`) as per-frame event strings.

@@ -1,4 +1,4 @@
-//! Tick snapping (ENGINE_REQUESTS #10): frame durations become whole fixed-step ticks once, so a
+//! Tick snapping: frame durations become whole fixed-step ticks once, so a
 //! 125 ms frame at 60 Hz is always 8 ticks instead of alternating 7 and 8.
 
 /// Whole ticks for a frame of `duration_ms` at `fixed_hz` steps per second: rounded to the

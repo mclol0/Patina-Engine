@@ -114,7 +114,7 @@ pub struct ResolvedClip {
 /// atlas image. Insert it into the `AssetServer` and point [`AnimationPlayer`]s at the handle.
 ///
 /// Every point is in **untrimmed frame space** (pixels from the top-left of the original
-/// Aseprite canvas), so trimming never moves pivots or anchors (ENGINE_REQUESTS #7, #8).
+/// Aseprite canvas), so trimming never moves pivots or anchors.
 ///
 /// [`AnimationPlayer`]: crate::AnimationPlayer
 #[derive(Debug, Clone)]

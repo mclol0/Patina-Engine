@@ -1,5 +1,5 @@
 //! Chunked tile drawing through the renderer's sprite batcher, with tile layers taking part in
-//! the depth sort (ENGINE_REQUESTS #15).
+//! the depth sort.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub struct TileLayerSettings {
     /// Multiplied with every tile (the layer and tile opacity multiply its alpha).
     pub tint: Color,
     /// Indexed palette remap for every tile of the layer (the tileset image is then an index
-    /// image), the same path as sprites (ENGINE_REQUESTS #11).
+    /// image), the same path as sprites (ADR-0003 §2).
     pub palette: Option<SpritePalette>,
     /// Cycles `palette`'s row on whole fixed ticks; replaces `palette.row`. Ignored without `palette`.
     pub palette_cycle: Option<TilePaletteCycle>,

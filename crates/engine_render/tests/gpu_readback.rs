@@ -30,7 +30,7 @@ const MAGENTA: Rgba = [255, 0, 255, 255];
 const CYAN: Rgba = [0, 255, 255, 255];
 const ORANGE: Rgba = [255, 128, 0, 255];
 
-/// The 640x360 art frame (ENGINE_REQUESTS #25).
+/// The 640x360 art frame (ADR-0006).
 const LOGICAL: UVec2 = UVec2::new(640, 360);
 /// Camera centre (320.5, 180.25): view top-left = (0.5, 0.25) texels -> origin (0, 0),
 /// frac (0.5, 0.25).

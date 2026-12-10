@@ -1,4 +1,4 @@
-//! GPU readback test for indexed palette remap (ENGINE_REQUESTS #11 core subset).
+//! GPU readback test for indexed palette remap (ADR-0003 §2).
 //!
 //! Ignored by default because CI may have no GPU. Run with:
 //! `ENGINE_GPU_TESTS=1 cargo test -p engine_render --test gpu_palette`

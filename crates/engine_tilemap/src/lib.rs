@@ -11,7 +11,7 @@
 //! - [`Tilemap`] (a component) splits each tile layer into chunks (16x16 tiles by default).
 //!   Every frame the chunks that overlap the view push their tiles into the renderer's
 //!   `ExtractedSprites`, so tiles reuse the sprite batcher (one draw call per tileset run) and
-//!   sort together with sprites by `SpriteSortKey` (ENGINE_REQUESTS #15): a layer is either
+//!   sort together with sprites by `SpriteSortKey`: a layer is either
 //!   [`TileSortMode::Flat`] (drawn first within its render layer and elevation) or
 //!   [`TileSortMode::YSorted`] (each tile by its bottom edge plus a per-layer offset).
 //!

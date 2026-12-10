@@ -24,7 +24,7 @@
 //!
 //! Sounds are decoded as soon as their `AudioAsset` loads: on a background
 //! `engine-audio-decode` thread natively, inline on the main thread on the web. Whole files
-//! are decoded; stream-decoding long music on the web (ENGINE_REQUESTS #22) is deferred.
+//! are decoded; stream-decoding long music on the web (see `TODO.md`) is deferred.
 //!
 //! # Example
 //!

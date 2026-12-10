@@ -28,7 +28,7 @@ pub enum PlaybackMode {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum AnimationTiming {
     /// One tick per fixed step; frame durations are snapped to whole ticks
-    /// (ENGINE_REQUESTS #10). `speed` divides the tick count of every frame.
+    /// `speed` divides the tick count of every frame.
     #[default]
     Ticks,
     /// One frame per `pixels_per_frame` pixels moved (walk cycles locked to movement). Time

@@ -12,7 +12,7 @@ pub use hecs::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Stable network entity identifier assigned by an authoritative server (`ENGINE_REQUESTS.md` #3a).
+/// Stable network entity identifier assigned by an authoritative server.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]

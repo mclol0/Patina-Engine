@@ -38,7 +38,7 @@ fn parses_levels_layers_tiles_and_offsets() {
         ]
     );
 
-    // Layer offsets (ENGINE_REQUESTS #14): the half-tile "Tufts" layer starts at (-12, -4).
+    // Layer offsets: the half-tile "Tufts" layer starts at (-12, -4).
     let tufts = level.layer("Tufts").unwrap();
     assert_eq!(tufts.px_total_offset, IVec2::new(4, 4));
     assert_eq!(tufts.origin, Vec2::new(-12.0, -4.0));

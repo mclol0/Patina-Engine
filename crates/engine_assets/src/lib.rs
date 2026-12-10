@@ -242,7 +242,7 @@ impl ImageAsset {
     }
 }
 
-/// Raw `R8` palette-indexed image asset (`ENGINE_REQUESTS.md` `#11` & `#22`, `@claude` `#209`),
+/// Raw `R8` palette-indexed image asset (ADR-0003 §2),
 /// preserving 1-byte-per-texel PNG-8 colour indices (`0..=255`) without expanding to RGBA8!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedImageAsset {
@@ -453,7 +453,7 @@ impl Asset for AudioAsset {}
 
 /// Convenience handle aliases matching `engine-seams-v1` seam `(e)`.
 pub type ImageHandle = Handle<ImageAsset>;
-/// Handle to a `1 byte/px` `R8` `IndexedImageAsset` (`ENGINE_REQUESTS.md` `#11` & `#22`).
+/// Handle to a `1 byte/px` `R8` `IndexedImageAsset` (ADR-0003 §2).
 pub type IndexedImageHandle = Handle<IndexedImageAsset>;
 /// Handle to a `PaletteAsset`.
 pub type PaletteHandle = Handle<PaletteAsset>;

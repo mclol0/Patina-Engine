@@ -474,7 +474,7 @@ mod tests {
     use engine_core::world_space;
     use glam::Vec3;
 
-    /// Art frame from ENGINE_REQUESTS #25: 640x360 with 32 px tiles.
+    /// Art frame (ADR-0006): 640x360 with 32 px tiles.
     const ART: UVec2 = UVec2::new(640, 360);
 
     fn config(mode: ScalingMode) -> ViewportConfig {
