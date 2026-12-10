@@ -4,6 +4,8 @@
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS verification awaits publication.
+
 ---
 
 ## Subsystem & Milestone Matrix
@@ -14,40 +16,42 @@
 | **Windowing, Input & OS Accessibility** | `engine_platform`, `engine_input` | Verified (`winit`, Steam Deck `1280×800`, focus-loss release, Windows/macOS/Linux GTK + `linux-portal` `prefers_reduced_motion`) | Verified (embedded canvas device-pixel sizing and DPR fallback verified in Chromium, PWA manifests, controller-family prompts, `visibilitychange`, `matchMedia`, virtual touch D-pad) | **Shipped** |
 | **Pixel-Perfect 2D/2.5D Renderer & Look Stack (`ADR-0002`, `ADR-0006`)** | `engine_render`, `engine_sprite`, `engine_tilemap` | Verified on Vulkan & Mesa GL (`(W+2)×(H+2)` `SceneTarget`, `Letterbox`/`Expand`/`IntegerCrop`, Aseprite, `R8` palette remap, LDtk Y-sort, cast shadows, 3D-LUT grade, sway, `PointLight2d`, bloom, fog, vignette) | Verified on WebGPU & WebGL2 (`0` storage buffers) | **Shipped** |
 | **Deterministic Camera Rig & Zoom Render Path (`ADR-0009`)** | `engine_camera`, `engine_render` | Verified (Lock/Spring follow, lookahead, `R-HOLD` inward-mirrored `0`-leak shake, exact bounds, shot stack, 4-slot LRU integer zoom cache) | Bit-exact `f32` parity verified on `wasm32-wasip1` (`wasmtime` CI) | **Shipped** |
-| **Retained Pixel UI, BMFont Text & Permissive Audio (`ADR-0003`, `ADR-0004`)** | `engine_ui`, `engine_text`, `engine_audio` | Verified (9-slice, bars, lists/grids, JSON themes, focus-loss pointer/touch cancel, BMFont `Typewriter`, `cpal` 4-bus OGG/WAV mixer) | WebAudio first-gesture auto-unlock, packet-streamed Vorbis music and a configurable resident PCM cap. Positional SFX use the shared mixer. | **Shipped** |
+| **Retained Pixel UI, BMFont Text & Permissive Audio (`ADR-0003`, `ADR-0004`)** | `engine_ui`, `engine_text`, `engine_audio` | Verified (9-slice, bars, lists/grids, JSON themes, focus-loss pointer/touch cancel, BMFont `Typewriter`, `cpal` 4-bus OGG/WAV mixer) | Chromium WebAudio verified first-gesture unlock, audible Vorbis playback past the loop seam with zero resident clip PCM, left/right movement, distance attenuation, and cap recovery after the last voice stopped. | **Shipped** |
 | **Scene SDK, Patina Studio `E1`–`E3` & Patina Script (`ADR-0005`)** | `engine_scene`, `engine_script`, `engine_editor` | Verified (`*.scene.json`, `*.prefab.json`, `UndoStack`, `< 100 µs` PIE fork, desktop editor with PNG/Aseprite import and preview, prefab editing, multi-select, tile stamps, trigger and dialogue editing, clip and audio loop previews, `.pscript` Cards ↔ Text + `patina.camera_shake`) | Runtime SDK & `.pscript` VM verified on `wasm32` | **E1–E3 implemented** |
-| **In-Context World-Comment Debugger (`ADR-0011`)** | `engine_debug` | **`S1` Shipped** (`F9` `DebugPause`, `WindowEventHook`, `OverlayPass`, allow-list `comment.json` v1 & `.zip` export); S2 900-frame clip, pause and export verified on Linux. Windows encoder verification open. S3 Studio headless replay verified on Linux; S4 Studio dock, stable scene selection and local ZIP export verified. External scoped upload pending | Core diagnostics verified on `wasm32` | **Local S1–S4 paths implemented** |
-| **2D Proxy Lighting v1 (`ADR-0007`)** | `engine_render::lighting`, `tools/proxy_fit` | **`L1`, `L2a-1` and `L2b` implemented** (types, tier gating, extract, bit-exact float32 CPU mirror, `patina-proxy-fit` sidecar v1 CLI, runtime asset loading and hot reload on sprite/prop prefabs); Low-tier proxy mask and packed directional occlusion maps verified on Vulkan and GL. Medium/High reference → CPU → GPU receiver readbacks pass. Studio shows proxy, emitter and spot cone gizmos. World2d oblique meshes intersect sprite receivers and share lighting and grade bypass | Chromium WebGL2 runs all three tier paths. Physical mobile timing pending | **In Progress** |
+| **In-Context World-Comment Debugger (`ADR-0011`)** | `engine_debug` | Linux tests cover F9 freeze, the 900-frame H.264 clip, allow-listed ZIP export, Studio’s 20 Hz Comments dock and deterministic headless replay. Windows capture and external scoped upload are pending. | Core diagnostics verified on `wasm32` | **Local S1–S4 paths implemented** |
+| **2D Proxy Lighting v1 (`ADR-0007`)** | `engine_render::lighting`, `tools/proxy_fit` | **`L1`, `L2a-1` and `L2b` implemented** (types, tier gating, extract, bit-exact float32 CPU mirror, `patina-proxy-fit` sidecar v1 CLI, runtime asset loading and hot reload on sprite/prop prefabs); Low-tier proxy mask and packed directional occlusion maps verified on Vulkan and GL. Medium/High reference → CPU → GPU receiver readbacks pass. Studio shows proxy, emitter and spot cone gizmos. World2d oblique meshes intersect sprite receivers and share lighting and grade bypass | Chromium WebGL2 verified 181 sprites in Off, Low, Lit, and graded Lit modes and exact RGBA probes for the oblique ramp and particles. Physical mobile timing pending | **In Progress** |
 | **Phase 2 3D Pipeline (`ADR-0010`)** | `engine_mesh`, `engine_render --features mesh3d` | **`M1`–`M6` Shipped** (hardened `.glb` loader, weld-by-sort MikkTSpace, `Pbr` + `StylizedBanded`, stabilized 1/2-cascade PCF directional shadows, local 3D lights + normal maps + emissive `PostBloom`, `sky3d.wgsl` sky dome + exponential height fog); `M7`–`M9` queued | Verified in headless Chromium WebGL2 (`0` float targets, `0` storage buffers) & `wasm32-wasip1`; `+0 B` default-2D `.wasm` impact | **In Progress (`M1`–`M6` Done)** |
-| **Continuous 2D traversal** | `engine::streaming`, `engine_assets`, `engine_tilemap` | Camera-prefetched regions, typed scene/LDtk loads, area-owned collision grids, overlap and deferred eviction | Compiled with scene and tilemap features | **Implemented** |
+| **Continuous 2D traversal** | `engine::streaming`, `engine_assets`, `engine_tilemap` | Camera-prefetched regions, typed scene/LDtk loads, painted atlas layers at signed world coordinates, area-owned collision grids, overlap and deferred eviction | Compiled with scene and tilemap features | **Implemented** |
 | **2D kinematic collision** | `engine_ecs::physics2d`, `engine_scene`, `engine_tilemap` | Fixed-step character sliding, static AABBs, LDtk and scene IntGrid, sensor crossings, overlap and segment queries | Physics and replay tests run on WASI | **Implemented** |
 | **Post effects and transitions** | `engine_render`, `engine_core`, `engine_ui` | Programmable native stages, scene transitions, focus and contact passes, and a rolling flash gate | WebGL2-class textures and uniforms | **Implemented** |
 | **Sprite atlases** | `xtask atlas-pack`, `engine_sprite` | Offline packer produces a shared texture and Aseprite-compatible clip metadata with untrimmed pivots | 2048 × 2048 texture ceiling; browser-native decoding for eligible opaque PNGs with exact-color fallbacks | **Implemented** |
 | **2D GPU particles** | `engine_render::particles` | Fixed-tick seeded emitters, GPU curves, alpha/additive pixel readbacks on Vulkan and GL | Compiles with WebGL2 limits | **Implemented** |
 | **2D Atmosphere** | `engine_core`, `engine_render` | Fixed-tick fronts, forecast seek/restore, weather-driven fog with Vulkan and GL readback | Shared fixed-step simulation | **2D runtime implemented** |
-| **Networking & Steam** | `engine_net`, `engine_steam` | Binary WebSocket transport + `LoopbackTransport` + optional Steamworks SDK live; sans-I/O `N1`–`N3` replication layers designed in [`NETWORKING_DESIGN.md`](NETWORKING_DESIGN.md) | `web_sys::WebSocket` live (`engine_steam` desktop-only) | **Transport Shipped (`N1` Next)** |
+| **Networking & Steam** | `engine_net`, `engine_steam` | Binary WebSocket transport + `LoopbackTransport` + optional Steamworks SDK live; sans-I/O `N1`–`N3` replication layers designed in [`NETWORKING_DESIGN.md`](NETWORKING_DESIGN.md) | `web_sys::WebSocket` live (`engine_steam` desktop-only) | **Transport shipped. N1–N3 deferred.** |
 
 ---
 
 ## Continuous Integration & Verification Suites (`.github/workflows/ci.yml`)
 
 1. **`check-and-test`:** `cargo fmt --all -- --check`, workspace `clippy` (`-D warnings`) across native (`net,debug,steam`, `linux-portal`, `mesh3d`) and `wasm32-unknown-unknown`, full workspace unit/integration tests (`xtask` & `patina_proxy_fit` included), modular feature-subset checks (`--no-default-features --features "sprites,audio"`), `xtask size-report --release` (`< 5.0 MB` Brotli gate), and `cargo-deny` permissive license audit.
-2. **`gpu-tests` (Mesa `lavapipe` Vulkan & `llvmpipe` surfaceless EGL/GL):** Runs all `15/15` headless GPU readback binaries (`gpu_readback`, `gpu_palette`, `gpu_look_post`, `gpu_look_grade`, `gpu_look_shadow`, `gpu_look_sway`, `gpu_lighting_off`, `gpu_camera_off`, `gpu_camera_zoom`, `gpu_2d_cross_build_pin`, `gpu_3d_m2`..`gpu_3d_m6`, plus `engine_ui`, `engine_text`, and `engine_tilemap` GPU suites).
-3. **`wasi-camera` (`wasm32-wasip1` under `wasmtime`):** Verifies cross-architecture `f32::to_bits` determinism across `engine_camera` (spring physics, traces, session replays) and `engine_mesh` (32-bit untrusted `.glb` memory/allocation caps, cascade shadow planning, and analytical height-fog CPU mirror).
-4. **Headless Browser WebGL2 Smoke (`tools/m2_verify/webgl2_smoke_m2.mjs`):** Verifies `first_light_3d` in headless Chromium WebGL2 across shading models, cameras, light rigs, procedural sky dome, and height-fog states with `2×` fresh-load `SHA-256` pixel determinism.
+2. **Mesa Vulkan and GL.** The GPU jobs read back pixels for the renderer, UI, text, painted Studio scenes and LDtk chunks. The existing M2–M6 and 2D cross-build pins also run with `mesh3d` enabled.
+3. **Wasmtime.** The WASI suite runs camera and mesh conformance, deterministic 2D physics and fixed-tick atmosphere.
+4. **Local Chromium checks.** The tools under `tools/lighting_verify/`, `tools/audio_verify/` and `tools/assets_verify/` exercise WebGL2 rendering, WebAudio playback and browser PNG decoding. `tools/xtask/tests/web_canvas.mjs` verifies embedded-canvas resizing and the install manifest. The lighting gate records the adapter, backing resolution, pixel checks and p95 frame time. Physical mobile and representative 1080p timing are open. The existing `tools/m2_verify/webgl2_smoke_m2.mjs` also checks the 3D showcase on fresh browser loads.
 
 ---
 
-## WebAssembly Size Report (`wasm-release` + `wasm-bindgen` + `wasm-opt -Oz`)
+## WebAssembly release sizes
 
-Enforced by `cargo xtask size-report --release` (`DEFAULT_MAX_BROTLI_BYTES = 5,242,880 B` / `5.0 MB`):
+Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on December 10. The optional `wasm-opt` binary was absent on this host. Each example has a 5 MiB compressed budget.
 
-| Example | Required Features | Raw `.wasm` | Brotli-11 `.wasm` | Status |
+| Example | Additional features | Raw Wasm | Brotli Wasm | Budget |
 |---|---|---:|---:|:---:|
-| `multithreaded_jobs_bench` | *(default)* | `189.2 KB` | **`61.8 KB`** (`0.060 MB`) | **PASS** |
-| `editor_e1_workflow` | *(default)* | `248.8 KB` | **`81.4 KB`** (`0.080 MB`) | **PASS** |
-| `clear` | *(default)* | `2,061.2 KB` | **`620.4 KB`** (`0.606 MB`) | **PASS** |
-| `sprites` | *(default)* | `3,891.5 KB` | **`882.6 KB`** (`0.862 MB`) | **PASS** |
-| `overworld` | *(default)* | `4,112.0 KB` | **`931.5 KB`** (`0.910 MB`) | **PASS** |
-| `ui_audio` | *(default)* | `4,205.4 KB` | **`954.1 KB`** (`0.932 MB`) | **PASS** |
-| `first_light_3d` | `mesh3d` | `4,474.7 KB` | **`1,001.7 KB`** (`0.978 MB`) | **PASS** |
+| `clear` | Default | 3,040.3 KiB | 681.0 KiB (0.665 MiB) | PASS |
+| `editor_e1_workflow` | Default | 468.4 KiB | 120.0 KiB (0.117 MiB) | PASS |
+| `first_light_3d` | `mesh3d` | 4,647.5 KiB | 1,037.7 KiB (1.013 MiB) | PASS |
+| `multithreaded_jobs_bench` | Default | 170.3 KiB | 47.2 KiB (0.046 MiB) | PASS |
+| `oblique_world2d` | `render,input` (enabled by default) | 3,988.0 KiB | 872.5 KiB (0.852 MiB) | PASS |
+| `overworld` | Default | 4,712.8 KiB | 1,034.9 KiB (1.011 MiB) | PASS |
+| `proxy_lighting` | Default | 3,986.1 KiB | 871.5 KiB (0.851 MiB) | PASS |
+| `sprites` | Default | 3,922.8 KiB | 859.0 KiB (0.839 MiB) | PASS |
+| `ui_audio` | Default | 4,652.9 KiB | 1,051.0 KiB (1.026 MiB) | PASS |

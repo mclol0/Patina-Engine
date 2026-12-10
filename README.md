@@ -12,7 +12,7 @@
 
 Patina Engine combines a **shimmer-free pixel-art 2D/2.5D pipeline**, a **WebGL2-compatible 3D mesh & lighting pipeline**, a **bit-deterministic cross-platform camera & simulation core**, and **Patina Studio** (an integrated visual scene, tilemap, and behavior editor) inside a lean, permissively licensed (`cargo-deny` enforced) 20-crate Rust workspace.
 
-Full web builds compress to **`0.60 MB – 0.98 MB` Brotli `.wasm`** (well under the engine's `5.0 MB` budget), boot fast on desktop and mobile browsers, and preserve deterministic simulation behavior across native `x86_64`/`aarch64` and `wasm32`.
+The release build enforces a Brotli budget of **5 MiB per example**. See the measured sizes below. The deterministic simulation can also run headlessly on native and Wasm.
 
 ### Searchable Highlights & Core Capabilities
 
@@ -22,6 +22,8 @@ Full web builds compress to **`0.60 MB – 0.98 MB` Brotli `.wasm`** (well under
   - `64`-bit Y-sorting by foot pivot + `elevation` + `(X, Y, H)` world-space height contract (`ADR-0008`).
   - **Aseprite JSON** sprite animation (slices, anchors, trimmed frames, tags, ping-pong, frame events), **R8 indexed palette remapping** & tile palette row cycling, and chunked **LDtk** tilemaps (`IntGrid` collision, animated tiles, typed entities, desktop hot-reload).
   - **Native-Resolution Look & Post-Processing Stack (`ADR-0006`):** silhouette cast shadows, 3D-LUT time-of-day color grading, foliage sway, additive `PointLight2d` lights, dual-filter bloom, procedural fog, and vignette.
+  - Proxy lighting preserves painted sprites under their reference rig. Low renders an R8 shadow mask. Medium and High reconstruct receiver heights and light sprites and oblique World2d meshes. Instanced particles support bursts, lifetime curves and alpha or additive blending.
+  - The post registry runs programmable passes alongside lighting, bloom, fog, contact shadows and a focus band. Fade, wipe, mosaic and rate-limited flash transitions run before UI.
 - **WebGL2-Safe 3D Mesh, Shadow & Atmosphere Pipeline (`engine_mesh`, `engine_render --features mesh3d`, `ADR-0010`):**
   - Streaming **glTF 2.0 `.glb`** loader with untrusted-input pre-decode memory/chunk budgets, LUT-accelerated alpha-weighted CPU mipmaps, and weld-by-sort MikkTSpace tangent synthesis (`M1`–`M3`).
   - Side-by-side **`Pbr`** (metallic-roughness, Khronos PBR Neutral / fitted ACES tonemapping) and **`StylizedBanded`** (`ADR-0007` cel/banded quantization) shading models, `Opaque` / `Mask` / back-to-front `Blend`, and MikkTSpace normal mapping.
@@ -33,15 +35,17 @@ Full web builds compress to **`0.60 MB – 0.98 MB` Brotli `.wasm`** (well under
   - `hecs`-backed ECS (`World`, `CommandBuffer`, parent-child `GlobalTransform` propagation, `NetEntityId` mapping) with fixed-timestep simulation (`60 Hz` default) and variable-rate interpolation (`Time::fixed_alpha()`).
   - GPU-free, `libm`-backed deterministic **`CameraRig`** (`ADR-0009`) verified bit-identical across native and `wasm32-wasip1`: critically damped spring or lock follow, dead zone, slew-limited lookahead, edge-mirrored bounds-safe shake (`0` background leak), shot stack, and replayable `.trace` logs.
   - Wall-clock-free `WorldClock` with slew/snap server authority sync, read-only `Environment` weather/time summary (`ADR-0008`), and a deterministic multithreaded worker pool (`engine_core::jobs`) with single-thread Wasm fallback.
+  - `Physics2dPlugin` sweeps characters against static AABBs and IntGrid tiles on a fixed tick. It emits sensor enter/exit events and supports overlap queries and raycasts. `AreaStreamingPlugin` prefetches and retires scene and tilemap bundles with the camera.
+  - `AtmospherePlugin` advances authored forecasts on fixed ticks. Particles sample wind and the 2D fog pass applies the simulated fog density and tint.
 - **Patina Studio Editor & Patina Script (`engine_scene`, `engine_script`, `engine_editor`):**
   - Reflection & scene SDK (`ADR-0005`): versioned `*.scene.json` and `*.prefab.json`, reversible `EditorCommand` `UndoStack`, `SceneValidator`, and `< 100 µs` Play-In-Editor (`PreviewSession`) world fork.
-  - **Patina Studio** (`patina-studio` desktop binary): live `wgpu` viewport, Simple & Advanced workspaces, tile brush/fill, prefab placement, component inspector, and Play/Stop preview.
+  - **Patina Studio** (`patina-studio` desktop binary): live `wgpu` viewport, Simple & Advanced workspaces, multi-select, tile stamps, prefab editing, PNG/Aseprite import, visual triggers and dialogue, animation and audio loop previews, and a 2D lighting inspector.
   - **Patina Script (`.pscript`):** deterministic fixed-tick scripting language with lossless bidirectional **Visual Cards ↔ Text** projection, built-in dialogue & `patina.camera_shake` cues, and rate limiting.
 - **Pixel-Art UI, Bitmap Text, Audio, Input, Networking & Debugger:**
   - Retained integer-scaled UI (`engine_ui`: 9-slice panels, bars, scrollable lists/grids, modal stack, JSON themes, 2D keyboard/gamepad focus navigation, touch hit-target sizing) and AngelCode BMFont text (`engine_text`: kerning, coloured spans, `Typewriter` callbacks).
-  - Permissive 4-bus audio mixer (`engine_audio`: `cpal` on desktop, WebAudio with automatic first-gesture unlock on web, `lewton` OGG Vorbis + `hound` WAV, loop-point JSON sidecars, crossfades, stingers).
-  - Cross-device `ActionMap` (`engine_input`: keyboard, mouse, `gilrs` / Web Gamepad, virtual touch D-pad/buttons, focus-loss auto-release) and OS `prefers_reduced_motion` detection across Windows, macOS, Linux (GTK + optional XDG Desktop Portal), and Web.
-  - Game-agnostic binary WebSocket client (`engine_net`), optional desktop Steamworks (`engine_steam`), and `F9` in-context world-comment debugger with privacy-allowlisted `.zip` bundle export (`engine_debug`, `ADR-0011`).
+  - Permissive 4-bus audio mixer (`engine_audio`: `cpal` on desktop, WebAudio with automatic first-gesture unlock on web, `lewton` OGG Vorbis + `hound` WAV, loop-point sidecars, positional stereo SFX, streamed web Vorbis music and a configurable decoded PCM budget).
+  - Cross-device `ActionMap` (`engine_input`: keyboard, mouse, `gilrs` / Web Gamepad, virtual touch D-pad/buttons, controller-family prompts, focus-loss auto-release) and OS `prefers_reduced_motion` detection across Windows, macOS, Linux (GTK + optional XDG Desktop Portal), and Web.
+  - Game-agnostic binary WebSocket client (`engine_net`), optional desktop Steamworks (`engine_steam`), and `F9` in-context world-comment debugger with local H.264 capture, pinned state replay and allow-listed ZIP export (`engine_debug`, `ADR-0011`).
 
 ---
 
@@ -71,6 +75,12 @@ CARGO_TARGET_DIR=target cargo run --example sprites
 # Top-down 2.5D LDtk overworld (Y-sorting, animated tiles, optional --camera-rig)
 CARGO_TARGET_DIR=target cargo run --example overworld -- --camera-rig
 
+# Switch Off, Low, Lit and graded Lit with 1, 2, 3 and 4
+CARGO_TARGET_DIR=target cargo run --example proxy_lighting
+
+# Inspect a textured ramp crossing a translucent actor with particles and a local lamp
+CARGO_TARGET_DIR=target cargo run --example oblique_world2d
+
 # Retained pixel-art UI, BMFont typewriter dialogue, and 4-bus audio
 CARGO_TARGET_DIR=target cargo run --example ui_audio
 
@@ -96,13 +106,19 @@ CARGO_TARGET_DIR=target cargo xtask web-serve --example first_light_3d --release
 CARGO_TARGET_DIR=target cargo xtask size-report --release
 ```
 
+### Playtest and inspect a 2D scene
+
+In Patina Studio, import a PNG or an Aseprite sheet, bind a tileset in the Layers panel, then paint and save. The runtime resolves document-relative atlas paths through the asset manifest. Add `AreaStreamingPlugin` with the region bounds and map solid and sensor values by layer name in `AreaCollisionRules`. Add `Physics2dPlugin` to step those colliders and publish sensor events.
+
+F9 freezes a Studio play session. The Comments dock saves a local pin that can be reopened or exported. To verify a pin against its authored project, run `cargo run -p engine_editor --bin patina-studio -- --verify-replay <pin-dir> --project <project-dir>`. Desktop games using `DebugPinsPlugin` can also record a rolling video. Build `patina-debug-capture` beside the game executable or set `RollingCaptureConfig::helper`. The helper invokes FFmpeg.
+
 ### Use `engine` as a Dependency
 
-Games depend on the thin `engine` facade crate and enable only the subsystems they need:
+The `engine` facade enables the 2D runtime by default. Games can also select individual subsystems.
 
 ```toml
 [dependencies]
-engine = { git = "https://github.com/mclol0/Patina-Engine", features = ["net", "mesh3d"] }
+engine = { git = "https://github.com/mclol0/Patina-Engine" }
 ```
 
 | Cargo Feature | Default | Description |
@@ -133,14 +149,14 @@ engine = { git = "https://github.com/mclol0/Patina-Engine", features = ["net", "
 | Path | Package | Role |
 |---|---|---|
 | `crates/engine` | `engine` | Thin feature-gated facade crate and `engine::prelude` |
-| `crates/engine_core` | `engine_core` | `App`, `Plugin`, `Stage` schedule, fixed `Time`, `Events<T>`, `SceneStack`, `(X, Y, H)` `world_space`, `WorldClock`, `Environment`, multithreaded `jobs`, KV `LocalStorage` |
-| `crates/engine_ecs` | `engine_ecs` | `hecs`-backed `World`, `CommandBuffer`, hierarchy transforms, `NetEntityMap` |
+| `crates/engine_core` | `engine_core` | `App`, `Plugin`, `Stage` schedule, fixed `Time`, `Events<T>`, `SceneStack`, `(X, Y, H)` `world_space`, `WorldClock`, `Environment`, multithreaded `jobs`, `AtmospherePlugin`, KV `LocalStorage` |
+| `crates/engine_ecs` | `engine_ecs` | `hecs`-backed `World`, `CommandBuffer`, hierarchy transforms, `NetEntityMap`, fixed-step `physics2d` |
 | `crates/engine_platform` | `engine_platform` | Windowing, web canvas lifecycle, WebAudio gesture unlock, OS `prefers_reduced_motion`, `WindowEventHook` |
 | `crates/engine_assets` | `engine_assets` | Reference-counted `Handle<T>`, async `AssetServer`, PNG framing validator, `AssetManifest` |
 | `crates/engine_input` | `engine_input` | Keyboard, mouse, gamepad, virtual touch controls, `ActionMap`, focus-loss release |
 | `crates/engine_camera` | `engine_camera` | GPU-free deterministic camera rig, trace recorder, and cross-target replay verifier |
 | `crates/engine_mesh` | `engine_mesh` | GPU-free 3D primitives, `Camera3d`, hardened `.glb` parser, MikkTSpace tangents, cascade shadow planner, CPU height-fog mirror |
-| `crates/engine_render` | `engine_render` | `wgpu` 2D/2.5D & `mesh3d` 3D renderer, `ADR-0006` look stack, `ADR-0007` lighting CPU mirror, `CameraRigPlugin` |
+| `crates/engine_render` | `engine_render` | `wgpu` 2D/2.5D & `mesh3d` 3D renderer, `ADR-0006` look stack, `ADR-0007` GPU proxy lighting and CPU oracle, `CameraRigPlugin` |
 | `crates/engine_sprite` | `engine_sprite` | Aseprite JSON & fixed-grid sprite animation runtime |
 | `crates/engine_tilemap` | `engine_tilemap` | LDtk loader, chunked tile batching, `IntGrid` spatial queries, tile palette cycling |
 | `crates/engine_text` | `engine_text` | BMFont & fixed-grid bitmap font layout and `Typewriter` |
@@ -152,24 +168,27 @@ engine = { git = "https://github.com/mclol0/Patina-Engine", features = ["net", "
 | `crates/engine_debug` | `engine_debug` | Diagnostics, `F9` `DebugPause` world-comment pinning, and allow-listed `.zip` export |
 | `crates/engine_editor` | `engine_editor` | **Patina Studio** (`patina-studio`) desktop visual editor |
 | `crates/engine_steam` | `engine_steam` | Optional desktop Steamworks SDK wrapper (Steam Deck detection, callbacks) |
-| `tools/xtask` | `xtask` | WebAssembly bundler (`web-build`, `web-serve`) and `5 MB` Brotli budget gate (`size-report`) |
+| `tools/debug_capture` | `patina-debug-capture` | Local FFmpeg-backed rolling video helper for the desktop debugger |
+| `tools/xtask` | `xtask` | Offline `atlas-pack`, PWA bundler (`web-build`, `web-serve`) and 5 MiB Brotli budget gate (`size-report`) |
 | `tools/proxy_fit` | `patina_proxy_fit` | `patina-proxy-fit` CLI & `ADR-0007` `L2` 3D lighting proxy sidecar validator/importer |
 
 ---
 
-## WebAssembly Size Footprint (`wasm-release`, Brotli-11)
+## WebAssembly release sizes
 
-Measured via `cargo xtask size-report --release` (`5.0 MB` hard CI budget):
+Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on December 10. The optional `wasm-opt` binary was absent on this host. Each example has a 5 MiB compressed budget.
 
-| Example | Subsystem Coverage | Raw `.wasm` | Brotli `.wasm` | Budget (`5.0 MB`) |
+| Example | Coverage | Raw Wasm | Brotli Wasm | Budget |
 |---|---|---:|---:|:---:|
-| `multithreaded_jobs_bench` | `engine_core` job pool & deterministic state replay | `189.2 KB` | **`61.8 KB`** (`0.060 MB`) | PASS |
-| `editor_e1_workflow` | `engine_scene` reflection, undo/redo & PIE fork | `248.8 KB` | **`81.4 KB`** (`0.080 MB`) | PASS |
-| `clear` | Windowing + `wgpu` swapchain clear | `2,061.2 KB` | **`620.4 KB`** (`0.606 MB`) | PASS |
-| `sprites` | 500 animated sprites + pixel-perfect integer upscale | `3,891.5 KB` | **`882.6 KB`** (`0.862 MB`) | PASS |
-| `overworld` | LDtk tilemap, Y-sort, `CameraRig`, `ADR-0006` look stack | `4,112.0 KB` | **`931.5 KB`** (`0.910 MB`) | PASS |
-| `ui_audio` | Retained pixel UI, BMFont typewriter & 4-bus OGG/WAV audio | `4,205.4 KB` | **`954.1 KB`** (`0.932 MB`) | PASS |
-| `first_light_3d` | Full `mesh3d` 3D PBR + StylizedBanded, glTF, shadows, lights, sky & height fog | `4,474.7 KB` | **`1,001.7 KB`** (`0.978 MB`) | PASS |
+| `clear` | Window, canvas and GPU clear | 3,040.3 KiB | 681.0 KiB (0.665 MiB) | PASS |
+| `editor_e1_workflow` | Scene reflection, undo and play-in-editor fork | 468.4 KiB | 120.0 KiB (0.117 MiB) | PASS |
+| `first_light_3d` | Existing mesh3d showcase and regression baseline | 4,647.5 KiB | 1,037.7 KiB (1.013 MiB) | PASS |
+| `multithreaded_jobs_bench` | Job pool and deterministic replay | 170.3 KiB | 47.2 KiB (0.046 MiB) | PASS |
+| `oblique_world2d` | Textured ramp, translucent actor, particles, lighting and grade | 3,988.0 KiB | 872.5 KiB (0.852 MiB) | PASS |
+| `overworld` | LDtk tiles, Y-sort, camera rig and post effects | 4,712.8 KiB | 1,034.9 KiB (1.011 MiB) | PASS |
+| `proxy_lighting` | 181 sprites across Off, Low, Lit and graded Lit | 3,986.1 KiB | 871.5 KiB (0.851 MiB) | PASS |
+| `sprites` | Animated sprites and integer upscale | 3,922.8 KiB | 859.0 KiB (0.839 MiB) | PASS |
+| `ui_audio` | Retained UI, bitmap text and four-bus audio | 4,652.9 KiB | 1,051.0 KiB (1.026 MiB) | PASS |
 
 ---
 
@@ -177,7 +196,7 @@ Measured via `cargo xtask size-report --release` (`5.0 MB` hard CI budget):
 
 - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Crate dependency graph, frame execution lifecycle, render phase order, `(X, Y, H)` world-space contract, lighting, and 3D pipeline overview.
 - **[`STATUS.md`](STATUS.md)** — Current platform & milestone matrix, GPU verification suites, and WebAssembly size metrics.
-- **[`TODO.md`](TODO.md)** — Prioritized roadmap of remaining milestones (`Phase 2 3D M7–M9`, `2D Proxy Lighting L2b–L10`, `Atmosphere/Particles/Post-FX v2`, `Multiplayer Netcode N1–N3`, `Patina Studio E2–E4`, and `Rolling Debugger S2–S4`).
+- **[`TODO.md`](TODO.md)** — Current 2D acceptance gates, platform verification and deferred milestones.
 - **[`CHANGELOG.md`](CHANGELOG.md)** — Detailed release and milestone history.
 - **Design Specifications:**
   - [`EDITOR_DESIGN.md`](EDITOR_DESIGN.md) & [`docs/design/studio-workspace.md`](docs/design/studio-workspace.md) — Patina Studio creator workflow, map editor, project layout, and script editor specs.

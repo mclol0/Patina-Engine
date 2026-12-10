@@ -1,6 +1,6 @@
 # Engine editor and SDK: first-time creator workflow (E1)
 
-**Status:** `E1` Shipped (`ADR-0005`, `engine_scene`, `engine_script`, `engine_editor` / `patina-studio`); `E2`–`E4` tracked in [`TODO.md`](TODO.md).
+The desktop editor implements E1–E3, including sprite and prefab authoring, triggers, dialogue, animation and loop previews. E4 is deferred with the 3D roadmap. [Roadmap](TODO.md)
 
 **Owner's request (hub #68):** a good SDK and toolkit "similar to Unreal", so things can be edited graphically, but simpler and easy for a first-timer.
 
