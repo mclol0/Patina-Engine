@@ -568,6 +568,27 @@ pub struct LivePieRuntime {
     pub temp_tweak_count: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl LivePieRuntime {
+    pub(crate) fn patrol_checkpoint(&self) -> BTreeMap<u64, [u32; 3]> {
+        self.npc_patrols
+            .iter()
+            .filter_map(|(e, p)| {
+                self.session.map.ecs_to_scene.get(e).map(|id| {
+                    (
+                        id.0,
+                        [
+                            p.origin.x.to_bits(),
+                            p.origin.y.to_bits(),
+                            p.direction.to_bits(),
+                        ],
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 enum PieClientPacket {
     Step {

@@ -99,7 +99,8 @@ This document tracks what is **already shipped on `main`** and the **prioritized
   - [x] Add wall-clock-paced `30 Hz` `2×`-logical `COPY_SRC` ring frozen immediately on `F9` `DebugPause`, piped to a standalone helper binary (keeping `#![forbid(unsafe_code)]` intact across all engine crates) to mux `faststart` `clip_30s.mp4` into local debug `.zip` bundles.
   - [ ] Verify the Media Foundation encoder and capture latency on representative Windows hardware. Homebase has Linux FFmpeg and Mesa.
 - [ ] **Rolling Debugger `S3` — Deterministic Headless Replay Verification:**
-  - Replay `starting_save_redacted.json` + `session_journal.jsonl` headlessly from tick `0`, verifying canonical 60-tick `SHA-256` state digests across platforms.
+  - [x] Record sparse frame inputs, ordered intents and canonical 60-tick SHA-256 digests. Studio verifies a pin headlessly from its redacted tick-zero save using `patina-studio --verify-replay <pin-dir> [--project <dir>] [--scene <file>]`.
+  - [ ] Conformance for the external game adapter and a Windows run require the adopting repository and Windows CI. The engine-only Linux test covers 123 Studio ticks, pin-prefix integrity and divergence at the first incorrect checkpoint.
 - [ ] **Rolling Debugger `S4` — Studio `20 Hz` Comments Dock, Scoped Upload & 3D Pins:**
   - Integrate a `Comments (#DBG)` dock into Patina Studio's `20 Hz` `LivePieRuntime` with 1-click `SceneEntityId` selection, scoped TLS bundle upload, and 3D raycast pins (`PinSpace::World3d`).
 - [ ] **Patina Studio `E2`–`E4` Authoring Upgrades (`crates/engine_editor`):**

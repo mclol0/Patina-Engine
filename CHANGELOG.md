@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Added
 
+- Local replay journals hold sparse gameplay inputs and ordered intents. Studio can replay a pinned session from tick zero against the original authored project and report the first divergent 60-tick state hash.
+
 - The local debug capture helper polls three GPU readback buffers and maintains a rolling 30-second H.264 clip. F9 freezes the clip at the pause boundary and the local ZIP exporter verifies the captured MP4 digest.
 
 - Textured oblique meshes draw within World2d and intersect actors at their reconstructed depths. Meshes receive lighting and cast cutout shadows. Grading preserves the lamp contribution, and reduced-motion lighting holds sun direction through each lighting period.

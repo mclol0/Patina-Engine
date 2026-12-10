@@ -6,11 +6,19 @@ fn main() -> std::process::ExitCode {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
+    let mut verify_pin = None;
     let mut opts = engine_editor::runner::StudioLaunchOptions::default();
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--verify-replay" => {
+                let Some(dir) = args.next() else {
+                    eprintln!("--verify-replay needs a pin directory");
+                    return std::process::ExitCode::FAILURE;
+                };
+                verify_pin = Some(std::path::PathBuf::from(dir));
+            }
             "--scene" => {
                 if let Some(p) = args.next() {
                     opts.initial_scene = Some(std::path::PathBuf::from(p));
@@ -105,6 +113,7 @@ fn main() -> std::process::ExitCode {
                     "Patina Studio (Desktop Editor)\n\
                      Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
                      Options:\n  \
+                       --verify-replay <pin-dir>   Verify a recorded 2D play session headlessly\n  \
                        --scene <path.scene.json>   Open a scene file on startup\n  \
                        --project <dir>             Bootstrap or open a project directory on startup\n  \
                        --start-screen              Open Welcome / Start Screen modal\n  \
@@ -130,6 +139,25 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    if let Some(pin) = verify_pin {
+        match engine_editor::replay::verify_studio_pin(
+            &pin,
+            opts.initial_project.as_deref(),
+            opts.initial_scene.as_deref(),
+        ) {
+            Ok(report) => {
+                println!(
+                    "Verified {} checkpoints across {} fixed ticks.",
+                    report.verified_checkpoints, report.simulated_ticks
+                );
+                return std::process::ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Replay failed: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     match engine_editor::runner::run_patina_studio(opts) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

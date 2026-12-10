@@ -1,0 +1,323 @@
+//! Headless replay of Studio's 20 Hz play session. The caller supplies the original
+//! authored scene/project. A content fingerprint detects edits before starting replay.
+use crate::StudioState;
+use engine_core::Transform;
+use engine_debug::replay::{
+    self, JournalWriter, ReplayGame, ReplayReport, SessionHeader, canonical_digest,
+};
+use engine_scene::SceneEntityId;
+use glam::Vec2;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs::File, path::Path};
+
+/// Actions reach the original PIE dispatch methods in the order they were recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StudioIntent {
+    Interact {
+        target: SceneEntityId,
+    },
+    Ui {
+        target: SceneEntityId,
+        verb: String,
+        arg: String,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrameInput {
+    movement: [f32; 2],
+}
+
+fn starting_save(studio: &StudioState) -> Result<Value, String> {
+    let scripts: BTreeMap<_, _> = studio
+        .scripts
+        .documents
+        .iter()
+        .map(|(path, doc)| (path, &doc.source))
+        .collect();
+    let fingerprint = canonical_digest(json!({
+        "scene":studio.doc,"prefabs":studio.prefabs.iter().collect::<Vec<_>>(),"scripts":scripts
+    }))?;
+    Ok(json!({"studio_project_digest":fingerprint}))
+}
+
+/// Start recording at Play entry. Only the gameplay content fingerprint is written to the save.
+pub fn start_recording(
+    dir: &Path,
+    studio: &StudioState,
+    header: SessionHeader,
+) -> Result<JournalWriter<File>, String> {
+    if header.fixed_hz != 20 {
+        return Err("Studio replay requires 20 Hz".into());
+    }
+    JournalWriter::create(
+        dir,
+        header,
+        &starting_save(studio)?,
+        &["studio_project_digest"],
+    )
+}
+
+/// Call after processing the 20 Hz step followed by its ordered one-shot intents.
+pub fn record_tick(
+    writer: &mut JournalWriter<impl std::io::Write>,
+    studio: &StudioState,
+    tick: u64,
+    movement: Vec2,
+    intents: &[StudioIntent],
+) -> Result<(), String> {
+    if !movement.is_finite() {
+        return Err("Non-finite Studio movement".into());
+    }
+    let intents = intents
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    writer.record(
+        tick,
+        &json!({"movement":movement.to_array()}),
+        &intents,
+        || studio.canonical_state(),
+    )
+}
+
+impl ReplayGame for StudioState {
+    fn step(&mut self, _tick: u64, input: &Value, intents: &[Value]) -> Result<(), String> {
+        let input: FrameInput = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
+        let movement = Vec2::from_array(input.movement);
+        if !movement.is_finite() {
+            return Err("Non-finite Studio movement".into());
+        }
+        self.step_play(0.05, movement);
+        for intent in intents {
+            match serde_json::from_value(intent.clone()).map_err(|e| e.to_string())? {
+                StudioIntent::Interact { target } => {
+                    self.interact_with_entity_in_play(target);
+                }
+                StudioIntent::Ui { target, verb, arg } => {
+                    self.send_ui_action_in_play(target, &verb, &arg);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn canonical_state(&self) -> Result<Value, String> {
+        let pie = self
+            .pie
+            .as_ref()
+            .ok_or("Studio play session is not running")?;
+        let mut entities = BTreeMap::new();
+        for (id, e) in &pie.session.map.scene_to_ecs {
+            if let Ok(t) = pie.session.world().get::<&Transform>(*e) {
+                entities.insert(
+                    id.0,
+                    json!([
+                        t.position.to_array().map(f32::to_bits),
+                        t.rotation.to_array().map(f32::to_bits),
+                        t.scale.to_array().map(f32::to_bits)
+                    ]),
+                );
+            }
+        }
+        let player = pie
+            .session
+            .world()
+            .get::<&Transform>(pie.player_entity)
+            .map_err(|e| e.to_string())?
+            .position
+            .to_array()
+            .map(f32::to_bits);
+        Ok(
+            json!({"player":player,"entities":entities,"script":pie.script_runtime.checkpoint(),"script_tick":pie.script_tick,
+            "next_intent":pie.next_intent_seq,"interaction":pie.active_interaction,"dialogue":pie.scripted_dialogue,
+            "patrols":pie.patrol_checkpoint(),"elapsed_bits":pie.elapsed_secs.to_bits(),"fixed_accumulator_bits":pie.fixed_tick_accum.to_bits()}),
+        )
+    }
+}
+
+fn restore(
+    mut studio: StudioState,
+    header: &SessionHeader,
+    save: Value,
+) -> Result<StudioState, String> {
+    if header.fixed_hz != 20
+        || header.starting_area != studio.doc.name
+        || starting_save(&studio)? != save
+    {
+        return Err("Studio project, scene or fixed rate differs from the recorded session".into());
+    }
+    studio.start_play().map_err(|e| e.to_string())?;
+    Ok(studio)
+}
+
+/// Use either an unpacked pin bundle or a live session's comments/DBG-... directory.
+pub fn verify_studio_pin(
+    pin: &Path,
+    project: Option<&Path>,
+    scene: Option<&Path>,
+) -> Result<ReplayReport, String> {
+    let mut studio = StudioState::new_with_sample();
+    if let Some(dir) = project {
+        studio
+            .open_project_directory(dir)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(path) = scene {
+        studio.open_scene_from(path).map_err(|e| e.to_string())?;
+    }
+    let session = pin
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|s| s == "comments"))
+        .and_then(Path::parent);
+    replay::verify_pin(pin, session, |header, save| restore(studio, header, save))
+        .map(|(_, report)| report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_debug::BuildProvenanceV1;
+    use std::{
+        fs,
+        io::{BufReader, Cursor},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    #[test]
+    fn studio_replays_sparse_inputs_and_intents_and_detects_first_divergence() {
+        let mut live = StudioState::new_with_sample();
+        let folder = std::env::temp_dir().join(format!(
+            "patina-replay-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let header = SessionHeader {
+            schema_version: 1,
+            fixed_hz: 20,
+            session_seed: 3,
+            encounter_seed: 5,
+            starting_unix_secs: 10,
+            starting_area: live.doc.name.clone(),
+            build: BuildProvenanceV1::default(),
+        };
+        let mut writer = start_recording(&folder, &live, header.clone()).unwrap();
+        assert!(start_recording(&folder, &live, header).is_err());
+        live.start_play().unwrap();
+        for tick in 1..=123 {
+            let movement = if tick < 35 { Vec2::X } else { Vec2::ZERO };
+            let intents = if tick == 61 {
+                vec![StudioIntent::Interact {
+                    target: SceneEntityId(2),
+                }]
+            } else {
+                Vec::new()
+            };
+            let input = json!({"movement":movement.to_array()});
+            let actions = intents
+                .iter()
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect::<Vec<_>>();
+            live.step(tick, &input, &actions).unwrap();
+            record_tick(&mut writer, &live, tick, movement, &intents).unwrap();
+        }
+        drop(writer);
+        let save = fs::read(folder.join("starting_save_redacted.json")).unwrap();
+        let journal = fs::read_to_string(folder.join("session_journal.jsonl")).unwrap();
+        assert_eq!(journal.lines().count(), 6);
+        let run = |s: &str| {
+            replay::verify(
+                Cursor::new(&save),
+                BufReader::new(s.as_bytes()),
+                123,
+                |header, save| restore(StudioState::new_with_sample(), header, save),
+            )
+        };
+        let (restored, report) = run(&journal).unwrap();
+        assert_eq!(
+            report,
+            ReplayReport {
+                simulated_ticks: 123,
+                verified_checkpoints: 2
+            }
+        );
+        assert_eq!(
+            restored.canonical_state().unwrap(),
+            live.canonical_state().unwrap()
+        );
+        let mut lines = journal
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        lines[1]["input"]["movement"] = json!([0., 1.]);
+        let broken = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(matches!(run(&broken),Err(e) if e.contains("diverged at tick 60")));
+        let missing = journal
+            .lines()
+            .filter(|s| !s.contains("\"tick\":60,"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(matches!(run(&missing),Err(e) if e.contains("Missing state digest at tick 60")));
+        // The pin stays replayable even after the live journal grows.
+        use engine_debug::debug_pins::{
+            CameraSnapshotV1, MemoryClipboard, RgbaImage, WritePinBundleArgs, unproject_2d_pin,
+            write_local_pin_bundle,
+        };
+        let resolved = unproject_2d_pin(
+            &engine_core::World::new(),
+            &engine_core::Resources::new(),
+            &Default::default(),
+            Vec2::splat(4.),
+            None,
+        );
+        let pin = write_local_pin_bundle(WritePinBundleArgs {
+            session_dir: &folder,
+            session_id: "studio-test",
+            build: Default::default(),
+            paused_at_frame: 123,
+            paused_at_fixed_tick: 123,
+            resolved_pin: &resolved,
+            camera: CameraSnapshotV1 {
+                position: [0., 0.],
+                zoom: 1,
+                zoom_steps: 0,
+                viewport_logical_size: [64, 32],
+                viewport_surface_size: [64, 32],
+                viewport_scale: 1,
+                scene_density: 1,
+                rig_look_at_xyh: None,
+            },
+            category: Default::default(),
+            note: "Replay",
+            clean_frame: &RgbaImage::solid(64, 32, [0, 0, 0, 255]),
+            clipboard: &MemoryClipboard::default(),
+        })
+        .unwrap();
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(folder.join("session_journal.jsonl"))
+            .unwrap()
+            .write_all(b"later frame\n")
+            .unwrap();
+        assert_eq!(
+            verify_studio_pin(&pin.comment_dir, None, None).unwrap(),
+            report
+        );
+        fs::write(folder.join("starting_save_redacted.json"), b"{}").unwrap();
+        assert!(
+            verify_studio_pin(&pin.comment_dir, None, None)
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

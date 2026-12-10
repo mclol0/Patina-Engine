@@ -4,6 +4,7 @@
 //! Never compiled into production release builds unless explicitly enabled.
 
 pub mod debug_pins;
+pub mod replay;
 
 use std::collections::VecDeque;
 
