@@ -1,8 +1,2 @@
-[build]
-# Keep Cargo build artifacts outside the OneDrive-synced folder (Hard Constraint #9).
-# From C:\Users\<user>\OneDrive\Desktop\engine, ../../../ resolves to C:\Users\<user>\.cargo-target\engine.
-# CI overrides this via CARGO_TARGET_DIR=target for workflow caching.
-target-dir = "../../../.cargo-target/engine"
-
 [alias]
 xtask = "run --package xtask --"

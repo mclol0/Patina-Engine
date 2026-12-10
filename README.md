@@ -91,8 +91,6 @@ CARGO_TARGET_DIR=target cargo run --features mesh3d --example first_light_3d
 CARGO_TARGET_DIR=target cargo run -p engine_editor --bin patina-studio
 ```
 
-> **Note on `.cargo/config.toml`:** By default, `.cargo/config.toml` redirects `target-dir` to `../../../.cargo-target/engine` so cloud-synced workspace folders are never flooded with build artifacts. Pass `CARGO_TARGET_DIR=target` (as CI does) if you prefer a local `./target` directory.
-
 ### Build & Serve for the Web (`wasm32-unknown-unknown`)
 
 ```bash

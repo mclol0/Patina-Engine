@@ -1,6 +1,6 @@
 # Patina 2D handoff
 
-**Branch** `main`. Last confirmed public and local base is `04b232b`. Use `git log -1 --oneline` for the exact tip, including this handoff. Last verified implementation and documentation batch ends at `14cb081`. Last confirmed push is `39087b0..04b232b` (original 2D batch, contributor rules and handoff). Verify newer publication with `git ls-remote origin refs/heads/main`. Run `git status -sb` for live uncommitted files.
+**Branch** `main`. Roadmap commit `2ce4322` follows the published `04b232b`. Use `git log -1 --oneline` for the exact tip, including this handoff. Last verified implementation and documentation batch ends at `14cb081`. Last confirmed push is `39087b0..04b232b` (original 2D batch, contributor rules and handoff). Verify newer publication with `git ls-remote origin refs/heads/main`. Run `git status -sb` for live uncommitted files.
 
 ## In progress
 
@@ -9,6 +9,7 @@
 - **Foundation work.** Parallel scopes for this checkout are the standalone release bundle, the shared command/protocol foundation, and fixed-tick tween runtime. Command work starts in `engine_scene` and the stdio adapter; release work in the tag workflow and packaging tools; tweens in `engine_core::tween`. Each worker runs focused tests. The main session owns this file, integration, commits, pushes and hosted CI.
 
 - **Localization.** Initial work in `engine_text::i18n` and the retained UI. Add opt-in Fluent catalogs, locale fallback and pseudo mode, then exercise locale changes with menu labels and dialogue. Verify `cargo test -p engine_text -p engine_ui --features engine_ui/i18n`, wasm checks and license audit. The command bus agent is building the generic authoring entry point.
+- **Release tools.** `xtask` now resolves an installed SDK beside its executable and obtains the build directory from Cargo metadata. Build, fmt, strict lint and 12 xtask tests passed. Archive extraction and platform packaging are still in progress.
 
 ## Next up
 

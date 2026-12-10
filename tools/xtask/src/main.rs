@@ -91,11 +91,14 @@ fn main() -> ExitCode {
             release,
             max_brotli_bytes,
         } => {
-            let root = workspace_root();
-            let rows = query_package_examples(&root, ENGINE_PACKAGE_NAME).and_then(|examples| {
+            let rows = workspace_root().and_then(|root| {
+                let metadata = cargo_metadata(&root)?;
+                let examples =
+                    parse_package_examples_from_metadata_json(&metadata, ENGINE_PACKAGE_NAME)?;
+                let target_dir = target_from_metadata(&metadata)?;
                 examples
                     .iter()
-                    .map(|ex| build_web_example_target(&root, ex, release))
+                    .map(|ex| build_web_example_target(&root, &target_dir, ex, release))
                     .collect()
             });
             emit_size_report(
@@ -377,12 +380,25 @@ struct BuildStats {
     brotli_bytes: usize,
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
+fn workspace_root() -> Result<PathBuf, String> {
+    // The distributed build tool lives next to its SDK and may be started from anywhere.
+    if let Some(sdk) = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("sdk")))
+        && sdk.join("crates/engine/Cargo.toml").is_file()
+    {
+        return Ok(sdk);
+    }
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    cwd.ancestors()
+        .find(|p| {
+            p.join("crates/engine/Cargo.toml").is_file()
+                && p.join("tools/xtask/Cargo.toml").is_file()
+        })
+        .map(Path::to_owned)
+        .ok_or_else(|| {
+            "Run the build tool inside the Patina workspace or beside its sdk directory".to_owned()
+        })
 }
 
 fn cargo_command() -> Command {
@@ -390,31 +406,34 @@ fn cargo_command() -> Command {
     Command::new(bin)
 }
 
-fn resolve_target_dir(root: &Path) -> PathBuf {
-    if let Ok(env_dir) = env::var("CARGO_TARGET_DIR") {
-        let p = PathBuf::from(env_dir);
-        return if p.is_absolute() { p } else { root.join(p) };
-    }
-    root.join("../../../.cargo-target/engine")
+fn target_from_metadata(metadata: &str) -> Result<PathBuf, String> {
+    let value: serde_json::Value = serde_json::from_str(metadata).map_err(|e| e.to_string())?;
+    value
+        .get("target_directory")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| "cargo metadata did not report a target directory".into())
 }
 
 fn build_web_example(example: &str, release: bool) -> Result<BuildStats, String> {
-    let root = workspace_root();
-    let required_features = required_features_for_example(&root, ENGINE_PACKAGE_NAME, example)?;
+    let root = workspace_root()?;
+    let metadata = cargo_metadata(&root)?;
+    let examples = parse_package_examples_from_metadata_json(&metadata, ENGINE_PACKAGE_NAME)?;
+    let required_features = resolve_example_features(&examples, example)?;
     let target = ExampleTarget {
         name: example.to_owned(),
         required_features,
     };
-    build_web_example_target(&root, &target, release)
+    build_web_example_target(&root, &target_from_metadata(&metadata)?, &target, release)
 }
 
 fn build_web_example_target(
     root: &Path,
+    target_dir: &Path,
     target: &ExampleTarget,
     release: bool,
 ) -> Result<BuildStats, String> {
     let example = target.name.as_str();
-    let target_dir = resolve_target_dir(root);
     let profile_arg = if release { "wasm-release" } else { "dev" };
     let profile_dir = if release { "wasm-release" } else { "debug" };
 
@@ -571,12 +590,10 @@ fn serve_directory(dir: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn query_package_examples(
-    manifest_root: &Path,
-    package_name: &str,
-) -> Result<Vec<ExampleTarget>, String> {
+fn cargo_metadata(manifest_root: &Path) -> Result<String, String> {
     let manifest_path = manifest_root.join("Cargo.toml");
     let output = cargo_command()
+        .current_dir(manifest_root)
         .args([
             "metadata",
             "--format-version",
@@ -604,14 +621,8 @@ fn query_package_examples(
         ));
     }
 
-    let stdout = std::str::from_utf8(&output.stdout).map_err(|e| {
-        format!(
-            "`cargo metadata` emitted non-UTF-8 stdout for {}: {e}",
-            manifest_path.display()
-        )
-    })?;
-
-    parse_package_examples_from_metadata_json(stdout, package_name)
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("cargo metadata emitted invalid UTF-8: {e}"))
 }
 
 fn parse_package_examples_from_metadata_json(
@@ -742,22 +753,12 @@ fn resolve_example_features(
     ))
 }
 
-fn required_features_for_example(
-    manifest_root: &Path,
-    package_name: &str,
-    example: &str,
-) -> Result<Vec<String>, String> {
-    let examples = query_package_examples(manifest_root, package_name)?;
-    resolve_example_features(&examples, example)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         BuildStats, CliCommand, DEFAULT_MAX_BROTLI_BYTES, ENGINE_PACKAGE_NAME, ExampleTarget,
-        evaluate_size_report, parse_cli_args, parse_package_examples_from_metadata_json,
-        query_package_examples, required_features_for_example, resolve_example_features,
-        workspace_root,
+        cargo_metadata, evaluate_size_report, parse_cli_args,
+        parse_package_examples_from_metadata_json, resolve_example_features, workspace_root,
     };
     use std::env;
     use std::fs;
@@ -809,8 +810,12 @@ mod tests {
 
     #[test]
     fn live_engine_metadata_discovers_examples_and_required_features() {
-        let root = workspace_root();
-        let examples = query_package_examples(&root, ENGINE_PACKAGE_NAME).unwrap();
+        let root = workspace_root().unwrap();
+        let examples = parse_package_examples_from_metadata_json(
+            &cargo_metadata(&root).unwrap(),
+            ENGINE_PACKAGE_NAME,
+        )
+        .unwrap();
         assert!(
             examples.len() >= 7,
             "expected at least 7 engine examples, got {examples:?}"
@@ -832,13 +837,7 @@ mod tests {
             resolve_example_features(&examples, "sprites").unwrap(),
             Vec::<String>::new()
         );
-        assert_eq!(
-            required_features_for_example(&root, ENGINE_PACKAGE_NAME, "first_light_3d").unwrap(),
-            vec!["mesh3d".to_owned()]
-        );
-
-        let err = required_features_for_example(&root, ENGINE_PACKAGE_NAME, "does_not_exist")
-            .unwrap_err();
+        let err = resolve_example_features(&examples, "does_not_exist").unwrap_err();
         assert!(err.contains("Unknown example `does_not_exist`"), "{err}");
         assert!(err.contains("first_light_3d"), "{err}");
         assert!(err.contains("sprites"), "{err}");
@@ -986,7 +985,11 @@ required-features = ["feat_a", "feat_b"]
         )
         .unwrap();
 
-        let discovered = query_package_examples(tmp.path(), "xtask_meta_fixture").unwrap();
+        let discovered = parse_package_examples_from_metadata_json(
+            &cargo_metadata(tmp.path()).unwrap(),
+            "xtask_meta_fixture",
+        )
+        .unwrap();
         assert_eq!(
             discovered,
             vec![
@@ -1077,7 +1080,7 @@ required-features = ["feat_a", "feat_b"]
         assert!(String::from_utf8(err).unwrap().contains("early"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let missing = TempDirGuard::new("patina_missing_manifest");
-        let metadata = query_package_examples(missing.path(), "missing").map(|_| Vec::new());
+        let metadata = cargo_metadata(missing.path()).map(|_| Vec::new());
         assert_eq!(
             super::emit_size_report(metadata, 5, &mut out, &mut err).unwrap(),
             std::process::ExitCode::FAILURE
