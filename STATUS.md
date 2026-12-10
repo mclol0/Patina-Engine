@@ -1,5 +1,7 @@
 # Patina Engine — Project Status (`STATUS.md`)
 
+The local `patina-mcp` host shares the Studio brush and property Inspector commands. Stdio clients can inspect component schemas, preview and commit a batch, undo/redo and save. See [ADR-0012](docs/adr/0012-local-scene-command-transport.md).
+
 **Last updated:** 2026-12-10  
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)

@@ -213,3 +213,4 @@ jobs:
           cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
           cargo test --locked -p engine_ecs --target wasm32-wasip1 --lib physics2d
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
+          cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus

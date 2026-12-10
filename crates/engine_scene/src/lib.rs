@@ -6,6 +6,7 @@
 //! - Isolated Play-In-Editor `PreviewSession` snapshot fork (`S4`) and `SceneValidator` (`S9`).
 
 mod collider;
+pub mod command_bus;
 pub mod commands;
 pub mod document;
 pub mod ldtk;

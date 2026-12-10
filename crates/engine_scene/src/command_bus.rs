@@ -1,0 +1,280 @@
+//! Serializable scene edits shared by Studio and headless tools. A batch is validated against
+//! a private scene copy. Only the command inverses are retained in the regular Studio history.
+use std::any::Any;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::{
+    ComponentRegistry, EditorCommand, PaintTileCommand, PrefabRegistry, SceneDocument,
+    SceneEntityId, SceneSdkError, SetPropertyCommand, UndoStack,
+};
+
+pub const MAX_BATCH_EDITS: u16 = 256;
+
+/// Edits address scene data by identity. Entity IDs travel as decimal strings so JS clients
+/// preserve all 64 bits without a custom JSON parser.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+pub enum SceneEdit {
+    #[serde(rename = "tile.paint")]
+    Paint {
+        layer: String,
+        cell: [i32; 2],
+        tile: i32,
+    },
+    #[serde(rename = "component.set")]
+    Set {
+        #[serde(with = "entity_string")]
+        entity: SceneEntityId,
+        component: String,
+        field: String,
+        value: Value,
+    },
+}
+
+pub(crate) mod entity_string {
+    use super::SceneEntityId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(id: &SceneEntityId, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&id.0)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<SceneEntityId, D::Error> {
+        let text = String::deserialize(de)?;
+        let id: u64 = text.parse().map_err(D::Error::custom)?;
+        if id.to_string() != text {
+            return Err(D::Error::custom("expected a canonical decimal entity ID"));
+        }
+        Ok(SceneEntityId(id))
+    }
+}
+
+impl SceneEdit {
+    fn command(&self, gesture: Option<u64>) -> Box<dyn EditorCommand> {
+        match self {
+            Self::Paint { layer, cell, tile } => Box::new(PaintTileCommand::single(
+                layer.clone(),
+                (*cell).into(),
+                *tile,
+                gesture,
+            )),
+            Self::Set {
+                entity,
+                component,
+                field,
+                value,
+            } => Box::new(SetPropertyCommand::new(
+                *entity,
+                component,
+                field,
+                value.clone(),
+                gesture,
+            )),
+        }
+    }
+    fn before(&self, doc: &SceneDocument) -> Option<Value> {
+        match self {
+            Self::Paint { layer, cell, .. } => {
+                doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
+            }
+            Self::Set {
+                entity,
+                component,
+                field,
+                ..
+            } => doc
+                .entity(*entity)
+                .and_then(|e| e.components.get(component))
+                .and_then(|v| v.get(field))
+                .cloned(),
+        }
+    }
+    /// Single interactive edit. The existing brush/drag gesture identifier preserves coalescing.
+    pub fn execute(
+        &self,
+        history: &mut UndoStack,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        gesture: Option<u64>,
+    ) -> Result<(), SceneSdkError> {
+        history.execute_boxed(doc, registry, prefabs, self.command(gesture))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum TransactionError {
+    #[error("expected scene revision {expected}, current revision is {actual}")]
+    Conflict { expected: u64, actual: u64 },
+    #[error("expected a label of 1–160 bytes and a batch of 1–256 edits")]
+    InvalidBatch,
+    #[error("edit {index}: {source}")]
+    InvalidEdit { index: u32, source: SceneSdkError },
+    #[error(transparent)]
+    Scene(#[from] SceneSdkError),
+}
+
+#[derive(Serialize)]
+pub struct PlannedChange<'a> {
+    pub edit: &'a SceneEdit,
+    /// Absent for a new override. An explicit JSON null is preserved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
+}
+
+struct AppliedBatch {
+    label: String,
+    commands: Vec<Box<dyn EditorCommand>>,
+}
+impl EditorCommand for AppliedBatch {
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let mut staged = doc.clone();
+        for cmd in &mut self.commands {
+            cmd.apply(&mut staged, registry, prefabs)?;
+        }
+        *doc = staged;
+        Ok(())
+    }
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let mut staged = doc.clone();
+        for cmd in self.commands.iter_mut().rev() {
+            cmd.undo(&mut staged, registry, prefabs)?;
+        }
+        *doc = staged;
+        Ok(())
+    }
+}
+
+pub struct SceneTransaction<'a> {
+    pub expected_revision: u64,
+    pub label: &'a str,
+    pub edits: &'a [SceneEdit],
+}
+
+impl SceneTransaction<'_> {
+    /// Dry-run reads its own writes exactly as commit does. Both reject a stale revision.
+    pub fn run(
+        &self,
+        doc: &mut SceneDocument,
+        history: &mut UndoStack,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        dry_run: bool,
+    ) -> Result<Vec<PlannedChange<'_>>, TransactionError> {
+        if history.revision() != self.expected_revision {
+            return Err(TransactionError::Conflict {
+                expected: self.expected_revision,
+                actual: history.revision(),
+            });
+        }
+        if self.label.trim().is_empty()
+            || self.label.len() > 160
+            || self.edits.is_empty()
+            || self.edits.len() > usize::from(MAX_BATCH_EDITS)
+        {
+            return Err(TransactionError::InvalidBatch);
+        }
+        let revision = history.next_revision()?;
+        let mut staged = doc.clone();
+        let mut commands = Vec::with_capacity(self.edits.len());
+        let mut changes = Vec::with_capacity(self.edits.len());
+        for (index, edit) in self.edits.iter().enumerate() {
+            let before = edit.before(&staged);
+            if let SceneEdit::Paint { tile, .. } = edit
+                && before.as_ref().and_then(Value::as_i64) == Some(i64::from(*tile))
+            {
+                continue;
+            }
+            let mut cmd = edit.command(None);
+            cmd.apply(&mut staged, registry, prefabs)
+                .map_err(|source| TransactionError::InvalidEdit {
+                    index: u32::try_from(index).expect("batch is bounded"),
+                    source,
+                })?;
+            changes.push(PlannedChange { edit, before });
+            commands.push(cmd);
+        }
+        if !dry_run && !commands.is_empty() {
+            *doc = staged;
+            history.record_applied(
+                Box::new(AppliedBatch {
+                    label: self.label.into(),
+                    commands,
+                }),
+                revision,
+            );
+        }
+        Ok(changes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wire_bytes_preserve_full_width_ids_on_native_and_wasm() {
+        let wire = r#"{"op":"component.set","entity":"18446744073709551615","component":"engine.name","field":"value","value":"Hero"}"#;
+        let edit: SceneEdit = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&edit).unwrap(), wire);
+        for invalid in ["01", "18446744073709551616", "-1", "+42"] {
+            assert!(
+                serde_json::from_str::<SceneEdit>(&wire.replace("18446744073709551615", invalid))
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn preview_reads_its_writes_and_a_batch_is_one_native_undo_entry() {
+        let original = SceneDocument::new_template("garden", 16);
+        let mut doc = original.clone();
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut history = UndoStack::new();
+        let paint = |tile| SceneEdit::Paint {
+            layer: "Ground".into(),
+            cell: [i32::MIN, i32::MAX],
+            tile,
+        };
+        let edits = [paint(3), paint(5), paint(5)];
+        let transaction = SceneTransaction {
+            expected_revision: 0,
+            label: "Paint garden",
+            edits: &edits,
+        };
+        let planned = transaction
+            .run(&mut doc, &mut history, &registry, &prefabs, true)
+            .unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[1].before, Some(json!(3)));
+        assert_eq!(doc, original);
+        transaction
+            .run(&mut doc, &mut history, &registry, &prefabs, false)
+            .unwrap();
+        let applied = doc.clone();
+        assert_eq!(history.history_labels(), ["Paint garden"]);
+        assert_eq!(history.revision(), 1);
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc, original);
+        assert_eq!(history.revision(), 2);
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc, applied);
+        assert_eq!(history.revision(), 3);
+    }
+}

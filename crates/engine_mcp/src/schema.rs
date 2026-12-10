@@ -1,0 +1,164 @@
+use engine_scene::{ComponentDescriptor, FieldKind, command_bus::MAX_BATCH_EDITS};
+use serde_json::{Value, json};
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+fn integer() -> Value {
+    json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX})
+}
+fn decimal() -> Value {
+    json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"})
+}
+fn pair() -> Value {
+    array(integer(), 2)
+}
+fn array(items: Value, len: u32) -> Value {
+    json!({"type":"array","items":items,"minItems":len,"maxItems":len})
+}
+fn string() -> Value {
+    json!({"type":"string"})
+}
+fn bounded<T: serde::Serialize>(kind: &str, lo: Option<T>, hi: Option<T>) -> Value {
+    let mut schema = json!({"type":kind});
+    if let Some(v) = lo {
+        schema["minimum"] = json!(v)
+    }
+    if let Some(v) = hi {
+        schema["maximum"] = json!(v)
+    }
+    schema
+}
+pub fn field(kind: FieldKind) -> Value {
+    match kind {
+        FieldKind::Float { min, max } => bounded("number", min, max),
+        FieldKind::Int { min, max } => bounded("integer", min, max),
+        FieldKind::Bool => json!({"type":"boolean"}),
+        FieldKind::Vec2 => array(json!({"type":"number"}), 2),
+        FieldKind::IVec2 => array(json!({"type":"integer"}), 2),
+        FieldKind::Color => array(json!({"type":"number","minimum":0,"maximum":1}), 4),
+        FieldKind::Enum(values) => json!({"type":"string","enum":values}),
+        FieldKind::String | FieldKind::Text => string(),
+        FieldKind::Asset { kind } => json!({"type":"string","x-patina-asset":kind}),
+        FieldKind::Json => json!({}),
+        FieldKind::ValidatedJson(spec) => (spec.schema)(),
+    }
+}
+pub fn describe(descriptor: &ComponentDescriptor) -> Value {
+    let fields: Vec<_> = descriptor
+        .fields
+        .iter()
+        .map(|f| {
+            json!({
+                "key": f.name, "label": f.label, "description": f.tooltip,
+                "category": f.category, "default": (f.default_value)(), "schema": field(f.kind),
+            })
+        })
+        .collect();
+    json!({"component":descriptor.stable_id,"label":descriptor.display_name,"category":descriptor.category,"fields":fields})
+}
+
+/// This list drives both discovery and permission checks; the request handler checks write scope
+/// again for mixed read/write tools such as a previewed transaction.
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Write,
+    PreviewOrWrite,
+}
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub access: Access,
+    pub input: Value,
+}
+pub fn tools() -> Vec<Tool> {
+    let none = object(json!({}), &[]);
+    let revision = object(
+        json!({"expected_revision":decimal()}),
+        &["expected_revision"],
+    );
+    let tile = object(
+        json!({"op":{"const":"tile.paint"},"layer":string(),"cell":pair(),"tile":integer()}),
+        &["op", "layer", "cell", "tile"],
+    );
+    let set = object(
+        json!({"op":{"const":"component.set"},"entity":decimal(),"component":string(),"field":string(),"value":{}}),
+        &["op", "entity", "component", "field", "value"],
+    );
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,set]}});
+    vec![
+        Tool {
+            name: "session_info",
+            description: "Inspect session scope, permission and revision.",
+            access: Access::Read,
+            input: none.clone(),
+        },
+        Tool {
+            name: "scene_summary",
+            description: "Read the scene name, layer names, entity count and first page of IDs.",
+            access: Access::Read,
+            input: object(
+                json!({"after_entity":decimal(),"limit":{"type":"integer","minimum":1,"maximum":256}}),
+                &[],
+            ),
+        },
+        Tool {
+            name: "schema_describe",
+            description: "List registered components or return the authoritative Inspector field schemas of one component.",
+            access: Access::Read,
+            input: object(json!({"component":string()}), &[]),
+        },
+        Tool {
+            name: "docs_search",
+            description: "Search the live component and property descriptions by substring.",
+            access: Access::Read,
+            input: object(json!({"query":string()}), &["query"]),
+        },
+        Tool {
+            name: "entity_get",
+            description: "Read stored component overrides and prefab ID on one scene entity.",
+            access: Access::Read,
+            input: object(json!({"entity":decimal()}), &["entity"]),
+        },
+        Tool {
+            name: "tile_get",
+            description: "Read a signed tile value at a grid cell.",
+            access: Access::Read,
+            input: object(json!({"layer":string(),"cell":pair()}), &["layer", "cell"]),
+        },
+        Tool {
+            name: "transaction_apply",
+            description: "Preview or commit a labeled, atomic group of Studio edits. An optional idempotency key retries the original commit within this session.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
+                &["expected_revision", "label", "edits", "dry_run"],
+            ),
+        },
+        Tool {
+            name: "history_list",
+            description: "Inspect recent actor-attributed actions and undo/redo availability.",
+            access: Access::Read,
+            input: none,
+        },
+        Tool {
+            name: "undo",
+            description: "Undo the last committed history entry.",
+            access: Access::Write,
+            input: revision.clone(),
+        },
+        Tool {
+            name: "redo",
+            description: "Reapply the last undone history entry.",
+            access: Access::Write,
+            input: revision.clone(),
+        },
+        Tool {
+            name: "scene_save",
+            description: "Persist this revision to the launched scene with an atomic replacement and external-change check.",
+            access: Access::Write,
+            input: revision,
+        },
+    ]
+}

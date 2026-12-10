@@ -1,0 +1,292 @@
+#![cfg(not(target_family = "wasm"))]
+use engine_editor::StudioState;
+use engine_scene::{EntityRecord, SceneDocument, SceneEntityId};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+fn command(project: &Path, scene: &str, write: bool) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    cmd.arg("--stdio")
+        .arg("--project")
+        .arg(project)
+        .arg("--scene")
+        .arg(scene);
+    if write {
+        cmd.arg("--write");
+    }
+    cmd
+}
+struct Client {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    id: u32,
+}
+impl Client {
+    fn new(project: &Path, write: bool) -> Self {
+        let mut child = command(project, "map.scene.json", write)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut c = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            id: 0,
+        };
+        let r=c.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-studio","version":"1"}}));
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
+        c.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        c
+    }
+    fn send(&mut self, v: &Value) {
+        writeln!(self.input, "{v}").unwrap();
+        self.input.flush().unwrap();
+    }
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        self.send(&json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}));
+        let mut line = String::new();
+        assert_ne!(
+            self.output.read_line(&mut line).unwrap(),
+            0,
+            "server closed"
+        );
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["id"], self.id);
+        r
+    }
+    fn call(&mut self, name: &str, args: Value, success: bool) -> Value {
+        let r = self.rpc("tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(r["result"]["isError"], !success, "{r}");
+        let data = r["result"]["structuredContent"].clone();
+        assert_eq!(
+            serde_json::from_str::<Value>(r["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            data
+        );
+        data
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn initial() -> SceneDocument {
+    let mut d = SceneDocument::new_template("Hero", 16);
+    let id = SceneEntityId(u64::MAX - 1);
+    d.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components: Default::default(),
+        },
+    );
+    d.next_entity_id = u64::MAX;
+    d
+}
+fn paint(layer: &str) -> Value {
+    json!({"op":"tile.paint","layer":layer,"cell":[-17,3],"tile":7})
+}
+fn revision(n: u32) -> Value {
+    json!({"expected_revision":n.to_string()})
+}
+fn batch(edits: Value) -> Value {
+    json!({"expected_revision":"0","label":"Build gate","edits":edits,"dry_run":false,"idempotency_key":"gate-1"})
+}
+
+#[test]
+fn headless_transaction_matches_real_studio_edits_and_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("map.scene.json");
+    let baseline = initial();
+    baseline.save_to_path(&path).unwrap();
+    let mut c = Client::new(temp.path(), true);
+    let tools = c.rpc("tools/list", json!({}));
+    assert!(tools.to_string().len() < 32768);
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["inputSchema"]["type"] == "object")
+    );
+    let ids = c.call("scene_summary", json!({}), true);
+    let id = (u64::MAX - 1).to_string();
+    assert_eq!(ids["entities"], json!([id]));
+    let schema = c.call("schema_describe", json!({"component":"engine.name"}), true);
+    assert_eq!(schema["fields"][0]["schema"]["type"], "string");
+    let prop = json!({"op":"component.set","entity":id,"component":"engine.name","field":"value","value":"Gatekeeper"});
+    let mut edits = batch(json!([paint("Ground"), prop]));
+    let mut invalid = edits.clone();
+    invalid["edits"][1]["value"] = json!(false);
+    let e = c.call("transaction_apply", invalid, false);
+    assert_eq!(e["index"], 1);
+    assert_eq!(
+        c.call("tile_get", json!({"layer":"Ground","cell":[-17,3]}), true)["tile"],
+        0
+    );
+    edits["dry_run"] = json!(true);
+    let preview = c.call("transaction_apply", edits.clone(), true);
+    assert_eq!(preview["revision"], "0");
+    assert_eq!(preview["changes"][0]["before"], 0);
+    assert_eq!(c.call("history_list", json!({}), true)["undo_count"], 0);
+    edits["dry_run"] = json!(false);
+    let applied = c.call("transaction_apply", edits.clone(), true);
+    assert_eq!(applied["revision"], "1");
+    assert_eq!(c.call("transaction_apply", edits.clone(), true), applied);
+    let mut conflict = edits.clone();
+    conflict["label"] = json!("Other");
+    assert_eq!(
+        c.call("transaction_apply", conflict, false)["code"],
+        "key_reused"
+    );
+    edits.as_object_mut().unwrap().remove("idempotency_key");
+    assert_eq!(
+        c.call("transaction_apply", edits, false)["code"],
+        "revision_conflict"
+    );
+    let hist = c.call("history_list", json!({}), true);
+    assert_eq!(hist["undo_count"], 1);
+    assert_eq!(hist["actions"][0]["actor"], "stdio:test-studio");
+    assert_eq!(SceneDocument::load_from_path(&path).unwrap(), baseline);
+    c.call("scene_save", revision(1), true);
+    let committed = SceneDocument::load_from_path(&path).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = baseline.clone();
+    studio
+        .paint_specific_tile_at("Ground", [-17, 3].into(), 7, None)
+        .unwrap();
+    studio
+        .set_entity_property(
+            SceneEntityId(u64::MAX - 1),
+            "engine.name",
+            "value",
+            json!("Gatekeeper"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(studio.doc, committed);
+    assert_eq!(c.call("undo", revision(1), true)["label"], "Build gate");
+    c.call("scene_save", revision(2), true);
+    assert_eq!(SceneDocument::load_from_path(&path).unwrap(), baseline);
+    c.call("redo", revision(2), true);
+    c.call("scene_save", revision(3), true);
+    assert_eq!(SceneDocument::load_from_path(&path).unwrap(), committed);
+    assert_eq!(
+        c.call("entity_get", json!({"entity":id}), true)["components"]["engine.name"]["value"],
+        "Gatekeeper"
+    );
+    fs::write(&path, "external change").unwrap();
+    assert_eq!(
+        c.call("scene_save", revision(3), false)["code"],
+        "external_change"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+}
+
+#[test]
+fn saving_a_painted_layer_preserves_extension_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("map.scene.json");
+    let mut raw = serde_json::to_value(initial()).unwrap();
+    raw["extension"] = json!({"author": "team"});
+    raw["tile_layers"][0]["extension"] = json!(55);
+    fs::write(&path, raw.to_string()).unwrap();
+    let mut c = Client::new(temp.path(), true);
+    c.call("transaction_apply", batch(json!([paint("Ground")])), true);
+    c.call("scene_save", revision(1), true);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["extension"], raw["extension"]);
+    assert_eq!(saved["tile_layers"][0]["extension"], 55);
+    assert_ne!(
+        saved["tile_layers"][0]["chunks"],
+        raw["tile_layers"][0]["chunks"]
+    );
+}
+
+#[test]
+fn read_scope_allows_preview_rejects_even_unadvertised_writes_and_limits_writers() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("map.scene.json");
+    initial().save_to_path(&path).unwrap();
+    let mut c = Client::new(temp.path(), false);
+    assert!(!temp.path().join(".patina-mcp.lock").exists());
+    let tools = c.rpc("tools/list", json!({}));
+    assert!(
+        !tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "scene_save")
+    );
+    let mut args = batch(json!([paint("Ground")]));
+    assert_eq!(
+        c.call("transaction_apply", args.clone(), false)["code"],
+        "permission_denied"
+    );
+    args["dry_run"] = json!(true);
+    assert_eq!(c.call("transaction_apply", args, true)["revision"], "0");
+    for name in ["undo", "redo", "scene_save"] {
+        assert_eq!(
+            c.call(name, revision(0), false)["code"],
+            "permission_denied"
+        );
+    }
+    assert_eq!(
+        c.call(
+            "tile_get",
+            json!({"layer":"Ground","cell":[0,0],"path":"bad"}),
+            false
+        )["code"],
+        "invalid_arguments"
+    );
+    let _writer = Client::new(temp.path(), true);
+    let duplicate = command(temp.path(), "map.scene.json", true)
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("writer lock"));
+}
+
+#[test]
+fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("map.scene.json");
+    initial().save_to_path(&path).unwrap();
+    assert!(
+        !command(temp.path(), "../map.scene.json", false)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut command = command(temp.path(), "map.scene.json", false);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&vec![b' '; 1024 * 1024 + 1]).unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let mut bad = initial();
+    bad.tile_layers[0].chunks.insert("0,0".into(), vec![1]);
+    bad.save_to_path(&path).unwrap();
+    let out = command.stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tile chunk length"));
+}

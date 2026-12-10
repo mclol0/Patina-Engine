@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use engine_core::{Entity, Transform};
 use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
+use engine_scene::command_bus::SceneEdit;
 use engine_scene::{
     ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PaintTileCommand, PlaceEntityCommand,
     PrefabRegistry, PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind,
@@ -2651,9 +2652,18 @@ impl StudioState {
         if existing == tile_id {
             return Ok(());
         }
-        let cmd = PaintTileCommand::single(layer_name.to_owned(), coord, tile_id, stroke_group);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        SceneEdit::Paint {
+            layer: layer_name.to_owned(),
+            cell: coord.to_array(),
+            tile: tile_id,
+        }
+        .execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            stroke_group,
+        )?;
         if tile_id != 0 {
             self.e1_progress.tiles_painted += 1;
         }
@@ -2890,12 +2900,19 @@ impl StudioState {
             return Ok(());
         }
 
-        let cmd =
-            SetPropertyCommand::new(entity_id, component_id, field_name, new_value, drag_group);
-        match self
-            .undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)
-        {
+        let edit = SceneEdit::Set {
+            entity: entity_id,
+            component: component_id.to_owned(),
+            field: field_name.to_owned(),
+            value: new_value,
+        };
+        match edit.execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            drag_group,
+        ) {
             Ok(()) => {
                 self.e1_progress.edited_inspector = true;
                 self.last_error_banner = None;

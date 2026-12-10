@@ -3,6 +3,9 @@
 /dist/
 /web-dist/
 
+# Project writer lock retained between headless authoring sessions
+.patina-mcp.lock
+
 # Local settings / temp files
 *.log
 .DS_Store

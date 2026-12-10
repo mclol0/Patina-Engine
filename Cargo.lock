@@ -1246,6 +1246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_mcp"
+version = "0.1.0"
+dependencies = [
+ "engine_editor",
+ "engine_scene",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "engine_mesh"
 version = "0.1.0"
 dependencies = [

@@ -2953,7 +2953,7 @@ pub(crate) fn render_field_widget(
                 return Some((json!(chosen), None));
             }
         }
-        FieldKind::Json => {
+        FieldKind::Json | FieldKind::ValidatedJson(_) => {
             if let Some(obj) = current_val.as_object() {
                 if obj.is_empty() {
                     ui.label(RichText::new("{}").monospace().small());

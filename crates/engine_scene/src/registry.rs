@@ -56,6 +56,19 @@ pub enum SceneSdkError {
     Io(String),
 }
 
+/// Schema and semantic validation for a structured JSON property.
+#[derive(Debug)]
+pub struct JsonField {
+    pub id: &'static str,
+    pub schema: fn() -> Value,
+    pub validate: fn(&Value) -> Result<(), String>,
+}
+impl PartialEq for JsonField {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
 /// Widget & validation kind for an editable property in the Inspector.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FieldKind {
@@ -94,6 +107,7 @@ pub enum FieldKind {
     },
     /// Structured JSON value (array or key-value object, e.g. imported custom properties or tags).
     Json,
+    ValidatedJson(&'static JsonField),
 }
 
 /// Inspector and validation metadata for one component field.
@@ -223,6 +237,10 @@ impl FieldSpec {
                 }
             }
             FieldKind::Json => Ok(()),
+            FieldKind::ValidatedJson(spec) => match (spec.validate)(val) {
+                Ok(()) => Ok(()),
+                Err(reason) => fail(reason),
+            },
         }
     }
 }

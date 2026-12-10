@@ -1,0 +1,538 @@
+use crate::schema::{self, Access};
+use engine_scene::{
+    ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
+    TILE_CHUNK_SIDE, UndoStack,
+    command_bus::{SceneEdit, SceneTransaction, TransactionError},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+const MAX_SCENE_BYTES: u64 = 32 * 1024 * 1024;
+const AUDIT_LIMIT: usize = 128;
+const RETRY_LIMIT: usize = 16;
+
+/// Domain errors are returned in a successful MCP tool response with `isError` set.
+pub type ToolResult = Result<Value, Value>;
+fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
+    json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
+}
+fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
+    serde_json::from_value(v).map_err(|e| {
+        failure(
+            "invalid_arguments",
+            e,
+            "arguments",
+            "Use the tool's published inputSchema.",
+        )
+    })
+}
+fn decimal(value: &str, path: &str) -> Result<u64, Value> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| n.to_string() == value)
+        .ok_or_else(|| {
+            failure(
+                "invalid_id",
+                "Expected a canonical unsigned decimal string",
+                path,
+                "Use the value returned by scene_summary or session_info.",
+            )
+        })
+}
+fn scene_error(e: SceneSdkError) -> Value {
+    failure(
+        "scene_error",
+        e,
+        "scene",
+        "Inspect the current scene and component schema.",
+    )
+}
+fn conflict(expected: u64, actual: u64) -> Value {
+    let mut v = failure(
+        "revision_conflict",
+        "Document revision changed",
+        "expected_revision",
+        "Read session_info and preview again against the current revision.",
+    );
+    v["expected"] = json!(expected.to_string());
+    v["actual"] = json!(actual.to_string());
+    v
+}
+fn read_scene(path: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(MAX_SCENE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SCENE_BYTES {
+        return Err(std::io::Error::other(
+            "scene exceeds the 32 MiB session limit",
+        ));
+    }
+    Ok(text)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Summary {
+    after_entity: Option<String>,
+    limit: Option<u16>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Describe {
+    component: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    query: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entity {
+    entity: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tile {
+    layer: String,
+    cell: [i32; 2],
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    expected_revision: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transaction {
+    expected_revision: String,
+    label: String,
+    edits: Vec<SceneEdit>,
+    dry_run: bool,
+    idempotency_key: Option<String>,
+}
+struct Retry {
+    key: String,
+    args: Value,
+    result: Value,
+}
+pub struct Session {
+    doc: SceneDocument,
+    history: UndoStack,
+    registry: ComponentRegistry,
+    prefabs: PrefabRegistry,
+    actor: String,
+    root: PathBuf,
+    relative: PathBuf,
+    path: PathBuf,
+    baseline: String,
+    writer: Option<File>,
+    audit: VecDeque<Value>,
+    retries: VecDeque<Retry>,
+}
+impl Session {
+    pub fn open(
+        root: &Path,
+        relative: &Path,
+        write: bool,
+        registry: ComponentRegistry,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if relative.to_str().is_none()
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || !relative
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.ends_with(".scene.json"))
+        {
+            return Err("scene must be a relative *.scene.json inside the project".into());
+        }
+        let root = root.canonicalize()?;
+        let path = root.join(relative).canonicalize()?;
+        if !path.starts_with(&root) {
+            return Err("scene resolves outside the project".into());
+        }
+        let writer = if write {
+            let lock_path = root.join(".patina-mcp.lock");
+            if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+                return Err("project lock must be a regular file".into());
+            }
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(lock_path)?;
+            lock.try_lock()
+                .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
+            Some(lock)
+        } else {
+            None
+        };
+        let baseline = read_scene(&path)?;
+        let doc = SceneDocument::from_json(&baseline)?;
+        let side = usize::try_from(TILE_CHUNK_SIDE)?;
+        for layer in &doc.tile_layers {
+            if layer
+                .chunks
+                .values()
+                .any(|chunk| chunk.len() != side * side)
+            {
+                return Err(format!("invalid tile chunk length in {}", layer.name).into());
+            }
+        }
+        Ok(Self {
+            doc,
+            history: UndoStack::new(),
+            registry,
+            prefabs: PrefabRegistry::new(),
+            actor: "stdio".into(),
+            root,
+            relative: relative.to_owned(),
+            path,
+            baseline,
+            writer,
+            audit: VecDeque::new(),
+            retries: VecDeque::new(),
+        })
+    }
+    pub fn writable(&self) -> bool {
+        self.writer.is_some()
+    }
+    pub fn set_actor(&mut self, name: &str) {
+        self.actor = format!("stdio:{}", name.chars().take(100).collect::<String>());
+    }
+    fn require_writer(&self) -> Result<(), Value> {
+        if self.writable() {
+            Ok(())
+        } else {
+            Err(failure(
+                "permission_denied",
+                "This session has read permission",
+                "session",
+                "The project owner can launch with --write to grant scene edits.",
+            ))
+        }
+    }
+    fn require_revision(&self, rev: &str) -> Result<u64, Value> {
+        let expected = decimal(rev, "expected_revision")?;
+        let actual = self.history.revision();
+        if actual == expected {
+            Ok(actual)
+        } else {
+            Err(conflict(expected, actual))
+        }
+    }
+    fn record(&mut self, tool: &str, label: &str) {
+        if self.audit.len() == AUDIT_LIMIT {
+            self.audit.pop_front();
+        }
+        self.audit.push_back(json!({"actor":self.actor,"tool":tool,"label":label,"revision":self.history.revision().to_string()}));
+    }
+    pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+        if matches!(access, Access::Write) {
+            self.require_writer()?;
+        }
+        match name {
+            "session_info" => {
+                let _: Empty = arguments(args)?;
+                Ok(
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"actor":self.actor}),
+                )
+            }
+            "scene_summary" => {
+                use std::ops::Bound::{Excluded, Unbounded};
+                let a: Summary = arguments(args)?;
+                let limit = a.limit.unwrap_or(64);
+                if !(1..=256).contains(&limit) {
+                    return Err(failure(
+                        "invalid_limit",
+                        "Page size must be 1..256",
+                        "limit",
+                        "Choose a smaller page.",
+                    ));
+                }
+                let after = a
+                    .after_entity
+                    .as_deref()
+                    .map(|s| decimal(s, "after_entity"))
+                    .transpose()?
+                    .map(|n| Excluded(SceneEntityId(n)))
+                    .unwrap_or(Unbounded);
+                let mut ids = self
+                    .doc
+                    .entities
+                    .range((after, Unbounded))
+                    .map(|(id, _)| id.0.to_string());
+                let page: Vec<_> = ids.by_ref().take(usize::from(limit)).collect();
+                let next = ids.next().and_then(|_| page.last());
+                Ok(
+                    json!({"name":self.doc.name,"revision":self.history.revision().to_string(),"layers":self.doc.tile_layers.iter().map(|l|&l.name).collect::<Vec<_>>(),"entity_count":u64::try_from(self.doc.entities.len()).expect("supported host width"),"entities":page,"next_after_entity":next}),
+                )
+            }
+            "schema_describe" => {
+                let a: Describe = arguments(args)?;
+                match a.component {
+                    Some(id) => self.registry.get(&id).map(schema::describe).ok_or_else(|| {
+                        failure(
+                            "unknown_component",
+                            id,
+                            "component",
+                            "List components with schema_describe({}).",
+                        )
+                    }),
+                    None => Ok(
+                        json!({"components":self.registry.iter().map(|d|d.stable_id).collect::<Vec<_>>()}),
+                    ),
+                }
+            }
+            "docs_search" => {
+                let a: Search = arguments(args)?;
+                let needle = a.query.to_lowercase();
+                let mut hits = Vec::new();
+                for component in self.registry.iter() {
+                    for field in component.fields {
+                        if [
+                            component.stable_id,
+                            component.display_name,
+                            field.name,
+                            field.tooltip,
+                        ]
+                        .iter()
+                        .any(|v| v.to_lowercase().contains(&needle))
+                        {
+                            hits.push(json!({"component":component.stable_id,"field":field.name,"description":field.tooltip}));
+                        }
+                    }
+                }
+                Ok(json!({"matches":hits}))
+            }
+            "entity_get" => {
+                let a: Entity = arguments(args)?;
+                let id = SceneEntityId(decimal(&a.entity, "entity")?);
+                let e = self.doc.entity(id).ok_or_else(|| {
+                    failure(
+                        "unknown_entity",
+                        &a.entity,
+                        "entity",
+                        "Read the IDs in scene_summary.",
+                    )
+                })?;
+                Ok(
+                    json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()}),
+                )
+            }
+            "tile_get" => {
+                let a: Tile = arguments(args)?;
+                let layer = self.doc.layer(&a.layer).ok_or_else(|| {
+                    failure(
+                        "unknown_layer",
+                        a.layer,
+                        "layer",
+                        "Read the layers in scene_summary.",
+                    )
+                })?;
+                Ok(
+                    json!({"tile":layer.get_tile(a.cell.into()),"revision":self.history.revision().to_string()}),
+                )
+            }
+            "transaction_apply" => self.transaction(args),
+            "history_list" => {
+                let _: Empty = arguments(args)?;
+                Ok(
+                    json!({"revision":self.history.revision().to_string(),"undo_count":u64::try_from(self.history.undo_len()).expect("supported host width"),"redo_count":u64::try_from(self.history.redo_len()).expect("supported host width"),"actions":self.audit}),
+                )
+            }
+            "undo" | "redo" => {
+                let a: Revision = arguments(args)?;
+                self.require_revision(&a.expected_revision)?;
+                let result = if name == "undo" {
+                    self.history
+                        .undo(&mut self.doc, &self.registry, &self.prefabs)
+                } else {
+                    self.history
+                        .redo(&mut self.doc, &self.registry, &self.prefabs)
+                };
+                let label = result.map_err(scene_error)?.ok_or_else(|| {
+                    failure(
+                        "empty_history",
+                        "No matching history entry",
+                        name,
+                        "Inspect history_list.",
+                    )
+                })?;
+                self.record(name, &label);
+                Ok(json!({"label":label,"revision":self.history.revision().to_string()}))
+            }
+            "scene_save" => {
+                let a: Revision = arguments(args)?;
+                self.require_revision(&a.expected_revision)?;
+                self.save()
+            }
+            _ => Err(failure("unknown_tool", name, "name", "Use tools/list.")),
+        }
+    }
+    fn transaction(&mut self, args: Value) -> ToolResult {
+        let a: Transaction = arguments(args.clone())?;
+        if !a.dry_run {
+            self.require_writer()?;
+        }
+        if let Some(key) = &a.idempotency_key {
+            if key.is_empty() || key.len() > 128 {
+                return Err(failure(
+                    "invalid_key",
+                    "Key must have 1..128 bytes",
+                    "idempotency_key",
+                    "Use a short unique key.",
+                ));
+            }
+            if !a.dry_run
+                && let Some(prior) = self.retries.iter().find(|entry| &entry.key == key)
+            {
+                return if prior.args == args {
+                    Ok(prior.result.clone())
+                } else {
+                    Err(failure(
+                        "key_reused",
+                        "Key already used for different arguments",
+                        "idempotency_key",
+                        "Retry identical arguments or provide a new key.",
+                    ))
+                };
+            }
+        }
+        let transaction = SceneTransaction {
+            expected_revision: decimal(&a.expected_revision, "expected_revision")?,
+            label: &a.label,
+            edits: &a.edits,
+        };
+        let changes = transaction.run(
+            &mut self.doc, &mut self.history, &self.registry, &self.prefabs, a.dry_run,
+        ).map_err(|e| match e {
+            TransactionError::Conflict {expected, actual} => conflict(expected, actual),
+            TransactionError::InvalidEdit {index, source} => {
+                let mut error = failure("invalid_edit", &source, &format!("edits[{index}]"),
+                    "Inspect the layer, entity and its reflected field schema, then preview again.");
+                error["index"] = json!(index);
+                if let SceneSdkError::ValidationFailed {component, field, ..} = source {
+                    error["path"] = json!(format!("edits[{index}].{component}.{field}"));
+                    if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)) {
+                        error["expected"] = schema::field(spec.kind);
+                    }
+                    error["got"] = args["edits"][usize::try_from(index).expect("bounded batch")]["value"].clone();
+                }
+                error
+            }
+            other => failure("invalid_transaction", other, "edits", "Use 1..256 edits and a short label."),
+        })?;
+        let revision = self.history.revision().to_string();
+        if a.dry_run {
+            return Ok(json!({"dry_run":true,"revision":revision,"changes":changes}));
+        }
+        let result = json!({"dry_run":false,"revision":revision,"applied":u32::try_from(changes.len()).expect("bounded batch")});
+        self.record("transaction_apply", &a.label);
+        if let Some(key) = a.idempotency_key {
+            if self.retries.len() == RETRY_LIMIT {
+                self.retries.pop_front();
+            }
+            self.retries.push_back(Retry {
+                key,
+                args,
+                result: result.clone(),
+            });
+        }
+        Ok(result)
+    }
+    fn save(&mut self) -> ToolResult {
+        let disk_error = |e: std::io::Error| {
+            failure(
+                "save_failed",
+                e,
+                "scene",
+                "Check the launched scene path and filesystem permissions.",
+            )
+        };
+        if self
+            .root
+            .join(&self.relative)
+            .canonicalize()
+            .map_err(disk_error)?
+            != self.path
+            || read_scene(&self.path).map_err(disk_error)? != self.baseline
+        {
+            return Err(failure(
+                "external_change",
+                "The launched scene on disk changed since opening or saving",
+                "scene",
+                "Reopen the externally edited scene before reapplying your edits.",
+            ));
+        }
+        let json_error = |e| scene_error(SceneSdkError::Json(e));
+        let mut raw: Value = serde_json::from_str(&self.baseline).map_err(json_error)?;
+        let previous = SceneDocument::from_json(&self.baseline).map_err(scene_error)?;
+        let before = serde_json::to_value(previous).map_err(json_error)?;
+        let after = serde_json::to_value(&self.doc).map_err(json_error)?;
+        merge_scene_changes(&mut raw, &before, &after);
+        let text = serde_json::to_string_pretty(&raw).map_err(json_error)?;
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SCENE_BYTES {
+            return Err(failure(
+                "scene_too_large",
+                "Scene exceeds 32 MiB",
+                "scene",
+                "Reduce scene size before saving.",
+            ));
+        }
+        engine_scene::document::write_replacement(&self.path, |f| f.write_all(text.as_bytes()))
+            .map_err(disk_error)?;
+        self.baseline = text;
+        self.history.mark_saved();
+        self.record("scene_save", "Save scene");
+        Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))
+    }
+}
+
+/// Replay typed scene differences onto the original JSON. Scene readers accept extension keys.
+/// Re-serializing the whole typed scene would silently drop those keys from an edited file.
+fn merge_scene_changes(raw: &mut Value, before: &Value, after: &Value) {
+    if before == after {
+        return;
+    }
+    match (raw, before, after) {
+        (Value::Object(raw), Value::Object(before), Value::Object(after)) => {
+            for key in before.keys() {
+                if !after.contains_key(key) {
+                    raw.remove(key);
+                }
+            }
+            for (key, value) in after {
+                match (raw.get_mut(key), before.get(key)) {
+                    (Some(target), Some(prior)) => merge_scene_changes(target, prior, value),
+                    (_, prior) if prior != Some(value) => {
+                        raw.insert(key.clone(), value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Value::Array(raw), Value::Array(before), Value::Array(after))
+            if raw.len() == before.len() && before.len() == after.len() =>
+        {
+            for ((target, prior), updated) in raw.iter_mut().zip(before).zip(after) {
+                merge_scene_changes(target, prior, updated);
+            }
+        }
+        (raw, _, after) => raw.clone_from(after),
+    }
+}

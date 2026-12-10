@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Authoring
+
+- Studio and the local stdio MCP host share tile painting and reflected property edits. The host exposes catalogued schemas, revision-checked transactions, undo/redo and explicit scene saving.
+
 ### Fixed
 
 - Studio routes undo to the active prefab, script or sound tab. Renaming or moving a sprite or sound preserves its companion metadata. A stationary pointer no longer resets the keyboard paint cursor. A failed replay journal creation preserves existing session data and can be retried.

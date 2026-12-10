@@ -511,6 +511,7 @@ pub struct UndoStack {
     done: Vec<Box<dyn EditorCommand>>,
     redone: Vec<Box<dyn EditorCommand>>,
     saved_depth: Option<usize>,
+    revision: u64,
 }
 
 impl UndoStack {
@@ -520,6 +521,7 @@ impl UndoStack {
             done: Vec::new(),
             redone: Vec::new(),
             saved_depth: Some(0),
+            revision: 0,
         }
     }
 
@@ -530,9 +532,37 @@ impl UndoStack {
         doc: &mut SceneDocument,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
-        mut command: C,
+        command: C,
     ) -> Result<(), SceneSdkError> {
+        self.execute_boxed(doc, registry, prefabs, Box::new(command))
+    }
+
+    pub(crate) fn execute_boxed(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        mut command: Box<dyn EditorCommand>,
+    ) -> Result<(), SceneSdkError> {
+        let revision = self.next_revision()?;
         command.apply(doc, registry, prefabs)?;
+        self.record_applied(command, revision);
+        Ok(())
+    }
+
+    pub(crate) fn next_revision(&self) -> Result<u64, SceneSdkError> {
+        self.revision
+            .checked_add(1)
+            .ok_or_else(|| SceneSdkError::Io("Scene revision exhausted".into()))
+    }
+
+    /// Increases on edits (including merged drags), undo and redo.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn record_applied(&mut self, mut command: Box<dyn EditorCommand>, revision: u64) {
+        self.revision = revision;
         // A savepoint on the discarded redo branch cannot be reached from this new history.
         if self
             .saved_depth
@@ -549,12 +579,11 @@ impl UndoStack {
         };
 
         if !merged {
-            self.done.push(Box::new(command));
+            self.done.push(command);
         } else if self.saved_depth == Some(self.done.len()) {
             // Merging mutated the top entry past the saved state!
             self.saved_depth = None;
         }
-        Ok(())
     }
 
     /// Undoes the most recent command (`Ctrl+Z`), returning its label if one existed.
@@ -564,6 +593,7 @@ impl UndoStack {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
+        let revision = self.next_revision()?;
         let Some(mut cmd) = self.done.pop() else {
             return Ok(None);
         };
@@ -573,6 +603,7 @@ impl UndoStack {
             return Err(error);
         }
         self.redone.push(cmd);
+        self.revision = revision;
         Ok(Some(label))
     }
 
@@ -583,6 +614,7 @@ impl UndoStack {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<Option<String>, SceneSdkError> {
+        let revision = self.next_revision()?;
         let Some(mut cmd) = self.redone.pop() else {
             return Ok(None);
         };
@@ -592,6 +624,7 @@ impl UndoStack {
             return Err(error);
         }
         self.done.push(cmd);
+        self.revision = revision;
         Ok(Some(label))
     }
 

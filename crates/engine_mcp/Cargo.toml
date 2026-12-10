@@ -1,0 +1,23 @@
+[package]
+name = "engine_mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Patina headless authoring tools over local MCP stdio"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "patina-mcp"
+path = "src/main.rs"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tempfile = "3"
+engine_editor.workspace = true

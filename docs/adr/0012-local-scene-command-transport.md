@@ -1,0 +1,44 @@
+# ADR-0012. Shared scene commands and local stdio MCP
+
+Accepted 2026-12-10 for the first headless editing slice of MCP-0.
+
+## Decision
+
+`engine_scene::command_bus` defines the tagged JSON operations `tile.paint` and `component.set`. Studio's single-cell brush and authoring Inspector use the same command implementations as the headless host. Scene entity IDs and revision preconditions travel as unsigned decimal strings to preserve their full 64-bit range in JavaScript. Each successful document edit, undo or redo advances the revision. Gesture coalescing still creates one Studio undo entry across multiple edits.
+
+A transaction validates and applies each edit to a private scene copy. Its preview sees earlier writes in the same transaction. A commit publishes the copy and adds a single labeled entry to the ordinary `UndoStack`. History retains command inverses. Failed validation leaves the document, revision, redo branch and saved state intact.
+
+`engine_mcp` owns the protocol boundary. The initial stdio adapter implements initialization, ping, tool discovery and tool invocation for the pinned 2025-11-25 specification. We evaluated the official Rust SDK's feature set. Its server and async transport machinery would add dependencies to host a small synchronous interface with an existing reflection registry. This slice uses the workspace's JSON support and Rust standard I/O. Re-evaluate the SDK when adding server notifications, cancellation and attached Studio sessions. The game and its Wasm dependency graph remain independent of the host. An independent compatibility check using the official TypeScript SDK 1.32.2 negotiated the session and read the Meadowbrook template's tool list and schemas. [Rust SDK features](https://docs.rs/crate/rmcp/3.13.0/features) and [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+
+## Running a session
+
+Configure the MCP client to start this executable with the project and scene supplied as separate arguments. The scene path is relative to the project root.
+
+```sh
+cargo build --locked -p engine_mcp
+./target/debug/patina-mcp --stdio --project /path/to/project --scene scenes/start.scene.json
+```
+
+The default permission permits reads and previews. Add `--write` to allow in-memory commits, undo, redo and an explicit `scene_save`. One writer holds a standard file lock on `.patina-mcp.lock` in the project directory. Unrelated programs may edit the file independently. The server compares the file with its previous contents immediately before an atomic save and rejects an observed external change. A save preserves separate Studio recovery files and extension metadata in the scene JSON.
+
+Call `session_info` for the revision, `scene_summary` for layer names and paged entity IDs, and `schema_describe` for component and Inspector schemas. `docs_search` searches the same field registry. `entity_get` returns authored component overrides and the prefab reference. `tile_get` reads a signed cell. Custom native project hosts pass their Studio `ComponentRegistry` to `engine_mcp::serve_scene`.
+
+For `transaction_apply`, first submit a preview using the current revision and the scene's actual layer names. Inspect `changes`, then resubmit with `dry_run` set to `false`. `idempotency_key` retains the original result of the last 16 keyed commits in this host session. The same key with different arguments returns `key_reused`. An omitted `before` in the preview denotes a previously absent override.
+
+```json
+{
+  "expected_revision": "0",
+  "label": "Paint path entrance",
+  "dry_run": true,
+  "idempotency_key": "entrance-1",
+  "edits": [{"op":"tile.paint","layer":"Ground","cell":[-1,2],"tile":3}]
+}
+```
+
+`undo`, `redo` and `scene_save` take `expected_revision`. `history_list` shows undo/redo counts and the last 128 session actions. The actor label comes from the connected client's self-reported name. Launching the process grants permission. The host accepts up to 1 MiB per input frame, scenes up to 32 MiB on disk, and 256 edits per transaction.
+
+## Remaining work
+
+Revision counters, retries, audit and undo currently live for one host process. Opening a saved scene in a separate Studio process loads its document data. Live cross-client undo needs a shared running Studio session. Persistent event cursors, the remaining project-document commands, game-specific default registries in packaged clients, durable audit and the wider client compatibility matrix remain open. See the [roadmap](../../TODO.md).
+
+Native subprocess tests compare saved values to actual Studio operations, check failure rollback, permissions, retries, filesystem conflicts and transport limits. Native and Wasmtime tests verify command bytes with a maximum-width entity ID and apply/undo/redo at signed coordinate extremes.

@@ -161,6 +161,7 @@ engine = { git = "https://github.com/mclol0/Patina-Engine" }
 | `crates/engine_ui` | `engine_ui` | Retained pixel-art UI widgets, layout, theming, and focus/pointer/touch tracker |
 | `crates/engine_audio` | `engine_audio` | Cross-platform OGG/WAV mixer, loop metadata, crossfades, and buses |
 | `crates/engine_scene` | `engine_scene` | Reflection `ComponentRegistry`, `SceneDocument`, `PrefabDocument`, `UndoStack`, `PreviewSession` |
+| `crates/engine_mcp` | `patina-mcp` | Local stdio scene inspection and transactional editing using the Studio command history |
 | `crates/engine_script` | `engine_script` | Patina Script (`.pscript`) compiler, Cards ↔ Text projection, and deterministic VM |
 | `crates/engine_net` | `engine_net` | Cross-target binary WebSocket transport and `LoopbackTransport` |
 | `crates/engine_debug` | `engine_debug` | Diagnostics, `F9` `DebugPause` world-comment pinning, and allow-listed `.zip` export |
@@ -212,6 +213,7 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
   - [`ADR-0009`](docs/adr/0009-camera-rig.md) — Deterministic Camera Rig (Follow, Lookahead, Bounds-Safe Shake, Zoom Steps, Shots)
   - [`ADR-0010`](docs/adr/0010-phase2-3d-pipeline.md) — Phase 2 3D Rendering Pipeline (`engine_mesh`, Unified Light Model, `M1`–`M9`)
   - [`ADR-0011`](docs/adr/0011-in-context-rolling-debugger.md) — In-Context Rolling-30s Debugger & World-Comment System (`S1`–`S4`)
+  - [`ADR-0012`](docs/adr/0012-local-scene-command-transport.md) — Shared scene commands and local stdio MCP
 
 ---
 
