@@ -57,6 +57,21 @@ pub enum MixerCommand {
         params: crate::SfxParams,
         channels: [f32; 2],
     },
+    #[cfg(feature = "adaptive")]
+    PlayAcousticSfx {
+        id: VoiceId,
+        sound: Arc<Sound>,
+        key: u64,
+        params: crate::SfxParams,
+        channels: [f32; 2],
+        profile: crate::adaptive::VoiceAcoustics,
+    },
+    #[cfg(feature = "adaptive")]
+    UpdateAcoustics(VoiceId, [f32; 2], crate::adaptive::VoiceAcoustics),
+    #[cfg(feature = "adaptive")]
+    SetRoom(f32),
+    #[cfg(feature = "adaptive")]
+    SetWeather(crate::adaptive::WeatherAmbience),
     /// Update the gains of an existing positional voice.
     MoveSfx(VoiceId, [f32; 2]),
     /// Crossfade to a new looping music track (equal-power over `fade_secs`).
@@ -73,6 +88,16 @@ pub enum MixerCommand {
         track: Arc<crate::VorbisMusic>,
         fade_secs: f32,
     },
+    #[cfg(feature = "adaptive")]
+    StartScore(Arc<crate::adaptive::AdaptiveScore>, String),
+    #[cfg(feature = "adaptive")]
+    ScoreState { state: String, fade_ms: u16 },
+    /// Publish the mixed position at the end of each block without blocking the device.
+    #[cfg(feature = "adaptive")]
+    ObserveScoreClock(Arc<std::sync::Mutex<Option<crate::adaptive::MusicClock>>>),
+    /// Queue a stinger for the upcoming downbeat of the running score. Without a score it plays immediately.
+    #[cfg(feature = "adaptive")]
+    BarStinger(Arc<Sound>, crate::StingerParams),
     /// Fade the music out.
     StopMusic {
         /// Fade length in seconds (`0` cuts).
@@ -199,6 +224,9 @@ impl VoiceSource {
 
 #[derive(Debug)]
 struct Voice {
+    priority: i16,
+    #[cfg(feature = "adaptive")]
+    filter: crate::adaptive::LowPass,
     id: Option<VoiceId>,
     role: Role,
     bus: Bus,
@@ -296,6 +324,16 @@ impl Voice {
 /// two receive `L, R` and silence on the rest. Output is clamped to `[-1, 1]`.
 #[derive(Debug)]
 pub struct Mixer {
+    #[cfg(feature = "adaptive")]
+    bar_stingers: std::collections::VecDeque<(u64, Arc<Sound>, crate::StingerParams)>,
+    #[cfg(feature = "adaptive")]
+    room: crate::adaptive::Room,
+    #[cfg(feature = "adaptive")]
+    weather: crate::adaptive::WindRain,
+    #[cfg(feature = "adaptive")]
+    score: Option<crate::adaptive::ScorePlayer>,
+    #[cfg(feature = "adaptive")]
+    score_clock: Option<Arc<std::sync::Mutex<Option<crate::adaptive::MusicClock>>>>,
     rate: u32,
     channels: u16,
     max_voices: u32,
@@ -313,6 +351,16 @@ impl Mixer {
     pub fn new(output_rate: u32, output_channels: u16, max_voices: u32) -> Self {
         let rate = output_rate.max(1);
         Self {
+            #[cfg(feature = "adaptive")]
+            score: None,
+            #[cfg(feature = "adaptive")]
+            bar_stingers: std::collections::VecDeque::with_capacity(8),
+            #[cfg(feature = "adaptive")]
+            score_clock: None,
+            #[cfg(feature = "adaptive")]
+            room: crate::adaptive::Room::new(rate),
+            #[cfg(feature = "adaptive")]
+            weather: crate::adaptive::WindRain::new(rate),
             rate,
             channels: output_channels.max(1),
             max_voices: max_voices.max(1),
@@ -333,6 +381,12 @@ impl Mixer {
     /// Output channel count.
     pub fn channels(&self) -> u16 {
         self.channels
+    }
+
+    /// Current sample position of an adaptive score, measured by this output device.
+    #[cfg(feature = "adaptive")]
+    pub fn music_clock(&self) -> Option<crate::adaptive::MusicClock> {
+        self.score.as_ref().map(crate::adaptive::ScorePlayer::clock)
     }
 
     /// Voices currently playing (releasing voices excluded).
@@ -356,7 +410,7 @@ impl Mixer {
                 pitch,
                 bus,
                 max_polyphony,
-            } => self.play_sfx(id, sound, key, gain, pitch, bus, max_polyphony, [1.0; 2]),
+            } => self.play_sfx(id, sound, key, gain, pitch, bus, max_polyphony, [1.0; 2], 0),
             MixerCommand::PlaySpatialSfx {
                 id,
                 sound,
@@ -372,7 +426,44 @@ impl Mixer {
                 params.bus,
                 params.max_polyphony,
                 channels,
+                0,
             ),
+            #[cfg(feature = "adaptive")]
+            MixerCommand::PlayAcousticSfx {
+                id,
+                sound,
+                key,
+                params,
+                channels,
+                profile,
+            } => {
+                self.play_sfx(
+                    id,
+                    sound,
+                    key,
+                    params.volume,
+                    params.pitch,
+                    params.bus,
+                    params.max_polyphony,
+                    channels,
+                    profile.priority,
+                );
+                if let Some(v) = self.voices.last_mut().filter(|v| v.id == Some(id)) {
+                    v.filter.configure(profile.occlusion, self.rate)
+                }
+            }
+            #[cfg(feature = "adaptive")]
+            MixerCommand::UpdateAcoustics(id, channels, profile) => {
+                if let Some(v) = self.voices.iter_mut().find(|v| v.id == Some(id)) {
+                    v.channel_gain = clean_channels(channels);
+                    v.filter.configure(profile.occlusion, self.rate);
+                    v.priority = profile.priority;
+                }
+            }
+            #[cfg(feature = "adaptive")]
+            MixerCommand::SetRoom(wet) => self.room.set(wet),
+            #[cfg(feature = "adaptive")]
+            MixerCommand::SetWeather(w) => self.weather.set(w),
             MixerCommand::MoveSfx(id, channels) => {
                 if let Some(v) = self.voices.iter_mut().find(|v| v.id == Some(id)) {
                     v.channel_gain = clean_channels(channels);
@@ -388,8 +479,48 @@ impl Mixer {
                 fade_secs,
                 1.0,
             ),
+            #[cfg(feature = "adaptive")]
+            MixerCommand::ObserveScoreClock(clock) => self.score_clock = Some(clock),
+            #[cfg(feature = "adaptive")]
+            MixerCommand::StartScore(score, state) => {
+                if let Some(player) = crate::adaptive::ScorePlayer::new(self.rate, score, &state) {
+                    for v in self.voices.iter_mut().filter(|v| v.role == Role::Music) {
+                        v.release(0, Curve::Linear)
+                    }
+                    self.bar_stingers.clear();
+                    self.score = Some(player);
+                }
+            }
+            #[cfg(feature = "adaptive")]
+            MixerCommand::ScoreState { state, fade_ms } => {
+                if let Some(s) = &mut self.score {
+                    s.request(&state, fade_ms)
+                }
+            }
+            #[cfg(feature = "adaptive")]
+            MixerCommand::BarStinger(sound, params) => {
+                if let Some(c) = self.music_clock() {
+                    if self.bar_stingers.len() < 8 {
+                        self.bar_stingers
+                            .push_back((c.next_bar_frame(), sound, params));
+                    }
+                } else {
+                    self.apply(MixerCommand::PlayStinger {
+                        sound,
+                        gain: params.volume,
+                        duck_to: params.duck_to,
+                        bus: params.bus,
+                    });
+                }
+            }
             MixerCommand::StopMusic { fade_secs } => {
+                #[cfg(feature = "adaptive")]
+                self.bar_stingers.clear();
                 let frames = secs_to_frames(fade_secs, self.rate);
+                #[cfg(feature = "adaptive")]
+                if let Some(s) = &mut self.score {
+                    s.release(frames)
+                }
                 for v in self.voices.iter_mut().filter(|v| v.role == Role::Music) {
                     v.release(frames, Curve::EqualPower);
                 }
@@ -405,7 +536,9 @@ impl Mixer {
                 } else {
                     1.0
                 };
-                self.make_room_for_one();
+                if !self.make_room_for_one(i16::MAX) {
+                    return;
+                }
                 self.push_voice(
                     None,
                     Role::Stinger { duck_to },
@@ -427,6 +560,13 @@ impl Mixer {
                 self.bus_target[bus.index()] = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
             }
             MixerCommand::StopAll => {
+                #[cfg(feature = "adaptive")]
+                {
+                    self.score = None;
+                    self.room.clear();
+                    self.bar_stingers.clear();
+                    self.weather = crate::adaptive::WindRain::new(self.rate);
+                }
                 let frames = secs_to_frames(RELEASE_SECS, self.rate);
                 for v in &mut self.voices {
                     v.release(frames, Curve::Linear);
@@ -446,6 +586,7 @@ impl Mixer {
         bus: Bus,
         max_polyphony: u32,
         channels: [f32; 2],
+        priority: i16,
     ) {
         if sound.frames() == 0 {
             return;
@@ -461,12 +602,12 @@ impl Mixer {
             if same_key < limit {
                 break;
             }
-            let Some(oldest) = self.oldest_live(|role| role == Role::Sfx { key }) else {
-                break;
+            let Some(oldest) = self.oldest_live(priority, |role| role == Role::Sfx { key }) else {
+                return;
             };
             self.voices[oldest].release(release, Curve::Linear);
         }
-        if !self.make_room_for_one() {
+        if !self.make_room_for_one(priority) {
             return;
         }
         self.push_voice(
@@ -480,14 +621,19 @@ impl Mixer {
             Envelope::constant(1.0),
         );
         // Empty sounds and capacity failures return before push_voice.
-        self.voices
-            .last_mut()
-            .expect("voice just pushed")
-            .channel_gain = clean_channels(channels);
+        let voice = self.voices.last_mut().expect("voice just pushed");
+        voice.priority = priority;
+        voice.channel_gain = clean_channels(channels);
     }
 
     fn play_music(&mut self, source: VoiceSource, fade_secs: f32, gain: f32) {
+        #[cfg(feature = "adaptive")]
+        self.bar_stingers.clear();
         let frames = secs_to_frames(fade_secs, self.rate);
+        #[cfg(feature = "adaptive")]
+        if let Some(s) = &mut self.score {
+            s.release(frames)
+        }
         for v in self.voices.iter_mut().filter(|v| v.role == Role::Music) {
             v.release(frames, Curve::EqualPower);
         }
@@ -515,10 +661,10 @@ impl Mixer {
 
     /// Releases the oldest SFX voice while the live voice count is at the cap. Returns `false`
     /// when the cap is reached and nothing can be stolen.
-    fn make_room_for_one(&mut self) -> bool {
+    fn make_room_for_one(&mut self, priority: i16) -> bool {
         let release = secs_to_frames(RELEASE_SECS, self.rate);
         while self.active_voices() >= self.max_voices {
-            match self.oldest_live(|role| matches!(role, Role::Sfx { .. })) {
+            match self.oldest_live(priority, |role| matches!(role, Role::Sfx { .. })) {
                 Some(oldest) => self.voices[oldest].release(release, Curve::Linear),
                 None => return false,
             }
@@ -531,12 +677,12 @@ impl Mixer {
         true
     }
 
-    fn oldest_live(&self, role: impl Fn(Role) -> bool) -> Option<usize> {
+    fn oldest_live(&self, priority: i16, role: impl Fn(Role) -> bool) -> Option<usize> {
         self.voices
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.is_live() && role(v.role))
-            .min_by_key(|(_, v)| v.serial)
+            .filter(|(_, v)| v.is_live() && v.priority <= priority && role(v.role))
+            .min_by_key(|(_, v)| (v.priority, v.serial))
             .map(|(i, _)| i)
     }
 
@@ -570,6 +716,9 @@ impl Mixer {
         let looping = looping.filter(|(s, e)| s < e && *e <= frames);
         self.serial += 1;
         self.voices.push(Voice {
+            priority: 0,
+            #[cfg(feature = "adaptive")]
+            filter: Default::default(),
             id,
             role,
             bus,
@@ -609,8 +758,21 @@ impl Mixer {
         }
         let start = self.bus_gain;
         let end = self.bus_target;
-        let duck_target = self.duck_target();
+        let mut duck_target = self.duck_target();
         for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
+            #[cfg(feature = "adaptive")]
+            while let Some((at, _, _)) = self.bar_stingers.front()
+                && self.music_clock().is_some_and(|c| c.frame() >= *at)
+            {
+                let (_, sound, params) = self.bar_stingers.pop_front().expect("scheduled stinger");
+                self.apply(MixerCommand::PlayStinger {
+                    sound,
+                    gain: params.volume,
+                    duck_to: params.duck_to,
+                    bus: params.bus,
+                });
+                duck_target = self.duck_target();
+            }
             let t = (f + 1) as f32 / frames as f32;
             let master = start[0] + (end[0] - start[0]) * t;
             let mut eff = [master; 4];
@@ -625,6 +787,19 @@ impl Mixer {
             let duck = self.duck;
 
             let (mut l, mut r) = (0.0f32, 0.0f32);
+            #[cfg(feature = "adaptive")]
+            if let Some(player) = &mut self.score {
+                let [a, b] = player.sample();
+                let g = eff[Bus::Music.index()] * duck;
+                l += a * g;
+                r += b * g;
+                if player.finished() {
+                    self.score = None
+                }
+            }
+            #[cfg(feature = "adaptive")]
+            let mut room_in = [0.; 2];
+            let mut finished_stinger = false;
             for v in &mut self.voices {
                 if v.finished {
                     continue;
@@ -634,12 +809,33 @@ impl Mixer {
                     g *= duck;
                 }
                 let (a, b) = v.sample();
+                #[cfg(feature = "adaptive")]
+                let [a, b] = v.filter.run([a, b]);
+                #[cfg(feature = "adaptive")]
+                if matches!(v.role, Role::Sfx { .. }) {
+                    let send = if master > 0. { g / master } else { 0. };
+                    room_in[0] += a * send * v.channel_gain[0];
+                    room_in[1] += b * send * v.channel_gain[1];
+                }
                 l += a * g * v.channel_gain[0];
                 r += b * g * v.channel_gain[1];
                 v.env.advance();
                 if (v.stop_after_env && v.env.done()) || !v.advance() {
                     v.finished = true;
+                    finished_stinger |= matches!(v.role, Role::Stinger { .. });
                 }
+            }
+            if finished_stinger {
+                duck_target = self.duck_target();
+            }
+            #[cfg(feature = "adaptive")]
+            {
+                let wet = self.room.mix(room_in);
+                let weather = self.weather.next();
+                let bus = eff[Bus::Sfx.index()];
+                // Apply the master fader to the room return, including any existing tail.
+                l += wet[0] * master + weather[0] * bus;
+                r += wet[1] * master + weather[1] * bus;
             }
             match channels {
                 1 => frame[0] = ((l + r) * 0.5).clamp(-1.0, 1.0),
@@ -648,6 +844,12 @@ impl Mixer {
                     frame[1] = r.clamp(-1.0, 1.0);
                 }
             }
+        }
+        #[cfg(feature = "adaptive")]
+        if let Some(clock) = &self.score_clock
+            && let Ok(mut writer) = clock.try_lock()
+        {
+            *writer = self.music_clock();
         }
         self.bus_gain = end;
         self.voices.retain(|v| !v.finished);

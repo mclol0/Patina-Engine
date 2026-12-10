@@ -1,0 +1,11 @@
+{
+  "milli_bpm": 120000,
+  "beats_per_bar": 4,
+  "loop_bars": 1,
+  "stems": ["mallets", "pulse", "drums"],
+  "states": {
+    "Explore": [0.85, 0.0, 0.0],
+    "Danger": [0.65, 0.8, 0.0],
+    "Combat": [0.55, 0.75, 1.0]
+  }
+}

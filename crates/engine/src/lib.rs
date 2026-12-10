@@ -8,6 +8,8 @@
 pub use engine_ai as ai;
 #[cfg(feature = "timeline")]
 pub use engine_timeline as timeline;
+#[cfg(feature = "adaptive-audio")]
+pub mod acoustics;
 #[cfg(feature = "timeline")]
 pub mod cinematics;
 pub use engine_core as core;

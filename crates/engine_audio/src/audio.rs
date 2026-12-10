@@ -33,6 +33,15 @@ enum SoundSlot {
 
 #[derive(Debug, Clone, Copy)]
 enum PendingKind {
+    #[cfg(feature = "adaptive")]
+    BarStinger(crate::StingerParams),
+    #[cfg(feature = "adaptive")]
+    Acoustic {
+        id: VoiceId,
+        params: SfxParams,
+        channels: [f32; 2],
+        profile: crate::adaptive::VoiceAcoustics,
+    },
     Sfx {
         id: VoiceId,
         gain: f32,
@@ -54,6 +63,22 @@ enum PendingKind {
 impl PendingKind {
     fn command(self, sound: Arc<Sound>, key: u64) -> MixerCommand {
         match self {
+            #[cfg(feature = "adaptive")]
+            Self::BarStinger(params) => MixerCommand::BarStinger(sound, params),
+            #[cfg(feature = "adaptive")]
+            Self::Acoustic {
+                id,
+                params,
+                channels,
+                profile,
+            } => MixerCommand::PlayAcousticSfx {
+                id,
+                sound,
+                key,
+                params,
+                channels,
+                profile,
+            },
             Self::Sfx {
                 id,
                 gain,
@@ -106,7 +131,11 @@ impl PendingKind {
 
     fn expired(self, age_secs: f64) -> bool {
         match self {
+            #[cfg(feature = "adaptive")]
+            Self::Acoustic { .. } => age_secs > SFX_QUEUE_SECS,
             Self::Sfx { .. } => age_secs > SFX_QUEUE_SECS,
+            #[cfg(feature = "adaptive")]
+            Self::BarStinger(_) => age_secs > STINGER_QUEUE_SECS,
             Self::Stinger { .. } => age_secs > STINGER_QUEUE_SECS,
             Self::Music { .. } => false,
         }
@@ -252,6 +281,8 @@ impl Decoder {
 /// audio.set_music("calm", Fade::DEFAULT);
 /// ```
 pub struct Audio {
+    #[cfg(feature = "adaptive")]
+    score_clock: Arc<Mutex<Option<crate::adaptive::MusicClock>>>,
     settings: AudioSettings,
     volumes: BusVolumes,
     out: OutputLink,
@@ -308,6 +339,8 @@ impl Audio {
             stream_vorbis: cfg!(target_arch = "wasm32"),
             pending: Vec::new(),
             music_states: HashMap::new(),
+            #[cfg(feature = "adaptive")]
+            score_clock: Default::default(),
             current_music: None,
             current_track: None,
             next_voice: 1,
@@ -320,6 +353,40 @@ impl Audio {
                 .send(MixerCommand::SetBusGain(bus, sanitize(volumes.get(bus))));
         }
         audio
+    }
+
+    /// Start synchronized stems on the audio output's sample clock.
+    #[cfg(feature = "adaptive")]
+    pub fn start_score(
+        &mut self,
+        score: Arc<crate::adaptive::AdaptiveScore>,
+        initial: &str,
+    ) -> Result<(), String> {
+        if !score.has_state(initial) {
+            return Err(format!("unknown score state {initial}"));
+        }
+        self.pending
+            .retain(|p| !matches!(p.kind, PendingKind::Music { .. }));
+        self.current_music = None;
+        self.current_track = None;
+        self.out
+            .send(MixerCommand::ObserveScoreClock(self.score_clock.clone()));
+        self.out
+            .send(MixerCommand::StartScore(score, initial.to_owned()));
+        Ok(())
+    }
+    /// Position mixed by the device, including the short WebAudio scheduling lead.
+    #[cfg(feature = "adaptive")]
+    pub fn score_clock(&self) -> Option<crate::adaptive::MusicClock> {
+        *self.score_clock.lock().ok()?
+    }
+    /// Quantize a named state change to the next downbeat, optionally smoothing its entrance.
+    #[cfg(feature = "adaptive")]
+    pub fn request_score_state(&self, state: &str, fade_ms: u16) {
+        self.out.send(MixerCommand::ScoreState {
+            state: state.to_owned(),
+            fade_ms,
+        });
     }
 
     /// Plays a one-shot sound effect and returns its voice id. Pitch variation draws a random
@@ -391,8 +458,71 @@ impl Audio {
         id
     }
 
+    #[cfg(feature = "adaptive")]
+    pub fn play_acoustic(
+        &mut self,
+        sound: &Handle<AudioAsset>,
+        mut params: SfxParams,
+        emitter: crate::AudioEmitter2d,
+        listener: [f32; 3],
+        profile: crate::adaptive::VoiceAcoustics,
+    ) -> VoiceId {
+        let id = VoiceId(self.next_voice);
+        self.next_voice += 1;
+        let variation = params.pitch_variation.abs();
+        if variation.is_finite() && variation > 0. {
+            params.pitch *= 2f32.powf((self.random_unit() * 2. - 1.) * variation / 12.);
+        }
+        self.start_or_queue(
+            sound,
+            PendingKind::Acoustic {
+                id,
+                params,
+                channels: emitter.gains(listener),
+                profile,
+            },
+        );
+        id
+    }
+    #[cfg(feature = "adaptive")]
+    pub fn update_acoustics(
+        &mut self,
+        id: VoiceId,
+        emitter: crate::AudioEmitter2d,
+        listener: [f32; 3],
+        profile: crate::adaptive::VoiceAcoustics,
+    ) {
+        let gains = emitter.gains(listener);
+        for p in &mut self.pending {
+            if let PendingKind::Acoustic {
+                id: voice,
+                channels,
+                profile: old,
+                ..
+            } = &mut p.kind
+                && *voice == id
+            {
+                *channels = gains;
+                *old = profile;
+                return;
+            }
+        }
+        self.out
+            .send(MixerCommand::UpdateAcoustics(id, gains, profile));
+    }
+    #[cfg(feature = "adaptive")]
+    pub fn set_room(&self, wet: f32) {
+        self.out.send(MixerCommand::SetRoom(wet))
+    }
+    #[cfg(feature = "adaptive")]
+    pub fn set_weather_ambience(&self, weather: engine_core::WeatherState) {
+        self.out.send(MixerCommand::SetWeather(weather.into()))
+    }
     /// Stops a voice started with [`play_sfx`](Self::play_sfx) (or cancels it if still queued).
     pub fn stop_voice(&mut self, id: VoiceId) {
+        #[cfg(feature = "adaptive")]
+        self.pending
+            .retain(|p| !matches!(p.kind,PendingKind::Acoustic{id:vid,..} if vid==id));
         self.pending
             .retain(|p| !matches!(p.kind, PendingKind::Sfx { id: pid, .. } if pid == id));
         self.out.send(MixerCommand::StopVoice(id));
@@ -435,6 +565,11 @@ impl Audio {
         self.music_states.insert(name.into(), track);
     }
 
+    /// Play a stinger on the upcoming score downbeat after the asset is ready.
+    #[cfg(feature = "adaptive")]
+    pub fn play_stinger_on_bar(&mut self, sound: &Handle<AudioAsset>, params: StingerParams) {
+        self.start_or_queue(sound, PendingKind::BarStinger(params));
+    }
     /// Plays a stinger: a one-shot that ducks the music to `params.duck_to` while it plays.
     pub fn play_stinger(&mut self, sound: &Handle<AudioAsset>, params: StingerParams) {
         self.start_or_queue(

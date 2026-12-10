@@ -308,6 +308,15 @@ pub(crate) mod web {
             while let Ok(cmd) = self.rx.try_recv() {
                 // One-shots requested while the context is locked would all fire at once on
                 // unlock; drop them. Music and bus changes still apply.
+                #[cfg(feature = "adaptive")]
+                if !running
+                    && matches!(
+                        cmd,
+                        MixerCommand::PlayAcousticSfx { .. } | MixerCommand::BarStinger(..)
+                    )
+                {
+                    continue;
+                }
                 if !running
                     && matches!(
                         cmd,

@@ -67,6 +67,11 @@ jobs:
           cargo check --locked -p engine --features i18n --example ui_audio --target wasm32-unknown-unknown
           cargo xtask loc-check crates/engine/examples/ui_audio_locales en crates/engine/examples/ui_audio_locales/content
 
+      - name: Verify sample-clocked adaptive music and 2D collision acoustics
+        run: |
+          cargo test --locked -p engine_audio --features adaptive --test adaptive
+          cargo test --locked -p engine --features adaptive-audio --lib acoustics
+
       - name: Build Linux desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug
 

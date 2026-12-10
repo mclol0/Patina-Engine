@@ -9,6 +9,9 @@ description = "Permissive OGG Vorbis / WAV audio mixer with loop points, crossfa
 [lints]
 workspace = true
 
+[features]
+adaptive = []
+
 [dependencies]
 engine_core.workspace = true
 engine_platform.workspace = true

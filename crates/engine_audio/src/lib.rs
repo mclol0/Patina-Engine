@@ -40,6 +40,8 @@
 //! audio.play_stinger(&victory, StingerParams::default());
 //! ```
 
+#[cfg(feature = "adaptive")]
+pub mod adaptive;
 mod audio;
 mod mixer;
 mod output;

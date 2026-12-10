@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - example: echo_quarry
+            verify: tools/audio_verify/quarry.mjs
           - example: aseprite_desk
             verify: tools/aseprite_verify/desk.mjs
           - example: polyglot_menu
