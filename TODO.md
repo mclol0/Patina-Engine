@@ -31,6 +31,10 @@ The initial lighting, collision, streaming and editor work predates this expansi
 | 2D-E Feel and optional dynamics | Isolated Rapier2D evaluation, occlusion/beat-aware audio, haptics and local player slots | Compare kinematic and optional dynamics on the fixed replay and size budgets. Exercise a door filter, musical transition and two independent controllers. |
 | 2D-F Shipping proof | Per-system frame budgets, privacy-allowlisted local crash bundles and play-test bots | CI catches a slowed system and broken route, and a local crash can be reproduced from its bundle. |
 
+- [x] Deterministic NPC decisions, perception and schedules, with a 1,500-tick native/WASI playthrough and clickable browser inspection. [Town Day](crates/engine/examples/town_day/README.md)
+- [x] Runtime autotiling and undoable painting update rendered chunks, collisions and routes. Studio, MCP and the playable game use the same definition. [Terrain Painter](crates/engine/examples/terrain_painter/README.md)
+- [x] Game-authored post shaders with typed bindings, pipeline warm-up, reload recovery, and Studio/MCP editing. [Material authoring](docs/material-authoring.md)
+- [ ] Extend custom 2D materials to sprite and tile surfaces. Test isolated draw ordering, alpha and batch changes in playable scenes on both browser backends.
 - [x] Versioned native and browser save slots, recoverable writes and streamed entity deltas. A real browser reload and desktop reimport preserved the saved town. [Save guide](docs/save-slots.md)
 - [x] Fixed-step profiling and repeatable headless bot sessions. The local MCP host can execute the fixture with explicit permission and read its bounded report.
 - [x] Weighted navigation, dynamic blockers, deterministic physics followers and shared flow fields. The playable town includes a door and a ladder. Scene, LDtk, Studio and MCP paths use the same navigation definition. [Run the town](crates/engine/examples/navigation_town/README.md)

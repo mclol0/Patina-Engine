@@ -8,9 +8,11 @@ The `tween_gatehouse` example runs reflected tween tracks from a script interact
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
-Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. The Linux and macOS download checks passed. The Windows rerun is pending.
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows have each passed an SDK download, replay and game export. A fully green run at one revision is required for the first preview.
 
 ---
+
+Town Day replays 1,500 ticks of NPC decisions identically on native and WASI. Terrain Painter updates collisions and paths when a player paints or removes a wall. Saltworks previews game-authored post shaders and retains the last valid shader after a broken edit. All three games ran on Chromium WebGPU and WebGL2. [Town Day](crates/engine/examples/town_day/README.md) · [Terrain Painter](crates/engine/examples/terrain_painter/README.md) · [Saltworks](crates/engine/examples/saltworks/README.md)
 
 ## Subsystem & Milestone Matrix
 
@@ -59,5 +61,8 @@ Measured with `cargo xtask size-report --release`, wasm-bindgen and Brotli-11 on
 | `proxy_lighting` | Default | 3,986.1 KiB | 871.5 KiB (0.851 MiB) | PASS |
 | `sprites` | Default | 3,922.8 KiB | 859.0 KiB (0.839 MiB) | PASS |
 | `navigation_town` | `nav` | 4,365.4 KiB | 944.6 KiB (0.922 MiB) | PASS |
+| `town_day` | `ai`, town example | 4,208.7 KiB | 923.5 KiB (0.902 MiB) | PASS |
+| `terrain_painter` | Terrain, navigation, tilemap | 4,619.9 KiB | 1,018.5 KiB (0.995 MiB) | PASS |
+| `saltworks` | `materials,input` | 4,320.7 KiB | 952.7 KiB (0.930 MiB) | PASS |
 | `localized_menu` | i18n | 4,840.9 KiB | 1,089.4 KiB (1.064 MiB) | PASS |
 | `ui_audio` | Default | 4,652.8 KiB | 1,050.9 KiB (1.026 MiB) | PASS |

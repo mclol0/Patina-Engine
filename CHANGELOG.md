@@ -6,6 +6,10 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- NPCs can choose actions from perception, schedules and remembered events. Town Day exposes the decisions in the game, Studio and MCP.
+- Painting terrain updates neighbouring tiles, collision and navigation. Terrain Painter lets a player block a route, take a detour and reopen it.
+- Games can declare and prewarm custom WGSL post materials. Saltworks shows water, heat and damage effects. Studio and MCP can preview, edit and undo changes, and failed desktop reloads retain the last valid shader.
+
 - Save slots retain versioned progress across area unloads. They support interrupted-write recovery and portable import/export between the browser and desktop.
 - Navigation agents can follow weighted routes, cross directed links and share a flow field. The playable town demonstrates rerouting around a closed gate.
 - Games can record fixed-step profile samples and replay a headless input bot. Studio and MCP can inspect the same authored navigation and scene fields.
