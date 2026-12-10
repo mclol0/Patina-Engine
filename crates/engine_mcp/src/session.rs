@@ -141,6 +141,7 @@ pub struct Session {
     audit: VecDeque<Value>,
     execute: bool,
     playtest: crate::playtest::Captures,
+    ai: crate::ai::Captures,
     retries: VecDeque<Retry>,
 }
 impl Session {
@@ -196,12 +197,16 @@ impl Session {
                 return Err(format!("invalid tile chunk length in {}", layer.name).into());
             }
         }
+        let mut prefabs = PrefabRegistry::new();
+        for warning in prefabs.load_project_prefabs(&root) {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             archive: None,
             doc,
             history: UndoStack::new(),
             registry,
-            prefabs: PrefabRegistry::new(),
+            prefabs,
             actor: "stdio".into(),
             root,
             relative: relative.to_owned(),
@@ -211,6 +216,7 @@ impl Session {
             audit: VecDeque::new(),
             execute: permissions.execute,
             playtest: Default::default(),
+            ai: Default::default(),
             retries: VecDeque::new(),
         })
     }
@@ -393,6 +399,24 @@ impl Session {
                     json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()}),
                 )
             }
+            "ai_simulate" => {
+                let report = self.ai.run(
+                    &self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                    self.history.revision(),
+                    args,
+                )?;
+                self.record(
+                    name,
+                    &format!(
+                        "Town Day run {}",
+                        report["run_id"].as_str().unwrap_or_default()
+                    ),
+                );
+                Ok(report)
+            }
+            "ai_explain" => self.ai.explain(args),
             "nav_path" => crate::navigation::path(&self.doc, args),
             "tile_get" => {
                 let a: Tile = arguments(args)?;

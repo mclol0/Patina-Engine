@@ -5,6 +5,8 @@
 //! - Reversible `EditorCommand`s and `UndoStack` with drag coalescing (`merge_with`) (`S7`)
 //! - Isolated Play-In-Editor `PreviewSession` snapshot fork (`S4`) and `SceneValidator` (`S9`).
 
+#[cfg(feature = "ai")]
+pub mod brain;
 mod collider;
 pub mod command_bus;
 pub mod commands;
@@ -18,6 +20,8 @@ pub mod navigation;
 #[cfg(feature = "save")]
 pub mod persistence;
 pub mod preview;
+#[cfg(not(target_family = "wasm"))]
+mod project_prefabs;
 mod proxy;
 pub mod registry;
 #[cfg(feature = "save")]

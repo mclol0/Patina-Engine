@@ -318,3 +318,9 @@ mod save_archive;
 
 #[path = "cases/navigation.rs"]
 mod navigation;
+
+#[path = "cases/brain_author.rs"]
+mod brain_author;
+
+#[path = "cases/ai_live.rs"]
+mod ai_live;

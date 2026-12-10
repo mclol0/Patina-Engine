@@ -10,10 +10,12 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 workspace = true
 
 [features]
+ai = ["dep:engine_ai"]
 nav = ["dep:engine_nav"]
 save = ["dep:engine_save"]
 
 [dependencies]
+engine_ai = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }
 engine_save = { workspace = true, optional = true }
 engine_core.workspace = true

@@ -21,6 +21,8 @@ platform = ["dep:engine_platform"]
 linux-portal = ["engine_platform?/linux-portal"]
 assets = ["dep:engine_assets"]
 input = ["dep:engine_input", "platform"]
+ai = ["dep:engine_ai", "engine_scene?/ai"]
+town-example = ["ai", "engine_ai/town-example"]
 nav = ["dep:engine_nav", "engine_nav/agents", "engine_scene?/nav", "engine_tilemap?/nav"]
 save = ["dep:engine_save", "engine_scene?/save", "engine_steam?/saves"]
 scene = ["dep:engine_scene", "engine_sprite?/scene"]
@@ -41,6 +43,7 @@ steam = ["dep:engine_steam"]
 mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
 
 [dependencies]
+engine_ai = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true
@@ -93,3 +96,7 @@ required-features = ["i18n", "ui", "audio", "input", "render"]
 [[example]]
 name = "navigation_town"
 required-features = ["nav", "render", "input", "scene"]
+
+[[example]]
+name = "town_day"
+required-features = ["town-example", "render", "input"]

@@ -7,6 +7,9 @@
 //! - Contextual `Layers` panel with visibility (`Eye`) and write-protection (`Lock`) toggles + `Editing` badge
 //! - Full native OS accessibility tree (`egui::accesskit::Role` + `WidgetInfo` on all custom controls & Map canvas).
 
+#[path = "ai_preview.rs"]
+mod ai_preview;
+
 use egui::accesskit::Role;
 use egui::{
     Align, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, MenuBar, Panel, Pos2, Rect,
@@ -58,6 +61,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    ai_preview: ai_preview::Panel,
     media_preview: crate::media_editor::MediaPreview,
     lighting_gizmos: crate::lighting_gizmos::LightingGizmos,
     pub(crate) comments: crate::comments::StudioComments,
@@ -2709,6 +2713,22 @@ fn draw_inspector_panel(
 
     // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
     crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
+
+    if let Some(definition) = resolved
+        .get("engine.brain")
+        .and_then(|v| v.get("definition"))
+    {
+        ui_state.ai_preview.draw(ui, entity_id, definition);
+    } else if studio.pie.is_none()
+        && let Some(desc) = studio.registry.get("engine.brain")
+        && ui.button("Add NPC brain").clicked()
+    {
+        let definition = (desc.default_json)()["definition"].clone();
+        studio.last_error_banner = studio
+            .set_entity_property(entity_id, "engine.brain", "definition", definition, None)
+            .err()
+            .map(|e| e.to_string());
+    }
 
     if studio.pie.is_none() {
         ui.menu_button("Add lighting component", |ui| {

@@ -1,0 +1,15 @@
+{
+  "root":"needs",
+  "senses":{"period":8},
+  "schedule":[{"at_minute":360,"activity":"market"},{"at_minute":1080,"activity":"home"}],
+  "nodes":{
+    "needs":{"type":"utility","choices":[
+      {"child":"shelter","base":0,"weights":[{"when":{"op":"equals","key":"rain","value":true},"add":100}]},
+      {"child":"market","base":1,"weights":[{"when":{"op":"equals","key":"schedule","value":"market"},"add":20}]},
+      {"child":"home","base":1,"weights":[{"when":{"op":"equals","key":"schedule","value":"home"},"add":20}]}
+    ]},
+    "shelter":{"type":"action","action":"shelter"},
+    "market":{"type":"action","action":"market"},
+    "home":{"type":"action","action":"home"}
+  }
+}

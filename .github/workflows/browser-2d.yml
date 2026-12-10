@@ -49,6 +49,14 @@ jobs:
       - name: WebGL2 fallback (Chromium ANGLE)
         if: ${{ !cancelled() && (steps.webgpu.outcome == 'success' || steps.webgpu.outcome == 'failure') }}
         run: node tools/lighting_verify/oblique.mjs target/web-dist/oblique_world2d webgl2
+      - name: Build the interactive town
+        run: cargo run --locked -p xtask -- web-build --example town_day
+      - name: Click and inspect the town on WebGPU
+        id: town_webgpu
+        run: node tools/ai_verify/town.mjs target/web-dist/town_day webgpu
+      - name: Click and inspect the town on WebGL2
+        if: ${{ !cancelled() && (steps.town_webgpu.outcome == 'success' || steps.town_webgpu.outcome == 'failure') }}
+        run: node tools/ai_verify/town.mjs target/web-dist/town_day webgl2
       - name: Upload presented frame evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

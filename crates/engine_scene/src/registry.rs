@@ -316,6 +316,8 @@ impl ComponentRegistry {
         reg.register(crate::localized_text::descriptor());
         reg.register(crate::proxy::descriptor());
         reg.register(crate::tween::descriptor());
+        #[cfg(feature = "ai")]
+        reg.register(crate::brain::descriptor());
         reg.register(crate::lights2d::point_descriptor());
         reg.register(crate::lights2d::spot_descriptor());
         reg

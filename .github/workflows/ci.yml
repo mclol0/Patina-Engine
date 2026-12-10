@@ -230,4 +230,5 @@ jobs:
           cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene
           cargo test --locked -p engine_scene --features save --target wasm32-wasip1 --test persistent_entities
           cargo test --locked -p engine_scene --features nav --target wasm32-wasip1 --test navigation_sources
+          cargo test --locked -p engine_ai --target wasm32-wasip1 --test decisions
           cargo test --locked -p engine_terrain --target wasm32-wasip1 --test painting

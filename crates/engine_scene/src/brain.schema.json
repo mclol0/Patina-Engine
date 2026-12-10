@@ -1,0 +1,309 @@
+{
+  "type": "object",
+  "properties": {
+    "root": {
+      "$ref": "#/$defs/name"
+    },
+    "nodes": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "minProperties": 1,
+      "maxProperties": 128,
+      "additionalProperties": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "blackboard": {
+      "type": "object",
+      "maxProperties": 96,
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/fact"
+      }
+    },
+    "senses": {
+      "type": "object",
+      "properties": {
+        "period": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "sight_pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8192
+        },
+        "hearing_pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8192
+        },
+        "cone_cos_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "memory_ticks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "additionalProperties": false
+    },
+    "schedule": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "at_minute": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1439
+          },
+          "activity": {
+            "$ref": "#/$defs/name"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "at_minute",
+          "activity"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 64
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "root",
+    "nodes"
+  ],
+  "$id": "urn:patina:brain",
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 96
+    },
+    "i32": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+    },
+    "fact": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/i32"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/i32"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "type": "string",
+          "maxLength": 256
+        }
+      ]
+    },
+    "predicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "equals"
+            },
+            "key": {
+              "$ref": "#/$defs/name"
+            },
+            "value": {
+              "$ref": "#/$defs/fact"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "key",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "at_least"
+            },
+            "key": {
+              "$ref": "#/$defs/name"
+            },
+            "value": {
+              "$ref": "#/$defs/i32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "key",
+            "value"
+          ]
+        }
+      ]
+    },
+    "weight": {
+      "type": "object",
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/predicate"
+        },
+        "add": {
+          "$ref": "#/$defs/i32"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "when",
+        "add"
+      ]
+    },
+    "choice": {
+      "type": "object",
+      "properties": {
+        "child": {
+          "$ref": "#/$defs/name"
+        },
+        "base": {
+          "$ref": "#/$defs/i32"
+        },
+        "weights": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/weight"
+          },
+          "minItems": 0,
+          "maxItems": 16
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "child",
+        "base"
+      ]
+    },
+    "node": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "selector"
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "children"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "sequence"
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/name"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            "resume": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "children"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "utility"
+            },
+            "choices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/choice"
+              },
+              "minItems": 1,
+              "maxItems": 32
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "choices"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "condition"
+            },
+            "when": {
+              "$ref": "#/$defs/predicate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "when"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "action"
+            },
+            "action": {
+              "$ref": "#/$defs/name"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "action"
+          ]
+        }
+      ]
+    }
+  }
+}

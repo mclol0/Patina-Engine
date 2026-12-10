@@ -3288,37 +3288,8 @@ impl StudioState {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_project_prefabs_under(&mut self, root: &Path) {
-        let Ok(top) = std::fs::read_dir(root) else {
-            return;
-        };
-        for entry in top.flatten() {
-            let dir = entry.path();
-            if dir.is_dir()
-                && dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("prefabs"))
-            {
-                Self::register_prefab_dir_recursive(&dir, &mut self.prefabs);
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn register_prefab_dir_recursive(dir: &Path, registry: &mut PrefabRegistry) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                Self::register_prefab_dir_recursive(&p, registry);
-            } else if p.to_string_lossy().ends_with(".prefab.json")
-                && let Ok(txt) = std::fs::read_to_string(&p)
-                && let Ok(prefab_doc) = serde_json::from_str::<engine_scene::PrefabDocument>(&txt)
-            {
-                registry.register(prefab_doc);
-            }
+        for error in self.prefabs.load_project_prefabs(root) {
+            self.log(LogLevel::Warn, error);
         }
     }
 

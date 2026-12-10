@@ -1,0 +1,14 @@
+{
+  "root": "watch",
+  "senses": {"period": 4, "sight_pixels": 112, "cone_cos_percent": 40, "hearing_pixels": 64, "memory_ticks": 24},
+  "nodes": {
+    "watch": {"type":"selector","children":["in_sight","in_memory","patrol"]},
+    "in_sight": {"type":"sequence","children":["visible","pursue"]},
+    "visible": {"type":"condition","when":{"op":"equals","key":"seen","value":true}},
+    "pursue": {"type":"action","action":"chase"},
+    "in_memory": {"type":"sequence","children":["recent","search"]},
+    "recent": {"type":"condition","when":{"op":"equals","key":"remembered","value":true}},
+    "search": {"type":"action","action":"search"},
+    "patrol": {"type":"action","action":"patrol"}
+  }
+}

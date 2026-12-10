@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_family = "wasm"))]
 
+mod ai;
 mod navigation;
 mod playtest;
 mod progress;

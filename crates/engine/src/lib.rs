@@ -4,6 +4,8 @@
 //! Games can depend on `engine` with default features or pick minimal subsets such as
 //! `default-features = false, features = ["sprites", "audio"]`.
 
+#[cfg(feature = "ai")]
+pub use engine_ai as ai;
 pub use engine_core as core;
 pub use engine_ecs as ecs;
 pub use engine_ecs::physics2d;

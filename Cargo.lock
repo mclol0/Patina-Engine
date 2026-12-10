@@ -1081,6 +1081,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine"
 version = "0.1.0"
 dependencies = [
+ "engine_ai",
  "engine_assets",
  "engine_audio",
  "engine_camera",
@@ -1109,6 +1110,18 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",
+]
+
+[[package]]
+name = "engine_ai"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "engine_ecs",
+ "engine_nav",
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1221,6 +1234,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "engine_ai",
  "engine_assets",
  "engine_audio",
  "engine_core",
@@ -1268,6 +1282,7 @@ dependencies = [
 name = "engine_mcp"
 version = "0.1.0"
 dependencies = [
+ "engine_ai",
  "engine_editor",
  "engine_nav",
  "engine_playtest",
@@ -1386,6 +1401,7 @@ dependencies = [
 name = "engine_scene"
 version = "0.1.0"
 dependencies = [
+ "engine_ai",
  "engine_core",
  "engine_ecs",
  "engine_nav",

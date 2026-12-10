@@ -96,7 +96,7 @@ pub fn tools() -> Vec<Tool> {
         &["op", "field"],
     );
     let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,set,property,remove_property]}});
-    vec![
+    let mut tools = vec![
         Tool {
             name: "session_info",
             description: "Inspect session scope, permission and revision.",
@@ -202,5 +202,7 @@ pub fn tools() -> Vec<Tool> {
             access: Access::Write,
             input: revision,
         },
-    ]
+    ];
+    tools.extend(crate::ai::tools());
+    tools
 }
