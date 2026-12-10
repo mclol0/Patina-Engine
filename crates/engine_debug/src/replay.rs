@@ -120,6 +120,10 @@ impl<W: Write> JournalWriter<W> {
         self.tick = tick;
         Ok(())
     }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn output(&self) -> &W {
+        &self.output
+    }
     pub fn into_inner(self) -> W {
         self.output
     }

@@ -1366,6 +1366,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "engine_ai",
+ "engine_debug",
  "engine_editor",
  "engine_nav",
  "engine_playtest",

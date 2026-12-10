@@ -3,6 +3,8 @@
 //! in-context debugger & world-comment pinning (`--features debug`).
 //! Never compiled into production release builds unless explicitly enabled.
 
+#[cfg(not(target_family = "wasm"))]
+pub mod crash;
 pub mod debug_pins;
 pub mod replay;
 

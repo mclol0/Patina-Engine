@@ -17,6 +17,8 @@ mod triggers;
 #[cfg(not(target_arch = "wasm32"))]
 mod comments;
 #[cfg(not(target_arch = "wasm32"))]
+mod crash_inspector;
+#[cfg(not(target_arch = "wasm32"))]
 mod file_relocation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files_ui;

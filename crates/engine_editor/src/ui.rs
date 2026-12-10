@@ -54,6 +54,7 @@ pub struct StudioUiInteraction {
     /// World coordinate under the mouse cursor inside the Viewport (used for GPU hover ghost).
     pub hovered_world_pos: Option<Vec2>,
     viewport_rect: Option<egui::Rect>,
+    crash_inspector: super::crash_inspector::Panel,
     /// Physical pixel size `(width, height)` of the central Viewport image widget on the latest frame.
     pub viewport_pixel_size: [u32; 2],
     /// Category filter in the Prefab Browser (`"All"`, `"Characters"`, etc.).
@@ -255,6 +256,9 @@ pub fn draw_studio_ui(
         .show(&ctx, studio, dt_secs, drop_world);
 
     ui_state.materials.show(&ctx, studio);
+    ui_state
+        .crash_inspector
+        .show(&ctx, studio.files.project_root.as_deref());
 
     if matches!(studio.modal, Some(StudioModal::StartScreen)) {
         draw_status_footer(root_ui, studio, ui_state, compact_width);
@@ -875,6 +879,10 @@ fn draw_title_menu_bar(
                     });
 
                     ui.menu_button("Help", |ui| {
+                        if ui.button("Inspect local crash replay…").clicked() {
+                            ui_state.crash_inspector.open = true;
+                            ui.close();
+                        }
                         if ui.button("Controls & Quick Tour  (F1)").clicked() {
                             ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                             studio.open_modal(StudioModal::ControlsHelp);

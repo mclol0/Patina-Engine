@@ -16,6 +16,7 @@ path = "src/main.rs"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 base64 = "0.22"
 png.workspace = true
+engine_debug.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import"] }
 engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }

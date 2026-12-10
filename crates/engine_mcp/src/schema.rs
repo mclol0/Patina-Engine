@@ -111,6 +111,15 @@ pub fn tools() -> Vec<Tool> {
     let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property,sprite,tilemap]}});
     let mut tools = vec![
         Tool {
+            name: "crash_inspect",
+            description: "List completed crash captures, or supply a debugger ID for fixed ticks, journal digest, build and hashed panic frames.",
+            access: Access::Read,
+            input: object(
+                json!({"id":{"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"}}),
+                &[],
+            ),
+        },
+        Tool {
             name: "animator_sample",
             description: "Replay a selected sprite animator using its project source, tick-scheduled parameters and the real AnimationPlayer. Read the state, transition, frame events and pixel digest.",
             access: Access::Read,

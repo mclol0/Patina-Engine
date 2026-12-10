@@ -272,6 +272,28 @@ impl Session {
         if matches!(access, Access::Write) {
             self.require_writer()?;
         }
+        if name == "crash_inspect" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Crash {
+                id: Option<String>,
+            }
+            let a: Crash = arguments(args)?;
+            let result = match a.id {
+                Some(id) => engine_debug::crash::inspect_project(&self.root, &id),
+                None => {
+                    engine_debug::crash::list_project(&self.root).map(|ids| json!({"sessions":ids}))
+                }
+            };
+            return result.map_err(|e| {
+                failure(
+                    "crash_unavailable",
+                    e,
+                    "id",
+                    "Choose a completed capture in the project crashes folder.",
+                )
+            });
+        }
         if name == "scene_export_web" {
             let rev: Revision = arguments(args)?;
             let expected = decimal(&rev.expected_revision, "expected_revision")?;

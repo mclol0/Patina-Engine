@@ -33,6 +33,7 @@ cargo xtask web-serve --example overworld --release
 - Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
 - Automate tile and property edits with the local MCP server. [Command interface](docs/adr/0012-local-scene-command-transport.md)
+- Capture a local Rust panic and replay the last completed fixed tick. [Crash replay](docs/crash-replay.md)
 - Author translated menus, map labels and dialogue. [Localization](docs/LOCALIZATION.md)
 - See supported platforms, test coverage and measured web download sizes. [Status](STATUS.md)
 - Follow active development and contribute. [Roadmap](TODO.md) · [Contributor guide](CONTRIBUTING.md)

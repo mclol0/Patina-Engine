@@ -345,3 +345,6 @@ mod dynamics;
 
 #[path = "cases/animator.rs"]
 mod animator;
+
+#[path = "cases/crash.rs"]
+mod crash;
