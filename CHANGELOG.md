@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Games can opt into fixed-tick 2D box and circle dynamics, collision materials, sensors and hinges. The depot connects the existing kinematic character to a crate scale and a seven-pin bridge. Studio and MCP edit the same body and joint descriptors.
+
 - Studio and MCP share source import, preview, clip editing and undoable reimport for native Aseprite, PNG sheets and individual PNG frames.
 - Games can load native Aseprite artwork with indexed palette switching, playback and desktop hot reload. PNG recipes retain stable frame and clip IDs across slicing and reimport. The Aseprite Desk exercises both paths.
 - Echo Quarry mixes synchronized music stems and stingers, raycast-based wall filtering, room echoes, weather ambience and footsteps. Games can read the audio sample clock and protect priority voices.

@@ -8,13 +8,15 @@ The `tween_gatehouse` example runs reflected tween tracks from a script interact
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
-Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fe69944`. A fully green run at one revision is required for the first preview.
+Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fa0551e`. All core and browser jobs passed on that revision, and the preview tag points to it.
 
 ---
 
 Town Day replays 1,500 ticks of NPC decisions identically on native and WASI. Terrain Painter updates collisions and paths when a player paints or removes a wall. Saltworks previews game-authored post shaders and retains the last valid shader after a broken edit. All three games ran on Chromium WebGPU and WebGL2. [Town Day](crates/engine/examples/town_day/README.md) · [Terrain Painter](crates/engine/examples/terrain_painter/README.md) · [Saltworks](crates/engine/examples/saltworks/README.md)
 
 Studio and MCP share sprite import, clip selection and reimport history. Aseprite Desk plays native indexed artwork and PNG recipes. Echo Quarry uses the collision map for wall filtering and the LDtk floor surface for footsteps. Both games passed Chromium WebGPU and WebGL2 checks. Echo Quarry measured peaks of 0.53 and 0.41 respectively after entering the cave with combat music and rain.
+
+The optional 2D dynamics backend adds 363,596 Brotli bytes to the depot comparison build. Its 67-body replay produced identical sampled body/contact data across native and WASI. The default game keeps the existing kinematic path. [Physics measurements and reproduction](docs/dynamics-spike.md)
 
 ## Subsystem & Milestone Matrix
 
