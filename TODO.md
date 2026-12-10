@@ -19,6 +19,8 @@ The initial lighting, collision, streaming and editor work predates this expansi
 | 2D-E Feel and optional dynamics | Isolated Rapier2D evaluation, occlusion/beat-aware audio, haptics and local player slots | Compare kinematic and optional dynamics on the fixed replay and size budgets. Exercise a door filter, musical transition and two independent controllers. |
 | 2D-F Shipping proof | Per-system frame budgets, privacy-allowlisted local crash bundles and play-test bots | CI catches a slowed system and broken route, and a local crash can be reproduced from its bundle. |
 
+- [x] 2D-A fixed-tick tween curves, sequences, parallel tracks and script cues. Play `cargo run -p engine --example tween_gatehouse --features script,ui,render`. Native and WASI replay the same digest.
+
 **Shared world contracts.** An area has a persistent authored ID; a persistent entity is keyed by area and authored scene/entity ID. A save records mutations, removals and creations as an area delta, even after eviction. Reapply it only after the base assets load. Store neither transient ECS handles nor artwork in that delta. Audio uses the listener/emitter segment for a per-voice occlusion and filter hook and exposes a sample clock and beat position. Navigation reads tile costs, blockers and dirty chunks from the collision layer. Doors change blocker state, and the same segment queries serve line of sight and audio.
 
 ### Shared commands, Studio and scripting

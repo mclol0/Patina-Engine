@@ -15,6 +15,7 @@ pub mod preview;
 mod proxy;
 pub mod registry;
 pub use proxy::SceneProxySource;
+pub mod tween;
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,

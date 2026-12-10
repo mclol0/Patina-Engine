@@ -1,0 +1,5 @@
+object Gate
+  on interact(player)
+    do patina.play_tween(clip: "open")
+  end
+end

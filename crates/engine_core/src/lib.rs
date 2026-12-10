@@ -20,6 +20,7 @@ pub mod scene;
 pub mod storage;
 pub mod time;
 pub mod transform;
+pub mod tween;
 pub mod world_clock;
 pub mod world_space;
 

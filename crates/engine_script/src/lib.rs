@@ -8,6 +8,7 @@ pub mod cards;
 pub mod compiler;
 pub mod parser;
 pub mod runtime;
+pub mod tween;
 pub mod types;
 
 pub use ast::ScriptFile;
@@ -35,6 +36,6 @@ pub use runtime::{
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION, DiagnosticSeverity,
-    ManualEntry, ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic, ScriptProjectManifest,
-    ScriptType, ScriptValue, Span, TriggerDescriptor, closest_match,
+    ManualEntry, PLAY_TWEEN_ACTION, ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic,
+    ScriptProjectManifest, ScriptType, ScriptValue, Span, TriggerDescriptor, closest_match,
 };

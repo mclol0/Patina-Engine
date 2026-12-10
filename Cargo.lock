@@ -1152,6 +1152,7 @@ dependencies = [
  "env_logger",
  "glam",
  "hecs",
+ "libm",
  "log",
  "serde",
  "serde_json",

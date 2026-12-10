@@ -75,3 +75,7 @@ required-features = ["mesh3d"]
 [[example]]
 name = "oblique_world2d"
 required-features = ["render", "input"]
+
+[[example]]
+name = "tween_gatehouse"
+required-features = ["script", "render", "ui"]

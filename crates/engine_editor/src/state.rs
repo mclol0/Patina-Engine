@@ -546,6 +546,7 @@ pub struct LivePieRuntime {
     pub active_interaction: Option<(String, String)>,
     /// Authoritative fixed-tick Patina Script runtime (`S1`).
     pub script_runtime: ScriptRuntime,
+    scene_tweens: engine_scene::tween::SceneTweens,
     /// Map of `asset_path -> running draft_rev` currently active in `script_runtime`.
     pub running_script_revs: BTreeMap<String, u64>,
     /// Monotonic simulation tick counter for `script_runtime`.
@@ -569,6 +570,25 @@ pub struct LivePieRuntime {
     pub temp_overrides: BTreeMap<SceneEntityId, BTreeMap<String, Value>>,
     /// Number of temporary Inspector tweaks applied during Play mode.
     pub temp_tweak_count: usize,
+}
+
+impl LivePieRuntime {
+    fn apply_tween_cues(
+        &mut self,
+        registry: &ComponentRegistry,
+        tick: &engine_script::TickOutcome,
+    ) {
+        let result = engine_script::tween::step(
+            tick,
+            &mut self.scene_tweens,
+            registry,
+            &self.session.map,
+            &mut self.session.app.world,
+        );
+        for error in result.errors {
+            log::warn!("Tween at script tick {}: {}", tick.tick, error);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3605,6 +3625,7 @@ impl StudioState {
             elapsed_secs: 0.0,
             active_interaction: None,
             script_runtime,
+            scene_tweens: Default::default(),
             running_script_revs,
             script_tick: 1,
             sensor_reader: Default::default(),
@@ -3854,6 +3875,7 @@ impl StudioState {
                 .resources
                 .get::<engine_core::jobs::JobPool>();
             let tick_out = pie.script_runtime.step_tick(tick, &[], pool_opt);
+            pie.apply_tween_cues(&self.registry, &tick_out);
             for cue in tick_out.dialogue {
                 let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
                 pie.scripted_dialogue = Some((speaker, cue.text));
@@ -3941,6 +3963,7 @@ impl StudioState {
             }],
             pool_opt,
         );
+        pie.apply_tween_cues(&self.registry, &out);
         let mut latest = None;
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4004,6 +4027,7 @@ impl StudioState {
             }],
             pool_opt,
         );
+        pie.apply_tween_cues(&self.registry, &out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4071,6 +4095,7 @@ impl StudioState {
             }],
             pool_opt,
         );
+        pie.apply_tween_cues(&self.registry, &out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));

@@ -308,6 +308,9 @@ pub struct ScriptProjectManifest {
 /// [`crate::runtime::CueRateLimit`] applies to it. Preset names are game data.
 pub const CAMERA_SHAKE_ACTION: &str = "patina.camera_shake";
 
+/// Plays a named clip from the receiving scene entity's reflected tween library.
+pub const PLAY_TWEEN_ACTION: &str = "patina.play_tween";
+
 /// Game-agnostic `BehaviorRegistry` shared by compiler, runtime, Cards/Text UI, and offline manual.
 #[derive(Debug, Clone, Default)]
 pub struct BehaviorRegistry {
@@ -439,6 +442,21 @@ impl BehaviorRegistry {
             example_pscript: "object Bell\n  on interact(player)\n    do patina.camera_shake(to: player, preset: \"tremor\")\n    say \"The old bell booms and the ground shudders.\" to player\n  end\nend\n".to_owned(),
             provider: "patina.core 0.1".to_owned(),
             access: AccessFootprint::InstanceOnly,
+            registered_by: "engine_script::with_patina_defaults".to_owned(),
+        });
+        reg.register_action(ActionDescriptor {
+            id: PLAY_TWEEN_ACTION.to_owned(),
+            params: vec![ParamSpec {
+                name: "clip".to_owned(),
+                ty: ScriptType::Text,
+                default_value: None,
+                help: "Name of a clip on this object's Tween clips component.".to_owned(),
+            }],
+            label: "Play a tween".to_owned(),
+            help: "Starts the named clip on this fixed tick. Each track animates a registered property. The next script line executes immediately.".to_owned(),
+            example_pscript: "object Door\n  on interact(player)\n    do patina.play_tween(clip: \"open\")\n  end\nend\n".to_owned(),
+            provider: "patina.core 0.1".to_owned(),
+            access: AccessFootprint::SharedWorld,
             registered_by: "engine_script::with_patina_defaults".to_owned(),
         });
         reg

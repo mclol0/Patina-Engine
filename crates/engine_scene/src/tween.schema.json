@@ -1,0 +1,51 @@
+{
+  "$id": "urn:patina:engine.tweens.clips",
+  "type": "object",
+  "propertyNames": {"pattern": "\\S"},
+  "additionalProperties": {"$ref": "#/$defs/clip"},
+  "$defs": {
+    "ticks": {"type":"integer","minimum":1,"maximum":4294967295},
+    "unit": {"type":"integer","minimum":0,"maximum":65535},
+    "float": {"type":"number","minimum":-3.4028234663852886e38,"maximum":3.4028234663852886e38},
+    "target": {
+      "type":"object","required":["component","field"],"additionalProperties":false,
+      "properties":{
+        "entity":{"type":["string","null"],"pattern":"^(0|[1-9][0-9]*)$","maxLength":20,"description":"Canonical decimal uint64 entity ID."},
+        "component":{"type":"string","pattern":"\\S"},
+        "field":{"type":"string","pattern":"\\S"}
+      }
+    },
+    "value": {"oneOf":[
+      {"$ref":"#/$defs/float"},
+      {"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/float"}},
+      {"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}
+    ]},
+    "family": {"enum":["quadratic","cubic","quartic","quintic","sine","circular","exponential","bounce","back","elastic"]},
+    "key": {"type":"object","required":["at","value"],"additionalProperties":false,"properties":{
+      "at":{"$ref":"#/$defs/unit"},"value":{"$ref":"#/$defs/unit"}
+    }},
+    "ease": {"oneOf":[
+      {"enum":["linear","smooth_step"]},
+      {"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
+        "in":{"$ref":"#/$defs/family"},"out":{"$ref":"#/$defs/family"},"in_out":{"$ref":"#/$defs/family"},
+        "curve":{"type":"array","minItems":2,"maxItems":65536,"items":{"$ref":"#/$defs/key"},
+          "description":"Strictly increasing positions from (0, 0) to (65535, 65535)."}
+      }}
+    ]},
+    "group": {"type":"array","minItems":1,"items":{"$ref":"#/$defs/clip"}},
+    "clip": {
+      "type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
+      "properties":{
+        "span":{"type":"object","additionalProperties":false,"required":["target","from","to","ticks","ease"],"properties":{
+          "target":{"$ref":"#/$defs/target"},"from":{"$ref":"#/$defs/value"},"to":{"$ref":"#/$defs/value"},
+          "ticks":{"$ref":"#/$defs/ticks"},"ease":{"$ref":"#/$defs/ease"}
+        }},
+        "delay":{"$ref":"#/$defs/ticks"},
+        "sequence":{"$ref":"#/$defs/group"},"parallel":{"$ref":"#/$defs/group"},
+        "repeat":{"type":"object","additionalProperties":false,"required":["cycles","clip"],"properties":{
+          "cycles":{"$ref":"#/$defs/ticks"},"ping_pong":{"type":"boolean","default":false},"clip":{"$ref":"#/$defs/clip"}
+        }}
+      }
+    }
+  }
+}
