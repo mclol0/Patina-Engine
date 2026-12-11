@@ -188,18 +188,37 @@ pub fn compute_backoff_ms(attempt: u32, initial_ms: u64, max_ms: u64) -> u64 {
         .min(max_ms.max(initial_ms))
 }
 
+/// Received events held before `drain_events`; further messages are dropped and counted.
+pub const MAX_WS_INBOUND_EVENTS: usize = 4096;
+
 #[derive(Default)]
 struct SharedQueues {
     outbound: VecDeque<Vec<u8>>,
     inbound: VecDeque<NetEvent>,
     connected: bool,
     closing: bool,
+    dropped_inbound: u64,
+}
+
+impl SharedQueues {
+    /// Queue an event; past [`MAX_WS_INBOUND_EVENTS`] new messages are dropped, never lifecycle
+    /// events.
+    fn push_inbound(&mut self, event: NetEvent) {
+        if matches!(event, NetEvent::Binary(_)) && self.inbound.len() >= MAX_WS_INBOUND_EVENTS {
+            self.dropped_inbound = self.dropped_inbound.saturating_add(1);
+            return;
+        }
+        self.inbound.push_back(event);
+    }
 }
 
 /// Cross-platform binary WebSocket client stored in `Resources`.
 pub struct WsClient {
     config: Option<WsConfig>,
     shared: Arc<Mutex<SharedQueues>>,
+    /// The browser socket of the current connection (browser Wasm only).
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    web_socket: Option<u64>,
 }
 
 impl Default for WsClient {
@@ -214,6 +233,8 @@ impl WsClient {
         Self {
             config: None,
             shared: Arc::new(Mutex::new(SharedQueues::default())),
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            web_socket: None,
         }
     }
 
@@ -228,7 +249,9 @@ impl WsClient {
         spawn_native_ws_worker(config, shared);
 
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        spawn_web_ws(config, shared);
+        {
+            self.web_socket = web_ws::open(&config, shared);
+        }
 
         #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
         {
@@ -251,7 +274,19 @@ impl WsClient {
             });
         }
         guard.outbound.push_back(payload.into());
+        // The browser socket is driven by events, so send now rather than wait for one.
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if guard.connected
+            && let Some(id) = self.web_socket
+        {
+            web_ws::flush(id, &mut guard);
+        }
         Ok(())
+    }
+
+    /// Received messages dropped because [`MAX_WS_INBOUND_EVENTS`] were already waiting.
+    pub fn dropped_inbound(&self) -> u64 {
+        lock_or_recover(&self.shared).dropped_inbound
     }
 
     /// Current number of buffered outbound messages awaiting socket flush.
@@ -264,11 +299,23 @@ impl WsClient {
         lock_or_recover(&self.shared).connected
     }
 
-    /// Cleanly closes any active connection and stops auto-reconnect.
+    /// Cleanly closes any active connection and stops auto-reconnect. The first call after
+    /// `connect` reports `NetEvent::Disconnected`.
     pub fn disconnect(&mut self) {
         let mut guard = lock_or_recover(&self.shared);
+        let was_open = self.config.is_some() && !guard.closing;
         guard.closing = true;
         guard.connected = false;
+        guard.outbound.clear();
+        if was_open {
+            guard.push_inbound(NetEvent::Disconnected {
+                reason: "disconnected locally".into(),
+            });
+        }
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if let Some(id) = self.web_socket.take() {
+            web_ws::close(id);
+        }
     }
 
     /// Drains newly received `NetEvent`s into the caller or `Events<NetEvent>`.
@@ -280,7 +327,6 @@ impl WsClient {
 
 #[cfg(not(target_family = "wasm"))]
 fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
-    use std::net::TcpStream;
     use std::time::Duration;
     use tungstenite::Message;
     use tungstenite::stream::MaybeTlsStream;
@@ -301,33 +347,46 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     }
                     {
                         let mut g = lock_or_recover(&shared);
+                        if g.closing {
+                            let _ = socket.close(None);
+                            return;
+                        }
                         g.connected = true;
-                        g.inbound.push_back(NetEvent::Connected {
+                        g.push_inbound(NetEvent::Connected {
                             url: config.url.clone(),
                         });
                     }
 
-                    let closed_reason = loop {
-                        let next_out = {
+                    let closed_reason = 'session: loop {
+                        // Send everything queued, then read whatever has arrived.
+                        let pending: Vec<Vec<u8>> = {
                             let mut g = lock_or_recover(&shared);
                             if g.closing {
                                 let _ = socket.close(None);
+                                let _ = socket.flush();
                                 return;
                             }
-                            g.outbound.pop_front()
+                            g.outbound.drain(..).collect()
                         };
-
-                        if let Some(bytes) = next_out
-                            && let Err(e) = socket.send(Message::Binary(bytes.into()))
-                        {
-                            break e.to_string();
+                        for bytes in pending {
+                            match socket.write(Message::Binary(bytes.into())) {
+                                // A would-block write keeps the frame queued for the next flush.
+                                Ok(()) => {}
+                                Err(tungstenite::Error::Io(ref io_err))
+                                    if io_err.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(e) => break 'session e.to_string(),
+                            }
+                        }
+                        match socket.flush() {
+                            Ok(()) => {}
+                            Err(tungstenite::Error::Io(ref io_err))
+                                if io_err.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(e) => break e.to_string(),
                         }
 
                         match socket.read() {
                             Ok(Message::Binary(b)) => {
-                                lock_or_recover(&shared)
-                                    .inbound
-                                    .push_back(NetEvent::Binary(b.to_vec()));
+                                lock_or_recover(&shared).push_inbound(NetEvent::Binary(b.to_vec()));
                             }
                             Ok(Message::Close(frame)) => {
                                 break frame
@@ -346,19 +405,19 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                         }
                     };
 
-                    let _ = TcpStream::shutdown;
-                    {
-                        let mut g = lock_or_recover(&shared);
-                        g.connected = false;
-                        g.inbound.push_back(NetEvent::Disconnected {
-                            reason: closed_reason,
-                        });
+                    let mut g = lock_or_recover(&shared);
+                    g.connected = false;
+                    if g.closing {
+                        return;
                     }
+                    g.push_inbound(NetEvent::Disconnected {
+                        reason: closed_reason,
+                    });
                 }
                 Err(e) => {
                     let mut g = lock_or_recover(&shared);
                     g.connected = false;
-                    g.inbound.push_back(NetEvent::Error(e.to_string()));
+                    g.push_inbound(NetEvent::Error(e.to_string()));
                 }
             }
 
@@ -368,67 +427,116 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
             attempt = attempt.saturating_add(1);
             let delay_ms =
                 compute_backoff_ms(attempt, config.initial_backoff_ms, config.max_backoff_ms);
-            lock_or_recover(&shared)
-                .inbound
-                .push_back(NetEvent::Reconnecting { attempt, delay_ms });
+            lock_or_recover(&shared).push_inbound(NetEvent::Reconnecting { attempt, delay_ms });
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
     });
 }
 
+/// Browser WebSocket glue. Sockets live in a thread-local table keyed by a plain ID, so
+/// `WsClient` stays `Send + Sync`. Browsers do not reconnect automatically.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
+mod web_ws {
+    use super::{NetEvent, SharedQueues, WsConfig, lock_or_recover};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    let Ok(ws) = web_sys::WebSocket::new(&config.url) else {
-        lock_or_recover(&shared)
-            .inbound
-            .push_back(NetEvent::Error("Failed to construct WebSocket".into()));
-        return;
-    };
-    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+    thread_local! {
+        static SOCKETS: RefCell<BTreeMap<u64, web_sys::WebSocket>> =
+            const { RefCell::new(BTreeMap::new()) };
+        static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+    }
 
-    let shared_open = Arc::clone(&shared);
-    let url_open = config.url.clone();
-    let ws_flush = ws.clone();
-    let on_open = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-        let mut g = lock_or_recover(&shared_open);
-        g.connected = true;
-        g.inbound.push_back(NetEvent::Connected {
-            url: url_open.clone(),
-        });
-        while let Some(pkt) = g.outbound.pop_front() {
-            let _ = ws_flush.send_with_u8_array(&pkt);
-        }
-    }) as Box<dyn FnMut(web_sys::Event)>);
-    ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-    on_open.forget();
-
-    let shared_msg = Arc::clone(&shared);
-    let ws_pump = ws.clone();
-    let on_msg = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
-        if let Ok(abuf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-            let bytes = js_sys::Uint8Array::new(&abuf).to_vec();
-            let mut g = lock_or_recover(&shared_msg);
-            g.inbound.push_back(NetEvent::Binary(bytes));
-            while let Some(pkt) = g.outbound.pop_front() {
-                let _ = ws_pump.send_with_u8_array(&pkt);
+    /// Open `config.url`; `None` if the browser refused to create the socket.
+    pub(super) fn open(config: &WsConfig, shared: Arc<Mutex<SharedQueues>>) -> Option<u64> {
+        let ws = match web_sys::WebSocket::new(&config.url) {
+            Ok(ws) => ws,
+            Err(err) => {
+                lock_or_recover(&shared).push_inbound(NetEvent::Error(format!(
+                    "Failed to construct WebSocket: {err:?}"
+                )));
+                return None;
             }
-        }
-    }) as Box<dyn FnMut(web_sys::MessageEvent)>);
-    ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
-    on_msg.forget();
+        };
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+        let id = NEXT_ID.with(|next| {
+            let id = next.get();
+            next.set(id.saturating_add(1));
+            id
+        });
+        SOCKETS.with(|map| map.borrow_mut().insert(id, ws.clone()));
 
-    let shared_close = Arc::clone(&shared);
-    let on_close = Closure::wrap(Box::new(move |e: web_sys::CloseEvent| {
-        let mut g = lock_or_recover(&shared_close);
-        g.connected = false;
-        g.inbound
-            .push_back(NetEvent::Disconnected { reason: e.reason() });
-    }) as Box<dyn FnMut(web_sys::CloseEvent)>);
-    ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-    on_close.forget();
+        let shared_open = Arc::clone(&shared);
+        let url = config.url.clone();
+        let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+            let mut g = lock_or_recover(&shared_open);
+            if g.closing {
+                return;
+            }
+            g.connected = true;
+            g.push_inbound(NetEvent::Connected { url: url.clone() });
+            flush(id, &mut g);
+        });
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+        on_open.forget();
+
+        let shared_msg = Arc::clone(&shared);
+        let on_msg =
+            Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+                if let Ok(buffer) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                    lock_or_recover(&shared_msg).push_inbound(NetEvent::Binary(bytes));
+                }
+            });
+        ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+        on_msg.forget();
+
+        let shared_error = Arc::clone(&shared);
+        let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+            lock_or_recover(&shared_error).push_inbound(NetEvent::Error("WebSocket error".into()));
+        });
+        ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        on_error.forget();
+
+        let shared_close = Arc::clone(&shared);
+        let on_close =
+            Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |e: web_sys::CloseEvent| {
+                SOCKETS.with(|map| map.borrow_mut().remove(&id));
+                let mut g = lock_or_recover(&shared_close);
+                g.connected = false;
+                if !g.closing {
+                    g.closing = true;
+                    g.push_inbound(NetEvent::Disconnected { reason: e.reason() });
+                }
+            });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        on_close.forget();
+        Some(id)
+    }
+
+    /// Hand every queued frame to the open browser socket.
+    pub(super) fn flush(id: u64, queues: &mut SharedQueues) {
+        SOCKETS.with(|map| {
+            let map = map.borrow();
+            let Some(ws) = map.get(&id) else {
+                return;
+            };
+            while let Some(frame) = queues.outbound.pop_front() {
+                if ws.send_with_u8_array(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(super) fn close(id: u64) {
+        if let Some(ws) = SOCKETS.with(|map| map.borrow_mut().remove(&id)) {
+            let _ = ws.close();
+        }
+    }
 }
 
 /// Unified binary message transport trait implemented identically by `LoopbackTransport`

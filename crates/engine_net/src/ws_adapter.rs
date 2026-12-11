@@ -200,8 +200,23 @@ pub struct WsServerAdapter {
     pending_handshakes: Vec<(std::time::Instant, PendingWsHandshake)>,
     handshake_timeout: std::time::Duration,
     peers: std::collections::BTreeMap<PeerId, tungstenite::WebSocket<std::net::TcpStream>>,
+    /// Sockets this server closed, kept until their close frame is flushed or `WS_CLOSE_LINGER`
+    /// passes.
+    closing: Vec<(
+        std::time::Instant,
+        tungstenite::WebSocket<std::net::TcpStream>,
+    )>,
+    /// Disconnects this server initiated, reported on the next `poll`.
+    local_events: Vec<TransportEvent>,
     stats: TransportStats,
 }
+
+/// How long a closed socket may take to flush its close frame.
+#[cfg(not(target_family = "wasm"))]
+const WS_CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
+/// A WebSocket close frame carries at most 123 bytes of reason after its code.
+#[cfg(not(target_family = "wasm"))]
+const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
 #[cfg(not(target_family = "wasm"))]
 impl WsServerAdapter {
@@ -242,6 +257,8 @@ impl WsServerAdapter {
             pending_handshakes: Vec::new(),
             handshake_timeout: WS_HANDSHAKE_TIMEOUT,
             peers: std::collections::BTreeMap::new(),
+            closing: Vec::new(),
+            local_events: Vec::new(),
             stats: TransportStats {
                 degraded: true,
                 ..TransportStats::default()
@@ -285,6 +302,14 @@ impl WsServerAdapter {
 #[cfg(not(target_family = "wasm"))]
 impl TransportAdapter for WsServerAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+        out.append(&mut self.local_events);
+        let now = std::time::Instant::now();
+        self.closing.retain_mut(|(since, ws)| match ws.flush() {
+            Err(tungstenite::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                now.duration_since(*since) < WS_CLOSE_LINGER
+            }
+            _ => false,
+        });
         // 1. Accept new TCP connections up to a bounded in-flight handshake cap.
         let max_pending = self.max_peers.saturating_mul(2).max(4);
         let ws_cfg = Self::ws_protocol_config();
@@ -419,9 +444,28 @@ impl TransportAdapter for WsServerAdapter {
         }
     }
 
-    fn disconnect(&mut self, peer: PeerId, _reason: &str) {
+    fn disconnect(&mut self, peer: PeerId, reason: &str) {
         if let Some(mut ws) = self.peers.remove(&peer) {
-            let _ = ws.close(None);
+            let mut end = reason.len().min(MAX_WS_CLOSE_REASON_BYTES);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            let frame = tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: reason[..end].to_owned().into(),
+            };
+            match ws.close(Some(frame)) {
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    self.closing.push((std::time::Instant::now(), ws));
+                }
+                _ => {}
+            }
+            self.local_events.push(TransportEvent::Disconnected {
+                peer,
+                reason: reason.to_owned(),
+            });
         }
     }
 
@@ -486,5 +530,77 @@ mod tests {
         }
         assert!(client.join().unwrap().is_ok());
         drop(silent);
+    }
+
+    /// The fallback client sends a burst to a server that never speaks first, reports its own
+    /// disconnect exactly once, and refuses sends afterwards.
+    #[test]
+    fn fallback_client_flushes_bursts_and_reports_local_disconnect_once() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 2,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut client_events = Vec::new();
+        let mut server_events = Vec::new();
+        while std::time::Instant::now() < deadline
+            && !client_events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(client.is_connected());
+
+        let started = std::time::Instant::now();
+        for i in 0..128u8 {
+            client.send(PeerId(1), Lane::ControlReliable, &[i]).unwrap();
+        }
+        let mut received = Vec::new();
+        while received.len() < 128 && started.elapsed() < std::time::Duration::from_secs(5) {
+            server.poll(0, &mut server_events);
+            for event in server_events.drain(..) {
+                if let TransportEvent::Message { payload, .. } = event {
+                    received.push(payload[0]);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(received, (0..128).collect::<Vec<u8>>());
+        // The old client sent one frame per 2 ms poll, over 256 ms for this burst.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+
+        client.disconnect(PeerId(1), "done");
+        client.disconnect(PeerId(1), "done again");
+        client_events.clear();
+        client.poll(0, &mut client_events);
+        let disconnects = client_events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Disconnected { .. }))
+            .count();
+        assert_eq!(disconnects, 1, "{client_events:?}");
+        assert!(
+            client
+                .send(PeerId(1), Lane::ControlReliable, b"late")
+                .is_err()
+        );
     }
 }
