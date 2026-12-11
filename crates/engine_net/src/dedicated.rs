@@ -236,11 +236,13 @@ impl DedicatedServerHost {
         let replication =
             ReplicationServer::new(preset.view_radius, preset.max_visible_entities as usize);
         let limiter = PeerRateLimiter::new(PeerRatePolicy::default(), max_peers.max(16));
+        let policy = dedicated_session_policy(&preset);
+        // The journal names the session clients joined, as the ready line does.
         let journal = NetReplayJournal::new(
             ReplayJournalHeader {
-                protocol_version: 1,
-                schema_hash: 0xDED1_CA7E,
-                content_hash: 0x0001_0001,
+                protocol_version: policy.protocol_version,
+                schema_hash: policy.schema_hash,
+                content_hash: policy.content_hash,
                 seed: 0x2026_1211,
                 impairment_profile: NetProfile::Lan,
                 max_frames: 2048,
@@ -248,7 +250,6 @@ impl DedicatedServerHost {
             Vec::new(),
             Vec::new(),
         );
-        let policy = dedicated_session_policy(&preset);
         Self {
             name: name.into(),
             sessions: ServerSessionManager::with_secret_key(policy.clone(), session_secret_key()),
@@ -1195,6 +1196,20 @@ mod tests {
         host.step(&mut t, 60_000);
         assert_eq!(host.peer_count(), 1);
         assert_eq!(t.disconnected.len(), 2);
+    }
+
+    /// The replay journal records the session clients join, not placeholder hashes.
+    #[test]
+    fn the_replay_journal_header_names_the_session() {
+        let mut preset = Net::coop().dedicated();
+        preset.schema_hash = 0x5EED_0001_2345_6789;
+        let host = DedicatedServerHost::new("journal", preset);
+        let target = host.session_target();
+        let journal = &host.journal;
+        assert_eq!(journal.schema_hash, 0x5EED_0001_2345_6789);
+        assert_eq!(journal.schema_hash, target.schema_hash);
+        assert_eq!(journal.content_hash, target.content_hash);
+        assert_eq!(journal.protocol_version, host.policy.protocol_version);
     }
 
     #[test]
