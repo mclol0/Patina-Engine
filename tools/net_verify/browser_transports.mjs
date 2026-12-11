@@ -161,6 +161,10 @@ async function sessionInPage({transport, port, wsPort, pin}) {
         } catch (e) {
             out.oversized = String(e);
         }
+        // bytes_sent counts payload bytes, as the native adapters do, not lane framing.
+        const beforeOne = JSON.parse(probe.stats()).bytes_sent;
+        probe.send(0, new Uint8Array(100));
+        out.bytesSentFor100 = JSON.parse(probe.stats()).bytes_sent - beforeOne;
         // 500 datagrams in one turn: no write can settle in between, so past the adapter's
         // in-flight limit each is shed as stale and counted, never queued without bound.
         const before = JSON.parse(probe.stats());
@@ -357,6 +361,7 @@ function check(result, transport) {
     assert.equal(result.serverClose.length, 1);
     assert.match(result.serverClose[0], /closed by the echo server/);
     assert.equal(result.pageClose, 1);
+    assert.equal(result.bytesSentFor100, 100, 'bytes_sent should count payload bytes');
     assert.equal(result.handlesAfterServerClose, 0, 'a server-closed session kept its handles');
     assert.equal(result.handlesAfterPageClose, 0, 'a page-closed session kept its handles');
     assert.equal(result.handlesAfterDrop, 0, 'a dropped adapter kept its session open');
@@ -365,6 +370,8 @@ function check(result, transport) {
     assert.equal(result.stats.degraded, transport === 'websocket');
     if (transport === 'webtransport') {
         assert.ok(result.server.connected.every(r => r.includes('webtransport /patina origin ' + ALLOWED)));
+        // The page's disconnect reason reaches the server in the session close.
+        assert.ok(result.server.disconnected.some(r => r.includes('closed by the page')), JSON.stringify(result.server.disconnected));
     }
     assert.deepEqual(result.pageErrors, []);
 }

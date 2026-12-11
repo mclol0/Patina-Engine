@@ -52,6 +52,9 @@ const MAX_CONCURRENT_UNI_STREAMS_PER_PEER: u32 = 8;
 const MAX_QUEUED_RELIABLE_FRAMES: usize = 1024;
 /// A connection that has not finished its TLS handshake by then is dropped and its slot freed.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a closed connection's reader waits for its WebTransport session to say why it
+/// ended, before reporting a plain connection close.
+const SESSION_END_WAIT: Duration = Duration::from_millis(250);
 /// A reliable message whose bytes have not all arrived this long after its header is dropped,
 /// together with the rest of its stream. A stream may idle between messages.
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -491,6 +494,7 @@ fn spawn_connection_readers(
     peer: PeerId,
     conn: quinn::Connection,
     wire: Wire,
+    session_end: Option<tokio::sync::watch::Receiver<Option<String>>>,
     peers: PeerMap,
     inbound: Arc<Inbound>,
     max_datagram_bytes: usize,
@@ -520,6 +524,16 @@ fn spawn_connection_readers(
                 in_dg.push_datagram(peer, lane, bytes[1..].to_vec());
             }
         }
+        // A WebTransport session says why it ended (a browser's close reason, say). The
+        // connection can close before the session's close capsule is read, so wait briefly.
+        let mut reason = String::from("QUIC connection closed");
+        if let Some(mut ended) = session_end
+            && let Ok(Ok(why)) =
+                tokio::time::timeout(SESSION_END_WAIT, ended.wait_for(Option::is_some)).await
+            && let Some(why) = why.as_ref()
+        {
+            reason.clone_from(why);
+        }
         // A local disconnect already removed the entry and reported it; report remote closes once.
         let removed = {
             let mut map = lock_or_recover(&peers);
@@ -529,10 +543,7 @@ fn spawn_connection_readers(
             }
         };
         if removed.is_some() {
-            in_dg.push_lifecycle(TransportEvent::Disconnected {
-                peer,
-                reason: "QUIC connection closed".into(),
-            });
+            in_dg.push_lifecycle(TransportEvent::Disconnected { peer, reason });
         }
     });
 
@@ -691,6 +702,7 @@ async fn accept_connection(
             conn,
             wire: Wire::Native,
             session_close: None,
+            session_end: None,
             remote_label: remote.to_string(),
         });
     }
@@ -706,11 +718,13 @@ async fn accept_connection(
                 session: session.session_id,
             };
             // The session's end closes the connection, which the readers report as a disconnect.
-            let session_close = crate::webtransport_server::watch_session(conn.clone(), session);
+            let (session_close, session_end) =
+                crate::webtransport_server::watch_session(conn.clone(), session);
             Some(AcceptedConnection {
                 conn,
                 wire,
                 session_close: Some(session_close),
+                session_end: Some(session_end),
                 remote_label,
             })
         }
@@ -728,6 +742,8 @@ struct AcceptedConnection {
     conn: quinn::Connection,
     wire: Wire,
     session_close: Option<tokio::sync::mpsc::Sender<String>>,
+    /// Why a WebTransport session ended, once it has.
+    session_end: Option<tokio::sync::watch::Receiver<Option<String>>>,
     remote_label: String,
 }
 
@@ -886,6 +902,7 @@ impl QuicServerAdapter {
                                     conn,
                                     wire,
                                     session_close,
+                                    session_end,
                                     remote_label,
                                 })) = tokio::time::timeout(
                                     HANDSHAKE_TIMEOUT,
@@ -910,7 +927,13 @@ impl QuicServerAdapter {
                                     remote_label,
                                 });
                                 spawn_connection_readers(
-                                    peer, conn, wire, peers_conn, in_conn, max_dg,
+                                    peer,
+                                    conn,
+                                    wire,
+                                    session_end,
+                                    peers_conn,
+                                    in_conn,
+                                    max_dg,
                                 );
                             });
                         }
@@ -1225,6 +1248,7 @@ impl QuicClientAdapter {
                         peer,
                         conn.clone(),
                         Wire::Native,
+                        None,
                         Arc::clone(&peers_io),
                         Arc::clone(&inbound_io),
                         max_dg,

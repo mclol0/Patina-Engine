@@ -703,7 +703,14 @@ mod browser {
     }
 
     /// `wt.close({closeCode: 0, reason})`, so the server hears why.
-    fn close_with_reason(wt: &JsValue, reason: &str) {
+    /// Close the session with `reason`, cut to the 1024 bytes WebTransport allows at a
+    /// character boundary.
+    pub(super) fn close_with_reason(wt: &JsValue, reason: &str) {
+        let mut end = reason.len().min(1024);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        let reason = &reason[..end];
         let info = Object::new();
         let _ = Reflect::set(
             &info,
@@ -1011,10 +1018,11 @@ impl TransportAdapter for WebTransportAdapter {
             };
             sent?;
             self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+            // Payload bytes, as the native QUIC and WebSocket adapters count them.
             self.stats.bytes_sent = self
                 .stats
                 .bytes_sent
-                .saturating_add(u64::try_from(framed.len()).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
             Ok(())
         }
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -1030,17 +1038,12 @@ impl TransportAdapter for WebTransportAdapter {
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         {
             use browser_handles::HANDLES;
-            use js_sys::{Function, Reflect};
-            use wasm_bindgen::{JsCast, JsValue};
 
-            HANDLES.with(|map| {
-                if let Some(handle) = map.borrow_mut().remove(&self.handle_id)
-                    && let Ok(close_fn) = Reflect::get(&handle.wt, &JsValue::from_str("close"))
-                    && let Ok(func) = close_fn.dyn_into::<Function>()
-                {
-                    let _ = func.call0(&handle.wt);
-                }
-            });
+            // The server hears `reason` in the session close.
+            let handle = HANDLES.with(|map| map.borrow_mut().remove(&self.handle_id));
+            if let Some(handle) = handle {
+                browser::close_with_reason(&handle.wt, reason);
+            }
         }
         let mut g = lock_or_recover(&self.shared);
         let was_closed = g.closed;

@@ -4,9 +4,9 @@
 //! A browser connection negotiates ALPN `h3`, opens one WebTransport session with an extended
 //! CONNECT to the configured path from an allowed origin, and then becomes an ordinary peer:
 //! - unreliable lanes travel as HTTP datagrams `[quarter session id][lane][payload]`;
-//! - reliable lanes travel as WebTransport unidirectional streams
-//!   `[0x54][session id][lane u8][len u32 LE][payload]`, one message per stream, the same inner
-//!   framing as `patina-1`.
+//! - each reliable lane travels on one long-lived WebTransport unidirectional stream
+//!   (`[0x54][session id]`, then `[lane u8][len u32 LE][payload]` messages in order), the same
+//!   inner framing as `patina-1`.
 //!
 //! `web-transport-proto` (pinned) encodes SETTINGS and decodes the CONNECT request and capsules;
 //! stream typing, session checks and limits live here. Chromium still negotiates WebTransport
@@ -163,11 +163,16 @@ enum SessionEnd {
 /// Keep an accepted session open until either side ends it, then close the connection.
 ///
 /// Sending a reason on the returned channel closes the session from the server: the browser
-/// receives `CLOSE_WEBTRANSPORT_SESSION` with that reason before the connection closes.
+/// receives `CLOSE_WEBTRANSPORT_SESSION` with that reason before the connection closes. The
+/// returned receiver holds why the session ended (the browser's close reason included) once it
+/// has, before the connection is closed.
 pub(crate) fn watch_session(
     conn: quinn::Connection,
     session: AcceptedSession,
-) -> tokio::sync::mpsc::Sender<String> {
+) -> (
+    tokio::sync::mpsc::Sender<String>,
+    tokio::sync::watch::Receiver<Option<String>>,
+) {
     let AcceptedSession {
         mut connect_send,
         connect_recv,
@@ -176,6 +181,7 @@ pub(crate) fn watch_session(
     } = session;
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (end_tx, mut end_rx) = tokio::sync::mpsc::channel::<SessionEnd>(2);
+    let (ended_tx, ended_rx) = tokio::sync::watch::channel(None::<String>);
     let remote_tx = end_tx.clone();
     let reader = tokio::spawn(async move {
         let reason = session_closed(connect_recv).await;
@@ -210,9 +216,10 @@ pub(crate) fn watch_session(
         };
         reader.abort();
         drop(control);
+        ended_tx.send_replace(Some(reason.clone()));
         conn.close(H3_NO_ERROR.into(), reason.as_bytes());
     });
-    local_tx
+    (local_tx, ended_rx)
 }
 
 /// A `CLOSE_WEBTRANSPORT_SESSION` capsule inside an HTTP/3 DATA frame, with the reason cut to the
