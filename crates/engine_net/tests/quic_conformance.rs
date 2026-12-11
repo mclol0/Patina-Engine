@@ -337,14 +337,18 @@ fn quic_adapters_drop_promptly_with_a_full_outbound_queue() {
         })
         .unwrap();
     let payload = vec![7u8; 1024];
-    for _ in 0..20_000 {
-        if matches!(
-            server.send(peer, Lane::GameplayReliable, &payload),
-            Err(engine_net::NetError::QueueFull { .. })
-        ) {
+    let mut outcome = None;
+    for sent in 0..20_000u32 {
+        if let Err(error) = server.send(peer, Lane::GameplayReliable, &payload) {
+            outcome = Some((sent, error));
             break;
         }
     }
+    // The peer is still connected and its queue is full: what the drop below must survive.
+    assert!(
+        matches!(outcome, Some((_, engine_net::NetError::QueueFull { .. }))),
+        "{outcome:?}"
+    );
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();

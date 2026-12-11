@@ -1694,10 +1694,10 @@ mod tests {
         );
     }
 
-    /// Far more reliable messages than the per-peer stream limit all arrive, in both directions:
-    /// finished streams return their QUIC stream credit.
+    /// Far more reliable messages than the per-peer stream limit, sent at once, all arrive in the
+    /// order they were sent, in both directions: each lane is one long-lived stream.
     #[test]
-    fn reliable_messages_beyond_the_stream_limit_all_arrive() {
+    fn reliable_messages_beyond_the_stream_limit_all_arrive_in_order() {
         let (cert_der, key_der, pin) = loopback_test_credentials();
         let mut server = QuicServerAdapter::bind(QuicServerConfig {
             bind_addr: "127.0.0.1:0".into(),
@@ -1731,24 +1731,30 @@ mod tests {
                 .send(peer, Lane::GameplayReliable, &i.to_le_bytes())
                 .unwrap();
         }
-        let messages = |events: &[TransportEvent]| {
+        let messages = |events: &[TransportEvent]| -> Vec<u32> {
             events
                 .iter()
-                .filter(|e| matches!(e, TransportEvent::Message { .. }))
-                .count()
+                .filter_map(|e| match e {
+                    TransportEvent::Message { payload, .. } => {
+                        Some(u32::from_le_bytes(payload[..].try_into().unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect()
         };
         let mut client_events = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
+        let all = usize::try_from(count).unwrap();
         while Instant::now() < deadline
-            && (messages(&server_events) < count as usize
-                || messages(&client_events) < count as usize)
+            && (messages(&server_events).len() < all || messages(&client_events).len() < all)
         {
             server.poll(0, &mut server_events);
             client.poll(0, &mut client_events);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(messages(&server_events), count as usize);
-        assert_eq!(messages(&client_events), count as usize);
+        let sent: Vec<u32> = (0..count).collect();
+        assert_eq!(messages(&server_events), sent);
+        assert_eq!(messages(&client_events), sent);
     }
 
     use crate::webtransport_server::WebTransportServerConfig;
