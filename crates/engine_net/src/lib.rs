@@ -12,9 +12,11 @@ pub mod bitstream;
 pub mod conformance;
 pub mod limits;
 pub mod presets;
+pub mod replication;
 pub mod session;
 pub mod sim_transport;
 pub mod traits;
+pub mod ws_adapter;
 
 pub use bitstream::{BitReader, BitWriter, bits_required};
 pub use conformance::{ConformanceReport, run_conformance_profile};
@@ -23,9 +25,14 @@ pub use presets::{
     HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
     TransportKind, WarningSeverity,
 };
+pub use replication::{
+    AnomalyEvent, InterestScope, MAX_BASELINE_HISTORY, MAX_ENTITIES_PER_SNAPSHOT,
+    MAX_PENDING_INPUTS, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationClient,
+    ReplicationReport, ReplicationServer, SnapshotDelta, integrate_step_q64, run_replication_check,
+};
 pub use session::{
-    ClientSession, ClockSync, RejectCode, ServerPolicy, ServerSessionManager, SessionMessage,
-    SessionState,
+    ClientInboundOutcome, ClientSession, ClockSync, RejectCode, ServerInboundOutcome, ServerPolicy,
+    ServerSessionManager, SessionMessage, SessionState,
 };
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
 pub use traits::{
@@ -34,6 +41,7 @@ pub use traits::{
     NetCodec, NetError, PeerId, PlayerId, SimulationMode, TransportAdapter, TransportEvent,
     TransportSecurity, TransportStats,
 };
+pub use ws_adapter::WsFallbackAdapter;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

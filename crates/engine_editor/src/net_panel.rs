@@ -4,8 +4,8 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, WarningSeverity,
-    run_conformance_profile,
+    ConformanceReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, ReplicationReport,
+    WarningSeverity, run_conformance_profile, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 pub(crate) struct Panel {
     profile: Option<NetProfile>,
     last_report: Option<ConformanceReport>,
+    last_replication: Option<ReplicationReport>,
 }
 
 impl Panel {
@@ -98,6 +99,9 @@ impl Panel {
                 if ui.button("Run conformance check").clicked() {
                     self.last_report = Some(run_conformance_profile(chosen, 0xC0DE_2026));
                 }
+                if ui.button("Run replication check").clicked() {
+                    self.last_replication = Some(run_replication_check());
+                }
             });
 
             if let Some(r) = &self.last_report {
@@ -116,6 +120,25 @@ impl Panel {
                         r.inputs_received,
                         r.inputs_sent,
                         r.median_rtt_ms
+                    ))
+                    .color(col),
+                );
+            }
+            if let Some(rep) = &self.last_replication {
+                let col = if rep.passed {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Replication: {} · full {} B -> delta {} B · {} ns/client · interest hidden off-wire: {} · anomalies: {}",
+                        if rep.passed { "PASS" } else { "FAIL" },
+                        rep.full_snapshot_bytes,
+                        rep.delta_snapshot_bytes,
+                        rep.snapshot_ns_per_client,
+                        rep.interest_hidden_absent_from_wire,
+                        rep.hostile_anomalies_recorded
                     ))
                     .color(col),
                 );

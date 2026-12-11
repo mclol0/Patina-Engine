@@ -117,4 +117,15 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert!(report["hostile_inputs_shed"].as_u64().unwrap() >= 5);
     assert!(report["duplicates_dropped"].as_u64().unwrap() >= 1);
     assert!(report["rate_limited_dropped"].as_u64().unwrap() >= 1);
+
+    // 6. Run authoritative replication + interest-security + prediction reconciliation check over MCP.
+    let rep = c.call("net_preset", json!({"op": "replication_check"}), true);
+    assert_eq!(rep["passed"], true);
+    assert_eq!(rep["interest_hidden_absent_from_wire"], true);
+    assert_eq!(rep["prediction_matched_authority"], true);
+    assert!(
+        rep["delta_snapshot_bytes"].as_u64().unwrap()
+            < rep["full_snapshot_bytes"].as_u64().unwrap()
+    );
+    assert!(rep["hostile_anomalies_recorded"].as_u64().unwrap() >= 3);
 }

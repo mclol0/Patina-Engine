@@ -15,13 +15,17 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slice 1 ships the sans-I/O protocol core, versioned public
-  traits, bounded bitstream codec, deterministic token-bucket rate limiters & sliding replay
-  window, exact-match versioned handshake with single-use rotated resume tokens, seeded
-  adverse-network simulator, one-line presets with Studio + MCP parity, conformance test kit, and
-  the existing WebSocket/Loopback transports. Native QUIC (`quinn`/`rustls`) and browser
-  `WebTransport` wire adapters follow in Foundation Slice 2; ECS replication, prediction,
-  rollback/lockstep, and sharding follow in Phases C–F.
+- **Current status:** Foundation Slices 1–2 ship the sans-I/O protocol core, versioned public
+  traits (`TransportAdapter`, `SimulationMode`, `NetCodec`, `Authenticator`), bounded bitstream
+  codec, deterministic token-bucket rate limiters & sliding replay window, exact-match versioned
+  handshake with single-use rotated resume tokens, seeded adverse-network simulator, one-line
+  presets with Studio + MCP parity, conformance test kit, `WsFallbackAdapter` (bridging live
+  WebSocket onto `TransportAdapter` with honest degraded stale-snapshot shedding), and the
+  authoritative replication + spatial/ownership/team interest-security boundary + acknowledged-
+  baseline delta snapshots + server input sanity anomaly detection + deterministic client
+  prediction reconciliation (`replication.rs`). Native QUIC (`quinn`/`rustls`) and browser
+  `WebTransport` wire adapters follow next; full ECS auto-replication, rollback/lockstep, and
+  multi-shard handoff follow in Phases C–F.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -38,7 +42,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -58,9 +62,17 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
 (`cargo test --locked -p engine_net -- --nocapture`, debug-optimized test profile):
 
 - **Input frame wire size (`InputFrame`, 4-byte payload):** `18 bytes` bitpacked
-- **Encode + validated decode cost:** `~153 ns/packet` (`0.153 µs/packet`)
+- **Encode + validated decode cost:** `~151 ns/packet` (`0.151 µs/packet`)
+- **Authoritative interest-filtered delta snapshots (`run_replication_check`):**
+  - Full 4-entity baseline: `113 bytes` -> Single-entity acknowledged delta: `50 bytes` (`-55.8%`)
+  - Full spatial + owner + team interest filter + delta diff + bitpack encode + validated decode:
+    `~735 ns/client` (`0.735 µs/client`)
+  - Negative wire check: `OwnerOnly`, other-team `TeamOnly`, and out-of-radius entities are
+    provably absent from the peer's wire bytes; hostile unowned/out-of-bounds/spam inputs are
+    clamped and recorded as structured `AnomalyEvent`s; client prediction reconciles server blocks
+    deterministically on both 64-bit native and `wasm32-wasip1`.
 - **Conformance suite (`run_conformance_profile`):** PASS across `InProcess`, `Lan`,
   `WifiJitter`, `BadMobile`, and `DegradedWebSocket` on both 64-bit native and `wasm32-wasip1`
   (verifying plaintext transport refusal, auth hook refusal, schema mismatch rejection, pre-active
   datagram drops, malformed packet shedding, duplicate replay dropping, flood rate-limiting, and
-  single-use resume-token rotation).
+  single-use resume-token rotation), plus live native TCP `WsFallbackAdapter` roundtrip.
