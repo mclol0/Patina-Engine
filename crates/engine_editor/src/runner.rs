@@ -344,18 +344,29 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
             .with_min_inner_size(LogicalSize::new(800.0, 540.0))
             .with_visible(false);
 
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("Failed to create Patina Studio OS window"),
-        );
+        // A missing window or GPU ends Studio with an error message, never a panic.
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(e) => {
+                self.exit_error = Some(format!("Could not create Patina Studio's window: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
 
-        let gpu = pollster::block_on(init_desktop_gpu(
+        let gpu = match pollster::block_on(init_desktop_gpu(
             event_loop,
             Arc::clone(&window),
             self.proxy.clone(),
             self.options.ui_zoom_factor,
-        ));
+        )) {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                self.exit_error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        };
         window.set_visible(true);
         self.last_frame_instant = Instant::now();
         window.request_redraw();
@@ -405,9 +416,10 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
                 }
             }
             WindowEvent::Resized(new_size) => {
-                if new_size.width > 0 && new_size.height > 0 {
-                    gpu.surface_config.width = new_size.width;
-                    gpu.surface_config.height = new_size.height;
+                let max = gpu.device.limits().max_texture_dimension_2d;
+                if let Some((width, height)) = surface_extent(new_size, max) {
+                    gpu.surface_config.width = width;
+                    gpu.surface_config.height = height;
                     gpu.surface.configure(&gpu.device, &gpu.surface_config);
                     gpu.window.request_redraw();
                 }
@@ -986,7 +998,7 @@ async fn init_desktop_gpu(
     window: Arc<Window>,
     proxy: EventLoopProxy<accesskit_winit::Event>,
     ui_zoom_factor: Option<f32>,
-) -> DesktopGpuState {
+) -> Result<DesktopGpuState, String> {
     let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -995,7 +1007,7 @@ async fn init_desktop_gpu(
 
     let surface = instance
         .create_surface(Arc::clone(&window))
-        .expect("Failed to create wgpu window surface");
+        .map_err(|e| format!("Could not create a GPU surface for Patina Studio's window: {e}"))?;
 
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -1005,7 +1017,12 @@ async fn init_desktop_gpu(
             apply_limit_buckets: false,
         })
         .await
-        .expect("No compatible GPU adapter found for Patina Studio");
+        .map_err(|e| {
+            format!(
+                "No GPU adapter can draw Patina Studio's window ({e}). Studio needs Vulkan, \
+                 Metal or Direct3D 12; `--headless` also tries a software adapter."
+            )
+        })?;
 
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -1017,14 +1034,13 @@ async fn init_desktop_gpu(
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
         .await
-        .expect("Failed to create wgpu device for Patina Studio");
+        .map_err(|e| format!("Could not open the GPU device for Patina Studio: {e}"))?;
 
-    let size = window.inner_size();
-    let width = size.width.max(1);
-    let height = size.height.max(1);
+    let max = device.limits().max_texture_dimension_2d;
+    let (width, height) = surface_extent(window.inner_size(), max).unwrap_or((1, 1));
     let mut surface_config = surface
         .get_default_config(&adapter, width, height)
-        .expect("Window surface incompatible with GPU adapter");
+        .ok_or("Patina Studio's window surface is not supported by this GPU adapter.")?;
 
     // egui_wgpu prefers a gamma-space framebuffer (Rgba8Unorm or Bgra8Unorm) for crisp UI colors!
     let caps = surface.get_capabilities(&adapter);
@@ -1083,7 +1099,7 @@ async fn init_desktop_gpu(
     let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
     let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
 
-    DesktopGpuState {
+    Ok(DesktopGpuState {
         window,
         surface,
         device,
@@ -1096,7 +1112,43 @@ async fn init_desktop_gpu(
         icon_egui_tex,
         viewport_target,
         viewport_renderer,
+    })
+}
+
+/// The surface size for a window of `size` on a device whose textures are at most `max` pixels
+/// wide: the window's size, clamped to `max`, or `None` while the window has no area.
+fn surface_extent(size: winit::dpi::PhysicalSize<u32>, max: u32) -> Option<(u32, u32)> {
+    if size.width == 0 || size.height == 0 {
+        return None;
     }
+    let (width, height) = (size.width.min(max), size.height.min(max));
+    if (width, height) != (size.width, size.height) {
+        log::warn!(
+            "Window {}x{} exceeds this GPU's {max}px texture limit; drawing at {width}x{height}.",
+            size.width,
+            size.height
+        );
+    }
+    Some((width, height))
+}
+
+/// A headless capture's side in pixels: `logical * zoom`, at least `min`. Refuses sizes that
+/// are not finite, not positive, or beyond `u32`.
+fn headless_extent(logical: f64, zoom: f32, min: u32) -> Result<u32, String> {
+    let px = (logical * f64::from(zoom)).round();
+    if !px.is_finite() || px <= 0.0 || px > f64::from(u32::MAX) {
+        return Err(format!(
+            "Headless window size {logical} at zoom {zoom} is not a usable pixel size."
+        ));
+    }
+    // In 1..=u32::MAX and whole, checked above, so the conversion is exact.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bounded to 1..=u32::MAX and rounded above"
+    )]
+    let px = px as u32;
+    Ok(px.max(min))
 }
 
 fn finish_comment_capture(
@@ -1228,8 +1280,8 @@ fn run_headless_patina_studio(
 ) -> Result<(), String> {
     let (log_w, log_h) = options.window_logical_size.unwrap_or((1440.0, 900.0));
     let zoom = options.ui_zoom_factor.unwrap_or(1.0).clamp(0.75, 3.0);
-    let width = ((log_w as f32) * zoom).round().max(320.0) as u32;
-    let height = ((log_h as f32) * zoom).round().max(240.0) as u32;
+    let width = headless_extent(log_w, zoom, 320)?;
+    let height = headless_extent(log_h, zoom, 240)?;
 
     let (device, queue) = pollster::block_on(async {
         let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
@@ -1266,6 +1318,13 @@ fn run_headless_patina_studio(
             .await
             .map_err(|e| format!("Failed to create headless wgpu device: {e}"))
     })?;
+    let max = device.limits().max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(format!(
+            "Headless capture {width}x{height} exceeds this GPU's {max}px texture limit; \
+             use a smaller --size or zoom."
+        ));
+    }
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let egui_ctx = egui::Context::default();
@@ -1490,4 +1549,30 @@ fn run_headless_patina_studio(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn the_surface_never_exceeds_the_device_texture_limit() {
+        let ext = |w, h| surface_extent(PhysicalSize::new(w, h), 8192);
+        assert_eq!(ext(10_000, 600), Some((8192, 600)));
+        assert_eq!(ext(600, 10_000), Some((600, 8192)));
+        assert_eq!(ext(800, 600), Some((800, 600)));
+        assert_eq!(ext(0, 600), None);
+        assert_eq!(ext(600, 0), None);
+    }
+
+    #[test]
+    fn headless_sizes_must_be_real_pixel_counts() {
+        assert_eq!(headless_extent(1440.0, 1.0, 320), Ok(1440));
+        assert_eq!(headless_extent(100.0, 1.0, 320), Ok(320));
+        assert_eq!(headless_extent(1000.0, 1.5, 320), Ok(1500));
+        for bad in [f64::INFINITY, f64::NAN, -5.0, 0.0, 1e12] {
+            assert!(headless_extent(bad, 1.0, 320).is_err(), "{bad}");
+        }
+    }
 }

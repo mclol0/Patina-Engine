@@ -840,11 +840,24 @@ fn discover_project_follower_stems(root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn decode_rgba_png(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+/// Decode `path` to 8-bit RGBA, or `None` (with a warning) for a PNG this GPU cannot hold:
+/// a side of 0 or over `max_side`. 16-bit channels are reduced to 8 bits, the upload format.
+fn decode_rgba_png(path: &Path, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     let bytes = std::fs::read(path).ok()?;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info().ok()?;
+    // Checked from the header, before allocating the image.
+    let (w, h) = (reader.info().width, reader.info().height);
+    if !(1..=max_side).contains(&w) || !(1..=max_side).contains(&h) {
+        log::warn!(
+            "Not drawing `{}`: {w}x{h} exceeds this GPU's {max_side}px texture limit.",
+            path.display()
+        );
+        return None;
+    }
     let buf_len = reader.output_buffer_size()?;
     let mut buf = vec![0u8; buf_len];
     let info = reader.next_frame(&mut buf).ok()?;
@@ -852,21 +865,21 @@ fn decode_rgba_png(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len(info.width, info.height)?);
             for px in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len(info.width, info.height)?);
             for px in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            let mut out = Vec::with_capacity(rgba_len(info.width, info.height)?);
             for &g in raw {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
@@ -874,7 +887,16 @@ fn decode_rgba_png(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         }
         _ => return None,
     };
-    Some((info.width, info.height, rgba))
+    // Exactly one 4-byte texel per pixel, or the upload would be refused by the GPU.
+    (rgba.len() == rgba_len(info.width, info.height)?).then_some((info.width, info.height, rgba))
+}
+
+/// Bytes of an 8-bit RGBA image, if they fit in memory on this target.
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    usize::try_from(bytes).ok()
 }
 
 /// Built-in pixel-crisp `wgpu` scene & gizmo renderer targeting `ViewportRenderTarget`.
@@ -1134,7 +1156,8 @@ impl WgpuViewportRenderer {
             };
 
             let loaded = resolved_file.and_then(|png_path| {
-                let (w, h, rgba) = decode_rgba_png(&png_path)?;
+                let max_side = device.limits().max_texture_dimension_2d;
+                let (w, h, rgba) = decode_rgba_png(&png_path, max_side)?;
                 let visible_foot_pivot = compute_region_foot_pivot(&rgba, w, h, 0, 0, w, h);
                 let json_path = png_path.with_extension("json");
                 let aseprite = std::fs::read_to_string(&json_path)
@@ -3054,4 +3077,53 @@ fn srgb_u8_to_linear([r, g, b, a]: [u8; 4]) -> [f32; 4] {
         srgb_channel_to_linear(b),
         f32::from(a) / 255.0,
     ]
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod external_png_tests {
+    use super::*;
+
+    fn write_png(path: &Path, w: u32, h: u32, depth: png::BitDepth) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(depth);
+        let px = if depth == png::BitDepth::Sixteen {
+            8
+        } else {
+            4
+        };
+        let len = rgba_len(w, h).unwrap() / 4 * px;
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&vec![0xff; len]).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn a_png_too_big_for_the_gpu_is_refused_before_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let wide = dir.path().join("wide.png");
+        write_png(&wide, 8193, 1, png::BitDepth::Eight);
+        assert!(decode_rgba_png(&wide, 8192).is_none());
+        assert!(decode_rgba_png(&wide, 8193).is_some());
+        let tall = dir.path().join("tall.png");
+        write_png(&tall, 1, 8193, png::BitDepth::Eight);
+        assert!(decode_rgba_png(&tall, 8192).is_none());
+    }
+
+    #[test]
+    fn a_16_bit_png_decodes_to_four_bytes_a_pixel() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("deep.png");
+        write_png(&deep, 3, 2, png::BitDepth::Sixteen);
+        let (w, h, rgba) = decode_rgba_png(&deep, 8192).unwrap();
+        assert_eq!((w, h, rgba.len()), (3, 2, 3 * 2 * 4));
+    }
+
+    #[test]
+    fn image_sizes_never_wrap() {
+        assert_eq!(rgba_len(8192, 8192), Some(8192 * 8192 * 4));
+        // (2^32 - 1)^2 * 4 overflows u64 at every pointer width.
+        assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
+    }
 }
