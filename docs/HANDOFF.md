@@ -41,7 +41,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
    - Chromium-only means `polyglot_menu` (IME composition) and `harbor_menu` (accessibility tree), which use the Chrome DevTools Protocol.
    - Firefox's audio is blocked: its AudioContext stays `suspended` with every cubeb backend and autoplay pref tried. Homebase has no PulseAudio, and installing one needs a system change (see the apt incident below).
    - Firefox/WebKit are not in hosted CI yet. Adding them is a workflow change to `browser-2d.yml`; check its cost first.
-6. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
+6. **S6, peer cleanup and replayable rosters (see `git log`).**
+   - `ReplicationServer::remove_peer`. Disconnects and integrity refusals share one idempotent cleanup that despawns the avatar and frees replication and rate-limit state.
+   - Events polled while admitting peers before tick 1 are kept for that tick.
+   - Avatar IDs are checked: past `u32::MAX`, the peer is refused with `entity_id_exhausted`.
+   - Journal format 2 adds per-frame joins and leaves plus per-peer input counters. Evicted frames are folded into the starting state, so late-join and long matches verify. Format 1 still loads.
+   - Golden JSON and digest pass on native and on wasm32-wasip1 under wasmtime. The SIGTERM subprocess test now asserts `verified`.
+7. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
    - The judge recommends a hand-rolled session layer on our `quinn::Endpoint` with `web-transport-proto =0.7.0`. The fallback is `web-transport-quinn =0.13.6` (never 0.14, which depends on `rind`). Reject `wtransport`: 68 extra crates, mandatory `rustls-native-certs`, and draft-02 only.
    - Spike to start from: `/tmp/claude-1000/s/417354763952/scratchpad/wt-vet-handrolled`, plus the ring-only certificate generator in `wt-vet-wtq/spike/src/cert.rs`.
    - Gotchas: Chromium still negotiates WebTransport draft-02. A `page.route` origin needs `grantPermissions(['local-network-access'])`. The browser's `maxDatagramSize` is 1211.
@@ -49,15 +55,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 ### Open, in order
 
-1. **S6, late joiners and peer cleanup.** `DedicatedServerHost` records peers in the journal only before the first frame. A client joining an unbounded server therefore exports a replay that cannot verify, as shown by `patina_net_server_exports_verified_replay_on_sigterm`. Disconnects are not recorded either.
-   - Add per-frame join/leave records, bump the journal format with golden tests, then tighten that test to `verified`.
-   - Also: `ReplicationServer::remove_peer`, cleanup on refusal, keeping events that arrive during `accept_pending_connections`, and checked entity IDs.
-   - Also found: the journal keeps 2048 frames in a ring but never rebases `initial_entities`, so any run longer than about 34 s exports an unverifiable replay. This matters for the Slice E soak.
-2. **S5, native QUIC reliability.** Peer slots, `Drop`/connect timeouts, bounded `accept_uni`, and a `WsServerAdapter` handshake timeout.
-3. **S4, `engine_net` unwraps.** Coordinate with Slice C in `webtransport_adapter.rs`.
-4. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
-5. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-6. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+1. **S5, native QUIC reliability.** Peer slots, `Drop`/connect timeouts, bounded `accept_uni`, and a `WsServerAdapter` handshake timeout.
+2. **S4, `engine_net` unwraps.** Coordinate with Slice C in `webtransport_adapter.rs`.
+3. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
+4. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+5. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
