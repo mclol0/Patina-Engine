@@ -18,6 +18,7 @@ quic = ["dep:quinn", "dep:rustls", "dep:tokio"]
 [dependencies]
 engine_core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 log.workspace = true
 thiserror.workspace = true
 web-time.workspace = true

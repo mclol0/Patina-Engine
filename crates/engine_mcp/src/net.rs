@@ -7,7 +7,7 @@ use crate::{
 use engine_net::{
     Net, NetPresetConfig, NetProfile, PRESET_CARDS, check_deployment_preflight,
     run_conformance_profile, run_hardening_check, run_modes_check, run_quic_loopback_check,
-    run_replication_check,
+    run_replay_evidence_check, run_replication_check,
 };
 use engine_scene::SceneDocument;
 use serde::Deserialize;
@@ -144,11 +144,15 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
             let report = check_deployment_preflight(&cfg, a.endpoint_url.as_deref(), None);
             Ok(Action::Respond(json!(report)))
         }
+        "replay_evidence_check" => {
+            let report = run_replay_evidence_check();
+            Ok(Action::Respond(json!(report)))
+        }
         other => Err(failure(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"hardening_check\", or \"preflight\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"hardening_check\", \"preflight\", or \"replay_evidence_check\".",
         )),
     }
 }
@@ -163,7 +167,7 @@ pub fn tool() -> Tool {
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "hardening_check", "preflight"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "hardening_check", "preflight", "replay_evidence_check"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },

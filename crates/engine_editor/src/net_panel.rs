@@ -5,8 +5,9 @@ use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
     ConformanceReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
-    PRESET_CARDS, QuicBenchReport, ReplicationReport, WarningSeverity, run_conformance_profile,
-    run_hardening_check, run_modes_check, run_quic_loopback_check, run_replication_check,
+    PRESET_CARDS, QuicBenchReport, ReplayEvidenceReport, ReplicationReport, WarningSeverity,
+    run_conformance_profile, run_hardening_check, run_modes_check, run_quic_loopback_check,
+    run_replay_evidence_check, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -18,6 +19,7 @@ pub(crate) struct Panel {
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
     last_hardening: Option<HardeningReport>,
+    last_replay: Option<ReplayEvidenceReport>,
 }
 
 impl Panel {
@@ -114,6 +116,9 @@ impl Panel {
                 }
                 if ui.button("Run fuzz & bot soak").clicked() {
                     self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
+                }
+                if ui.button("Run replay & bisect check").clicked() {
+                    self.last_replay = Some(run_replay_evidence_check());
                 }
             });
 
@@ -229,6 +234,24 @@ impl Panel {
                         h.bot_soak.honest_bots_converged,
                         h.bot_soak.bot_count.saturating_sub(1),
                         h.bot_soak.rate_limited_packets
+                    ))
+                    .color(col),
+                );
+            }
+            if let Some(rp) = &self.last_replay {
+                let col = if rp.passed {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Replay Evidence: {} · {} ticks verified · tampered bisected to tick {:?} · bundle {} B · digest {}",
+                        if rp.passed { "PASS" } else { "FAIL" },
+                        rp.recorded_ticks,
+                        rp.tampered_first_divergent_tick,
+                        rp.bundle_json_bytes,
+                        &rp.bundle_digest[..rp.bundle_digest.len().min(16)]
                     ))
                     .color(col),
                 );

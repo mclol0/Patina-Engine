@@ -15,7 +15,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–5 ship the complete networking foundation:
+- **Current status:** Foundation Slices 1–6 ship the complete networking foundation:
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
@@ -33,7 +33,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        1-byte lane framing, `degraded = true`, and drop-stale-unreliable backpressure shedding.
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
-  - **ECS integration, authoritative replication, multiplayer modes, & hardening:**
+  - **ECS integration, authoritative replication, multiplayer modes, hardening, & replay review:**
     `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`, proving offline `Net::single()`
     and online `Net::coop()` share one ECS loop), spatial/owner/team interest security boundary,
     acknowledged-baseline delta snapshots, server input sanity anomaly detection, client prediction
@@ -41,7 +41,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, MMO-lite `ShardRouter` +
     single-use audience-bound `ShardHandoffToken` (`modes.rs`), deterministic hostile-input parser
     fuzz harness + multi-bot adverse-network soak + deployment preflight checker (`hardening.rs`),
-    plus the playable `coop_relay` browser demo verified on real Chromium WebGPU and WebGL2.
+    bounded privacy-redacted multiplayer replay evidence bundles + exact first-divergent-tick
+    bisection + optional game-owned `IntegrityHook` anti-cheat seam (`replay_evidence.rs`,
+    defaulting to `NoOpIntegrityHook`, zero kernel driver), plus the playable `coop_relay` browser
+    demo verified on real Chromium WebGPU and WebGL2.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -58,7 +61,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight" | "replay_evidence_check"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -122,3 +125,9 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     - Security & isolation (bit-identical native & WASI): **`11/11` honest bots converged** (zero
       starvation), **`239` hostile anomalies caught**, **`1,238` flood packets rate-limited**,
       baseline & anomaly caps strictly held.
+- **Multiplayer replay evidence, desync bisection, & integrity seam (`run_replay_evidence_check`):**
+  - 30-tick 2-player privacy-redacted `NetReplayJournal` with embedded per-tick telemetry: `9,911 B`
+    JSON bundle, bit-identical SHA-256 `bundle_digest` **`c5a5cc4ae4afa4d4…`** on both 64-bit
+    native and `wasm32-wasip1`, clean replay 30/30 verified, tampered tick-18 bisected cleanly to
+    `first_divergent_tick = Some(18)`, and optional game-owned `IntegrityHook` seam verified
+    (`NoOpIntegrityHook` default + `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).

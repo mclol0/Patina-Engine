@@ -17,6 +17,7 @@ pub mod modes;
 pub mod presets;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod quic_adapter;
+pub mod replay_evidence;
 pub mod replication;
 pub mod session;
 pub mod sim_transport;
@@ -49,6 +50,13 @@ pub use presets::{
 pub use quic_adapter::{
     PATINA_QUIC_ALPN, QuicBenchReport, QuicClientAdapter, QuicClientConfig, QuicServerAdapter,
     QuicServerConfig, loopback_test_credentials, run_quic_loopback_check,
+};
+pub use replay_evidence::{
+    IntegrityHook, IntegritySessionEvent, IntegrityVerdict, MAX_INTEGRITY_PAYLOAD_BYTES,
+    MAX_REPLAY_TICKS, NetReplayFrame, NetReplayJournal, NoOpIntegrityHook,
+    REPLAY_JOURNAL_FORMAT_VERSION, ReplayBisectResult, ReplayEvidenceReport, ReplayJournalHeader,
+    ReplayPeerBinding, ReplayReviewIntegrityHook, TickNetTelemetry, run_replay_evidence_check,
+    verify_and_bisect_replay,
 };
 pub use replication::{
     AnomalyEvent, InterestScope, MAX_BASELINE_HISTORY, MAX_ENTITIES_PER_SNAPSHOT,

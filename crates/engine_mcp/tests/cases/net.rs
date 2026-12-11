@@ -175,4 +175,12 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
         true,
     );
     assert_eq!(ok_pf["ready_for_public_deploy"], true);
+
+    // 10. Run deterministic multiplayer replay journal, tampered tick-18 bisection, and IntegrityHook check over MCP.
+    let replay = c.call("net_preset", json!({"op": "replay_evidence_check"}), true);
+    assert_eq!(replay["passed"], true);
+    assert_eq!(replay["clean_replay_verified"], true);
+    assert_eq!(replay["tampered_first_divergent_tick"], 18);
+    assert_eq!(replay["integrity_flagged_ok"], true);
+    assert_eq!(replay["integrity_refused_ok"], true);
 }
