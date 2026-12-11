@@ -210,17 +210,34 @@ fn vs_ssao_prepass(
     @location(3) object_index: u32,
     @location(5) joints_packed: u32,
     @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
 ) -> SsaoPrepassOut {
     let idx = min(object_index, 63u);
     let obj = objects.items[idx];
     let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
     let skin_mat3 = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
-    let rel_world = obj.model * (skin_mat * vec4<f32>(position, 1.0));
-    let nmat = mat3x3<f32>(
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
         obj.normal_c0_metallic.xyz,
         obj.normal_c1_roughness.xyz,
         obj.normal_c2_checker.xyz,
     );
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        nmat = mat3x3<f32>(
+            c0 / max(dot(c0, c0), 1e-6),
+            c1 / max(dot(c1, c1), 1e-6),
+            c2 / max(dot(c2, c2), 1e-6),
+        );
+    }
+    let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
     let world_n = normalize(nmat * (skin_mat3 * normal));
     let view_pos = (frame.view * rel_world).xyz;
     let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);

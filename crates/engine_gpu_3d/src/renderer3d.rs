@@ -521,6 +521,66 @@ pub struct DrawItem3d {
     pub skin_joint_base: Option<u32>,
 }
 
+/// One per-instance world transform and linear RGB tint inside an [`InstancedBatch3d`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshInstance3d {
+    /// Double-precision world-space position (translated camera-relative in `f64`).
+    pub position_world: [f64; 3],
+    /// Y-axis yaw rotation in radians.
+    pub rotation_y_radians: f32,
+    /// Non-uniform local scale (non-zero on each axis).
+    pub scale: [f32; 3],
+    /// Per-instance linear RGB albedo multiplier (default `[1.0, 1.0, 1.0]`).
+    pub tint: [f32; 3],
+}
+
+impl Default for MeshInstance3d {
+    fn default() -> Self {
+        Self {
+            position_world: [0.0, 0.0, 0.0],
+            rotation_y_radians: 0.0,
+            scale: [1.0, 1.0, 1.0],
+            tint: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl MeshInstance3d {
+    /// Constructs a new instanced transform with explicit `f64` position, Y rotation, scale, and RGB tint.
+    #[must_use]
+    pub const fn new(
+        position_world: [f64; 3],
+        rotation_y_radians: f32,
+        scale: [f32; 3],
+        tint: [f32; 3],
+    ) -> Self {
+        Self {
+            position_world,
+            rotation_y_radians,
+            scale,
+            tint,
+        }
+    }
+}
+
+/// Hardware-instanced batch of meshes sharing one [`MeshHandle3d`] and [`Material3d`], drawn in a
+/// single instanced GPU call per active pass (CSM Shadow, SSAO, Forward+, CelOutline).
+///
+/// Each instance carries its own camera-relative `f64` transform and linear RGB tint and is
+/// individually sphere-culled against the camera frustum before upload into the per-frame vertex
+/// instance ring buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstancedBatch3d {
+    /// Shared uploaded mesh handle.
+    pub mesh: MeshHandle3d,
+    /// Shared PBR or Cel material (textures, alpha mode, outline width).
+    pub material: Material3d,
+    /// Whether instances in this batch cast directional CSM shadows.
+    pub casts_shadow: bool,
+    /// Per-instance transforms and linear RGB tints.
+    pub instances: Vec<MeshInstance3d>,
+}
+
 /// Complete 3D frame description rendered by [`Renderer3d`].
 #[derive(Debug, Clone)]
 pub struct Scene3d {
@@ -558,7 +618,9 @@ pub struct Scene3d {
     pub spot_lights: Vec<SpotLight3d>,
     /// Exponential distance + height atmospheric fog settings (camera-relative `f64` height base).
     pub fog: Fog3dSettings,
-    /// Mesh draw items (up to 64).
+    /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
+    pub instanced_batches: Vec<InstancedBatch3d>,
+    /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
     pub items: Vec<DrawItem3d>,
 }
 
@@ -582,6 +644,7 @@ impl Default for Scene3d {
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
             fog: Fog3dSettings::default(),
+            instanced_batches: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -673,10 +736,83 @@ pub struct Frame3dStats {
     pub transparent_draws: u32,
     /// Inverted-hull cel outline draw calls issued.
     pub outline_draws: u32,
+    /// Number of hardware-instanced batches (`InstancedBatch3d`) drawn in Forward+/Transparent passes.
+    pub instanced_batches_drawn: u32,
+    /// Total visible hardware-instanced mesh instances rendered across all instanced batches.
+    pub instanced_instances_drawn: u32,
+    /// Total instanced mesh instances frustum-culled before GPU upload.
+    pub instanced_instances_culled: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
     pub active_features: Vec<String>,
+}
+
+/// Byte stride of [`InstanceGpu3d`] on Vertex Buffer Slot 1 (`96` bytes).
+const INSTANCE_GPU_3D_STRIDE: u64 = 96;
+
+/// Per-instance vertex-stream record bound at Vertex Buffer Slot 1 (`96` bytes, `VertexStepMode::Instance`).
+///
+/// Regular [`DrawItem3d`] entries set `tint_flag[3] == 0.0` so shaders use `objects.items[object_index].model`.
+/// Hardware-instanced [`InstancedBatch3d`] entries set `tint_flag[3] == 1.0` so shaders read the per-instance
+/// camera-relative model matrix (`model_c0..c3`), derive the orthogonal inverse-transpose normal matrix on the
+/// fly, and multiply linear albedo by `tint_flag.xyz`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct InstanceGpu3d {
+    /// Index into [`ObjectTable3d`] (`0..64`) for material & skinning metadata (`@location(3)`).
+    pub object_index: u32,
+    /// Explicit 16-byte alignment padding.
+    pub _pad0: u32,
+    /// Explicit 16-byte alignment padding.
+    pub _pad1: u32,
+    /// Explicit 16-byte alignment padding.
+    pub _pad2: u32,
+    /// Camera-relative model matrix column 0 (`@location(7)`).
+    pub model_c0: [f32; 4],
+    /// Camera-relative model matrix column 1 (`@location(8)`).
+    pub model_c1: [f32; 4],
+    /// Camera-relative model matrix column 2 (`@location(9)`).
+    pub model_c2: [f32; 4],
+    /// Camera-relative model matrix column 3 (`@location(10)`).
+    pub model_c3: [f32; 4],
+    /// `xyz` = linear RGB albedo tint multiplier, `w` = `1.0` for batched override else `0.0` (`@location(11)`).
+    pub tint_flag: [f32; 4],
+}
+
+impl InstanceGpu3d {
+    /// Builds a single-object vertex-instance record referencing `objects.items[object_index]`.
+    #[must_use]
+    pub const fn regular(object_index: u32) -> Self {
+        Self {
+            object_index,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            model_c0: [1.0, 0.0, 0.0, 0.0],
+            model_c1: [0.0, 1.0, 0.0, 0.0],
+            model_c2: [0.0, 0.0, 1.0, 0.0],
+            model_c3: [0.0, 0.0, 0.0, 1.0],
+            tint_flag: [1.0, 1.0, 1.0, 0.0],
+        }
+    }
+
+    /// Builds a hardware-instanced record with per-instance camera-relative model matrix and linear tint.
+    #[must_use]
+    pub fn batched(object_index: u32, model: Mat4, tint: [f32; 3]) -> Self {
+        let cols = model.to_cols_array_2d();
+        Self {
+            object_index,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            model_c0: cols[0],
+            model_c1: cols[1],
+            model_c2: cols[2],
+            model_c3: cols[3],
+            tint_flag: [tint[0], tint[1], tint[2], 1.0],
+        }
+    }
 }
 
 /// Per-cascade selector uniform for the 2-cascade shadow depth pass (`16` bytes).
@@ -832,6 +968,7 @@ pub struct TonemapUniform3d {
 }
 
 const _: () = {
+    assert!(std::mem::size_of::<InstanceGpu3d>() == 96);
     assert!(std::mem::size_of::<ShadowCascadeUniform3d>() == 16);
     assert!(std::mem::size_of::<FrameUniform3d>() == 592);
     assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
@@ -924,11 +1061,20 @@ fn vs_shadow(
     @location(3) object_index: u32,
     @location(5) joints_packed: u32,
     @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
     let idx = min(object_index, 63u);
     let obj = objects.items[idx];
     let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
-    let rel_world = obj.model * (skin_mat * vec4<f32>(position, 1.0));
+    var active_model = obj.model;
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+    }
+    let rel_world = active_model * (skin_mat * vec4<f32>(position, 1.0));
     if (shadow_cascade.cascade_index > 0.5) {
         return frame.light_view_proj_far * rel_world;
     }
@@ -1078,6 +1224,11 @@ struct VsIn3d {
     @location(4) tangent: vec4<f32>,
     @location(5) joints_packed: u32,
     @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
 };
 
 struct VsOut3d {
@@ -1090,6 +1241,7 @@ struct VsOut3d {
     @location(5) @interpolate(flat) object_index: u32,
     @location(6) world_tangent: vec4<f32>,
     @location(7) light_clip_far: vec4<f32>,
+    @location(8) instance_tint: vec3<f32>,
 };
 
 fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
@@ -1124,12 +1276,26 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     let skinned_norm = normalize(skin_rot * in.normal);
     let skinned_tan = normalize(skin_rot * in.tangent.xyz);
 
-    let rel_world = obj.model * skinned_pos;
-    let nmat = mat3x3<f32>(
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
         obj.normal_c0_metallic.xyz,
         obj.normal_c1_roughness.xyz,
         obj.normal_c2_checker.xyz,
     );
+    var inst_rgb = vec3<f32>(1.0, 1.0, 1.0);
+    if (in.inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(in.inst_c0, in.inst_c1, in.inst_c2, in.inst_c3);
+        let c0 = in.inst_c0.xyz;
+        let c1 = in.inst_c1.xyz;
+        let c2 = in.inst_c2.xyz;
+        nmat = mat3x3<f32>(
+            c0 / max(dot(c0, c0), 1e-6),
+            c1 / max(dot(c1, c1), 1e-6),
+            c2 / max(dot(c2, c2), 1e-6),
+        );
+        inst_rgb = in.inst_tint.xyz;
+    }
+    let rel_world = active_model * skinned_pos;
     var out: VsOut3d;
     out.clip_pos = frame.view_proj * rel_world;
     out.rel_world_pos = rel_world.xyz;
@@ -1140,6 +1306,7 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     out.light_clip_far = frame.light_view_proj_far * rel_world;
     out.object_index = idx;
     out.world_tangent = vec4<f32>(normalize(nmat * skinned_tan), in.tangent.w);
+    out.instance_tint = inst_rgb;
     return out;
 }
 "#,
@@ -1357,9 +1524,9 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
     let v = normalize(-in.rel_world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
 
-    // Decode sRGB albedo texture to linear and multiply with authored base_color.
+    // Decode sRGB albedo texture to linear and multiply with authored base_color + per-instance tint.
     let albedo_tex_lin = pow(max(raw_albedo_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
-    var albedo = obj.base_color_tonemap.xyz * albedo_tex_lin;
+    var albedo = obj.base_color_tonemap.xyz * albedo_tex_lin * in.instance_tint;
     let checker_scale = obj.normal_c2_checker.w;
     if (checker_scale > 0.0) {
         let cx = i32(floor(in.uv.x * checker_scale));
@@ -1726,6 +1893,11 @@ fn vs_outline(
     @location(3) object_index: u32,
     @location(5) joints_packed: u32,
     @location(6) weights: vec4<f32>,
+    @location(7) inst_c0: vec4<f32>,
+    @location(8) inst_c1: vec4<f32>,
+    @location(9) inst_c2: vec4<f32>,
+    @location(10) inst_c3: vec4<f32>,
+    @location(11) inst_tint: vec4<f32>,
 ) -> OutlineVsOut {
     let idx = min(object_index, 63u);
     let obj = objects.items[idx];
@@ -1734,12 +1906,24 @@ fn vs_outline(
     let skinned_pos = skin_mat * vec4<f32>(position, 1.0);
     let skinned_norm = normalize(skin_rot * normal);
 
-    let rel_world = (obj.model * skinned_pos).xyz;
-    let nmat = mat3x3<f32>(
+    var active_model = obj.model;
+    var nmat = mat3x3<f32>(
         obj.normal_c0_metallic.xyz,
         obj.normal_c1_roughness.xyz,
         obj.normal_c2_checker.xyz,
     );
+    if (inst_tint.w > 0.5) {
+        active_model = mat4x4<f32>(inst_c0, inst_c1, inst_c2, inst_c3);
+        let c0 = inst_c0.xyz;
+        let c1 = inst_c1.xyz;
+        let c2 = inst_c2.xyz;
+        nmat = mat3x3<f32>(
+            c0 / max(dot(c0, c0), 1e-6),
+            c1 / max(dot(c1, c1), 1e-6),
+            c2 / max(dot(c2, c2), 1e-6),
+        );
+    }
+    let rel_world = (active_model * skinned_pos).xyz;
     let world_n = normalize(nmat * skinned_norm);
     let dist = length(rel_world);
     let width = max(obj.cel_params.w, 0.0) * clamp(dist * 0.16, 0.55, 2.2);
@@ -2544,7 +2728,7 @@ impl Renderer3d {
             gpu,
             &BufferRingDesc {
                 label: "renderer3d_instance_idx_ring".to_owned(),
-                bytes_per_frame: 4096,
+                bytes_per_frame: 256 * 1024,
                 frames_in_flight: 3,
                 usage: BufferUsage::VERTEX,
             },
@@ -2658,13 +2842,40 @@ impl Renderer3d {
             wgsl: SHADOW_DEPTH_WGSL.to_owned(),
         })?;
         let instance_idx_layout = VertexBufferLayout {
-            array_stride: 4,
+            array_stride: INSTANCE_GPU_3D_STRIDE,
             step_mode: VertexStepMode::Instance,
-            attributes: vec![VertexAttribute {
-                offset: 0,
-                shader_location: 3,
-                format: VertexFormat::Uint32,
-            }],
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
         };
         let shadow_pos_layout = VertexBufferLayout {
             array_stride: 56,
@@ -4517,6 +4728,77 @@ impl Renderer3d {
             .map(|c| c.indirect_draws_buf)
     }
 
+    fn pack_object_uniform(
+        &self,
+        model: Mat4,
+        mat: Material3d,
+        skin_joint_base: Option<u32>,
+    ) -> ObjectUniform3d {
+        let nmat = normal_matrix_from_model(model);
+        let style_f = match mat.style {
+            ShadingStyle3d::Pbr => 0.0,
+            ShadingStyle3d::Cel => 1.0,
+        };
+        let mat_set = self
+            .material_sets
+            .get(usize::try_from(mat.textures.0).unwrap_or(0))
+            .unwrap_or(&self.material_sets[0]);
+        let alb_idx = self
+            .texture_table
+            .resolve_or_error(mat_set.albedo_slot)
+            .shader_index;
+        let nrm_idx = self
+            .texture_table
+            .resolve_or_error(mat_set.normal_slot)
+            .shader_index;
+        let orm_idx = self
+            .texture_table
+            .resolve_or_error(mat_set.orm_slot)
+            .shader_index;
+        let cutoff_u32 = match mat.alpha_mode {
+            AlphaMode3d::Mask { cutoff } => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let q = (cutoff.clamp(0.001, 1.0) * 1000.0 + 0.5) as u32;
+                q.clamp(1, 1000)
+            }
+            _ => 0,
+        };
+        ObjectUniform3d {
+            model: model.to_cols_array_2d(),
+            normal_c0_metallic: [nmat[0][0], nmat[0][1], nmat[0][2], mat.metallic],
+            normal_c1_roughness: [nmat[1][0], nmat[1][1], nmat[1][2], mat.roughness],
+            normal_c2_checker: [nmat[2][0], nmat[2][1], nmat[2][2], mat.checker_scale],
+            base_color_tonemap: [
+                mat.base_color[0],
+                mat.base_color[1],
+                mat.base_color[2],
+                mat.tonemap_influence,
+            ],
+            emissive_style: [
+                mat.emissive_or_rim[0],
+                mat.emissive_or_rim[1],
+                mat.emissive_or_rim[2],
+                style_f,
+            ],
+            cel_params: [mat.rim_strength, 0.20, 0.86, mat.outline_width.max(0.0)],
+            outline_color_pad: [
+                mat.outline_color[0],
+                mat.outline_color[1],
+                mat.outline_color[2],
+                mat.opacity.clamp(0.0, 1.0),
+            ],
+            texture_slots: [alb_idx, nrm_idx, orm_idx, cutoff_u32],
+            uv_normal_params: [
+                mat.uv_scale.max(0.01),
+                mat.normal_strength.max(0.0),
+                if mat.use_orm_maps { 1.0 } else { 0.0 },
+                skin_joint_base.map_or(0.0, |base| {
+                    f32::from(u16::try_from(base.min(63)).unwrap_or(0)) + 1.0
+                }),
+            ],
+        }
+    }
+
     /// Renders `scene` into the offscreen LDR texture and optionally presents to `surface`.
     ///
     /// Returns frame statistics plus optional [`FrameTimings`] (native GPU timestamps when
@@ -4571,13 +4853,15 @@ impl Renderer3d {
         let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
         gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
 
-        // 2. Pack camera-relative ObjectTable3d + CullObjectTable3d + DynamicBufferRing instance indices.
+        // 2. Pack camera-relative ObjectTable3d + CullObjectTable3d + DynamicBufferRing instance records
+        //    for both regular DrawItem3d items and hardware-instanced InstancedBatch3d batches.
+        let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
         let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
         let active_item_count = scene.items.len().min(max_objs);
         let active_items_u32 = u32::try_from(active_item_count).unwrap_or(0);
         let mut object_table = ObjectTable3d::default();
         let mut cull_objects = CullObjectTable3d::default();
-        let mut instance_indices = Vec::with_capacity(active_item_count);
+        let mut regular_instances = Vec::with_capacity(active_item_count);
         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
             let mesh = self
                 .meshes
@@ -4603,88 +4887,144 @@ impl Renderer3d {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let nmat = normal_matrix_from_model(model);
-            let mat = item.material;
-            let style_f = match mat.style {
-                ShadingStyle3d::Pbr => 0.0,
-                ShadingStyle3d::Cel => 1.0,
-            };
-            let mat_set = self
-                .material_sets
-                .get(usize::try_from(mat.textures.0).unwrap_or(0))
-                .unwrap_or(&self.material_sets[0]);
-            let alb_idx = self
-                .texture_table
-                .resolve_or_error(mat_set.albedo_slot)
-                .shader_index;
-            let nrm_idx = self
-                .texture_table
-                .resolve_or_error(mat_set.normal_slot)
-                .shader_index;
-            let orm_idx = self
-                .texture_table
-                .resolve_or_error(mat_set.orm_slot)
-                .shader_index;
-            let cutoff_u32 = match mat.alpha_mode {
-                AlphaMode3d::Mask { cutoff } => {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let q = (cutoff.clamp(0.001, 1.0) * 1000.0 + 0.5) as u32;
-                    q.clamp(1, 1000)
-                }
-                _ => 0,
-            };
-            object_table.items[i] = ObjectUniform3d {
-                model: model.to_cols_array_2d(),
-                normal_c0_metallic: [nmat[0][0], nmat[0][1], nmat[0][2], mat.metallic],
-                normal_c1_roughness: [nmat[1][0], nmat[1][1], nmat[1][2], mat.roughness],
-                normal_c2_checker: [nmat[2][0], nmat[2][1], nmat[2][2], mat.checker_scale],
-                base_color_tonemap: [
-                    mat.base_color[0],
-                    mat.base_color[1],
-                    mat.base_color[2],
-                    mat.tonemap_influence,
-                ],
-                emissive_style: [
-                    mat.emissive_or_rim[0],
-                    mat.emissive_or_rim[1],
-                    mat.emissive_or_rim[2],
-                    style_f,
-                ],
-                cel_params: [mat.rim_strength, 0.20, 0.86, mat.outline_width.max(0.0)],
-                outline_color_pad: [
-                    mat.outline_color[0],
-                    mat.outline_color[1],
-                    mat.outline_color[2],
-                    mat.opacity.clamp(0.0, 1.0),
-                ],
-                texture_slots: [alb_idx, nrm_idx, orm_idx, cutoff_u32],
-                uv_normal_params: [
-                    mat.uv_scale.max(0.01),
-                    mat.normal_strength.max(0.0),
-                    if mat.use_orm_maps { 1.0 } else { 0.0 },
-                    item.skin_joint_base.map_or(0.0, |base| {
-                        f32::from(u16::try_from(base.min(63)).unwrap_or(0)) + 1.0
-                    }),
-                ],
-            };
-            instance_indices.push(u32::try_from(i).unwrap_or(0));
+            object_table.items[i] =
+                self.pack_object_uniform(model, item.material, item.skin_joint_base);
+            regular_instances.push(InstanceGpu3d::regular(u32::try_from(i).unwrap_or(0)));
         }
+
+        struct PreparedInstancedBatch {
+            mesh_index: usize,
+            material: Material3d,
+            casts_shadow: bool,
+            shadow_slice: Option<engine_gpu::RingSlice>,
+            shadow_count: u32,
+            visible_slice: Option<engine_gpu::RingSlice>,
+            visible_count: u32,
+        }
+
+        self.instance_ring.begin_frame();
+        let instance_slice = if !regular_instances.is_empty() {
+            Some(
+                self.instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&regular_instances))?,
+            )
+        } else {
+            None
+        };
+
+        let mut prepared_batches = Vec::with_capacity(scene.instanced_batches.len());
+        let mut instanced_instances_culled = 0u32;
+        let mut next_obj_slot = active_item_count;
+        for batch in &scene.instanced_batches {
+            if batch.instances.is_empty() || next_obj_slot >= max_objs {
+                continue;
+            }
+            let mesh_index = usize::try_from(batch.mesh.0).unwrap_or(usize::MAX);
+            let mesh = self
+                .meshes
+                .get(mesh_index)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "InstancedBatch3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", batch.mesh.0),
+                })?;
+            let obj_slot_u32 = u32::try_from(next_obj_slot).unwrap_or(0);
+            object_table.items[next_obj_slot] =
+                self.pack_object_uniform(Mat4::IDENTITY, batch.material, None);
+            next_obj_slot += 1;
+
+            let is_transparent = matches!(batch.material.alpha_mode, AlphaMode3d::Blend);
+            let mut shadow_records: Vec<InstanceGpu3d> = if batch.casts_shadow {
+                Vec::with_capacity(batch.instances.len())
+            } else {
+                Vec::new()
+            };
+            let mut visible_with_dist: Vec<(InstanceGpu3d, f32)> =
+                Vec::with_capacity(batch.instances.len());
+            for inst in &batch.instances {
+                let model = scene.camera.model_matrix_camera_relative(
+                    inst.position_world,
+                    inst.rotation_y_radians,
+                    inst.scale,
+                );
+                let rec = InstanceGpu3d::batched(obj_slot_u32, model, inst.tint);
+                if batch.casts_shadow {
+                    shadow_records.push(rec);
+                }
+                let sphere = world_bounding_sphere_from_model(
+                    mesh.local_bound_center,
+                    mesh.local_bound_radius,
+                    model,
+                    false,
+                );
+                if frustum_planes.sphere_visible([sphere[0], sphere[1], sphere[2]], sphere[3]) {
+                    let dist_sq = if is_transparent {
+                        scene
+                            .camera
+                            .relative_position(inst.position_world)
+                            .length_squared()
+                    } else {
+                        0.0
+                    };
+                    visible_with_dist.push((rec, dist_sq));
+                } else {
+                    instanced_instances_culled = instanced_instances_culled.saturating_add(1);
+                }
+            }
+
+            if is_transparent && visible_with_dist.len() > 1 {
+                visible_with_dist.sort_by(|a, b| b.1.total_cmp(&a.1));
+            }
+            let visible_records: Vec<InstanceGpu3d> =
+                visible_with_dist.into_iter().map(|(r, _)| r).collect();
+            let visible_count = u32::try_from(visible_records.len()).unwrap_or(0);
+            let shadow_count = u32::try_from(shadow_records.len()).unwrap_or(0);
+
+            let (visible_slice, shadow_slice) = if batch.casts_shadow
+                && !is_transparent
+                && shadow_records.len() == visible_records.len()
+                && !visible_records.is_empty()
+            {
+                let shared = self
+                    .instance_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?;
+                (Some(shared), Some(shared))
+            } else {
+                let vis = if !visible_records.is_empty() {
+                    Some(
+                        self.instance_ring
+                            .write_bytes(gpu, bytemuck::cast_slice(&visible_records))?,
+                    )
+                } else {
+                    None
+                };
+                let shd = if batch.casts_shadow && !shadow_records.is_empty() {
+                    Some(
+                        self.instance_ring
+                            .write_bytes(gpu, bytemuck::cast_slice(&shadow_records))?,
+                    )
+                } else {
+                    None
+                };
+                (vis, shd)
+            };
+
+            prepared_batches.push(PreparedInstancedBatch {
+                mesh_index,
+                material: batch.material,
+                casts_shadow: batch.casts_shadow,
+                shadow_slice,
+                shadow_count,
+                visible_slice,
+                visible_count,
+            });
+        }
+
         gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
         gpu.write_buffer(
             self.skin_palette_buf,
             0,
             bytemuck::bytes_of(&scene.skin_palette),
         )?;
-
-        self.instance_ring.begin_frame();
-        let instance_slice = if !instance_indices.is_empty() {
-            Some(
-                self.instance_ring
-                    .write_bytes(gpu, bytemuck::cast_slice(&instance_indices))?,
-            )
-        } else {
-            None
-        };
 
         // 3. Upload FrameUniform3d, SkyUniform3d, BloomUniform3d, TonemapUniform3d
         let shadows_enabled = self.config.enable_shadows
@@ -4880,7 +5220,6 @@ impl Renderer3d {
         }
 
         // 4b. Frustum culling inputs (Tier1+ GPU @compute -> indirect buffer; Tier0 CPU fallback).
-        let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
         let cpu_cull_batch = if let Some(fcull) = &self.compute_frustum_cull {
             let fcull_u = FrustumCullUniform3d {
                 planes: frustum_planes.planes,
@@ -4909,6 +5248,8 @@ impl Renderer3d {
         let mut forward_draws = 0u32;
         let mut transparent_draws = 0u32;
         let mut outline_draws = 0u32;
+        let mut instanced_batches_drawn = 0u32;
+        let mut instanced_instances_drawn = 0u32;
         let mut material_bind_group_switches = 0u32;
 
         // Collect back-to-front sorted transparent item indices (furthest from camera drawn first).
@@ -4935,15 +5276,15 @@ impl Renderer3d {
             enc.render_pass(gpu, None, &shadow_desc, |pass| {
                 pass.set_pipeline(self.shadow_pipeline)?;
                 pass.set_bind_group(1, self.object_bg)?;
-                if let Some(ring_slice) = instance_slice {
-                    for (cascade_idx, cascade_bg) in
-                        [(0u32, self.shadow_bg_c0), (1u32, self.shadow_bg_c1)]
-                    {
-                        let x_u = cascade_idx.saturating_mul(tile_u);
-                        let x_f = if cascade_idx == 0 { 0.0 } else { tile_f };
-                        pass.set_viewport(x_f, 0.0, tile_f, tile_f, 0.0, 1.0);
-                        pass.set_scissor_rect(x_u, 0, tile_u, tile_u);
-                        pass.set_bind_group(0, cascade_bg)?;
+                for (cascade_idx, cascade_bg) in
+                    [(0u32, self.shadow_bg_c0), (1u32, self.shadow_bg_c1)]
+                {
+                    let x_u = cascade_idx.saturating_mul(tile_u);
+                    let x_f = if cascade_idx == 0 { 0.0 } else { tile_f };
+                    pass.set_viewport(x_f, 0.0, tile_f, tile_f, 0.0, 1.0);
+                    pass.set_scissor_rect(x_u, 0, tile_u, tile_u);
+                    pass.set_bind_group(0, cascade_bg)?;
+                    if let Some(ring_slice) = instance_slice {
                         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
                             if !item.casts_shadow {
                                 continue;
@@ -4957,14 +5298,41 @@ impl Renderer3d {
                                 })?;
                             let inst_off = ring_slice
                                 .offset
-                                .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
+                                .checked_add(
+                                    u64::try_from(i)
+                                        .unwrap_or(0)
+                                        .saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                )
                                 .ok_or(GpuError::ArithmeticOverflow {
                                     context: "shadow_pass::instance_offset",
                                 })?;
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                            pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                ring_slice.buffer,
+                                inst_off,
+                                Some(INSTANCE_GPU_3D_STRIDE),
+                            )?;
                             pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            shadow_draws += 1;
+                        }
+                    }
+                    for batch in &prepared_batches {
+                        if !batch.casts_shadow || batch.shadow_count == 0 {
+                            continue;
+                        }
+                        if let Some(slice) = batch.shadow_slice {
+                            let mesh = &self.meshes[batch.mesh_index];
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(
+                                1,
+                                slice.buffer,
+                                slice.offset,
+                                Some(slice.size_bytes),
+                            )?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
                             shadow_draws += 1;
                         }
                     }
@@ -5036,12 +5404,17 @@ impl Renderer3d {
                         let i_u32 = u32::try_from(i).unwrap_or(0);
                         let inst_off = ring_slice
                             .offset
-                            .checked_add(u64::from(i_u32).saturating_mul(4))
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
                             .ok_or(GpuError::ArithmeticOverflow {
                                 context: "ssao_prepass::instance_offset",
                             })?;
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                        pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
                         pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                         if let Some(fcull) = &self.compute_frustum_cull {
                             pass.draw_indexed_indirect(
@@ -5051,6 +5424,25 @@ impl Renderer3d {
                         } else {
                             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                         }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
                     }
                 }
                 Ok(())
@@ -5179,12 +5571,17 @@ impl Renderer3d {
                     let i_u32 = u32::try_from(i).unwrap_or(0);
                     let inst_off = ring_slice
                         .offset
-                        .checked_add(u64::from(i_u32).saturating_mul(4))
+                        .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
                         .ok_or(GpuError::ArithmeticOverflow {
                             context: "forward_pass::instance_offset",
                         })?;
                     pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                    pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                    pass.set_vertex_buffer_slice(
+                        1,
+                        ring_slice.buffer,
+                        inst_off,
+                        Some(INSTANCE_GPU_3D_STRIDE),
+                    )?;
                     pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                     if let Some(fcull) = &self.compute_frustum_cull {
                         pass.draw_indexed_indirect(
@@ -5197,56 +5594,124 @@ impl Renderer3d {
                     forward_draws += 1;
                 }
             }
+            for batch in &prepared_batches {
+                if matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                    || batch.visible_count == 0
+                {
+                    continue;
+                }
+                if let Some(slice) = batch.visible_slice {
+                    if !self.use_binding_array_materials {
+                        let mat_set = self
+                            .material_sets
+                            .get(usize::try_from(batch.material.textures.0).unwrap_or(0))
+                            .unwrap_or(&self.material_sets[0]);
+                        let target_bg = mat_set
+                            .bounded_bg
+                            .expect("bounded material bind group present");
+                        if bound_mat_bg != Some(target_bg) {
+                            pass.set_bind_group(2, target_bg)?;
+                            bound_mat_bg = Some(target_bg);
+                            material_bind_group_switches += 1;
+                        }
+                    }
+                    let mesh = &self.meshes[batch.mesh_index];
+                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                    pass.set_vertex_buffer_slice(
+                        1,
+                        slice.buffer,
+                        slice.offset,
+                        Some(slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    forward_draws += 1;
+                    instanced_batches_drawn += 1;
+                    instanced_instances_drawn =
+                        instanced_instances_drawn.saturating_add(batch.visible_count);
+                }
+            }
 
             // Removable CelOutline3dFeature: inverted-hull CullMode::Front outlines for meshes with outline_width > 0
+            let has_outline_batches = prepared_batches
+                .iter()
+                .any(|b| b.material.outline_width > 0.0 && b.visible_count > 0);
             if cel_outlines_enabled
                 && let Some(outline) = &self.cel_outline
-                && let Some(ring_slice) = instance_slice
+                && (instance_slice.is_some() || has_outline_batches)
             {
                 pass.set_pipeline(outline.pipeline)?;
                 pass.set_bind_group(0, outline.frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
-                for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                    if item.material.outline_width <= 0.0 {
-                        continue;
-                    }
-                    if let Some(cpu_batch) = &cpu_cull_batch
-                        && cpu_batch.outline[i].instance_count == 0
-                    {
-                        continue;
-                    }
-                    let mesh = self
-                        .meshes
-                        .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
-                        .ok_or_else(|| GpuError::InvalidDescriptor {
-                            field: "DrawItem3d.mesh",
-                            detail: format!("unknown MeshHandle3d({})", item.mesh.0),
-                        })?;
-                    let i_u32 = u32::try_from(i).unwrap_or(0);
-                    let inst_off = ring_slice
-                        .offset
-                        .checked_add(u64::from(i_u32).saturating_mul(4))
-                        .ok_or(GpuError::ArithmeticOverflow {
-                            context: "outline_pass::instance_offset",
-                        })?;
-                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                    pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
-                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
-                    if let Some(fcull) = &self.compute_frustum_cull {
-                        pass.draw_indexed_indirect(
-                            fcull.indirect_draws_buf,
-                            IndirectBatch3d::outline_offset_bytes(i_u32),
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if item.material.outline_width <= 0.0 {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.outline[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "outline_pass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
                         )?;
-                    } else {
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::outline_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                        outline_draws += 1;
                     }
-                    outline_draws += 1;
+                }
+                for batch in &prepared_batches {
+                    if batch.material.outline_width <= 0.0 || batch.visible_count == 0 {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                        outline_draws += 1;
+                    }
                 }
             }
 
             // Back-to-front sorted HDR transparent meshes (glass/crystal/FX, depth_write = false)
-            if !transparent_order.is_empty()
-                && let Some(ring_slice) = instance_slice
+            let has_transparent_batches = prepared_batches.iter().any(|b| {
+                matches!(b.material.alpha_mode, AlphaMode3d::Blend) && b.visible_count > 0
+            });
+            if (!transparent_order.is_empty() && instance_slice.is_some())
+                || has_transparent_batches
             {
                 pass.set_pipeline(self.forward_transparent_pipeline)?;
                 pass.set_bind_group(0, self.forward_bg_scene)?;
@@ -5257,53 +5722,97 @@ impl Renderer3d {
                     pass.set_bind_group(2, array_bg)?;
                     t_bound_mat_bg = Some(array_bg);
                 }
-                for &(i, _) in &transparent_order {
-                    if let Some(cpu_batch) = &cpu_cull_batch
-                        && cpu_batch.forward[i].instance_count == 0
+                if let Some(ring_slice) = instance_slice {
+                    for &(i, _) in &transparent_order {
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        let item = &scene.items[i];
+                        if !self.use_binding_array_materials {
+                            let mat_set = self
+                                .material_sets
+                                .get(usize::try_from(item.material.textures.0).unwrap_or(0))
+                                .unwrap_or(&self.material_sets[0]);
+                            let target_bg = mat_set
+                                .bounded_bg
+                                .expect("bounded material bind group present");
+                            if t_bound_mat_bg != Some(target_bg) {
+                                pass.set_bind_group(2, target_bg)?;
+                                t_bound_mat_bg = Some(target_bg);
+                                material_bind_group_switches += 1;
+                            }
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "transparent_pass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                        transparent_draws += 1;
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                        || batch.visible_count == 0
                     {
                         continue;
                     }
-                    let item = &scene.items[i];
-                    if !self.use_binding_array_materials {
-                        let mat_set = self
-                            .material_sets
-                            .get(usize::try_from(item.material.textures.0).unwrap_or(0))
-                            .unwrap_or(&self.material_sets[0]);
-                        let target_bg = mat_set
-                            .bounded_bg
-                            .expect("bounded material bind group present");
-                        if t_bound_mat_bg != Some(target_bg) {
-                            pass.set_bind_group(2, target_bg)?;
-                            t_bound_mat_bg = Some(target_bg);
-                            material_bind_group_switches += 1;
+                    if let Some(slice) = batch.visible_slice {
+                        if !self.use_binding_array_materials {
+                            let mat_set = self
+                                .material_sets
+                                .get(usize::try_from(batch.material.textures.0).unwrap_or(0))
+                                .unwrap_or(&self.material_sets[0]);
+                            let target_bg = mat_set
+                                .bounded_bg
+                                .expect("bounded material bind group present");
+                            if t_bound_mat_bg != Some(target_bg) {
+                                pass.set_bind_group(2, target_bg)?;
+                                t_bound_mat_bg = Some(target_bg);
+                                material_bind_group_switches += 1;
+                            }
                         }
-                    }
-                    let mesh = self
-                        .meshes
-                        .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
-                        .ok_or_else(|| GpuError::InvalidDescriptor {
-                            field: "DrawItem3d.mesh",
-                            detail: format!("unknown MeshHandle3d({})", item.mesh.0),
-                        })?;
-                    let i_u32 = u32::try_from(i).unwrap_or(0);
-                    let inst_off = ring_slice
-                        .offset
-                        .checked_add(u64::from(i_u32).saturating_mul(4))
-                        .ok_or(GpuError::ArithmeticOverflow {
-                            context: "transparent_pass::instance_offset",
-                        })?;
-                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                    pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
-                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
-                    if let Some(fcull) = &self.compute_frustum_cull {
-                        pass.draw_indexed_indirect(
-                            fcull.indirect_draws_buf,
-                            IndirectBatch3d::forward_offset_bytes(i_u32),
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
                         )?;
-                    } else {
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                        transparent_draws += 1;
+                        instanced_batches_drawn += 1;
+                        instanced_instances_drawn =
+                            instanced_instances_drawn.saturating_add(batch.visible_count);
                     }
-                    transparent_draws += 1;
                 }
             }
             Ok(())
@@ -5427,6 +5936,9 @@ impl Renderer3d {
                 forward_draws,
                 transparent_draws,
                 outline_draws,
+                instanced_batches_drawn,
+                instanced_instances_drawn,
+                instanced_instances_culled,
                 material_bind_group_switches,
                 active_features,
             },

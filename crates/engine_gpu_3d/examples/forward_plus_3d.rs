@@ -3,10 +3,11 @@
 
 use engine_gpu_3d::{
     AnimationClip3d, Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
-    Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, Renderer3d, Scene3d,
-    Skeleton3d, SkinPalette3d, TonemapMode, encode_glb_with_textures, generate_articulated_pillar,
-    generate_box, generate_brushed_stone_textures, generate_ground_plane,
-    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d,
+    PointLight3d, Renderer3d, Scene3d, Skeleton3d, SkinPalette3d, TonemapMode,
+    encode_glb_with_textures, generate_articulated_pillar, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
 };
 
 const WIDTH: u32 = 320;
@@ -127,6 +128,44 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         .skeleton
         .compute_skin_palette(&pose, &mut skin_palette, 0);
 
+    let mut colonnade_instances = Vec::with_capacity(14);
+    for idx in 0..12u32 {
+        let t = f32::from(u16::try_from(idx).unwrap_or(0)) / 11.0;
+        let angle = -1.32 + t * 2.64;
+        let x = f64::from(angle.sin()) * 3.65;
+        let z = -f64::from(angle.cos()) * 3.10 - 0.35;
+        let tint = [
+            0.95 - 0.55 * t,
+            0.72 + 0.16 * (1.0 - (t - 0.5).abs() * 2.0),
+            0.45 + 0.50 * t,
+        ];
+        colonnade_instances.push(MeshInstance3d::new(
+            [x, 0.36, z],
+            -angle,
+            [0.16, 2.4, 0.16],
+            tint,
+        ));
+    }
+    // Two behind-camera bollards culled per-instance before GPU upload.
+    colonnade_instances.push(MeshInstance3d::new(
+        [0.0, 0.36, 24.0],
+        0.0,
+        [0.16, 2.4, 0.16],
+        [1.0, 1.0, 1.0],
+    ));
+    colonnade_instances.push(MeshInstance3d::new(
+        [3.0, 0.36, 28.0],
+        0.0,
+        [0.16, 2.4, 0.16],
+        [1.0, 1.0, 1.0],
+    ));
+    let colonnade_mat = Material3d::pbr([0.82, 0.84, 0.88], 0.18, 0.55).with_textures(
+        assets.stone_tex,
+        1.5,
+        0.75,
+        true,
+    );
+
     Scene3d {
         camera: Camera3d {
             position_world: [0.0, 2.05, 6.2],
@@ -188,6 +227,12 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         ],
         spot_lights: Vec::new(),
         fog: Fog3dSettings::default(),
+        instanced_batches: vec![InstancedBatch3d {
+            mesh: assets.pedestal,
+            material: colonnade_mat,
+            casts_shadow: true,
+            instances: colonnade_instances,
+        }],
         items: vec![
             DrawItem3d {
                 mesh: assets.floor,

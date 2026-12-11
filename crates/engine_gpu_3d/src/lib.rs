@@ -75,10 +75,10 @@ pub use renderer3d::{
     CelOutline3dFeature, CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature,
     DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, FORWARD_PLUS_BINDING_ARRAY_WGSL,
     FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
-    HdrBloom3dFeature, MAX_OBJECTS_3D, Material3d, MaterialTexturesHandle3d, MeshHandle3d,
-    ObjectTable3d, ObjectUniform3d, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
-    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
-    cross_width_golden_digest,
+    HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
+    MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
+    Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d, ShadowCascadeUniform3d, SkyUniform3d,
+    Tonemap3dFeature, TonemapMode, TonemapUniform3d, cross_width_golden_digest,
 };
 pub use skinning::{
     AnimationBlender3d, AnimationClip3d, AnimationLayer3d, BlendLayerMode3d, Joint3d,

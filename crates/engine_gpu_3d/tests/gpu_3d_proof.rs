@@ -24,13 +24,13 @@ use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat}
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
-    FrustumPlanes3d, IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d,
-    PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d,
-    ShIrradianceL2, Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d,
-    assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar,
-    generate_box, generate_brushed_stone_textures, generate_ground_plane,
-    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
-    solve_two_bone_ik, world_bounding_sphere_from_model,
+    FrustumPlanes3d, IndirectBatch3d, InstancedBatch3d, Material3d, MaterialTexturesHandle3d,
+    MeshHandle3d, MeshInstance3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
+    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode,
+    TwoBoneIk3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures,
+    generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
+    generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
+    generate_uv_sphere, parse_glb, solve_two_bone_ik, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -265,6 +265,7 @@ fn build_showcase_scene(
         ],
         spot_lights: Vec::new(),
         fog: Fog3dSettings::default(),
+        instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
                 mesh: assets.floor,
@@ -1267,4 +1268,238 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 
     let _ = TextureFormat::Rgba8Unorm;
+}
+
+#[test]
+fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling_shadows_and_100km_invariance()
+ {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live GPU 3D instancing proof (set ENGINE_GPU_TESTS=1 to run)");
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_ssao: true,
+            enable_cel_outlines: true,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let floor = renderer
+        .upload_mesh(&mut gpu, "inst_floor", &generate_ground_plane(14.0, 14.0))
+        .unwrap();
+    let pillar = renderer
+        .upload_mesh(&mut gpu, "inst_pillar", &generate_box([0.5, 0.5, 0.5]))
+        .unwrap();
+
+    let build_scene = |world_offset: [f64; 3], casts_shadow: bool| -> Scene3d {
+        let shift = |p: [f64; 3]| {
+            [
+                p[0] + world_offset[0],
+                p[1] + world_offset[1],
+                p[2] + world_offset[2],
+            ]
+        };
+        let mut instances = Vec::with_capacity(120);
+        let palette = [
+            [0.96, 0.16, 0.12], // vivid red
+            [0.14, 0.92, 0.22], // vivid green
+            [0.16, 0.42, 0.98], // vivid blue
+        ];
+        // 100 visible pillars arranged in a 10x10 grid in front of the camera.
+        for gz in 0..10u32 {
+            for gx in 0..10u32 {
+                let x = -4.05 + f64::from(gx) * 0.90;
+                let z = -5.2 + f64::from(gz) * 0.85;
+                let h_scale = 0.55 + f32::from(u16::try_from((gx + gz) % 4).unwrap_or(0)) * 0.18;
+                let yaw = f32::from(u16::try_from(gx + gz * 3).unwrap_or(0)) * 0.22;
+                let tint = palette[usize::try_from((gx + gz) % 3).unwrap_or(0)];
+                instances.push(MeshInstance3d::new(
+                    shift([x, f64::from(h_scale) * 0.5, z]),
+                    yaw,
+                    [0.36, h_scale, 0.36],
+                    tint,
+                ));
+            }
+        }
+        // 20 off-frustum pillars behind the camera that MUST be frustum-culled.
+        for k in 0..20u32 {
+            instances.push(MeshInstance3d::new(
+                shift([f64::from(k) * 1.5 - 15.0, 1.0, 45.0 + f64::from(k)]),
+                0.0,
+                [0.4, 1.0, 0.4],
+                [1.0, 1.0, 1.0],
+            ));
+        }
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 5.2, 9.2]),
+                target_world: shift([0.0, 0.4, -1.2]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.2,
+                far: 80.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.60, 0.88, 0.32],
+                color: [1.0, 0.97, 0.90],
+                intensity: 2.6,
+                shadow_extent: 8.0,
+                shadow_far_extent: 18.0,
+                csm_split_distance: 12.0,
+                csm_max_distance: 32.0,
+                shadow_distance: 18.0,
+                shadow_focus_world: shift([0.0, 0.4, -1.0]),
+                stabilize_texels: true,
+            },
+            exposure: 1.05,
+            items: vec![DrawItem3d {
+                mesh: floor,
+                position_world: shift([0.0, 0.0, -1.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.52, 0.54, 0.58], 0.05, 0.78),
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            instanced_batches: vec![InstancedBatch3d {
+                mesh: pillar,
+                material: Material3d::pbr([1.0, 1.0, 1.0], 0.12, 0.42),
+                casts_shadow,
+                instances,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Render 100 visible + 20 culled tinted pillars in ONE instanced draw call.
+    let origin_scene = build_scene([0.0, 0.0, 0.0], true);
+    let (stats, _) = renderer
+        .render_frame(&mut gpu, &origin_scene, None)
+        .unwrap();
+    assert_eq!(stats.instanced_batches_drawn, 1);
+    assert_eq!(stats.instanced_instances_drawn, 100);
+    assert_eq!(stats.instanced_instances_culled, 20);
+    assert_eq!(
+        stats.forward_draws, 2,
+        "expected 1 floor + 1 hardware-instanced draw for 100 pillars, got {}",
+        stats.forward_draws
+    );
+    assert_eq!(
+        stats.shadow_draws, 2,
+        "expected 1 instanced shadow draw per CSM cascade (2 total), got {}",
+        stats.shadow_draws
+    );
+    let origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Verify all 3 distinct per-instance RGB tints rendered visibly on screen.
+    let mut red_px = 0usize;
+    let mut green_px = 0usize;
+    let mut blue_px = 0usize;
+    for px in origin_rgba.as_chunks::<4>().0 {
+        if px[0] > px[1].saturating_add(45) && px[0] > px[2].saturating_add(45) {
+            red_px += 1;
+        } else if px[1] > px[0].saturating_add(45) && px[1] > px[2].saturating_add(45) {
+            green_px += 1;
+        } else if px[2] > px[0].saturating_add(45) && px[2] > px[1].saturating_add(30) {
+            blue_px += 1;
+        }
+    }
+    assert!(
+        red_px > 400 && green_px > 400 && blue_px > 400,
+        "expected > 400 vivid R/G/B tinted instanced pillar pixels each, got R={red_px} G={green_px} B={blue_px}"
+    );
+
+    // 2. Verify hardware-instanced pillars cast directional CSM shadows onto the floor.
+    let no_shadow_scene = build_scene([0.0, 0.0, 0.0], false);
+    let (ns_stats, _) = renderer
+        .render_frame(&mut gpu, &no_shadow_scene, None)
+        .unwrap();
+    assert_eq!(ns_stats.shadow_draws, 0);
+    let no_shadow_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let shadow_darkened_px = origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(no_shadow_rgba.as_chunks::<4>().0.iter())
+        .filter(|(with_s, no_s)| {
+            let l_with = u16::from(with_s[0]) + u16::from(with_s[1]) + u16::from(with_s[2]);
+            let l_no = u16::from(no_s[0]) + u16::from(no_s[1]) + u16::from(no_s[2]);
+            l_no > l_with.saturating_add(36)
+        })
+        .count();
+    assert!(
+        shadow_darkened_px > 400,
+        "expected > 400 floor pixels shadowed by hardware-instanced batch, got {shadow_darkened_px}"
+    );
+
+    // 3. +100 km camera-relative f64 invariance proof on hardware-instanced batches!
+    //    (With world-grid shadow texel snapping off so arbitrary world shift doesn't change texel phase.)
+    let mut origin_unsnapped = origin_scene.clone();
+    origin_unsnapped.sun.stabilize_texels = false;
+    let _ = renderer
+        .render_frame(&mut gpu, &origin_unsnapped, None)
+        .unwrap();
+    let origin_unsnapped_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut far_scene = build_scene([100_000.0, -5_000.0, 100_000.0], true);
+    far_scene.sun.stabilize_texels = false;
+    let (far_stats, _) = renderer.render_frame(&mut gpu, &far_scene, None).unwrap();
+    assert_eq!(far_stats.instanced_instances_drawn, 100);
+    assert_eq!(far_stats.instanced_instances_culled, 20);
+    let far_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_far_diff = origin_unsnapped_rgba
+        .iter()
+        .zip(far_rgba.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_far_diff, 0,
+        "hardware-instanced 3D batch at +100km must be 100% bit-identical to origin, got max_diff={max_far_diff}"
+    );
+
+    // 4. Standalone Cel-outlined instanced batch with ZERO regular scene.items (instance_slice == None).
+    let mut cel_only_scene = origin_scene;
+    cel_only_scene.items.clear();
+    cel_only_scene.instanced_batches[0].material =
+        Material3d::cel([1.0, 1.0, 1.0], [0.9, 0.95, 1.0], 0.45);
+    let (cel_stats, _) = renderer
+        .render_frame(&mut gpu, &cel_only_scene, None)
+        .unwrap();
+    assert_eq!(cel_stats.forward_draws, 1);
+    assert_eq!(cel_stats.outline_draws, 1);
+    assert_eq!(cel_stats.instanced_batches_drawn, 1);
+    assert_eq!(cel_stats.instanced_instances_drawn, 100);
+
+    eprintln!(
+        "[gpu_3d_proof] instancing_ok: backend={:?} tier={:?} draws={} instances=100 culled=20 rgb=({red_px},{green_px},{blue_px}) shadow_px={shadow_darkened_px} 100km_exact=true cel_outline_draws={}",
+        gpu.capabilities().backend,
+        gpu.capabilities().tier,
+        stats.forward_draws,
+        cel_stats.outline_draws,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
