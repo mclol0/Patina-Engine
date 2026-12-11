@@ -1,27 +1,30 @@
 //! Transport-agnostic headless dedicated authoritative server host and open Prometheus / JSON
 //! metrics export (`#![forbid(unsafe_code)]`, pointer-width clean).
 //!
-//! Composes Patina's `ServerSessionManager`, `ReplicationServer`, `PeerRateLimiter`,
-//! `IntegrityHook`, and `NetReplayJournal` behind any [`TransportAdapter`] (native QUIC TLS 1.3, WebSocket fallback,
+//! Composes Patina's `ServerSessionManager`, a [`DedicatedSimHook`] game simulation,
+//! `PeerRateLimiter`, `IntegrityHook`, and `NetReplayJournal` behind any [`TransportAdapter`] (native QUIC TLS 1.3, WebSocket fallback,
 //! in-process simulator, or third-party transport) and exports scrapeable read-only metrics with
 //! zero Patina-run telemetry or phone-home.
 #![forbid(unsafe_code)]
 
 use crate::limits::{PeerRateLimiter, PeerRatePolicy};
-use crate::modes::{ShardLoadState, state_checksum};
+use crate::modes::ShardLoadState;
 use crate::presets::NetPresetConfig;
 use crate::replay_evidence::{
-    IntegrityHook, IntegritySessionEvent, IntegrityVerdict, NetReplayJournal, ReplayJoin,
-    ReplayJournalHeader, ReplayLeave, ReplayPeerBinding, ReplayReviewIntegrityHook,
+    IntegrityHook, IntegritySessionEvent, IntegrityVerdict, MAX_REPLAY_FRAME_EVENT_BYTES,
+    NetReplayFrame, NetReplayJournal, ReplayEvent, ReplayJournalHeader, ReplayReviewIntegrityHook,
     TickNetTelemetry, verify_and_bisect_replay,
 };
 use crate::replication::{
-    InterestScope, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationServer, SnapshotDelta,
+    AnomalyEvent, MoveInput2d, ReplicatedId, ReplicationServer, SnapshotDelta,
 };
 use crate::session::{
     AssignRefusal, RejectCode, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
 };
 use crate::session_client::{SessionClient, SessionEvent, SessionTarget};
+use crate::sim_hook::{
+    BuiltInMoveSim, DedicatedSimHook, MAX_CHECKPOINT_BYTES, SimInputOutcome, encode_b64,
+};
 use crate::sim_transport::NetProfile;
 use crate::traits::{
     AllowAllLocalAuth, Authenticator, Lane, NetError, PeerId, PlayerId, TransportAdapter,
@@ -144,7 +147,7 @@ impl ServerMetricsSnapshot {
 #[derive(Clone, Debug)]
 struct ConnectedPeerSlot {
     player: PlayerId,
-    entity: ReplicatedId,
+    entity: Option<ReplicatedId>,
     /// Sequence number of the next state delta sent to this peer.
     next_state_seq: u32,
     packets_in: u64,
@@ -152,6 +155,15 @@ struct ConnectedPeerSlot {
     packets_out: u64,
     bytes_out: u64,
     anomalies: u32,
+}
+
+/// An accepted input waiting for its tick.
+struct PendingInput {
+    peer: PeerId,
+    input_tick: u64,
+    payload: Vec<u8>,
+    /// Order of arrival, the last tie-breaker when sorting.
+    arrival: u64,
 }
 
 /// The session policy a [`DedicatedServerHost`] enforces for `preset`. Clients need its
@@ -168,34 +180,45 @@ pub fn dedicated_session_policy(preset: &NetPresetConfig) -> ServerPolicy {
     }
 }
 
-/// Reusable headless authoritative server host driving any [`TransportAdapter`].
+/// Reusable headless authoritative server host driving any [`TransportAdapter`] and any
+/// [`DedicatedSimHook`] game simulation ([`BuiltInMoveSim`] by default).
 ///
 /// A connected peer becomes a player only after the session handshake: exact version, schema,
 /// content and mode match, encrypted transport unless the preset allows plaintext, and the
-/// game's [`Authenticator`]. The player's avatar spawns then, `Welcome` names it, and inputs are
-/// accepted only in sequence after that. Snapshots go out as `StateDelta` messages stamped with
-/// the session's replication epoch.
-pub struct DedicatedServerHost {
+/// game's [`Authenticator`]. The simulation then places the player, `Welcome` names the entity
+/// it controls, and inputs are accepted only in sequence after that. Snapshots go out as
+/// `StateDelta` messages stamped with the session's replication epoch.
+///
+/// Every tick is recorded in a version 3 [`NetReplayJournal`]: what the simulation was given,
+/// in order, and its checksum after. [`crate::verify_and_bisect_replay_with`] replays it.
+pub struct DedicatedServerHost<S: DedicatedSimHook = BuiltInMoveSim> {
     pub name: String,
     pub preset: NetPresetConfig,
     pub sessions: ServerSessionManager,
-    pub replication: ReplicationServer,
     pub limiter: PeerRateLimiter,
     pub integrity: ReplayReviewIntegrityHook,
     pub journal: NetReplayJournal,
     pub tick: u64,
     pub rate_limited_packets: u64,
+    sim: S,
     peers: BTreeMap<PeerId, ConnectedPeerSlot>,
     policy: ServerPolicy,
     authenticator: Box<dyn Authenticator>,
-    next_entity_id: u64,
     /// Inputs accepted while admitting peers before tick 1, applied on the next `step`.
-    deferred_inputs: Vec<(PeerId, MoveInput2d)>,
+    deferred_inputs: Vec<PendingInput>,
+    arrivals: u64,
     tick_us_ring: VecDeque<u64>,
     inbound_scratch: Vec<TransportEvent>,
-    /// Roster changes since the last recorded frame, written with it.
-    pending_joins: Vec<ReplayJoin>,
-    pending_leaves: Vec<ReplayLeave>,
+    /// What the simulation was given since the last recorded frame, and their journal cost.
+    pending_events: Vec<ReplayEvent>,
+    pending_event_bytes: usize,
+    /// The tick whose frame records what happens now: the current tick inside `step` before
+    /// its frame is recorded, the next one otherwise.
+    recording_tick: u64,
+    anomalies_total: u64,
+    journal_restarts: u64,
+    /// Set when the simulation could not give a checkpoint; recording then stops.
+    journal_error: Option<String>,
     /// Set when the host has no safe session key: every connection is then refused with this.
     refusing: Option<String>,
 }
@@ -217,20 +240,37 @@ fn session_secret_key() -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-impl DedicatedServerHost {
+impl DedicatedServerHost<BuiltInMoveSim> {
     #[must_use]
-    /// A host for `preset`. On native targets its session secrets are keyed with 32 bytes of OS
-    /// randomness, so resume secrets cannot be guessed.
+    /// A host for `preset` running the built-in 2D movement simulation. On native targets its
+    /// session secrets are keyed with 32 bytes of OS randomness, so resume secrets cannot be
+    /// guessed.
     ///
     /// If the OS has no randomness to give, the host fails closed: it refuses every connection,
     /// and [`Self::refusal_reason`] says why. A server binary should check that before it binds.
     pub fn new(name: impl Into<String>, preset: NetPresetConfig) -> Self {
-        Self::with_key_source(name, preset, session_secret_key())
+        let sim = BuiltInMoveSim::new(preset.view_radius, preset.max_visible_entities as usize);
+        Self::with_sim(name, preset, sim)
+    }
+
+    /// The built-in simulation's replication server.
+    #[must_use]
+    pub fn replication(&self) -> &ReplicationServer {
+        self.sim.replication()
+    }
+}
+
+impl<S: DedicatedSimHook> DedicatedServerHost<S> {
+    /// A host for `preset` running the game's simulation `sim`; see [`DedicatedServerHost::new`].
+    #[must_use]
+    pub fn with_sim(name: impl Into<String>, preset: NetPresetConfig, sim: S) -> Self {
+        Self::with_key_source(name, preset, sim, session_secret_key())
     }
 
     fn with_key_source(
         name: impl Into<String>,
         preset: NetPresetConfig,
+        sim: S,
         key: Result<[u8; 32], String>,
     ) -> Self {
         let (key, refusing) = match key {
@@ -241,42 +281,54 @@ impl DedicatedServerHost {
             }
         };
         let max_peers = usize::try_from(preset.max_players.max(1)).unwrap_or(16);
-        let replication =
-            ReplicationServer::new(preset.view_radius, preset.max_visible_entities as usize);
         let limiter = PeerRateLimiter::new(PeerRatePolicy::default(), max_peers.max(16));
         let policy = dedicated_session_policy(&preset);
         // The journal names the session clients joined, as the ready line does.
-        let journal = NetReplayJournal::new(
-            ReplayJournalHeader {
-                protocol_version: policy.protocol_version,
-                schema_hash: policy.schema_hash,
-                content_hash: policy.content_hash,
-                seed: 0x2026_1211,
-                impairment_profile: NetProfile::Lan,
-                max_frames: 2048,
-            },
-            Vec::new(),
-            Vec::new(),
-        );
+        let header = ReplayJournalHeader {
+            protocol_version: policy.protocol_version,
+            schema_hash: policy.schema_hash,
+            content_hash: policy.content_hash,
+            seed: 0x2026_1211,
+            impairment_profile: NetProfile::Lan,
+            max_frames: 2048,
+        };
+        let (journal, journal_error) = match sim
+            .capture_checkpoint()
+            .and_then(|start| NetReplayJournal::for_sim(header, sim.sim_id(), &start))
+        {
+            Ok(journal) => (journal, None),
+            Err(e) => {
+                let why = format!("replay journal disabled: {e}");
+                log::error!("{why}");
+                (
+                    NetReplayJournal::new(header, Vec::new(), Vec::new()),
+                    Some(why),
+                )
+            }
+        };
         Self {
             name: name.into(),
             sessions: ServerSessionManager::with_secret_key(policy.clone(), key),
             policy,
             authenticator: Box::new(AllowAllLocalAuth::default()),
             preset,
-            replication,
             limiter,
             integrity: ReplayReviewIntegrityHook::new(3, 8),
             journal,
             tick: 0,
             rate_limited_packets: 0,
+            sim,
             peers: BTreeMap::new(),
-            next_entity_id: 1,
             deferred_inputs: Vec::new(),
+            arrivals: 0,
             tick_us_ring: VecDeque::with_capacity(MAX_TICK_SAMPLES),
             inbound_scratch: Vec::new(),
-            pending_joins: Vec::new(),
-            pending_leaves: Vec::new(),
+            pending_events: Vec::new(),
+            pending_event_bytes: 0,
+            recording_tick: 1,
+            anomalies_total: 0,
+            journal_restarts: 0,
+            journal_error,
             refusing,
         }
     }
@@ -302,13 +354,60 @@ impl DedicatedServerHost {
         SessionTarget::from(&self.policy)
     }
 
-    /// Decide where an authenticated player goes, without changing anything yet.
-    fn place(
+    /// The game simulation.
+    #[must_use]
+    pub fn sim(&self) -> &S {
+        &self.sim
+    }
+
+    /// Change the simulation outside of inputs, such as spawning a world entity or taking over
+    /// a player crossing from another shard. The whole state after the change is recorded, so
+    /// the replay journal still replays.
+    pub fn edit_sim(&mut self, edit: impl FnOnce(&mut S)) {
+        edit(&mut self.sim);
+        match self.sim.capture_checkpoint() {
+            Ok(bytes) => self.record_event(ReplayEvent::Restore {
+                checkpoint: encode_b64(&bytes),
+            }),
+            Err(e) => self.stop_journal(&e),
+        }
+    }
+
+    /// Why the replay journal stopped recording, if it did: the simulation could not give a
+    /// checkpoint.
+    #[must_use]
+    pub fn journal_error(&self) -> Option<&str> {
+        self.journal_error.as_deref()
+    }
+
+    /// How often a tick recorded more than [`MAX_REPLAY_FRAME_EVENT_BYTES`], so the journal
+    /// started again from the state after it.
+    #[must_use]
+    pub fn journal_restarts(&self) -> u64 {
+        self.journal_restarts
+    }
+
+    fn stop_journal(&mut self, error: &NetError) {
+        if self.journal_error.is_none() {
+            let why = format!("replay journal stopped at tick {}: {error}", self.tick);
+            log::error!("{why}");
+            self.journal_error = Some(why);
+        }
+    }
+
+    fn record_event(&mut self, event: ReplayEvent) {
+        if self.journal_error.is_none() {
+            self.pending_event_bytes = self.pending_event_bytes.saturating_add(event.cost());
+            self.pending_events.push(event);
+        }
+    }
+
+    /// Whether `player` fits: the server has room and the player is not already connected.
+    fn check_room(
         peers: &BTreeMap<PeerId, ConnectedPeerSlot>,
         cap: usize,
-        next_entity_id: u64,
         player: PlayerId,
-    ) -> Result<ReplicatedId, AssignRefusal> {
+    ) -> Result<(), AssignRefusal> {
         if peers.len() >= cap {
             return Err(AssignRefusal {
                 code: RejectCode::ServerFull,
@@ -321,38 +420,16 @@ impl DedicatedServerHost {
                 detail: format!("player {} is already connected", player.0),
             });
         }
-        // Refuse rather than reuse an entity ID after u32::MAX.
-        u32::try_from(next_entity_id)
-            .map(ReplicatedId)
-            .map_err(|_| AssignRefusal {
-                code: RejectCode::ServerFull,
-                detail: "no free replicated entity ID".into(),
-            })
+        Ok(())
     }
 
-    /// Spawn an admitted player's avatar and record it in the replay journal: in the starting
-    /// roster before the first frame, as a join afterwards.
-    fn spawn_player(&mut self, peer: PeerId, player: PlayerId, entity: ReplicatedId) {
-        self.next_entity_id = u64::from(entity.0).saturating_add(1);
-        let start_x = (entity.0.saturating_sub(1) as f32) * 24.0;
-        let avatar = ReplicatedState2d::from_pixels(
+    /// Track a player the simulation placed, and record the join.
+    fn register_player(&mut self, peer: PeerId, player: PlayerId, entity: Option<ReplicatedId>) {
+        self.record_event(ReplayEvent::Join {
+            peer,
+            player,
             entity,
-            [start_x, 0.0],
-            [0.0, 0.0],
-            100,
-            0,
-            Some(player),
-            InterestScope::SpatialPublic,
-        );
-        self.replication.add_peer(peer, player, 1, [start_x, 0.0]);
-        self.replication.upsert_entity(avatar);
-        let binding = ReplayPeerBinding::new(peer, player, 1, entity);
-        if self.journal.frames.is_empty() {
-            self.journal.peers.push(binding);
-            self.journal.initial_entities.push(avatar);
-        } else {
-            self.pending_joins.push(ReplayJoin { binding, avatar });
-        }
+        });
         let _ = self
             .integrity
             .on_event(&IntegritySessionEvent::SessionStarted { player, peer });
@@ -374,11 +451,8 @@ impl DedicatedServerHost {
     /// Remove every trace of a peer. Idempotent: a refused peer's later `Disconnected` is a no-op.
     fn cleanup_peer(&mut self, peer: PeerId) {
         if let Some(slot) = self.peers.remove(&peer) {
-            self.replication.despawn_entity(slot.entity);
-            self.pending_leaves.push(ReplayLeave {
-                peer,
-                entity: slot.entity,
-            });
+            self.sim.remove(peer, self.recording_tick);
+            self.record_event(ReplayEvent::Leave { peer });
             let _ = self
                 .integrity
                 .on_event(&IntegritySessionEvent::SessionEnded {
@@ -386,7 +460,6 @@ impl DedicatedServerHost {
                     peer,
                 });
         }
-        self.replication.remove_peer(peer);
         self.limiter.remove_peer(peer);
         self.sessions.on_disconnected(peer);
     }
@@ -426,7 +499,7 @@ impl DedicatedServerHost {
         transport: &mut dyn TransportAdapter,
         events: Vec<TransportEvent>,
         now_ms: u64,
-        inputs: &mut Vec<(PeerId, MoveInput2d)>,
+        inputs: &mut Vec<PendingInput>,
     ) -> u32 {
         let mut bytes_in = 0u32;
         for event in events {
@@ -460,10 +533,17 @@ impl DedicatedServerHost {
                             .bytes_in
                             .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
                     }
-                    if let Some(input) =
+                    if let Some((input_tick, payload)) =
                         self.on_session_message(transport, peer, lane, &payload, now_ms)
                     {
-                        inputs.push((peer, input));
+                        let arrival = self.arrivals;
+                        self.arrivals = self.arrivals.wrapping_add(1);
+                        inputs.push(PendingInput {
+                            peer,
+                            input_tick,
+                            payload,
+                            arrival,
+                        });
                     }
                 }
             }
@@ -477,7 +557,7 @@ impl DedicatedServerHost {
     }
 
     /// One message through the session layer: answer the handshake, admit the player when it
-    /// completes, refuse it when it fails, and return an accepted movement input.
+    /// completes, refuse it when it fails, and return an accepted input's tick and payload.
     fn on_session_message(
         &mut self,
         transport: &mut dyn TransportAdapter,
@@ -485,16 +565,17 @@ impl DedicatedServerHost {
         lane: Lane,
         payload: &[u8],
         now_ms: u64,
-    ) -> Option<MoveInput2d> {
+    ) -> Option<(u64, Vec<u8>)> {
         let security = transport.peer_security(peer);
         let cap = usize::try_from(self.policy.max_players).unwrap_or(usize::MAX);
+        let tick = self.recording_tick;
         let mut placed = None;
         let outcome = {
             let Self {
                 sessions,
                 authenticator,
                 peers,
-                next_entity_id,
+                sim,
                 ..
             } = self;
             sessions.on_message_assigning(
@@ -505,16 +586,17 @@ impl DedicatedServerHost {
                 &security,
                 authenticator.as_mut(),
                 &mut |peer, player| {
-                    let entity = Self::place(peers, cap, *next_entity_id, player)?;
+                    Self::check_room(peers, cap, player)?;
+                    let entity = sim.admit(peer, player, tick)?;
                     placed = Some((peer, player, entity));
-                    Ok(Some(entity))
+                    Ok(entity)
                 },
             )
         };
         // The session layer counts and drops bad packets instead of failing.
         let (replies, accepted) = outcome.ok()?;
         if let Some((peer, player, entity)) = placed {
-            self.spawn_player(peer, player, entity);
+            self.register_player(peer, player, entity);
         }
         let mut refusal = None;
         for (reply_lane, reply) in &replies {
@@ -532,67 +614,67 @@ impl DedicatedServerHost {
             self.cleanup_peer(peer);
             return None;
         }
-        let (_player, _tick, input) = accepted?;
-        MoveInput2d::decode(&input).ok()
+        let (_player, input_tick, input) = accepted?;
+        Some((input_tick, input))
     }
 
     /// Advances one authoritative server tick over `transport` at millisecond clock `now_ms`.
     pub fn step(&mut self, transport: &mut dyn TransportAdapter, now_ms: u64) {
         let t0 = web_time::Instant::now();
         self.tick = self.tick.saturating_add(1);
-        self.replication.tick = self.tick;
-
+        self.recording_tick = self.tick;
         self.sessions.server_tick = self.tick;
 
         self.inbound_scratch.clear();
         transport.poll(now_ms, &mut self.inbound_scratch);
         let events = std::mem::take(&mut self.inbound_scratch);
-
-        let mut tick_inputs = Vec::new();
-        let mut tick_bytes_out = 0u32;
-        let anomalies_before = self.replication.anomalies_total;
-        let mut tick_anomalies = Vec::new();
         let mut inputs = std::mem::take(&mut self.deferred_inputs);
         let tick_bytes_in = self.handle_events(transport, events, now_ms, &mut inputs);
-        // Apply in the order the replay journal records them: by peer (each peer has one
-        // avatar), then input tick. Arrival order varies with UDP reordering; replay must not.
-        inputs.sort_by_key(|(peer, input)| (*peer, input.tick));
-        for (peer, input) in inputs {
-            if let Some(slot) = self.peers.get(&peer) {
-                let entity = slot.entity;
-                let before = self.replication.anomalies_total;
-                let _ = self.replication.apply_client_input(peer, entity, input);
-                // Taken per input: the replication server keeps only recent anomalies.
-                tick_anomalies.extend(self.replication.anomalies_since(before).cloned());
-                tick_inputs.push((peer, entity, input));
-            }
-        }
 
-        // Feed any new anomalies through the game-owned IntegrityHook.
-        let mut refuse_peers = Vec::new();
-        for anomaly in tick_anomalies {
-            if let Some((&peer, slot)) = self
-                .peers
-                .iter_mut()
-                .find(|(_, s)| s.player == anomaly.player)
-            {
-                slot.anomalies = slot.anomalies.saturating_add(1);
-                if let IntegrityVerdict::RefuseSession { reason, .. } = self
-                    .integrity
-                    .on_event(&IntegritySessionEvent::ServerAnomaly { anomaly })
-                {
-                    refuse_peers.push((peer, reason));
-                }
+        // Apply in a fixed order, which the journal records: by peer, then the client's input
+        // tick, then arrival. Arrival order varies with UDP reordering; replay must not.
+        inputs.sort_by_key(|i| (i.peer, i.input_tick, i.arrival));
+        let mut anomalies = Vec::new();
+        for input in inputs {
+            if !self.peers.contains_key(&input.peer) {
+                continue;
+            }
+            let outcome = self.sim.apply_input(
+                input.peer,
+                input.input_tick,
+                &input.payload,
+                self.tick,
+                &mut anomalies,
+            );
+            if outcome == SimInputOutcome::Applied {
+                self.record_event(ReplayEvent::Input {
+                    peer: input.peer,
+                    input_tick: input.input_tick,
+                    payload: encode_b64(&input.payload),
+                });
             }
         }
-        for (peer, reason) in refuse_peers {
+        // A player the integrity hook refuses over its inputs leaves before the tick steps,
+        // and the journal records the leave there.
+        let mut new_anomalies = u32::try_from(anomalies.len()).unwrap_or(u32::MAX);
+        for (peer, reason) in self.judge(std::mem::take(&mut anomalies)) {
             transport.disconnect(peer, &reason);
             self.cleanup_peer(peer);
         }
+        self.sim.step_tick(self.tick, &mut anomalies);
+        let checksum = self.sim.state_checksum(self.tick);
+        // One refused over the step's own anomalies leaves at the start of the next tick.
+        new_anomalies =
+            new_anomalies.saturating_add(u32::try_from(anomalies.len()).unwrap_or(u32::MAX));
+        let refuse_peers = self.judge(anomalies);
 
-        // Broadcast interest-filtered bitpacked snapshots to every connected peer.
+        // Send each remaining player its state.
+        let mut tick_bytes_out = 0u32;
         let peer_ids: Vec<PeerId> = self.peers.keys().copied().collect();
         for peer in peer_ids {
+            if refuse_peers.iter().any(|(p, _)| *p == peer) {
+                continue;
+            }
             let (Some(epoch), Some(slot)) =
                 (self.sessions.peer_epoch(peer), self.peers.get_mut(&peer))
             else {
@@ -600,8 +682,7 @@ impl DedicatedServerHost {
             };
             let seq = slot.next_state_seq;
             slot.next_state_seq = seq.wrapping_add(1);
-            if let Ok(delta) = self.replication.build_snapshot_for_peer(peer)
-                && let Ok(snapshot) = delta.encode()
+            if let Some(snapshot) = self.sim.snapshot_for(peer, self.tick)
                 && let Ok(wire) = (SessionMessage::StateDelta {
                     seq,
                     epoch,
@@ -611,9 +692,9 @@ impl DedicatedServerHost {
                 .encode()
                 && transport.send(peer, Lane::StateUnreliable, &wire).is_ok()
             {
-                let wlen = u64::try_from(wire.len()).unwrap_or(0);
+                let wlen = u64::try_from(wire.len()).unwrap_or(u64::MAX);
                 tick_bytes_out =
-                    tick_bytes_out.saturating_add(u32::try_from(wire.len()).unwrap_or(0));
+                    tick_bytes_out.saturating_add(u32::try_from(wire.len()).unwrap_or(u32::MAX));
                 if let Some(slot) = self.peers.get_mut(&peer) {
                     slot.packets_out = slot.packets_out.saturating_add(1);
                     slot.bytes_out = slot.bytes_out.saturating_add(wlen);
@@ -621,41 +702,107 @@ impl DedicatedServerHost {
             }
         }
 
-        // Record authoritative tick digest + telemetry into the replay journal.
-        let states: Vec<ReplicatedState2d> = self
-            .replication
-            .entity_ids()
-            .filter_map(|id| self.replication.entity(id).copied())
-            .collect();
-        let csum = state_checksum(self.tick, &states);
-        let new_anoms = u32::try_from(
-            self.replication
-                .anomalies_total
-                .saturating_sub(anomalies_before),
-        )
-        .unwrap_or(u32::MAX);
-        let joins = std::mem::take(&mut self.pending_joins);
-        let leaves = std::mem::take(&mut self.pending_leaves);
-        self.journal.record_frame_with_roster(
-            self.tick,
-            joins,
-            tick_inputs,
-            leaves,
-            csum,
+        self.record_frame(
+            checksum,
             TickNetTelemetry {
                 bytes_in: tick_bytes_in,
                 bytes_out: tick_bytes_out,
                 reconciliations: 0,
-                anomalies: new_anoms,
+                anomalies: new_anomalies,
                 median_rtt_ms: 0,
             },
         );
+        // Removals from here on belong to the next tick's frame.
+        self.recording_tick = self.tick.saturating_add(1);
+        for (peer, reason) in refuse_peers {
+            transport.disconnect(peer, &reason);
+            self.cleanup_peer(peer);
+        }
 
         let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         if self.tick_us_ring.len() >= MAX_TICK_SAMPLES {
             self.tick_us_ring.pop_front();
         }
         self.tick_us_ring.push_back(us);
+    }
+
+    /// Count each anomaly against its player and pass it to the integrity hook. Returns the
+    /// players the hook refuses, each once.
+    fn judge(&mut self, anomalies: Vec<AnomalyEvent>) -> Vec<(PeerId, String)> {
+        self.anomalies_total = self
+            .anomalies_total
+            .saturating_add(u64::try_from(anomalies.len()).unwrap_or(u64::MAX));
+        let mut refuse: Vec<(PeerId, String)> = Vec::new();
+        for anomaly in anomalies {
+            if let Some((&peer, slot)) = self
+                .peers
+                .iter_mut()
+                .find(|(_, s)| s.player == anomaly.player)
+            {
+                slot.anomalies = slot.anomalies.saturating_add(1);
+                if let IntegrityVerdict::RefuseSession { reason, .. } = self
+                    .integrity
+                    .on_event(&IntegritySessionEvent::ServerAnomaly { anomaly })
+                    && !refuse.iter().any(|(p, _)| *p == peer)
+                {
+                    refuse.push((peer, reason));
+                }
+            }
+        }
+        refuse
+    }
+
+    /// Record this tick's events and checksum. A tick over [`MAX_REPLAY_FRAME_EVENT_BYTES`]
+    /// restarts the journal from the state after it instead.
+    fn record_frame(&mut self, checksum: String, telemetry: TickNetTelemetry) {
+        let events = std::mem::take(&mut self.pending_events);
+        let cost = std::mem::take(&mut self.pending_event_bytes);
+        if self.journal_error.is_some() {
+            return;
+        }
+        if cost > MAX_REPLAY_FRAME_EVENT_BYTES {
+            match self.sim.capture_checkpoint() {
+                Ok(bytes) => {
+                    self.journal.restart_from(&bytes);
+                    self.journal_restarts = self.journal_restarts.saturating_add(1);
+                }
+                Err(e) => self.stop_journal(&e),
+            }
+            return;
+        }
+        let checkpoint = if self.journal.wants_checkpoint(self.tick) {
+            match self.sim.capture_checkpoint() {
+                Ok(bytes) if bytes.len() <= MAX_CHECKPOINT_BYTES => Some(bytes),
+                Ok(bytes) => {
+                    self.stop_journal(&NetError::Rejected {
+                        code: "invalid_checkpoint",
+                        detail: format!(
+                            "{}-byte checkpoint exceeds the {MAX_CHECKPOINT_BYTES}-byte cap",
+                            bytes.len()
+                        ),
+                    });
+                    return;
+                }
+                Err(e) => {
+                    self.stop_journal(&e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.journal.record_sim_frame(
+            NetReplayFrame {
+                tick: self.tick,
+                inputs: Vec::new(),
+                server_checksum: checksum,
+                telemetry,
+                joins: Vec::new(),
+                leaves: Vec::new(),
+                events,
+            },
+            checkpoint,
+        );
     }
 
     /// Builds a read-only operational metrics snapshot for Prometheus/JSON scraping & MCP.
@@ -696,7 +843,7 @@ impl DedicatedServerHost {
             per_peer.push(PeerMetricsRow {
                 peer_id: peer.0,
                 player_id: slot.player.0,
-                entity_id: slot.entity.0,
+                entity_id: slot.entity.map_or(0, |e| e.0),
                 packets_in: slot.packets_in,
                 bytes_in: slot.bytes_in,
                 packets_out: slot.packets_out,
@@ -728,7 +875,7 @@ impl DedicatedServerHost {
             total_bytes_in,
             total_bytes_out,
             rate_limited_packets: self.rate_limited_packets,
-            anomalies_recorded: self.replication.anomalies_total,
+            anomalies_recorded: self.anomalies_total,
             shedding_state,
             per_peer,
         }
@@ -927,6 +1074,8 @@ mod tests {
         assert!(rep.prometheus_text.contains("patina_net_active_peers 1"));
     }
 
+    use crate::replay_evidence::verify_and_bisect_replay_with;
+    use crate::replication::{InterestScope, ReplicatedState2d};
     use crate::session::{ClientSession, DEFAULT_HANDSHAKE_TIMEOUT_MS};
     use crate::traits::{AuthRefusal, ConnectionFacts, TransportSecurity, TransportStats};
 
@@ -999,7 +1148,7 @@ mod tests {
     }
 
     impl Player {
-        fn new(host: &DedicatedServerHost, peer: u64) -> Self {
+        fn new<S: DedicatedSimHook>(host: &DedicatedServerHost<S>, peer: u64) -> Self {
             let target = host.session_target();
             Self::with_schema(peer, target.schema_hash, target)
         }
@@ -1057,11 +1206,19 @@ mod tests {
                 .expect("player is active");
             message(self.peer, Lane::InputUnreliable, &frame)
         }
+
+        fn raw_input(&mut self, tick: u64, payload: &[u8]) -> TransportEvent {
+            let frame = self
+                .session
+                .make_input_frame(tick, payload.to_vec())
+                .expect("player is active");
+            message(self.peer, Lane::InputUnreliable, &frame)
+        }
     }
 
     /// Run handshakes before tick 1 until every player is welcomed or refused.
-    fn join_before_start(
-        host: &mut DedicatedServerHost,
+    fn join_before_start<S: DedicatedSimHook>(
+        host: &mut DedicatedServerHost<S>,
         t: &mut Scripted,
         players: &mut [&mut Player],
     ) {
@@ -1088,7 +1245,16 @@ mod tests {
     }
 
     fn entity_count(host: &DedicatedServerHost) -> usize {
-        host.replication.entity_ids().count()
+        host.replication().entity_ids().count()
+    }
+
+    /// Inputs a version 3 frame recorded.
+    fn recorded_inputs(frame: &NetReplayFrame) -> usize {
+        frame
+            .events
+            .iter()
+            .filter(|e| matches!(e, ReplayEvent::Input { .. }))
+            .count()
     }
 
     /// The replication server keeps only its 256 most recent anomalies. Every later anomaly must
@@ -1107,7 +1273,7 @@ mod tests {
             assert!(
                 tick <= 300,
                 "hostile peer never refused: total {} slot {}",
-                host.replication.anomalies_total,
+                host.replication().anomalies_total,
                 host.peers[&PeerId(2)].anomalies
             );
             t.inbound = vec![p2.input(tick, i8::MIN), p1.input(tick, 0)];
@@ -1115,12 +1281,12 @@ mod tests {
         }
         assert_eq!(tick, 300, "refused at the 300th anomaly");
         assert!(t.disconnected.iter().any(|(p, _)| *p == PeerId(2)));
-        assert_eq!(host.replication.anomalies_total, 300);
+        assert_eq!(host.replication().anomalies_total, 300);
         assert_eq!(
-            host.replication.anomalies.len(),
+            host.replication().anomalies.len(),
             crate::replication::MAX_RECENT_ANOMALIES
         );
-        assert_eq!(host.replication.anomalies.back().unwrap().tick, 300);
+        assert_eq!(host.replication().anomalies.back().unwrap().tick, 300);
         assert_eq!(host.metrics_snapshot(&t).anomalies_recorded, 300);
         assert_eq!(host.journal.frames.back().unwrap().telemetry.anomalies, 1);
     }
@@ -1133,8 +1299,8 @@ mod tests {
         join_before_start(&mut host, &mut t, &mut [&mut p1, &mut p2]);
         assert!(p1.active() && p2.active());
         host.step(&mut t, 0);
-        let hostile = host.peers[&PeerId(2)].entity;
-        assert_eq!(host.replication.peer_count(), 2);
+        let hostile = host.peers[&PeerId(2)].entity.unwrap();
+        assert_eq!(host.replication().peer_count(), 2);
         assert!(
             last_snapshot_for(&t, PeerId(1))
                 .upserts
@@ -1151,8 +1317,8 @@ mod tests {
             host.step(&mut t, tick * 16);
         }
         assert!(t.disconnected.iter().any(|(p, _)| *p == PeerId(2)));
-        assert_eq!(host.replication.peer_count(), 1);
-        assert!(host.replication.entity(hostile).is_none());
+        assert_eq!(host.replication().peer_count(), 1);
+        assert!(host.replication().entity(hostile).is_none());
         // Without client acks every snapshot is full, so a despawn shows as absence.
         let snap = last_snapshot_for(&t, PeerId(1));
         assert!(
@@ -1174,7 +1340,7 @@ mod tests {
             reason: "closed".into(),
         }];
         host.step(&mut t, 1016);
-        assert_eq!(host.replication.peer_count(), 0);
+        assert_eq!(host.replication().peer_count(), 0);
         assert_eq!(host.peer_count(), 0);
         assert_eq!(host.sessions.peer_state(PeerId(1)), SessionState::Closed);
         assert!(verify_and_bisect_replay(&host.journal).verified);
@@ -1225,6 +1391,7 @@ mod tests {
         let mut host = DedicatedServerHost::with_key_source(
             "no-entropy",
             Net::coop().dedicated(),
+            BuiltInMoveSim::for_replay(),
             Err("no randomness".into()),
         );
         assert_eq!(host.refusal_reason(), Some("no randomness"));
@@ -1266,11 +1433,11 @@ mod tests {
         join_before_start(&mut host, &mut t, &mut [&mut p1]);
         t.inbound = vec![p1.input(1, 127)];
         host.accept_pending_connections(&mut t, 0);
-        let entity = host.peers[&PeerId(1)].entity;
-        let before = host.replication.entity(entity).unwrap().pos_x_q64;
+        let entity = host.peers[&PeerId(1)].entity.unwrap();
+        let before = host.replication().entity(entity).unwrap().pos_x_q64;
         host.step(&mut t, 16);
-        assert_ne!(host.replication.entity(entity).unwrap().pos_x_q64, before);
-        assert_eq!(host.journal.frames[0].inputs.len(), 1);
+        assert_ne!(host.replication().entity(entity).unwrap().pos_x_q64, before);
+        assert_eq!(recorded_inputs(&host.journal.frames[0]), 1);
     }
 
     #[test]
@@ -1285,6 +1452,7 @@ mod tests {
         let mut p3 = Player::new(&host, 3);
         join_before_start(&mut host, &mut t, &mut [&mut p1]);
         host.step(&mut t, 0);
+        let start = host.journal.initial_checkpoint.clone();
         for tick in 2..=30u64 {
             let mut events = vec![p1.input(tick, 90)];
             events.extend(p1.read(&t));
@@ -1312,16 +1480,21 @@ mod tests {
             assert!(result.verified, "tick {tick}: {result:?}");
         }
         assert!(p3.active());
-        // Eviction folded the early frames, including peer 2's join and leave, into the base.
-        assert_eq!(host.journal.frames.len(), 8);
-        assert!(host.journal.peers.iter().all(|p| p.peer != PeerId(2)));
+        // Eviction moved the start up to a checkpoint past peer 2's join and leave.
         assert!(
-            host.journal
-                .frames
-                .iter()
-                .any(|f| f.joins.iter().any(|j| j.binding.peer == PeerId(3)))
+            host.journal.frames.len() <= 8,
+            "{}",
+            host.journal.frames.len()
         );
-        assert!(host.journal.peers.iter().any(|p| p.last_input_tick > 0));
+        assert_ne!(host.journal.initial_checkpoint, start);
+        let joined = |peer: PeerId| {
+            host.journal.frames.iter().any(|f| {
+                f.events
+                    .iter()
+                    .any(|e| matches!(e, ReplayEvent::Join { peer: p, .. } if *p == peer))
+            })
+        };
+        assert!(joined(PeerId(3)) && !joined(PeerId(2)));
         let parsed =
             NetReplayJournal::from_json_str(&host.journal.to_json_string().unwrap()).unwrap();
         assert!(verify_and_bisect_replay(&parsed).verified);
@@ -1330,7 +1503,7 @@ mod tests {
     #[test]
     fn exhausted_entity_ids_refuse_the_player_instead_of_reusing_one() {
         let mut host = DedicatedServerHost::new("ids", Net::coop().dedicated());
-        host.next_entity_id = u64::from(u32::MAX) + 1;
+        host.sim.exhaust_entity_ids();
         let mut t = Scripted::default();
         let mut p9 = Player::new(&host, 9);
         join_before_start(&mut host, &mut t, &mut [&mut p9]);
@@ -1375,7 +1548,7 @@ mod tests {
         assert_eq!(entity_count(&host), 0);
         assert!(host.sessions.dropped_pre_active >= 1);
         assert!(t.sent.is_empty(), "{:?}", t.sent);
-        assert!(host.journal.frames[0].inputs.is_empty());
+        assert_eq!(recorded_inputs(&host.journal.frames[0]), 0);
     }
 
     struct RefuseAll;
@@ -1442,22 +1615,27 @@ mod tests {
         assert!(player.active());
     }
 
-    /// UDP can deliver a later input first. The host must apply a tick's inputs in the order the
-    /// journal records them, or the replay of honest, reordered traffic diverges.
+    /// UDP can deliver a later input first. A tick's inputs are applied in a fixed order, so
+    /// the same inputs give the same state however they arrived, and the journal replays.
     #[test]
-    fn reordered_inputs_within_a_tick_replay_identically() {
-        let mut host = DedicatedServerHost::new("reorder", Net::coop().dedicated());
-        let mut t = Scripted::default();
-        let mut p1 = Player::new(&host, 1);
-        join_before_start(&mut host, &mut t, &mut [&mut p1]);
-        let first = p1.input(1, 127);
-        let second = p1.input(2, 127);
-        t.inbound = vec![second, first];
-        host.step(&mut t, 16);
-        assert_eq!(host.journal.frames[0].inputs.len(), 2);
-        let result = verify_and_bisect_replay(&host.journal);
-        assert!(result.verified, "{result:?}");
-        assert_eq!(result.first_divergent_tick, None);
+    fn reordered_inputs_within_a_tick_give_the_same_state_and_replay() {
+        let run = |reverse: bool| {
+            let mut host = DedicatedServerHost::new("reorder", Net::coop().dedicated());
+            let mut t = Scripted::default();
+            let mut p1 = Player::new(&host, 1);
+            join_before_start(&mut host, &mut t, &mut [&mut p1]);
+            let mut inputs = vec![p1.input(1, 127), p1.input(2, -30)];
+            if reverse {
+                inputs.reverse();
+            }
+            t.inbound = inputs;
+            host.step(&mut t, 16);
+            assert_eq!(recorded_inputs(&host.journal.frames[0]), 2);
+            let result = verify_and_bisect_replay(&host.journal);
+            assert!(result.verified, "{result:?}");
+            host.journal.frames[0].server_checksum.clone()
+        };
+        assert_eq!(run(false), run(true));
     }
 
     #[test]
@@ -1466,7 +1644,7 @@ mod tests {
         let mut t = Scripted::default();
         let mut p1 = Player::new(&host, 1);
         join_before_start(&mut host, &mut t, &mut [&mut p1]);
-        let avatar = host.peers[&PeerId(1)].entity;
+        let avatar = host.peers[&PeerId(1)].entity.unwrap();
         assert_eq!(p1.session.controlled_entity, Some(avatar));
 
         // The same input frame twice: the session's replay window drops the copy.
@@ -1474,7 +1652,7 @@ mod tests {
         t.inbound = vec![input.clone(), input];
         host.step(&mut t, 16);
         assert_eq!(host.sessions.dropped_replays, 1);
-        assert_eq!(host.journal.frames[0].inputs.len(), 1);
+        assert_eq!(recorded_inputs(&host.journal.frames[0]), 1);
 
         // Snapshots arrive as StateDelta messages the client's session accepts.
         let _ = p1.read(&t);
@@ -1485,5 +1663,310 @@ mod tests {
                 .iter()
                 .any(|e| e.id == avatar)
         );
+    }
+
+    /// A game's own simulation: opaque 8-byte inputs `[op, amount, 0...]`, a PRNG stepped each
+    /// tick, no controlled entity, and anomalies from inputs (`amount` 255) and from the step
+    /// (after `op` 3).
+    #[derive(Default)]
+    struct Arena {
+        rng: u64,
+        players: BTreeMap<PeerId, (PlayerId, u32, bool)>,
+    }
+
+    impl DedicatedSimHook for Arena {
+        fn sim_id(&self) -> &str {
+            "test.counter-arena.v1"
+        }
+        fn admit(
+            &mut self,
+            peer: PeerId,
+            player: PlayerId,
+            _tick: u64,
+        ) -> Result<Option<ReplicatedId>, AssignRefusal> {
+            if self.players.len() >= 3 {
+                return Err(AssignRefusal {
+                    code: RejectCode::ServerFull,
+                    detail: "arena full".into(),
+                });
+            }
+            self.players.insert(peer, (player, 0, false));
+            Ok(None)
+        }
+        fn remove(&mut self, peer: PeerId, _tick: u64) {
+            self.players.remove(&peer);
+        }
+        fn apply_input(
+            &mut self,
+            peer: PeerId,
+            input_tick: u64,
+            payload: &[u8],
+            _tick: u64,
+            anomalies: &mut Vec<AnomalyEvent>,
+        ) -> SimInputOutcome {
+            let (Some((player, score, cheat)), [op, amount, 0, 0, 0, 0, 0, 0]) =
+                (self.players.get_mut(&peer), payload)
+            else {
+                return SimInputOutcome::Ignored;
+            };
+            match op {
+                1 => *score = score.wrapping_add(u32::from(*amount)),
+                3 => *cheat = true,
+                _ => return SimInputOutcome::Ignored,
+            }
+            if *amount == 255 {
+                anomalies.push(AnomalyEvent {
+                    player: *player,
+                    tick: input_tick,
+                    code: "arena_amount",
+                    detail: "amount out of range".into(),
+                });
+            }
+            SimInputOutcome::Applied
+        }
+        fn step_tick(&mut self, tick: u64, anomalies: &mut Vec<AnomalyEvent>) {
+            self.rng ^= self.rng << 13 ^ tick;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            for (i, (player, score, cheat)) in self.players.values_mut().enumerate() {
+                let shift = u32::try_from(i).unwrap() * 2;
+                *score = score.wrapping_add(u32::try_from((self.rng >> shift) & 3).unwrap());
+                if *cheat {
+                    anomalies.push(AnomalyEvent {
+                        player: *player,
+                        tick,
+                        code: "arena_cheat",
+                        detail: "flagged by the step".into(),
+                    });
+                }
+            }
+        }
+        fn snapshot_for(&mut self, peer: PeerId, _tick: u64) -> Option<Vec<u8>> {
+            self.players.get(&peer).map(|p| p.1.to_le_bytes().to_vec())
+        }
+        fn state_checksum(&self, tick: u64) -> String {
+            let mut raw = tick.to_le_bytes().to_vec();
+            raw.extend_from_slice(&self.capture_checkpoint().unwrap());
+            engine_core::digest::sha256_hex(&raw)
+        }
+        fn capture_checkpoint(&self) -> Result<Vec<u8>, NetError> {
+            let mut w = self.rng.to_le_bytes().to_vec();
+            for (peer, (player, score, cheat)) in &self.players {
+                w.extend_from_slice(&peer.0.to_le_bytes());
+                w.extend_from_slice(&player.0.to_le_bytes());
+                w.extend_from_slice(&score.to_le_bytes());
+                w.push(u8::from(*cheat));
+            }
+            Ok(w)
+        }
+        fn restore_checkpoint(&mut self, bytes: &[u8]) -> Result<(), NetError> {
+            let bad = || NetError::Malformed {
+                reason: "bad arena checkpoint".into(),
+            };
+            let (rng, rest) = bytes.split_first_chunk::<8>().ok_or_else(bad)?;
+            if rest.len() % 21 != 0 {
+                return Err(bad());
+            }
+            self.rng = u64::from_le_bytes(*rng);
+            self.players = rest
+                .chunks(21)
+                .map(|c| {
+                    let u64_at = |at: usize| u64::from_le_bytes(c[at..at + 8].try_into().unwrap());
+                    let score = u32::from_le_bytes(c[16..20].try_into().unwrap());
+                    (PeerId(u64_at(0)), (PlayerId(u64_at(8)), score, c[20] == 1))
+                })
+                .collect();
+            Ok(())
+        }
+    }
+
+    /// A game simulation runs on the host and its version 3 journal replays and bisects:
+    /// opaque inputs, a mid-match join, a refusal over an input and one over the step, and
+    /// eviction past `max_frames`, through a JSON round trip.
+    #[test]
+    fn a_game_simulation_records_a_journal_that_replays_and_bisects() {
+        let mut preset = Net::coop().dedicated();
+        preset.max_players = 4;
+        let mut host = DedicatedServerHost::with_sim("arena", preset, Arena::default());
+        host.integrity = ReplayReviewIntegrityHook::new(1, 1);
+        host.journal.max_frames = 32;
+        let start = host.journal.initial_checkpoint.clone();
+        let mut t = Scripted::default();
+        let (mut p1, mut p2, mut p3) = (
+            Player::new(&host, 1),
+            Player::new(&host, 2),
+            Player::new(&host, 3),
+        );
+        join_before_start(&mut host, &mut t, &mut [&mut p1, &mut p2]);
+        assert!(p1.active() && p2.active());
+        assert_eq!(p1.session.controlled_entity, None);
+        for tick in 1..=200u64 {
+            let mut events = Vec::new();
+            for p in [&mut p1, &mut p2, &mut p3] {
+                events.extend(p.read(&t));
+            }
+            if tick == 100 {
+                events.extend(p3.hello());
+            }
+            let small = u8::try_from(tick % 7).unwrap();
+            let p2_op = if tick == 120 { 3 } else { 1 };
+            let p3_amount = if tick == 150 { 255 } else { 1 };
+            for (p, op, amount) in [
+                (&mut p1, 1, small),
+                (&mut p2, p2_op, 2),
+                (&mut p3, 1, p3_amount),
+            ] {
+                if p.active() {
+                    events.push(p.raw_input(tick, &[op, amount, 0, 0, 0, 0, 0, 0]));
+                }
+            }
+            t.inbound = events;
+            host.step(&mut t, tick * 16);
+            let result =
+                verify_and_bisect_replay_with(&host.journal, &mut Arena::default()).unwrap();
+            assert!(result.verified, "tick {tick}: {result:?}");
+        }
+        let refused: Vec<u64> = t.disconnected.iter().map(|(p, _)| p.0).collect();
+        assert_eq!(refused, [2, 3]);
+        assert_eq!(host.peer_ids(), [PeerId(1)]);
+        assert!(host.journal.frames.len() <= 32);
+        assert_ne!(host.journal.initial_checkpoint, start);
+        assert_eq!(host.journal_error(), None);
+
+        let parsed =
+            NetReplayJournal::from_json_str(&host.journal.to_json_string().unwrap()).unwrap();
+        let clean = verify_and_bisect_replay_with(&parsed, &mut Arena::default()).unwrap();
+        assert!(clean.verified, "{clean:?}");
+        assert_eq!(
+            clean.ticks_verified,
+            u64::try_from(parsed.frames.len()).unwrap()
+        );
+        let mut tampered = parsed.clone();
+        let frame = tampered.frames.iter_mut().find(|f| f.tick == 180).unwrap();
+        frame.server_checksum = "tampered".into();
+        let bisect = verify_and_bisect_replay_with(&tampered, &mut Arena::default()).unwrap();
+        assert_eq!(bisect.first_divergent_tick, Some(180));
+        assert!(!bisect.culprit_events.is_empty());
+        assert!(matches!(
+            verify_and_bisect_replay_with(&parsed, &mut BuiltInMoveSim::for_replay()),
+            Err(NetError::Rejected {
+                code: "sim_id_mismatch",
+                ..
+            })
+        ));
+        let without_sim = verify_and_bisect_replay(&parsed);
+        assert!(!without_sim.verified && without_sim.unverifiable.is_some());
+    }
+
+    /// A tick that records more than [`MAX_REPLAY_FRAME_EVENT_BYTES`] restarts the journal
+    /// from the state after it; play goes on and the journal still replays.
+    #[test]
+    fn a_tick_over_the_frame_cap_restarts_the_journal() {
+        let mut host = DedicatedServerHost::new("restart", Net::coop().dedicated());
+        let mut t = Scripted::default();
+        let mut p1 = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
+        t.inbound = vec![p1.input(1, 127)];
+        host.step(&mut t, 16);
+        assert_eq!(host.journal.frames.len(), 1);
+        // A world edit of 1,800 entities records a checkpoint of about 91 KB in base64.
+        host.edit_sim(|sim| {
+            for id in 100..1900u32 {
+                sim.replication_mut()
+                    .upsert_entity(ReplicatedState2d::from_pixels(
+                        ReplicatedId(id),
+                        [f32::from(u16::try_from(id).unwrap()), 8.0],
+                        [0.0, 0.0],
+                        1,
+                        0,
+                        None,
+                        InterestScope::SpatialPublic,
+                    ));
+            }
+        });
+        t.inbound = vec![p1.input(2, 60)];
+        host.step(&mut t, 32);
+        assert_eq!(host.journal_restarts(), 1);
+        assert!(host.journal.frames.is_empty());
+        for tick in 3..11 {
+            t.inbound = vec![p1.input(tick, -40)];
+            host.step(&mut t, tick * 16);
+        }
+        assert_eq!(host.journal.frames.front().map(|f| f.tick), Some(3));
+        let result = verify_and_bisect_replay(&host.journal);
+        assert!(result.verified && result.ticks_verified == 8, "{result:?}");
+        assert_eq!(host.replication().entity_ids().count(), 1801);
+    }
+
+    /// What recording a version 3 journal costs a busy host: 128 players each sending an input
+    /// every tick, 1,024 entities, past the 2,048-frame cap so eviction and checkpoints run,
+    /// against the same host with recording off.
+    #[test]
+    #[ignore = "measurement: cargo test --release -p engine_net --lib v3_journal_cost -- --ignored --nocapture"]
+    fn v3_journal_cost() {
+        let run = |record: bool| {
+            let mut preset = Net::coop().dedicated();
+            preset.max_players = 128;
+            let mut host = DedicatedServerHost::new("cost", preset);
+            let mut t = Scripted::default();
+            let mut players: Vec<Player> = (1..=128).map(|p| Player::new(&host, p)).collect();
+            join_before_start(
+                &mut host,
+                &mut t,
+                &mut players.iter_mut().collect::<Vec<_>>(),
+            );
+            assert_eq!(host.peer_count(), 128);
+            host.edit_sim(|sim| {
+                for id in 1000..1896u32 {
+                    let x = f32::from(u16::try_from(id % 64).unwrap()) * 16.0;
+                    sim.replication_mut()
+                        .upsert_entity(ReplicatedState2d::from_pixels(
+                            ReplicatedId(id),
+                            [x, 64.0],
+                            [0.0, 0.0],
+                            1,
+                            0,
+                            None,
+                            InterestScope::SpatialPublic,
+                        ));
+                }
+            });
+            if !record {
+                host.journal_error = Some("measuring without a journal".into());
+            }
+            let mut ns = [Vec::new(), Vec::new()];
+            for tick in 1..=4096u64 {
+                t.inbound = players.iter_mut().map(|p| p.input(tick, 50)).collect();
+                t.sent.clear();
+                let started = std::time::Instant::now();
+                host.step(&mut t, tick * 16);
+                ns[usize::from(tick > 2048)].push(started.elapsed().as_nanos());
+            }
+            let pct = ns.map(|mut v| {
+                v.sort_unstable();
+                [50, 95, 99].map(|q| v[(v.len() - 1) * q / 100] / 1000)
+            });
+            if record {
+                assert!(verify_and_bisect_replay(&host.journal).verified);
+                // Only tick 1, which holds 128 joins, the world edit and 128 inputs.
+                assert_eq!(host.journal_restarts(), 1);
+                assert_eq!(host.journal.frames.back().map(|f| f.tick), Some(4096));
+                eprintln!(
+                    "128 players, {} entities, checkpoint {} B, journal JSON {} B, {} frames",
+                    host.replication().entity_ids().count(),
+                    host.sim().capture_checkpoint().unwrap().len(),
+                    host.journal.to_json_string().unwrap().len(),
+                    host.journal.frames.len()
+                );
+            }
+            eprintln!(
+                "record {record}: step p50/p95/p99 us before cap {:?}, after {:?}",
+                pct[0], pct[1]
+            );
+        };
+        run(false);
+        run(true);
+        run(false);
+        run(true);
     }
 }

@@ -193,8 +193,7 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
         Some(PlayerId(1)),
         InterestScope::OwnerOnly { owner: PlayerId(1) },
     );
-    host.replication.upsert_entity(secret);
-    host.journal.initial_entities.push(secret);
+    host.edit_sim(|sim| sim.replication_mut().upsert_entity(secret));
 
     let mut rep_p1 = ReplicationClient::new(p1, hero1);
     let mut rep_p2 = ReplicationClient::new(p2, hero2);

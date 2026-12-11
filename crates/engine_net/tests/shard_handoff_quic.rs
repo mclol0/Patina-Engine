@@ -71,17 +71,18 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
 
     // Place Player 1's avatar at x = 60.0 px on Shard 0.
     let hero_id = ReplicatedId(1);
-    host0
-        .replication
-        .upsert_entity(ReplicatedState2d::from_pixels(
-            hero_id,
-            [60.0, 0.0],
-            [0.0, 0.0],
-            100,
-            0,
-            Some(PlayerId(1)),
-            InterestScope::SpatialPublic,
-        ));
+    host0.edit_sim(|sim| {
+        sim.replication_mut()
+            .upsert_entity(ReplicatedState2d::from_pixels(
+                hero_id,
+                [60.0, 0.0],
+                [0.0, 0.0],
+                100,
+                0,
+                Some(PlayerId(1)),
+                InterestScope::SpatialPublic,
+            ));
+    });
 
     // Move right across the x = 64.0 px border (3 ticks * 3.0 px = +9.0 px => x = 69.0 px).
     for tick in 1..=3u64 {
@@ -99,7 +100,7 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
     }
 
     let crossed = *host0
-        .replication
+        .replication()
         .entity(hero_id)
         .expect("avatar on shard 0");
     assert!(
@@ -152,7 +153,7 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
     assert!(router.redeem_handoff(ShardId(1), &token, 1_160).is_err());
 
     // Transfer exact quantized state to Shard 1 and verify client receives pop-free position over QUIC!
-    host1.replication.upsert_entity(crossed);
+    host1.edit_sim(|sim| sim.replication_mut().upsert_entity(crossed));
     host1.step(&mut quic_s1, 1_200);
 
     let mut evs = Vec::new();

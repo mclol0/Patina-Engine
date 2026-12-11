@@ -3,8 +3,9 @@
 
 use engine_net::{
     CertSha256Pin, MAX_DATAGRAM_BYTES, MoveInput2d, NET_API_VERSION, NetReplayJournal,
-    PinnedInviteCode, QuicClientAdapter, QuicClientConfig, SessionClient, SessionEvent,
-    SessionTarget, SnapshotDelta, TransportAdapter, TransportEvent, verify_and_bisect_replay,
+    PinnedInviteCode, QuicClientAdapter, QuicClientConfig, ReplayEvent, SessionClient,
+    SessionEvent, SessionTarget, SnapshotDelta, TransportAdapter, TransportEvent,
+    verify_and_bisect_replay,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -292,7 +293,11 @@ fn patina_net_server_exports_verified_replay_on_sigterm() {
         journal.frames.len()
     );
     // The client joined after the first frame, so the journal carries it as a join.
-    assert!(journal.frames.iter().any(|f| !f.joins.is_empty()));
+    assert!(journal.frames.iter().any(|f| {
+        f.events
+            .iter()
+            .any(|e| matches!(e, ReplayEvent::Join { .. }))
+    }));
     let bisect = verify_and_bisect_replay(&journal);
     assert!(bisect.verified, "{bisect:?}");
 }

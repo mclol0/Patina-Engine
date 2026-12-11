@@ -121,9 +121,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
    fallback peer is refused even when QUIC on the same host is encrypted.
 3. The ticket goes to the game's `Authenticator` (`with_authenticator`). The default,
    `AllowAllLocalAuth`, admits everyone and is for local development only.
-4. The host places the player and spawns its avatar. `Welcome` carries the player ID,
-   `controlled_entity`, the replication epoch and a single-use resume secret. A full server, an
-   already-connected player or exhausted entity IDs refuse the player instead. Resume secrets
+4. The game's simulation places the player (`DedicatedSimHook::admit`). `Welcome` carries the
+   player ID, the entity it controls if it has one, the replication epoch and a single-use
+   resume secret. A full server, an already-connected player, or a refusal from the simulation
+   (the built-in one refuses when entity IDs run out) refuse the player instead. Resume secrets
    and server nonces are HMAC-SHA256 values keyed with 32 bytes of OS randomness per host
    (`ServerSessionManager::with_secret_key`), so a client cannot derive another player's secret
    from the session IDs and clock it sees. A native host that gets no OS randomness fails
@@ -146,6 +147,47 @@ connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` an
 (protocol version, schema and content hashes as 16-digit hex strings, mode ID). It also prints
 `"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
 `allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
+
+### Running your game's simulation (`DedicatedSimHook`)
+
+`DedicatedServerHost::new` runs the built-in 2D movement simulation (`BuiltInMoveSim`,
+`MoveInput2d`). A game runs its own with `DedicatedServerHost::with_sim(name, preset, sim)`,
+where `sim` implements `DedicatedSimHook`:
+
+- `sim_id`: a stable name of 1-64 bytes of `[a-z0-9._-]`, such as `"mygame.arena.v3"`. Change
+  it when old journals can no longer replay.
+- `admit` and `remove`: a player joins or leaves. `admit` returns the entity the player
+  controls, if any, or an `AssignRefusal`.
+- `apply_input`: one accepted input payload, at most 4,096 bytes, in the game's own encoding.
+  Return `Ignored` for one the game discards; only `Applied` inputs are recorded. Report cheating
+  as `AnomalyEvent`s: the host passes them to the `IntegrityHook`, which can refuse the player.
+- `step_tick`, `snapshot_for` (the bytes each player is sent, wrapped in a `StateDelta`), and
+  `state_checksum`.
+- `capture_checkpoint` and `restore_checkpoint`: the whole state as bytes, at most 256 KiB.
+  Restoring a checkpoint and replaying the same calls must give the same checksums, so the state
+  must not depend on wall-clock time, allocation order or hash-map iteration order.
+
+Each tick the host polls the transport, admits and removes players, applies the tick's inputs
+sorted by peer, input tick and arrival (so UDP reordering does not change the outcome), refuses
+players whose inputs the integrity hook rejects, steps, and sends snapshots. Change the world
+outside of inputs, such as spawning a pickup or taking over a player from another shard, with
+`host.edit_sim(|sim| ...)`, so the journal records the state after the change.
+
+The host records a version 3 `NetReplayJournal`: the `sim_id`, a starting checkpoint, and per
+tick the joins, inputs, leaves and edits in the order the simulation received them, then the
+checksum. `verify_and_bisect_replay_with(&journal, &mut sim)` replays it with a fresh `sim` and
+returns the first tick whose checksum differs, with that tick's events.
+`verify_and_bisect_replay` replays journals of the built-in simulation and versions 1 and 2, and
+reports a game's journal as `unverifiable`. Input payloads are recorded as sent, so do not put
+anything in an input that must not appear in a replay file.
+
+The journal keeps the newest `max_frames` ticks (2,048 by default) and at most 16 MiB of
+recorded events, whichever is less. It takes a checkpoint every `max_frames / 32` ticks (1 to
+64) and drops old ticks up to one. A tick that records more than 64 KiB, such as a large world
+edit, starts the journal again from the state after it (`journal_restarts()`). If the simulation
+cannot give a checkpoint, recording stops and `journal_error()` says why; play goes on. Loading
+refuses bundles over 32 MiB, mixed version 2 and 3 data, an invalid `sim_id`, and inputs,
+checkpoints or ticks over their caps.
 
 ### Falling back when UDP is blocked
 
@@ -259,11 +301,22 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
       starvation), **`239` hostile anomalies caught**, **`1,238` flood packets rate-limited**,
       baseline & anomaly caps strictly held.
 - **Multiplayer replay evidence, desync bisection, & integrity seam (`run_replay_evidence_check`):**
-  - 30-tick 2-player privacy-redacted `NetReplayJournal` with embedded per-tick telemetry: `9,911 B`
-    JSON bundle, bit-identical SHA-256 `bundle_digest` **`c5a5cc4ae4afa4d4…`** on both 64-bit
-    native and `wasm32-wasip1`, clean replay 30/30 verified, tampered tick-18 bisected cleanly to
-    `first_divergent_tick = Some(18)`, and optional game-owned `IntegrityHook` seam verified
-    (`NoOpIntegrityHook` default + `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).
+  - 30-tick 2-player privacy-redacted version 2 `NetReplayJournal` with embedded per-tick
+    telemetry: `10,013 B` JSON bundle, bit-identical SHA-256 `bundle_digest`
+    **`1ea1453fb273de5d…`** on both 64-bit native and `wasm32-wasip1`, clean replay 30/30
+    verified, tampered tick-18 bisected cleanly to `first_divergent_tick = Some(18)`, and optional
+    game-owned `IntegrityHook` seam verified (`NoOpIntegrityHook` default +
+    `ReplayReviewIntegrityHook` flagging/refusal + 4 KiB payload cap).
+  - The version 3 journal a dedicated host records, for a 30-tick match of the built-in
+    simulation with two joins, a world edit and a leave: `11,048 B` JSON, digest
+    **`b427a5805858d687…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
+    replay 30/30, tampered tick 18 bisected to `Some(18)`. Studio shows it as a second line under
+    **Replay Evidence**.
+  - Recording cost (Homebase, Ryzen 7 9700X, release, `v3_journal_cost`): with 64 players each
+    sending an input every tick and 1,024 entities, a host step takes about 2.0 ms at p50 with
+    recording on or off, before and after the 2,048-frame cap; the difference is within
+    run-to-run noise. With 128 players, about 3.6 ms either way, and the 16 MiB event budget
+    keeps the newest 1,600 ticks (15.6 MB of JSON). The checkpoint is 41,942 B and 44,950 B.
 - **Zero-config local `Play ×2` & versioned `SchemaManifest` (`run_play_x2_session`):**
   - Mints `patina-invite://1/<addr>/localhost/<sha256>` (`pin 2ec5-5a5c`), connects Host Client 1 +
     Guest Client 2 over real encrypted **Native QUIC (TLS 1.3 / ALPN `patina-1`)**, replicates
@@ -276,7 +329,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `replay_verified = true`, clean scrapeable Prometheus text (`patina_net_active_peers`,
     `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
     `patina_net_anomalies_total`) with zero phone-home.
-  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or SIGTERM stops the server and still writes the replay. Journal format 2 records peers that join or leave mid-match per frame, and when the frame cap evicts old frames it folds them into the starting roster and entities, so long and late-join matches still verify. Format 1 bundles still load.
+  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or SIGTERM stops the server and still writes the replay. The host writes journal format 3, which records what the simulation was given (see [Running your game's simulation](#running-your-games-simulation-dedicatedsimhook)). Formats 1 and 2 still load and verify.
 - **WebTransport loopback check (`run_webtransport_loopback_check`, Studio **Run WebTransport
   check**, MCP `net_preset` `op: "webtransport_check"` with `--execute`):** opens a real HTTP/3
   WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
@@ -360,8 +413,8 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
-- Once a replay journal holds `max_frames` frames, recording a frame rebuilds a replication server to advance the journal's starting state past the evicted frame. Measured on Homebase (Ryzen 7 9700X, release, 64 peers each sending an input every frame): 0.1 µs per frame before the cap, 3.4 µs after it with 64 entities, 26.7 µs with 1,024 entities (0.16% of a 60 Hz tick). The canonical bundle digest also leaves out the starting roster and entities. Both are planned for the version 3 journal in the `DedicatedSimHook` slice, which changes the digest anyway.
-- `DedicatedServerHost` simulates only its built-in 2D movement harness (`MoveInput2d`). A game simulation hook needs a replay journal that records game-defined inputs; that is its own slice (`DedicatedSimHook`).
+- The version 2 journal's canonical digest leaves out the starting roster and entities. Version 3, which the host now writes, covers every field.
+- A world edit through `edit_sim` records the whole state. On a world over about 48,000 bytes of checkpoint (about 1,200 built-in entities), every edit restarts the journal, so a host that edits a large world every tick keeps no replay history. The built-in simulation's checkpoint holds at most about 6,800 entities; past that, recording stops.
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
 - The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.
