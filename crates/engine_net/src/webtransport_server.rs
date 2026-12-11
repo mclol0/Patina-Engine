@@ -330,8 +330,9 @@ pub(crate) fn uni_stream_header(session_id: u64) -> Result<BytesMut, NetError> {
 pub(crate) enum IncomingUni {
     /// A WebTransport stream of this session, positioned at the Patina message.
     Message(quinn::RecvStream),
-    /// HTTP/3 control or QPACK stream; read and discarded.
-    Drain(quinn::RecvStream),
+    /// HTTP/3 control or QPACK stream; read and discarded. The index (`0..H3_CONTROL_STREAMS`)
+    /// says which: a peer may open each at most once (RFC 9114 section 6.2.1).
+    Drain(quinn::RecvStream, usize),
     /// Anything else was refused.
     Refused,
 }
@@ -349,12 +350,22 @@ pub(crate) async fn classify_uni(mut recv: quinn::RecvStream, session_id: u64) -
                 IncomingUni::Refused
             }
         },
-        STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => IncomingUni::Drain(recv),
+        STREAM_CONTROL => IncomingUni::Drain(recv, 0),
+        STREAM_QPACK_ENCODER => IncomingUni::Drain(recv, 1),
+        STREAM_QPACK_DECODER => IncomingUni::Drain(recv, 2),
         _ => {
             let _ = recv.stop(quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR));
             IncomingUni::Refused
         }
     }
+}
+
+/// Close a connection that opened a second HTTP/3 control or QPACK stream.
+pub(crate) fn close_for_duplicate_stream(conn: &quinn::Connection) {
+    conn.close(
+        quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR),
+        b"duplicate HTTP/3 control or QPACK stream",
+    );
 }
 
 /// Discard a long-lived HTTP/3 stream's bytes without buffering them.

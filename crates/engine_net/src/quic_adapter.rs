@@ -475,6 +475,8 @@ fn spawn_connection_readers(
     let in_progress = Arc::new(tokio::sync::Semaphore::new(
         MAX_CONCURRENT_UNI_STREAMS_PER_PEER as usize,
     ));
+    // HTTP/3 control, QPACK encoder and QPACK decoder streams this connection has opened.
+    let h3_streams = Arc::new(Mutex::new([false; 3]));
     tokio::spawn(async move {
         while let Ok(recv) = conn_uni.accept_uni().await {
             let recv = match wire {
@@ -487,8 +489,12 @@ fn spawn_connection_readers(
                     // QUIC's stream limit bounds how many unclassified streams a peer can hold.
                     let in_stream = Arc::clone(&in_uni);
                     let in_progress = Arc::clone(&in_progress);
+                    let h3_streams = Arc::clone(&h3_streams);
+                    let conn = conn_uni.clone();
                     tokio::spawn(async move {
-                        use crate::webtransport_server::{IncomingUni, classify_uni, drain};
+                        use crate::webtransport_server::{
+                            IncomingUni, classify_uni, close_for_duplicate_stream, drain,
+                        };
                         match classify_uni(recv, session).await {
                             IncomingUni::Message(recv) => {
                                 let Ok(_permit) = in_progress.acquire_owned().await else {
@@ -496,7 +502,18 @@ fn spawn_connection_readers(
                                 };
                                 read_into(recv, peer, &in_stream).await;
                             }
-                            IncomingUni::Drain(recv) => drain(recv).await,
+                            IncomingUni::Drain(recv, index) => {
+                                let duplicate = {
+                                    let mut seen = lock_or_recover(&h3_streams);
+                                    seen.get_mut(index)
+                                        .is_none_or(|seen| std::mem::replace(seen, true))
+                                };
+                                if duplicate {
+                                    close_for_duplicate_stream(&conn);
+                                } else {
+                                    drain(recv).await;
+                                }
+                            }
                             IncomingUni::Refused => {}
                         }
                     });
@@ -1859,6 +1876,50 @@ mod tests {
         assert!(got(b"second")(&events), "{events:?}");
         assert!(
             !events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// A second HTTP/3 control stream is a connection error (RFC 9114 section 6.2.1); the
+    /// server closes the connection instead of draining any number of them.
+    #[test]
+    fn a_duplicate_http3_control_stream_closes_the_connection() {
+        let (mut server, pin) = webtransport_server(4);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The session already opened one control stream.
+        let (_endpoint, conn, _control, _connect_send, status) = rt.block_on(open_browser_session(
+            addr,
+            pin,
+            "/patina",
+            "https://game.example",
+        ));
+        assert_eq!(status, 200);
+        let reason = rt.block_on(async {
+            let mut second = conn.open_uni().await.unwrap();
+            second.write_all(&[0x00]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("the server kept the connection")
+        });
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(0x103));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        });
+        assert!(
+            events
                 .iter()
                 .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
             "{events:?}"
