@@ -1189,6 +1189,17 @@ mod tests {
     }
 
     #[test]
+    fn reject_code_names_match_their_serialized_form() {
+        for v in 0..=7u8 {
+            let code = RejectCode::from_u8(v).unwrap();
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::from(code.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn welcome_round_trips_with_and_without_a_controlled_entity() {
         for controlled_entity in [None, Some(ReplicatedId(0)), Some(ReplicatedId(u32::MAX))] {
             let welcome = SessionMessage::Welcome {

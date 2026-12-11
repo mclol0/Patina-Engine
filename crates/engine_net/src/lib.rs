@@ -34,6 +34,7 @@ pub mod replay_evidence;
 pub mod replication;
 pub mod schema_manifest;
 pub mod session;
+pub mod session_client;
 pub mod sim_transport;
 pub mod traits;
 pub mod webtransport_adapter;
@@ -94,6 +95,7 @@ pub use session::{
     AssignRefusal, ClientInboundOutcome, ClientSession, ClockSync, RejectCode,
     ServerInboundOutcome, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
 };
+pub use session_client::{SessionClient, SessionEvent, SessionTarget};
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
 pub use traits::{
     AllowAllLocalAuth, AuthRefusal, Authenticator, AuthorityModel, CodecLimits, ConnectionFacts,
