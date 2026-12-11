@@ -15,6 +15,8 @@
 )]
 
 pub mod anim;
+pub mod aseprite;
+pub mod atlas;
 pub mod camera;
 pub mod lighting;
 pub mod particles;
@@ -29,6 +31,15 @@ pub mod ui;
 
 pub use anim::{
     ClipFrame2d, FrameRect2d, LoopMode2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d,
+};
+pub use aseprite::{
+    AseBlendMode, AseCel2d, AseColorDepth, AseError, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
+    AseTagDirection, AsepriteDoc2d, MAX_ASE_BYTES, MAX_ASE_DIM, MAX_ASE_FRAMES, MAX_ASE_LAYERS,
+    MAX_ASE_UNCOMPRESSED_CEL_BYTES, encode_aseprite, parse_aseprite,
+};
+pub use atlas::{
+    AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
+    PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
 };
 pub use camera::{Camera2d, Camera2dUniform, ResolvedCamera2d};
 pub use lighting::{

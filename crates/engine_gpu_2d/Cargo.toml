@@ -19,6 +19,7 @@ naga-validate = ["engine_gpu/naga-validate"]
 # Notice: NO direct `wgpu` dependency — proves `engine_gpu` confines wgpu completely.
 engine_gpu.workspace = true
 bytemuck.workspace = true
+flate2 = "1"
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

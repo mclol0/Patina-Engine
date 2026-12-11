@@ -1370,6 +1370,7 @@ dependencies = [
  "console_log",
  "engine_gpu",
  "env_logger",
+ "flate2",
  "log",
  "png",
  "serde",

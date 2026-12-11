@@ -10,13 +10,15 @@
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
-    Bone2d, BoneChannel2d, BoneTransform2d, Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings,
-    NineSlice2d, Palette2d, PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d,
-    PsdLayer2d, Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, Spline2d,
-    SplineTerrainStyle2d, Sprite2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
-    TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, emit_psd_layer_sprites,
-    emit_spline_terrain_sprites, encode_psd, generate_ui_frame_rgba8, parse_psd,
-    solve_two_bone_ik_2d,
+    AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
+    AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
+    Camera2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d, Palette2d,
+    PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Renderer2d,
+    Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, Spline2d, SplineTerrainStyle2d, Sprite2d,
+    SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X,
+    TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, emit_psd_layer_sprites,
+    emit_spline_terrain_sprites, encode_aseprite, encode_psd, generate_ui_frame_rgba8,
+    parse_aseprite, parse_psd, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -1116,6 +1118,229 @@ fn psd_2d_layered_import_rle_and_composite_live() {
         stats.sprite_draw_calls,
         pixel(&rgba, 6, 6),
         pixel(&rgba, 26, 36)
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live native Aseprite + edge-extruded AtlasPacker2d proof"
+)]
+fn aseprite_zlib_atlas_pack_tag_animation_and_nine_slice_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [16, 20, 28, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    // Author a 2-frame 16x16 Aseprite sprite with visible body + additive glow + hidden guide +
+    // "walk" tag + 9-patch UI slice, round-trip via zlib-compressed .aseprite binary!
+    let f0_body = [220, 44, 38, 255].repeat(16 * 16);
+    let f1_body = [34, 210, 88, 255].repeat(16 * 16);
+    let hidden_magenta = [255, 0, 255, 255].repeat(16 * 16);
+    let center_glow = [30, 50, 30, 255].repeat(8 * 8);
+
+    let doc = AsepriteDoc2d {
+        width: 16,
+        height: 16,
+        color_depth: AseColorDepth::Rgba32,
+        transparent_index: 0,
+        palette: vec![[0, 0, 0, 0], [220, 44, 38, 255], [34, 210, 88, 255]],
+        layers: vec![
+            AseLayer2d {
+                index: 0,
+                name: "body".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+            AseLayer2d {
+                index: 1,
+                name: "hidden".to_owned(),
+                visible: false,
+                is_group: false,
+                blend_mode: AseBlendMode::Normal,
+                opacity: 255,
+            },
+            AseLayer2d {
+                index: 2,
+                name: "glow".to_owned(),
+                visible: true,
+                is_group: false,
+                blend_mode: AseBlendMode::Addition,
+                opacity: 255,
+            },
+        ],
+        frames: vec![
+            AseFrame2d {
+                duration_ms: 100, // 6 ticks @ 60 Hz
+                cels: vec![
+                    AseCel2d {
+                        layer_index: 0,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 16,
+                        height: 16,
+                        rgba8: f0_body,
+                    },
+                    AseCel2d {
+                        layer_index: 1,
+                        x: 0,
+                        y: 0,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 16,
+                        height: 16,
+                        rgba8: hidden_magenta,
+                    },
+                    AseCel2d {
+                        layer_index: 2,
+                        x: 4,
+                        y: 4,
+                        opacity: 255,
+                        z_index: 0,
+                        width: 8,
+                        height: 8,
+                        rgba8: center_glow,
+                    },
+                ],
+            },
+            AseFrame2d {
+                duration_ms: 100,
+                cels: vec![AseCel2d {
+                    layer_index: 0,
+                    x: 0,
+                    y: 0,
+                    opacity: 255,
+                    z_index: 0,
+                    width: 16,
+                    height: 16,
+                    rgba8: f1_body,
+                }],
+            },
+        ],
+        tags: vec![AseTag2d {
+            name: "walk".to_owned(),
+            from_frame: 0,
+            to_frame: 1,
+            direction: AseTagDirection::Forward,
+        }],
+        slices: vec![AseSlice2d {
+            name: "dialog_box".to_owned(),
+            bounds: FrameRect2d {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+            nine_slice_center: Some(FrameRect2d {
+                x: 4,
+                y: 4,
+                w: 8,
+                h: 8,
+            }),
+            pivot: Some([8, 16]),
+        }],
+    };
+
+    let ase_bytes = encode_aseprite(&doc, true);
+    let parsed = parse_aseprite(&ase_bytes).expect("zlib .aseprite must parse cleanly");
+    let clips = parsed.to_sprite_clips(60);
+    let walk_clip = clips.get("walk").expect("walk clip from Aseprite tag");
+
+    // Pack all composited frames into ONE edge-extruded GPU SpriteSheet2d!
+    let atlas = parsed
+        .pack_to_atlas(&AtlasPackConfig2d {
+            max_width: 128,
+            max_height: 128,
+            padding_px: 1,
+            extrude_edges: true,
+            power_of_two: true,
+        })
+        .expect("pack_to_atlas must succeed");
+    let sheet = atlas
+        .upload_as_sprite_sheet(&mut renderer, &mut gpu, "ase_walk_atlas")
+        .unwrap();
+
+    // Also build a 9-slice UI panel directly from the Aseprite slice chunk!
+    let ui_rgba = generate_ui_frame_rgba8(
+        16,
+        [230, 196, 84, 255],
+        [230, 196, 84, 255],
+        [32, 46, 78, 255],
+    );
+    let ui_slot = renderer
+        .register_rgba8_texture(&mut gpu, "ase_nine_slice", 16, 16, &ui_rgba)
+        .unwrap();
+    let nine_slice = parsed
+        .nine_slice_by_name("dialog_box", ui_slot)
+        .expect("Aseprite 9-slice chunk must build NineSlice2d");
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Render tick 0 (walk frame 0 = crimson + additive center glow + 9-slice dialog box)
+    let mut anim = SpriteAnimator2d::default();
+    let mut sprites_f0 = Vec::new();
+    let mut hero_f0 =
+        sheet.sprite_for_frame(anim.current_frame(walk_clip), [24.0, 30.0], [32.0, 32.0]);
+    hero_f0.layer = Layer2d::ACTORS;
+    hero_f0.stable_id = 1;
+    sprites_f0.push(hero_f0);
+    nine_slice.emit_sprites([90.0, 20.0], [50.0, 40.0], 100, &mut sprites_f0);
+    let (tex0, stats0) = renderer.render(&mut gpu, &cam, &sprites_f0, None).unwrap();
+    let rgba0 = gpu.readback_rgba8(tex0).unwrap();
+
+    // Frame 0 corner is crimson (hidden magenta did NOT leak!); center is brighter additive glow!
+    let f0_corner = pixel(&rgba0, 28, 34);
+    let f0_center = pixel(&rgba0, 40, 46);
+    assert_eq!(f0_corner, [220, 44, 38, 255]);
+    assert_eq!(f0_center, [250, 94, 68, 255]);
+    // 9-slice dialog box gold border at (91, 21) and navy interior at (115, 40)
+    assert_eq!(pixel(&rgba0, 91, 21), [230, 196, 84, 255]);
+    assert_eq!(pixel(&rgba0, 115, 40), [32, 46, 78, 255]);
+
+    // Advance 6 ticks (100ms @ 60Hz) -> walk frame 1 = emerald green from the SAME packed atlas!
+    anim.advance_ticks(6);
+    let mut hero_f1 =
+        sheet.sprite_for_frame(anim.current_frame(walk_clip), [24.0, 30.0], [32.0, 32.0]);
+    hero_f1.layer = Layer2d::ACTORS;
+    hero_f1.stable_id = 1;
+    let (tex1, stats1) = renderer.render(&mut gpu, &cam, &[hero_f1], None).unwrap();
+    assert_eq!(stats1.sprite_draw_calls, 1);
+    let rgba1 = gpu.readback_rgba8(tex1).unwrap();
+    assert_eq!(pixel(&rgba1, 40, 46), [34, 210, 88, 255]);
+
+    eprintln!(
+        "[gpu_2d_proof] aseprite_atlas_ok: ase_bytes={} atlas={}x{} draws_f0={} f0_corner={f0_corner:?} f0_center={f0_center:?} f1={:?}",
+        ase_bytes.len(),
+        atlas.width,
+        atlas.height,
+        stats0.sprite_draw_calls,
+        pixel(&rgba1, 40, 46),
     );
 
     renderer.destroy(&mut gpu).unwrap();
