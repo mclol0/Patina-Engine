@@ -1,6 +1,7 @@
 //! Generic player for Studio's exported, authored 2D sprite scenes (Web and desktop).
 use engine::{
     assets::{Asset, AssetManifest},
+    audio::{AudioPlugin, AudioSettings},
     glam::{UVec2, Vec2},
     physics2d::Physics2dPlugin,
     prelude::*,
@@ -101,6 +102,7 @@ fn load(world: &mut World, res: &mut Resources) {
                 .unwrap_or_default();
             world.spawn((Camera2d::new(center),));
             let manifest = manifest.clone();
+            res.insert(AudioListener2d::from_xy(center.x, center.y));
             res.get_mut::<AssetServer>().unwrap().set_manifest(manifest);
             res.insert(Cast {
                 actors: actor_ids,
@@ -134,8 +136,14 @@ fn interact(world: &mut World, res: &mut Resources) {
     if cast.actors.is_empty() {
         return;
     }
-    if let Ok(mut t) = world.get::<&mut Transform>(cast.actors[cast.active]) {
+    let active_actor = cast.actors[cast.active];
+    let mut listener_pos = None;
+    if let Ok(mut t) = world.get::<&mut Transform>(active_actor) {
         t.position += (movement * speed).extend(0.);
+        listener_pos = Some((t.position.x, t.position.y));
+    }
+    if let Some((lx, ly)) = listener_pos {
+        res.insert(AudioListener2d::from_xy(lx, ly));
     }
 }
 
@@ -194,6 +202,12 @@ fn main() {
         app.add_plugin(RenderPlugin::default());
     }
     app.add_plugin(ParticlePlugin)
+        .add_plugin(AudioPlugin {
+            settings: AudioSettings {
+                enabled: smoke_ticks.is_none(),
+                ..AudioSettings::default()
+            },
+        })
         .add_plugin(TilemapPlugin)
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)

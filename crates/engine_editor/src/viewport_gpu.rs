@@ -2091,6 +2091,11 @@ impl WgpuViewportRenderer {
             Vec2,
             engine_core::ParticleEmitterConfig2d,
         )> = Vec::new();
+        let mut audio_gizmos: Vec<(
+            engine_scene::SceneEntityId,
+            Vec2,
+            engine_core::AudioEmitterConfig2d,
+        )> = Vec::new();
 
         for (&id, rec) in &studio.doc.entities {
             let Ok(resolved) = studio
@@ -2119,6 +2124,14 @@ impl WgpuViewportRenderer {
                 && cfg.validate().is_ok()
             {
                 particle_previews.push((id, pos, cfg));
+            }
+            if let Some(raw_audio) = resolved.get(engine_scene::audio_emitter::COMPONENT)
+                && let Ok(cfg) =
+                    serde_json::from_value::<engine_core::AudioEmitterConfig2d>(raw_audio.clone())
+                && cfg.enabled
+                && cfg.validate().is_ok()
+            {
+                audio_gizmos.push((id, pos, cfg));
             }
             let sort_override = compute_sort_override(id, &resolved, pos);
             let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
@@ -2545,6 +2558,8 @@ impl WgpuViewportRenderer {
                 if !hide_editor_chrome && studio.pie.is_none() {
                     let pin_color = if resolved.contains_key(engine_scene::particles::COMPONENT) {
                         [246, 174, 72, 240]
+                    } else if resolved.contains_key(engine_scene::audio_emitter::COMPONENT) {
+                        [78, 214, 198, 240]
                     } else {
                         [218, 138, 82, 235]
                     };
@@ -2774,6 +2789,35 @@ impl WgpuViewportRenderer {
                     half * 2.0,
                     (1.5 / zoom).max(1.0),
                     srgb_u8_to_linear([252, 186, 68, 220]),
+                );
+            }
+        }
+
+        // Draw spatial audio near/far attenuation reach gizmos when selected in Edit mode.
+        if !hide_editor_chrome && studio.pie.is_none() {
+            for (id, pos, cfg) in &audio_gizmos {
+                if studio.selected_entity != Some(*id) || !cfg.spatial {
+                    continue;
+                }
+                let origin_plane = Vec2::new(pos.x, pos.y - cfg.height_offset);
+                let center = if is_iso {
+                    studio.camera.logical_to_view(origin_plane, ts)
+                } else {
+                    origin_plane
+                };
+                let near_r = cfg.near_px.max(2.0);
+                let far_r = cfg.far_px.max(near_r + 1.0);
+                self.push_outline_rect(
+                    center - Vec2::splat(far_r),
+                    Vec2::splat(far_r * 2.0),
+                    (1.25 / zoom).max(0.9),
+                    srgb_u8_to_linear([78, 214, 198, 128]),
+                );
+                self.push_outline_rect(
+                    center - Vec2::splat(near_r),
+                    Vec2::splat(near_r * 2.0),
+                    (1.75 / zoom).max(1.1),
+                    srgb_u8_to_linear([110, 242, 224, 230]),
                 );
             }
         }

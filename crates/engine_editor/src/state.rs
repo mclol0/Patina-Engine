@@ -6004,4 +6004,60 @@ mod particle_authoring_tests {
             serde_json::from_value(after_undo[engine_scene::particles::COMPONENT].clone()).unwrap();
         assert_eq!(reverted.height_velocity, 24.0);
     }
+
+    #[test]
+    fn studio_authors_undoes_and_instantiates_audio_emitters_in_play() {
+        use engine_core::{AudioBusKind, AudioEmitterConfig2d};
+
+        let mut studio = StudioState::new_with_sample();
+        let entity = studio.selected_entity.expect("selected sample entity");
+        studio
+            .set_entity_property(
+                entity,
+                engine_scene::audio_emitter::COMPONENT,
+                "sound",
+                json!("audio/fire.wav"),
+                None,
+            )
+            .unwrap();
+        studio
+            .set_entity_property(
+                entity,
+                engine_scene::audio_emitter::COMPONENT,
+                "bus",
+                json!("music"),
+                None,
+            )
+            .unwrap();
+        studio
+            .set_entity_property(
+                entity,
+                engine_scene::audio_emitter::COMPONENT,
+                "far_px",
+                json!(320.0),
+                None,
+            )
+            .unwrap();
+
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_ref().unwrap();
+        let ecs = pie.session.map.scene_to_ecs[&entity];
+        let live = pie
+            .session
+            .world()
+            .get::<&AudioEmitterConfig2d>(ecs)
+            .unwrap();
+        assert_eq!(live.sound, "audio/fire.wav");
+        assert_eq!(live.bus, AudioBusKind::Music);
+        assert_eq!(live.far_px, 320.0);
+        drop(live);
+        studio.stop_play();
+
+        studio.undo().unwrap();
+        let after_undo = studio.resolve_effective_components(entity).unwrap();
+        let reverted: AudioEmitterConfig2d =
+            serde_json::from_value(after_undo[engine_scene::audio_emitter::COMPONENT].clone())
+                .unwrap();
+        assert_eq!(reverted.far_px, 240.0);
+    }
 }

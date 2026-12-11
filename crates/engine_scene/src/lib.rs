@@ -7,6 +7,7 @@
 
 #[cfg(feature = "animator")]
 pub mod animator;
+pub mod audio_emitter;
 #[cfg(feature = "ai")]
 pub mod brain;
 mod collider;

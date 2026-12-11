@@ -48,6 +48,7 @@ mod output;
 mod sound;
 mod spatial;
 mod stream;
+pub mod sync;
 mod types;
 
 pub use audio::Audio;
@@ -55,6 +56,7 @@ pub use mixer::{Mixer, MixerCommand, equal_power_crossfade};
 pub use sound::{AudioError, Sound, decode_audio, encode_wav};
 pub use spatial::AudioEmitter2d;
 pub use stream::VorbisMusic;
+pub use sync::sync_authored_audio_emitters;
 pub use types::{AudioStatus, Bus, BusVolumes, Fade, MusicCue, SfxParams, StingerParams, VoiceId};
 
 use engine_assets::{AssetEvent, AudioAsset};
@@ -108,7 +110,8 @@ impl Plugin for AudioPlugin {
         let mut asset_reader = EventReader::<AssetEvent<AudioAsset>>::default();
         #[cfg(target_arch = "wasm32")]
         let mut gesture_reader = EventReader::<engine_platform::FirstUserGestureEvent>::default();
-        app.add_system(Stage::Update, move |_world, res| {
+        app.add_system(Stage::Update, move |world, res| {
+            sync::sync_authored_audio_emitters(world, res);
             let Some(mut audio) = res.remove::<Audio>() else {
                 return;
             };

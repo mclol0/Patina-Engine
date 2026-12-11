@@ -365,6 +365,7 @@ pub fn export_scene(
                     | "engine.sprite_mask"
                     | "engine.sprite_mask_interaction"
                     | "engine.particle_emitter_2d"
+                    | "engine.audio_emitter_2d"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
@@ -387,6 +388,29 @@ pub fn export_scene(
                         return Err(format!("{} changed during export; retry", cfg.image));
                     }
                     source_paths.insert(cfg.image);
+                }
+                continue;
+            }
+            if name == "engine.audio_emitter_2d" {
+                let cfg: engine_core::AudioEmitterConfig2d =
+                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                cfg.validate()?;
+                if !cfg.sound.is_empty() {
+                    let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
+                        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+                    let bytes = files::read(&root, &cfg.sound, max_bytes)?;
+                    let digest = sha256_hex(&bytes);
+                    if verified
+                        .insert(cfg.sound.clone(), digest.clone())
+                        .is_some_and(|old| old != digest)
+                    {
+                        return Err(format!("{} changed during export; retry", cfg.sound));
+                    }
+                    let sidecar = format!("{}.meta.json", cfg.sound);
+                    if files::json(&root, &sidecar)?.is_some() {
+                        source_paths.insert(sidecar);
+                    }
+                    source_paths.insert(cfg.sound);
                 }
                 continue;
             }

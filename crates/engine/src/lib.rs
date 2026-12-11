@@ -97,14 +97,15 @@ pub use engine_steam as steam;
 /// ```
 pub mod prelude {
     pub use crate::core::{
-        App, AppConfig, ClockTick, Color, DebugPause, Entity, Environment, EnvironmentPlugin,
-        EventReader, EventSeq, EventSeqGenerator, Events, GlobalTransform, InheritedVisibility,
-        JobCancelToken, JobError, JobHandle, JobPool, LocalStorage, MAX_MASK_CHANNEL,
-        MainThreadQueue, MaskInteraction, ParticleBlendMode, ParticleEmitterConfig2d, Plugin,
-        PreviousTransform, RenderLayer, Resources, ScalingMode, Scene, SceneStack, SeqDeduper,
-        SequencedEvent, SimTick, SortingGroup, SpriteMask, SpriteMaskInteraction, Stage, Time,
-        Transform, ViewportConfig, Visibility, WasmThreadingCapability, WorkerBackendKind, World,
-        WorldClock, WorldTime, YSort,
+        App, AppConfig, AudioBusKind, AudioEmitterConfig2d, AudioListener2d, ClockTick, Color,
+        DebugPause, Entity, Environment, EnvironmentPlugin, EventReader, EventSeq,
+        EventSeqGenerator, Events, GlobalTransform, InheritedVisibility, JobCancelToken, JobError,
+        JobHandle, JobPool, LocalStorage, MAX_MASK_CHANNEL, MainThreadQueue, MaskInteraction,
+        ParticleBlendMode, ParticleEmitterConfig2d, Plugin, PreviousTransform, RenderLayer,
+        Resources, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent, SimTick,
+        SortingGroup, SpriteMask, SpriteMaskInteraction, Stage, Time, Transform, ViewportConfig,
+        Visibility, WasmThreadingCapability, WorkerBackendKind, World, WorldClock, WorldTime,
+        YSort,
     };
     pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
 

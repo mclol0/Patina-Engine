@@ -980,3 +980,169 @@ fn particle_emitters_discover_validate_edit_undo_and_export_over_stdio() {
     assert_eq!(emitter["image"], "fx/spark.png");
     assert_eq!(emitter["initial_burst"], 8);
 }
+
+#[test]
+fn audio_emitters_discover_validate_edit_undo_and_export_over_stdio() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("SoundYard", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    fs::write(root.path().join("idle.png"), PNG).unwrap();
+    fs::create_dir_all(root.path().join("sfx")).unwrap();
+    // Minimal 44-byte silent PCM WAV header + 2 sample bytes + optional loop sidecar.
+    let wav_stub = b"RIFF$\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0D\xac\0\0\x88X\x01\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    fs::write(root.path().join("sfx/campfire.wav"), wav_stub).unwrap();
+    fs::write(
+        root.path().join("sfx/campfire.wav.meta.json"),
+        br#"{"loop_start_frame":0,"loop_end_frame":1}"#,
+    )
+    .unwrap();
+
+    let templates = tempfile::tempdir().unwrap();
+    let web_dir = templates.path().join("web");
+    fs::create_dir(&web_dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(web_dir.join(name), name).unwrap();
+    }
+    fs::write(web_dir.join("authored_scene_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", &web_dir);
+    let mut writer = Client::launch(cmd);
+
+    // 1. Discover engine.audio_emitter_2d via generic reflection with zero hand-wired MCP tools.
+    let schema = writer.call(
+        "schema_describe",
+        json!({"component": "engine.audio_emitter_2d"}),
+        true,
+    );
+    assert_eq!(schema["component"], "engine.audio_emitter_2d");
+    assert!(!schema["fields"].as_array().unwrap().is_empty());
+    let docs = writer.call("docs_search", json!({"query": "audio"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["component"] == "engine.audio_emitter_2d")
+    );
+
+    // 2. Stage and place a sprite entity so the scene exports cleanly.
+    let stage = writer.call(
+        "sprite_import_stage",
+        json!({"name": "hearth", "paths": ["idle.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    let def = stage["definition"].clone();
+    writer.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "0", "dry_run": false, "edit": {"op": "replace", "definition": def}}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "1", "operation": "persist"}),
+        true,
+    );
+    let placed = writer.call(
+        "sprite_place",
+        json!({
+            "source": source,
+            "sheet": "merged",
+            "clip": "default",
+            "position": [32, 32],
+            "expected_revision": "0",
+            "dry_run": false
+        }),
+        true,
+    );
+    let entity = placed["entity"].as_str().unwrap().to_owned();
+
+    // 3. Reject invalid bus and zero max_polyphony with structured errors.
+    let bad_bus = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Bad bus",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.audio_emitter_2d",
+                "field": "bus",
+                "value": "ambient"
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_bus["code"], "invalid_edit");
+
+    let bad_poly = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Zero polyphony",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.audio_emitter_2d",
+                "field": "max_polyphony",
+                "value": 0
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_poly["code"], "invalid_edit");
+
+    // 4. Dry-run and commit reflected spatial audio emitter edits.
+    let edits = json!([
+        {"op": "component.set", "entity": entity, "component": "engine.audio_emitter_2d", "field": "sound", "value": "sfx/campfire.wav"},
+        {"op": "component.set", "entity": entity, "component": "engine.audio_emitter_2d", "field": "bus", "value": "sfx"},
+        {"op": "component.set", "entity": entity, "component": "engine.audio_emitter_2d", "field": "volume", "value": 0.8},
+        {"op": "component.set", "entity": entity, "component": "engine.audio_emitter_2d", "field": "near_px", "value": 24.0},
+        {"op": "component.set", "entity": entity, "component": "engine.audio_emitter_2d", "field": "far_px", "value": 180.0}
+    ]);
+    let dry = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Attach campfire audio", "dry_run": true, "edits": edits}),
+        true,
+    );
+    assert_eq!(dry["revision"], "1");
+    let committed = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Attach campfire audio", "dry_run": false, "edits": edits}),
+        true,
+    );
+    assert_eq!(committed["revision"], "2");
+
+    // 5. Undo, redo, save, and verify scene_export bundles WAV + loop sidecar + scene data.
+    writer.call("undo", json!({"expected_revision": "2"}), true);
+    let after_undo = writer.call("entity_get", json!({"entity": entity}), true);
+    assert!(after_undo["components"]["engine.audio_emitter_2d"].is_null());
+    writer.call("redo", json!({"expected_revision": "3"}), true);
+    writer.call("scene_save", json!({"expected_revision": "4"}), true);
+
+    let exported = writer.call(
+        "scene_export",
+        json!({"expected_revision": "4", "target": "web"}),
+        true,
+    );
+    let out_dir = root.path().join(exported["directory"].as_str().unwrap());
+    assert!(out_dir.join("assets/sfx/campfire.wav").is_file());
+    assert!(out_dir.join("assets/sfx/campfire.wav.meta.json").is_file());
+    let shipped_scene: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("assets/scene.json")).unwrap()).unwrap();
+    let audio =
+        &shipped_scene["scene"]["entities"][&entity]["components"]["engine.audio_emitter_2d"];
+    assert_eq!(audio["sound"], "sfx/campfire.wav");
+    assert_eq!(audio["near_px"], 24.0);
+    assert_eq!(audio["far_px"], 180.0);
+}

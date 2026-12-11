@@ -11,6 +11,7 @@ pub mod accessible_menu;
 pub mod animator;
 pub mod app;
 pub mod atmosphere;
+pub mod audio_emitter;
 pub mod color;
 pub mod debug_pause;
 pub mod digest;
@@ -36,6 +37,9 @@ pub mod world_space;
 
 pub use app::{App, AppConfig, ExtractSystem, Plugin, RenderSystem, RunnerFn, SimSystem, Stage};
 pub use atmosphere::{Atmosphere, AtmospherePlugin, WeatherFront};
+pub use audio_emitter::{
+    AudioBusKind, AudioEmitterConfig2d, AudioListener2d, MAX_AUDIO_EMITTER_POLYPHONY,
+};
 pub use color::Color;
 pub use debug_pause::DebugPause;
 pub use environment::{
