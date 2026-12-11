@@ -20,21 +20,24 @@ pub struct WsFallbackAdapter {
     url: String,
     client: WsClient,
     max_queue: usize,
-    unreliable_soft_cap: usize,
     stats: TransportStats,
     reconnecting_attempt: Option<u32>,
     /// `client.dropped_inbound()` already counted in `stats`.
     dropped_inbound_seen: u64,
+    /// `client.dropped_outbound()` (frames, bytes) already moved from `packets_sent` to
+    /// `packets_dropped_stale`.
+    dropped_outbound_seen: (u64, u64),
 }
 
 impl WsFallbackAdapter {
     #[must_use]
-    pub fn connect(peer: PeerId, config: WsConfig) -> Self {
+    pub fn connect(peer: PeerId, mut config: WsConfig) -> Self {
         let max_queue = config.max_send_queue.max(4);
-        let unreliable_soft_cap = (max_queue / 2).max(2);
+        config.max_send_queue = max_queue;
         let url = config.url.clone();
         let mut client = WsClient::new();
-        // Frames carry a lane byte, so a full inbound queue sheds stale unreliable ones.
+        // Frames carry a lane byte, so a full inbound queue sheds stale unreliable ones, and
+        // a backed-up send queue drops its oldest unreliable frame for a newer one.
         client.shed_unreliable_lanes();
         client.connect(config);
         Self {
@@ -42,14 +45,31 @@ impl WsFallbackAdapter {
             url,
             client,
             max_queue,
-            unreliable_soft_cap,
             stats: TransportStats {
                 degraded: true,
                 ..TransportStats::default()
             },
             reconnecting_attempt: None,
             dropped_inbound_seen: 0,
+            dropped_outbound_seen: (0, 0),
         }
+    }
+
+    /// Count send-queue frames the client dropped for newer ones as shed, not sent: they were
+    /// counted in `packets_sent` and `bytes_sent` when queued.
+    fn count_dropped_outbound(&mut self) {
+        let (frames, bytes) = self.client.dropped_outbound();
+        let (seen_frames, seen_bytes) = self.dropped_outbound_seen;
+        let new = frames.saturating_sub(seen_frames);
+        if new == 0 {
+            return;
+        }
+        // Each frame carries one lane byte that `bytes_sent` does not count.
+        let payload = bytes.saturating_sub(seen_bytes).saturating_sub(new);
+        self.dropped_outbound_seen = (frames, bytes);
+        self.stats.packets_sent = self.stats.packets_sent.saturating_sub(new);
+        self.stats.bytes_sent = self.stats.bytes_sent.saturating_sub(payload);
+        self.stats.packets_dropped_stale = self.stats.packets_dropped_stale.saturating_add(new);
     }
 
     #[must_use]
@@ -144,19 +164,27 @@ impl TransportAdapter for WsFallbackAdapter {
                 cap,
             });
         }
-        // Degraded TCP/WebSocket policy: shed stale unreliable snapshots before enqueueing when
-        // the outbound queue builds up, keeping head-of-line delay bounded.
-        if !lane.is_reliable() && self.client.queued_outbound_len() >= self.unreliable_soft_cap {
-            self.stats.packets_dropped_stale = self.stats.packets_dropped_stale.saturating_add(1);
-            return Ok(());
-        }
+        // Degraded TCP/WebSocket policy: when the send queue backs up, the client drops its
+        // oldest unreliable frame for this one, keeping head-of-line delay bounded and the
+        // freshest state in line.
         let mut framed = Vec::with_capacity(1 + payload.len());
         framed.push(lane.to_wire());
         framed.extend_from_slice(payload);
-        match self.client.send(framed) {
-            Ok(()) => {
-                self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
-                self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(payload.len() as u64);
+        let sent = self.client.send(framed);
+        if sent.is_ok() {
+            self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+            self.stats.bytes_sent = self
+                .stats
+                .bytes_sent
+                .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+        }
+        self.count_dropped_outbound();
+        match sent {
+            Ok(()) => Ok(()),
+            // A queue full of reliable frames: an unreliable one is shed as a lost datagram.
+            Err(WsError::SendQueueFull { .. }) if !lane.is_reliable() => {
+                self.stats.packets_dropped_stale =
+                    self.stats.packets_dropped_stale.saturating_add(1);
                 Ok(())
             }
             Err(WsError::SendQueueFull { .. }) => Err(NetError::QueueFull {
@@ -734,6 +762,44 @@ impl TransportAdapter for WsServerAdapter {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+
+    /// A WebSocket client whose server is not reading yet holds its sends, and under that
+    /// backlog drops the oldest state for each newer one: the newest states are the ones left
+    /// to send, every datagram is counted once as sent or shed, and reliable frames all stay.
+    #[test]
+    fn a_backed_up_client_sends_its_newest_states_and_counts_the_stale_ones_shed() {
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                // Nothing listens here, so every frame stays queued.
+                url: "ws://127.0.0.1:9/".into(),
+                max_send_queue: 16,
+                auto_reconnect: true,
+                initial_backoff_ms: 60_000,
+                max_backoff_ms: 60_000,
+            },
+        );
+        client
+            .send(PeerId(1), Lane::ControlReliable, b"hello")
+            .unwrap();
+        for i in 0..100u8 {
+            client.send(PeerId(1), Lane::StateUnreliable, &[i]).unwrap();
+        }
+        let stats = client.stats();
+        assert_eq!(stats.packets_sent + stats.packets_dropped_stale, 101);
+        // Eight states (half the queue) wait to be sent, and they are the newest.
+        assert_eq!(stats.packets_dropped_stale, 92);
+        assert_eq!(stats.bytes_sent, 5 + 8);
+        let queued = crate::lock_or_recover(&client.client.shared)
+            .outbound
+            .clone();
+        let states: Vec<u8> = queued.iter().skip(1).map(|f| f[1]).collect();
+        assert_eq!(states, (92..100).collect::<Vec<u8>>());
+        assert_eq!(
+            queued[0],
+            [&[Lane::ControlReliable.to_wire()][..], b"hello"].concat()
+        );
+    }
 
     /// Silent TCP sockets that never send an upgrade are dropped after the handshake timeout, so
     /// a real WebSocket client can still connect.

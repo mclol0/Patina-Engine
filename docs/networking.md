@@ -72,6 +72,14 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          `packets_dropped_stale`. A reliable message it cannot keep ends the connection with
          "inbound queue overflow" rather than vanishing. A plain `WsClient`, whose messages need
          not carry a lane byte, ends the connection on any overflow.
+       - **Outbound limits:** a socket holds at most 4 × (64 KiB + 16) bytes unsent: the native
+         client's write buffer, and in the browser `bufferedAmount`, checked before each frame
+         is handed over (the browser itself sets no limit). Frames past it wait in the send
+         queue (`WsConfig::max_send_queue`), which flushes as the client polls. In
+         `WsFallbackAdapter` at most half that queue holds unreliable frames; past it the oldest
+         is dropped for the newer one, so a congested link sends the newest state rather than a
+         backlog. Dropped frames move from `packets_sent` to `packets_dropped_stale`. Reliable
+         frames are never dropped; a full queue refuses them with `QueueFull`.
        - **Reconnect:** with `WsConfig::auto_reconnect`, `WsClient` replaces a closed socket
          after `compute_backoff_ms` (doubling from `initial_backoff_ms` up to
          `max_backoff_ms`), natively and in the browser alike, reporting
@@ -410,7 +418,6 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
 
 Recorded 2026-12-11. These are the remaining parts of the browser and real-network gate, in the order they are being worked. Progress is tracked in [the handoff](HANDOFF.md).
 
-- The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - The version 2 journal's canonical digest leaves out the starting roster and entities. Version 3, which the host now writes, covers every field.

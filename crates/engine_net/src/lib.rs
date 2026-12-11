@@ -221,9 +221,19 @@ pub const MAX_WS_INBOUND_BYTES: usize = 64 * MAX_RELIABLE_MESSAGE_BYTES;
 /// ends the connection, as the native client's protocol limit does.
 pub const MAX_WS_MESSAGE_BYTES: usize = MAX_RELIABLE_MESSAGE_BYTES + 1;
 
+/// Bytes a browser WebSocket may hold unsent (its `bufferedAmount`) before the client stops
+/// handing it frames: the native write buffer's size, four maximum-size reliable messages with
+/// their frame headers. The browser itself sets no limit.
+// The browser reads `bufferedAmount` as a u32; 4 × (64 KiB + 16) is far below it.
+pub const MAX_BROWSER_WS_BUFFERED_BYTES: u64 = 4 * (64 * 1024 + 16);
+
 #[derive(Default)]
 struct SharedQueues {
     outbound: VecDeque<Vec<u8>>,
+    /// Unreliable-lane frames dropped from `outbound` for a newer one (with
+    /// `shed_unreliable_lanes`), and their bytes.
+    dropped_outbound: u64,
+    dropped_outbound_bytes: u64,
     inbound: VecDeque<NetEvent>,
     /// Bytes of `NetEvent::Binary` messages in `inbound`.
     inbound_bytes: usize,
@@ -301,6 +311,41 @@ impl SharedQueues {
              {MAX_WS_INBOUND_BYTES} bytes waiting for poll"
         ));
         Admitted::Fatal
+    }
+
+    /// Queue `frame` to send, within `max_queue` frames. With `shed_unreliable_lanes`, at most
+    /// half the queue holds unreliable-lane frames: past that the oldest one is dropped (and
+    /// counted) for the new one, so a congested connection sends the newest state instead of a
+    /// backlog of stale ones. Reliable frames are never dropped; a full queue refuses them.
+    fn queue_outbound(&mut self, frame: Vec<u8>, max_queue: usize) -> Result<(), WsError> {
+        let max_queue = max_queue.max(1);
+        let unreliable = |f: &Vec<u8>| {
+            f.first()
+                .and_then(|&code| Lane::from_wire(code))
+                .is_some_and(|lane| !lane.is_reliable())
+        };
+        if self.shed_unreliable_lanes && unreliable(&frame) {
+            let cap = (max_queue / 2).max(1);
+            if self.outbound.iter().filter(|f| unreliable(f)).count() >= cap
+                && let Some(stale) = self
+                    .outbound
+                    .iter()
+                    .position(unreliable)
+                    .and_then(|i| self.outbound.remove(i))
+            {
+                self.dropped_outbound = self.dropped_outbound.saturating_add(1);
+                self.dropped_outbound_bytes = self
+                    .dropped_outbound_bytes
+                    .saturating_add(u64::try_from(stale.len()).unwrap_or(u64::MAX));
+            }
+        }
+        if self.outbound.len() >= max_queue {
+            return Err(WsError::SendQueueFull {
+                capacity: max_queue,
+            });
+        }
+        self.outbound.push_back(frame);
+        Ok(())
     }
 
     /// A new connection starts with nothing doomed.
@@ -383,12 +428,7 @@ impl WsClient {
         if guard.closing {
             return Err(WsError::Disconnected);
         }
-        if guard.outbound.len() >= cfg.max_send_queue {
-            return Err(WsError::SendQueueFull {
-                capacity: cfg.max_send_queue,
-            });
-        }
-        guard.outbound.push_back(payload.into());
+        guard.queue_outbound(payload.into(), cfg.max_send_queue)?;
         // The browser socket is driven by events, so send now rather than wait for one.
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         if guard.connected
@@ -403,6 +443,13 @@ impl WsClient {
     /// [`Self::shed_unreliable_lanes`]).
     pub fn dropped_inbound(&self) -> u64 {
         lock_or_recover(&self.shared).dropped_inbound
+    }
+
+    /// Unreliable-lane frames dropped from the send queue for a newer one, and their bytes
+    /// (only with [`Self::shed_unreliable_lanes`]).
+    pub fn dropped_outbound(&self) -> (u64, u64) {
+        let g = lock_or_recover(&self.shared);
+        (g.dropped_outbound, g.dropped_outbound_bytes)
     }
 
     /// Current number of buffered outbound messages awaiting socket flush.
@@ -437,13 +484,22 @@ impl WsClient {
     /// Drains newly received `NetEvent`s into the caller or `Events<NetEvent>`.
     pub fn drain_events(&self) -> Vec<NetEvent> {
         let mut guard = lock_or_recover(&self.shared);
+        // A browser socket says nothing when its send buffer drains, so frames held back for
+        // it go out as the caller polls.
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if guard.connected
+            && let Some(id) = self.web_socket
+        {
+            web_ws::flush(id, &mut guard);
+        }
         guard.inbound_bytes = 0;
         guard.inbound.drain(..).collect()
     }
 
     /// Messages start with a Patina lane byte: when the inbound queue is full, drop those on
-    /// unreliable lanes (counted in [`Self::dropped_inbound`]) instead of ending the connection.
-    /// Applies to this connection and later ones.
+    /// unreliable lanes (counted in [`Self::dropped_inbound`]) instead of ending the connection,
+    /// and keep at most half the send queue for unreliable ones, dropping the oldest for a newer
+    /// one (counted in [`Self::dropped_outbound`]). Applies to this connection and later ones.
     pub fn shed_unreliable_lanes(&mut self) {
         self.shed_unreliable_lanes = true;
         lock_or_recover(&self.shared).shed_unreliable_lanes = true;
@@ -614,8 +670,8 @@ pub fn open_browser_websockets() -> usize {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web_ws {
     use super::{
-        Admitted, MAX_WS_MESSAGE_BYTES, NetEvent, SharedQueues, WsConfig, compute_backoff_ms,
-        lock_or_recover,
+        Admitted, MAX_BROWSER_WS_BUFFERED_BYTES, MAX_WS_MESSAGE_BYTES, NetEvent, SharedQueues,
+        WsConfig, compute_backoff_ms, lock_or_recover,
     };
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
@@ -879,7 +935,9 @@ mod web_ws {
         });
     }
 
-    /// Hand every queued frame to the open browser socket.
+    /// Hand queued frames to the open browser socket while it holds less than
+    /// [`MAX_BROWSER_WS_BUFFERED_BYTES`] unsent. The rest wait in `outbound`, where a full queue
+    /// pushes back on the caller and stale unreliable frames are dropped for newer ones.
     pub(super) fn flush(id: u64, queues: &mut SharedQueues) {
         SOCKETS.with(|map| {
             let map = map.borrow();
@@ -889,6 +947,9 @@ mod web_ws {
             // `send` throws only while the socket is still connecting; the frame then stays
             // queued for the next flush.
             while let Some(frame) = queues.outbound.front() {
+                if u64::from(ws.buffered_amount()) >= MAX_BROWSER_WS_BUFFERED_BYTES {
+                    break;
+                }
                 if ws.send_with_u8_array(frame).is_err() {
                     break;
                 }
@@ -1045,6 +1106,50 @@ impl Plugin for NetPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backed_up_send_queue_drops_its_oldest_unreliable_frame_for_a_newer_one() {
+        let state = Lane::StateUnreliable.to_wire();
+        let ctrl = Lane::ControlReliable.to_wire();
+        let mut q = SharedQueues {
+            shed_unreliable_lanes: true,
+            ..SharedQueues::default()
+        };
+        q.queue_outbound(vec![ctrl, 0], 8).unwrap();
+        for i in 1..=10 {
+            q.queue_outbound(vec![state, i], 8).unwrap();
+        }
+        // Half of the 8-frame queue holds the four newest states; the reliable frame stays.
+        let queued: Vec<Vec<u8>> = q.outbound.iter().cloned().collect();
+        assert_eq!(
+            queued,
+            [
+                vec![ctrl, 0],
+                vec![state, 7],
+                vec![state, 8],
+                vec![state, 9],
+                vec![state, 10]
+            ]
+        );
+        assert_eq!((q.dropped_outbound, q.dropped_outbound_bytes), (6, 12));
+        // Reliable frames are never dropped: a full queue refuses them.
+        for i in 1..=3 {
+            q.queue_outbound(vec![ctrl, i], 8).unwrap();
+        }
+        assert_eq!(
+            q.queue_outbound(vec![ctrl, 4], 8),
+            Err(WsError::SendQueueFull { capacity: 8 })
+        );
+        assert_eq!(q.outbound.len(), 8);
+
+        // Without lane shedding every frame queues alike until the queue is full.
+        let mut plain = SharedQueues::default();
+        for i in 0..8 {
+            plain.queue_outbound(vec![state, i], 8).unwrap();
+        }
+        assert!(plain.queue_outbound(vec![state, 8], 8).is_err());
+        assert_eq!(plain.dropped_outbound, 0);
+    }
 
     fn frame(lane: u8, len: usize) -> Vec<u8> {
         let mut frame = vec![0; len];

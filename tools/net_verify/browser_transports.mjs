@@ -8,7 +8,10 @@
 // 2. All four lanes round-trip byte for byte, including a 48 KiB reliable message.
 // 3. A burst of 64 reliable messages sent right after connecting all arrive back, in order.
 // 4. An oversized unreliable message is refused by the adapter instead of being truncated, and a
-//    datagram flood is shed and counted rather than queued without bound.
+//    datagram flood is shed and counted rather than queued without bound. On the WebSocket, once
+//    the socket holds its limit of unsent bytes, a state flood keeps only the newest states
+//    (half the send queue) and sheds the stale ones; the ones that arrive are the newest, in
+//    order.
 // 5. A server-side disconnect reaches the page with its reason, a page-side close reaches the
 //    server, and each side reports it exactly once.
 // 6. Sessions release their browser objects: none stay open after a server close, a page close,
@@ -185,6 +188,30 @@ async function sessionInPage({transport, port, wsPort, pin}) {
         out.flood.sent = after.packets_sent - before.packets_sent;
         out.flood.shed = after.packets_dropped_stale - before.packets_dropped_stale;
         await sleep(200);
+        if (transport === 'websocket') {
+            // Fill the socket past its unsent-byte limit, then flood states in the same turn.
+            await sleep(300);
+            events.length = 0;
+            const start = JSON.parse(probe.stats());
+            const big = new Uint8Array(48 * 1024).fill(7);
+            for (let i = 0; i < 6; i++) probe.send(1, big);
+            for (let i = 0; i < 500; i++) probe.send(2, new TextEncoder().encode(`stale-${i}`));
+            const end = JSON.parse(probe.stats());
+            out.congested = {
+                sent: end.packets_sent - start.packets_sent - 6,
+                shed: end.packets_dropped_stale - start.packets_dropped_stale,
+            };
+            await waitFor(() => messages(1).length >= 6, 'the reliable messages behind the flood');
+            await sleep(300);
+            const states = messages(2)
+                .map(e => new TextDecoder().decode(e.payload))
+                .filter(t => t.startsWith('stale-'))
+                .map(t => Number(t.slice(6)));
+            out.congested.arrived = states.length;
+            out.congested.oldest = Math.min(...states);
+            out.congested.newest = Math.max(...states);
+            out.congested.inOrder = states.every((n, i) => i === 0 || n > states[i - 1]);
+        }
         out.stats = JSON.parse(probe.stats());
         probe.send(1, new TextEncoder().encode('close'));
         await waitFor(() => events.some(e => e.kind === 'disconnected'), 'server-side disconnect');
@@ -454,6 +481,11 @@ function check(result, transport) {
     if (transport === 'webtransport') {
         // WebTransportConfig::default().max_send_queue
         assert.ok(result.flood.sent <= 64 && result.flood.shed >= 436, JSON.stringify(result.flood));
+    } else {
+        // WsConfig::default().max_send_queue is 256, so 128 states wait and 372 are shed.
+        const c = result.congested;
+        assert.deepEqual([c.sent, c.shed], [128, 372], JSON.stringify(c));
+        assert.ok(c.arrived > 0 && c.arrived <= 128 && c.oldest >= 372 && c.inOrder, JSON.stringify(c));
     }
     assert.match(result.sendAfterClose, /disconnect/i);
     assert.equal(result.serverClose.length, 1);
