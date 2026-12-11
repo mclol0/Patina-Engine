@@ -97,6 +97,34 @@ pub struct StudioUiInteraction {
 }
 
 impl StudioUiInteraction {
+    /// Unsaved edits held by Studio's panels (materials, sprite sources, the animator), which
+    /// the close and project-switch prompt must see as unsaved work.
+    pub fn unsaved_drafts(&self) -> Vec<String> {
+        let mut out = self.materials.unsaved();
+        out.extend(self.sprite_import.unsaved());
+        if let Some(id) = self.animator_panel.unsaved() {
+            out.push(format!("animator on entity #{}", id.0));
+        }
+        out
+    }
+
+    /// Save every panel's unsaved edits, as the prompt's Save does.
+    pub fn save_unsaved_drafts(&mut self, studio: &mut StudioState) -> Result<(), String> {
+        self.materials.save_unsaved()?;
+        self.sprite_import.save_unsaved()?;
+        self.animator_panel.save_unsaved(studio)?;
+        studio.ui_unsaved_drafts = self.unsaved_drafts();
+        Ok(())
+    }
+
+    /// Drop every panel's unsaved edits, as the prompt's Discard does.
+    pub fn discard_unsaved_drafts(&mut self, studio: &mut StudioState) {
+        self.materials.discard_unsaved();
+        self.sprite_import.discard_unsaved();
+        self.animator_panel.discard_unsaved();
+        studio.ui_unsaved_drafts = self.unsaved_drafts();
+    }
+
     /// Creates fresh UI interaction state.
     pub fn new() -> Self {
         Self {
@@ -174,6 +202,26 @@ fn paint_start_template_icon_2x(ui: &Ui, rect: Rect, atlas_tex_id: egui::Texture
 
 /// Draws the entire Patina Studio desktop frame inside `root_ui` (`egui 0.37` root `Ui`).
 pub fn draw_studio_ui(
+    root_ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    viewport_tex_id: egui::TextureId,
+    atlas_tex_id: egui::TextureId,
+    dt_secs: f32,
+) {
+    draw_studio_ui_frame(
+        root_ui,
+        studio,
+        ui_state,
+        viewport_tex_id,
+        atlas_tex_id,
+        dt_secs,
+    );
+    // After the panels ran this frame, so closing the window sees their latest edits.
+    studio.ui_unsaved_drafts = ui_state.unsaved_drafts();
+}
+
+fn draw_studio_ui_frame(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     ui_state: &mut StudioUiInteraction,
@@ -388,7 +436,7 @@ pub fn draw_studio_ui(
         }
     }
     draw_command_palette(&ctx, studio, ui_state);
-    draw_active_modal(&ctx, studio);
+    draw_active_modal(&ctx, studio, ui_state);
     crate::files_ui::draw_dirty_tab_close_modal(&ctx, studio);
 
     if ctx.input(|i| !i.pointer.any_down()) {
@@ -5680,7 +5728,11 @@ fn draw_start_learn_cards(
     });
 }
 
-fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
+fn draw_active_modal(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+) {
     let Some(modal_clone) = studio.modal.clone() else {
         return;
     };
@@ -5728,12 +5780,22 @@ fn draw_active_modal(ctx: &egui::Context, studio: &mut StudioState) {
                         let s_r = ui.add(save_btn);
                         paint_focus_ring(ui, &s_r, studio.theme);
                         if s_r.clicked() {
-                            let _ = studio.confirm_save_and_continue();
+                            // Panel drafts first: if one cannot be saved, nothing is closed.
+                            match ui_state.save_unsaved_drafts(studio) {
+                                Ok(()) => {
+                                    let _ = studio.confirm_save_and_continue();
+                                }
+                                Err(error) => {
+                                    studio.last_error_banner =
+                                        Some(format!("Save failed: {error}"));
+                                }
+                            }
                         }
                         let d_r =
                             ui.button(RichText::new("Discard Unsaved Changes").color(ALERT_CORAL));
                         paint_focus_ring(ui, &d_r, studio.theme);
                         if d_r.clicked() {
+                            ui_state.discard_unsaved_drafts(studio);
                             let _ = studio.confirm_discard_and_continue();
                         }
                         let c_r = ui.button("Cancel (Keep Editing)");

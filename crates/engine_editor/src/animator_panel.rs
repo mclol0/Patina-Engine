@@ -20,6 +20,34 @@ pub(super) struct Panel {
     problem: Option<String>,
 }
 impl Panel {
+    /// The entity whose state machine has edits not yet applied, if any.
+    pub(super) fn unsaved(&self) -> Option<SceneEntityId> {
+        self.selection
+            .as_ref()
+            .filter(|(_, applied)| serde_json::to_value(&self.draft).ok().as_ref() != Some(applied))
+            .map(|(id, _)| *id)
+    }
+    /// Apply the unapplied edits through the undoable property command.
+    pub(super) fn save_unsaved(&mut self, studio: &mut StudioState) -> Result<(), String> {
+        let Some(id) = self.unsaved() else {
+            return Ok(());
+        };
+        self.draft
+            .validate()
+            .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
+        let value = serde_json::to_value(&self.draft).map_err(|e| e.to_string())?;
+        studio
+            .set_entity_property(id, "engine.animator", "definition", value.clone(), None)
+            .map_err(|e| format!("animator on entity #{}: {e}", id.0))?;
+        self.selection = Some((id, value));
+        Ok(())
+    }
+    /// Drop unapplied edits; the next draw reloads the applied definition.
+    pub(super) fn discard_unsaved(&mut self) {
+        if self.unsaved().is_some() {
+            self.selection = None;
+        }
+    }
     pub(super) fn draw(
         &mut self,
         ui: &mut Ui,
@@ -479,5 +507,55 @@ fn condition(parameter: String, p: &Parameter) -> Condition {
             value: *default,
         },
         Parameter::Trigger => Condition::Trigger { parameter },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unapplied_animator_edit_is_unsaved_until_applied_or_discarded() {
+        let mut studio = StudioState::new_with_sample();
+        let id = *studio.doc.entities.keys().next().unwrap();
+        let def = Definition::default();
+        studio
+            .set_entity_property(
+                id,
+                "engine.animator",
+                "definition",
+                serde_json::to_value(&def).unwrap(),
+                None,
+            )
+            .unwrap();
+        studio.undo.mark_saved();
+        let mut ui = crate::ui::StudioUiInteraction::new();
+        ui.animator_panel.selection = Some((id, serde_json::to_value(&def).unwrap()));
+        ui.animator_panel.draft = def;
+        assert!(
+            ui.unsaved_drafts().is_empty(),
+            "an unchanged draft is clean"
+        );
+        ui.animator_panel.draft.states.get_mut("idle").unwrap().clip = "walk".into();
+        assert_eq!(
+            ui.unsaved_drafts(),
+            [format!("animator on entity #{}", id.0)]
+        );
+        studio.ui_unsaved_drafts = ui.unsaved_drafts();
+        assert!(!studio.request_close_window(), "closing asks first");
+
+        // Save applies it through the undoable property command.
+        ui.save_unsaved_drafts(&mut studio).unwrap();
+        assert!(studio.ui_unsaved_drafts.is_empty());
+        let applied =
+            studio.doc.entities[&id].components["engine.animator"]["definition"]["states"]["idle"]
+                ["clip"]
+                .clone();
+        assert_eq!(applied, "walk");
+        assert!(studio.undo.is_dirty(), "the scene now holds the edit");
+
+        ui.animator_panel.draft.states.get_mut("idle").unwrap().clip = "run".into();
+        ui.discard_unsaved_drafts(&mut studio);
+        assert!(studio.ui_unsaved_drafts.is_empty());
     }
 }

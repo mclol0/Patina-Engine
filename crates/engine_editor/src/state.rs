@@ -1071,6 +1071,9 @@ pub struct StudioState {
     pub restore_focus_after_modal: bool,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
+    /// Unsaved edits held by Studio's panels (materials, sprite sources, the animator), as of
+    /// the last frame drawn. They count as unsaved work for closing and switching projects.
+    pub ui_unsaved_drafts: Vec<String>,
 }
 
 impl Default for StudioState {
@@ -1177,6 +1180,7 @@ impl StudioState {
             start_screen_just_opened: false,
             restore_focus_after_modal: false,
             should_exit_app: false,
+            ui_unsaved_drafts: Vec::new(),
         };
         studio.refresh_validation();
         studio.log(
@@ -4876,6 +4880,7 @@ end
             || self.prefab_drafts.values().any(|d| d.dirty())
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
+            || !self.ui_unsaved_drafts.is_empty()
     }
 
     /// Checks whether a specific project-relative path has unsaved edits.

@@ -33,6 +33,29 @@ struct Draft {
     edited: bool,
     source: Result<Option<String>, String>,
 }
+impl MaterialEditor {
+    /// Material files with edits not yet saved: unapplied text or applied revisions.
+    pub(super) fn unsaved(&self) -> Vec<String> {
+        self.documents
+            .iter()
+            .filter(|(_, d)| d.edited || d.doc.dirty())
+            .map(|((_, rel), _)| rel.clone())
+            .collect()
+    }
+    /// Save every material with unsaved edits; stops at the first that fails.
+    pub(super) fn save_unsaved(&mut self) -> Result<(), String> {
+        for ((_, rel), draft) in &mut self.documents {
+            if draft.edited || draft.doc.dirty() {
+                draft.save().map_err(|e| format!("{rel}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+    /// Drop unsaved edits; the files on disk are unchanged and reopen as saved.
+    pub(super) fn discard_unsaved(&mut self) {
+        self.documents.retain(|_, d| !(d.edited || d.doc.dirty()));
+    }
+}
 impl Draft {
     fn reset(&mut self) {
         self.text = self
@@ -381,6 +404,55 @@ impl MaterialEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsaved_material_blocks_closing_until_the_prompt_saves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("water.wgsl"),
+            include_str!("../../../testdata/materials/water.wgsl"),
+        )
+        .unwrap();
+        let root = temp.path().to_path_buf();
+        let mut ui = crate::ui::StudioUiInteraction::new();
+        ui.materials.documents.insert(
+            (root.clone(), "river.material.json".to_owned()),
+            Draft {
+                doc: ProjectMaterial::open(&root, "river.material.json").unwrap(),
+                text: include_str!("../../../testdata/materials/water.material.json").into(),
+                edited: true,
+                source: Ok(None),
+            },
+        );
+        let mut studio = crate::StudioState::new_with_sample();
+        studio.ui_unsaved_drafts = ui.unsaved_drafts();
+        assert_eq!(studio.ui_unsaved_drafts, ["river.material.json"]);
+        assert!(!studio.request_close_window(), "closing asks first");
+        ui.save_unsaved_drafts(&mut studio).unwrap();
+        assert!(root.join("river.material.json").is_file());
+        assert!(studio.ui_unsaved_drafts.is_empty());
+        studio.modal = None;
+        assert!(studio.request_close_window());
+
+        // Applied but unsaved revisions count too, and Discard drops them without writing.
+        let draft = ui
+            .materials
+            .documents
+            .get_mut(&(root.clone(), "river.material.json".to_owned()))
+            .unwrap();
+        std::fs::copy(root.join("water.wgsl"), root.join("lake.wgsl")).unwrap();
+        draft.text = draft.text.replace("water", "lake");
+        draft.apply(false).unwrap();
+        draft.edited = false;
+        assert_eq!(ui.unsaved_drafts(), ["river.material.json"]);
+        let saved = std::fs::read_to_string(root.join("river.material.json")).unwrap();
+        ui.discard_unsaved_drafts(&mut studio);
+        assert!(studio.ui_unsaved_drafts.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("river.material.json")).unwrap(),
+            saved
+        );
+    }
     #[test]
     fn studio_draft_validates_without_writing_then_can_save_an_undone_creation() {
         let temp = tempfile::tempdir().unwrap();

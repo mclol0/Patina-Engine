@@ -314,6 +314,10 @@ impl SpriteDocument {
         self.verified_sources = None;
         Ok(())
     }
+    /// Whether applied revisions are not yet saved.
+    pub fn dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
     pub fn save(&mut self, revision: u64) -> Result<(), String> {
         self.require(revision)?;
         let _lock = files::lock(&self.root)?;

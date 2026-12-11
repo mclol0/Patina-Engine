@@ -150,6 +150,18 @@ fn safe_png_name(name: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("png"))
 }
 
+impl SpriteImportWizard {
+    pub(crate) fn unsaved(&self) -> Vec<String> {
+        self.source_panel.unsaved()
+    }
+    pub(crate) fn save_unsaved(&mut self) -> Result<(), String> {
+        self.source_panel.save_unsaved()
+    }
+    pub(crate) fn discard_unsaved(&mut self) {
+        self.source_panel.discard_unsaved();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SpriteImportWizard {
     source_panel: super::sprite_author::Panel,

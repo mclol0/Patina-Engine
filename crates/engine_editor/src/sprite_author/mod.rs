@@ -241,6 +241,35 @@ pub(super) struct Panel {
     status: String,
 }
 impl Panel {
+    /// Sprite sources with edits not yet saved: unapplied settings or applied revisions.
+    pub(super) fn unsaved(&self) -> Vec<String> {
+        self.docs
+            .iter()
+            .filter(|(_, d)| d.definition != d.synchronized || d.doc.dirty())
+            .map(|((_, source), _)| source.clone())
+            .collect()
+    }
+    /// Save every sprite with unsaved edits; stops at the first that fails.
+    pub(super) fn save_unsaved(&mut self) -> Result<(), String> {
+        for ((_, source), draft) in &mut self.docs {
+            if draft.definition != draft.synchronized || draft.doc.dirty() {
+                draft.save().map_err(|e| format!("{source}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+    /// Drop unsaved edits; the files on disk are unchanged and reopen as saved.
+    pub(super) fn discard_unsaved(&mut self) {
+        self.docs
+            .retain(|_, d| !(d.definition != d.synchronized || d.doc.dirty()));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|key| !self.docs.contains_key(key))
+        {
+            self.selected = None;
+        }
+    }
     fn select(&mut self, root: &Path, doc: SpriteDocument) -> Result<(), String> {
         let key = (root.to_owned(), doc.source().to_owned());
         let d = self
@@ -540,6 +569,33 @@ mod tests {
     use serde_json::json;
     const ASE: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.aseprite");
     const PNG: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.png");
+
+    #[test]
+    fn settings_and_applied_edits_are_unsaved_until_saved_or_discarded() {
+        let project = tempfile::tempdir().unwrap();
+        let ase = project.path().join("hero.aseprite");
+        std::fs::write(&ase, ASE).unwrap();
+        let mut panel = Panel::default();
+        panel.drop_files(project.path(), &[ase]).unwrap();
+        panel.save_unsaved().unwrap();
+        assert!(panel.unsaved().is_empty(), "a saved asset is clean");
+        let key = panel.selected.clone().unwrap();
+        panel.docs.get_mut(&key).unwrap().definition["padding"] = json!(2);
+        assert_eq!(panel.unsaved(), ["hero.aseprite"]);
+        panel.docs.get_mut(&key).unwrap().apply(false).unwrap();
+        assert_eq!(
+            panel.unsaved(),
+            ["hero.aseprite"],
+            "applied but unsaved revisions are unsaved work"
+        );
+        panel.save_unsaved().unwrap();
+        assert!(panel.unsaved().is_empty());
+
+        panel.docs.get_mut(&key).unwrap().definition["padding"] = json!(3);
+        panel.discard_unsaved();
+        assert!(panel.unsaved().is_empty());
+        assert!(panel.selected.is_none());
+    }
 
     #[test]
     fn dropped_aseprite_reimports_the_actual_export_and_persists_a_clip_binding() {
