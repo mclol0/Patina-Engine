@@ -1,0 +1,41 @@
+# `engine_gpu` — Patina Lean Rust Graphics Boundary
+
+`engine_gpu` is a standalone, memory-safe (`#![forbid(unsafe_code)]`) Rust graphics layer over `wgpu 30.0`, built as an isolated crate so it can be proven and reviewed independently before integrating into `engine_render` or Patina Studio.
+
+## What Is Implemented
+
+- **Confined `wgpu` boundary:** Zero `wgpu::*` types in the default public API. An opt-in `raw-wgpu` Cargo feature exposes borrowed `adapter`/`device`/`queue` handles strictly for future viewport interop (such as `egui-wgpu`).
+- **Fixed-width generational handles (`handle.rs`):** 8-byte handles (`u32` index + `u32` generation) on every target (32-bit Wasm and 64-bit native). Stale handles return structured `GpuError::InvalidHandle`; slots retire instead of wrapping at `u32::MAX`.
+- **Four individually negotiated capability tiers (`capabilities.rs`):**
+  - `Tier0WebGl2Compat` — WebGL2 / GLES 3.0 raster-only fallback (zero compute, zero storage buffers, zero indirect draw).
+  - `Tier1WebGpuCore` — Core WebGPU (compute, storage buffers, indirect draw, bounded bind groups).
+  - `Tier2WebGpuEnhanced` — Enhanced WebGPU (subgroups, timestamps, and/or renderable+filterable `Rgba16Float` HDR targets when granted).
+  - `Tier3NativeModern` — Native Vulkan/Metal/DX12 modern (`TEXTURE_BINDING_ARRAY` + non-uniform indexing + larger limits when granted).
+- **Explicit limit negotiation & structured diagnostics:** Never passes unfiltered `adapter.limits()` blindly on `BrowserWebGpu` and never caps native desktop adapters to `downlevel_defaults()`. Retries once with a reduced fallback profile if device creation fails, and freezes an immutable `GpuCapabilities` + `DiagnosticReport`.
+- **Declared pass list (`pass_plan.rs`):** GPU-free validation of pass order, read-after-write hazards, capability tier gating, automatic fallback pass substitution, and optional-pass disable/removal.
+- **Pointer-width-clean sizing:** `u64` buffer sizes/offsets and checked arithmetic across all uploads and readbacks; browser cfg gates use `target_family = "wasm"`.
+- **Standalone rendered proof (`tests/gpu_proof.rs`, `examples/lean_proof.rs`):** Zero direct `wgpu` imports; runs compute+storage on `Tier1+` and CPU+raster fallback on `Tier0`, exercising depth occlusion, texture sampling, alpha blending, optional post-pass toggling, and cross-tier pixel parity.
+
+## What Is NOT Done Yet
+
+- Not yet wired into `engine_render`, `engine_editor` (Studio), or `engine_mcp`.
+- No desktop windowing (`winit`) wrapper inside `engine_gpu` (window policy belongs outside `engine_gpu`).
+- No indirect-draw helpers, MSAA resolve targets, or timestamp query readback passes yet.
+- No experimental unsafe `wgpu` extensions (mesh shaders, ray queries, cooperative matrices).
+
+## Running Tests
+
+```sh
+# GPU-free unit tests + Clippy (native & wasm32)
+cargo test -p engine_gpu
+cargo clippy -p engine_gpu --all-targets --all-features -- -D warnings
+cargo clippy -p engine_gpu --lib --examples --target wasm32-unknown-unknown -- -D warnings
+
+# Live GPU proof on Mesa Vulkan (lavapipe) -> Tier1+/Tier3 compute+storage+raster
+ENGINE_GPU_TESTS=1 WGPU_BACKEND=vulkan VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  cargo test -p engine_gpu --test gpu_proof -- --test-threads=1 --show-output
+
+# Live GPU proof on Mesa GL (llvmpipe) -> Tier0WebGl2Compat raster fallback
+ENGINE_GPU_TESTS=1 WGPU_BACKEND=gl EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
+  cargo test -p engine_gpu --test gpu_proof -- --test-threads=1 --show-output
+```

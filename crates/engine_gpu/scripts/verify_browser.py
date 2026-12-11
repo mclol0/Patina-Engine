@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Zero-dependency Chromium CDP verifier for `engine_gpu`'s `lean_proof` Wasm bundle.
+
+Exercises BOTH browser backends:
+  - `webgpu`: headed Chromium under Xvfb with SwiftShader Vulkan WebGPU (`BrowserWebGpu`, Tier1/Tier2)
+  - `webgl2`: headless Chromium with WebGPU disabled (`Gl`, Tier0WebGl2Compat raster fallback)
+
+Asserts:
+  1. Exact backend & capability tier selected by `engine_gpu` (fails if WebGPU falls back to GL!).
+  2. Active execution path (`compute+storage+raster` on WebGPU vs `cpu+raster-fallback` on WebGL2).
+  3. Zero uncaught page/GPU errors.
+  4. Real rendered canvas screenshot pixel assertions covering clear, coral quad, 2x2 emerald/gold
+     sampled texture, depth-tested near-cyan occluding later-drawn far-orange, and alpha blending.
+"""
+
+import argparse
+import base64
+import functools
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import zlib
+from pathlib import Path
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Patina engine_gpu lean_proof</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+    canvas { position: fixed; left: 0; top: 0; width: 256px; height: 256px; display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="engine-canvas" width="256" height="256"></canvas>
+  <script type="module">
+    import init from './lean_proof.js';
+    init().catch((err) => {
+      console.error('Wasm init error:', err);
+      const c = document.getElementById('engine-canvas');
+      if (c) c.setAttribute('data-patina-gpu-error', String(err));
+    });
+  </script>
+</body>
+</html>
+"""
+
+CLEAR_RGB = (18, 24, 38)
+CORAL_RGB = (224, 80, 64)
+CYAN_RGB = (48, 192, 224)
+ORANGE_RGB = (240, 144, 32)
+TEX_EMERALD_RGB = (32, 208, 112)
+TEX_GOLD_RGB = (240, 224, 64)
+BLEND_RGB = (
+    round(240 * (128 / 255) + 18 * (127 / 255)),
+    round(208 * (128 / 255) + 24 * (127 / 255)),
+    round(48 * (128 / 255) + 38 * (127 / 255)),
+)
+
+PIXEL_CHECKS = [
+    ("clear_corner", 4, 4, CLEAR_RGB, 2),
+    ("top_left_coral", 64, 64, CORAL_RGB, 2),
+    ("top_right_tex_emerald", 172, 56, TEX_EMERALD_RGB, 2),
+    ("top_right_tex_gold", 212, 56, TEX_GOLD_RGB, 2),
+    ("depth_overlap_near_cyan_wins", 64, 192, CYAN_RGB, 2),
+    ("depth_far_orange_visible", 104, 192, ORANGE_RGB, 2),
+    ("bottom_right_alpha_blend", 192, 192, BLEND_RGB, 4),
+]
+
+
+def find_chromium():
+    if env_bin := os.environ.get("PATINA_CHROMIUM_BIN"):
+        if Path(env_bin).is_file():
+            return env_bin
+    cache_root = Path.home() / ".cache/ms-playwright"
+    if cache_root.is_dir():
+        for cand in sorted(cache_root.glob("chromium-*/chrome-linux*/chrome"), reverse=True):
+            if cand.is_file():
+                return str(cand)
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        if found := shutil.which(name):
+            return found
+    raise RuntimeError("no Chromium binary found; set PATINA_CHROMIUM_BIN")
+
+
+def decode_png_rgba(png_bytes: bytes):
+    """Minimal pure-stdlib PNG decoder for 8-bit RGB/RGBA screenshots from Chromium CDP."""
+    if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("invalid PNG signature")
+    pos = 8
+    width = height = bit_depth = color_type = None
+    idat = bytearray()
+    while pos < len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        data = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", data)
+            if bit_depth != 8 or interlace != 0 or color_type not in (2, 6):
+                raise ValueError(f"unsupported PNG IHDR: depth={bit_depth} type={color_type} interlace={interlace}")
+        elif ctype == b"IDAT":
+            idat.extend(data)
+        elif ctype == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(bytes(idat))
+    out = bytearray(width * height * 4)
+    prev = bytes(stride)
+    idx = 0
+    for y in range(height):
+        flt = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if flt == 0:
+                pass
+            elif flt == 1:
+                row[i] = (row[i] + a) & 0xFF
+            elif flt == 2:
+                row[i] = (row[i] + b) & 0xFF
+            elif flt == 3:
+                row[i] = (row[i] + ((a + b) >> 1)) & 0xFF
+            elif flt == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+            else:
+                raise ValueError(f"unknown PNG filter {flt}")
+        prev = bytes(row)
+        base = y * width * 4
+        if bpp == 4:
+            out[base : base + width * 4] = row
+        else:
+            for x in range(width):
+                out[base + x * 4 : base + x * 4 + 3] = row[x * 3 : x * 3 + 3]
+                out[base + x * 4 + 3] = 255
+    return width, height, out
+
+
+class CdpClient:
+    """Minimal RFC 6455 WebSocket client for Chromium DevTools Protocol."""
+
+    def __init__(self, ws_url: str):
+        assert ws_url.startswith("ws://"), ws_url
+        rest = ws_url[len("ws://") :]
+        host_port, path = rest.split("/", 1)
+        host, port_s = host_port.split(":")
+        self.sock = socket.create_connection((host, int(port_s)), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET /{path} HTTP/1.1\r\n"
+            f"Host: {host_port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket handshake closed")
+            resp += chunk
+        header, self.buf = resp.split(b"\r\n\r\n", 1)
+        if b"101" not in header.splitlines()[0]:
+            raise RuntimeError(f"CDP WebSocket upgrade failed: {header!r}")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode("ascii")
+        if expected_accept.encode("ascii") not in header:
+            raise RuntimeError("CDP WebSocket accept mismatch")
+        self.next_id = 1
+        self.events = []
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket closed unexpectedly")
+            self.buf += chunk
+        out = self.buf[:n]
+        self.buf = self.buf[n:]
+        return out
+
+    def _send_text(self, text: str):
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack(">H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack(">Q", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _recv_frame(self):
+        while True:
+            b0, b1 = self._recv_exact(2)
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length)
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise RuntimeError("CDP WebSocket closed by browser")
+            if opcode == 0x9:  # ping -> pong
+                self.sock.sendall(bytes([0x8A, 0x80]) + b"\x00\x00\x00\x00")
+                continue
+            if opcode == 0x1:
+                return json.loads(payload.decode("utf-8"))
+
+    def send(self, method: str, params=None):
+        msg_id = self.next_id
+        self.next_id += 1
+        self._send_text(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+        while True:
+            msg = self._recv_frame()
+            if msg.get("id") == msg_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} failed: {msg['error']}")
+                return msg.get("result", {})
+            self.events.append(msg)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
+    (bundle_dir / "index.html").write_text(INDEX_HTML)
+    handler = functools.partial(QuietHandler, directory=str(bundle_dir))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    chromium = find_chromium()
+    user_data = tempfile.mkdtemp(prefix=f"patina_gpu_{backend}_")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        debug_port = s.getsockname()[1]
+
+    chrome_args = [
+        chromium,
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={user_data}",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--window-size=400,400",
+    ]
+    if backend == "webgl2":
+        chrome_args += [
+            "--headless=new",
+            "--disable-features=WebGPU",
+            "--disable-webgpu",
+            "--enable-webgl",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+        ]
+        cmd = chrome_args + ["about:blank"]
+    elif backend == "webgpu":
+        chrome_args += [
+            "--enable-unsafe-webgpu",
+            "--enable-unsafe-swiftshader",
+            "--use-webgpu-adapter=swiftshader",
+            "--use-vulkan=swiftshader",
+            "--enable-features=Vulkan",
+            "--use-angle=swiftshader",
+            "--no-sandbox",
+        ]
+        xvfb = shutil.which("xvfb-run")
+        if not xvfb:
+            raise RuntimeError("xvfb-run is required for Chromium WebGPU verification")
+        cmd = [xvfb, "-a", "--server-args=-screen 0 800x600x24"] + chrome_args + ["about:blank"]
+    else:
+        raise ValueError(f"unsupported backend {backend!r}")
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    cdp = None
+    try:
+        # Wait for DevTools JSON endpoint.
+        ws_url = None
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"Chromium exited early ({proc.returncode}): {err[-800:]}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json", timeout=1) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                for t in targets:
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        ws_url = t["webSocketDebuggerUrl"]
+                        break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.15)
+        if not ws_url:
+            raise RuntimeError("timed out waiting for Chromium CDP target")
+
+        cdp = CdpClient(ws_url)
+        cdp.send("Page.enable")
+        cdp.send("Runtime.enable")
+        cdp.send("Page.navigate", {"url": f"http://127.0.0.1:{port}/index.html"})
+
+        # Wait for data-patina-gpu-ready or data-patina-gpu-error.
+        ready_state = None
+        eval_deadline = time.monotonic() + 30.0
+        while time.monotonic() < eval_deadline:
+            res = cdp.send(
+                "Runtime.evaluate",
+                {
+                    "expression": """(() => {
+                        const c = document.getElementById('engine-canvas');
+                        if (!c) return null;
+                        return {
+                            ready: c.getAttribute('data-patina-gpu-ready'),
+                            error: c.getAttribute('data-patina-gpu-error'),
+                            path: c.getAttribute('data-patina-gpu-path'),
+                            report: c.getAttribute('data-patina-gpu-report'),
+                        };
+                    })()""",
+                    "returnByValue": True,
+                },
+            )
+            val = res.get("result", {}).get("value")
+            if isinstance(val, dict) and (val.get("ready") == "1" or val.get("error")):
+                ready_state = val
+                break
+            time.sleep(0.15)
+
+        if not ready_state:
+            console_lines = [
+                e["params"]
+                for e in cdp.events
+                if e.get("method") in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown")
+            ]
+            raise RuntimeError(f"timed out waiting for canvas ready; console={console_lines[-8:]}")
+        if ready_state.get("error"):
+            raise RuntimeError(f"page reported GPU error: {ready_state['error']}")
+
+        report = json.loads(ready_state["report"])
+        caps = report["capabilities"]
+        path = ready_state["path"]
+        print(
+            f"[{backend}] backend={caps['backend']} tier={caps['tier']} "
+            f"adapter={caps['adapter_name']!r} compute={caps['has_compute']} "
+            f"storage={caps['has_storage_buffers']} path={path}"
+        )
+
+        if backend == "webgpu":
+            if caps["backend"] != "BrowserWebGpu":
+                raise RuntimeError(f"requested webgpu but engine_gpu selected {caps['backend']}")
+            if caps["tier"] not in ("Tier1WebGpuCore", "Tier2WebGpuEnhanced"):
+                raise RuntimeError(f"unexpected WebGPU tier: {caps['tier']}")
+            if not (caps["has_compute"] and caps["has_storage_buffers"]):
+                raise RuntimeError("WebGPU tier must expose compute + storage buffers")
+            if path != "compute+storage+raster":
+                raise RuntimeError(f"expected compute+storage+raster on WebGPU, got {path}")
+        else:
+            if caps["backend"] != "Gl":
+                raise RuntimeError(f"requested webgl2 but engine_gpu selected {caps['backend']}")
+            if caps["tier"] != "Tier0WebGl2Compat":
+                raise RuntimeError(f"unexpected WebGL2 tier: {caps['tier']}")
+            if caps["has_compute"] or caps["has_storage_buffers"]:
+                raise RuntimeError("WebGL2 Tier0 must not report compute or storage buffers")
+            if path != "cpu+raster-fallback":
+                raise RuntimeError(f"expected cpu+raster-fallback on WebGL2, got {path}")
+
+        # Let Chromium present one rAF before screenshot capture.
+        cdp.send(
+            "Runtime.evaluate",
+            {
+                "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+                "awaitPromise": True,
+            },
+        )
+        shot = cdp.send(
+            "Page.captureScreenshot",
+            {
+                "format": "png",
+                "clip": {"x": 0, "y": 0, "width": 256, "height": 256, "scale": 1},
+            },
+        )
+        png_bytes = base64.b64decode(shot["data"])
+        if save_png:
+            save_png.parent.mkdir(parents=True, exist_ok=True)
+            save_png.write_bytes(png_bytes)
+
+        width, height, rgba = decode_png_rgba(png_bytes)
+        if (width, height) != (256, 256):
+            raise RuntimeError(f"expected 256x256 screenshot, got {width}x{height}")
+
+        for label, x, y, expected, tol in PIXEL_CHECKS:
+            idx = (y * width + x) * 4
+            got = (rgba[idx], rgba[idx + 1], rgba[idx + 2])
+            if any(abs(got[c] - expected[c]) > tol for c in range(3)):
+                raise RuntimeError(
+                    f"[{backend}] pixel mismatch at {label} ({x},{y}): got {got}, expected {expected} (tol {tol})"
+                )
+        print(f"[{backend}] ALL 7 screenshot pixel checks PASSED (256x256)")
+    finally:
+        if cdp:
+            cdp.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        server.shutdown()
+        shutil.rmtree(user_data, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("bundle_dir", type=Path)
+    parser.add_argument("--backends", default="webgpu,webgl2")
+    parser.add_argument("--save-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    for backend in [b.strip() for b in args.backends.split(",") if b.strip()]:
+        out_png = (args.save_dir / f"lean_proof_{backend}.png") if args.save_dir else None
+        verify_backend(args.bundle_dir, backend, out_png)
+
+
+if __name__ == "__main__":
+    main()

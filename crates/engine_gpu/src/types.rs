@@ -1,0 +1,1161 @@
+//! Lean, sokol-inspired GPU resource and pipeline descriptors.
+//!
+//! All public enums are `#[non_exhaustive]` for additive evolution. All byte sizes and
+//! offsets use explicit `u64` (never `usize`). Every descriptor implements `Default` where
+//! sensible so future options can be added cleanly without breaking callers.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::GpuError;
+use crate::handle::{
+    BindGroupLayoutHandle, BufferHandle, SamplerHandle, ShaderHandle, TextureHandle,
+};
+
+/// Fixed-width RGBA clear color (`f64` channels matching WebGPU precision).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClearColor {
+    /// Red channel (`0.0..=1.0` for SDR, unbounded for HDR).
+    pub r: f64,
+    /// Green channel.
+    pub g: f64,
+    /// Blue channel.
+    pub b: f64,
+    /// Alpha channel.
+    pub a: f64,
+}
+
+impl ClearColor {
+    /// Opaque black `(0, 0, 0, 1)`.
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
+    /// Transparent black `(0, 0, 0, 0)`.
+    pub const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
+    /// Constructs a clear color from `f64` channels.
+    #[must_use]
+    pub const fn new(r: f64, g: f64, b: f64, a: f64) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Constructs a clear color from normalized 8-bit sRGB/linear channel bytes.
+    #[must_use]
+    pub fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self {
+            r: f64::from(r) / 255.0,
+            g: f64::from(g) / 255.0,
+            b: f64::from(b) / 255.0,
+            a: f64::from(a) / 255.0,
+        }
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::Color {
+        wgpu::Color {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a,
+        }
+    }
+}
+
+/// Buffer usage bitflags (fixed-width `u32`, `#[non_exhaustive]` constants via methods).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BufferUsage(u32);
+
+impl BufferUsage {
+    /// Empty usage flags.
+    pub const NONE: Self = Self(0);
+    /// Vertex input stream.
+    pub const VERTEX: Self = Self(1 << 0);
+    /// Index input stream.
+    pub const INDEX: Self = Self(1 << 1);
+    /// Uniform buffer binding (`var<uniform>`).
+    pub const UNIFORM: Self = Self(1 << 2);
+    /// Storage buffer binding (`var<storage>`, requires `Tier1WebGpuCore` or higher).
+    pub const STORAGE: Self = Self(1 << 3);
+    /// Buffer may be used as a copy destination (`write_buffer` / `copy_buffer_to_buffer`).
+    pub const COPY_DST: Self = Self(1 << 4);
+    /// Buffer may be used as a copy source.
+    pub const COPY_SRC: Self = Self(1 << 5);
+    /// Buffer may be mapped for CPU readback.
+    pub const MAP_READ: Self = Self(1 << 6);
+    /// Indirect draw / dispatch argument buffer (requires `has_indirect_draw`).
+    pub const INDIRECT: Self = Self(1 << 7);
+
+    /// Bitwise union of two usage sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if all bits in `flag` are set.
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Returns `true` when no usage bits are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::BufferUsages {
+        let mut out = wgpu::BufferUsages::empty();
+        if self.contains(Self::VERTEX) {
+            out |= wgpu::BufferUsages::VERTEX;
+        }
+        if self.contains(Self::INDEX) {
+            out |= wgpu::BufferUsages::INDEX;
+        }
+        if self.contains(Self::UNIFORM) {
+            out |= wgpu::BufferUsages::UNIFORM;
+        }
+        if self.contains(Self::STORAGE) {
+            out |= wgpu::BufferUsages::STORAGE;
+        }
+        if self.contains(Self::COPY_DST) {
+            out |= wgpu::BufferUsages::COPY_DST;
+        }
+        if self.contains(Self::COPY_SRC) {
+            out |= wgpu::BufferUsages::COPY_SRC;
+        }
+        if self.contains(Self::MAP_READ) {
+            out |= wgpu::BufferUsages::MAP_READ;
+        }
+        if self.contains(Self::INDIRECT) {
+            out |= wgpu::BufferUsages::INDIRECT;
+        }
+        out
+    }
+}
+
+impl std::ops::BitOr for BufferUsage {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+/// Descriptor for creating a GPU buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferDesc {
+    /// Debug label shown in diagnostics and GPU tools.
+    pub label: String,
+    /// Buffer size in bytes (`u64`, checked against `capabilities.max_buffer_size_bytes`).
+    pub size_bytes: u64,
+    /// Allowed buffer usages.
+    pub usage: BufferUsage,
+}
+
+impl Default for BufferDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_buffer".to_owned(),
+            size_bytes: 0,
+            usage: BufferUsage::COPY_DST,
+        }
+    }
+}
+
+/// Portable texture formats exposed by `engine_gpu`.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextureFormat {
+    /// 8-bit unsigned normalized RGBA (linear bytes).
+    #[default]
+    Rgba8Unorm,
+    /// 8-bit unsigned normalized RGBA with hardware sRGB decode/encode.
+    Rgba8UnormSrgb,
+    /// 8-bit unsigned normalized BGRA (common desktop/browser swapchain).
+    Bgra8Unorm,
+    /// 8-bit unsigned normalized BGRA with hardware sRGB decode/encode.
+    Bgra8UnormSrgb,
+    /// 8-bit single-channel mask (e.g. shadow mask, glyph coverage).
+    R8Unorm,
+    /// 16-bit half-float HDR color target (requires `capabilities.has_hdr_render_targets` for render+filter).
+    Rgba16Float,
+    /// 24-bit+ depth buffer (universally supported including WebGL2).
+    Depth24Plus,
+    /// 32-bit floating-point depth buffer (reverse-Z / high-precision 3D).
+    Depth32Float,
+}
+
+impl TextureFormat {
+    /// Returns bytes per texel for uncompressed single-plane color formats, or `None` for depth.
+    #[must_use]
+    pub const fn bytes_per_texel(self) -> Option<u32> {
+        match self {
+            Self::Rgba8Unorm | Self::Rgba8UnormSrgb | Self::Bgra8Unorm | Self::Bgra8UnormSrgb => {
+                Some(4)
+            }
+            Self::R8Unorm => Some(1),
+            Self::Rgba16Float => Some(8),
+            Self::Depth24Plus | Self::Depth32Float => None,
+        }
+    }
+
+    /// Whether this format is a depth attachment format.
+    #[must_use]
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::Depth24Plus | Self::Depth32Float)
+    }
+
+    /// Whether this format performs hardware sRGB conversion.
+    #[must_use]
+    pub const fn is_srgb(self) -> bool {
+        matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Self::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+            Self::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+            Self::R8Unorm => wgpu::TextureFormat::R8Unorm,
+            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+            Self::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
+            Self::Depth32Float => wgpu::TextureFormat::Depth32Float,
+        }
+    }
+
+    pub(crate) fn from_wgpu(format: wgpu::TextureFormat) -> Option<Self> {
+        match format {
+            wgpu::TextureFormat::Rgba8Unorm => Some(Self::Rgba8Unorm),
+            wgpu::TextureFormat::Rgba8UnormSrgb => Some(Self::Rgba8UnormSrgb),
+            wgpu::TextureFormat::Bgra8Unorm => Some(Self::Bgra8Unorm),
+            wgpu::TextureFormat::Bgra8UnormSrgb => Some(Self::Bgra8UnormSrgb),
+            wgpu::TextureFormat::R8Unorm => Some(Self::R8Unorm),
+            wgpu::TextureFormat::Rgba16Float => Some(Self::Rgba16Float),
+            wgpu::TextureFormat::Depth24Plus => Some(Self::Depth24Plus),
+            wgpu::TextureFormat::Depth32Float => Some(Self::Depth32Float),
+            _ => None,
+        }
+    }
+}
+
+/// Texture usage bitflags (fixed-width `u32`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TextureUsage(u32);
+
+impl TextureUsage {
+    /// Empty usage flags.
+    pub const NONE: Self = Self(0);
+    /// Sampleable in shaders.
+    pub const SAMPLED: Self = Self(1 << 0);
+    /// Render target color or depth attachment.
+    pub const RENDER_ATTACHMENT: Self = Self(1 << 1);
+    /// Copy destination (CPU upload or GPU blit source).
+    pub const COPY_DST: Self = Self(1 << 2);
+    /// Copy source (readback or GPU copy).
+    pub const COPY_SRC: Self = Self(1 << 3);
+    /// Storage texture binding (requires `Tier1WebGpuCore` or higher).
+    pub const STORAGE: Self = Self(1 << 4);
+
+    /// Bitwise union of two usage sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if all bits in `flag` are set.
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Returns `true` when no usage bits are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::TextureUsages {
+        let mut out = wgpu::TextureUsages::empty();
+        if self.contains(Self::SAMPLED) {
+            out |= wgpu::TextureUsages::TEXTURE_BINDING;
+        }
+        if self.contains(Self::RENDER_ATTACHMENT) {
+            out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
+        if self.contains(Self::COPY_DST) {
+            out |= wgpu::TextureUsages::COPY_DST;
+        }
+        if self.contains(Self::COPY_SRC) {
+            out |= wgpu::TextureUsages::COPY_SRC;
+        }
+        if self.contains(Self::STORAGE) {
+            out |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
+        out
+    }
+}
+
+impl std::ops::BitOr for TextureUsage {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+/// Descriptor for creating a 2D GPU texture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureDesc {
+    /// Debug label.
+    pub label: String,
+    /// Texture width in texels (`1..=capabilities.max_texture_dimension_2d`).
+    pub width: u32,
+    /// Texture height in texels (`1..=capabilities.max_texture_dimension_2d`).
+    pub height: u32,
+    /// Mipmap count (default `1`).
+    pub mip_levels: u32,
+    /// Sample count (`1` for non-MSAA).
+    pub sample_count: u32,
+    /// Texel format.
+    pub format: TextureFormat,
+    /// Allowed texture usages.
+    pub usage: TextureUsage,
+}
+
+impl Default for TextureDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_texture".to_owned(),
+            width: 1,
+            height: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        }
+    }
+}
+
+/// Texture sampling filter mode.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FilterMode {
+    /// Nearest-neighbor (pixel-art crisp).
+    #[default]
+    Nearest,
+    /// Bilinear interpolation.
+    Linear,
+}
+
+impl FilterMode {
+    pub(crate) fn to_wgpu(self) -> wgpu::FilterMode {
+        match self {
+            Self::Nearest => wgpu::FilterMode::Nearest,
+            Self::Linear => wgpu::FilterMode::Linear,
+        }
+    }
+
+    pub(crate) fn to_wgpu_mipmap(self) -> wgpu::MipmapFilterMode {
+        match self {
+            Self::Nearest => wgpu::MipmapFilterMode::Nearest,
+            Self::Linear => wgpu::MipmapFilterMode::Linear,
+        }
+    }
+}
+
+/// Texture coordinate wrap/clamp mode.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AddressMode {
+    /// Clamp coordinates to edge texels.
+    #[default]
+    ClampToEdge,
+    /// Repeat seamlessly.
+    Repeat,
+    /// Mirror every tile repeat.
+    MirrorRepeat,
+}
+
+impl AddressMode {
+    pub(crate) fn to_wgpu(self) -> wgpu::AddressMode {
+        match self {
+            Self::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+            Self::Repeat => wgpu::AddressMode::Repeat,
+            Self::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+        }
+    }
+}
+
+/// Descriptor for creating a GPU sampler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplerDesc {
+    /// Debug label.
+    pub label: String,
+    /// Minification filter.
+    pub min_filter: FilterMode,
+    /// Magnification filter.
+    pub mag_filter: FilterMode,
+    /// Mipmap filter.
+    pub mipmap_filter: FilterMode,
+    /// Horizontal address mode.
+    pub address_u: AddressMode,
+    /// Vertical address mode.
+    pub address_v: AddressMode,
+}
+
+impl Default for SamplerDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_sampler".to_owned(),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+        }
+    }
+}
+
+/// Descriptor for creating a WGSL shader module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaderDesc {
+    /// Debug label / logical contract name.
+    pub label: String,
+    /// Canonical WGSL source text.
+    pub wgsl: String,
+}
+
+impl Default for ShaderDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_shader".to_owned(),
+            wgsl: String::new(),
+        }
+    }
+}
+
+/// Shader stage visibility flags for bind group layout entries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShaderStages(u32);
+
+impl ShaderStages {
+    /// Visible in vertex shaders.
+    pub const VERTEX: Self = Self(1 << 0);
+    /// Visible in fragment shaders.
+    pub const FRAGMENT: Self = Self(1 << 1);
+    /// Visible in compute shaders.
+    pub const COMPUTE: Self = Self(1 << 2);
+    /// Visible in both vertex and fragment shaders.
+    pub const VERTEX_FRAGMENT: Self = Self((1 << 0) | (1 << 1));
+
+    /// Bitwise union.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if `flag` bits are all set.
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::ShaderStages {
+        let mut out = wgpu::ShaderStages::empty();
+        if self.contains(Self::VERTEX) {
+            out |= wgpu::ShaderStages::VERTEX;
+        }
+        if self.contains(Self::FRAGMENT) {
+            out |= wgpu::ShaderStages::FRAGMENT;
+        }
+        if self.contains(Self::COMPUTE) {
+            out |= wgpu::ShaderStages::COMPUTE;
+        }
+        out
+    }
+}
+
+impl std::ops::BitOr for ShaderStages {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+/// Resource kind for one bind group layout slot.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BindingKind {
+    /// Uniform buffer (`var<uniform>`).
+    UniformBuffer,
+    /// Read-only storage buffer (`var<storage, read>`, requires `Tier1+`).
+    StorageBufferReadOnly,
+    /// Read-write storage buffer (`var<storage, read_write>`, requires `Tier1+`).
+    StorageBufferReadWrite,
+    /// 2D sampled float texture (filterable).
+    Texture2d,
+    /// Filtering sampler.
+    Sampler,
+}
+
+/// One entry in a [`BindGroupLayoutDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BindGroupLayoutEntry {
+    /// WGSL `@binding(N)` slot index.
+    pub binding: u32,
+    /// Which shader stages read/write this binding.
+    pub visibility: ShaderStages,
+    /// Bound resource kind.
+    pub kind: BindingKind,
+    /// Optional native binding array length (requires `Tier3NativeModern` / `has_texture_binding_arrays`).
+    pub array_count: Option<u32>,
+}
+
+/// Descriptor for creating a bind group layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindGroupLayoutDesc {
+    /// Debug label.
+    pub label: String,
+    /// Binding layout entries.
+    pub entries: Vec<BindGroupLayoutEntry>,
+}
+
+impl Default for BindGroupLayoutDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_bind_group_layout".to_owned(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Concrete resource bound to a `@binding(N)` slot in a [`BindGroupDesc`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindingResource {
+    /// Entire buffer bound as uniform or storage.
+    Buffer {
+        /// Handle to the buffer.
+        buffer: BufferHandle,
+        /// Byte offset (`u64`).
+        offset: u64,
+        /// Optional byte size (`None` = to end of buffer).
+        size: Option<u64>,
+    },
+    /// Single 2D texture view.
+    Texture(TextureHandle),
+    /// Array of 2D texture views (for `Tier3NativeModern` binding arrays).
+    TextureArray(Vec<TextureHandle>),
+    /// Single sampler.
+    Sampler(SamplerHandle),
+}
+
+/// One concrete binding entry in a [`BindGroupDesc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindGroupEntry {
+    /// WGSL `@binding(N)` slot index.
+    pub binding: u32,
+    /// Concrete bound resource.
+    pub resource: BindingResource,
+}
+
+/// Descriptor for creating a bind group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindGroupDesc {
+    /// Debug label.
+    pub label: String,
+    /// Layout this bind group implements.
+    pub layout: BindGroupLayoutHandle,
+    /// Concrete resource bindings.
+    pub entries: Vec<BindGroupEntry>,
+}
+
+/// Vertex attribute format.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VertexFormat {
+    /// Two 32-bit floats (`vec2<f32>`).
+    Float32x2,
+    /// Three 32-bit floats (`vec3<f32>`).
+    Float32x3,
+    /// Four 32-bit floats (`vec4<f32>`).
+    Float32x4,
+    /// Four normalized unsigned bytes (`vec4<f32>` in WGSL, 4 bytes in vertex buffer).
+    Unorm8x4,
+    /// Single unsigned 32-bit integer (`u32`).
+    Uint32,
+}
+
+impl VertexFormat {
+    pub(crate) fn to_wgpu(self) -> wgpu::VertexFormat {
+        match self {
+            Self::Float32x2 => wgpu::VertexFormat::Float32x2,
+            Self::Float32x3 => wgpu::VertexFormat::Float32x3,
+            Self::Float32x4 => wgpu::VertexFormat::Float32x4,
+            Self::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
+            Self::Uint32 => wgpu::VertexFormat::Uint32,
+        }
+    }
+}
+
+/// Per-vertex or per-instance step mode.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VertexStepMode {
+    /// Advance once per vertex.
+    #[default]
+    Vertex,
+    /// Advance once per instance.
+    Instance,
+}
+
+impl VertexStepMode {
+    pub(crate) fn to_wgpu(self) -> wgpu::VertexStepMode {
+        match self {
+            Self::Vertex => wgpu::VertexStepMode::Vertex,
+            Self::Instance => wgpu::VertexStepMode::Instance,
+        }
+    }
+}
+
+/// One vertex attribute inside a [`VertexBufferLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VertexAttribute {
+    /// Byte offset inside the vertex struct (`u64`).
+    pub offset: u64,
+    /// WGSL `@location(N)`.
+    pub shader_location: u32,
+    /// Attribute element format.
+    pub format: VertexFormat,
+}
+
+/// Layout of one vertex buffer slot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VertexBufferLayout {
+    /// Stride between consecutive vertices/instances in bytes (`u64`).
+    pub array_stride: u64,
+    /// Vertex vs. instance stepping.
+    pub step_mode: VertexStepMode,
+    /// Attributes read from this buffer.
+    pub attributes: Vec<VertexAttribute>,
+}
+
+/// Predefined blend modes (permutation-disciplined per lean graphics plan §7).
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlendMode {
+    /// Opaque replacement (no blending).
+    #[default]
+    Opaque,
+    /// Straight alpha blending (`src.a`, `1 - src.a`).
+    AlphaBlend,
+    /// Premultiplied alpha blending (`1`, `1 - src.a`).
+    PremultipliedAlpha,
+    /// Additive light/glow blending (`1`, `1`).
+    Additive,
+}
+
+impl BlendMode {
+    pub(crate) fn to_wgpu(self) -> Option<wgpu::BlendState> {
+        match self {
+            Self::Opaque => None,
+            Self::AlphaBlend => Some(wgpu::BlendState::ALPHA_BLENDING),
+            Self::PremultipliedAlpha => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            Self::Additive => Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            }),
+        }
+    }
+}
+
+/// Face culling mode.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CullMode {
+    /// No face culling (2D sprites, double-sided cards).
+    #[default]
+    None,
+    /// Cull back-facing triangles.
+    Back,
+    /// Cull front-facing triangles.
+    Front,
+}
+
+impl CullMode {
+    pub(crate) fn to_wgpu(self) -> Option<wgpu::Face> {
+        match self {
+            Self::None => None,
+            Self::Back => Some(wgpu::Face::Back),
+            Self::Front => Some(wgpu::Face::Front),
+        }
+    }
+}
+
+/// Depth/stencil comparison function.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompareOp {
+    /// Always pass.
+    Always,
+    /// Pass when incoming depth `<` stored depth.
+    Less,
+    /// Pass when incoming depth `<=` stored depth.
+    #[default]
+    LessEqual,
+    /// Pass when incoming depth `>=` stored depth (reverse-Z).
+    GreaterEqual,
+}
+
+impl CompareOp {
+    pub(crate) fn to_wgpu(self) -> wgpu::CompareFunction {
+        match self {
+            Self::Always => wgpu::CompareFunction::Always,
+            Self::Less => wgpu::CompareFunction::Less,
+            Self::LessEqual => wgpu::CompareFunction::LessEqual,
+            Self::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+        }
+    }
+}
+
+/// Depth testing configuration for a render pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DepthState {
+    /// Depth attachment texture format.
+    pub format: TextureFormat,
+    /// Whether passing fragments write new depth values.
+    pub depth_write: bool,
+    /// Depth test comparison function.
+    pub depth_compare: CompareOp,
+}
+
+impl Default for DepthState {
+    fn default() -> Self {
+        Self {
+            format: TextureFormat::Depth24Plus,
+            depth_write: true,
+            depth_compare: CompareOp::LessEqual,
+        }
+    }
+}
+
+/// Primitive topology for raster draws.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrimitiveTopology {
+    /// Independent triangles (`3 * N` vertices).
+    #[default]
+    TriangleList,
+    /// Connected triangle strip.
+    TriangleStrip,
+    /// Independent line segments.
+    LineList,
+}
+
+impl PrimitiveTopology {
+    pub(crate) fn to_wgpu(self) -> wgpu::PrimitiveTopology {
+        match self {
+            Self::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+            Self::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+            Self::LineList => wgpu::PrimitiveTopology::LineList,
+        }
+    }
+}
+
+/// Index buffer element format.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexFormat {
+    /// 16-bit unsigned indices.
+    #[default]
+    Uint16,
+    /// 32-bit unsigned indices.
+    Uint32,
+}
+
+impl IndexFormat {
+    pub(crate) fn to_wgpu(self) -> wgpu::IndexFormat {
+        match self {
+            Self::Uint16 => wgpu::IndexFormat::Uint16,
+            Self::Uint32 => wgpu::IndexFormat::Uint32,
+        }
+    }
+}
+
+/// Color target description inside a [`RenderPipelineDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ColorTargetState {
+    /// Output attachment texture format.
+    pub format: TextureFormat,
+    /// Blending rule.
+    pub blend: BlendMode,
+}
+
+impl Default for ColorTargetState {
+    fn default() -> Self {
+        Self {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Opaque,
+        }
+    }
+}
+
+/// Descriptor for creating a graphics render pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderPipelineDesc {
+    /// Debug label.
+    pub label: String,
+    /// Shader module handle containing vertex (and optional fragment) entry points.
+    pub shader: ShaderHandle,
+    /// Vertex entry point name.
+    pub vertex_entry: String,
+    /// Optional fragment entry point name (`None` for depth-only shadow passes).
+    pub fragment_entry: Option<String>,
+    /// Bind group layouts in `@group(0..N)` order.
+    pub bind_group_layouts: Vec<BindGroupLayoutHandle>,
+    /// Vertex buffer layouts.
+    pub vertex_buffers: Vec<VertexBufferLayout>,
+    /// Color attachment targets (empty for depth-only passes).
+    pub color_targets: Vec<ColorTargetState>,
+    /// Optional depth test configuration.
+    pub depth: Option<DepthState>,
+    /// Primitive topology.
+    pub topology: PrimitiveTopology,
+    /// Face culling.
+    pub cull_mode: CullMode,
+    /// MSAA sample count (`1` for non-MSAA).
+    pub sample_count: u32,
+}
+
+impl Default for RenderPipelineDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_render_pipeline".to_owned(),
+            shader: ShaderHandle::invalid(),
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: Vec::new(),
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState::default()],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        }
+    }
+}
+
+/// Descriptor for creating a compute pipeline (`Tier1WebGpuCore` or higher).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputePipelineDesc {
+    /// Debug label.
+    pub label: String,
+    /// Shader module handle containing the compute entry point.
+    pub shader: ShaderHandle,
+    /// Compute entry point name.
+    pub entry_point: String,
+    /// Bind group layouts in `@group(0..N)` order.
+    pub bind_group_layouts: Vec<BindGroupLayoutHandle>,
+}
+
+impl Default for ComputePipelineDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_compute_pipeline".to_owned(),
+            shader: ShaderHandle::invalid(),
+            entry_point: "cs_main".to_owned(),
+            bind_group_layouts: Vec::new(),
+        }
+    }
+}
+
+/// Load operation at the start of a render pass.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum LoadOp<T> {
+    /// Clear attachment to a fixed value.
+    Clear(T),
+    /// Preserve previous contents.
+    Load,
+}
+
+impl<T> Default for LoadOp<T>
+where
+    T: Default,
+{
+    fn default() -> Self {
+        Self::Clear(T::default())
+    }
+}
+
+/// Store operation at the end of a render pass.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StoreOp {
+    /// Write rendered contents back to memory.
+    #[default]
+    Store,
+    /// Discard rendered contents (e.g. transient depth).
+    Discard,
+}
+
+impl StoreOp {
+    pub(crate) fn to_wgpu(self) -> wgpu::StoreOp {
+        match self {
+            Self::Store => wgpu::StoreOp::Store,
+            Self::Discard => wgpu::StoreOp::Discard,
+        }
+    }
+}
+
+/// Target texture bound as a render pass color attachment.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    /// Offscreen texture managed by [`crate::GpuDevice`].
+    Texture(TextureHandle),
+    /// Currently acquired swapchain surface frame.
+    Surface,
+}
+
+/// Color attachment specification for a render pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorAttachment {
+    /// Color render target.
+    pub target: ColorTarget,
+    /// Load / clear behavior.
+    pub load: LoadOp<ClearColor>,
+    /// Store / discard behavior.
+    pub store: StoreOp,
+}
+
+impl ColorAttachment {
+    /// Clears an offscreen texture target and stores the result.
+    #[must_use]
+    pub const fn clear_texture(texture: TextureHandle, color: ClearColor) -> Self {
+        Self {
+            target: ColorTarget::Texture(texture),
+            load: LoadOp::Clear(color),
+            store: StoreOp::Store,
+        }
+    }
+
+    /// Clears the acquired presentation surface and stores the result.
+    #[must_use]
+    pub const fn clear_surface(color: ClearColor) -> Self {
+        Self {
+            target: ColorTarget::Surface,
+            load: LoadOp::Clear(color),
+            store: StoreOp::Store,
+        }
+    }
+}
+
+/// Depth attachment specification for a render pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthAttachment {
+    /// Offscreen depth texture.
+    pub texture: TextureHandle,
+    /// Depth load / clear value (`1.0` for standard depth, `0.0` for reverse-Z).
+    pub load: LoadOp<f32>,
+    /// Store or discard after the pass.
+    pub store: StoreOp,
+}
+
+impl DepthAttachment {
+    /// Clears depth to `clear_depth` and stores it.
+    #[must_use]
+    pub const fn clear(texture: TextureHandle, clear_depth: f32) -> Self {
+        Self {
+            texture,
+            load: LoadOp::Clear(clear_depth),
+            store: StoreOp::Store,
+        }
+    }
+}
+
+/// Descriptor for starting a render pass on a [`crate::FrameEncoder`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderPassDesc {
+    /// Debug label.
+    pub label: String,
+    /// Color attachments rendered in this pass.
+    pub color_attachments: Vec<ColorAttachment>,
+    /// Optional depth attachment.
+    pub depth_attachment: Option<DepthAttachment>,
+}
+
+impl Default for RenderPassDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_render_pass".to_owned(),
+            color_attachments: Vec::new(),
+            depth_attachment: None,
+        }
+    }
+}
+
+/// Surface presentation settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceConfig {
+    /// Width in physical pixels (clamped to `1..=max_texture_dimension_2d`).
+    pub width: u32,
+    /// Height in physical pixels (clamped to `1..=max_texture_dimension_2d`).
+    pub height: u32,
+    /// Enable vsync (`AutoVsync`) vs. uncapped (`AutoNoVsync`).
+    pub vsync: bool,
+    /// Prefer an `*Srgb` surface format when offered; `false` prefers linear `Unorm`.
+    pub prefer_srgb: bool,
+}
+
+impl Default for SurfaceConfig {
+    fn default() -> Self {
+        Self {
+            width: 320,
+            height: 180,
+            vsync: true,
+            prefer_srgb: false,
+        }
+    }
+}
+
+/// Checked `u64` byte-range check for buffer uploads and copies (pointer-width clean).
+pub fn checked_buffer_range(
+    label: &str,
+    offset: u64,
+    len_bytes: u64,
+    buffer_size: u64,
+) -> Result<(), GpuError> {
+    let end = offset
+        .checked_add(len_bytes)
+        .ok_or(GpuError::ArithmeticOverflow {
+            context: "checked_buffer_range",
+        })?;
+    if end > buffer_size {
+        return Err(GpuError::SizeOutOfBounds {
+            label: label.to_owned(),
+            requested: end,
+            limit: buffer_size,
+        });
+    }
+    Ok(())
+}
+
+/// Checked `u64` texture upload layout calculation (pointer-width clean, no 32-bit overflow).
+pub fn checked_texture_byte_size(
+    label: &str,
+    width: u32,
+    height: u32,
+    bytes_per_texel: u32,
+) -> Result<(u32, u64), GpuError> {
+    if width == 0 || height == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            field: "texture.dimensions",
+            detail: format!("texture `{label}` dimensions must be non-zero, got {width}x{height}"),
+        });
+    }
+    let bytes_per_row = width
+        .checked_mul(bytes_per_texel)
+        .ok_or(GpuError::ArithmeticOverflow {
+            context: "checked_texture_byte_size::bytes_per_row",
+        })?;
+    let total_bytes = u64::from(bytes_per_row)
+        .checked_mul(u64::from(height))
+        .ok_or(GpuError::ArithmeticOverflow {
+            context: "checked_texture_byte_size::total_bytes",
+        })?;
+    Ok((bytes_per_row, total_bytes))
+}
+
+/// Checked `u64` padded readback buffer size (`COPY_BYTES_PER_ROW_ALIGNMENT = 256`).
+pub fn checked_readback_layout(
+    width: u32,
+    height: u32,
+    bytes_per_texel: u32,
+) -> Result<(u32, u32, u64), GpuError> {
+    let unpadded = width
+        .checked_mul(bytes_per_texel)
+        .ok_or(GpuError::ArithmeticOverflow {
+            context: "checked_readback_layout::unpadded",
+        })?;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded =
+        unpadded
+            .div_ceil(align)
+            .checked_mul(align)
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "checked_readback_layout::padded",
+            })?;
+    let total_bytes =
+        u64::from(padded)
+            .checked_mul(u64::from(height))
+            .ok_or(GpuError::ArithmeticOverflow {
+                context: "checked_readback_layout::total_bytes",
+            })?;
+    Ok((unpadded, padded, total_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_u64_buffer_offsets_beyond_4gib_validate_without_allocating() {
+        let five_gib = 5u64 * 1024 * 1024 * 1024;
+        let offset = (1u64 << 32) + 64;
+        assert!(checked_buffer_range("large_buf", offset, 1024, five_gib).is_ok());
+
+        let err = checked_buffer_range("large_buf", offset, 1024, 1u64 << 32).unwrap_err();
+        assert_eq!(
+            err,
+            GpuError::SizeOutOfBounds {
+                label: "large_buf".to_owned(),
+                requested: offset + 1024,
+                limit: 1u64 << 32,
+            }
+        );
+
+        let overflow =
+            checked_buffer_range("overflow_buf", u64::MAX - 8, 16, u64::MAX).unwrap_err();
+        assert_eq!(
+            overflow,
+            GpuError::ArithmeticOverflow {
+                context: "checked_buffer_range"
+            }
+        );
+    }
+
+    #[test]
+    fn readback_layout_computes_u64_size_safely_for_large_dimensions() {
+        // 65536 x 65536 x 4 = 16 GiB (> u32::MAX), computed accurately in u64 without overflow.
+        let (unpadded, padded, total) = checked_readback_layout(65_536, 65_536, 4).unwrap();
+        assert_eq!(unpadded, 262_144);
+        assert_eq!(padded, 262_144);
+        assert_eq!(total, 16u64 * 1024 * 1024 * 1024);
+
+        // Non-multiple of 256 rounds up cleanly.
+        let (u, p, t) = checked_readback_layout(10, 4, 4).unwrap();
+        assert_eq!(u, 40);
+        assert_eq!(p, 256);
+        assert_eq!(t, 1024);
+    }
+
+    #[test]
+    fn zero_dimension_texture_is_rejected() {
+        let err = checked_texture_byte_size("empty", 0, 16, 4).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDescriptor { .. }));
+    }
+}

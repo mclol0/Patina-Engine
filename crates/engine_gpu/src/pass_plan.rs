@@ -1,0 +1,593 @@
+//! Declared pass list and GPU-free pass validation.
+//!
+//! Starts lean per the graphics plan (§5.6): a declared ordered list of passes with named
+//! inputs/outputs, capability tier requirements, optional fallback pass substitution, and
+//! clean disable/removal semantics. Validating a pass plan requires zero GPU hardware and
+//! proves the core adaptability invariant: disabling or removing an optional pass leaves
+//! the remaining frame plan valid without editing core code.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::capabilities::{GpuCapabilities, GpuTier};
+use crate::types::TextureFormat;
+
+/// Execution kind of a declared pass.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PassKind {
+    /// Raster graphics render pass.
+    Render,
+    /// Compute shader dispatch pass (requires `has_compute`).
+    Compute,
+    /// Transfer / copy pass.
+    Transfer,
+}
+
+/// Logical resource declared inside a [`PassPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredTarget {
+    /// Unique target name referenced by pass inputs/outputs.
+    pub name: String,
+    /// Target texture format.
+    pub format: TextureFormat,
+    /// Whether this target is externally supplied (e.g. swapchain surface or uploaded asset).
+    pub external: bool,
+}
+
+/// One declared pass in a frame plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredPass {
+    /// Unique pass identifier (e.g. `"compute_tile_lit"`, `"scene_main"`, `"post_tint"`).
+    pub name: String,
+    /// Pass execution kind.
+    pub kind: PassKind,
+    /// Minimum capability tier required to execute this pass.
+    pub required_tier: GpuTier,
+    /// Whether this pass specifically requires compute shaders (`capabilities.has_compute`).
+    pub requires_compute: bool,
+    /// Whether this pass specifically requires storage buffers (`capabilities.has_storage_buffers`).
+    pub requires_storage_buffers: bool,
+    /// Logical target names read by this pass.
+    pub inputs: Vec<String>,
+    /// Logical target names written by this pass.
+    pub outputs: Vec<String>,
+    /// Whether this pass is currently enabled (disabled passes are cleanly culled).
+    pub enabled: bool,
+    /// Whether disabling or skipping this pass on lower tiers is permitted without failing the frame.
+    pub optional: bool,
+    /// Optional fallback pass name that replaces this pass when the active device lacks its capability.
+    pub fallback_pass: Option<String>,
+}
+
+impl Default for DeclaredPass {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: PassKind::Render,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            requires_compute: false,
+            requires_storage_buffers: false,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            enabled: true,
+            optional: false,
+            fallback_pass: None,
+        }
+    }
+}
+
+/// Why a [`PassPlan`] failed validation against active [`GpuCapabilities`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PassValidationError {
+    /// Duplicate target declaration name.
+    #[error("duplicate declared target `{name}`")]
+    DuplicateTarget {
+        /// Conflicting target name.
+        name: String,
+    },
+    /// Duplicate pass declaration name.
+    #[error("duplicate declared pass `{name}`")]
+    DuplicatePass {
+        /// Conflicting pass name.
+        name: String,
+    },
+    /// A pass references an undeclared resource target.
+    #[error("pass `{pass}` references undeclared target `{target}`")]
+    UnknownTarget {
+        /// Offending pass name.
+        pass: String,
+        /// Missing target name.
+        target: String,
+    },
+    /// A pass reads a non-external target before any active pass has written it.
+    #[error("pass `{pass}` reads target `{target}` before any active pass writes it")]
+    UninitializedRead {
+        /// Reader pass name.
+        pass: String,
+        /// Target read before being produced.
+        target: String,
+    },
+    /// A pass reads and writes the same target simultaneously (hazard).
+    #[error("pass `{pass}` both reads and writes target `{target}` in the same pass")]
+    ReadWriteHazard {
+        /// Offending pass name.
+        pass: String,
+        /// Conflicting target name.
+        target: String,
+    },
+    /// A required pass needs a capability/tier unavailable on the active device and has no fallback.
+    #[error(
+        "required pass `{pass}` needs {requirement} (active tier={active_tier:?}) and declares no fallback"
+    )]
+    UnsupportedRequiredPass {
+        /// Offending pass name.
+        pass: String,
+        /// Description of the missing capability or tier.
+        requirement: String,
+        /// Active device tier.
+        active_tier: GpuTier,
+    },
+    /// A pass names a fallback pass that does not exist in the plan.
+    #[error("pass `{pass}` names missing fallback pass `{fallback}`")]
+    MissingFallbackPass {
+        /// Pass naming the fallback.
+        pass: String,
+        /// Missing fallback pass name.
+        fallback: String,
+    },
+}
+
+/// Action taken for one pass during plan resolution.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolvedPassStatus {
+    /// Pass will execute on the active device.
+    Active,
+    /// Pass was explicitly disabled by the caller/feature toggle.
+    Disabled,
+    /// Optional pass was skipped because the active device lacks its required capability.
+    SkippedUnsupported {
+        /// Reason the pass was skipped.
+        reason: String,
+    },
+    /// Pass was substituted by its declared fallback pass on this device.
+    SubstitutedByFallback {
+        /// Name of the fallback pass selected instead.
+        fallback: String,
+        /// Reason the modern pass could not run.
+        reason: String,
+    },
+}
+
+/// Validated, deterministic execution order for a frame on a specific [`GpuCapabilities`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPassPlan {
+    /// Active pass names in exact execution order.
+    pub active_passes: Vec<String>,
+    /// Per-pass resolution status in deterministic name order.
+    pub statuses: BTreeMap<String, ResolvedPassStatus>,
+}
+
+/// Ordered declaration of targets and passes for a renderer or scene.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassPlan {
+    /// Declared logical targets.
+    pub targets: Vec<DeclaredTarget>,
+    /// Declared passes in execution order.
+    pub passes: Vec<DeclaredPass>,
+}
+
+impl PassPlan {
+    /// Creates an empty pass plan.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declares a logical target.
+    pub fn add_target(&mut self, target: DeclaredTarget) -> &mut Self {
+        self.targets.push(target);
+        self
+    }
+
+    /// Appends a declared pass.
+    pub fn add_pass(&mut self, pass: DeclaredPass) -> &mut Self {
+        self.passes.push(pass);
+        self
+    }
+
+    /// Enables or disables a pass by name. Returns `true` if the pass existed.
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        if let Some(pass) = self.passes.iter_mut().find(|p| p.name == name) {
+            pass.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a pass by name (e.g. feature-removal test). Returns `true` if removed.
+    pub fn remove_pass(&mut self, name: &str) -> bool {
+        let before = self.passes.len();
+        self.passes.retain(|p| p.name != name);
+        self.passes.len() != before
+    }
+
+    /// Validates targets, capabilities, fallback substitutions, and read-after-write ordering
+    /// against `caps` without touching any GPU object.
+    pub fn resolve(&self, caps: &GpuCapabilities) -> Result<ResolvedPassPlan, PassValidationError> {
+        let mut target_external: BTreeMap<&str, bool> = BTreeMap::new();
+        for target in &self.targets {
+            if target_external
+                .insert(target.name.as_str(), target.external)
+                .is_some()
+            {
+                return Err(PassValidationError::DuplicateTarget {
+                    name: target.name.clone(),
+                });
+            }
+        }
+
+        let mut pass_index: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if pass_index.insert(pass.name.as_str(), idx).is_some() {
+                return Err(PassValidationError::DuplicatePass {
+                    name: pass.name.clone(),
+                });
+            }
+        }
+
+        // First validate references and collect which fallback passes are activated.
+        let mut activated_fallbacks: BTreeSet<&str> = BTreeSet::new();
+        let mut fallback_targets: BTreeSet<&str> = BTreeSet::new();
+        for pass in &self.passes {
+            for target in pass.inputs.iter().chain(pass.outputs.iter()) {
+                if !target_external.contains_key(target.as_str()) {
+                    return Err(PassValidationError::UnknownTarget {
+                        pass: pass.name.clone(),
+                        target: target.clone(),
+                    });
+                }
+            }
+            for input in &pass.inputs {
+                if pass.outputs.iter().any(|out| out == input) {
+                    return Err(PassValidationError::ReadWriteHazard {
+                        pass: pass.name.clone(),
+                        target: input.clone(),
+                    });
+                }
+            }
+            if let Some(fb) = &pass.fallback_pass {
+                if !pass_index.contains_key(fb.as_str()) {
+                    return Err(PassValidationError::MissingFallbackPass {
+                        pass: pass.name.clone(),
+                        fallback: fb.clone(),
+                    });
+                }
+                fallback_targets.insert(fb.as_str());
+            }
+        }
+
+        let mut statuses = BTreeMap::new();
+        let mut will_run = vec![false; self.passes.len()];
+
+        for (idx, pass) in self.passes.iter().enumerate() {
+            // A pass referenced purely as a fallback is activated only if its primary fell back.
+            if fallback_targets.contains(pass.name.as_str()) {
+                continue;
+            }
+            if !pass.enabled {
+                statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
+                continue;
+            }
+            if let Some(reason) = missing_requirement(pass, caps) {
+                if let Some(fb_name) = &pass.fallback_pass {
+                    activated_fallbacks.insert(fb_name.as_str());
+                    statuses.insert(
+                        pass.name.clone(),
+                        ResolvedPassStatus::SubstitutedByFallback {
+                            fallback: fb_name.clone(),
+                            reason,
+                        },
+                    );
+                } else if pass.optional {
+                    statuses.insert(
+                        pass.name.clone(),
+                        ResolvedPassStatus::SkippedUnsupported { reason },
+                    );
+                } else {
+                    return Err(PassValidationError::UnsupportedRequiredPass {
+                        pass: pass.name.clone(),
+                        requirement: reason,
+                        active_tier: caps.tier,
+                    });
+                }
+            } else {
+                will_run[idx] = true;
+                statuses.insert(pass.name.clone(), ResolvedPassStatus::Active);
+            }
+        }
+
+        // Resolve fallback passes.
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if !fallback_targets.contains(pass.name.as_str()) {
+                continue;
+            }
+            if !activated_fallbacks.contains(pass.name.as_str()) {
+                statuses.insert(pass.name.clone(), ResolvedPassStatus::Disabled);
+                continue;
+            }
+            if !pass.enabled {
+                return Err(PassValidationError::UnsupportedRequiredPass {
+                    pass: pass.name.clone(),
+                    requirement: "fallback pass is disabled".to_owned(),
+                    active_tier: caps.tier,
+                });
+            }
+            if let Some(reason) = missing_requirement(pass, caps) {
+                return Err(PassValidationError::UnsupportedRequiredPass {
+                    pass: pass.name.clone(),
+                    requirement: reason,
+                    active_tier: caps.tier,
+                });
+            }
+            will_run[idx] = true;
+            statuses.insert(pass.name.clone(), ResolvedPassStatus::Active);
+        }
+
+        // Verify deterministic read-after-write ordering across active passes.
+        let mut produced: BTreeSet<&str> = target_external
+            .iter()
+            .filter_map(|(&name, &external)| external.then_some(name))
+            .collect();
+        let mut active_passes = Vec::new();
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if !will_run[idx] {
+                continue;
+            }
+            for input in &pass.inputs {
+                if !produced.contains(input.as_str()) {
+                    return Err(PassValidationError::UninitializedRead {
+                        pass: pass.name.clone(),
+                        target: input.clone(),
+                    });
+                }
+            }
+            for output in &pass.outputs {
+                produced.insert(output.as_str());
+            }
+            active_passes.push(pass.name.clone());
+        }
+
+        Ok(ResolvedPassPlan {
+            active_passes,
+            statuses,
+        })
+    }
+}
+
+fn missing_requirement(pass: &DeclaredPass, caps: &GpuCapabilities) -> Option<String> {
+    if !caps.satisfies_tier(pass.required_tier) {
+        return Some(format!("tier >= {:?}", pass.required_tier));
+    }
+    if (pass.kind == PassKind::Compute || pass.requires_compute) && !caps.has_compute {
+        return Some("compute shaders".to_owned());
+    }
+    if pass.requires_storage_buffers && !caps.has_storage_buffers {
+        return Some("storage buffers".to_owned());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capabilities::{BackendKind, DeviceKind, ResourceTableMode};
+
+    fn caps_for_tier(tier: GpuTier) -> GpuCapabilities {
+        let modern = tier >= GpuTier::Tier1WebGpuCore;
+        GpuCapabilities {
+            tier,
+            backend: if modern {
+                BackendKind::BrowserWebGpu
+            } else {
+                BackendKind::Gl
+            },
+            device_kind: DeviceKind::IntegratedGpu,
+            adapter_name: "test".to_owned(),
+            has_compute: modern,
+            has_storage_buffers: modern,
+            has_indirect_draw: modern,
+            has_timestamps: tier >= GpuTier::Tier2WebGpuEnhanced,
+            has_hdr_render_targets: modern,
+            has_texture_binding_arrays: tier == GpuTier::Tier3NativeModern,
+            has_subgroups: false,
+            resource_table_mode: if tier == GpuTier::Tier3NativeModern {
+                ResourceTableMode::NativeBindingArray
+            } else if modern {
+                ResourceTableMode::WebGpuBounded
+            } else {
+                ResourceTableMode::CompatBatched
+            },
+            max_texture_dimension_2d: if modern { 8192 } else { 2048 },
+            max_texture_array_layers: 256,
+            max_bind_groups: 4,
+            max_sampled_textures_per_stage: 16,
+            max_storage_buffers_per_stage: if modern { 8 } else { 0 },
+            max_binding_array_elements: if tier == GpuTier::Tier3NativeModern {
+                256
+            } else {
+                0
+            },
+            max_uniform_buffer_binding_bytes: if modern { 65_536 } else { 16_384 },
+            max_storage_buffer_binding_bytes: if modern { 128 * 1024 * 1024 } else { 0 },
+            max_buffer_size_bytes: 256 * 1024 * 1024,
+            max_compute_workgroups_per_dim: if modern { 65_535 } else { 0 },
+            max_compute_invocations_per_workgroup: if modern { 256 } else { 0 },
+            fallback_reason: None,
+        }
+    }
+
+    fn sample_dual_tier_plan() -> PassPlan {
+        let mut plan = PassPlan::new();
+        plan.add_target(DeclaredTarget {
+            name: "scene_color".to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: false,
+        })
+        .add_target(DeclaredTarget {
+            name: "scene_depth".to_owned(),
+            format: TextureFormat::Depth24Plus,
+            external: false,
+        })
+        .add_target(DeclaredTarget {
+            name: "post_color".to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: false,
+        })
+        .add_pass(DeclaredPass {
+            name: "compute_scene_data".to_owned(),
+            kind: PassKind::Compute,
+            required_tier: GpuTier::Tier1WebGpuCore,
+            requires_compute: true,
+            requires_storage_buffers: true,
+            fallback_pass: Some("cpu_scene_data_fallback".to_owned()),
+            ..DeclaredPass::default()
+        })
+        .add_pass(DeclaredPass {
+            name: "cpu_scene_data_fallback".to_owned(),
+            kind: PassKind::Transfer,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            ..DeclaredPass::default()
+        })
+        .add_pass(DeclaredPass {
+            name: "scene_raster".to_owned(),
+            kind: PassKind::Render,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            outputs: vec!["scene_color".to_owned(), "scene_depth".to_owned()],
+            ..DeclaredPass::default()
+        })
+        .add_pass(DeclaredPass {
+            name: "post_tint".to_owned(),
+            kind: PassKind::Render,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            inputs: vec!["scene_color".to_owned()],
+            outputs: vec!["post_color".to_owned()],
+            optional: true,
+            ..DeclaredPass::default()
+        });
+        plan
+    }
+
+    #[test]
+    fn resolves_modern_compute_on_tier1_and_fallback_on_tier0() {
+        let plan = sample_dual_tier_plan();
+
+        let webgpu = plan
+            .resolve(&caps_for_tier(GpuTier::Tier1WebGpuCore))
+            .unwrap();
+        assert_eq!(
+            webgpu.active_passes,
+            vec!["compute_scene_data", "scene_raster", "post_tint"]
+        );
+
+        let webgl2 = plan
+            .resolve(&caps_for_tier(GpuTier::Tier0WebGl2Compat))
+            .unwrap();
+        assert_eq!(
+            webgl2.active_passes,
+            vec!["cpu_scene_data_fallback", "scene_raster", "post_tint"]
+        );
+        assert!(matches!(
+            webgl2.statuses.get("compute_scene_data"),
+            Some(ResolvedPassStatus::SubstitutedByFallback { fallback, .. }) if fallback == "cpu_scene_data_fallback"
+        ));
+    }
+
+    #[test]
+    fn disabling_or_removing_optional_pass_keeps_plan_valid() {
+        let mut plan = sample_dual_tier_plan();
+        assert!(plan.set_enabled("post_tint", false));
+        let disabled = plan
+            .resolve(&caps_for_tier(GpuTier::Tier1WebGpuCore))
+            .unwrap();
+        assert_eq!(
+            disabled.active_passes,
+            vec!["compute_scene_data", "scene_raster"]
+        );
+
+        assert!(plan.remove_pass("post_tint"));
+        let removed = plan
+            .resolve(&caps_for_tier(GpuTier::Tier0WebGl2Compat))
+            .unwrap();
+        assert_eq!(
+            removed.active_passes,
+            vec!["cpu_scene_data_fallback", "scene_raster"]
+        );
+    }
+
+    #[test]
+    fn detects_read_before_write_and_read_write_hazards() {
+        let mut plan = PassPlan::new();
+        plan.add_target(DeclaredTarget {
+            name: "a".to_owned(),
+            format: TextureFormat::Rgba8Unorm,
+            external: false,
+        })
+        .add_pass(DeclaredPass {
+            name: "bad_reader".to_owned(),
+            inputs: vec!["a".to_owned()],
+            ..DeclaredPass::default()
+        });
+        assert_eq!(
+            plan.resolve(&caps_for_tier(GpuTier::Tier1WebGpuCore)),
+            Err(PassValidationError::UninitializedRead {
+                pass: "bad_reader".to_owned(),
+                target: "a".to_owned(),
+            })
+        );
+
+        let mut hazard = PassPlan::new();
+        hazard
+            .add_target(DeclaredTarget {
+                name: "x".to_owned(),
+                format: TextureFormat::Rgba8Unorm,
+                external: true,
+            })
+            .add_pass(DeclaredPass {
+                name: "rw".to_owned(),
+                inputs: vec!["x".to_owned()],
+                outputs: vec!["x".to_owned()],
+                ..DeclaredPass::default()
+            });
+        assert_eq!(
+            hazard.resolve(&caps_for_tier(GpuTier::Tier1WebGpuCore)),
+            Err(PassValidationError::ReadWriteHazard {
+                pass: "rw".to_owned(),
+                target: "x".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn required_compute_pass_without_fallback_fails_on_tier0() {
+        let mut plan = PassPlan::new();
+        plan.add_pass(DeclaredPass {
+            name: "compute_only".to_owned(),
+            kind: PassKind::Compute,
+            required_tier: GpuTier::Tier1WebGpuCore,
+            requires_compute: true,
+            optional: false,
+            fallback_pass: None,
+            ..DeclaredPass::default()
+        });
+        assert!(matches!(
+            plan.resolve(&caps_for_tier(GpuTier::Tier0WebGl2Compat)),
+            Err(PassValidationError::UnsupportedRequiredPass { .. })
+        ));
+    }
+}

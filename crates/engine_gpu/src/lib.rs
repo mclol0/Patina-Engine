@@ -1,0 +1,59 @@
+//! Lean, memory-safe Rust graphics boundary over `wgpu`.
+//!
+//! `engine_gpu` confines `wgpu` behind stable fixed-width generational handles, four
+//! individually negotiated capability tiers (`Tier0WebGl2Compat` through `Tier3NativeModern`),
+//! declared frame passes with GPU-free validation, checked `u64` resource sizing/offsets,
+//! and structured startup diagnostics.
+//!
+//! - **WebGPU primary, WebGL2 fallback only:** WebGL2 is a genuine raster-only fallback tier
+//!   (`Tier0WebGl2Compat`), never the ceiling for modern adapters.
+//! - **Pointer-width clean:** handles are 8 bytes (`u32` index + `u32` generation), byte sizes
+//!   and offsets are `u64`, and browser gates use `target_family = "wasm"`.
+//! - **Memory-safe core:** `#![forbid(unsafe_code)]`; experimental unsafe `wgpu` extensions
+//!   are never enabled in the core device.
+
+#![forbid(unsafe_code)]
+#![warn(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless
+)]
+
+pub mod capabilities;
+pub mod device;
+pub mod error;
+pub mod handle;
+pub mod pass_plan;
+pub mod types;
+
+pub use capabilities::{
+    BackendKind, DeviceKind, DiagnosticReport, GpuCapabilities, GpuTier, NegotiationPolicy,
+    PowerPreference, ResourceTableMode,
+};
+#[cfg(feature = "raw-wgpu")]
+pub use device::RawWgpuRefs;
+pub use device::{
+    ComputePassEncoder, FrameEncoder, GpuDevice, RenderPassEncoder, ResourceStats, SurfaceContext,
+    SurfaceFrame,
+};
+pub use error::GpuError;
+pub use handle::{
+    BindGroupHandle, BindGroupLayoutHandle, BufferHandle, ComputePipelineHandle,
+    RenderPipelineHandle, SamplerHandle, ShaderHandle, TextureHandle,
+};
+pub use pass_plan::{
+    DeclaredPass, DeclaredTarget, PassKind, PassPlan, PassValidationError, ResolvedPassPlan,
+    ResolvedPassStatus,
+};
+pub use types::{
+    AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
+    BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
+    ColorTarget, ColorTargetState, CompareOp, ComputePipelineDesc, CullMode, DepthAttachment,
+    DepthState, FilterMode, IndexFormat, LoadOp, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, StoreOp, SurfaceConfig, TextureDesc,
+    TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    checked_buffer_range, checked_readback_layout, checked_texture_byte_size,
+};
