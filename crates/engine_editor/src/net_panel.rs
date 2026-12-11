@@ -5,9 +5,9 @@ use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
     ConformanceReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
-    PRESET_CARDS, QuicBenchReport, ReplayEvidenceReport, ReplicationReport, WarningSeverity,
-    run_conformance_profile, run_hardening_check, run_modes_check, run_quic_loopback_check,
-    run_replay_evidence_check, run_replication_check,
+    PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport, ReplicationReport,
+    WarningSeverity, run_conformance_profile, run_hardening_check, run_modes_check,
+    run_play_x2_session, run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,7 @@ pub(crate) struct Panel {
     last_quic: Option<Result<QuicBenchReport, String>>,
     last_hardening: Option<HardeningReport>,
     last_replay: Option<ReplayEvidenceReport>,
+    last_play_x2: Option<Result<PlayX2Report, String>>,
 }
 
 impl Panel {
@@ -119,6 +120,12 @@ impl Panel {
                 }
                 if ui.button("Run replay & bisect check").clicked() {
                     self.last_replay = Some(run_replay_evidence_check());
+                }
+                if ui.button("Play x2 (Host + Client)").clicked() {
+                    let cfg = active_cfg.clone().unwrap_or_else(Net::coop);
+                    self.last_play_x2 = Some(
+                        run_play_x2_session(&cfg, &studio.doc.name).map_err(|e| e.to_string()),
+                    );
                 }
             });
 
@@ -255,6 +262,37 @@ impl Panel {
                     ))
                     .color(col),
                 );
+            }
+            if let Some(px2) = &self.last_play_x2 {
+                match px2 {
+                    Ok(r) => {
+                        let col = if r.passed {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Play x2: {} · {} · pin {} · C1/C2 x={}/{} q64 · secret isolated: {} · inspected {} B (mismatch refused: {})",
+                                if r.passed { "PASS" } else { "FAIL" },
+                                r.transport_used,
+                                r.short_fingerprint,
+                                r.client1_pos_x_q64,
+                                r.client2_observed_hero1_x_q64,
+                                r.client1_saw_owner_secret && r.client2_owner_secret_absent,
+                                r.inspected_packet.wire_bytes,
+                                r.mismatched_manifest_refused
+                            ))
+                            .color(col),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("Play x2 error: {e}"))
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                }
             }
         });
     }

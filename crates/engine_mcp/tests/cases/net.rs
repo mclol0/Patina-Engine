@@ -183,4 +183,35 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(replay["tampered_first_divergent_tick"], 18);
     assert_eq!(replay["integrity_flagged_ok"], true);
     assert_eq!(replay["integrity_refused_ok"], true);
+
+    // 11. Run zero-config local Play x2 (Host + 2 real encrypted QUIC clients via pinned invite) + schema manifest check.
+    let px2 = c.call("net_preset", json!({"op": "play_x2"}), true);
+    assert_eq!(px2["passed"], true);
+    assert_eq!(px2["encrypted"], true);
+    assert_eq!(px2["client1_saw_owner_secret"], true);
+    assert_eq!(px2["client2_owner_secret_absent"], true);
+    assert_eq!(px2["mismatched_manifest_refused"], true);
+    assert_eq!(
+        px2["client1_pos_x_q64"],
+        px2["client2_observed_hero1_x_q64"]
+    );
+    assert!(
+        px2["invite_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("patina-invite://1/")
+    );
+
+    let m0 = c.call(
+        "net_preset",
+        json!({"op": "schema_manifest", "seed": 0}),
+        true,
+    );
+    let m1 = c.call(
+        "net_preset",
+        json!({"op": "schema_manifest", "seed": 99}),
+        true,
+    );
+    assert_ne!(m0["schema_hash"], m1["schema_hash"]);
+    assert_eq!(m0["components"].as_array().unwrap().len(), 3);
 }

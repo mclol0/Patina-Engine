@@ -14,11 +14,13 @@ pub mod ecs_bridge;
 pub mod hardening;
 pub mod limits;
 pub mod modes;
+pub mod play_x2;
 pub mod presets;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod quic_adapter;
 pub mod replay_evidence;
 pub mod replication;
+pub mod schema_manifest;
 pub mod session;
 pub mod sim_transport;
 pub mod traits;
@@ -42,6 +44,7 @@ pub use modes::{
     ModesReport, RewindBuffer, RewindHitResult, RollbackSession, ShardHandoffToken, ShardId,
     ShardLoadState, ShardRouter, run_modes_check, state_checksum,
 };
+pub use play_x2::{INVITE_PREFIX, PinnedInviteCode, PlayX2Report, run_play_x2_session};
 pub use presets::{
     HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
     TransportKind, WarningSeverity,
@@ -62,6 +65,10 @@ pub use replication::{
     AnomalyEvent, InterestScope, MAX_BASELINE_HISTORY, MAX_ENTITIES_PER_SNAPSHOT,
     MAX_PENDING_INPUTS, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationClient,
     ReplicationReport, ReplicationServer, SnapshotDelta, integrate_step_q64, run_replication_check,
+};
+pub use schema_manifest::{
+    DecodedEntityRow, DecodedPacketRow, SCHEMA_MANIFEST_VERSION, SchemaComponentSpec,
+    SchemaFieldSpec, SchemaManifest, inspect_input_packet, inspect_snapshot_packet,
 };
 pub use session::{
     ClientInboundOutcome, ClientSession, ClockSync, RejectCode, ServerInboundOutcome, ServerPolicy,

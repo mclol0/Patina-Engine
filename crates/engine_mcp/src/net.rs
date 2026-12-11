@@ -5,9 +5,9 @@ use crate::{
     session::{arguments, failure},
 };
 use engine_net::{
-    Net, NetPresetConfig, NetProfile, PRESET_CARDS, check_deployment_preflight,
-    run_conformance_profile, run_hardening_check, run_modes_check, run_quic_loopback_check,
-    run_replay_evidence_check, run_replication_check,
+    Net, NetPresetConfig, NetProfile, PRESET_CARDS, SchemaManifest, check_deployment_preflight,
+    run_conformance_profile, run_hardening_check, run_modes_check, run_play_x2_session,
+    run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
 };
 use engine_scene::SceneDocument;
 use serde::Deserialize;
@@ -148,11 +148,31 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
             let report = run_replay_evidence_check();
             Ok(Action::Respond(json!(report)))
         }
+        "play_x2" => {
+            let cfg = doc
+                .properties
+                .get(engine_scene::net::FIELD)
+                .and_then(|v| serde_json::from_value::<NetPresetConfig>(v.clone()).ok())
+                .unwrap_or_else(Net::coop);
+            match run_play_x2_session(&cfg, &doc.name) {
+                Ok(report) => Ok(Action::Respond(json!(report))),
+                Err(err) => Err(failure(
+                    "play_x2_failed",
+                    err.to_string(),
+                    "op",
+                    "Verify local UDP loopback sockets are permitted on this host.",
+                )),
+            }
+        }
+        "schema_manifest" => {
+            let manifest = SchemaManifest::default_2d_for_game(&doc.name, a.seed.unwrap_or(0));
+            Ok(Action::Respond(json!(manifest)))
+        }
         other => Err(failure(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"hardening_check\", \"preflight\", or \"replay_evidence_check\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", or \"schema_manifest\".",
         )),
     }
 }
@@ -167,7 +187,7 @@ pub fn tool() -> Tool {
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "hardening_check", "preflight", "replay_evidence_check"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "schema_manifest"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },
