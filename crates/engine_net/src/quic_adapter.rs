@@ -34,7 +34,14 @@ use std::time::Duration;
 /// Provisional native ALPN identifier negotiated inside the TLS 1.3 handshake.
 pub const PATINA_QUIC_ALPN: &[u8] = b"patina-1";
 
-const MAX_INBOUND_EVENTS: usize = 2048;
+/// Unreliable datagrams waiting for `poll`. Past this, new datagrams are dropped (and counted
+/// in `packets_dropped_stale`), as a congested network would drop them; queued connection and
+/// reliable events are never evicted to make room.
+const MAX_INBOUND_DATAGRAMS: usize = 2048;
+/// Reliable message bytes one peer may have waiting for `poll`. Past this, that peer's stream
+/// readers wait, so QUIC flow control slows the sender instead of the queue growing or dropping
+/// reliable data. A single message is always admitted when the peer has nothing waiting.
+const MAX_PENDING_RELIABLE_BYTES_PER_PEER: usize = 4 * MAX_RELIABLE_MESSAGE_BYTES;
 const MAX_OUTBOUND_CMDS: usize = 512;
 /// Each reliable lane is one long-lived unidirectional stream per direction, so a well-behaved
 /// peer keeps two open. QUIC flow control caps how many a peer may open, and the reader serves at
@@ -331,12 +338,86 @@ fn build_transport_config(webtransport: bool) -> Result<Arc<quinn::TransportConf
     Ok(Arc::new(transport))
 }
 
-fn push_bounded(queue: &Arc<Mutex<VecDeque<TransportEvent>>>, ev: TransportEvent) {
-    let mut g = lock_or_recover(queue);
-    if g.len() >= MAX_INBOUND_EVENTS {
-        let _ = g.pop_front();
+/// Events waiting for `poll`, filled by the I/O tasks.
+#[derive(Default)]
+struct InboundState {
+    events: VecDeque<TransportEvent>,
+    datagrams: usize,
+    reliable_bytes: BTreeMap<PeerId, usize>,
+    dropped_datagrams: u64,
+}
+
+/// The inbound queue, with a wakeup for stream readers waiting for room.
+#[derive(Default)]
+struct Inbound {
+    state: Mutex<InboundState>,
+    room: tokio::sync::Notify,
+}
+
+impl Inbound {
+    /// Queue a connection event. These are one per connection, so they are never refused.
+    fn push_lifecycle(&self, event: TransportEvent) {
+        lock_or_recover(&self.state).events.push_back(event);
     }
-    g.push_back(ev);
+
+    /// Queue an unreliable datagram, or drop it when `MAX_INBOUND_DATAGRAMS` are waiting.
+    fn push_datagram(&self, peer: PeerId, lane: Lane, payload: Vec<u8>) {
+        let mut g = lock_or_recover(&self.state);
+        if g.datagrams >= MAX_INBOUND_DATAGRAMS {
+            g.dropped_datagrams = g.dropped_datagrams.saturating_add(1);
+            return;
+        }
+        g.datagrams += 1;
+        g.events.push_back(TransportEvent::Message {
+            peer,
+            lane,
+            payload,
+        });
+    }
+
+    /// Queue a reliable message, waiting while `peer` already has
+    /// `MAX_PENDING_RELIABLE_BYTES_PER_PEER` waiting.
+    async fn push_reliable(&self, peer: PeerId, lane: Lane, payload: Vec<u8>) {
+        loop {
+            // Register before checking, so a `poll` between the check and the wait still wakes.
+            let room = self.room.notified();
+            {
+                let mut g = lock_or_recover(&self.state);
+                let pending = g.reliable_bytes.get(&peer).copied().unwrap_or(0);
+                if pending == 0 || pending + payload.len() <= MAX_PENDING_RELIABLE_BYTES_PER_PEER {
+                    g.reliable_bytes.insert(peer, pending + payload.len());
+                    g.events.push_back(TransportEvent::Message {
+                        peer,
+                        lane,
+                        payload,
+                    });
+                    return;
+                }
+            }
+            room.await;
+        }
+    }
+
+    /// Move every waiting event to `out`, update `stats`, and wake readers waiting for room.
+    fn drain(&self, out: &mut Vec<TransportEvent>, stats: &mut TransportStats) {
+        let mut g = lock_or_recover(&self.state);
+        for event in g.events.drain(..) {
+            if let TransportEvent::Message { ref payload, .. } = event {
+                stats.packets_received = stats.packets_received.saturating_add(1);
+                stats.bytes_received = stats
+                    .bytes_received
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+            }
+            out.push(event);
+        }
+        g.datagrams = 0;
+        g.reliable_bytes.clear();
+        stats.packets_dropped_stale = stats
+            .packets_dropped_stale
+            .saturating_add(std::mem::take(&mut g.dropped_datagrams));
+        drop(g);
+        self.room.notify_waiters();
+    }
 }
 
 fn spawn_connection_readers(
@@ -344,7 +425,7 @@ fn spawn_connection_readers(
     conn: quinn::Connection,
     wire: Wire,
     peers: PeerMap,
-    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    inbound: Arc<Inbound>,
     max_datagram_bytes: usize,
 ) {
     // 1. Unreliable RFC 9221 datagram reader loop. Its end marks the end of the connection.
@@ -365,15 +446,11 @@ fn spawn_connection_readers(
             if bytes.is_empty() || bytes.len() - 1 > max_datagram_bytes {
                 continue;
             }
-            if let Some(lane) = Lane::from_wire(bytes[0]) {
-                push_bounded(
-                    &in_dg,
-                    TransportEvent::Message {
-                        peer,
-                        lane,
-                        payload: bytes[1..].to_vec(),
-                    },
-                );
+            // Reliable lanes travel only on their streams; a datagram claiming one is dropped.
+            if let Some(lane) = Lane::from_wire(bytes[0])
+                && !lane.is_reliable()
+            {
+                in_dg.push_datagram(peer, lane, bytes[1..].to_vec());
             }
         }
         // A local disconnect already removed the entry and reported it; report remote closes once.
@@ -385,13 +462,10 @@ fn spawn_connection_readers(
             }
         };
         if removed.is_some() {
-            push_bounded(
-                &in_dg,
-                TransportEvent::Disconnected {
-                    peer,
-                    reason: "QUIC connection closed".into(),
-                },
-            );
+            in_dg.push_lifecycle(TransportEvent::Disconnected {
+                peer,
+                reason: "QUIC connection closed".into(),
+            });
         }
     });
 
@@ -440,20 +514,9 @@ fn spawn_connection_readers(
 }
 
 /// Read a reliable stream's messages until it ends, queueing each as it completes.
-async fn read_into(
-    mut recv: quinn::RecvStream,
-    peer: PeerId,
-    inbound: &Arc<Mutex<VecDeque<TransportEvent>>>,
-) {
+async fn read_into(mut recv: quinn::RecvStream, peer: PeerId, inbound: &Arc<Inbound>) {
     while let Some((lane, payload)) = read_reliable_message(&mut recv).await {
-        push_bounded(
-            inbound,
-            TransportEvent::Message {
-                peer,
-                lane,
-                payload,
-            },
-        );
+        inbound.push_reliable(peer, lane, payload).await;
     }
 }
 
@@ -469,7 +532,8 @@ async fn read_reliable_message(recv: &mut quinn::RecvStream) -> Option<(Lane, Ve
     }
     tokio::time::timeout(STREAM_READ_TIMEOUT, async {
         recv.read_exact(&mut hdr[1..]).await.ok()?;
-        let lane = Lane::from_wire(hdr[0])?;
+        // Unreliable lanes travel only as datagrams; a stream claiming one is dropped.
+        let lane = Lane::from_wire(hdr[0]).filter(|lane| lane.is_reliable())?;
         let len = usize::try_from(u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).ok()?;
         if len > MAX_RELIABLE_MESSAGE_BYTES {
             return None;
@@ -586,7 +650,7 @@ pub struct QuicServerAdapter {
     tx_cmd: Option<tokio::sync::mpsc::Sender<IoCmd>>,
     peers: PeerMap,
     stop: Arc<AtomicBool>,
-    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    inbound: Arc<Inbound>,
     stats: TransportStats,
     io_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -650,7 +714,7 @@ impl QuicServerAdapter {
         let webtransport = webtransport.map(Arc::new);
 
         let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
-        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let inbound = Arc::new(Inbound::default());
         let inbound_io = Arc::clone(&inbound);
         let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
         let max_peers = usize::try_from(config.max_peers.max(1)).unwrap_or(64);
@@ -733,10 +797,10 @@ impl QuicServerAdapter {
                                         _slot: Some(slot),
                                     },
                                 );
-                                push_bounded(
-                                    &in_conn,
-                                    TransportEvent::Connected { peer, remote_label },
-                                );
+                                in_conn.push_lifecycle(TransportEvent::Connected {
+                                    peer,
+                                    remote_label,
+                                });
                                 spawn_connection_readers(
                                     peer, conn, wire, peers_conn, in_conn, max_dg,
                                 );
@@ -780,10 +844,10 @@ impl QuicServerAdapter {
                                     if !closing {
                                         entry.conn.close(0u32.into(), reason.as_bytes());
                                     }
-                                    push_bounded(
-                                        &inbound_io,
-                                        TransportEvent::Disconnected { peer, reason },
-                                    );
+                                    inbound_io.push_lifecycle(TransportEvent::Disconnected {
+                                        peer,
+                                        reason,
+                                    });
                                 }
                             }
                             IoCmd::Shutdown => break,
@@ -837,17 +901,7 @@ impl Drop for QuicServerAdapter {
 
 impl TransportAdapter for QuicServerAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
-        let mut g = lock_or_recover(&self.inbound);
-        while let Some(ev) = g.pop_front() {
-            if let TransportEvent::Message { ref payload, .. } = ev {
-                self.stats.packets_received = self.stats.packets_received.saturating_add(1);
-                self.stats.bytes_received = self
-                    .stats
-                    .bytes_received
-                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
-            }
-            out.push(ev);
-        }
+        self.inbound.drain(out, &mut self.stats);
     }
 
     fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
@@ -948,7 +1002,7 @@ pub struct QuicClientAdapter {
     /// Holds the server connection while it is open.
     peers: PeerMap,
     stop: Arc<AtomicBool>,
-    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    inbound: Arc<Inbound>,
     stats: TransportStats,
     io_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -973,7 +1027,7 @@ impl QuicClientAdapter {
         let client_cfg = pinned_client_config(config.pinned_cert_sha256)?;
 
         let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
-        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let inbound = Arc::new(Inbound::default());
         let inbound_io = Arc::clone(&inbound);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let server_name = config.server_name;
@@ -1041,13 +1095,10 @@ impl QuicClientAdapter {
                         },
                     );
                     let _ = ready_tx.send(Ok(()));
-                    push_bounded(
-                        &inbound_io,
-                        TransportEvent::Connected {
-                            peer,
-                            remote_label: server_addr.to_string(),
-                        },
-                    );
+                    inbound_io.push_lifecycle(TransportEvent::Connected {
+                        peer,
+                        remote_label: server_addr.to_string(),
+                    });
                     spawn_connection_readers(
                         peer,
                         conn.clone(),
@@ -1076,13 +1127,10 @@ impl QuicClientAdapter {
                             }
                             IoCmd::Disconnect { reason, .. } => {
                                 if lock_or_recover(&peers_io).remove(&peer).is_some() {
-                                    push_bounded(
-                                        &inbound_io,
-                                        TransportEvent::Disconnected {
-                                            peer,
-                                            reason: reason.clone(),
-                                        },
-                                    );
+                                    inbound_io.push_lifecycle(TransportEvent::Disconnected {
+                                        peer,
+                                        reason: reason.clone(),
+                                    });
                                 }
                                 conn.close(0u32.into(), reason.as_bytes());
                                 break;
@@ -1142,17 +1190,7 @@ impl Drop for QuicClientAdapter {
 
 impl TransportAdapter for QuicClientAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
-        let mut g = lock_or_recover(&self.inbound);
-        while let Some(ev) = g.pop_front() {
-            if let TransportEvent::Message { ref payload, .. } = ev {
-                self.stats.packets_received = self.stats.packets_received.saturating_add(1);
-                self.stats.bytes_received = self
-                    .stats
-                    .bytes_received
-                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
-            }
-            out.push(ev);
-        }
+        self.inbound.drain(out, &mut self.stats);
     }
 
     fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
@@ -1452,6 +1490,180 @@ mod tests {
             })
             .collect();
         assert_eq!(messages, vec![&b"ok".to_vec()], "{events:?}");
+    }
+
+    fn loopback_server() -> (QuicServerAdapter, CertSha256Pin) {
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 4,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        (server, pin)
+    }
+
+    async fn raw_connection(
+        addr: SocketAddr,
+        pin: CertSha256Pin,
+    ) -> (quinn::Endpoint, quinn::Connection) {
+        let mut endpoint =
+            quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))).unwrap();
+        endpoint.set_default_client_config(pinned_client_config(pin).unwrap());
+        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+        (endpoint, conn)
+    }
+
+    /// A peer flooding datagrams between polls cannot evict another peer's connection events or
+    /// its own reliable messages, and a lane arriving on the wrong channel is dropped.
+    #[test]
+    fn datagram_floods_keep_lifecycle_and_reliable_events_and_lanes_stay_on_their_channel() {
+        let (mut server, pin) = loopback_server();
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _kept = rt.block_on(async {
+            let (endpoint_a, conn_a) = raw_connection(addr, pin).await;
+            let (endpoint_b, conn_b) = raw_connection(addr, pin).await;
+            // Wrong channels: a reliable lane as a datagram, an unreliable lane on a stream.
+            conn_b
+                .send_datagram(
+                    [&[Lane::ControlReliable.to_wire()][..], b"spoofed datagram"]
+                        .concat()
+                        .into(),
+                )
+                .unwrap();
+            let mut wrong = conn_b.open_uni().await.unwrap();
+            let body = b"spoofed stream";
+            let mut frame = vec![Lane::InputUnreliable.to_wire()];
+            frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(body);
+            wrong.write_all(&frame).await.unwrap();
+            wrong.finish().unwrap();
+            let mut right = conn_b.open_uni().await.unwrap();
+            right
+                .write_all(&[Lane::GameplayReliable.to_wire(), 2, 0, 0, 0, b'o', b'k'])
+                .await
+                .unwrap();
+            right.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            conn_a.close(0u32.into(), b"bye");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for i in 0..3000u16 {
+                let mut datagram = vec![Lane::InputUnreliable.to_wire()];
+                datagram.extend_from_slice(&i.to_le_bytes());
+                while conn_b.send_datagram(datagram.clone().into()).is_err() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if i % 256 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            (endpoint_a, endpoint_b, conn_b)
+        });
+
+        let mut events = Vec::new();
+        server.poll(0, &mut events);
+        let connected = events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Connected { .. }))
+            .count();
+        let disconnected = events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Disconnected { .. }))
+            .count();
+        assert_eq!((connected, disconnected), (2, 1), "lifecycle events lost");
+        let mut reliable = Vec::new();
+        let mut datagrams = 0usize;
+        for event in &events {
+            if let TransportEvent::Message { lane, payload, .. } = event {
+                assert!(
+                    !payload.starts_with(b"spoofed"),
+                    "{lane:?} on the wrong channel"
+                );
+                if lane.is_reliable() {
+                    reliable.push(payload.clone());
+                } else {
+                    datagrams += 1;
+                }
+            }
+        }
+        assert_eq!(reliable, vec![b"ok".to_vec()]);
+        assert!(datagrams <= MAX_INBOUND_DATAGRAMS, "{datagrams}");
+        assert!(datagrams > 0);
+        assert_eq!(
+            u64::try_from(datagrams).unwrap() + server.stats().packets_dropped_stale,
+            3000,
+            "every flood datagram is either queued or counted as dropped"
+        );
+    }
+
+    /// A peer sending reliable messages faster than `poll` drains them is held back by flow
+    /// control: at most its byte budget waits in the queue, and every message still arrives, once
+    /// and in order.
+    #[test]
+    fn reliable_floods_wait_for_poll_instead_of_growing_or_dropping() {
+        let (mut server, pin) = loopback_server();
+        let addr = server.local_addr();
+        let count = 32u32;
+        let writer = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (_endpoint, conn) = raw_connection(addr, pin).await;
+                let mut stream = conn.open_uni().await.unwrap();
+                for i in 0..count {
+                    let mut frame = vec![Lane::GameplayReliable.to_wire()];
+                    frame.extend_from_slice(&(60u32 * 1024).to_le_bytes());
+                    let mut body = vec![0u8; 60 * 1024];
+                    body[..4].copy_from_slice(&i.to_le_bytes());
+                    frame.extend_from_slice(&body);
+                    stream.write_all(&frame).await.unwrap();
+                }
+                stream.finish().unwrap();
+                // Hold the connection until the server has read everything.
+                let _ = tokio::time::timeout(Duration::from_secs(10), stream.stopped()).await;
+            });
+        });
+
+        std::thread::sleep(Duration::from_millis(400));
+        let mut events = Vec::new();
+        server.poll(0, &mut events);
+        let waiting: usize = events
+            .iter()
+            .map(|e| match e {
+                TransportEvent::Message { payload, .. } => payload.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            waiting <= MAX_PENDING_RELIABLE_BYTES_PER_PEER,
+            "{waiting} bytes waited for one peer"
+        );
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for event in events.drain(..) {
+                if let TransportEvent::Message { payload, .. } = event {
+                    received.push(u32::from_le_bytes(payload[..4].try_into().unwrap()));
+                }
+            }
+            if received.len() >= usize::try_from(count).unwrap() || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            server.poll(0, &mut events);
+        }
+        assert_eq!(received, (0..count).collect::<Vec<u32>>());
+        writer.join().unwrap();
     }
 
     /// The built-in pin is the certificate's SHA-256, as `engine_core` computes it.

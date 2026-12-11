@@ -128,11 +128,12 @@ struct SharedWtQueues {
     )]
     max_datagram_payload: Option<usize>,
     events: VecDeque<TransportEvent>,
-    #[cfg_attr(
-        not(all(target_family = "wasm", target_os = "unknown")),
-        allow(dead_code)
-    )]
+    /// Datagrams dropped since the last `poll`.
     dropped_inbound: u64,
+    /// Datagrams in `events`.
+    datagrams: usize,
+    /// Reliable payload bytes in `events`.
+    reliable_bytes: usize,
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -167,8 +168,15 @@ mod browser {
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-    /// Inbound events held before `poll`; newer messages are dropped past this.
-    const MAX_INBOUND_EVENTS: usize = 4096;
+    /// Datagrams held before `poll`; newer ones are dropped past this and counted in
+    /// `packets_dropped_stale`. Connection events and reliable messages are never dropped for
+    /// them.
+    const MAX_INBOUND_DATAGRAMS: usize = 2048;
+    /// Reliable bytes held before `poll`. Past this, stream readers stop reading, so the
+    /// browser's QUIC flow control holds the server back (a background tab polls rarely).
+    const MAX_PENDING_RELIABLE_BYTES: usize = 4 * MAX_RELIABLE_MESSAGE_BYTES;
+    /// How often a stream reader waiting for room checks again.
+    const RELIABLE_ROOM_RETRY_MS: i32 = 4;
     /// Server-opened streams read at once. Later streams wait unaccepted in the browser, whose
     /// QUIC stream credit then holds the server back.
     const MAX_INCOMING_STREAMS: u32 = 8;
@@ -200,13 +208,43 @@ mod browser {
         get(&result, "value").map(Some)
     }
 
-    fn push(shared: &Mutex<SharedWtQueues>, event: TransportEvent) {
+    fn push_datagram(shared: &Mutex<SharedWtQueues>, lane: Lane, payload: Vec<u8>) {
         let mut g = lock_or_recover(shared);
-        if matches!(event, TransportEvent::Message { .. }) && g.events.len() >= MAX_INBOUND_EVENTS {
+        if g.datagrams >= MAX_INBOUND_DATAGRAMS {
             g.dropped_inbound = g.dropped_inbound.saturating_add(1);
             return;
         }
-        g.events.push_back(event);
+        g.datagrams += 1;
+        g.events.push_back(TransportEvent::Message {
+            peer: PeerId(1),
+            lane,
+            payload,
+        });
+    }
+
+    /// Queue a reliable message, waiting while `MAX_PENDING_RELIABLE_BYTES` are already held.
+    /// Returns `false` once the session has closed.
+    async fn push_reliable(shared: &Mutex<SharedWtQueues>, lane: Lane, payload: Vec<u8>) -> bool {
+        loop {
+            {
+                let mut g = lock_or_recover(shared);
+                if g.closed {
+                    return false;
+                }
+                if g.reliable_bytes == 0
+                    || g.reliable_bytes + payload.len() <= MAX_PENDING_RELIABLE_BYTES
+                {
+                    g.reliable_bytes += payload.len();
+                    g.events.push_back(TransportEvent::Message {
+                        peer: PeerId(1),
+                        lane,
+                        payload,
+                    });
+                    return true;
+                }
+            }
+            sleep_ms(RELIABLE_ROOM_RETRY_MS).await;
+        }
     }
 
     fn report_closed(shared: &Mutex<SharedWtQueues>, reason: String) {
@@ -315,15 +353,11 @@ mod browser {
             if payload.len() > cap {
                 continue;
             }
-            if let Some(lane) = Lane::from_wire(lane) {
-                push(
-                    &shared,
-                    TransportEvent::Message {
-                        peer: PeerId(1),
-                        lane,
-                        payload: payload.to_vec(),
-                    },
-                );
+            // Reliable lanes travel only on streams; a datagram claiming one is dropped.
+            if let Some(lane) = Lane::from_wire(lane)
+                && !lane.is_reliable()
+            {
+                push_datagram(&shared, lane, payload.to_vec());
             }
         }
     }
@@ -398,8 +432,9 @@ mod browser {
             bytes.extend_from_slice(&chunk.to_vec());
             while bytes.len() >= RELIABLE_HEADER_BYTES {
                 let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-                let (Some(lane), Ok(len)) = (Lane::from_wire(bytes[0]), usize::try_from(len))
-                else {
+                // Unreliable lanes travel only as datagrams; a stream claiming one is cancelled.
+                let lane = Lane::from_wire(bytes[0]).filter(|lane| lane.is_reliable());
+                let (Some(lane), Ok(len)) = (lane, usize::try_from(len)) else {
                     let _ = call(&reader, "cancel", None);
                     return;
                 };
@@ -413,14 +448,10 @@ mod browser {
                 let rest = bytes.split_off(RELIABLE_HEADER_BYTES + len);
                 let payload = bytes.split_off(RELIABLE_HEADER_BYTES);
                 bytes = rest;
-                push(
-                    shared,
-                    TransportEvent::Message {
-                        peer: PeerId(1),
-                        lane,
-                        payload,
-                    },
-                );
+                if !push_reliable(shared, lane, payload).await {
+                    let _ = call(&reader, "cancel", None);
+                    return;
+                }
             }
         }
     }
@@ -705,10 +736,16 @@ impl TransportAdapter for WebTransportAdapter {
                 self.stats.bytes_received = self
                     .stats
                     .bytes_received
-                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
             }
             out.push(ev);
         }
+        g.datagrams = 0;
+        g.reliable_bytes = 0;
+        self.stats.packets_dropped_stale = self
+            .stats
+            .packets_dropped_stale
+            .saturating_add(std::mem::take(&mut g.dropped_inbound));
     }
 
     fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
