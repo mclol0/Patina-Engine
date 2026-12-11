@@ -37,6 +37,7 @@
 pub mod camera3d;
 pub mod cluster;
 pub mod culling;
+pub mod debug_lines;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
@@ -58,6 +59,10 @@ pub use culling::{
     CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
     FrustumPlanes3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
     world_bounding_sphere_from_model,
+};
+pub use debug_lines::{
+    DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
+    SkeletonDebugStyle3d,
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{

@@ -23,15 +23,16 @@
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
-    CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
-    FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d, InstancedBatch3d,
-    Material3d, MaterialTexturesHandle3d, MeshData3d, MeshHandle3d, MeshInstance3d, PointLight3d,
-    PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2,
-    Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d,
-    assign_clusters_cpu, cull_objects_cpu, encode_glb_scene, encode_glb_with_textures,
-    generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
-    generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
-    generate_uv_sphere, parse_glb, solve_two_bone_ik, world_bounding_sphere_from_model,
+    CullObjectGpu3d, CullObjectTable3d, DebugLines3d, DebugView3d, DirectionalLight3d, DrawItem3d,
+    Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d,
+    InstancedBatch3d, Material3d, MaterialTexturesHandle3d, MeshData3d, MeshHandle3d,
+    MeshInstance3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
+    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d, SkinPalette3d,
+    SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d, assign_clusters_cpu, cull_objects_cpu,
+    encode_glb_scene, encode_glb_with_textures, generate_articulated_pillar, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, solve_two_bone_ik,
+    world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -266,6 +267,7 @@ fn build_showcase_scene(
         ],
         spot_lights: Vec::new(),
         fog: Fog3dSettings::default(),
+        debug_lines: DebugLines3d::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -1750,6 +1752,180 @@ fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_g
 
     eprintln!(
         "[gpu_3d_proof] double_sided_glb_scene_ok: backend={:?} culled_red_px=0 ds_red_px={ds_red_px} ds_shadow_px={ds_shadow_px} flipped_normal_rgb={center_nrm:?}",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invariance() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live GPU 3D debug lines proof (set ENGINE_GPU_TESTS=1)");
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    let wall_mesh = renderer
+        .upload_mesh(&mut gpu, "wall_box", &generate_box([2.2, 1.8, 0.25]))
+        .unwrap();
+    let (_, skel, clip) = generate_articulated_pillar(1.6, 0.2, 8, 6);
+    let pose = clip.sample_pose(&skel, 0.5, true);
+
+    let make_scene = |world_offset: [f64; 3], debug_lines: DebugLines3d| -> Scene3d {
+        let shift = |p: [f64; 3]| {
+            [
+                p[0] + world_offset[0],
+                p[1] + world_offset[1],
+                p[2] + world_offset[2],
+            ]
+        };
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 1.0, 4.5]),
+                target_world: shift([0.0, 1.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.2,
+                far: 40.0,
+            },
+            items: vec![DrawItem3d {
+                mesh: wall_mesh,
+                position_world: shift([0.0, 1.0, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: Material3d::pbr([0.22, 0.24, 0.28], 0.0, 0.85),
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            debug_lines,
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Depth-tested bright green AABB strictly BEHIND the opaque wall -> MUST be fully occluded!
+    let mut behind_lines = DebugLines3d::default();
+    behind_lines.aabb(
+        [-1.0, 0.2, -1.8],
+        [1.0, 1.8, -1.2],
+        [0.05, 1.0, 0.08, 1.0],
+        false,
+    );
+    let (behind_stats, _) = renderer
+        .render_frame(&mut gpu, &make_scene([0.0, 0.0, 0.0], behind_lines), None)
+        .unwrap();
+    assert_eq!(behind_stats.debug_line_segments_drawn, 12);
+    let behind_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let occluded_green_px = behind_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(60) && px[1] > px[2].saturating_add(60))
+        .count();
+    assert_eq!(
+        occluded_green_px, 0,
+        "depth-tested AABB strictly behind solid wall must be occluded (0 green px), got {occluded_green_px}"
+    );
+
+    // 2. Depth-tested green AABB in FRONT of wall + X-ray overlay magenta skeleton BEHIND wall!
+    let build_combined_lines = |shift: [f64; 3]| {
+        let mut lines = DebugLines3d::default();
+        // Front AABB (depth-tested, visible in front of wall at z = +0.8..+1.3)
+        lines.aabb(
+            [-1.1 + shift[0], 0.3 + shift[1], 0.8 + shift[2]],
+            [1.1 + shift[0], 1.7 + shift[1], 1.3 + shift[2]],
+            [0.05, 1.0, 0.08, 1.0],
+            false,
+        );
+        // X-ray overlay skeleton + axes placed BEHIND the solid wall at z = -1.5!
+        lines.skeleton_bones(
+            &skel,
+            &pose,
+            [shift[0], 0.1 + shift[1], -1.5 + shift[2]],
+            SkeletonDebugStyle3d {
+                bone_color: [1.0, 0.08, 0.92, 1.0],
+                joint_color: [1.0, 0.10, 0.90, 1.0],
+                joint_radius: 0.16,
+                overlay: true,
+            },
+        );
+        lines.axes([shift[0], 1.0 + shift[1], -1.5 + shift[2]], 0.9, true);
+        lines
+    };
+    let origin_lines = build_combined_lines([0.0, 0.0, 0.0]);
+    let expected_segs = u32::try_from(origin_lines.total_segments()).unwrap();
+    let (vis_stats, _) = renderer
+        .render_frame(&mut gpu, &make_scene([0.0, 0.0, 0.0], origin_lines), None)
+        .unwrap();
+    assert_eq!(vis_stats.debug_line_segments_drawn, expected_segs);
+    let vis_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let front_green_px = vis_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(50) && px[1] > px[2].saturating_add(50))
+        .count();
+    let xray_magenta_px = vis_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > px[1].saturating_add(60) && px[2] > px[1].saturating_add(50))
+        .count();
+    assert!(
+        front_green_px > 150,
+        "depth-tested AABB in front of wall must draw > 150 green pixels, got {front_green_px}"
+    );
+    assert!(
+        xray_magenta_px > 60,
+        "X-ray overlay skeleton behind wall must draw > 60 magenta pixels on top, got {xray_magenta_px}"
+    );
+
+    // 3. +100 km camera-relative f64 invariance proof on 3D debug lines + skeleton gizmos!
+    let shift = [100_000.0, -5_000.0, 100_000.0];
+    let far_lines = build_combined_lines(shift);
+    let _ = renderer
+        .render_frame(&mut gpu, &make_scene(shift, far_lines), None)
+        .unwrap();
+    let far_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_diff = vis_rgba
+        .iter()
+        .zip(far_rgba.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_diff, 0,
+        "3D debug lines + skeleton overlay at +100 km must be 100% bit-identical to origin, got max_diff={max_diff}"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] debug_lines_ok: backend={:?} segs={expected_segs} occluded_green_px=0 front_green_px={front_green_px} xray_magenta_px={xray_magenta_px} 100km_exact=true",
         gpu.capabilities().backend,
     );
 

@@ -34,6 +34,9 @@ use crate::culling::{
     CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
     FrustumPlanes3d, IndirectBatch3d, cull_objects_cpu, world_bounding_sphere_from_model,
 };
+use crate::debug_lines::{
+    DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
+};
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
@@ -630,6 +633,8 @@ pub struct Scene3d {
     pub spot_lights: Vec<SpotLight3d>,
     /// Exponential distance + height atmospheric fog settings (camera-relative `f64` height base).
     pub fog: Fog3dSettings,
+    /// Optional camera-relative `f64` 3D debug lines, wireframes, skeletons, and gizmos.
+    pub debug_lines: DebugLines3d,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -656,6 +661,7 @@ impl Default for Scene3d {
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
             fog: Fog3dSettings::default(),
+            debug_lines: DebugLines3d::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -754,6 +760,8 @@ pub struct Frame3dStats {
     pub instanced_instances_drawn: u32,
     /// Total instanced mesh instances frustum-culled before GPU upload.
     pub instanced_instances_culled: u32,
+    /// Total 3D debug line segments rendered across depth-tested and X-ray overlay batches.
+    pub debug_line_segments_drawn: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2328,6 +2336,7 @@ pub struct Renderer3d {
     sky_uniform_buf: BufferHandle,
     tonemap_uniform_buf: BufferHandle,
     instance_ring: DynamicBufferRing,
+    debug_line_ring: DynamicBufferRing,
 
     // Pipelines & Bind Groups
     shadow_bgl_frame: engine_gpu::BindGroupLayoutHandle,
@@ -2355,6 +2364,12 @@ pub struct Renderer3d {
     ssao: Option<SsaoResources>,
     cel_outline: Option<CelOutlineResources>,
     bloom: Option<BloomResources>,
+
+    debug_line_bgl: engine_gpu::BindGroupLayoutHandle,
+    debug_line_bg: BindGroupHandle,
+    debug_line_shader: ShaderHandle,
+    debug_line_depth_pipeline: RenderPipelineHandle,
+    debug_line_overlay_pipeline: RenderPipelineHandle,
 
     tonemap_bgl: engine_gpu::BindGroupLayoutHandle,
     tonemap_bg: BindGroupHandle,
@@ -2752,6 +2767,15 @@ impl Renderer3d {
             gpu,
             &BufferRingDesc {
                 label: "renderer3d_instance_idx_ring".to_owned(),
+                bytes_per_frame: 256 * 1024,
+                frames_in_flight: 3,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let debug_line_ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer3d_debug_line_ring".to_owned(),
                 bytes_per_frame: 256 * 1024,
                 frames_in_flight: 3,
                 usage: BufferUsage::VERTEX,
@@ -4010,6 +4034,75 @@ impl Renderer3d {
             None
         };
 
+        // 8c. Camera-relative 3D debug line & gizmo pipelines (depth-tested + X-ray overlay)
+        let debug_line_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "debug_line_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let debug_line_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "debug_line_bg_3d".to_owned(),
+            layout: debug_line_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: frame_uniform_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let debug_line_shader = gpu.create_shader(&ShaderDesc {
+            label: "debug_lines_3d".to_owned(),
+            wgsl: DEBUG_LINES_WGSL.to_owned(),
+        })?;
+        let debug_line_depth_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "debug_line_depth_pipeline_3d".to_owned(),
+            shader: debug_line_shader,
+            vertex_entry: "vs_debug_line".to_owned(),
+            fragment_entry: Some("fs_debug_line".to_owned()),
+            bind_group_layouts: vec![debug_line_bgl],
+            vertex_buffers: vec![DebugLineVertex3d::layout()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: false,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::LineList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        })?;
+        let debug_line_overlay_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "debug_line_overlay_pipeline_3d".to_owned(),
+            shader: debug_line_shader,
+            vertex_entry: "vs_debug_line".to_owned(),
+            fragment_entry: Some("fs_debug_line".to_owned()),
+            bind_group_layouts: vec![debug_line_bgl],
+            vertex_buffers: vec![DebugLineVertex3d::layout()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: false,
+                depth_compare: CompareOp::Always,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::LineList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        })?;
+
         // 9. Declared TonemapPass pipelines (HDR + optional bloom -> LDR offscreen + swapchain)
         let tonemap_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "tonemap_bgl_3d".to_owned(),
@@ -4145,6 +4238,7 @@ impl Renderer3d {
             sky_uniform_buf,
             tonemap_uniform_buf,
             instance_ring,
+            debug_line_ring,
             shadow_bgl_frame,
             shadow_bg_c0,
             shadow_bg_c1,
@@ -4167,6 +4261,11 @@ impl Renderer3d {
             ssao,
             cel_outline,
             bloom,
+            debug_line_bgl,
+            debug_line_bg,
+            debug_line_shader,
+            debug_line_depth_pipeline,
+            debug_line_overlay_pipeline,
             tonemap_bgl,
             tonemap_bg,
             tonemap_shader,
@@ -5137,6 +5236,40 @@ impl Renderer3d {
             bytemuck::bytes_of(&scene.skin_palette),
         )?;
 
+        // 2b. Upload camera-relative f64 debug line segments (depth-tested + X-ray overlay).
+        self.debug_line_ring.begin_frame();
+        let max_line_segs = usize::try_from(MAX_DEBUG_LINE_SEGMENTS).unwrap_or(4096);
+        let depth_line_verts = DebugLines3d::build_vertices(
+            &scene.debug_lines.depth_tested,
+            &scene.camera,
+            max_line_segs,
+        );
+        let remaining_segs = max_line_segs.saturating_sub(depth_line_verts.len() / 2);
+        let overlay_line_verts =
+            DebugLines3d::build_vertices(&scene.debug_lines.overlay, &scene.camera, remaining_segs);
+        let debug_depth_slice = if !depth_line_verts.is_empty() {
+            Some((
+                self.debug_line_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&depth_line_verts))?,
+                u32::try_from(depth_line_verts.len()).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        let debug_overlay_slice = if !overlay_line_verts.is_empty() {
+            Some((
+                self.debug_line_ring
+                    .write_bytes(gpu, bytemuck::cast_slice(&overlay_line_verts))?,
+                u32::try_from(overlay_line_verts.len()).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        let debug_line_segments_drawn = u32::try_from(
+            (depth_line_verts.len() / 2).saturating_add(overlay_line_verts.len() / 2),
+        )
+        .unwrap_or(0);
+
         // 3. Upload FrameUniform3d, SkyUniform3d, BloomUniform3d, TonemapUniform3d
         let shadows_enabled = self.config.enable_shadows
             && matches!(
@@ -5994,6 +6127,30 @@ impl Renderer3d {
                     }
                 }
             }
+
+            // Camera-relative f64 3D debug lines, wireframes, skeletons & X-ray gizmo overlays
+            if let Some((slice, vert_count)) = debug_depth_slice {
+                pass.set_pipeline(self.debug_line_depth_pipeline)?;
+                pass.set_bind_group(0, self.debug_line_bg)?;
+                pass.set_vertex_buffer_slice(
+                    0,
+                    slice.buffer,
+                    slice.offset,
+                    Some(slice.size_bytes),
+                )?;
+                pass.draw(0..vert_count, 0..1);
+            }
+            if let Some((slice, vert_count)) = debug_overlay_slice {
+                pass.set_pipeline(self.debug_line_overlay_pipeline)?;
+                pass.set_bind_group(0, self.debug_line_bg)?;
+                pass.set_vertex_buffer_slice(
+                    0,
+                    slice.buffer,
+                    slice.offset,
+                    Some(slice.size_bytes),
+                )?;
+                pass.draw(0..vert_count, 0..1);
+            }
             Ok(())
         })?;
 
@@ -6118,6 +6275,7 @@ impl Renderer3d {
                 instanced_batches_drawn,
                 instanced_instances_drawn,
                 instanced_instances_culled,
+                debug_line_segments_drawn,
                 material_bind_group_switches,
                 active_features,
             },
@@ -6191,6 +6349,12 @@ impl Renderer3d {
             gpu.destroy_texture(s.prepass_tex)?;
             gpu.destroy_sampler(s.nearest_sampler)?;
         }
+        gpu.destroy_render_pipeline(self.debug_line_overlay_pipeline)?;
+        gpu.destroy_render_pipeline(self.debug_line_depth_pipeline)?;
+        gpu.destroy_shader(self.debug_line_shader)?;
+        gpu.destroy_bind_group(self.debug_line_bg)?;
+        gpu.destroy_bind_group_layout(self.debug_line_bgl)?;
+
         if let Some(p) = self.tonemap_present_pipeline.take() {
             gpu.destroy_render_pipeline(p)?;
         }
@@ -6222,6 +6386,7 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.object_bg)?;
         gpu.destroy_bind_group_layout(self.object_bgl)?;
 
+        self.debug_line_ring.destroy(gpu)?;
         self.instance_ring.destroy(gpu)?;
         gpu.destroy_buffer(self.tonemap_uniform_buf)?;
         gpu.destroy_buffer(self.sky_uniform_buf)?;
@@ -6511,6 +6676,21 @@ mod shader_contract_tests {
                     ("_pad2", offset_of!(TonemapUniform3d, _pad2)),
                 ],
             )
+            .unwrap();
+
+        let debug_line_val = validate_contract(&ShaderContract {
+            name: "debug_lines_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: DEBUG_LINES_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_debug_line"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_debug_line"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("debug_lines_3d must validate for GLSL ES 3.00");
+        debug_line_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
             .unwrap();
 
         let outline_val = validate_contract(&ShaderContract {
