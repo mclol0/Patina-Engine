@@ -7,7 +7,8 @@
 //    (serverCertificateHashes).
 // 2. All four lanes round-trip byte for byte, including a 48 KiB reliable message.
 // 3. A burst of 64 reliable messages sent right after connecting all arrive back, in order.
-// 4. An oversized unreliable message is refused by the adapter instead of being truncated.
+// 4. An oversized unreliable message is refused by the adapter instead of being truncated, and a
+//    datagram flood is shed and counted rather than queued without bound.
 // 5. A server-side disconnect reaches the page with its reason, a page-side close reaches the
 //    server, and each side reports it exactly once.
 // 6. Sessions release their browser objects: none stay open after a server close, a page close,
@@ -154,6 +155,17 @@ async function sessionInPage({transport, port, wsPort, pin}) {
         } catch (e) {
             out.oversized = String(e);
         }
+        // 500 datagrams in one turn: no write can settle in between, so past the adapter's
+        // in-flight limit each is shed as stale and counted, never queued without bound.
+        const before = JSON.parse(probe.stats());
+        out.flood = {errors: 0};
+        for (let i = 0; i < 500; i++) {
+            try { probe.send(2, new TextEncoder().encode(`flood-${i}`)); } catch { out.flood.errors += 1; }
+        }
+        const after = JSON.parse(probe.stats());
+        out.flood.sent = after.packets_sent - before.packets_sent;
+        out.flood.shed = after.packets_dropped_stale - before.packets_dropped_stale;
+        await sleep(200);
         out.stats = JSON.parse(probe.stats());
         probe.send(1, new TextEncoder().encode('close'));
         await waitFor(() => events.some(e => e.kind === 'disconnected'), 'server-side disconnect');
@@ -227,6 +239,12 @@ function check(result, transport) {
     assert.equal(result.server.bigMessageBytes, 48 * 1024);
     assert.deepEqual(result.server.messageLanes, [0, 1, 2, 3]);
     assert.match(result.oversized, /exceeds/);
+    assert.equal(result.flood.errors, 0, 'a datagram send threw under load');
+    assert.equal(result.flood.sent + result.flood.shed, 500, `datagrams unaccounted for: ${JSON.stringify(result.flood)}`);
+    if (transport === 'webtransport') {
+        // WebTransportConfig::default().max_send_queue
+        assert.ok(result.flood.sent <= 64 && result.flood.shed >= 436, JSON.stringify(result.flood));
+    }
     assert.match(result.sendAfterClose, /disconnect/i);
     assert.equal(result.serverClose.length, 1);
     assert.match(result.serverClose[0], /closed by the echo server/);

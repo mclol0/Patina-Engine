@@ -62,11 +62,7 @@ mod probe {
     }
 
     fn stats(adapter: &dyn TransportAdapter) -> String {
-        let s = adapter.stats();
-        format!(
-            "{{\"packets_sent\":{},\"packets_received\":{},\"bytes_sent\":{},\"bytes_received\":{},\"degraded\":{}}}",
-            s.packets_sent, s.packets_received, s.bytes_sent, s.bytes_received, s.degraded
-        )
+        serde_json::to_string(&adapter.stats()).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     }
 
     /// Browser sessions and sockets still holding JavaScript objects; 0 once all are closed.

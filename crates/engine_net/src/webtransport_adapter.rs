@@ -71,7 +71,8 @@ pub struct WebTransportConfig {
     pub cert_pins: Vec<CertSha256Pin>,
     /// Maximum unreliable datagram payload accepted by this adapter.
     pub max_datagram_bytes: usize,
-    /// Maximum queued outbound packets before dropping stale unreliable messages.
+    /// Most unreliable datagrams the browser may hold unsent (at least 4). Past it, new datagrams
+    /// are dropped as stale and counted in `packets_dropped_stale`.
     pub max_send_queue: usize,
 }
 
@@ -145,6 +146,8 @@ mod browser_handles {
         pub(super) wt: js_sys::Object,
         pub(super) datagram_writer: Option<js_sys::Object>,
         pub(super) reliable: std::rc::Rc<super::browser::ReliableSender>,
+        /// Datagram writes the browser has not yet settled.
+        pub(super) datagrams_in_flight: std::rc::Rc<std::cell::Cell<usize>>,
     }
 
     thread_local! {
@@ -471,17 +474,37 @@ mod browser {
         }
     }
 
-    /// Queue one datagram; the write's promise is awaited so a rejection is handled.
-    pub(super) fn send_datagram(writer: &Object, framed: &[u8]) -> bool {
+    pub(super) enum DatagramSend {
+        Sent,
+        /// The browser has `limit` writes unsettled, so the uplink is congested: this datagram
+        /// was stale before it left and is dropped instead of queued.
+        Shed,
+        Failed,
+    }
+
+    /// Queue one datagram, unless `limit` writes are already in flight. Each write's promise is
+    /// awaited, so a rejection is handled and the in-flight count stays exact.
+    pub(super) fn send_datagram(
+        writer: &Object,
+        framed: &[u8],
+        in_flight: &Rc<Cell<usize>>,
+        limit: usize,
+    ) -> DatagramSend {
+        if in_flight.get() >= limit {
+            return DatagramSend::Shed;
+        }
         let chunk = Uint8Array::from(framed);
         match call(writer, "write", Some(&chunk)) {
             Ok(promise) => {
+                in_flight.set(in_flight.get().saturating_add(1));
+                let in_flight = Rc::clone(in_flight);
                 spawn_local(async move {
                     let _ = settle(promise).await;
+                    in_flight.set(in_flight.get().saturating_sub(1));
                 });
-                true
+                DatagramSend::Sent
             }
-            Err(_) => false,
+            Err(_) => DatagramSend::Failed,
         }
     }
 
@@ -733,6 +756,7 @@ impl WebTransportAdapter {
                     wt: wt_obj.clone(),
                     datagram_writer: None,
                     reliable: std::rc::Rc::default(),
+                    datagrams_in_flight: std::rc::Rc::default(),
                 },
             );
         });
@@ -841,7 +865,7 @@ impl TransportAdapter for WebTransportAdapter {
                 framed.extend_from_slice(payload);
                 framed
             };
-            HANDLES.with(|map| {
+            let sent = HANDLES.with(|map| {
                 let borrow = map.borrow();
                 let Some(handle) = borrow.get(&self.handle_id) else {
                     return Err(NetError::Disconnected { peer });
@@ -861,16 +885,35 @@ impl TransportAdapter for WebTransportAdapter {
                             capacity: browser::MAX_QUEUED_RELIABLE,
                         })
                     }
-                } else if handle
-                    .datagram_writer
-                    .as_ref()
-                    .is_some_and(|writer| browser::send_datagram(writer, &framed))
-                {
-                    Ok(())
                 } else {
-                    Err(NetError::Disconnected { peer })
+                    let Some(writer) = handle.datagram_writer.as_ref() else {
+                        return Err(NetError::Disconnected { peer });
+                    };
+                    match browser::send_datagram(
+                        writer,
+                        &framed,
+                        &handle.datagrams_in_flight,
+                        self.config.max_send_queue.max(4),
+                    ) {
+                        browser::DatagramSend::Sent => Ok(()),
+                        browser::DatagramSend::Shed => Err(NetError::QueueFull {
+                            lane,
+                            capacity: self.config.max_send_queue.max(4),
+                        }),
+                        browser::DatagramSend::Failed => Err(NetError::Disconnected { peer }),
+                    }
                 }
-            })?;
+            });
+            let sent = match sent {
+                // Unreliable lanes shed stale datagrams under congestion; that is not an error.
+                Err(NetError::QueueFull { lane, .. }) if !lane.is_reliable() => {
+                    self.stats.packets_dropped_stale =
+                        self.stats.packets_dropped_stale.saturating_add(1);
+                    return Ok(());
+                }
+                other => other,
+            };
+            sent?;
             self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
             self.stats.bytes_sent = self
                 .stats
