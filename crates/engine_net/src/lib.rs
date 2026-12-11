@@ -1124,10 +1124,17 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
             let mut ws = tungstenite::accept(stream).unwrap();
-            let msg = ws.read().unwrap();
-            ws.send(msg).unwrap();
-            let _ = ws.close(None);
+            // Read both frames before answering: on Windows, closing a socket with unread data
+            // resets the connection, and the client can lose the echo already sent.
+            let first = ws.read().unwrap();
+            let _second = ws.read().unwrap();
+            ws.send(first).unwrap();
+            // Close only after the client does (or the read timeout passes).
+            while ws.read().is_ok() {}
         });
 
         let mut client = WsClient::new();
