@@ -4,10 +4,11 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
-    PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport, ReplicationReport,
-    WarningSeverity, run_conformance_profile, run_hardening_check, run_modes_check,
-    run_play_x2_session, run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
+    ConformanceReport, DedicatedServerReport, HardeningReport, ModesReport, Net, NetPresetConfig,
+    NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport,
+    ReplicationReport, WarningSeverity, run_conformance_profile, run_dedicated_server_smoke,
+    run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
+    run_replay_evidence_check, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +22,7 @@ pub(crate) struct Panel {
     last_hardening: Option<HardeningReport>,
     last_replay: Option<ReplayEvidenceReport>,
     last_play_x2: Option<Result<PlayX2Report, String>>,
+    last_dedicated: Option<Result<DedicatedServerReport, String>>,
 }
 
 impl Panel {
@@ -126,6 +128,11 @@ impl Panel {
                     self.last_play_x2 = Some(
                         run_play_x2_session(&cfg, &studio.doc.name).map_err(|e| e.to_string()),
                     );
+                }
+                if ui.button("Dedicated server metrics").clicked() {
+                    let cfg = active_cfg.clone().unwrap_or_else(Net::coop).dedicated();
+                    self.last_dedicated =
+                        Some(run_dedicated_server_smoke(&cfg).map_err(|e| e.to_string()));
                 }
             });
 
@@ -289,6 +296,38 @@ impl Panel {
                     Err(e) => {
                         ui.label(
                             RichText::new(format!("Play x2 error: {e}"))
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                }
+            }
+            if let Some(ded) = &self.last_dedicated {
+                match ded {
+                    Ok(d) => {
+                        let col = if d.passed {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Dedicated Metrics: {} · {} · peers {}/{} · p50/p95/p99 {}/{}/{} us · replay ok: {} · Prometheus {} B",
+                                if d.passed { "PASS" } else { "FAIL" },
+                                d.metrics.transport_protocol,
+                                d.metrics.active_peers,
+                                d.metrics.max_peers,
+                                d.metrics.tick_p50_us,
+                                d.metrics.tick_p95_us,
+                                d.metrics.tick_p99_us,
+                                d.replay_verified,
+                                d.prometheus_text.len()
+                            ))
+                            .color(col),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("Dedicated metrics error: {e}"))
                                 .color(Color32::from_rgb(248, 113, 113)),
                         );
                     }

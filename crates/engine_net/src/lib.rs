@@ -10,6 +10,7 @@
 
 pub mod bitstream;
 pub mod conformance;
+pub mod dedicated;
 pub mod ecs_bridge;
 pub mod hardening;
 pub mod limits;
@@ -29,6 +30,10 @@ pub mod ws_adapter;
 
 pub use bitstream::{BitReader, BitWriter, bits_required};
 pub use conformance::{ConformanceReport, run_conformance_profile};
+pub use dedicated::{
+    DedicatedServerHost, DedicatedServerReport, PeerMetricsRow, ServerMetricsSnapshot,
+    run_dedicated_server_smoke,
+};
 pub use ecs_bridge::{
     NetReplicationPlugin, NetReplicationResource, Replicated, apply_client_replication_to_ecs,
     step_ecs_replication_system, sync_ecs_to_server_replication,

@@ -88,6 +88,9 @@ jobs:
       - name: Check compositor retry rules
         if: matrix.example == 'oblique_world2d'
         run: node --test tools/lighting_verify/presentation.test.mjs
+      - name: Verify real Chromium WebTransport UDP-blocked fallback
+        if: matrix.example == 'coop_relay'
+        run: node tools/net_verify/webtransport_fallback.mjs
       - name: Build the browser scene
         run: cargo run --locked -p xtask -- web-build --example "${{ matrix.example }}"
       - name: Export a scene using the actual project tools

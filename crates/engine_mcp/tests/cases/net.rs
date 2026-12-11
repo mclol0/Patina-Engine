@@ -214,4 +214,21 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     );
     assert_ne!(m0["schema_hash"], m1["schema_hash"]);
     assert_eq!(m0["components"].as_array().unwrap().len(), 3);
+
+    // 12. Run headless dedicated authoritative server smoke & scrape OpenMetrics/Prometheus text over MCP.
+    let ded = c.call("net_preset", json!({"op": "dedicated_metrics"}), true);
+    assert_eq!(ded["passed"], true);
+    assert_eq!(ded["replay_verified"], true);
+    assert!(
+        ded["prometheus_text"]
+            .as_str()
+            .unwrap()
+            .contains("patina_net_active_peers 1")
+    );
+    assert!(
+        ded["prometheus_text"]
+            .as_str()
+            .unwrap()
+            .contains("patina_net_tick_us{quantile=\"0.99\"}")
+    );
 }

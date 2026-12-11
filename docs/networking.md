@@ -15,7 +15,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–7 ship the complete networking foundation:
+- **Current status:** Foundation Slices 1–8 ship the complete networking foundation:
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
@@ -28,12 +28,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        API, zero Wasm/default-game linkage).
     2. **Browser WebTransport (`webtransport_adapter.rs`):** `HTTP/3` QUIC TLS 1.3 via browser
        `WebTransport` (`js_sys::Reflect`, zero `--cfg=web_sys_unstable_apis` trap, zero crypto in
-       Wasm, fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` pinning).
+       Wasm, fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` pinning),
+       plus real Chromium UDP-blocked fallback verification (`tools/net_verify/webtransport_fallback.mjs`).
     3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` with
        1-byte lane framing, `degraded = true`, and drop-stale-unreliable backpressure shedding.
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
-  - **ECS integration, replication, modes, hardening, replay review, & zero-config Play ×2:**
+  - **ECS integration, replication, modes, hardening, replay review, Play ×2, & dedicated host:**
     `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`), spatial/owner/team interest
     security boundary, acknowledged-baseline delta snapshots, server input sanity anomaly detection,
     client prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
@@ -44,8 +45,9 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     first-divergent-tick bisection + optional game-owned `IntegrityHook` seam (`replay_evidence.rs`),
     per-game diversified `SchemaManifest` + fail-closed authorized packet inspector
     (`schema_manifest.rs`), zero-config local `Play ×2` Host+Client runner via `PinnedInviteCode`
-    (`play_x2.rs`), plus the playable `coop_relay` browser demo verified on real Chromium WebGPU
-    and WebGL2.
+    (`play_x2.rs`), transport-agnostic `DedicatedServerHost` + scrapeable OpenMetrics/Prometheus
+    text & JSON metrics snapshot (`dedicated.rs`, zero phone-home), plus the playable `coop_relay`
+    browser demo verified on real Chromium WebGPU and WebGL2.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -62,7 +64,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -138,3 +140,13 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     Hero 1 (`x = 768 q64` = `+12.0 px`) identically to both clients while isolating `OwnerOnly`
     secrets off Client 2's wire, inspects the live `98 B` snapshot packet via matching
     `SchemaManifest`, and proves mismatched `schema_hash` fails closed.
+- **Dedicated server host & OpenMetrics/Prometheus export (`run_dedicated_server_smoke`):**
+  - Live encrypted **Native QUIC (TLS 1.3)** dedicated server: `p50/p95/p99 = 7/10/10 µs` per
+    authoritative tick (`1/3/3 µs` on WASI LAN sim), `replay_verified = true`, clean scrapeable
+    Prometheus text (`patina_net_active_peers`, `patina_net_tick_us`, `patina_net_bytes_*`,
+    `patina_net_rate_limited_packets_total`, `patina_net_anomalies_total`) with zero phone-home.
+- **Real Chromium WebTransport UDP-blocked fallback (`tools/net_verify/webtransport_fallback.mjs`):**
+  - Verifies Chromium exposes `WebTransport` (`apiPresent = true`), detects closed-UDP failure by
+    actual session attempt (`WebTransportError: Opening handshake failed.`) in **`1 ms`**, and
+    immediately falls back to degraded binary WebSocket (`degraded = true`, Patina 1-byte
+    `Lane::ControlReliable` & `Lane::StateUnreliable` framing roundtrip verified).
