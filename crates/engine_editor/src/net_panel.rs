@@ -7,9 +7,10 @@ use engine_net::{
     ConformanceReport, DedicatedServerReport, DeploymentPreflightReport, HardeningReport,
     ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport,
     ReplayEvidenceReport, ReplicationReport, SchemaManifest, WarningSeverity,
-    check_deployment_preflight, run_conformance_profile, run_dedicated_server_smoke,
-    run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
-    run_replay_evidence_check, run_replication_check,
+    WebTransportCheckReport, check_deployment_preflight, run_conformance_profile,
+    run_dedicated_server_smoke, run_hardening_check, run_modes_check, run_play_x2_session,
+    run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
+    run_webtransport_loopback_check,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +21,7 @@ pub(crate) struct Panel {
     last_replication: Option<ReplicationReport>,
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
+    last_webtransport: Option<Result<WebTransportCheckReport, String>>,
     last_hardening: Option<HardeningReport>,
     last_preflight: Option<DeploymentPreflightReport>,
     last_replay: Option<ReplayEvidenceReport>,
@@ -119,6 +121,10 @@ impl Panel {
                 }
                 if ui.button("Run QUIC TLS 1.3 check").clicked() {
                     self.last_quic = Some(run_quic_loopback_check().map_err(|e| e.to_string()));
+                }
+                if ui.button("Run WebTransport check").clicked() {
+                    self.last_webtransport =
+                        Some(run_webtransport_loopback_check().map_err(|e| e.to_string()));
                 }
                 if ui.button("Run fuzz & bot soak").clicked() {
                     self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
@@ -234,6 +240,39 @@ impl Panel {
                     Err(e) => {
                         ui.label(
                             RichText::new(format!("QUIC check error: {e}"))
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                }
+            }
+            if let Some(wt) = &self.last_webtransport {
+                match wt {
+                    Ok(w) => {
+                        let col = if w.passed {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "WebTransport: {} · ALPN {} · CONNECT {} in {} ms · datagram {} · stream {} · close reason {} · unknown path {} · other origin {} · native client on same port {}",
+                                if w.passed { "PASS" } else { "FAIL" },
+                                w.alpn,
+                                w.connect_status,
+                                w.session_open_ms,
+                                w.datagram_round_trip,
+                                w.reliable_round_trip,
+                                w.server_close_reason.as_deref().unwrap_or("none"),
+                                w.unknown_path_status,
+                                w.refused_origin_status,
+                                w.native_client_on_same_port
+                            ))
+                            .color(col),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("WebTransport check error: {e}"))
                                 .color(Color32::from_rgb(248, 113, 113)),
                         );
                     }
@@ -403,10 +442,14 @@ mod tests {
                 .any(|w| w.code == "fps_listen_host_untrusted")
         );
 
-        // Render headless UI cleanly including preflight and schema manifest readouts.
+        // Render headless UI cleanly including preflight, schema manifest and the same
+        // WebTransport check MCP runs.
+        let webtransport = run_webtransport_loopback_check().unwrap();
+        assert!(webtransport.passed, "{webtransport:?}");
         let mut panel = Panel {
             last_preflight: Some(check_deployment_preflight(&stored, None, None)),
             last_schema: Some(SchemaManifest::default_2d_for_game(&studio.doc.name, 0)),
+            last_webtransport: Some(Ok(webtransport)),
             ..Panel::default()
         };
         let current = studio.doc.properties[engine_scene::net::FIELD].clone();

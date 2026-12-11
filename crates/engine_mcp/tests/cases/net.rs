@@ -162,6 +162,20 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert!(quic["datagrams_received"].as_u64().unwrap() >= 95);
     assert_eq!(quic["reliable_messages_received"], 4);
 
+    // 8b. Run the browser WebTransport loopback check over MCP: same socket, h3 session, both
+    //     lane kinds, server close reason, refusals and a native client on the same port.
+    let wt = c.call("net_preset", json!({"op": "webtransport_check"}), true);
+    assert_eq!(wt["passed"], true, "{wt}");
+    assert_eq!(wt["alpn"], "h3");
+    assert_eq!(wt["connect_status"], 200);
+    assert_eq!(wt["datagram_round_trip"], true);
+    assert_eq!(wt["reliable_round_trip"], true);
+    assert_eq!(wt["server_close_reason"], "webtransport check complete");
+    assert_eq!(wt["unknown_path_status"], 404);
+    assert_eq!(wt["refused_origin_status"], 403);
+    assert_eq!(wt["native_client_on_same_port"], true);
+    assert!(wt["dev_cert_validity_secs"].as_u64().unwrap() <= 14 * 24 * 60 * 60);
+
     // 9. Run hostile-input parser fuzzing + 12-bot adverse-network soak + deployment preflight over MCP.
     let harden = c.call(
         "net_preset",
@@ -261,7 +275,12 @@ fn net_preset_enforces_write_and_execute_permission_tiers() {
     SceneDocument::new_template("NetStage", 16)
         .save_to_path(&root.path().join("map.scene.json"))
         .unwrap();
-    let live = ["quic_check", "play_x2", "dedicated_metrics"];
+    let live = [
+        "quic_check",
+        "webtransport_check",
+        "play_x2",
+        "dedicated_metrics",
+    ];
 
     let mut read = Client::with_permissions(root.path(), false, false);
     assert_eq!(net_preset_read_only_hint(&mut read), json!(true));
