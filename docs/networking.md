@@ -164,6 +164,8 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
+  Checks that open sockets or simulate run on a background thread, one at a time, with a
+  spinner; Studio keeps drawing until the result appears.
 - **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "fallback_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.

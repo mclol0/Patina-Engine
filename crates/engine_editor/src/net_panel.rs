@@ -13,9 +13,34 @@ use engine_net::{
     run_replay_evidence_check, run_replication_check, run_webtransport_loopback_check,
 };
 use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// What a check run on a background thread produced.
+enum NetCheckOutcome {
+    Conformance(Result<ConformanceReport, String>),
+    Replication(Result<ReplicationReport, String>),
+    Modes(ModesReport),
+    Quic(Result<QuicBenchReport, String>),
+    WebTransport(Result<WebTransportCheckReport, String>),
+    Fallback(Result<FallbackSessionCheckReport, String>),
+    Hardening(HardeningReport),
+    Replay(ReplayEvidenceReport),
+    PlayX2(Result<PlayX2Report, String>),
+    Dedicated(Result<DedicatedServerReport, String>),
+}
+
+/// A check to run off the UI thread.
+type CheckFn = Box<dyn FnOnce() -> NetCheckOutcome + Send>;
+
+/// A check running on its own thread; Studio keeps drawing meanwhile.
+struct RunningCheck {
+    label: &'static str,
+    rx: Receiver<NetCheckOutcome>,
+}
 
 #[derive(Default)]
 pub(crate) struct Panel {
+    running: Option<RunningCheck>,
     profile: Option<NetProfile>,
     last_report: Option<Result<ConformanceReport, String>>,
     last_replication: Option<Result<ReplicationReport, String>>,
@@ -32,7 +57,66 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    /// Run `check` on a background thread. The checks open sockets, handshake and wait, so on
+    /// the UI thread they would freeze Studio for up to seconds.
+    fn start_check(
+        &mut self,
+        label: &'static str,
+        check: impl FnOnce() -> NetCheckOutcome + Send + 'static,
+    ) -> Result<(), String> {
+        if self.running.is_some() {
+            return Err("a networking check is already running".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("patina-net-check-{label}"))
+            .spawn(move || {
+                let _ = tx.send(check());
+            })
+            .map_err(|e| format!("could not start the {label} check: {e}"))?;
+        self.running = Some(RunningCheck { label, rx });
+        Ok(())
+    }
+
+    /// Take a finished check's result. Returns an error if its thread died without one.
+    fn poll_check(&mut self) -> Result<(), String> {
+        let Some(running) = &self.running else {
+            return Ok(());
+        };
+        let outcome = match running.rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                let label = running.label;
+                self.running = None;
+                return Err(format!("the {label} check stopped without a result"));
+            }
+        };
+        self.running = None;
+        match outcome {
+            NetCheckOutcome::Conformance(r) => self.last_report = Some(r),
+            NetCheckOutcome::Replication(r) => self.last_replication = Some(r),
+            NetCheckOutcome::Modes(r) => self.last_modes = Some(r),
+            NetCheckOutcome::Quic(r) => self.last_quic = Some(r),
+            NetCheckOutcome::WebTransport(r) => self.last_webtransport = Some(r),
+            NetCheckOutcome::Fallback(r) => self.last_fallback = Some(r),
+            NetCheckOutcome::Hardening(r) => self.last_hardening = Some(r),
+            NetCheckOutcome::Replay(r) => self.last_replay = Some(r),
+            NetCheckOutcome::PlayX2(r) => self.last_play_x2 = Some(r),
+            NetCheckOutcome::Dedicated(r) => self.last_dedicated = Some(r),
+        }
+        Ok(())
+    }
+
     pub(crate) fn draw(&mut self, ui: &mut Ui, studio: &mut StudioState, current: &Value) {
+        if let Err(e) = self.poll_check() {
+            studio.last_error_banner = Some(e);
+        }
+        if self.running.is_some() {
+            // Draw again soon so the result shows without waiting for input.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         let active_cfg: Option<NetPresetConfig> = if current.is_null() {
             None
         } else {
@@ -111,54 +195,121 @@ impl Panel {
                         }
                     });
                 self.profile = Some(chosen);
-                if ui.button("Run conformance check").clicked() {
-                    self.last_report = Some(
-                        run_conformance_profile(chosen, 0xC0DE_2026).map_err(|e| e.to_string()),
-                    );
+                let idle = self.running.is_none();
+                let button = |ui: &mut Ui, text: &str| {
+                    ui.add_enabled(idle, egui::Button::new(text)).clicked()
+                };
+                let mut start: Option<(&'static str, CheckFn)> = None;
+                if button(ui, "Run conformance check") {
+                    start = Some((
+                        "conformance",
+                        Box::new(move || {
+                            NetCheckOutcome::Conformance(
+                                run_conformance_profile(chosen, 0xC0DE_2026)
+                                    .map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
-                if ui.button("Run replication check").clicked() {
-                    self.last_replication = Some(run_replication_check().map_err(|e| e.to_string()));
+                if button(ui, "Run replication check") {
+                    start = Some((
+                        "replication",
+                        Box::new(|| {
+                            NetCheckOutcome::Replication(
+                                run_replication_check().map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
-                if ui.button("Run mode & shard check").clicked() {
-                    self.last_modes = Some(run_modes_check());
+                if button(ui, "Run mode & shard check") {
+                    start = Some(("modes", Box::new(|| NetCheckOutcome::Modes(run_modes_check()))));
                 }
-                if ui.button("Run QUIC TLS 1.3 check").clicked() {
-                    self.last_quic = Some(run_quic_loopback_check().map_err(|e| e.to_string()));
+                if button(ui, "Run QUIC TLS 1.3 check") {
+                    start = Some((
+                        "quic",
+                        Box::new(|| {
+                            NetCheckOutcome::Quic(
+                                run_quic_loopback_check().map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
-                if ui.button("Run WebTransport check").clicked() {
-                    self.last_webtransport =
-                        Some(run_webtransport_loopback_check().map_err(|e| e.to_string()));
+                if button(ui, "Run WebTransport check") {
+                    start = Some((
+                        "webtransport",
+                        Box::new(|| {
+                            NetCheckOutcome::WebTransport(
+                                run_webtransport_loopback_check().map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
-                if ui.button("Run fallback check").clicked() {
-                    self.last_fallback =
-                        Some(run_fallback_session_check().map_err(|e| e.to_string()));
+                if button(ui, "Run fallback check") {
+                    start = Some((
+                        "fallback",
+                        Box::new(|| {
+                            NetCheckOutcome::Fallback(
+                                run_fallback_session_check().map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
-                if ui.button("Run fuzz & bot soak").clicked() {
-                    self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
+                if button(ui, "Run fuzz & bot soak") {
+                    start = Some((
+                        "hardening",
+                        Box::new(|| NetCheckOutcome::Hardening(run_hardening_check(0xCAFE_2026))),
+                    ));
                 }
+                // Preflight and the schema manifest take microseconds; they run in place.
                 if ui.button("Deployment preflight").clicked() {
                     let cfg = active_cfg.clone().unwrap_or_else(Net::coop);
                     self.last_preflight = Some(check_deployment_preflight(&cfg, None, None));
                 }
-                if ui.button("Run replay & bisect check").clicked() {
-                    self.last_replay = Some(run_replay_evidence_check());
+                if button(ui, "Run replay & bisect check") {
+                    start = Some((
+                        "replay",
+                        Box::new(|| NetCheckOutcome::Replay(run_replay_evidence_check())),
+                    ));
                 }
-                if ui.button("Run Play x2 QUIC smoke check").clicked() {
+                if button(ui, "Run Play x2 QUIC smoke check") {
                     let cfg = active_cfg.clone().unwrap_or_else(Net::coop);
-                    self.last_play_x2 = Some(
-                        run_play_x2_session(&cfg, &studio.doc.name).map_err(|e| e.to_string()),
-                    );
+                    let name = studio.doc.name.clone();
+                    start = Some((
+                        "play-x2",
+                        Box::new(move || {
+                            NetCheckOutcome::PlayX2(
+                                run_play_x2_session(&cfg, &name).map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
                 }
                 if ui.button("Schema manifest").clicked() {
                     self.last_schema =
                         Some(SchemaManifest::default_2d_for_game(&studio.doc.name, 0));
                 }
-                if ui.button("Dedicated server metrics").clicked() {
+                if button(ui, "Dedicated server metrics") {
                     let cfg = active_cfg.clone().unwrap_or_else(Net::coop).dedicated();
-                    self.last_dedicated =
-                        Some(run_dedicated_server_smoke(&cfg).map_err(|e| e.to_string()));
+                    start = Some((
+                        "dedicated",
+                        Box::new(move || {
+                            NetCheckOutcome::Dedicated(
+                                run_dedicated_server_smoke(&cfg).map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
+                }
+                if let Some((label, check)) = start
+                    && let Err(e) = self.start_check(label, check)
+                {
+                    studio.last_error_banner = Some(e);
                 }
             });
+            if let Some(running) = &self.running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Running the {} check…", running.label));
+                });
+            }
 
             if let Some(Err(e)) = &self.last_report {
                 ui.label(
@@ -477,6 +628,73 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check runs on its own thread: frames keep drawing (with a spinner and no second
+    /// check startable) until its result arrives, and a check that dies reports an error.
+    #[test]
+    fn net_panel_runs_checks_without_blocking_ui_frame() {
+        let mut studio = StudioState::new_with_sample();
+        let current = Value::Null;
+        let ctx = egui::Context::default();
+        let mut panel = Panel::default();
+        panel
+            .start_check("modes", || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                NetCheckOutcome::Modes(run_modes_check())
+            })
+            .unwrap();
+        assert!(panel.start_check("modes", || unreachable!()).is_err());
+
+        let started = std::time::Instant::now();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            panel.draw(ui, &mut studio, &current);
+        });
+        output.textures_delta.clear();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "a frame waited for the check: {:?}",
+            started.elapsed()
+        );
+        assert!(panel.running.is_some());
+        assert!(panel.last_modes.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.last_modes.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the check never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.draw(ui, &mut studio, &current);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(panel.running.is_none());
+        assert!(studio.last_error_banner.is_none());
+
+        // A check whose thread panics ends with an error instead of spinning forever.
+        panel
+            .start_check("broken", || panic!("check failed on purpose"))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.running.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.draw(ui, &mut studio, &current);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            studio
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|e| e.contains("broken")),
+            "{:?}",
+            studio.last_error_banner
+        );
+    }
 
     #[test]
     fn studio_net_panel_switches_presets_reports_warnings_and_undoes() {
