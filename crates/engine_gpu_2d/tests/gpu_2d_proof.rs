@@ -10,9 +10,11 @@
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
-    Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d, Palette2d, PixelFont2d,
-    PointLight2d, Renderer2d, Renderer2dConfig, Sprite2d, TILE_FLIP_X, TextAlign2d, TextStyle2d,
-    TilemapChunk2d, generate_ui_frame_rgba8,
+    Bone2d, BoneChannel2d, BoneTransform2d, Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings,
+    NineSlice2d, Palette2d, PixelFont2d, PointLight2d, Renderer2d, Renderer2dConfig, Rig2d,
+    RigBlender2d, RigClip2d, Sprite2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
+    TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, generate_ui_frame_rgba8,
+    solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -555,6 +557,308 @@ fn ui_9slice_pixel_font_and_hot_palette_swap_live() {
     );
 
     // 3. Clean teardown: zero leaked GPU handles (including replaced crimson texture!)
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D skeletal rig/IK/sprite-swap proof"
+)]
+fn rig_2d_skeletal_ik_crossfade_and_sprite_swap_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: 160,
+            height: 90,
+            clear_rgba8: [12, 16, 26, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let solid = |r: u8, g: u8, b: u8| [r, g, b, 255].repeat(16);
+    let body_slot = renderer
+        .register_rgba8_texture(&mut gpu, "rig_body", 4, 4, &solid(60, 120, 210))
+        .unwrap();
+    let arm_slot = renderer
+        .register_rgba8_texture(&mut gpu, "rig_arm", 4, 4, &solid(220, 190, 140))
+        .unwrap();
+    let steel_sword_slot = renderer
+        .register_rgba8_texture(&mut gpu, "steel_sword", 4, 4, &solid(180, 220, 245))
+        .unwrap();
+    let ruby_sword_slot = renderer
+        .register_rgba8_texture(&mut gpu, "ruby_sword", 4, 4, &solid(245, 50, 75))
+        .unwrap();
+
+    let rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "torso".to_owned(),
+                parent: None,
+                length_px: 16.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "upper_arm".to_owned(),
+                parent: Some(0),
+                length_px: 14.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [5.0, -4.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "forearm".to_owned(),
+                parent: Some(1),
+                length_px: 14.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [14.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "hand".to_owned(),
+                parent: Some(2),
+                length_px: 4.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [14.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: vec![
+            SpriteAttachment2d {
+                slot_name: "torso".to_owned(),
+                bone_index: 0,
+                texture: body_slot,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [12.0, 18.0],
+                pivot_uv: [0.5, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 0,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "upper_arm".to_owned(),
+                bone_index: 1,
+                texture: arm_slot,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [14.0, 5.0],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 1,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "forearm".to_owned(),
+                bone_index: 2,
+                texture: arm_slot,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [14.0, 5.0],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [0.95, 0.90, 0.85, 1.0],
+                z_order: 2,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "weapon".to_owned(),
+                bone_index: 3,
+                texture: steel_sword_slot,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [16.0, 6.0],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 3,
+                flip_x: false,
+                flip_y: false,
+            },
+        ],
+    };
+
+    let idle_clip = RigClip2d {
+        name: "idle".to_owned(),
+        duration_secs: 1.0,
+        channels: Vec::new(),
+    };
+    let swing_clip = RigClip2d {
+        name: "swing".to_owned(),
+        duration_secs: 1.0,
+        channels: vec![
+            BoneChannel2d {
+                bone_index: 1,
+                rot_times: vec![0.0, 1.0],
+                rotations: vec![-1.1, -1.1],
+                ..BoneChannel2d::default()
+            },
+            BoneChannel2d {
+                bone_index: 2,
+                rot_times: vec![0.0, 1.0],
+                rotations: vec![0.6, 0.6],
+                ..BoneChannel2d::default()
+            },
+        ],
+    };
+    let clips = [idle_clip, swing_clip];
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let root_pos = [64.0, 52.0];
+
+    // 1. Render rest vs 50% crossfaded pose
+    let mut rest_sprites = Vec::new();
+    rig.emit_sprites(
+        root_pos,
+        false,
+        &rig.rest_pose(),
+        None,
+        Layer2d::ACTORS,
+        root_pos[1],
+        1,
+        &mut rest_sprites,
+    );
+    let (rest_tex, rest_stats) = renderer
+        .render(&mut gpu, &cam, &rest_sprites, None)
+        .unwrap();
+    let rest_rgba = gpu.readback_rgba8(rest_tex).unwrap();
+    if gpu.capabilities().resource_table_mode == ResourceTableMode::NativeBindingArray {
+        assert_eq!(rest_stats.sprite_draw_calls, 1);
+    }
+
+    let mut blender = RigBlender2d::new(0, true, 60);
+    blender.crossfade_to(1, true, 60);
+    blender.advance_ticks(30);
+    let blend_pose = blender.evaluate_pose(&rig, &clips);
+    let mut blend_sprites = Vec::new();
+    rig.emit_sprites(
+        root_pos,
+        false,
+        &blend_pose,
+        None,
+        Layer2d::ACTORS,
+        root_pos[1],
+        1,
+        &mut blend_sprites,
+    );
+    let (blend_tex, _) = renderer
+        .render(&mut gpu, &cam, &blend_sprites, None)
+        .unwrap();
+    let blend_rgba = gpu.readback_rgba8(blend_tex).unwrap();
+    let crossfade_diff = rest_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(blend_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 20 || a[1].abs_diff(b[1]) > 20 || a[2].abs_diff(b[2]) > 20
+        })
+        .count();
+    assert!(
+        crossfade_diff > 100,
+        "2D skeletal crossfade must visibly move > 100 pixels, got {crossfade_diff}"
+    );
+
+    // 2. Analytic 2-bone 2D IK aiming the hand at (86, 68) + SpriteSwapTable2d steel -> ruby sword!
+    let mut ik_pose = rig.rest_pose();
+    let ik_target = [86.0, 68.0];
+    let ik_res = solve_two_bone_ik_2d(
+        &rig,
+        root_pos,
+        false,
+        &mut ik_pose,
+        TwoBoneIk2d {
+            root_bone: 1,
+            mid_bone: 2,
+            end_bone: 3,
+            target_world_px: ik_target,
+            bend_clockwise: false,
+            weight: 1.0,
+        },
+    );
+    assert!(ik_res.solved && ik_res.residual_error_px < 0.01);
+
+    let mut steel_ik_sprites = Vec::new();
+    rig.emit_sprites(
+        root_pos,
+        false,
+        &ik_pose,
+        None,
+        Layer2d::ACTORS,
+        root_pos[1],
+        1,
+        &mut steel_ik_sprites,
+    );
+    let (steel_tex, _) = renderer
+        .render(&mut gpu, &cam, &steel_ik_sprites, None)
+        .unwrap();
+    let steel_rgba = gpu.readback_rgba8(steel_tex).unwrap();
+
+    let mut swaps = SpriteSwapTable2d::default();
+    swaps.set_slot(
+        "weapon",
+        SpriteSwapOverride2d {
+            texture: ruby_sword_slot,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: None,
+            size_px: None,
+        },
+    );
+    let mut ruby_ik_sprites = Vec::new();
+    rig.emit_sprites(
+        root_pos,
+        false,
+        &ik_pose,
+        Some(&swaps),
+        Layer2d::ACTORS,
+        root_pos[1],
+        1,
+        &mut ruby_ik_sprites,
+    );
+    let (ruby_tex, _) = renderer
+        .render(&mut gpu, &cam, &ruby_ik_sprites, None)
+        .unwrap();
+    let ruby_rgba = gpu.readback_rgba8(ruby_tex).unwrap();
+
+    // Weapon pixels change cleanly from steel blue to ruby crimson while torso/arms stay identical!
+    let ruby_swapped_px = steel_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ruby_rgba.as_chunks::<4>().0.iter())
+        .filter(|(s, r)| s[2] > 200 && r[0] > 220 && r[2] < 100)
+        .count();
+    assert!(
+        ruby_swapped_px > 50,
+        "SpriteSwapTable2d must swap > 50 weapon pixels from steel to ruby, got {ruby_swapped_px}"
+    );
+    eprintln!(
+        "[gpu_2d_proof] rig2d_ok: draws={} crossfade_diff={} ik_err={:.4}px ruby_swapped_px={}",
+        rest_stats.sprite_draw_calls, crossfade_diff, ik_res.residual_error_px, ruby_swapped_px
+    );
+
     renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");

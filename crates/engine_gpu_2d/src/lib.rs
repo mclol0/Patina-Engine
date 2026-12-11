@@ -19,6 +19,7 @@ pub mod camera;
 pub mod lighting;
 pub mod particles;
 pub mod renderer;
+pub mod rig;
 pub mod sort_key;
 pub mod text;
 pub mod tilemap;
@@ -35,6 +36,11 @@ pub use lighting::{
 };
 pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
+pub use rig::{
+    Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, Rig2d, RigBlender2d, RigClip2d,
+    SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d, TwoBoneIk2d, TwoBoneIkResult2d,
+    lerp_angle_rad, solve_two_bone_ik_2d,
+};
 pub use sort_key::{Layer2d, SortKey2d};
 pub use text::{
     FONT_ADVANCE_X, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_CELL_H, FONT_CELL_W, FONT_LINE_HEIGHT,
