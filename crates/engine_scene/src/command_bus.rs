@@ -1,14 +1,16 @@
 //! Serializable scene edits shared by Studio and headless tools. A batch is validated against
 //! a private scene copy. Only the command inverses are retained in the regular Studio history.
 use std::any::Any;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    ComponentRegistry, EditorCommand, PaintTileCommand, PrefabRegistry, SceneDocument,
-    SceneEntityId, SceneSdkError, SetPropertyCommand, UndoStack,
+    ComponentRegistry, DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand,
+    PrefabRegistry, RemoveComponentCommand, SceneDocument, SceneEntityId, SceneSdkError,
+    SetPropertyCommand, UndoStack,
 };
 
 pub const MAX_BATCH_EDITS: u16 = 256;
@@ -46,6 +48,27 @@ pub enum SceneEdit {
         layer: String,
         cell: [i32; 2],
         tile: i32,
+    },
+    #[serde(rename = "entity.spawn")]
+    SpawnEntity {
+        position: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefab: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        components: BTreeMap<String, Value>,
+    },
+    #[serde(rename = "entity.delete")]
+    DeleteEntity {
+        #[serde(with = "entity_string")]
+        entity: SceneEntityId,
+    },
+    #[serde(rename = "component.remove")]
+    RemoveComponent {
+        #[serde(with = "entity_string")]
+        entity: SceneEntityId,
+        component: String,
     },
     #[serde(rename = "component.set")]
     Set {
@@ -173,6 +196,35 @@ impl SceneEdit {
                 *tile,
                 gesture,
             )),
+            Self::SpawnEntity {
+                position,
+                name,
+                prefab,
+                components,
+            } => {
+                let mut comps = components.clone();
+                if let Some(label) = name
+                    && !comps.contains_key("engine.name")
+                {
+                    comps.insert("engine.name".to_owned(), json!({"value": label}));
+                }
+                match prefab {
+                    Some(pid) => Box::new(PlaceEntityCommand::from_prefab_with_overrides(
+                        pid.clone(),
+                        *position,
+                        comps,
+                    )),
+                    None => Box::new(PlaceEntityCommand::custom(
+                        name.as_deref().unwrap_or("Spawn entity"),
+                        *position,
+                        comps,
+                    )),
+                }
+            }
+            Self::DeleteEntity { entity } => Box::new(DeleteEntityCommand::new(*entity)),
+            Self::RemoveComponent { entity, component } => {
+                Box::new(RemoveComponentCommand::new(*entity, component))
+            }
             Self::Set {
                 entity,
                 component,
@@ -201,6 +253,12 @@ impl SceneEdit {
             Self::Paint { layer, cell, .. } => {
                 doc.layer(layer).map(|l| json!(l.get_tile((*cell).into())))
             }
+            Self::SpawnEntity { .. } => None,
+            Self::DeleteEntity { entity } => doc.entity(*entity).map(|e| json!(e)),
+            Self::RemoveComponent { entity, component } => doc
+                .entity(*entity)
+                .and_then(|e| e.components.get(component))
+                .cloned(),
             Self::Set {
                 entity,
                 component,
@@ -252,6 +310,9 @@ pub struct PlannedChange<'a> {
     /// Absent for a new override. An explicit JSON null is preserved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<Value>,
+    /// Decimal string ID allocated by an entity-creating edit (`entity.spawn`, `sprite.place`, `tilemap.place`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
 }
 
 struct AppliedBatch {
@@ -342,7 +403,16 @@ impl SceneTransaction<'_> {
                     index: u32::try_from(index).expect("batch is bounded"),
                     source,
                 })?;
-            changes.push(PlannedChange { edit, before });
+            let entity = cmd
+                .as_any_mut()
+                .downcast_mut::<PlaceEntityCommand>()
+                .and_then(|placed| placed.entity_id())
+                .map(|id| id.0.to_string());
+            changes.push(PlannedChange {
+                edit,
+                before,
+                entity,
+            });
             commands.push(cmd);
         }
         if !dry_run && !commands.is_empty() {
@@ -410,6 +480,87 @@ mod tests {
         history.redo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(doc, applied);
         assert_eq!(history.revision(), 3);
+    }
+
+    #[test]
+    fn spawn_remove_component_and_delete_roundtrip_atomically_across_widths() {
+        let mut doc = SceneDocument::new_template("harbor", 16);
+        doc.next_entity_id = u64::MAX - 2;
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut history = UndoStack::new();
+        let original = doc.clone();
+
+        let spawn_wire = r#"{"op":"entity.spawn","position":[32.0,48.0],"name":"Beacon","components":{"engine.visibility":{"visible":true}}}"#;
+        let spawn: SceneEdit = serde_json::from_str(spawn_wire).unwrap();
+        let spawn_tx = SceneTransaction {
+            expected_revision: 0,
+            label: "Spawn Beacon",
+            edits: std::slice::from_ref(&spawn),
+        };
+        let dry = spawn_tx
+            .run(&mut doc, &mut history, &registry, &prefabs, true)
+            .unwrap();
+        let expected_id = (u64::MAX - 2).to_string();
+        assert_eq!(dry[0].entity.as_deref(), Some(expected_id.as_str()));
+        assert_eq!(doc, original);
+
+        let committed = spawn_tx
+            .run(&mut doc, &mut history, &registry, &prefabs, false)
+            .unwrap();
+        assert_eq!(committed[0].entity.as_deref(), Some(expected_id.as_str()));
+        let eid = SceneEntityId(u64::MAX - 2);
+        assert_eq!(
+            doc.entities[&eid].components["engine.name"]["value"],
+            "Beacon"
+        );
+        assert_eq!(
+            doc.entities[&eid].components["engine.visibility"]["visible"],
+            true
+        );
+
+        let remove_wire = format!(
+            r#"{{"op":"component.remove","entity":"{expected_id}","component":"engine.visibility"}}"#
+        );
+        let remove: SceneEdit = serde_json::from_str(&remove_wire).unwrap();
+        let delete_wire = format!(r#"{{"op":"entity.delete","entity":"{expected_id}"}}"#);
+        let delete: SceneEdit = serde_json::from_str(&delete_wire).unwrap();
+
+        let rem_tx = SceneTransaction {
+            expected_revision: 1,
+            label: "Remove visibility",
+            edits: std::slice::from_ref(&remove),
+        };
+        rem_tx
+            .run(&mut doc, &mut history, &registry, &prefabs, false)
+            .unwrap();
+        assert!(
+            !doc.entities[&eid]
+                .components
+                .contains_key("engine.visibility")
+        );
+
+        let del_tx = SceneTransaction {
+            expected_revision: 2,
+            label: "Delete Beacon",
+            edits: std::slice::from_ref(&delete),
+        };
+        del_tx
+            .run(&mut doc, &mut history, &registry, &prefabs, false)
+            .unwrap();
+        assert!(!doc.entities.contains_key(&eid));
+
+        // Undo delete -> entity restored; undo remove -> visibility restored; undo spawn -> original.
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert!(doc.entities.contains_key(&eid));
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert!(
+            doc.entities[&eid]
+                .components
+                .contains_key("engine.visibility")
+        );
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert!(doc.entities.is_empty());
     }
 }
 

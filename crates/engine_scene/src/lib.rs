@@ -49,8 +49,8 @@ pub mod tween;
 pub use proxy::SceneProxySource;
 
 pub use commands::{
-    DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand, SetPropertyCommand,
-    SetTilesetCommand, UndoStack,
+    DeleteEntityCommand, EditorCommand, PaintTileCommand, PlaceEntityCommand,
+    RemoveComponentCommand, SetPropertyCommand, SetTilesetCommand, UndoStack,
 };
 pub use document::{
     EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,

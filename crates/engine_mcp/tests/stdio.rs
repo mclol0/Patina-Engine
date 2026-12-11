@@ -354,3 +354,6 @@ mod debugger;
 
 #[path = "cases/project.rs"]
 mod project;
+
+#[path = "cases/mcp6_e2e.rs"]
+mod mcp6_e2e;

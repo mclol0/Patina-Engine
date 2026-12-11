@@ -733,7 +733,11 @@ impl Session {
         if a.dry_run {
             return Ok(json!({"dry_run":true,"revision":revision,"changes":changes}));
         }
-        let result = json!({"dry_run":false,"revision":revision,"applied":u32::try_from(changes.len()).expect("bounded batch")});
+        let created: Vec<&str> = changes.iter().filter_map(|c| c.entity.as_deref()).collect();
+        let mut result = json!({"dry_run":false,"revision":revision,"applied":u32::try_from(changes.len()).expect("bounded batch")});
+        if !created.is_empty() {
+            result["created_entities"] = json!(created);
+        }
         self.record("transaction_apply", &a.label);
         if let Some(key) = a.idempotency_key {
             if self.retries.len() == RETRY_LIMIT {

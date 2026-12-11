@@ -308,51 +308,83 @@ pub(crate) fn validate_bindings(
     };
     let mut changed = BTreeMap::new();
     for (index, edit) in edits.iter().enumerate() {
-        let SceneEdit::Set {
-            entity,
-            component,
-            field,
-            value,
-        } = edit
-        else {
-            continue;
-        };
-        if component != super::COMPONENT {
-            continue;
-        }
         let index = u32::try_from(index).expect("bounded scene transaction");
-        let record = doc
-            .entity(*entity)
-            .ok_or((index, SceneSdkError::UnknownEntity(entity.0)))?;
-        let entry = match changed.entry(*entity) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let components = record
-                    .resolve_components(registry, prefabs)
-                    .map_err(|err| (index, err))?;
-                e.insert((
-                    index,
-                    field.as_str(),
-                    components
-                        .get(component)
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({})),
-                ))
+        match edit {
+            SceneEdit::SpawnEntity { components, .. } => {
+                if let Some(raw_mat) = components.get(super::COMPONENT) {
+                    let instance: MaterialInstance2d = serde_json::from_value(raw_mat.clone())
+                        .map_err(|e| {
+                            (
+                                index,
+                                SceneSdkError::ValidationFailed {
+                                    component: super::COMPONENT.into(),
+                                    field: "material".into(),
+                                    reason: e.to_string(),
+                                },
+                            )
+                        })?;
+                    validate_in_project(&instance, root).map_err(|reason| {
+                        (
+                            index,
+                            SceneSdkError::ValidationFailed {
+                                component: super::COMPONENT.into(),
+                                field: "material".into(),
+                                reason,
+                            },
+                        )
+                    })?;
+                }
+                continue;
             }
-        };
-        entry.0 = index;
-        entry.1 = field;
-        let map = entry.2.as_object_mut().ok_or_else(|| {
-            (
-                index,
-                SceneSdkError::ValidationFailed {
-                    component: component.clone(),
-                    field: field.clone(),
-                    reason: "stored material binding is not an object".into(),
-                },
-            )
-        })?;
-        map.insert(field.clone(), value.clone());
+            SceneEdit::DeleteEntity { entity } => {
+                changed.remove(entity);
+                continue;
+            }
+            SceneEdit::RemoveComponent { entity, component } if component == super::COMPONENT => {
+                changed.remove(entity);
+                continue;
+            }
+            SceneEdit::Set {
+                entity,
+                component,
+                field,
+                value,
+            } if component == super::COMPONENT => {
+                let record = doc
+                    .entity(*entity)
+                    .ok_or((index, SceneSdkError::UnknownEntity(entity.0)))?;
+                let entry = match changed.entry(*entity) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let components = record
+                            .resolve_components(registry, prefabs)
+                            .map_err(|err| (index, err))?;
+                        e.insert((
+                            index,
+                            field.as_str(),
+                            components
+                                .get(component)
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({})),
+                        ))
+                    }
+                };
+                entry.0 = index;
+                entry.1 = field;
+                let map = entry.2.as_object_mut().ok_or_else(|| {
+                    (
+                        index,
+                        SceneSdkError::ValidationFailed {
+                            component: component.clone(),
+                            field: field.clone(),
+                            reason: "stored material binding is not an object".into(),
+                        },
+                    )
+                })?;
+                map.insert(field.clone(), value.clone());
+            }
+            _ => continue,
+        }
     }
     for (_, (index, field, value)) in changed {
         let result = serde_json::from_value::<MaterialInstance2d>(value)

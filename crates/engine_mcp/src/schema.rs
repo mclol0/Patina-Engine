@@ -100,6 +100,18 @@ pub fn tools() -> Vec<Tool> {
         &["op", "layer", "cell", "terrain"],
     );
     let position = array(json!({"type":"number"}), 2);
+    let spawn = object(
+        json!({"op":{"const":"entity.spawn"},"position":position,"name":string(),"prefab":string(),"components":{"type":"object"}}),
+        &["op", "position"],
+    );
+    let delete = object(
+        json!({"op":{"const":"entity.delete"},"entity":decimal()}),
+        &["op", "entity"],
+    );
+    let remove_component = object(
+        json!({"op":{"const":"component.remove"},"entity":decimal(),"component":string()}),
+        &["op", "entity", "component"],
+    );
     let sprite = object(
         json!({"op":{"const":"sprite.place"},"position":position,"sprite":object(json!({"source":string(),"sheet":string(),"clip":string()}),&["source","sheet","clip"])}),
         &["op", "position", "sprite"],
@@ -108,7 +120,7 @@ pub fn tools() -> Vec<Tool> {
         json!({"op":{"const":"tilemap.place"},"position":position,"tilemap":object(json!({"source":string(),"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"}}),&["source","frame","include_hidden"])}),
         &["op", "position", "tilemap"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,set,property,remove_property,sprite,tilemap]}});
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -217,7 +229,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or commit a labeled, atomic group of Studio edits. An optional idempotency key retries the original commit within this session.",
+            description: "Preview or commit a labeled, atomic group of Studio edits (entity.spawn, entity.delete, component.set, component.remove, tile/terrain paint, scene properties, sprite/tilemap placement). An optional idempotency key retries the original commit within this session.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),

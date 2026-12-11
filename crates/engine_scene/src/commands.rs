@@ -248,17 +248,26 @@ pub struct PlaceEntityCommand {
 }
 
 impl PlaceEntityCommand {
-    /// Places an instance of `prefab_id` at `position_xy`.
-    pub fn from_prefab(prefab_id: impl Into<String>, position_xy: [f32; 2]) -> Self {
+    /// Places an instance of `prefab_id` at `position_xy` with optional initial component overrides.
+    pub fn from_prefab_with_overrides(
+        prefab_id: impl Into<String>,
+        position_xy: [f32; 2],
+        initial_overrides: BTreeMap<String, Value>,
+    ) -> Self {
         let pid = prefab_id.into();
         let label_text = format!("Place Prefab ({pid})");
         Self {
             prefab_id: Some(pid),
             position_xy,
-            initial_overrides: BTreeMap::new(),
+            initial_overrides,
             assigned_id: None,
             label_text,
         }
+    }
+
+    /// Places an instance of `prefab_id` at `position_xy`.
+    pub fn from_prefab(prefab_id: impl Into<String>, position_xy: [f32; 2]) -> Self {
+        Self::from_prefab_with_overrides(prefab_id, position_xy, BTreeMap::new())
     }
 
     /// Places a standalone entity with explicit initial components at `position_xy`.
@@ -542,6 +551,85 @@ impl EditorCommand for DeleteEntityCommand {
     ) -> Result<(), SceneSdkError> {
         if let Some(rec) = &self.removed_record {
             doc.entities.insert(self.entity_id, rec.clone());
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+// ---------------- 5. RemoveComponentCommand ----------------
+
+/// Removes an attached component override from an entity, restoring its exact JSON on Undo.
+#[derive(Debug, Clone)]
+pub struct RemoveComponentCommand {
+    entity_id: SceneEntityId,
+    component_id: String,
+    removed_value: Option<Value>,
+    label_text: String,
+}
+
+impl RemoveComponentCommand {
+    /// Creates a command removing `component_id` from `entity_id`.
+    pub fn new(entity_id: SceneEntityId, component_id: impl Into<String>) -> Self {
+        let component_id = component_id.into();
+        let label_text = format!("Remove {component_id}");
+        Self {
+            entity_id,
+            component_id,
+            removed_value: None,
+            label_text,
+        }
+    }
+}
+
+impl EditorCommand for RemoveComponentCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if registry.get(&self.component_id).is_none() {
+            return Err(SceneSdkError::UnknownComponent(self.component_id.clone()));
+        }
+        let rec = doc
+            .entities
+            .get_mut(&self.entity_id)
+            .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        let prev = rec.components.remove(&self.component_id).ok_or_else(|| {
+            SceneSdkError::ValidationFailed {
+                component: self.component_id.clone(),
+                field: String::new(),
+                reason: format!(
+                    "entity {} does not have component {}",
+                    self.entity_id.0, self.component_id
+                ),
+            }
+        })?;
+        self.removed_value = Some(prev);
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        _registry: &ComponentRegistry,
+        _prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        if let Some(prev) = &self.removed_value {
+            let rec = doc
+                .entities
+                .get_mut(&self.entity_id)
+                .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+            rec.components
+                .insert(self.component_id.clone(), prev.clone());
         }
         Ok(())
     }
