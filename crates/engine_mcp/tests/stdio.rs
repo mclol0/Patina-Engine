@@ -369,3 +369,6 @@ mod psd;
 
 #[path = "cases/net.rs"]
 mod net;
+
+#[path = "cases/meadowbrook.rs"]
+mod meadowbrook;

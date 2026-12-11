@@ -45,6 +45,7 @@ pub mod sorting_mask;
 pub mod spline_terrain;
 #[cfg(feature = "sprite-source")]
 pub mod sprite_source;
+pub mod starter;
 #[cfg(feature = "terrain")]
 pub mod terrain;
 #[cfg(feature = "timeline")]

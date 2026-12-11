@@ -152,7 +152,7 @@ impl Session {
         root: &Path,
         relative: &Path,
         permissions: crate::Permissions,
-        registry: ComponentRegistry,
+        mut registry: ComponentRegistry,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if relative.to_str().is_none()
             || relative.is_absolute()
@@ -201,6 +201,10 @@ impl Session {
             }
         }
         let mut prefabs = PrefabRegistry::new();
+        // Studio's starter components, prefabs and script behaviors, so starter scenes such as
+        // Meadowbrook resolve here exactly as they do in Studio.
+        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+        registry.register(engine_script::patina_behavior_descriptor());
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
