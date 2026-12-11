@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), P1-4 push:** 68% used (291G free); nothing to clean beyond the previous push an hour earlier.
 - **Disk (`df -h /`), P1-1/P1-5/P1-6a push:** 68% used (288G free) before cleanup, 68% (291G free) after. `tools/cleanup_build_junk.py` removed 2.6 GiB of `target/debug/examples`, wasm intermediates (the browser checks had passed) and stale `target/debug/deps` artifacts; the `authored_smoke.py` scratch project was deleted. The running soak's `target/netem-soak` and its copied binaries were kept.
 - **Disk (`df -h /`), CI-fix push on `42e09b7`:** 68% used (293G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 407 MiB of stale `target/debug/deps` artifacts.
 - **Disk (`df -h /`), S8 push:** 68% used (291G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.8 GiB:
@@ -292,14 +293,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `authored_scene` still passes in Chromium on WebGPU and WebGL2.
     - The spec's renaming of the export menu to "Export sprite scene" was not done. The real-game export work (queue item 3) is meant to make "Export game" accurate.
 
+31. **P1-4: the ECS replication plugin plays against a real server (`9d3ba8c`).**
+    - `NetReplicationPlugin::remote_client(preset, transport, session)` joins `patina-net-server` or any `DedicatedServerHost` over any client transport through the session handshake. The `Welcome` supplies the player and avatar; queued inputs go out each fixed tick once welcomed; snapshots land in the ECS world. Refusals and disconnect reasons are kept on the resource.
+    - Tests (`tests/ecs_remote_replication.rs`): a headless App joins a real host over QUIC with TLS 1.3 and over the WebSocket fallback, holds right for 20 ticks, and its ECS avatar matches the server's position. A plaintext WebSocket join without the server's opt-in is refused and reported, with nothing sent. Mutation-checked (no input sent, no snapshot applied).
+    - The in-process path is unchanged; its test passes natively and under wasmtime on `wasm32-wasip1`. Clippy is clean with and without `quic`, on wasm32 and on wasip1.
+    - The spec's remote client sent raw `MoveInput2d` bytes, which the real server drops; this one goes through the session.
+    - **Not done:** the spec's ECS listen-server host. It needs an in-memory transport pair that the host and the local player can each own (`SimulatedLink` needs both ends pumped together). Filed as open item 6.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
-2. **Engine P1 spec P1-4** from `patina-p1-fix-specs-2026-12-11.md` (P1-1, P1-5 and P1-6a are done, items 28-30); verify it against the code first.
-3. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-4. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
-5. **Browser WebSocket client sheds stale unreliable datagrams under congestion.**
-6. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-3 have landed or are honestly blocked.
+2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
+4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.**
+5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
+6. **ECS listen-server host** (rest of P1-4): an in-memory transport pair so a host can run `DedicatedServerHost` for remote peers and its own player through `NetReplicationPlugin::remote_client`.
 
 **Gap still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not shed stale datagrams under congestion.
 
