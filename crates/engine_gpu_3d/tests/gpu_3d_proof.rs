@@ -23,14 +23,14 @@
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
-    CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d,
+    CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
     FrustumPlanes3d, IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d,
     PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d,
-    ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode, TwoBoneIk3d, assign_clusters_cpu,
-    cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar, generate_box,
-    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, solve_two_bone_ik,
-    world_bounding_sphere_from_model,
+    ShIrradianceL2, Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d,
+    assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar,
+    generate_box, generate_brushed_stone_textures, generate_ground_plane,
+    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    solve_two_bone_ik, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -263,6 +263,8 @@ fn build_showcase_scene(
                 radius: 2.6,
             },
         ],
+        spot_lights: Vec::new(),
+        fog: Fog3dSettings::default(),
         items: vec![
             DrawItem3d {
                 mesh: assets.floor,
@@ -486,10 +488,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .iter()
             .map(|pl| {
                 let rel = scene_origin.camera.relative_position(pl.position_world);
-                PointLightGpu3d {
-                    rel_pos_radius: [rel.x, rel.y, rel.z, pl.radius],
-                    color_intensity: [pl.color[0], pl.color[1], pl.color[2], pl.intensity],
-                }
+                PointLightGpu3d::point([rel.x, rel.y, rel.z], pl.radius, pl.color, pl.intensity)
             })
             .collect();
         let cpu_masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &gpu_lights);
@@ -571,6 +570,86 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         .unwrap();
     let shifted_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
     assert_eq!(origin_unsnapped_rgba, shifted_rgba);
+
+    // 3a. Clustered SpotLight3d directional cone + camera-relative f64 Fog3dSettings proof!
+    let mut spot_aimed = scene_origin.clone();
+    spot_aimed.spot_lights.push(SpotLight3d {
+        position_world: [-1.85, 3.3, 0.6],
+        direction: [0.0, -1.0, -0.25],
+        color: [0.15, 1.0, 0.45],
+        intensity: 14.0,
+        range: 6.5,
+        inner_angle_rad: 12.0_f32.to_radians(),
+        outer_angle_rad: 22.0_f32.to_radians(),
+    });
+    let (spot_stats, _) = renderer.render_frame(&mut gpu, &spot_aimed, None).unwrap();
+    assert_eq!(spot_stats.active_point_lights, 5);
+    let spot_aimed_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let spot_lit_px = origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(spot_aimed_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| b[1] > a[1].saturating_add(24))
+        .count();
+    assert!(
+        spot_lit_px > 250,
+        "downward SpotLight3d cone must visibly brighten > 250 PBR pixels, got {spot_lit_px}"
+    );
+
+    // Same spotlight aimed straight UP away from geometry must spill zero light onto the sphere!
+    let mut spot_away = spot_aimed;
+    spot_away.spot_lights[0].direction = [0.0, 1.0, 0.0];
+    let _ = renderer.render_frame(&mut gpu, &spot_away, None).unwrap();
+    let spot_away_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, spot_away_rgba,
+        "SpotLight3d aimed away from scene must produce zero light spill outside its cone"
+    );
+
+    // Exponential distance + height fog with sun Mie in-scattering: visible atmospheric shift AND
+    // 100% bit-identical at +100 km world shift (proving f64 camera-relative height_base_world!).
+    let fog_cfg = Fog3dSettings {
+        enabled: true,
+        color: [0.85, 0.48, 0.22],
+        sun_inscatter_color: [1.0, 0.88, 0.55],
+        density: 0.09,
+        start_distance: 1.5,
+        height_base_world: 0.0,
+        height_falloff: 0.30,
+        max_opacity: 0.90,
+        sun_inscatter_strength: 0.45,
+    };
+    let mut fog_origin = origin_unsnapped.clone();
+    fog_origin.fog = fog_cfg;
+    let _ = renderer.render_frame(&mut gpu, &fog_origin, None).unwrap();
+    let fog_origin_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let fog_shifted_px = origin_unsnapped_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(fog_origin_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| b[0] > a[0].saturating_add(16))
+        .count();
+    assert!(
+        fog_shifted_px > 6000,
+        "exponential distance+height fog must shift > 6000 pixels toward warm fog color, got {fog_shifted_px}"
+    );
+
+    let mut fog_100km = scene_shifted.clone();
+    fog_100km.fog = Fog3dSettings {
+        height_base_world: -5_000.0,
+        ..fog_cfg
+    };
+    let _ = renderer.render_frame(&mut gpu, &fog_100km, None).unwrap();
+    let fog_100km_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        fog_origin_rgba, fog_100km_rgba,
+        "f64 camera-relative height fog at +100 km world shift must match origin bit-for-bit"
+    );
+    eprintln!(
+        "[gpu_3d_proof] spot_fog_ok: spot_lit_px={spot_lit_px} spot_away_exact=true fog_shifted_px={fog_shifted_px} fog_100km_exact=true"
+    );
 
     // 3b. Live 2-cascade CSM visualization (DebugView3d::ShadowCascades) + Order-2 SH IBL proof!
     let mut csm_debug = scene_origin.clone();

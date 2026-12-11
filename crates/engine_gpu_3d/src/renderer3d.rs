@@ -21,7 +21,10 @@ use engine_gpu::{
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::camera3d::{Camera3d, DirectionalLight3d, PointLight3d, normal_matrix_from_model};
+use crate::camera3d::{
+    Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, SpotLight3d, f64_to_f32_camera_rel,
+    normal_matrix_from_model,
+};
 use crate::cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_X, CLUSTER_Y, CLUSTER_Z,
     ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d, PointLightTable3d,
@@ -549,8 +552,12 @@ pub struct Scene3d {
     pub custom_sh_irradiance: Option<ShIrradianceL2>,
     /// GPU skeletal skinning matrix palette shared by shadow, Forward+, and cel outline passes.
     pub skin_palette: SkinPalette3d,
-    /// Local point lights culled by the 3D froxel cluster grid (up to 32).
+    /// Local point lights culled by the 3D froxel cluster grid (up to 32 combined with `spot_lights`).
     pub point_lights: Vec<PointLight3d>,
+    /// Local directional cone spotlights culled by the shared 3D froxel cluster grid.
+    pub spot_lights: Vec<SpotLight3d>,
+    /// Exponential distance + height atmospheric fog settings (camera-relative `f64` height base).
+    pub fog: Fog3dSettings,
     /// Mesh draw items (up to 64).
     pub items: Vec<DrawItem3d>,
 }
@@ -573,6 +580,8 @@ impl Default for Scene3d {
             custom_sh_irradiance: None,
             skin_palette: SkinPalette3d::default(),
             point_lights: Vec::new(),
+            spot_lights: Vec::new(),
+            fog: Fog3dSettings::default(),
             items: Vec::new(),
         }
     }
@@ -684,7 +693,7 @@ pub struct ShadowCascadeUniform3d {
     pub _pad2: f32,
 }
 
-/// Per-frame camera, sun, 2-cascade CSM, cluster grid, L2 SH irradiance, and debug uniform (`544` bytes).
+/// Per-frame camera, sun, 2-cascade CSM, cluster grid, L2 SH irradiance, fog, and debug uniform (`592` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrameUniform3d {
@@ -708,7 +717,7 @@ pub struct FrameUniform3d {
     pub ground_ambient_hdr_scale: [f32; 4],
     /// `x = width`, `y = height`, `z = ln(far / near)`, `w = shadow_tile_texel_size`.
     pub viewport_cluster: [f32; 4],
-    /// `x = point_light_count`, `y = CLUSTER_X`, `z = CLUSTER_Y`, `w = CLUSTER_Z`.
+    /// `x = local_light_count`, `y = CLUSTER_X`, `z = CLUSTER_Y`, `w = CLUSTER_Z`.
     pub counts: [u32; 4],
     /// `x = debug_view_mode`, `y = 0`, `z = 0`, `w = 0`.
     pub debug_params: [f32; 4],
@@ -716,6 +725,12 @@ pub struct FrameUniform3d {
     pub csm_params: [f32; 4],
     /// Order-2 Spherical Harmonics diffuse environment irradiance coefficients (`9 x vec4<f32>`).
     pub sh_irradiance: [[f32; 4]; 9],
+    /// `xyz` = linear fog scatter RGB, `w` = exponential fog density (`0.0` = disabled).
+    pub fog_color_density: [f32; 4],
+    /// `x = start_distance`, `y = camera_rel_height_base`, `z = height_falloff`, `w = max_opacity`.
+    pub fog_params: [f32; 4],
+    /// `xyz` = solar Mie forward in-scattering RGB, `w` = `sun_inscatter_strength`.
+    pub fog_sun_scatter: [f32; 4],
 }
 
 /// Per-draw object transform & PBR/Cel material entry (`208` bytes).
@@ -818,7 +833,7 @@ pub struct TonemapUniform3d {
 
 const _: () = {
     assert!(std::mem::size_of::<ShadowCascadeUniform3d>() == 16);
-    assert!(std::mem::size_of::<FrameUniform3d>() == 544);
+    assert!(std::mem::size_of::<FrameUniform3d>() == 592);
     assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
     assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
     assert!(std::mem::size_of::<SkyUniform3d>() == 112);
@@ -843,6 +858,9 @@ struct FrameUniform3d {
     debug_params: vec4<f32>,
     csm_params: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
 };
 
 struct ShadowCascadeUniform3d {
@@ -994,11 +1012,16 @@ struct FrameUniform3d {
     debug_params: vec4<f32>,
     csm_params: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
 };
 
 struct PointLightGpu3d {
     rel_pos_radius: vec4<f32>,
     color_intensity: vec4<f32>,
+    spot_dir_cos_outer: vec4<f32>,
+    spot_params: vec4<f32>,
 };
 
 struct PointLightTable3d {
@@ -1414,10 +1437,18 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
             if (dist < radius) {
                 let ratio = dist / radius;
                 let window = max(1.0 - ratio * ratio, 0.0);
-                let atten = (window * window) / (dist * dist + 0.25);
                 let l_dir = to_light / max(dist, 1e-4);
-                let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
-                color = color + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                var cone: f32 = 1.0;
+                if (lp.spot_dir_cos_outer.w > -1.5) {
+                    let cos_theta = dot(-l_dir, lp.spot_dir_cos_outer.xyz);
+                    let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
+                    cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+                }
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone;
+                if (atten > 1e-5) {
+                    let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
+                    color = color + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
+                }
             }
         }
     } else {
@@ -1452,13 +1483,34 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
             if (dist < radius) {
                 let ratio = dist / radius;
                 let window = max(1.0 - ratio * ratio, 0.0);
-                let atten = (window * window) / (dist * dist + 0.25);
                 let l_dir = to_light / max(dist, 1e-4);
+                var cone: f32 = 1.0;
+                if (lp.spot_dir_cos_outer.w > -1.5) {
+                    let cos_theta = dot(-l_dir, lp.spot_dir_cos_outer.xyz);
+                    let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
+                    cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+                }
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone;
                 let local_ndotl = max(dot(n, l_dir), 0.0);
                 let local_step = smoothstep(0.14, 0.20, local_ndotl) * 0.6 + smoothstep(0.55, 0.62, local_ndotl) * 0.4;
                 color = color + albedo * lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_step * 0.45);
             }
         }
+    }
+
+    // Exponential distance + height atmospheric fog with solar Mie forward in-scattering
+    let fog_density = frame.fog_color_density.w;
+    if (fog_density > 0.0) {
+        let frag_dist = length(in.rel_world_pos);
+        let eff_dist = max(frag_dist - frame.fog_params.x, 0.0);
+        let height_rel = in.rel_world_pos.y - frame.fog_params.y;
+        let height_scale = exp(-max(height_rel, 0.0) * max(frame.fog_params.z, 0.0));
+        let fog_raw = 1.0 - exp(-eff_dist * fog_density * height_scale);
+        let fog_f = clamp(fog_raw, 0.0, clamp(frame.fog_params.w, 0.0, 1.0));
+        let view_dir = normalize(in.rel_world_pos);
+        let mie = pow(max(dot(view_dir, sun_l), 0.0), 6.0) * max(frame.fog_sun_scatter.w, 0.0);
+        let fog_col = frame.fog_color_density.xyz + frame.fog_sun_scatter.xyz * mie;
+        color = mix(color, fog_col, fog_f);
     }
 
     let hdr_scale = frame.ground_ambient_hdr_scale.w;
@@ -1610,6 +1662,9 @@ struct FrameUniform3d {
     debug_params: vec4<f32>,
     csm_params: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
 };
 
 struct ObjectUniform3d {
@@ -4483,18 +4538,37 @@ impl Renderer3d {
             .sun
             .csm_view_projs_camera_relative(&scene.camera, self.shadow_tile_dim);
 
-        // 1. Pack local point lights in camera-relative world coordinates.
+        // 1. Pack local point lights + spotlights in camera-relative world coordinates (up to 32).
         let mut light_table = PointLightTable3d::default();
         let max_lights = usize::try_from(MAX_POINT_LIGHTS_3D).unwrap_or(32);
-        let active_light_usize = scene.point_lights.len().min(max_lights);
-        let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
-        for (i, pl) in scene.point_lights[..active_light_usize].iter().enumerate() {
+        let mut light_cursor = 0usize;
+        for pl in &scene.point_lights {
+            if light_cursor >= max_lights {
+                break;
+            }
             let rel = scene.camera.relative_position(pl.position_world);
-            light_table.items[i] = PointLightGpu3d {
-                rel_pos_radius: [rel.x, rel.y, rel.z, pl.radius.max(0.05)],
-                color_intensity: [pl.color[0], pl.color[1], pl.color[2], pl.intensity.max(0.0)],
-            };
+            light_table.items[light_cursor] =
+                PointLightGpu3d::point([rel.x, rel.y, rel.z], pl.radius, pl.color, pl.intensity);
+            light_cursor += 1;
         }
+        for sl in &scene.spot_lights {
+            if light_cursor >= max_lights {
+                break;
+            }
+            let rel = scene.camera.relative_position(sl.position_world);
+            light_table.items[light_cursor] = PointLightGpu3d::spot(
+                [rel.x, rel.y, rel.z],
+                sl.direction,
+                sl.range,
+                sl.color,
+                sl.intensity,
+                sl.inner_angle_rad,
+                sl.outer_angle_rad,
+            );
+            light_cursor += 1;
+        }
+        let active_light_usize = light_cursor;
+        let active_point_lights = u32::try_from(active_light_usize).unwrap_or(0);
         gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
 
         // 2. Pack camera-relative ObjectTable3d + CullObjectTable3d + DynamicBufferRing instance indices.
@@ -4687,6 +4761,28 @@ impl Renderer3d {
             debug_params: [scene.debug_view.as_f32(), 0.0, 0.0, 0.0],
             csm_params: [csm_split, csm_blend, csm_max, 0.0],
             sh_irradiance: sh_probe.coeffs,
+            fog_color_density: [
+                scene.fog.color[0],
+                scene.fog.color[1],
+                scene.fog.color[2],
+                if scene.fog.enabled {
+                    scene.fog.density.max(0.0)
+                } else {
+                    0.0
+                },
+            ],
+            fog_params: [
+                scene.fog.start_distance.max(0.0),
+                f64_to_f32_camera_rel(scene.fog.height_base_world - scene.camera.position_world[1]),
+                scene.fog.height_falloff.max(0.0),
+                scene.fog.max_opacity.clamp(0.0, 1.0),
+            ],
+            fog_sun_scatter: [
+                scene.fog.sun_inscatter_color[0],
+                scene.fog.sun_inscatter_color[1],
+                scene.fog.sun_inscatter_color[2],
+                scene.fog.sun_inscatter_strength.max(0.0),
+            ],
         };
         gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
 
@@ -5520,6 +5616,15 @@ mod shader_contract_tests {
             ("debug_params", offset_of!(FrameUniform3d, debug_params)),
             ("csm_params", offset_of!(FrameUniform3d, csm_params)),
             ("sh_irradiance", offset_of!(FrameUniform3d, sh_irradiance)),
+            (
+                "fog_color_density",
+                offset_of!(FrameUniform3d, fog_color_density),
+            ),
+            ("fog_params", offset_of!(FrameUniform3d, fog_params)),
+            (
+                "fog_sun_scatter",
+                offset_of!(FrameUniform3d, fog_sun_scatter),
+            ),
         ];
         let shadow_cascade_fields: &[(&str, usize)] = &[
             (
@@ -5573,6 +5678,11 @@ mod shader_contract_tests {
                 "color_intensity",
                 offset_of!(PointLightGpu3d, color_intensity),
             ),
+            (
+                "spot_dir_cos_outer",
+                offset_of!(PointLightGpu3d, spot_dir_cos_outer),
+            ),
+            ("spot_params", offset_of!(PointLightGpu3d, spot_params)),
         ];
         let light_table_fields: &[(&str, usize)] =
             &[("items", offset_of!(PointLightTable3d, items))];
@@ -6009,14 +6119,8 @@ pub fn cross_width_golden_digest() -> u64 {
     let (near, far) = cam.safe_clip_planes();
     let (tan_x, tan_y) = cam.frustum_tangents(16.0 / 9.0);
     let lights = [
-        PointLightGpu3d {
-            rel_pos_radius: [-2.0, 1.0, -5.0, 2.5],
-            color_intensity: [1.0, 0.5, 0.2, 4.0],
-        },
-        PointLightGpu3d {
-            rel_pos_radius: [2.0, 1.0, -5.0, 2.5],
-            color_intensity: [0.2, 0.8, 1.0, 4.0],
-        },
+        PointLightGpu3d::point([-2.0, 1.0, -5.0], 2.5, [1.0, 0.5, 0.2], 4.0),
+        PointLightGpu3d::point([2.0, 1.0, -5.0], 2.5, [0.2, 0.8, 1.0], 4.0),
     ];
     let masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &lights);
     let mut payload = Vec::with_capacity(plan_json.len() + 1024);
@@ -6143,7 +6247,7 @@ mod cross_width_and_feature_tests {
             "cross-width golden digest mismatch on {}-bit target",
             usize::BITS
         );
-        assert_eq!(std::mem::size_of::<FrameUniform3d>(), 544);
+        assert_eq!(std::mem::size_of::<FrameUniform3d>(), 592);
         assert_eq!(std::mem::size_of::<ShadowCascadeUniform3d>(), 16);
         assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 208);
         assert_eq!(std::mem::size_of::<ClusterMasks3d>(), 1024);

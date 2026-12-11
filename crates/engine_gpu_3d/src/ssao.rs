@@ -131,6 +131,9 @@ struct FrameUniform3d {
     debug_params: vec4<f32>,
     csm_params: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    fog_color_density: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_sun_scatter: vec4<f32>,
 };
 
 struct ObjectUniform3d {

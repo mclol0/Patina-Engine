@@ -311,6 +311,64 @@ pub struct PointLight3d {
     pub radius: f32,
 }
 
+/// Local dynamic spotlight culled by the shared 3D froxel cluster grid alongside [`PointLight3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpotLight3d {
+    /// Double-precision world-space spotlight apex position.
+    pub position_world: [f64; 3],
+    /// Direction the spotlight beam shines toward (normalized automatically).
+    pub direction: [f32; 3],
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Linear radiant intensity.
+    pub intensity: f32,
+    /// Maximum attenuation and cluster-culling range (`> 0.0`).
+    pub range: f32,
+    /// Inner full-brightness cone half-angle in radians (`0.01..=outer_angle_rad`).
+    pub inner_angle_rad: f32,
+    /// Outer zero-falloff cone half-angle in radians (`inner_angle_rad..=1.55`).
+    pub outer_angle_rad: f32,
+}
+
+/// Exponential distance + height atmospheric fog with Mie sun in-scattering (`f64` height base).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Fog3dSettings {
+    /// Whether atmospheric fog is active (default `false`).
+    pub enabled: bool,
+    /// Linear RGB base fog scatter color.
+    pub color: [f32; 3],
+    /// Linear RGB solar forward in-scattering tint.
+    pub sun_inscatter_color: [f32; 3],
+    /// Exponential distance extinction density (`>= 0.0`, e.g. `0.02..=0.15`).
+    pub density: f32,
+    /// Camera distance in meters before fog begins accumulating (`>= 0.0`).
+    pub start_distance: f32,
+    /// Double-precision world Y elevation of peak fog density (camera-relative on GPU).
+    pub height_base_world: f64,
+    /// Vertical exponential falloff above `height_base_world` (`0.0` = uniform distance fog).
+    pub height_falloff: f32,
+    /// Maximum fog blend factor (`0.0..=1.0`, default `0.92`).
+    pub max_opacity: f32,
+    /// Mie solar forward-scatter glow strength (`>= 0.0`, default `0.35`).
+    pub sun_inscatter_strength: f32,
+}
+
+impl Default for Fog3dSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.52, 0.64, 0.82],
+            sun_inscatter_color: [1.0, 0.90, 0.72],
+            density: 0.035,
+            start_distance: 2.0,
+            height_base_world: 0.0,
+            height_falloff: 0.25,
+            max_opacity: 0.92,
+            sun_inscatter_strength: 0.35,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

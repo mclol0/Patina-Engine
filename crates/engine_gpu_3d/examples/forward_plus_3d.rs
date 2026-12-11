@@ -2,9 +2,9 @@
 //! (Clustered Forward+ Textured Normal-Mapped PBR + Cel + Outlines + HDR Bloom + GPU-Skinned GLB).
 
 use engine_gpu_3d::{
-    AnimationClip3d, Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Material3d,
-    MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, Renderer3d, Scene3d, Skeleton3d,
-    SkinPalette3d, TonemapMode, encode_glb_with_textures, generate_articulated_pillar,
+    AnimationClip3d, Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
+    Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, Renderer3d, Scene3d,
+    Skeleton3d, SkinPalette3d, TonemapMode, encode_glb_with_textures, generate_articulated_pillar,
     generate_box, generate_brushed_stone_textures, generate_ground_plane,
     generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
 };
@@ -186,6 +186,8 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
                 radius: 2.6,
             },
         ],
+        spot_lights: Vec::new(),
+        fog: Fog3dSettings::default(),
         items: vec![
             DrawItem3d {
                 mesh: assets.floor,

@@ -45,7 +45,10 @@ pub mod skinning;
 pub mod ssao;
 pub mod textures;
 
-pub use camera3d::{Camera3d, DirectionalLight3d, PointLight3d, normal_matrix_from_model};
+pub use camera3d::{
+    Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, SpotLight3d,
+    normal_matrix_from_model,
+};
 pub use cluster::{
     CLUSTER_COUNT, CLUSTER_CULL_COMPUTE_WGSL, CLUSTER_PACKED_VEC4S, CLUSTER_X, CLUSTER_Y,
     CLUSTER_Z, ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d,

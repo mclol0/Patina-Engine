@@ -22,17 +22,70 @@ pub const CLUSTER_PACKED_VEC4S: u32 = CLUSTER_COUNT / 4;
 /// Maximum active local point lights tracked in each cluster's 32-bit mask.
 pub const MAX_POINT_LIGHTS_3D: u32 = 32;
 
-/// Single local point light uploaded to GPU (32 bytes, 16-byte aligned).
+/// Single local point or spot light uploaded to GPU (`64` bytes, 16-byte aligned).
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PointLightGpu3d {
-    /// `xyz` = camera-relative position, `w` = light radius.
+    /// `xyz` = camera-relative position, `w` = light radius/range.
     pub rel_pos_radius: [f32; 4],
     /// `xyz` = linear RGB color, `w` = linear radiant intensity.
     pub color_intensity: [f32; 4],
+    /// `xyz` = unit spotlight beam direction, `w` = `cos(outer_angle)` (or `-2.0` for point light).
+    pub spot_dir_cos_outer: [f32; 4],
+    /// `x` = `1.0 / max(cos_inner - cos_outer, 1e-4)` for spotlight (else `0.0`), `y` = `cos_inner`.
+    pub spot_params: [f32; 4],
 }
 
-/// Fixed-size GPU point light table (`32 * 32 = 1,024` bytes).
+impl Default for PointLightGpu3d {
+    fn default() -> Self {
+        Self {
+            rel_pos_radius: [0.0, 0.0, 0.0, 0.0],
+            color_intensity: [0.0, 0.0, 0.0, 0.0],
+            spot_dir_cos_outer: [0.0, -1.0, 0.0, -2.0],
+            spot_params: [0.0, -2.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl PointLightGpu3d {
+    /// Packs an omnidirectional point light entry.
+    #[must_use]
+    pub fn point(rel_pos: [f32; 3], radius: f32, color: [f32; 3], intensity: f32) -> Self {
+        Self {
+            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], radius.max(0.05)],
+            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            spot_dir_cos_outer: [0.0, -1.0, 0.0, -2.0],
+            spot_params: [0.0, -2.0, 0.0, 0.0],
+        }
+    }
+
+    /// Packs a directional cone spotlight entry with smooth Hermite inner/outer penumbra.
+    #[must_use]
+    pub fn spot(
+        rel_pos: [f32; 3],
+        direction: [f32; 3],
+        range: f32,
+        color: [f32; 3],
+        intensity: f32,
+        inner_angle_rad: f32,
+        outer_angle_rad: f32,
+    ) -> Self {
+        let dir = Vec3::from_array(direction).normalize_or(Vec3::NEG_Y);
+        let outer = outer_angle_rad.clamp(0.02, 1.55);
+        let inner = inner_angle_rad.clamp(0.01, outer);
+        let cos_outer = outer.cos();
+        let cos_inner = inner.cos();
+        let inv_span = 1.0 / (cos_inner - cos_outer).max(1e-4);
+        Self {
+            rel_pos_radius: [rel_pos[0], rel_pos[1], rel_pos[2], range.max(0.05)],
+            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            spot_dir_cos_outer: [dir.x, dir.y, dir.z, cos_outer],
+            spot_params: [inv_span, cos_inner, 0.0, 0.0],
+        }
+    }
+}
+
+/// Fixed-size GPU local light table (`32 * 64 = 2,048` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PointLightTable3d {
@@ -106,8 +159,8 @@ pub struct ClusterCullUniform3d {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<PointLightGpu3d>() == 32);
-    assert!(std::mem::size_of::<PointLightTable3d>() == 1024);
+    assert!(std::mem::size_of::<PointLightGpu3d>() == 64);
+    assert!(std::mem::size_of::<PointLightTable3d>() == 2048);
     assert!(std::mem::size_of::<ClusterMasks3d>() == 1024);
     assert!(std::mem::size_of::<ClusterCullUniform3d>() == 96);
 };
@@ -230,6 +283,8 @@ struct ClusterCullUniform3d {
 struct PointLightGpu3d {
     rel_pos_radius: vec4<f32>,
     color_intensity: vec4<f32>,
+    spot_dir_cos_outer: vec4<f32>,
+    spot_params: vec4<f32>,
 };
 
 struct PointLightTable3d {
@@ -334,14 +389,18 @@ mod tests {
         let left_rel = cam.relative_position([-2.2, 1.0, 0.0]);
         let right_rel = cam.relative_position([2.2, 1.0, 0.0]);
         let lights = [
-            PointLightGpu3d {
-                rel_pos_radius: [left_rel.x, left_rel.y, left_rel.z, 1.4],
-                color_intensity: [1.0, 0.4, 0.2, 4.0],
-            },
-            PointLightGpu3d {
-                rel_pos_radius: [right_rel.x, right_rel.y, right_rel.z, 1.4],
-                color_intensity: [0.2, 0.8, 1.0, 4.0],
-            },
+            PointLightGpu3d::point(
+                [left_rel.x, left_rel.y, left_rel.z],
+                1.4,
+                [1.0, 0.4, 0.2],
+                4.0,
+            ),
+            PointLightGpu3d::point(
+                [right_rel.x, right_rel.y, right_rel.z],
+                1.4,
+                [0.2, 0.8, 1.0],
+                4.0,
+            ),
         ];
 
         let masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &lights);
