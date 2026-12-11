@@ -218,6 +218,16 @@ mod browser {
         JsFuture::from(promise.dyn_into::<Promise>()?).await
     }
 
+    /// `reader.cancel()`, with its promise handled: a stream that already broke may reject it,
+    /// and an unhandled rejection would reach the page as an error.
+    fn cancel(reader: &JsValue) {
+        if let Ok(promise) = call(reader, "cancel", None) {
+            spawn_local(async move {
+                let _ = settle(promise).await;
+            });
+        }
+    }
+
     /// One `reader.read()`: `Ok(None)` at the end of the stream.
     async fn read(reader: &JsValue) -> Result<Option<JsValue>, JsValue> {
         let result = settle(call(reader, "read", None)?).await?;
@@ -592,12 +602,12 @@ mod browser {
                 // Leftover bytes at the end are a truncated message; drop them.
                 StreamRead::End => return,
                 StreamRead::TimedOut => {
-                    let _ = call(&reader, "cancel", None);
+                    cancel(&reader);
                     return;
                 }
             };
             let Ok(chunk) = chunk.dyn_into::<Uint8Array>() else {
-                let _ = call(&reader, "cancel", None);
+                cancel(&reader);
                 return;
             };
             // Copy from the chunk only what the message being read still needs, after its header
@@ -628,7 +638,7 @@ mod browser {
                         .ok()
                         .filter(|len| *len <= MAX_RELIABLE_MESSAGE_BYTES);
                     let (Some(_), Some(len)) = (lane, len) else {
-                        let _ = call(&reader, "cancel", None);
+                        cancel(&reader);
                         return;
                     };
                     bytes.reserve_exact(len);
@@ -649,7 +659,7 @@ mod browser {
                 // The next message, if it has started, gets its own full time.
                 deadline = None;
                 if !push_reliable(shared, room, lane, payload).await {
-                    let _ = call(&reader, "cancel", None);
+                    cancel(&reader);
                     return;
                 }
             }
