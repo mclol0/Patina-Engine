@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), export slice 6 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 5 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 4 push:** 68% used (287G free) before cleanup, 68% (290G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB; scratch Meadowbrook exports deleted.
 - **Disk (`df -h /`), export slice 3 push:** 68% used (287G free) before cleanup, 68% (289G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB and the scratch proof projects were deleted.
@@ -328,6 +329,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Export accepts `engine.collider2d`, `engine.point_light2d`, `engine.material2d` and `engine.tile_surface_filter`. Material definitions are validated and shipped with their shader and textures (the player's `MaterialPlugin` binds them by path). Point lights turn on the additive PostLights pass at the Medium look, GL capped at Medium so WebGL2 shows them. Spot lights are refused (they need the calibrated ADR-0007 lit look). Authored colliders replace starter boxes. The player needs `materials` too.
     - Proof: starter_play test (authored cottage collider wins); MCP tests (collider + point light export, spot refused, material ships with shader, invalid definition refused); Linux export stops at a collider-only fence (`player=168,96`); `lit.mjs` (luma 246 near the lamp vs 199 away) and `material.mjs` (426/426 texels dyed, plain sign exact) on Chromium WebGPU and WebGL2; painted/starter/meadowbrook/authored checks re-run green.
     - Gaps: Studio's map viewport does not draw lights or materials (the game shows more than Studio); native material and light rendering is not image-checked (headless smoke does not render); spot lights and dynamics are not exported. Next: slice 6, parity cleanup (non-blocking Studio export, dry-run preflight).
+
+37. **Real-game export, slice 6: shared dry run and background export (`a165910`).**
+    - `preflight_export` runs every export check without writing and returns an `ExportPlan` (entities, painted tile layers, scripts, asset files, estimated bytes, player ready, warnings). MCP `scene_export` takes `dry_run` (tool is now `PreviewOrWrite`: read-only sessions may dry-run, real exports need `--write`). Refusals naming an entity get `path: scene/entities/<id>`.
+    - Studio's Export window checks on open and on target/scene change, shows the plan or the blocker, disables Export until the check passes, and runs checks and exports on a worker thread with a spinner.
+    - Proof: MCP read-only dry run of Meadowbrook (script, entity count, 1 asset file, nothing under `exports/`), read-only export denied, spot-light refusal path; Studio panel test (check runs off the UI thread, not repeated for an unchanged scene, background export digest equals a direct export). Meadowbrook and material browser proofs on WebGPU/WebGL2 and the Linux lit/Meadowbrook smokes re-run green.
+    - Gaps: export errors are still message strings inside the structured MCP failure (one `export_error` code; entity path only when the message names one), not per-issue codes; Studio's Play view is 640×360 while games are 320×180; script tweens/camera cues, dynamics and spot lights are not exported; Studio's map viewport does not draw lights or materials. Item 3 is otherwise done; moving to item 4.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
