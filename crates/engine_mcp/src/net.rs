@@ -1,0 +1,139 @@
+//! MCP networking preset discovery, shared undoable preset switching, and adverse-network
+//! conformance reporting (parity with Studio's `net_panel` and Rust `Net::*()` builders).
+use crate::{
+    schema::{Access, Tool},
+    session::{arguments, failure},
+};
+use engine_net::{Net, NetPresetConfig, NetProfile, PRESET_CARDS, run_conformance_profile};
+use engine_scene::SceneDocument;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    op: String,
+    preset: Option<String>,
+    expected_revision: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    profile: Option<NetProfile>,
+    seed: Option<u64>,
+}
+
+pub enum Action {
+    Respond(Value),
+    ApplyPreset {
+        preset: String,
+        expected_revision: String,
+        dry_run: bool,
+        config: NetPresetConfig,
+    },
+}
+
+pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Action, Value> {
+    let a: Request = arguments(args)?;
+    match a.op.as_str() {
+        "list" => {
+            let current = doc
+                .properties
+                .get(engine_scene::net::FIELD)
+                .and_then(|v| serde_json::from_value::<NetPresetConfig>(v.clone()).ok());
+            let warnings = current
+                .as_ref()
+                .map(NetPresetConfig::warnings)
+                .unwrap_or_default();
+            let cards: Vec<Value> = PRESET_CARDS
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "title": c.title,
+                        "mode": c.mode,
+                        "summary": c.summary,
+                        "honesty_note": c.honesty_note,
+                        "defaults": Net::from_slug(c.id),
+                    })
+                })
+                .collect();
+            Ok(Action::Respond(json!({
+                "presets": cards,
+                "current": current,
+                "warnings": warnings,
+            })))
+        }
+        "set_preset" => {
+            if !writable && !a.dry_run {
+                return Err(failure(
+                    "permission_denied",
+                    "Write permission is required to apply a networking preset",
+                    "op",
+                    "Start patina-mcp with --write or pass dry_run:true.",
+                ));
+            }
+            let slug = a.preset.ok_or_else(|| {
+                failure(
+                    "invalid_arguments",
+                    "Missing preset slug",
+                    "preset",
+                    "Choose one of: single, coop, fps, rollback, rts, turn_based, mmo, custom.",
+                )
+            })?;
+            let config = Net::from_slug(&slug).ok_or_else(|| {
+                failure(
+                    "unknown_preset",
+                    format!("Unknown networking preset `{slug}`"),
+                    "preset",
+                    "Choose one of: single, coop, fps, rollback, rts, turn_based, mmo, custom.",
+                )
+            })?;
+            let expected_revision = a.expected_revision.ok_or_else(|| {
+                failure(
+                    "invalid_arguments",
+                    "Missing expected_revision",
+                    "expected_revision",
+                    "Pass the current scene revision string from session_info.",
+                )
+            })?;
+            Ok(Action::ApplyPreset {
+                preset: slug,
+                expected_revision,
+                dry_run: a.dry_run,
+                config,
+            })
+        }
+        "conformance" => {
+            let profile = a.profile.unwrap_or(NetProfile::WifiJitter);
+            let seed = a.seed.unwrap_or(0xC0DE_2026);
+            let report = run_conformance_profile(profile, seed);
+            Ok(Action::Respond(json!(report)))
+        }
+        other => Err(failure(
+            "invalid_arguments",
+            format!("Unknown net_preset op `{other}`"),
+            "op",
+            "Use op: \"list\", \"set_preset\", or \"conformance\".",
+        )),
+    }
+}
+
+pub fn tool() -> Tool {
+    Tool {
+        name: "net_preset",
+        description: "List game-type networking presets and warnings, apply a preset undoably to scene.properties.network_session, or run the deterministic adverse-network conformance kit.",
+        access: Access::Read,
+        input: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op"],
+            "properties": {
+                "op": { "enum": ["list", "set_preset", "conformance"] },
+                "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
+                "expected_revision": { "type": "string" },
+                "dry_run": { "type": "boolean" },
+                "profile": { "enum": ["in_process", "lan", "good_broadband", "wifi_jitter", "bad_mobile", "satellite", "degraded_web_socket"] },
+                "seed": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    }
+}

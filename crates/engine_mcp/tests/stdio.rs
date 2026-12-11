@@ -366,3 +366,6 @@ mod spline_terrain;
 
 #[path = "cases/psd.rs"]
 mod psd;
+
+#[path = "cases/net.rs"]
+mod net;

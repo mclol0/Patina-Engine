@@ -26,6 +26,8 @@ pub mod menu_access;
 pub mod metadata;
 #[cfg(feature = "nav")]
 pub mod navigation;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod particles;
 #[cfg(feature = "save")]
 pub mod persistence;

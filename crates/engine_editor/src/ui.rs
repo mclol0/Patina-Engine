@@ -17,6 +17,8 @@ mod export_panel;
 mod material_editor;
 #[path = "menu_access.rs"]
 mod menu_access;
+#[path = "net_panel.rs"]
+mod net_panel;
 #[path = "new_project.rs"]
 mod new_project;
 #[path = "timeline_preview.rs"]
@@ -80,6 +82,7 @@ pub struct StudioUiInteraction {
     ai_preview: ai_preview::Panel,
     animator_panel: animator_panel::Panel,
     menu_access: menu_access::Panel,
+    net_panel: net_panel::Panel,
     timeline_preview: timeline_preview::Panel,
     materials: material_editor::MaterialEditor,
     media_preview: crate::media_editor::MediaPreview,
@@ -2683,6 +2686,9 @@ fn draw_inspector_panel(
                     .inner;
                 if field.name == "accessible_menu" {
                     ui_state.menu_access.draw(ui, &current);
+                }
+                if field.name == engine_scene::net::FIELD {
+                    ui_state.net_panel.draw(ui, studio, &current);
                 }
                 if remove || edited.is_some() {
                     studio.last_error_banner = studio

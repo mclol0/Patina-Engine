@@ -30,6 +30,8 @@ pub const FIELDS: &[FieldSpec] = &[
     crate::terrain::PROPERTY,
     #[cfg(feature = "nav")]
     crate::navigation::PROPERTY,
+    #[cfg(feature = "net")]
+    crate::net::PROPERTY,
 ];
 
 pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError> {

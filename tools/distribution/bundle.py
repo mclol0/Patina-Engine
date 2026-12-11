@@ -38,7 +38,7 @@ TOOLS = {
 PLAYER_FILES = ("index.html", "authored_scene.js", "authored_scene_bg.wasm", "icon-192.png", "icon-512.png", "manifest.webmanifest")
 SDK_FILES = {
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
-    "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
+    "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
     "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",

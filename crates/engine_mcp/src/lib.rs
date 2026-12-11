@@ -9,6 +9,7 @@ mod animator;
 mod debugger;
 mod material;
 mod navigation;
+mod net;
 mod playtest;
 mod progress;
 mod project;

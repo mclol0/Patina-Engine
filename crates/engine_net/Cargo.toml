@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Game-agnostic binary WebSocket client transport with backoff reconnect and back-pressure on native and wasm32."
+description = "Sans-I/O game-agnostic networking foundation: versioned public traits, bounded bitstream codec, rate limits, session handshake, presets, adverse-network simulation, and WebSocket fallback."
 
 [lints]
 workspace = true
@@ -16,10 +16,10 @@ log.workspace = true
 thiserror.workspace = true
 web-time.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tungstenite.workspace = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true

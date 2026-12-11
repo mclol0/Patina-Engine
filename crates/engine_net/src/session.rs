@@ -1,0 +1,1026 @@
+//! Exact-match versioned session handshake, single-use resume tokens, and clock synchronization.
+//!
+//! All control and gameplay packets are bitpacked through [`BitWriter`] / [`BitReader`] with strict
+//! caps, replay-window deduplication, and zero reliance on plaintext trust.
+#![forbid(unsafe_code)]
+
+use crate::bitstream::{BitReader, BitWriter};
+use crate::limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow};
+use crate::traits::{
+    Authenticator, ConnectionFacts, Lane, MAX_AUTH_TICKET_BYTES, MAX_DATAGRAM_BYTES,
+    MAX_RELIABLE_MESSAGE_BYTES, NET_API_VERSION, NetError, PeerId, PlayerId, TransportSecurity,
+};
+use engine_core::digest::sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Result of processing one inbound server packet: outbound replies + optional accepted input.
+pub type ServerInboundOutcome = (
+    Vec<(Lane, SessionMessage)>,
+    Option<(PlayerId, u64, Vec<u8>)>,
+);
+
+/// Result of processing one inbound client packet: optional reply + optional accepted state delta.
+pub type ClientInboundOutcome = (Option<(Lane, SessionMessage)>, Option<(u64, Vec<u8>)>);
+
+/// Maximum UTF-8 reason text carried in a handshake reject packet.
+pub const MAX_REJECT_REASON_BYTES: u16 = 128;
+
+/// Handshake and session lifecycle state machine (per networking plan §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Closed,
+    TransportConnecting,
+    HelloSent,
+    Authenticating,
+    Synchronizing,
+    Active,
+    Closing,
+    Failed,
+}
+
+/// Wire message tags inside the Patina session protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionMessage {
+    ClientHello {
+        protocol_version: u16,
+        min_version: u16,
+        schema_hash: u64,
+        content_hash: u64,
+        mode_id: u8,
+        max_datagram_bytes: u16,
+        client_nonce: [u8; 16],
+    },
+    ServerHello {
+        chosen_version: u16,
+        schema_hash: u64,
+        content_hash: u64,
+        tick_rate_hz: u16,
+        snapshot_rate_hz: u16,
+        server_tick: u64,
+        server_nonce: [u8; 16],
+        require_auth: bool,
+    },
+    Reject {
+        code: RejectCode,
+        detail: String,
+    },
+    AuthTicket {
+        is_resume: bool,
+        /// Opaque game ticket (when `!is_resume`) or single-use 16-byte resume secret (when `is_resume`).
+        payload: Vec<u8>,
+    },
+    Welcome {
+        session_id: u64,
+        player_id: PlayerId,
+        server_tick: u64,
+        replication_epoch: u32,
+        /// Fresh single-use 128-bit resume secret (stored only as a SHA-256 hash on the server).
+        resume_secret: [u8; 16],
+    },
+    ClockPing {
+        seq: u32,
+        client_time_ms: u64,
+    },
+    ClockPong {
+        seq: u32,
+        client_time_ms: u64,
+        server_tick: u64,
+        server_time_ms: u64,
+    },
+    InputFrame {
+        seq: u32,
+        tick: u64,
+        payload: Vec<u8>,
+    },
+    StateDelta {
+        seq: u32,
+        epoch: u32,
+        tick: u64,
+        payload: Vec<u8>,
+    },
+}
+
+/// Stable machine-readable rejection reason codes for agents, Studio, and players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectCode {
+    UpdateRequired,
+    SchemaMismatch,
+    ContentMismatch,
+    UnsupportedMode,
+    ServerFull,
+    AuthRefused,
+    ResumeInvalid,
+    UnencryptedRefused,
+}
+
+impl RejectCode {
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::UpdateRequired => 0,
+            Self::SchemaMismatch => 1,
+            Self::ContentMismatch => 2,
+            Self::UnsupportedMode => 3,
+            Self::ServerFull => 4,
+            Self::AuthRefused => 5,
+            Self::ResumeInvalid => 6,
+            Self::UnencryptedRefused => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::UpdateRequired),
+            1 => Some(Self::SchemaMismatch),
+            2 => Some(Self::ContentMismatch),
+            3 => Some(Self::UnsupportedMode),
+            4 => Some(Self::ServerFull),
+            5 => Some(Self::AuthRefused),
+            6 => Some(Self::ResumeInvalid),
+            7 => Some(Self::UnencryptedRefused),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UpdateRequired => "update_required",
+            Self::SchemaMismatch => "schema_mismatch",
+            Self::ContentMismatch => "content_mismatch",
+            Self::UnsupportedMode => "unsupported_mode",
+            Self::ServerFull => "server_full",
+            Self::AuthRefused => "auth_refused",
+            Self::ResumeInvalid => "resume_invalid",
+            Self::UnencryptedRefused => "unencrypted_refused",
+        }
+    }
+}
+
+impl SessionMessage {
+    /// Encodes a session message into compact bitpacked bytes under strict size bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        let mut w = BitWriter::with_max_bytes(MAX_RELIABLE_MESSAGE_BYTES);
+        match self {
+            Self::ClientHello {
+                protocol_version,
+                min_version,
+                schema_hash,
+                content_hash,
+                mode_id,
+                max_datagram_bytes,
+                client_nonce,
+            } => {
+                w.write_ranged_u32(0, 0, 8)?;
+                w.write_u16(*protocol_version)?;
+                w.write_u16(*min_version)?;
+                w.write_u64(*schema_hash)?;
+                w.write_u64(*content_hash)?;
+                w.write_u8(*mode_id)?;
+                w.write_u16(*max_datagram_bytes)?;
+                for &b in client_nonce {
+                    w.write_u8(b)?;
+                }
+            }
+            Self::ServerHello {
+                chosen_version,
+                schema_hash,
+                content_hash,
+                tick_rate_hz,
+                snapshot_rate_hz,
+                server_tick,
+                server_nonce,
+                require_auth,
+            } => {
+                w.write_ranged_u32(1, 0, 8)?;
+                w.write_u16(*chosen_version)?;
+                w.write_u64(*schema_hash)?;
+                w.write_u64(*content_hash)?;
+                w.write_u16(*tick_rate_hz)?;
+                w.write_u16(*snapshot_rate_hz)?;
+                w.write_u64(*server_tick)?;
+                for &b in server_nonce {
+                    w.write_u8(b)?;
+                }
+                w.write_bool(*require_auth)?;
+            }
+            Self::Reject { code, detail } => {
+                w.write_ranged_u32(2, 0, 8)?;
+                w.write_ranged_u32(u32::from(code.to_u8()), 0, 7)?;
+                let trimmed = detail.as_bytes();
+                let take = trimmed.len().min(usize::from(MAX_REJECT_REASON_BYTES));
+                w.write_bytes_capped(&trimmed[..take], MAX_REJECT_REASON_BYTES)?;
+            }
+            Self::AuthTicket { is_resume, payload } => {
+                w.write_ranged_u32(3, 0, 8)?;
+                w.write_bool(*is_resume)?;
+                let cap = u16::try_from(MAX_AUTH_TICKET_BYTES).unwrap_or(4096);
+                w.write_bytes_capped(payload, cap)?;
+            }
+            Self::Welcome {
+                session_id,
+                player_id,
+                server_tick,
+                replication_epoch,
+                resume_secret,
+            } => {
+                w.write_ranged_u32(4, 0, 8)?;
+                w.write_u64(*session_id)?;
+                w.write_u64(player_id.0)?;
+                w.write_u64(*server_tick)?;
+                w.write_u32(*replication_epoch)?;
+                for &b in resume_secret {
+                    w.write_u8(b)?;
+                }
+            }
+            Self::ClockPing {
+                seq,
+                client_time_ms,
+            } => {
+                w.write_ranged_u32(5, 0, 8)?;
+                w.write_u32(*seq)?;
+                w.write_u64(*client_time_ms)?;
+            }
+            Self::ClockPong {
+                seq,
+                client_time_ms,
+                server_tick,
+                server_time_ms,
+            } => {
+                w.write_ranged_u32(6, 0, 8)?;
+                w.write_u32(*seq)?;
+                w.write_u64(*client_time_ms)?;
+                w.write_u64(*server_tick)?;
+                w.write_u64(*server_time_ms)?;
+            }
+            Self::InputFrame { seq, tick, payload } => {
+                w.write_ranged_u32(7, 0, 8)?;
+                w.write_u32(*seq)?;
+                w.write_u64(*tick)?;
+                let cap = u16::try_from(MAX_DATAGRAM_BYTES).unwrap_or(1200);
+                w.write_bytes_capped(payload, cap)?;
+            }
+            Self::StateDelta {
+                seq,
+                epoch,
+                tick,
+                payload,
+            } => {
+                w.write_ranged_u32(8, 0, 8)?;
+                w.write_u32(*seq)?;
+                w.write_u32(*epoch)?;
+                w.write_u64(*tick)?;
+                let cap = u16::try_from(MAX_DATAGRAM_BYTES).unwrap_or(1200);
+                w.write_bytes_capped(payload, cap)?;
+            }
+        }
+        Ok(w.finish())
+    }
+
+    /// Decodes untrusted bytes without panicking or allocating beyond declared caps.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        if bytes.len() > MAX_RELIABLE_MESSAGE_BYTES {
+            return Err(NetError::Malformed {
+                reason: "session message exceeds 64 KiB cap".into(),
+            });
+        }
+        let mut r = BitReader::new(bytes);
+        let tag = r.read_ranged_u32(0, 8)?;
+        let msg = match tag {
+            0 => {
+                let protocol_version = r.read_u16()?;
+                let min_version = r.read_u16()?;
+                let schema_hash = r.read_u64()?;
+                let content_hash = r.read_u64()?;
+                let mode_id = r.read_u8()?;
+                let max_datagram_bytes = r.read_u16()?;
+                let mut client_nonce = [0u8; 16];
+                for b in &mut client_nonce {
+                    *b = r.read_u8()?;
+                }
+                Self::ClientHello {
+                    protocol_version,
+                    min_version,
+                    schema_hash,
+                    content_hash,
+                    mode_id,
+                    max_datagram_bytes,
+                    client_nonce,
+                }
+            }
+            1 => {
+                let chosen_version = r.read_u16()?;
+                let schema_hash = r.read_u64()?;
+                let content_hash = r.read_u64()?;
+                let tick_rate_hz = r.read_u16()?;
+                let snapshot_rate_hz = r.read_u16()?;
+                let server_tick = r.read_u64()?;
+                let mut server_nonce = [0u8; 16];
+                for b in &mut server_nonce {
+                    *b = r.read_u8()?;
+                }
+                let require_auth = r.read_bool()?;
+                Self::ServerHello {
+                    chosen_version,
+                    schema_hash,
+                    content_hash,
+                    tick_rate_hz,
+                    snapshot_rate_hz,
+                    server_tick,
+                    server_nonce,
+                    require_auth,
+                }
+            }
+            2 => {
+                let code_u8 = r.read_ranged_u32(0, 7)? as u8;
+                let code = RejectCode::from_u8(code_u8).ok_or_else(|| NetError::Malformed {
+                    reason: "invalid reject code".into(),
+                })?;
+                let raw = r.read_bytes_capped(MAX_REJECT_REASON_BYTES)?;
+                let detail = String::from_utf8(raw).map_err(|_| NetError::Malformed {
+                    reason: "reject reason must be valid UTF-8".into(),
+                })?;
+                Self::Reject { code, detail }
+            }
+            3 => {
+                let is_resume = r.read_bool()?;
+                let cap = u16::try_from(MAX_AUTH_TICKET_BYTES).unwrap_or(4096);
+                let payload = r.read_bytes_capped(cap)?;
+                Self::AuthTicket { is_resume, payload }
+            }
+            4 => {
+                let session_id = r.read_u64()?;
+                let player_id = PlayerId(r.read_u64()?);
+                let server_tick = r.read_u64()?;
+                let replication_epoch = r.read_u32()?;
+                let mut resume_secret = [0u8; 16];
+                for b in &mut resume_secret {
+                    *b = r.read_u8()?;
+                }
+                Self::Welcome {
+                    session_id,
+                    player_id,
+                    server_tick,
+                    replication_epoch,
+                    resume_secret,
+                }
+            }
+            5 => Self::ClockPing {
+                seq: r.read_u32()?,
+                client_time_ms: r.read_u64()?,
+            },
+            6 => Self::ClockPong {
+                seq: r.read_u32()?,
+                client_time_ms: r.read_u64()?,
+                server_tick: r.read_u64()?,
+                server_time_ms: r.read_u64()?,
+            },
+            7 => {
+                let seq = r.read_u32()?;
+                let tick = r.read_u64()?;
+                let cap = u16::try_from(MAX_DATAGRAM_BYTES).unwrap_or(1200);
+                let payload = r.read_bytes_capped(cap)?;
+                Self::InputFrame { seq, tick, payload }
+            }
+            8 => {
+                let seq = r.read_u32()?;
+                let epoch = r.read_u32()?;
+                let tick = r.read_u64()?;
+                let cap = u16::try_from(MAX_DATAGRAM_BYTES).unwrap_or(1200);
+                let payload = r.read_bytes_capped(cap)?;
+                Self::StateDelta {
+                    seq,
+                    epoch,
+                    tick,
+                    payload,
+                }
+            }
+            _ => {
+                return Err(NetError::Malformed {
+                    reason: format!("unknown session message tag {tag}"),
+                });
+            }
+        };
+        r.finish_exact()?;
+        Ok(msg)
+    }
+}
+
+/// Deterministic median-filtered RTT & server clock offset estimator.
+#[derive(Clone, Debug, Default)]
+pub struct ClockSync {
+    rtt_samples_ms: Vec<u64>,
+    offset_samples_ms: Vec<i64>,
+}
+
+impl ClockSync {
+    const WINDOW: usize = 7;
+
+    pub fn record_pong(&mut self, client_send_ms: u64, client_recv_ms: u64, server_time_ms: u64) {
+        let rtt = client_recv_ms.saturating_sub(client_send_ms);
+        let half = rtt / 2;
+        let est_server_now = server_time_ms.saturating_add(half);
+        let offset = est_server_now as i64 - client_recv_ms as i64;
+        if self.rtt_samples_ms.len() >= Self::WINDOW {
+            self.rtt_samples_ms.remove(0);
+            self.offset_samples_ms.remove(0);
+        }
+        self.rtt_samples_ms.push(rtt);
+        self.offset_samples_ms.push(offset);
+    }
+
+    #[must_use]
+    pub fn median_rtt_ms(&self) -> Option<u64> {
+        if self.rtt_samples_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = self.rtt_samples_ms.clone();
+        sorted.sort_unstable();
+        Some(sorted[sorted.len() / 2])
+    }
+
+    #[must_use]
+    pub fn median_offset_ms(&self) -> Option<i64> {
+        if self.offset_samples_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = self.offset_samples_ms.clone();
+        sorted.sort_unstable();
+        Some(sorted[sorted.len() / 2])
+    }
+}
+
+/// Server policy configuring exact-match handshake checks, limits, and resume expiry.
+#[derive(Clone, Debug)]
+pub struct ServerPolicy {
+    pub protocol_version: u16,
+    pub min_protocol_version: u16,
+    pub schema_hash: u64,
+    pub content_hash: u64,
+    pub mode_id: u8,
+    pub tick_rate_hz: u16,
+    pub snapshot_rate_hz: u16,
+    pub max_players: u32,
+    pub allow_unencrypted: bool,
+    pub resume_ttl_ms: u64,
+    pub rate_policy: PeerRatePolicy,
+}
+
+impl Default for ServerPolicy {
+    fn default() -> Self {
+        Self {
+            protocol_version: NET_API_VERSION,
+            min_protocol_version: NET_API_VERSION,
+            schema_hash: 0x5041_5449_4E41_0001,
+            content_hash: 1,
+            mode_id: 1,
+            tick_rate_hz: 60,
+            snapshot_rate_hz: 20,
+            max_players: 8,
+            allow_unencrypted: false,
+            resume_ttl_ms: 120_000,
+            rate_policy: PeerRatePolicy::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ResumeRecord {
+    session_id: u64,
+    player_id: PlayerId,
+    replication_epoch: u32,
+    expires_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ServerPeerSlot {
+    state: SessionState,
+    remote_label: String,
+    player_id: Option<PlayerId>,
+    session_id: Option<u64>,
+    input_replay: ReplayWindow,
+}
+
+/// Deterministic sans-I/O server session manager enforcing exact handshake, auth hooks, single-use
+/// rotated resume tokens, replay windows, and rate limits.
+pub struct ServerSessionManager {
+    policy: ServerPolicy,
+    peers: BTreeMap<PeerId, ServerPeerSlot>,
+    resume_hashes: BTreeMap<String, ResumeRecord>,
+    limiter: PeerRateLimiter,
+    next_session_id: u64,
+    nonce_counter: u64,
+    pub server_tick: u64,
+    pub dropped_pre_active: u64,
+    pub dropped_replays: u64,
+    pub dropped_rate_limited: u64,
+    pub dropped_malformed: u64,
+}
+
+impl ServerSessionManager {
+    #[must_use]
+    pub fn new(policy: ServerPolicy) -> Self {
+        let cap = usize::try_from(policy.max_players)
+            .unwrap_or(64)
+            .saturating_mul(4)
+            .max(16);
+        let limiter = PeerRateLimiter::new(policy.rate_policy, cap);
+        Self {
+            policy,
+            peers: BTreeMap::new(),
+            resume_hashes: BTreeMap::new(),
+            limiter,
+            next_session_id: 1,
+            nonce_counter: 1,
+            server_tick: 0,
+            dropped_pre_active: 0,
+            dropped_replays: 0,
+            dropped_rate_limited: 0,
+            dropped_malformed: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn peer_state(&self, peer: PeerId) -> SessionState {
+        self.peers
+            .get(&peer)
+            .map_or(SessionState::Closed, |p| p.state)
+    }
+
+    #[must_use]
+    pub fn active_players(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|p| p.state == SessionState::Active)
+            .count()
+    }
+
+    pub fn on_connected(&mut self, peer: PeerId, remote_label: String) {
+        self.peers.insert(
+            peer,
+            ServerPeerSlot {
+                state: SessionState::TransportConnecting,
+                remote_label,
+                player_id: None,
+                session_id: None,
+                input_replay: ReplayWindow::new(),
+            },
+        );
+    }
+
+    pub fn on_disconnected(&mut self, peer: PeerId) {
+        self.peers.remove(&peer);
+        self.limiter.remove_peer(peer);
+    }
+
+    fn next_secret(&mut self, seed_a: u64, seed_b: u64) -> [u8; 16] {
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        raw[8..16].copy_from_slice(&seed_a.to_le_bytes());
+        raw[16..24].copy_from_slice(&seed_b.to_le_bytes());
+        let hex = sha256_hex(&raw);
+        let mut out = [0u8; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+        }
+        out
+    }
+
+    /// Processes one inbound transport message for `peer`, emitting replies or accepted inputs.
+    pub fn on_message(
+        &mut self,
+        peer: PeerId,
+        lane: Lane,
+        bytes: &[u8],
+        now_ms: u64,
+        security: &TransportSecurity,
+        auth: &mut dyn Authenticator,
+    ) -> Result<ServerInboundOutcome, NetError> {
+        if self
+            .limiter
+            .check_inbound(peer, lane, bytes.len(), now_ms)
+            .is_err()
+        {
+            self.dropped_rate_limited += 1;
+            return Ok((Vec::new(), None));
+        }
+
+        let msg = match SessionMessage::decode(bytes) {
+            Ok(m) => m,
+            Err(_) => {
+                self.dropped_malformed += 1;
+                return Ok((Vec::new(), None));
+            }
+        };
+
+        let Some(slot) = self.peers.get(&peer).cloned() else {
+            return Ok((Vec::new(), None));
+        };
+
+        let mut replies = Vec::new();
+        let mut accepted_input = None;
+
+        match msg {
+            SessionMessage::ClientHello {
+                protocol_version,
+                min_version,
+                schema_hash,
+                content_hash,
+                mode_id,
+                ..
+            } => {
+                if lane != Lane::ControlReliable || slot.state != SessionState::TransportConnecting
+                {
+                    self.dropped_malformed += 1;
+                    return Ok((Vec::new(), None));
+                }
+                if !security.is_encrypted_or_in_process() && !self.policy.allow_unencrypted {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::UnencryptedRefused,
+                            detail: "Encrypted transport required".into(),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                if protocol_version < self.policy.min_protocol_version
+                    || self.policy.protocol_version < min_version
+                {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::UpdateRequired,
+                            detail: format!(
+                                "Protocol version mismatch (server {}, client {}..={})",
+                                self.policy.protocol_version, min_version, protocol_version
+                            ),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                if schema_hash != self.policy.schema_hash {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::SchemaMismatch,
+                            detail: "Replicated schema hash mismatch".into(),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                if content_hash != self.policy.content_hash {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::ContentMismatch,
+                            detail: "Content hash mismatch".into(),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                if mode_id != self.policy.mode_id {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::UnsupportedMode,
+                            detail: "Simulation mode mismatch".into(),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                if self.active_players() >= usize::try_from(self.policy.max_players).unwrap_or(0) {
+                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    replies.push((
+                        Lane::ControlReliable,
+                        SessionMessage::Reject {
+                            code: RejectCode::ServerFull,
+                            detail: "Server reached max player cap".into(),
+                        },
+                    ));
+                    return Ok((replies, None));
+                }
+                let server_nonce = self.next_secret(peer.0, now_ms);
+                self.peers.get_mut(&peer).unwrap().state = SessionState::Authenticating;
+                replies.push((
+                    Lane::ControlReliable,
+                    SessionMessage::ServerHello {
+                        chosen_version: self.policy.protocol_version.min(protocol_version),
+                        schema_hash: self.policy.schema_hash,
+                        content_hash: self.policy.content_hash,
+                        tick_rate_hz: self.policy.tick_rate_hz,
+                        snapshot_rate_hz: self.policy.snapshot_rate_hz,
+                        server_tick: self.server_tick,
+                        server_nonce,
+                        require_auth: true,
+                    },
+                ));
+            }
+            SessionMessage::AuthTicket { is_resume, payload } => {
+                if lane != Lane::ControlReliable || slot.state != SessionState::Authenticating {
+                    self.dropped_malformed += 1;
+                    return Ok((Vec::new(), None));
+                }
+                self.resume_hashes.retain(|_, rec| rec.expires_ms > now_ms);
+                let (session_id, player_id, epoch) = if is_resume {
+                    let digest = sha256_hex(&payload);
+                    let Some(rec) = self.resume_hashes.remove(&digest) else {
+                        self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                        replies.push((
+                            Lane::ControlReliable,
+                            SessionMessage::Reject {
+                                code: RejectCode::ResumeInvalid,
+                                detail: "Invalid or expired resume token".into(),
+                            },
+                        ));
+                        return Ok((replies, None));
+                    };
+                    (rec.session_id, rec.player_id, rec.replication_epoch + 1)
+                } else {
+                    let facts = ConnectionFacts {
+                        peer,
+                        remote_label: slot.remote_label.clone(),
+                        protocol_version: self.policy.protocol_version,
+                        schema_hash: self.policy.schema_hash,
+                        content_hash: self.policy.content_hash,
+                        security: security.clone(),
+                    };
+                    match auth.verify(&payload, &facts) {
+                        Ok(pid) => {
+                            let sid = self.next_session_id;
+                            self.next_session_id = self.next_session_id.saturating_add(1);
+                            (sid, pid, 1)
+                        }
+                        Err(refusal) => {
+                            self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                            replies.push((
+                                Lane::ControlReliable,
+                                SessionMessage::Reject {
+                                    code: RejectCode::AuthRefused,
+                                    detail: refusal.message,
+                                },
+                            ));
+                            return Ok((replies, None));
+                        }
+                    }
+                };
+                // Issue a fresh single-use 128-bit resume secret and store only its SHA-256 hash.
+                let new_secret = self.next_secret(session_id, now_ms);
+                if self.resume_hashes.len() < 4096 {
+                    self.resume_hashes.insert(
+                        sha256_hex(&new_secret),
+                        ResumeRecord {
+                            session_id,
+                            player_id,
+                            replication_epoch: epoch,
+                            expires_ms: now_ms.saturating_add(self.policy.resume_ttl_ms),
+                        },
+                    );
+                }
+                let entry = self.peers.get_mut(&peer).unwrap();
+                entry.state = SessionState::Active;
+                entry.player_id = Some(player_id);
+                entry.session_id = Some(session_id);
+                replies.push((
+                    Lane::ControlReliable,
+                    SessionMessage::Welcome {
+                        session_id,
+                        player_id,
+                        server_tick: self.server_tick,
+                        replication_epoch: epoch,
+                        resume_secret: new_secret,
+                    },
+                ));
+            }
+            SessionMessage::ClockPing {
+                seq,
+                client_time_ms,
+            } => {
+                if !matches!(
+                    slot.state,
+                    SessionState::Synchronizing | SessionState::Active
+                ) {
+                    self.dropped_pre_active += 1;
+                    return Ok((Vec::new(), None));
+                }
+                replies.push((
+                    Lane::ControlReliable,
+                    SessionMessage::ClockPong {
+                        seq,
+                        client_time_ms,
+                        server_tick: self.server_tick,
+                        server_time_ms: now_ms,
+                    },
+                ));
+            }
+            SessionMessage::InputFrame { seq, tick, payload } => {
+                if slot.state != SessionState::Active {
+                    self.dropped_pre_active += 1;
+                    return Ok((Vec::new(), None));
+                }
+                let entry = self.peers.get_mut(&peer).unwrap();
+                if !entry.input_replay.accept(seq) {
+                    self.dropped_replays += 1;
+                    return Ok((Vec::new(), None));
+                }
+                if let Some(pid) = entry.player_id {
+                    accepted_input = Some((pid, tick, payload));
+                }
+            }
+            _ => {
+                self.dropped_malformed += 1;
+            }
+        }
+
+        Ok((replies, accepted_input))
+    }
+}
+
+/// Deterministic sans-I/O client session handshake & clock sync state machine.
+pub struct ClientSession {
+    pub state: SessionState,
+    pub min_version: u16,
+    pub schema_hash: u64,
+    pub content_hash: u64,
+    pub mode_id: u8,
+    pub player_id: Option<PlayerId>,
+    pub session_id: Option<u64>,
+    pub replication_epoch: u32,
+    pub resume_secret: Option<[u8; 16]>,
+    pub last_reject: Option<(RejectCode, String)>,
+    pub clock: ClockSync,
+    pub state_replay: ReplayWindow,
+    pub dropped_replays: u64,
+    auth_ticket: Vec<u8>,
+    use_resume: bool,
+    next_input_seq: u32,
+}
+
+impl ClientSession {
+    #[must_use]
+    pub fn new(schema_hash: u64, content_hash: u64, mode_id: u8, auth_ticket: Vec<u8>) -> Self {
+        Self {
+            state: SessionState::Closed,
+            min_version: NET_API_VERSION,
+            schema_hash,
+            content_hash,
+            mode_id,
+            player_id: None,
+            session_id: None,
+            replication_epoch: 0,
+            resume_secret: None,
+            last_reject: None,
+            clock: ClockSync::default(),
+            state_replay: ReplayWindow::new(),
+            dropped_replays: 0,
+            auth_ticket,
+            use_resume: false,
+            next_input_seq: 1,
+        }
+    }
+
+    /// Configures the next handshake attempt to present the rotated single-use resume secret.
+    pub fn prepare_resume(&mut self, secret: [u8; 16]) {
+        self.resume_secret = Some(secret);
+        self.use_resume = true;
+        self.state = SessionState::Closed;
+        self.last_reject = None;
+    }
+
+    /// Starts the handshake by returning the initial `ClientHello` message.
+    pub fn begin_handshake(&mut self, client_nonce: [u8; 16]) -> SessionMessage {
+        self.state = SessionState::HelloSent;
+        SessionMessage::ClientHello {
+            protocol_version: NET_API_VERSION,
+            min_version: self.min_version,
+            schema_hash: self.schema_hash,
+            content_hash: self.content_hash,
+            mode_id: self.mode_id,
+            max_datagram_bytes: u16::try_from(MAX_DATAGRAM_BYTES).unwrap_or(1200),
+            client_nonce,
+        }
+    }
+
+    /// Builds a sequenced `InputFrame` once `Active`.
+    pub fn make_input_frame(&mut self, tick: u64, payload: Vec<u8>) -> Option<SessionMessage> {
+        if self.state != SessionState::Active {
+            return None;
+        }
+        let seq = self.next_input_seq;
+        self.next_input_seq = self.next_input_seq.wrapping_add(1);
+        Some(SessionMessage::InputFrame { seq, tick, payload })
+    }
+
+    /// Processes an inbound message from the server, returning optional reply or accepted state delta.
+    pub fn on_message(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<ClientInboundOutcome, NetError> {
+        let msg = SessionMessage::decode(bytes)?;
+        match msg {
+            SessionMessage::ServerHello {
+                chosen_version,
+                schema_hash,
+                content_hash,
+                ..
+            } => {
+                if self.state != SessionState::HelloSent {
+                    return Ok((None, None));
+                }
+                if chosen_version < self.min_version
+                    || schema_hash != self.schema_hash
+                    || content_hash != self.content_hash
+                {
+                    self.state = SessionState::Failed;
+                    return Err(NetError::Rejected {
+                        code: "downgrade_or_mismatch",
+                        detail: "ServerHello violated version floor or schema hash".into(),
+                    });
+                }
+                self.state = SessionState::Authenticating;
+                let ticket = if self.use_resume
+                    && let Some(sec) = self.resume_secret
+                {
+                    SessionMessage::AuthTicket {
+                        is_resume: true,
+                        payload: sec.to_vec(),
+                    }
+                } else {
+                    SessionMessage::AuthTicket {
+                        is_resume: false,
+                        payload: self.auth_ticket.clone(),
+                    }
+                };
+                Ok((Some((Lane::ControlReliable, ticket)), None))
+            }
+            SessionMessage::Welcome {
+                session_id,
+                player_id,
+                replication_epoch,
+                resume_secret,
+                ..
+            } => {
+                if self.state != SessionState::Authenticating {
+                    return Ok((None, None));
+                }
+                self.session_id = Some(session_id);
+                self.player_id = Some(player_id);
+                self.replication_epoch = replication_epoch;
+                self.resume_secret = Some(resume_secret);
+                self.use_resume = false;
+                self.state = SessionState::Active;
+                Ok((
+                    Some((
+                        Lane::ControlReliable,
+                        SessionMessage::ClockPing {
+                            seq: 1,
+                            client_time_ms: now_ms,
+                        },
+                    )),
+                    None,
+                ))
+            }
+            SessionMessage::Reject { code, detail } => {
+                self.state = SessionState::Failed;
+                self.last_reject = Some((code, detail));
+                Ok((None, None))
+            }
+            SessionMessage::ClockPong {
+                client_time_ms,
+                server_time_ms,
+                ..
+            } => {
+                self.clock
+                    .record_pong(client_time_ms, now_ms, server_time_ms);
+                Ok((None, None))
+            }
+            SessionMessage::StateDelta {
+                seq,
+                epoch,
+                tick,
+                payload,
+            } => {
+                if self.state != SessionState::Active || epoch != self.replication_epoch {
+                    return Ok((None, None));
+                }
+                if !self.state_replay.accept(seq) {
+                    self.dropped_replays += 1;
+                    return Ok((None, None));
+                }
+                Ok((None, Some((tick, payload))))
+            }
+            _ => Ok((None, None)),
+        }
+    }
+}

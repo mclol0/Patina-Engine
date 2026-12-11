@@ -1,7 +1,39 @@
 #![forbid(unsafe_code)]
-//! Game-agnostic binary WebSocket transport with identical API on native desktop (`tungstenite`)
-//! and browser (`web_sys::WebSocket`): connect, exponential-backoff reconnect, bounded send queue
-//! with back-pressure, and connection lifecycle events.
+//! Game-agnostic Patina networking foundation (`engine_net`):
+//! - Versioned public traits (`traits`: `TransportAdapter`, `SimulationMode`, `NetCodec`, `Authenticator`)
+//! - Bounded zero-panic bitpacking codec (`bitstream`: `BitWriter`, `BitReader`)
+//! - Deterministic token-bucket rate limiters & sliding replay windows (`limits`)
+//! - Exact-match versioned session handshake & single-use rotated resume tokens (`session`)
+//! - Seeded adverse-network simulator (`sim_transport`) & conformance test kit (`conformance`)
+//! - One-line game-named presets (`presets`: `Net::single()`, `coop()`, `fps()`, `rollback()`, `rts()`, `turn_based()`, `mmo()`, `custom()`)
+//! - Cross-platform binary WebSocket fallback (`WsClient`) and in-process `LoopbackTransport`.
+
+pub mod bitstream;
+pub mod conformance;
+pub mod limits;
+pub mod presets;
+pub mod session;
+pub mod sim_transport;
+pub mod traits;
+
+pub use bitstream::{BitReader, BitWriter, bits_required};
+pub use conformance::{ConformanceReport, run_conformance_profile};
+pub use limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow, TokenBucket};
+pub use presets::{
+    HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
+    TransportKind, WarningSeverity,
+};
+pub use session::{
+    ClientSession, ClockSync, RejectCode, ServerPolicy, ServerSessionManager, SessionMessage,
+    SessionState,
+};
+pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
+pub use traits::{
+    AllowAllLocalAuth, AuthRefusal, Authenticator, AuthorityModel, CodecLimits, ConnectionFacts,
+    Lane, MAX_AUTH_TICKET_BYTES, MAX_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES, NET_API_VERSION,
+    NetCodec, NetError, PeerId, PlayerId, SimulationMode, TransportAdapter, TransportEvent,
+    TransportSecurity, TransportStats,
+};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -121,11 +153,16 @@ impl WsClient {
         self.shared = Arc::clone(&shared);
         self.config = Some(config.clone());
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         spawn_native_ws_worker(config, shared);
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         spawn_web_ws(config, shared);
+
+        #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+        {
+            let _ = (config, shared);
+        }
     }
 
     /// Queues a raw binary frame for transmission, returning `Err(WsError::SendQueueFull)` on back-pressure.
@@ -170,7 +207,7 @@ impl WsClient {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     use std::net::TcpStream;
     use std::time::Duration;
@@ -272,7 +309,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     });
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
@@ -474,7 +511,7 @@ mod tests {
         assert_eq!(compute_backoff_ms(10, 250, 4000), 4000);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn websocket_echo_roundtrip_and_backpressure() {
         use std::net::TcpListener;

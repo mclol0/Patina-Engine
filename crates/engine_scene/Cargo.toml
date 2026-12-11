@@ -20,6 +20,7 @@ ai = ["dep:engine_ai"]
 timeline = ["dep:engine_timeline"]
 terrain = ["dep:engine_terrain", "nav"]
 nav = ["dep:engine_nav"]
+net = ["dep:engine_net"]
 save = ["dep:engine_save"]
 
 [dependencies]
@@ -29,6 +30,7 @@ engine_ai = { workspace = true, optional = true }
 engine_timeline = { workspace = true, optional = true }
 engine_terrain = { workspace = true, optional = true }
 engine_nav = { workspace = true, optional = true }
+engine_net = { workspace = true, optional = true }
 engine_save = { workspace = true, optional = true }
 engine_core.workspace = true
 engine_ecs.workspace = true

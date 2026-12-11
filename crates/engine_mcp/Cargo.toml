@@ -24,8 +24,9 @@ engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
 engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
 engine_nav.workspace = true
+engine_net.workspace = true
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
-engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "save", "nav", "terrain", "ai", "material-authoring", "accessibility"] }
+engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "save", "nav", "net", "terrain", "ai", "material-authoring", "accessibility"] }
 engine_save.workspace = true
 glam.workspace = true
 serde.workspace = true

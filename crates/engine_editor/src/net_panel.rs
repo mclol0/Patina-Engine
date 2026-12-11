@@ -1,0 +1,161 @@
+//! Studio Networking Preset Cards, live honesty/security warnings, and adverse-network
+//! conformance runner bound directly to `scene.properties.network_session` via shared undoable
+//! commands (parity with MCP `net_preset` and `Net::*()` Rust builders).
+use crate::StudioState;
+use egui::{Color32, RichText, Ui};
+use engine_net::{
+    ConformanceReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, WarningSeverity,
+    run_conformance_profile,
+};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(crate) struct Panel {
+    profile: Option<NetProfile>,
+    last_report: Option<ConformanceReport>,
+}
+
+impl Panel {
+    pub(crate) fn draw(&mut self, ui: &mut Ui, studio: &mut StudioState, current: &Value) {
+        let active_cfg: Option<NetPresetConfig> = if current.is_null() {
+            None
+        } else {
+            serde_json::from_value(current.clone()).ok()
+        };
+
+        ui.collapsing("Networking presets & conformance", |ui| {
+            ui.label("Pick a game-type preset (applied through shared undoable scene history):");
+            ui.horizontal_wrapped(|ui| {
+                for card in PRESET_CARDS {
+                    let selected = active_cfg
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.mode == card.mode);
+                    let resp = ui
+                        .selectable_label(selected, card.title)
+                        .on_hover_text(format!("{}\n\nNote: {}", card.summary, card.honesty_note));
+                    if resp.clicked()
+                        && let Some(cfg) = Net::from_slug(card.id)
+                    {
+                        studio.last_error_banner = studio
+                            .set_scene_property(engine_scene::net::FIELD, Some(json!(cfg)))
+                            .err()
+                            .map(|e| e.to_string());
+                    }
+                }
+            });
+
+            if let Some(cfg) = &active_cfg {
+                ui.separator();
+                ui.label(format!(
+                    "Mode: {:?} · Transport: {:?} · Hosting: {:?} · Players: {} · Tick: {} Hz · Snap: {} Hz",
+                    cfg.mode,
+                    cfg.transport,
+                    cfg.hosting,
+                    cfg.max_players,
+                    cfg.sim_tick_hz,
+                    cfg.snapshot_hz
+                ));
+                let warnings = cfg.warnings();
+                if warnings.is_empty() {
+                    ui.label(
+                        RichText::new("No standing configuration warnings.")
+                            .color(Color32::from_rgb(108, 224, 152)),
+                    );
+                } else {
+                    for w in warnings {
+                        let col = match w.severity {
+                            WarningSeverity::Error => Color32::from_rgb(248, 113, 113),
+                            WarningSeverity::Warning => Color32::from_rgb(251, 191, 36),
+                            WarningSeverity::Info => Color32::from_rgb(147, 197, 253),
+                        };
+                        ui.label(
+                            RichText::new(format!("[{}] {}", w.code, w.message)).color(col),
+                        );
+                        ui.small(format!("Fix: {}", w.fix_hint));
+                    }
+                }
+            }
+
+            ui.separator();
+            let mut chosen = self.profile.unwrap_or(NetProfile::WifiJitter);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_label("Adverse profile")
+                    .selected_text(format!("{chosen:?}"))
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            NetProfile::InProcess,
+                            NetProfile::Lan,
+                            NetProfile::GoodBroadband,
+                            NetProfile::WifiJitter,
+                            NetProfile::BadMobile,
+                            NetProfile::Satellite,
+                            NetProfile::DegradedWebSocket,
+                        ] {
+                            ui.selectable_value(&mut chosen, p, format!("{p:?}"));
+                        }
+                    });
+                self.profile = Some(chosen);
+                if ui.button("Run conformance check").clicked() {
+                    self.last_report = Some(run_conformance_profile(chosen, 0xC0DE_2026));
+                }
+            });
+
+            if let Some(r) = &self.last_report {
+                let col = if r.passed {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{:?}: {} · {} B/input · {} ns/pkt · rx {}/{} · RTT {:?} ms",
+                        r.profile,
+                        if r.passed { "PASS" } else { "FAIL" },
+                        r.bytes_per_input_packet,
+                        r.codec_ns_per_packet,
+                        r.inputs_received,
+                        r.inputs_sent,
+                        r.median_rtt_ms
+                    ))
+                    .color(col),
+                );
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_net_panel_switches_presets_reports_warnings_and_undoes() {
+        let mut studio = StudioState::new_with_sample();
+        let fps_listen = Net::fps().players(16).listen();
+        studio
+            .set_scene_property(engine_scene::net::FIELD, Some(json!(fps_listen)))
+            .unwrap();
+        let stored: NetPresetConfig =
+            serde_json::from_value(studio.doc.properties[engine_scene::net::FIELD].clone())
+                .unwrap();
+        assert!(
+            stored
+                .warnings()
+                .iter()
+                .any(|w| w.code == "fps_listen_host_untrusted")
+        );
+
+        // Render headless UI cleanly.
+        let mut panel = Panel::default();
+        let current = studio.doc.properties[engine_scene::net::FIELD].clone();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            panel.draw(ui, &mut studio, &current);
+        });
+        output.textures_delta.clear();
+
+        // Undo reverts scene property cleanly.
+        studio.undo().unwrap();
+        assert!(!studio.doc.properties.contains_key(engine_scene::net::FIELD));
+    }
+}

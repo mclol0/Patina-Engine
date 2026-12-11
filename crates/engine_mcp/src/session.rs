@@ -584,6 +584,32 @@ impl Session {
                 Ok(report)
             }
             "ui_accessibility" => crate::accessibility::read(&self.doc, args),
+            "net_preset" => match crate::net::prepare(&self.doc, args, self.writable())? {
+                crate::net::Action::Respond(v) => Ok(v),
+                crate::net::Action::ApplyPreset {
+                    preset,
+                    expected_revision,
+                    dry_run,
+                    config,
+                } => {
+                    let warnings = config.warnings();
+                    let tx = json!({
+                        "label": format!("Set networking preset `{preset}`"),
+                        "expected_revision": expected_revision,
+                        "dry_run": dry_run,
+                        "edits": [{
+                            "op": "scene.property.set",
+                            "field": engine_scene::net::FIELD,
+                            "value": config,
+                        }],
+                    });
+                    let mut receipt = self.transaction(tx)?;
+                    receipt["preset"] = json!(preset);
+                    receipt["settings"] = json!(config);
+                    receipt["warnings"] = json!(warnings);
+                    Ok(receipt)
+                }
+            },
             "ai_explain" => self.ai.explain(args),
             "timeline_sample" => {
                 crate::timeline::sample(&self.doc, &self.registry, &self.prefabs, args)

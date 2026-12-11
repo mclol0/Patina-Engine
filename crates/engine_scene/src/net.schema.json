@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": { "type": "boolean" },
+    "mode": {
+      "type": "string",
+      "enum": ["single", "coop", "fps", "rollback", "rts_lockstep", "turn_based", "mmo_sharded", "custom"]
+    },
+    "transport": {
+      "type": "string",
+      "enum": ["in_process", "auto_quic_web_transport", "web_socket_fallback", "custom"]
+    },
+    "hosting": {
+      "type": "string",
+      "enum": ["offline", "listen", "dedicated", "peer_to_peer", "sharded_cluster"]
+    },
+    "max_players": { "type": "integer", "minimum": 1, "maximum": 10000 },
+    "sim_tick_hz": { "type": "integer", "minimum": 1, "maximum": 240 },
+    "snapshot_hz": { "type": "integer", "minimum": 0, "maximum": 240 },
+    "view_radius": { "type": "number", "minimum": 0, "maximum": 1000000 },
+    "max_visible_entities": { "type": "integer", "minimum": 1, "maximum": 10000 },
+    "rewind_budget_ms": { "type": "integer", "minimum": 0, "maximum": 500 },
+    "allow_ws_fallback": { "type": "boolean" },
+    "allow_unencrypted_transport": { "type": "boolean" },
+    "unencrypted_reason": { "type": "string", "maxLength": 256 },
+    "max_down_kbps_budget": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+    "schema_hash": { "type": "integer", "minimum": 0 }
+  }
+}

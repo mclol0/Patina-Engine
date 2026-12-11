@@ -1,0 +1,120 @@
+use super::*;
+use engine_net::{HostingKind, Net, NetPresetConfig, SimModeKind};
+
+#[test]
+fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("NetStage", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+
+    let mut c = Client::new(root.path(), true);
+
+    // 1. tools/list remains compact (< 32 KiB) and docs_search finds network_session.
+    let tools_list = c.rpc("tools/list", json!({}));
+    assert!(
+        serde_json::to_vec(&tools_list).unwrap().len() < 32 * 1024,
+        "tools/list exceeded 32 KiB budget"
+    );
+    let docs = c.call("docs_search", json!({"query": "networking"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["field"] == "network_session")
+    );
+
+    // 2. List all 7 preset cards.
+    let listed = c.call("net_preset", json!({"op": "list"}), true);
+    assert_eq!(listed["presets"].as_array().unwrap().len(), 7);
+    assert!(listed["current"].is_null());
+
+    // 3. Dry-run and commit the RTS preset via net_preset, checking honesty warning and undo/redo.
+    let dry = c.call(
+        "net_preset",
+        json!({"op": "set_preset", "preset": "rts", "expected_revision": "0", "dry_run": true}),
+        true,
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["preset"], "rts");
+    assert!(
+        dry["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "rts_fog_not_secret")
+    );
+    let committed = c.call(
+        "net_preset",
+        json!({"op": "set_preset", "preset": "rts", "expected_revision": "0", "dry_run": false}),
+        true,
+    );
+    assert_eq!(committed["revision"], "1");
+
+    // 4. Edit reflected scene.properties.network_session directly via transaction_apply; reject invalid unencrypted.
+    let mut bad_plain = Net::coop();
+    bad_plain.allow_unencrypted_transport = true;
+    bad_plain.unencrypted_reason.clear();
+    c.call(
+        "transaction_apply",
+        json!({
+            "label": "Invalid unencrypted without reason",
+            "expected_revision": "1",
+            "dry_run": false,
+            "edits": [{
+                "op": "scene.property.set",
+                "field": "network_session",
+                "value": bad_plain
+            }]
+        }),
+        false,
+    );
+
+    let fps_listen = Net::fps().players(16).listen();
+    c.call(
+        "transaction_apply",
+        json!({
+            "label": "Switch to FPS listen",
+            "expected_revision": "1",
+            "dry_run": false,
+            "edits": [{
+                "op": "scene.property.set",
+                "field": "network_session",
+                "value": fps_listen
+            }]
+        }),
+        true,
+    );
+    let after = c.call("net_preset", json!({"op": "list"}), true);
+    let parsed: NetPresetConfig = serde_json::from_value(after["current"].clone()).unwrap();
+    assert_eq!(parsed.mode, SimModeKind::Fps);
+    assert_eq!(parsed.hosting, HostingKind::Listen);
+    assert!(
+        after["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "fps_listen_host_untrusted")
+    );
+
+    // Undo reverts back to RTS cleanly.
+    c.call("undo", json!({"expected_revision": "2"}), true);
+    let undone = c.call("net_preset", json!({"op": "list"}), true);
+    assert_eq!(undone["current"]["mode"], "rts_lockstep");
+
+    // 5. Run adverse-network conformance kit over MCP.
+    let report = c.call(
+        "net_preset",
+        json!({"op": "conformance", "profile": "bad_mobile", "seed": 4242}),
+        true,
+    );
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["plaintext_refused_ok"], true);
+    assert_eq!(report["auth_refusal_ok"], true);
+    assert_eq!(report["version_and_schema_reject_ok"], true);
+    assert_eq!(report["resume_rotation_ok"], true);
+    assert!(report["hostile_inputs_shed"].as_u64().unwrap() >= 5);
+    assert!(report["duplicates_dropped"].as_u64().unwrap() >= 1);
+    assert!(report["rate_limited_dropped"].as_u64().unwrap() >= 1);
+}
