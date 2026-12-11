@@ -125,6 +125,7 @@ fn sprite(
         linear: Mat2::IDENTITY,
         sort_key: SpriteSortKey::new(layer, None, y),
         stable_id: id,
+        mask_interaction: Default::default(),
     }
 }
 

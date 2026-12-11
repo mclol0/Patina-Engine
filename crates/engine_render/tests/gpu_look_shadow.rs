@@ -120,6 +120,7 @@ fn build_fixture(include_actors: bool, scale: f32) -> Fixture {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 0.0, 0),
             stable_id: 1,
+            mask_interaction: Default::default(),
         },
         // 4x4 magenta GROUND decal inside caster A's shadow (`x = 8..12, y = 20..24`), clear of actor texels.
         ExtractedSprite {
@@ -134,6 +135,7 @@ fn build_fixture(include_actors: bool, scale: f32) -> Fixture {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 1.0, 1),
             stable_id: 2,
+            mask_interaction: Default::default(),
         },
     ];
 
@@ -164,6 +166,7 @@ fn build_fixture(include_actors: bool, scale: f32) -> Fixture {
                 linear: Mat2::from_diagonal(Vec2::splat(scale)),
                 sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, pos.y),
                 stable_id: sid,
+                mask_interaction: Default::default(),
             });
             casters.push(ExtractedShadowCaster {
                 sprite: idx,
@@ -568,6 +571,7 @@ fn shadow_mask_and_resolved_ground_are_uniform_art_blocks_at_density_2_and_3() {
                         linear: Mat2::IDENTITY,
                         sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 0.0, 0),
                         stable_id: 1,
+                        mask_interaction: Default::default(),
                     },
                     ExtractedSprite {
                         image: decal_img,
@@ -581,6 +585,7 @@ fn shadow_mask_and_resolved_ground_are_uniform_art_blocks_at_density_2_and_3() {
                         linear: Mat2::IDENTITY,
                         sort_key: SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, 1.0, 1),
                         stable_id: 2,
+                        mask_interaction: Default::default(),
                     },
                 ];
                 let mut casters = Vec::new();
@@ -625,6 +630,7 @@ fn shadow_mask_and_resolved_ground_are_uniform_art_blocks_at_density_2_and_3() {
                             linear: Mat2::from_diagonal(Vec2::splat(scale)),
                             sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, pos.y),
                             stable_id: sid,
+                            mask_interaction: Default::default(),
                         });
                         casters.push(ExtractedShadowCaster {
                             sprite: idx,

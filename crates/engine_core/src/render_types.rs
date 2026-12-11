@@ -90,6 +90,220 @@ impl YSort {
     }
 }
 
+/// Highest valid hardware stencil mask channel index (`0..=7`, one bit per channel).
+pub const MAX_MASK_CHANNEL: u8 = 7;
+
+/// Groups an entity and its `Parent` descendants (or entities sharing a non-zero `group_id`)
+/// into one atomic 2D draw block so outside sprites can never interleave between members.
+///
+/// Outside the group, all members sort together at the group's `(layer, elevation, foot_y, order)`;
+/// inside the group, members sort by their own `(RenderLayer, YSort, world_y)` in deterministic
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SortingGroup {
+    /// Outer render layer where the group is placed.
+    pub layer: RenderLayer,
+    /// Outer tie-breaking order among groups and sprites sharing `(layer, elevation, foot_y)`.
+    pub order: i16,
+    /// Shared scene group identifier (`0` scopes to this entity and its `Parent` descendants;
+    /// non-zero groups all entities carrying the same `group_id`).
+    pub group_id: u32,
+    /// When `true` (default), all members inherit the group root/anchor's `(elevation, foot_y)`
+    /// for outer sorting so outside actors cannot split the group. When `false`, members still
+    /// share `layer` and `order` override while keeping their individual `foot_y`.
+    pub sort_at_root: bool,
+}
+
+impl Default for SortingGroup {
+    fn default() -> Self {
+        Self {
+            layer: RenderLayer::ACTORS,
+            order: 0,
+            group_id: 0,
+            sort_at_root: true,
+        }
+    }
+}
+
+impl SortingGroup {
+    /// Creates a hierarchy-scoped sorting group at `layer` and `order` (`sort_at_root = true`).
+    pub const fn new(layer: RenderLayer, order: i16) -> Self {
+        Self {
+            layer,
+            order,
+            group_id: 0,
+            sort_at_root: true,
+        }
+    }
+
+    /// Creates a shared-ID sorting group for flat scene entities carrying `group_id`.
+    pub const fn shared(group_id: u32, layer: RenderLayer, order: i16) -> Self {
+        Self {
+            layer,
+            order,
+            group_id,
+            sort_at_root: true,
+        }
+    }
+
+    /// Builder: controls whether outer Y-sorting pins all members to the group root/anchor.
+    #[must_use]
+    pub const fn with_sort_at_root(mut self, sort_at_root: bool) -> Self {
+        self.sort_at_root = sort_at_root;
+        self
+    }
+}
+
+/// Marks a `Sprite` entity as a 2D hardware stencil mask cutout on one of the 8 independent
+/// mask channels (`0..=7`).
+///
+/// Any texel of the entity's sprite whose alpha (or palette slot alpha) is strictly greater than
+/// `alpha_cutoff` writes its channel bit (`1 << channel`) to the scene stencil buffer before
+/// sprites draw. By default (`draw_sprite = false`), the mask sprite itself writes stencil only
+/// and does not paint visible color pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpriteMask {
+    /// Minimum texel alpha (exclusive) required to mark a pixel as inside the mask (`0.0..=1.0`).
+    pub alpha_cutoff: f32,
+    /// Independent mask bit channel (`0..=7`; clamped to `MAX_MASK_CHANNEL`).
+    pub channel: u8,
+    /// Whether this mask writes to the stencil buffer.
+    pub enabled: bool,
+    /// When `false` (default), the entity writes stencil only; when `true`, its sprite also
+    /// renders color normally.
+    pub draw_sprite: bool,
+}
+
+impl Default for SpriteMask {
+    fn default() -> Self {
+        Self {
+            alpha_cutoff: 0.5,
+            channel: 0,
+            enabled: true,
+            draw_sprite: false,
+        }
+    }
+}
+
+impl SpriteMask {
+    /// Creates an enabled stencil-only mask on `channel` with `alpha_cutoff = 0.5`.
+    pub const fn new(channel: u8) -> Self {
+        Self {
+            alpha_cutoff: 0.5,
+            channel: if channel > MAX_MASK_CHANNEL {
+                MAX_MASK_CHANNEL
+            } else {
+                channel
+            },
+            enabled: true,
+            draw_sprite: false,
+        }
+    }
+
+    /// Builder: sets the alpha threshold in `0.0..=1.0`.
+    #[must_use]
+    pub const fn with_alpha_cutoff(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = cutoff;
+        self
+    }
+
+    /// Builder: sets whether the mask's own sprite is also drawn to the colour buffer.
+    #[must_use]
+    pub const fn with_draw_sprite(mut self, draw_sprite: bool) -> Self {
+        self.draw_sprite = draw_sprite;
+        self
+    }
+
+    /// Clamped hardware stencil channel (`0..=7`).
+    pub const fn clamped_channel(&self) -> u8 {
+        if self.channel > MAX_MASK_CHANNEL {
+            MAX_MASK_CHANNEL
+        } else {
+            self.channel
+        }
+    }
+
+    /// Clamped alpha cutoff in `0.0..=1.0` (NaN maps to `0.5`).
+    pub fn clamped_alpha_cutoff(&self) -> f32 {
+        if self.alpha_cutoff.is_finite() {
+            self.alpha_cutoff.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    }
+}
+
+/// How a 2D sprite interacts with active [`SpriteMask`] cutouts on its chosen mask channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskInteraction {
+    /// Ignore sprite masks (default).
+    #[default]
+    None,
+    /// Draw only pixels covered by an active [`SpriteMask`] on the matching channel.
+    VisibleInsideMask,
+    /// Draw only pixels outside every active [`SpriteMask`] on the matching channel.
+    VisibleOutsideMask,
+}
+
+/// Per-sprite (or inherited from an ancestor [`SortingGroup`]) stencil mask interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpriteMaskInteraction {
+    /// Inside/outside/none stencil test mode.
+    pub mode: MaskInteraction,
+    /// Independent mask bit channel (`0..=7`; clamped to `MAX_MASK_CHANNEL`).
+    pub channel: u8,
+}
+
+impl SpriteMaskInteraction {
+    /// Unmasked default interaction.
+    pub const NONE: Self = Self {
+        mode: MaskInteraction::None,
+        channel: 0,
+    };
+
+    /// Visible only inside masks writing `channel`.
+    pub const fn visible_inside(channel: u8) -> Self {
+        Self {
+            mode: MaskInteraction::VisibleInsideMask,
+            channel: if channel > MAX_MASK_CHANNEL {
+                MAX_MASK_CHANNEL
+            } else {
+                channel
+            },
+        }
+    }
+
+    /// Visible only outside masks writing `channel`.
+    pub const fn visible_outside(channel: u8) -> Self {
+        Self {
+            mode: MaskInteraction::VisibleOutsideMask,
+            channel: if channel > MAX_MASK_CHANNEL {
+                MAX_MASK_CHANNEL
+            } else {
+                channel
+            },
+        }
+    }
+
+    /// Clamped hardware stencil channel (`0..=7`).
+    pub const fn clamped_channel(&self) -> u8 {
+        if self.channel > MAX_MASK_CHANNEL {
+            MAX_MASK_CHANNEL
+        } else {
+            self.channel
+        }
+    }
+
+    /// True when the sprite must be tested against the stencil buffer.
+    pub const fn is_masked(&self) -> bool {
+        !matches!(self.mode, MaskInteraction::None)
+    }
+}
+
 /// Whole-number pixel-art scaling modes for the low-resolution internal render target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ScalingMode {
@@ -475,5 +689,37 @@ mod tests {
             lower_elev.sort_key(RenderLayer::ACTORS, 999.0)
                 < upper_elev.sort_key(RenderLayer::ACTORS, -999.0)
         );
+    }
+
+    #[test]
+    fn sorting_group_and_sprite_mask_round_trip_with_fixed_width_clamping() {
+        let group = SortingGroup::shared(42, RenderLayer::OVERHEAD, -3).with_sort_at_root(false);
+        let group_json = serde_json::to_string(&group).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SortingGroup>(&group_json).unwrap(),
+            group
+        );
+
+        let mask = SpriteMask::new(9)
+            .with_alpha_cutoff(0.25)
+            .with_draw_sprite(true);
+        assert_eq!(mask.clamped_channel(), MAX_MASK_CHANNEL);
+        assert_eq!(mask.clamped_alpha_cutoff(), 0.25);
+        let mask_json = serde_json::to_string(&mask).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SpriteMask>(&mask_json).unwrap(),
+            mask
+        );
+
+        let inside = SpriteMaskInteraction::visible_inside(3);
+        assert!(inside.is_masked());
+        assert_eq!(inside.clamped_channel(), 3);
+        let inside_json = serde_json::to_string(&inside).unwrap();
+        assert!(inside_json.contains("visible_inside_mask"));
+        assert_eq!(
+            serde_json::from_str::<SpriteMaskInteraction>(&inside_json).unwrap(),
+            inside
+        );
+        assert!(!SpriteMaskInteraction::NONE.is_masked());
     }
 }

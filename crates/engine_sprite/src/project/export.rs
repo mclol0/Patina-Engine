@@ -359,6 +359,11 @@ pub fn export_scene(
                     | "engine.visibility"
                     | "engine.name"
                     | "engine.animator"
+                    | "engine.render_layer"
+                    | "engine.ysort"
+                    | "engine.sorting_group"
+                    | "engine.sprite_mask"
+                    | "engine.sprite_mask_interaction"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",

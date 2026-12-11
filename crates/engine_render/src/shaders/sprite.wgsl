@@ -72,3 +72,27 @@ fn fs_palette(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     return color;
 }
+
+// Stencil-only sprite mask cutouts: alpha threshold travels in `in.tint.a` while the pipeline
+// disables colour writes (`ColorWrites::empty()`) and writes the target channel bit to stencil.
+@fragment
+fn fs_mask(in: VertexOutput) -> @location(0) vec4<f32> {
+    let alpha = textureSample(sprite_texture, sprite_sampler, in.uv).a;
+    if (alpha <= in.tint.a) {
+        discard;
+    }
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_mask_palette(in: VertexOutput) -> @location(0) vec4<f32> {
+    let index = textureSample(sprite_texture, sprite_sampler, in.uv).r;
+    let size = vec2<i32>(textureDimensions(palette_texture));
+    let slot = clamp(i32(round(index * 255.0)), 0, size.x - 1);
+    let row = clamp(i32(round(in.palette_row)), 0, size.y - 1);
+    let alpha = textureLoad(palette_texture, vec2<i32>(slot, row), 0).a;
+    if (alpha <= in.tint.a) {
+        discard;
+    }
+    return vec4<f32>(0.0);
+}

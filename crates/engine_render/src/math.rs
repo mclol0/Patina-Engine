@@ -423,6 +423,12 @@ pub fn ordered_f32_bits(value: f32) -> u32 {
 /// Deterministic draw-order key: `RenderLayer`, then `elevation`, then foot-pivot `y`
 /// (larger `y` = nearer the viewer = drawn later), then `z_bias`.
 ///
+/// When an entity belongs to a [`engine_core::SortingGroup`], the outer `(layer, elevation,
+/// foot_y, z_bias)` comes from the group root/anchor, `group_token` keeps every member of the
+/// group atomic (even against another group at the exact same outer key), and the inner key
+/// orders members strictly inside the group. Ungrouped sprites carry `group_token = 0` and
+/// zeroed inner fields, preserving bit-identical legacy sorting.
+///
 /// Floats are compared exactly (no quantisation), and negative coordinates sort correctly.
 /// Ties are broken by the batcher with the texture id and then a stable per-entity id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -431,21 +437,31 @@ pub struct SpriteSortKey {
     elevation: u32,
     foot_y: u32,
     z_bias: i16,
+    group_token: u64,
+    inner_layer: i16,
+    inner_elevation: u32,
+    inner_foot_y: u32,
+    inner_z_bias: i16,
 }
 
 impl SpriteSortKey {
-    /// Builds a key from raw parts.
+    /// Builds an ungrouped key from raw parts.
     pub fn from_parts(layer: i16, elevation: f32, foot_y: f32, z_bias: i16) -> Self {
         Self {
             layer,
             elevation: ordered_f32_bits(elevation),
             foot_y: ordered_f32_bits(foot_y),
             z_bias,
+            group_token: 0,
+            inner_layer: 0,
+            inner_elevation: 0,
+            inner_foot_y: 0,
+            inner_z_bias: 0,
         }
     }
 
-    /// Key for an entity at world `y`. Without a `YSort` the sprite still sorts by its `y`
-    /// with elevation `0` and no bias; with one, `foot_offset_y`, `elevation` and `z_bias`
+    /// Key for an ungrouped entity at world `y`. Without a `YSort` the sprite still sorts by its
+    /// `y` with elevation `0` and no bias; with one, `foot_offset_y`, `elevation` and `z_bias`
     /// apply.
     pub fn new(layer: RenderLayer, ysort: Option<&YSort>, world_y: f32) -> Self {
         match ysort {
@@ -456,14 +472,36 @@ impl SpriteSortKey {
         }
     }
 
-    /// Render layer component of the key.
+    /// Builds an atomic [`engine_core::SortingGroup`] key: sorts against the outside world using
+    /// `outer` and `group_token` (clamped to `>= 1` so grouped entries never share token `0` with
+    /// ungrouped sprites), then sorts members inside the group by `inner`.
+    pub fn in_group(outer: Self, group_token: u64, inner: Self) -> Self {
+        Self {
+            layer: outer.layer,
+            elevation: outer.elevation,
+            foot_y: outer.foot_y,
+            z_bias: outer.z_bias,
+            group_token: group_token.max(1),
+            inner_layer: inner.layer,
+            inner_elevation: inner.elevation,
+            inner_foot_y: inner.foot_y,
+            inner_z_bias: inner.z_bias,
+        }
+    }
+
+    /// Render layer component of the key (outer group layer when grouped).
     pub fn layer(&self) -> i16 {
         self.layer
     }
 
-    /// Z-bias component of the key.
+    /// Z-bias component of the outer key (group order when grouped).
     pub fn z_bias(&self) -> i16 {
         self.z_bias
+    }
+
+    /// Atomic sorting-group token (`0` for ungrouped sprites, `>= 1` for grouped members).
+    pub fn group_token(&self) -> u64 {
+        self.group_token
     }
 }
 
@@ -961,6 +999,47 @@ mod tests {
         assert!(actor_a < actor_b);
         assert_eq!(actor_b_bias.z_bias(), 1);
         assert_eq!(overhead.layer(), RenderLayer::OVERHEAD.0);
+    }
+
+    #[test]
+    fn sorting_group_keys_stay_atomic_against_outside_sprites_and_tied_groups() {
+        let outer_a = SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 100.0, 0);
+        let cape_a = SpriteSortKey::in_group(
+            outer_a,
+            10,
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 92.0, -1),
+        );
+        let body_a = SpriteSortKey::in_group(
+            outer_a,
+            10,
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 100.0, 0),
+        );
+        let hat_a = SpriteSortKey::in_group(
+            outer_a,
+            10,
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 108.0, 1),
+        );
+        let outside_pillar = SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 102.0, 0);
+
+        // Entire group A stays strictly before the outside pillar at y=102, even though hat_a is at y=108.
+        assert!(cape_a < body_a);
+        assert!(body_a < hat_a);
+        assert!(hat_a < outside_pillar);
+
+        // Two groups tied at the exact same outer (layer, elevation, foot_y, order) never interleave.
+        let cape_b = SpriteSortKey::in_group(
+            outer_a,
+            20,
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 50.0, -5),
+        );
+        let hat_b = SpriteSortKey::in_group(
+            outer_a,
+            20,
+            SpriteSortKey::from_parts(RenderLayer::ACTORS.0, 0.0, 140.0, 5),
+        );
+        assert!(hat_a < cape_b);
+        assert!(cape_b < hat_b);
+        assert!(hat_b < outside_pillar);
     }
 
     /// Generic Expand config of the zoom tests: 640×360, min 568×320, max 880×400, sharp

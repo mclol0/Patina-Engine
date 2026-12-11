@@ -72,6 +72,7 @@ fn sprite(
         linear: Mat2::IDENTITY,
         sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, 0.0),
         stable_id: id,
+        mask_interaction: Default::default(),
     }
 }
 

@@ -94,6 +94,7 @@ impl UiQuad {
             linear: Mat2::from_diagonal(scale),
             sort_key: SpriteSortKey::from_parts(0, 0.0, order as f32, 0),
             stable_id: u64::from(order),
+            mask_interaction: engine_core::SpriteMaskInteraction::NONE,
         })
     }
 }
@@ -235,7 +236,10 @@ impl UiLayer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,

@@ -162,14 +162,14 @@ pub fn propagate_transforms_and_visibility(world: &mut World, _resources: &mut R
             out
         } else {
             let root_mat = world
-                .get::<&GlobalTransform>(entity)
-                .map(|g| g.0)
-                .or_else(|_| world.get::<&Transform>(entity).map(|t| t.compute_matrix()))
+                .get::<&Transform>(entity)
+                .map(|t| t.compute_matrix())
+                .or_else(|_| world.get::<&GlobalTransform>(entity).map(|g| g.0))
                 .unwrap_or(glam::Mat4::IDENTITY);
             let root_vis = world
-                .get::<&InheritedVisibility>(entity)
-                .map(|v| v.0)
-                .or_else(|_| world.get::<&Visibility>(entity).map(|v| v.visible))
+                .get::<&Visibility>(entity)
+                .map(|v| v.visible)
+                .or_else(|_| world.get::<&InheritedVisibility>(entity).map(|v| v.0))
                 .unwrap_or(true);
             (root_mat, root_vis)
         }

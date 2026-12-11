@@ -4,24 +4,43 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
+use engine_core::{MaskInteraction, SpriteMaskInteraction};
 use glam::{UVec2, Vec2};
 
-use crate::extract::ExtractedSprite;
+use crate::extract::{ExtractedSprite, ExtractedSpriteMask};
 use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, pack_sprite_instance_for_zoom};
 use crate::math::SceneView;
 use crate::palette::index_texels;
 use crate::scene_target::SceneTarget;
 
-/// A run of consecutive instances (in draw order) that share one texture binding.
+/// A run of consecutive instances (in draw order) that share one texture binding and mask test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpriteBatch {
     /// Raw `AssetId` of the image (the index image for palette batches).
     pub image: u64,
     /// Raw `AssetId` of the palette strip for indexed batches, `None` for plain RGBA.
     pub palette: Option<u64>,
+    /// Hardware stencil mask interaction (`None` for unmasked sprites).
+    pub mask: SpriteMaskInteraction,
     /// Instance range inside the frame's instance buffer.
     pub instances: Range<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaskBatch {
+    image: u64,
+    palette: Option<u64>,
+    channel: u8,
+    instances: Range<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SpritePipelineKind {
+    Rgba,
+    Palette,
+    #[cfg(feature = "glyph-atlas")]
+    Msdf,
 }
 
 /// Counters from [`SpriteBatcher::prepare`].
@@ -68,12 +87,15 @@ pub(crate) struct GpuTexture {
 /// the palette strip; the palette row is per instance.
 #[derive(Debug)]
 pub struct SpriteBatcher {
+    shader: wgpu::ShaderModule,
     pipeline: wgpu::RenderPipeline,
     palette_pipeline: wgpu::RenderPipeline,
     #[cfg(feature = "glyph-atlas")]
     glyph_pipeline: wgpu::RenderPipeline,
     #[cfg(feature = "glyph-atlas")]
     glyph_sampler: wgpu::Sampler,
+    mask_write_pipelines: HashMap<(bool, u8, bool), wgpu::RenderPipeline>,
+    mask_test_pipelines: HashMap<(SpritePipelineKind, u8), wgpu::RenderPipeline>,
     camera_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     palette_layout: wgpu::BindGroupLayout,
@@ -82,6 +104,8 @@ pub struct SpriteBatcher {
     camera_bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    mask_instance_buffer: Option<wgpu::Buffer>,
+    mask_instance_capacity: usize,
     images: HashMap<u64, GpuImage>,
     rejected_images: HashSet<u64>,
     #[cfg(feature = "materials")]
@@ -92,9 +116,12 @@ pub struct SpriteBatcher {
     rejected_palettes: HashSet<u64>,
     palette_bind_groups: HashMap<(u64, u64), wgpu::BindGroup>,
     order: Vec<u32>,
+    mask_order: Vec<u32>,
     visible: Vec<u32>,
     instances: Vec<SpriteInstance>,
     batches: Vec<SpriteBatch>,
+    mask_instances: Vec<SpriteInstance>,
+    mask_batches: Vec<MaskBatch>,
     split_batch: usize,
 }
 
@@ -162,6 +189,7 @@ impl SpriteBatcher {
             [&camera_layout, &texture_layout],
             "fs_main",
             "sprite_pipeline",
+            wgpu::StencilState::default(),
         );
         let palette_pipeline = create_sprite_pipeline(
             device,
@@ -169,6 +197,7 @@ impl SpriteBatcher {
             [&camera_layout, &palette_layout],
             "fs_palette",
             "sprite_palette_pipeline",
+            wgpu::StencilState::default(),
         );
         #[cfg(feature = "glyph-atlas")]
         let glyph_pipeline = create_sprite_pipeline(
@@ -177,6 +206,7 @@ impl SpriteBatcher {
             [&camera_layout, &texture_layout],
             "fs_msdf",
             "glyph_msdf_pipeline",
+            wgpu::StencilState::default(),
         );
         #[cfg(feature = "glyph-atlas")]
         let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -211,12 +241,15 @@ impl SpriteBatcher {
         });
         let instance_buffer = create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY);
         Self {
+            shader,
             pipeline,
             palette_pipeline,
             #[cfg(feature = "glyph-atlas")]
             glyph_pipeline,
             #[cfg(feature = "glyph-atlas")]
             glyph_sampler,
+            mask_write_pipelines: HashMap::new(),
+            mask_test_pipelines: HashMap::new(),
             camera_layout,
             texture_layout,
             palette_layout,
@@ -225,6 +258,8 @@ impl SpriteBatcher {
             camera_bind_group,
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            mask_instance_buffer: None,
+            mask_instance_capacity: 0,
             images: HashMap::new(),
             rejected_images: HashSet::new(),
             #[cfg(feature = "materials")]
@@ -235,9 +270,12 @@ impl SpriteBatcher {
             rejected_palettes: HashSet::new(),
             palette_bind_groups: HashMap::new(),
             order: Vec::new(),
+            mask_order: Vec::new(),
             visible: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
+            mask_instances: Vec::new(),
+            mask_batches: Vec::new(),
             split_batch: 0,
         }
     }
@@ -372,6 +410,11 @@ impl SpriteBatcher {
             if keep_visible {
                 self.visible.push(index);
             }
+            if sprite.mask_interaction.is_masked() {
+                let kind = self.pipeline_kind(image_id, palette_id);
+                let channel = sprite.mask_interaction.clamped_channel();
+                self.ensure_mask_test_pipeline(&gpu.device, kind, channel);
+            }
             append_batched(
                 &mut self.batches,
                 &mut split,
@@ -379,6 +422,7 @@ impl SpriteBatcher {
                 sprite.sort_key.layer(),
                 image_id,
                 palette_id,
+                sprite.mask_interaction,
                 slot,
             );
         }
@@ -399,6 +443,204 @@ impl SpriteBatcher {
         stats.drawn = self.instances.len() as u32;
         stats.batches = self.batches.len() as u32;
         stats
+    }
+
+    /// Uploads and batches active [`ExtractedSpriteMask`] cutouts for hardware stencil writes.
+    /// Zero-cost when `masks` is empty.
+    pub fn prepare_masks(
+        &mut self,
+        gpu: &GpuContext,
+        view: &SceneView,
+        masks: &[ExtractedSpriteMask],
+        assets: &AssetServer,
+        graded: bool,
+    ) {
+        self.mask_instances.clear();
+        self.mask_batches.clear();
+        if masks.is_empty() {
+            return;
+        }
+        let (view_min, view_max) = view.world_bounds();
+        self.mask_order.clear();
+        self.mask_order.extend(0..masks.len() as u32);
+        self.mask_order.sort_by(|&a, &b| {
+            let (a, b) = (&masks[a as usize], &masks[b as usize]);
+            a.channel
+                .cmp(&b.channel)
+                .then_with(|| original_binding(&a.sprite).cmp(&original_binding(&b.sprite)))
+                .then_with(|| a.sprite.stable_id.cmp(&b.sprite.stable_id))
+        });
+        let mask_order = std::mem::take(&mut self.mask_order);
+        for &index in &mask_order {
+            let mask = &masks[index as usize];
+            let sprite = &mask.sprite;
+            let image_id = sprite.image.id().raw();
+            let palette_id = sprite.palette.as_ref().map(|p| p.palette.id().raw());
+            let size = match &sprite.palette {
+                None => self.ensure_plain_image(gpu, &sprite.image, assets),
+                Some(palette) => self.ensure_indexed(gpu, &sprite.image, &palette.palette, assets),
+            };
+            let Some(size) = size else {
+                continue;
+            };
+            let Some(mut instance) = pack_sprite_instance_for_zoom(sprite, size, view.zoom) else {
+                continue;
+            };
+            let (min, max) = instance.world_aabb();
+            if !overlaps(min, max, view_min, view_max) {
+                continue;
+            }
+            instance.tint = [1.0, 1.0, 1.0, mask.alpha_cutoff];
+            let channel = mask.channel.min(engine_core::MAX_MASK_CHANNEL);
+            let indexed = palette_id.is_some();
+            self.ensure_mask_write_pipeline(&gpu.device, indexed, channel, graded);
+            let slot = self.mask_instances.len() as u32;
+            self.mask_instances.push(instance);
+            match self.mask_batches.last_mut() {
+                Some(b)
+                    if b.channel == channel && b.image == image_id && b.palette == palette_id =>
+                {
+                    b.instances.end = slot + 1;
+                }
+                _ => self.mask_batches.push(MaskBatch {
+                    image: image_id,
+                    palette: palette_id,
+                    channel,
+                    instances: slot..slot + 1,
+                }),
+            }
+        }
+        self.mask_order = mask_order;
+        if self.mask_instances.is_empty() {
+            return;
+        }
+        if self.mask_instances.len() > self.mask_instance_capacity {
+            self.mask_instance_capacity = self.mask_instances.len().next_power_of_two().max(16);
+            self.mask_instance_buffer = Some(create_instance_buffer(
+                &gpu.device,
+                self.mask_instance_capacity,
+            ));
+        }
+        if let Some(buf) = &self.mask_instance_buffer {
+            gpu.queue
+                .write_buffer(buf, 0, bytemuck::cast_slice(&self.mask_instances));
+        }
+    }
+
+    /// True when at least one visible [`ExtractedSpriteMask`] is prepared for this frame.
+    pub fn has_masks(&self) -> bool {
+        !self.mask_batches.is_empty()
+    }
+
+    /// Records stencil-only mask write batches at the start of `world_2d_pass`.
+    pub fn draw_masks(&self, pass: &mut wgpu::RenderPass<'_>, graded: bool) -> u32 {
+        let Some(buf) = &self.mask_instance_buffer else {
+            return 0;
+        };
+        if self.mask_batches.is_empty() {
+            return 0;
+        }
+        let stride = std::mem::size_of::<SpriteInstance>() as u64;
+        let mut draws = 0;
+        let mut bound: Option<(bool, u8)> = None;
+        pass.set_stencil_reference(0xFF);
+        for batch in &self.mask_batches {
+            let Some(bind_group) = self.bind_group(batch.image, batch.palette) else {
+                continue;
+            };
+            let indexed = batch.palette.is_some();
+            if bound != Some((indexed, batch.channel)) {
+                let Some(pipeline) =
+                    self.mask_write_pipelines
+                        .get(&(indexed, batch.channel, graded))
+                else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                bound = Some((indexed, batch.channel));
+            }
+            let bytes =
+                u64::from(batch.instances.start) * stride..u64::from(batch.instances.end) * stride;
+            pass.set_bind_group(1, bind_group, &[]);
+            pass.set_vertex_buffer(0, buf.slice(bytes));
+            pass.draw(0..4, 0..batch.instances.end - batch.instances.start);
+            draws += 1;
+        }
+        draws
+    }
+
+    fn pipeline_kind(&self, image: u64, palette: Option<u64>) -> SpritePipelineKind {
+        let _ = image;
+        if palette.is_some() {
+            return SpritePipelineKind::Palette;
+        }
+        #[cfg(feature = "glyph-atlas")]
+        if self.images.get(&image).is_some_and(|g| g.msdf) {
+            return SpritePipelineKind::Msdf;
+        }
+        SpritePipelineKind::Rgba
+    }
+
+    fn ensure_mask_write_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        indexed: bool,
+        channel: u8,
+        graded: bool,
+    ) {
+        let key = (indexed, channel, graded);
+        if self.mask_write_pipelines.contains_key(&key) {
+            return;
+        }
+        let (tex_layout, entry, label) = if indexed {
+            (
+                &self.palette_layout,
+                "fs_mask_palette",
+                "sprite_mask_write_palette",
+            )
+        } else {
+            (&self.texture_layout, "fs_mask", "sprite_mask_write")
+        };
+        let pipeline = create_mask_write_pipeline(
+            device,
+            &self.shader,
+            [&self.camera_layout, tex_layout],
+            entry,
+            label,
+            channel,
+            graded,
+        );
+        self.mask_write_pipelines.insert(key, pipeline);
+    }
+
+    fn ensure_mask_test_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        kind: SpritePipelineKind,
+        channel: u8,
+    ) {
+        let key = (kind, channel);
+        if self.mask_test_pipelines.contains_key(&key) {
+            return;
+        }
+        let (tex_layout, entry, label) = match kind {
+            SpritePipelineKind::Rgba => (&self.texture_layout, "fs_main", "sprite_masked_rgba"),
+            SpritePipelineKind::Palette => {
+                (&self.palette_layout, "fs_palette", "sprite_masked_palette")
+            }
+            #[cfg(feature = "glyph-atlas")]
+            SpritePipelineKind::Msdf => (&self.texture_layout, "fs_msdf", "sprite_masked_msdf"),
+        };
+        let pipeline = create_sprite_pipeline(
+            device,
+            &self.shader,
+            [&self.camera_layout, tex_layout],
+            entry,
+            label,
+            mask_test_stencil(channel),
+        );
+        self.mask_test_pipelines.insert(key, pipeline);
     }
 
     /// Records the prepared batches into `pass` (whose targets must be a [`SceneTarget`]).
@@ -426,7 +668,8 @@ impl SpriteBatcher {
         let len = self.batches.len();
         let stride = std::mem::size_of::<SpriteInstance>() as u64;
         let mut draws = 0;
-        let mut bound_pipeline = None;
+        let mut bound_pipeline: Option<(SpritePipelineKind, Option<u8>)> = None;
+        let mut bound_ref: Option<u32> = None;
         for batch in &self.batches[range.start.min(len)..range.end.min(len)] {
             let start = batch.instances.start.max(slots.start);
             let end = batch.instances.end.min(slots.end);
@@ -436,26 +679,36 @@ impl SpriteBatcher {
             let Some(bind_group) = self.bind_group(batch.image, batch.palette) else {
                 continue;
             };
-            let indexed = batch.palette.is_some();
-            #[cfg(feature = "glyph-atlas")]
-            let msdf = !indexed && self.images.get(&batch.image).is_some_and(|g| g.msdf);
-            #[cfg(not(feature = "glyph-atlas"))]
-            let msdf = false;
-            if bound_pipeline != Some((indexed, msdf)) {
-                pass.set_pipeline(if indexed {
-                    &self.palette_pipeline
-                } else {
-                    #[cfg(feature = "glyph-atlas")]
-                    if msdf {
-                        &self.glyph_pipeline
-                    } else {
-                        &self.pipeline
+            let kind = self.pipeline_kind(batch.image, batch.palette);
+            let mask_ch = batch.mask.is_masked().then(|| batch.mask.clamped_channel());
+            if bound_pipeline != Some((kind, mask_ch)) {
+                let pipeline = match mask_ch {
+                    Some(ch) => {
+                        let Some(p) = self.mask_test_pipelines.get(&(kind, ch)) else {
+                            continue;
+                        };
+                        p
                     }
-                    #[cfg(not(feature = "glyph-atlas"))]
-                    &self.pipeline
-                });
+                    None => match kind {
+                        SpritePipelineKind::Palette => &self.palette_pipeline,
+                        #[cfg(feature = "glyph-atlas")]
+                        SpritePipelineKind::Msdf => &self.glyph_pipeline,
+                        SpritePipelineKind::Rgba => &self.pipeline,
+                    },
+                };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                bound_pipeline = Some((indexed, msdf));
+                bound_pipeline = Some((kind, mask_ch));
+            }
+            if let Some(ch) = mask_ch {
+                let expected_ref = match batch.mask.mode {
+                    MaskInteraction::VisibleInsideMask => 1u32 << ch,
+                    MaskInteraction::VisibleOutsideMask | MaskInteraction::None => 0,
+                };
+                if bound_ref != Some(expected_ref) {
+                    pass.set_stencil_reference(expected_ref);
+                    bound_ref = Some(expected_ref);
+                }
             }
             let bytes = u64::from(start) * stride..u64::from(end) * stride;
             pass.set_bind_group(1, bind_group, &[]);
@@ -806,12 +1059,100 @@ pub(crate) fn upload_texture(
     })
 }
 
+pub(crate) fn mask_test_stencil(channel: u8) -> wgpu::StencilState {
+    let bit = 1u32 << channel.min(engine_core::MAX_MASK_CHANNEL);
+    let face = wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Equal,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Keep,
+    };
+    wgpu::StencilState {
+        front: face,
+        back: face,
+        read_mask: bit,
+        write_mask: 0,
+    }
+}
+
+fn create_mask_write_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    [camera_layout, texture_layout]: [&wgpu::BindGroupLayout; 2],
+    fragment_entry: &str,
+    label: &str,
+    channel: u8,
+    graded: bool,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(camera_layout), Some(texture_layout)],
+        immediate_size: 0,
+    });
+    let bit = 1u32 << channel.min(engine_core::MAX_MASK_CHANNEL);
+    let face = wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Always,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Replace,
+    };
+    let targets = [
+        Some(wgpu::ColorTargetState {
+            format: SceneTarget::COLOR_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::empty(),
+        }),
+        Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::R8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::empty(),
+        }),
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(SpriteInstance::layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: SceneTarget::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState {
+                front: face,
+                back: face,
+                read_mask: 0xFF,
+                write_mask: bit,
+            },
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets[..if graded { 2 } else { 1 }],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn create_sprite_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     [camera_layout, texture_layout]: [&wgpu::BindGroupLayout; 2],
     fragment_entry: &str,
     label: &str,
+    stencil: wgpu::StencilState,
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -836,7 +1177,7 @@ fn create_sprite_pipeline(
             format: SceneTarget::DEPTH_FORMAT,
             depth_write_enabled: Some(false),
             depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: wgpu::StencilState::default(),
+            stencil,
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -885,8 +1226,10 @@ fn sort_by_binding(
     });
 }
 
-/// Extends the last batch with `slot` when it shares the binding, unless `slot` is the first
-/// instance at or above `split_layer`; that one opens a new batch whose index goes to `split`.
+/// Extends the last batch with `slot` when it shares the binding and mask interaction, unless
+/// `slot` is the first instance at or above `split_layer`; that one opens a new batch whose
+/// index goes to `split`.
+#[allow(clippy::too_many_arguments)]
 fn append_batched(
     batches: &mut Vec<SpriteBatch>,
     split: &mut Option<usize>,
@@ -894,6 +1237,7 @@ fn append_batched(
     layer: i16,
     image: u64,
     palette: Option<u64>,
+    mask: SpriteMaskInteraction,
     slot: u32,
 ) {
     let opens = split.is_none() && split_layer.is_some_and(|l| layer >= l);
@@ -901,10 +1245,13 @@ fn append_batched(
         *split = Some(batches.len());
     }
     match batches.last_mut() {
-        Some(b) if !opens && b.image == image && b.palette == palette => b.instances.end = slot + 1,
+        Some(b) if !opens && b.image == image && b.palette == palette && b.mask == mask => {
+            b.instances.end = slot + 1
+        }
         _ => batches.push(SpriteBatch {
             image,
             palette,
+            mask,
             instances: slot..slot + 1,
         }),
     }
@@ -944,6 +1291,7 @@ mod tests {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(layer, 0.0, y, 0),
             stable_id,
+            mask_interaction: Default::default(),
         }
     }
 
@@ -1000,7 +1348,16 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            append_batched(&mut batches, &mut split, None, layer, img, pal, slot as u32);
+            append_batched(
+                &mut batches,
+                &mut split,
+                None,
+                layer,
+                img,
+                pal,
+                SpriteMaskInteraction::NONE,
+                slot as u32,
+            );
         }
         assert_eq!(split, None);
         assert_eq!(
@@ -1009,16 +1366,19 @@ mod tests {
                 SpriteBatch {
                     image: 1,
                     palette: None,
+                    mask: SpriteMaskInteraction::NONE,
                     instances: 0..3,
                 },
                 SpriteBatch {
                     image: 1,
                     palette: Some(9),
+                    mask: SpriteMaskInteraction::NONE,
                     instances: 3..5,
                 },
                 SpriteBatch {
                     image: 2,
                     palette: None,
+                    mask: SpriteMaskInteraction::NONE,
                     instances: 5..6,
                 },
             ]
@@ -1029,10 +1389,46 @@ mod tests {
     fn append_batched_never_merges_across_the_split() {
         let mut batches = Vec::new();
         let mut split = None;
-        append_batched(&mut batches, &mut split, Some(0), -10, 1, None, 0);
-        append_batched(&mut batches, &mut split, Some(0), -5, 1, None, 1);
-        append_batched(&mut batches, &mut split, Some(0), 0, 1, None, 2);
-        append_batched(&mut batches, &mut split, Some(0), 10, 1, None, 3);
+        append_batched(
+            &mut batches,
+            &mut split,
+            Some(0),
+            -10,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            0,
+        );
+        append_batched(
+            &mut batches,
+            &mut split,
+            Some(0),
+            -5,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            1,
+        );
+        append_batched(
+            &mut batches,
+            &mut split,
+            Some(0),
+            0,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            2,
+        );
+        append_batched(
+            &mut batches,
+            &mut split,
+            Some(0),
+            10,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            3,
+        );
         assert_eq!(split, Some(1));
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].instances, 0..2);
@@ -1040,9 +1436,62 @@ mod tests {
 
         let mut below_only = Vec::new();
         let mut split_none = None;
-        append_batched(&mut below_only, &mut split_none, Some(0), -10, 1, None, 0);
-        append_batched(&mut below_only, &mut split_none, Some(0), -1, 1, None, 1);
+        append_batched(
+            &mut below_only,
+            &mut split_none,
+            Some(0),
+            -10,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            0,
+        );
+        append_batched(
+            &mut below_only,
+            &mut split_none,
+            Some(0),
+            -1,
+            1,
+            None,
+            SpriteMaskInteraction::NONE,
+            1,
+        );
         assert_eq!(split_none, None);
         assert_eq!(below_only.len(), 1);
+
+        // Distinct mask interactions or channels must never merge into the same batch.
+        let mut masked = Vec::new();
+        let mut mask_split = None;
+        append_batched(
+            &mut masked,
+            &mut mask_split,
+            None,
+            0,
+            1,
+            None,
+            SpriteMaskInteraction::visible_inside(0),
+            0,
+        );
+        append_batched(
+            &mut masked,
+            &mut mask_split,
+            None,
+            0,
+            1,
+            None,
+            SpriteMaskInteraction::visible_outside(0),
+            1,
+        );
+        append_batched(
+            &mut masked,
+            &mut mask_split,
+            None,
+            0,
+            1,
+            None,
+            SpriteMaskInteraction::visible_inside(1),
+            2,
+        );
+        assert_eq!(masked.len(), 3);
     }
 }

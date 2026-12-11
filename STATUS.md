@@ -28,7 +28,7 @@ An authored project can now export imported sprite, hitbox, and tilemap content 
 
 Signal Ferry pairs a keyboard and up to four total local seats with independent bindings, prompts and haptic intensity. Browser tests checked device routing, movement, a script-generated motor request, muting and reconnection. Physical controller evaluation is open. [Play Signal Ferry](crates/engine/examples/signal_ferry/README.md)
 
-The Courier States and Dye House examples exercise authored animation graphs and sprite/tile surface materials. Both browser backends matched their pixel and event checks.
+The Courier States and Dye House examples exercise authored animation graphs and sprite/tile surface materials. The Sprite Masks example (`sprite_masks`, 874.9 KiB Brotli) exercises atomic 2D `SortingGroup` hierarchies and multi-channel hardware stencil `SpriteMask`s (inside/outside, alpha cutoff, indexed palette masks, and Lit World2d proxy lighting) across Mesa Vulkan, Mesa GL, Chromium WebGPU, and Chromium WebGL2 with reflected Studio Inspector and MCP parity. Both browser backends matched all pixel and input checks.
 
 Native Rust crash capture replays the last completed game tick after an actual process panic. Its journal, save and settings are bounded and explicitly allowed by the game's policy. Studio and MCP can inspect a completed capture. [Crash replay](docs/crash-replay.md)
 

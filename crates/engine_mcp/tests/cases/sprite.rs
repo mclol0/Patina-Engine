@@ -633,3 +633,192 @@ fn unified_export_targets_and_empty_project_first_hour_exports_work_over_stdio()
         assert_eq!(fs::read(&shipped_png).unwrap(), b"edited");
     }
 }
+
+#[test]
+fn sorting_groups_and_sprite_masks_discover_validate_edit_undo_and_export_over_stdio() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("MaskScene", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    fs::write(root.path().join("idle.png"), PNG).unwrap();
+    let templates = tempfile::tempdir().unwrap();
+    let web_dir = templates.path().join("web");
+    fs::create_dir(&web_dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(web_dir.join(name), name).unwrap();
+    }
+    fs::write(
+        web_dir.join("authored_scene_bg.wasm"),
+        b"\0asm\x01\0\0\0mask",
+    )
+    .unwrap();
+
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", &web_dir);
+    let mut writer = Client::launch(cmd);
+    let mut reader = Client::new(root.path(), false);
+
+    // 1. Discover all reflected sorting & mask components via schema_describe and docs_search.
+    for comp in [
+        "engine.render_layer",
+        "engine.ysort",
+        "engine.sorting_group",
+        "engine.sprite_mask",
+        "engine.sprite_mask_interaction",
+    ] {
+        let schema = reader.call("schema_describe", json!({"component": comp}), true);
+        assert_eq!(schema["component"], comp);
+        assert!(!schema["fields"].as_array().unwrap().is_empty());
+    }
+    let docs_group = reader.call("docs_search", json!({"query": "sorting_group"}), true);
+    assert!(
+        docs_group["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["component"] == "engine.sorting_group")
+    );
+    let docs_mask = reader.call("docs_search", json!({"query": "sprite_mask"}), true);
+    assert!(
+        docs_mask["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["component"] == "engine.sprite_mask")
+    );
+
+    // 2. Stage and place a sprite entity, then attach sorting group & sprite mask interaction.
+    let stage = writer.call(
+        "sprite_import_stage",
+        json!({"name": "hero", "paths": ["idle.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    let def = stage["definition"].clone();
+    writer.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "0", "dry_run": false, "edit": {"op": "replace", "definition": def}}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "1", "operation": "persist"}),
+        true,
+    );
+    let placed = writer.call(
+        "sprite_place",
+        json!({"source": source, "sheet": "merged", "clip": "default", "position": [16, 24], "expected_revision": "0", "dry_run": false}),
+        true,
+    );
+    let entity = placed["entity"].as_str().unwrap().to_owned();
+
+    // 3. Reject out-of-range mask channel (>7) and invalid mode without advancing revision.
+    let bad_channel = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Bad mask channel",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.sprite_mask",
+                "field": "channel",
+                "value": 8
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_channel["code"], "invalid_edit");
+
+    let bad_mode = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Bad mask mode",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.sprite_mask_interaction",
+                "field": "mode",
+                "value": "bogus"
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_mode["code"], "invalid_edit");
+
+    // 4. Dry-run and commit reflected sorting group + mask interaction + render layer edits.
+    let tx_edits = json!([
+        {"op": "component.set", "entity": entity, "component": "engine.sorting_group", "field": "group_id", "value": 4},
+        {"op": "component.set", "entity": entity, "component": "engine.sorting_group", "field": "order", "value": 2},
+        {"op": "component.set", "entity": entity, "component": "engine.sprite_mask_interaction", "field": "mode", "value": "visible_inside_mask"},
+        {"op": "component.set", "entity": entity, "component": "engine.sprite_mask_interaction", "field": "channel", "value": 1}
+    ]);
+    let preview = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Configure group and mask", "dry_run": true, "edits": tx_edits}),
+        true,
+    );
+    assert_eq!(preview["revision"], "1");
+    let applied = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Configure group and mask", "dry_run": false, "edits": tx_edits}),
+        true,
+    );
+    assert_eq!(applied["revision"], "2");
+
+    let inspected = writer.call("entity_get", json!({"entity": entity}), true);
+    assert_eq!(
+        inspected["components"]["engine.sorting_group"]["group_id"],
+        4
+    );
+    assert_eq!(
+        inspected["components"]["engine.sprite_mask_interaction"]["mode"],
+        "visible_inside_mask"
+    );
+    assert_eq!(
+        inspected["components"]["engine.sprite_mask_interaction"]["channel"],
+        1
+    );
+
+    // 5. Undo and redo cleanly over stdio, save, and verify scene_export accepts these components.
+    writer.call("undo", json!({"expected_revision": "2"}), true);
+    let after_undo = writer.call("entity_get", json!({"entity": entity}), true);
+    assert!(after_undo["components"]["engine.sorting_group"].is_null());
+    writer.call("redo", json!({"expected_revision": "3"}), true);
+    writer.call("scene_save", json!({"expected_revision": "4"}), true);
+
+    // Remove the default template placeholder entity? No, initial() only has an empty component entity,
+    // so export succeeds directly with our sorting group + mask interaction components!
+    let exported = writer.call(
+        "scene_export",
+        json!({"expected_revision": "4", "target": "web"}),
+        true,
+    );
+    let shipped_scene: Value = serde_json::from_slice(
+        &fs::read(
+            root.path()
+                .join(exported["directory"].as_str().unwrap())
+                .join("assets/scene.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        shipped_scene["scene"]["entities"][&entity]["components"]["engine.sorting_group"]["group_id"],
+        4
+    );
+    assert_eq!(
+        shipped_scene["scene"]["entities"][&entity]["components"]["engine.sprite_mask_interaction"]
+            ["mode"],
+        "visible_inside_mask"
+    );
+}

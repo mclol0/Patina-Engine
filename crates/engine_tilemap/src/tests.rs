@@ -385,6 +385,7 @@ fn tile_layers_interleave_with_sprites_by_elevation_and_y() {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::new(RenderLayer::ACTORS, Some(&ysort), foot_y),
             stable_id: id,
+            mask_interaction: Default::default(),
         }
     };
     // Tuft bottoms: -4 + 8 = 4 and 4 + 8 = 12. The hero's foot is at 8: between them.

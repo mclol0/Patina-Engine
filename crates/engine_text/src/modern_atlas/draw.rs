@@ -102,6 +102,7 @@ pub fn extract_modern_text2d(world: &World, _: &Resources, render: &mut Resource
                 linear: axes * Mat2::from_diagonal(g.size * text.scale / g.source.size().as_vec2()),
                 sort_key,
                 stable_id: entity.to_bits().get(),
+                mask_interaction: Default::default(),
             });
         }
     }

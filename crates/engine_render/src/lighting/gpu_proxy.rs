@@ -434,6 +434,7 @@ impl ProxyStream {
                 _ => self.batches.push(SpriteBatch {
                     image,
                     palette,
+                    mask: engine_core::SpriteMaskInteraction::NONE,
                     instances: i..i + 1,
                 }),
             }

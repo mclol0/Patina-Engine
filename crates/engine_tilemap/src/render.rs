@@ -634,6 +634,7 @@ impl Tilemap {
                             | ((params.id_salt & 0x7FFF) << 48)
                             | ((u64::from(layer.sequence) & 0xFFFF) << 32)
                             | u64::from(tile.order),
+                        mask_interaction: Default::default(),
                     });
                 }
             }

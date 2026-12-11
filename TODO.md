@@ -18,7 +18,8 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 - [x] Run and author animation-state graphs with typed transitions, one-shot triggers and frame events through code, Studio and MCP. [Animation states](docs/sprite-animator.md)
 - [x] Author per-frame and per-clip sprite collision rectangles (solids and sensors) in untrimmed source coordinates for PNG recipes and native Aseprite files, with Studio rectangle drawing/editing, shared MCP `set_hitboxes` commands, physics queries across flips/trim/animation/hot reload, and native/WASI tests. [Sprite import and hitboxes](docs/sprite-import.md)
 - [x] Ship the unified Studio + MCP Export menu (`File → Export game…`, `scene_export_targets`, `scene_export`) listing Web, Windows, macOS, and Linux — Web from any OS, native desktop standalone bundles on their matching host OS with honest host-OS gating for other desktop targets, packaged into all per-OS SDK downloads.
-- [ ] Complete sprite sorting groups, sprite masks, remaining dynamic physics authoring, and extend UI, audio, particle and material authoring against playable samples after terrain painting.
+- [x] Ship 2D sprite sorting groups (`SortingGroup`, hierarchy and shared `group_id`) and multi-channel hardware stencil sprite masks (`SpriteMask`, `SpriteMaskInteraction`, RGBA + indexed palette cutouts, unlit + Lit World2d) with reflected `engine_scene` components, Studio viewport + Inspector, MCP reflection parity, Mesa Vulkan/GL readbacks, and Chromium WebGPU + WebGL2 verification (`sprite_masks`).
+- [ ] Complete remaining dynamic physics authoring, MCP-5 debugger control parity, and extend UI, audio, particle and material authoring against playable samples after terrain painting.
 - [ ] Follow with 2D bones, skinning, IK and sprite swapping, layered PSD import and spline terrain. Track console/XR/store programmes separately. The [contributor rules](AGENTS.md) define acceptance.
 
 ## Browser renderer

@@ -1920,6 +1920,7 @@ impl WgpuViewportRenderer {
             scene_id: Option<engine_scene::SceneEntityId>,
             foot_pos: Vec2,
             layer_pass: i32, // -1 = shadow, 0 = ground, 1 = ysort actors/props, 2 = overhead/pins
+            sort_override: Option<engine_render::SpriteSortKey>,
             visual: EntityVisual,
         }
 
@@ -1935,6 +1936,7 @@ impl WgpuViewportRenderer {
                     scene_id: None,
                     foot_pos,
                     layer_pass: -1,
+                    sort_override: None,
                     visual: EntityVisual::Quad {
                         atlas_key: Some(atlas_key),
                         draw_min,
@@ -1968,6 +1970,122 @@ impl WgpuViewportRenderer {
             }
         }
 
+        // Resolve deterministic shared SortingGroup anchors (lowest SceneEntityId per group_id).
+        let mut shared_group_anchors: std::collections::BTreeMap<
+            u32,
+            engine_render::SpriteSortKey,
+        > = std::collections::BTreeMap::new();
+        for (&id, rec) in &studio.doc.entities {
+            let Ok(resolved) = studio
+                .resolve_effective_components(id)
+                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
+            else {
+                continue;
+            };
+            let visible = resolved
+                .get("engine.visibility")
+                .and_then(|v| v.get("visible"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !visible {
+                continue;
+            }
+            if let Some(sg) = resolved.get("engine.sorting_group") {
+                let group_id = sg.get("group_id").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if group_id != 0 && !shared_group_anchors.contains_key(&group_id) {
+                    let layer = sg.get("layer").and_then(Value::as_i64).unwrap_or(0) as i16;
+                    let order = sg.get("order").and_then(Value::as_i64).unwrap_or(0) as i16;
+                    let pos = live_positions
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_else(|| extract_xy(&resolved));
+                    let foot_off = resolved
+                        .get("engine.ysort")
+                        .and_then(|y| y.get("foot_offset_y"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let elev = resolved
+                        .get("engine.ysort")
+                        .and_then(|y| y.get("elevation"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    shared_group_anchors.insert(
+                        group_id,
+                        engine_render::SpriteSortKey::from_parts(
+                            layer,
+                            elev,
+                            pos.y + foot_off,
+                            order,
+                        ),
+                    );
+                }
+            }
+        }
+
+        let compute_sort_override = |id: engine_scene::SceneEntityId,
+                                     resolved: &std::collections::BTreeMap<String, Value>,
+                                     pos: Vec2|
+         -> Option<engine_render::SpriteSortKey> {
+            let has_explicit = resolved.contains_key("engine.sorting_group")
+                || resolved.contains_key("engine.render_layer")
+                || resolved.contains_key("engine.ysort");
+            if !has_explicit {
+                return None;
+            }
+            let layer = resolved
+                .get("engine.render_layer")
+                .and_then(|v| v.get("layer"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i16;
+            let foot_off = resolved
+                .get("engine.ysort")
+                .and_then(|v| v.get("foot_offset_y"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let elev = resolved
+                .get("engine.ysort")
+                .and_then(|v| v.get("elevation"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let z_bias = resolved
+                .get("engine.ysort")
+                .and_then(|v| v.get("z_bias"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i16;
+            let inner =
+                engine_render::SpriteSortKey::from_parts(layer, elev, pos.y + foot_off, z_bias);
+            if let Some(sg) = resolved.get("engine.sorting_group") {
+                let sg_layer = sg.get("layer").and_then(Value::as_i64).unwrap_or(0) as i16;
+                let sg_order = sg.get("order").and_then(Value::as_i64).unwrap_or(0) as i16;
+                let group_id = sg.get("group_id").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let sort_at_root = sg
+                    .get("sort_at_root")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let token = if group_id != 0 {
+                    u64::from(group_id)
+                } else {
+                    (1u64 << 63) | id.0
+                };
+                let outer = if group_id != 0 && sort_at_root {
+                    shared_group_anchors
+                        .get(&group_id)
+                        .copied()
+                        .unwrap_or(inner)
+                } else {
+                    engine_render::SpriteSortKey::from_parts(
+                        sg_layer,
+                        elev,
+                        pos.y + foot_off,
+                        sg_order,
+                    )
+                };
+                Some(engine_render::SpriteSortKey::in_group(outer, token, inner))
+            } else {
+                Some(inner)
+            }
+        };
+
         for (&id, rec) in &studio.doc.entities {
             let Ok(resolved) = studio
                 .resolve_effective_components(id)
@@ -1987,6 +2105,22 @@ impl WgpuViewportRenderer {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
+            let sort_override = compute_sort_override(id, &resolved, pos);
+            let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
+                let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let draw_sprite = m
+                    .get("draw_sprite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if enabled && !draw_sprite {
+                    Some([0.55f32, 0.85, 1.0, 0.42])
+                } else {
+                    None
+                }
+            });
+            if sprite_mask_edit_tint.is_some() && (hide_editor_chrome || studio.pie.is_some()) {
+                continue;
+            }
 
             if let Some(reference) = imported::Reference::from_components(&resolved) {
                 let view = if is_iso {
@@ -2023,12 +2157,16 @@ impl WgpuViewportRenderer {
                                 scene_id: Some(id),
                                 foot_pos: pos,
                                 layer_pass: if reference.tiles() { 0 } else { 1 },
+                                sort_override,
                                 visual: EntityVisual::Quad {
                                     atlas_key: Some(draw.texture.clone()),
                                     draw_min: minimum,
                                     draw_size,
                                     uv: draw.uv,
-                                    tint: [1., 1., 1., draw.alpha],
+                                    tint: sprite_mask_edit_tint
+                                        .map_or([1., 1., 1., draw.alpha], |m| {
+                                            [m[0], m[1], m[2], m[3] * draw.alpha]
+                                        }),
                                     sample_oval_shadow: false,
                                 },
                             });
@@ -2041,6 +2179,7 @@ impl WgpuViewportRenderer {
                         scene_id: Some(id),
                         foot_pos: pos,
                         layer_pass: 1,
+                        sort_override,
                         visual: EntityVisual::NonCharacterPin {
                             color_rgba: [225, 82, 74, 255],
                             missing_warning: true,
@@ -2092,6 +2231,7 @@ impl WgpuViewportRenderer {
                             scene_id: Some(id),
                             foot_pos: pos,
                             layer_pass: 0,
+                            sort_override,
                             visual: EntityVisual::TriggerZone {
                                 rect_min: rmin,
                                 rect_size: Vec2::new(sw, sh),
@@ -2155,6 +2295,7 @@ impl WgpuViewportRenderer {
                             scene_id: Some(id),
                             foot_pos: pos,
                             layer_pass,
+                            sort_override,
                             visual: EntityVisual::Quad {
                                 atlas_key: Some(ext_key),
                                 draw_min,
@@ -2181,6 +2322,7 @@ impl WgpuViewportRenderer {
                             scene_id: Some(id),
                             foot_pos: pos,
                             layer_pass: 2,
+                            sort_override,
                             visual: EntityVisual::NonCharacterPin {
                                 color_rgba: [242, 112, 95, 245],
                                 missing_warning: true,
@@ -2297,6 +2439,7 @@ impl WgpuViewportRenderer {
                         scene_id: Some(id),
                         foot_pos: pos,
                         layer_pass: 1,
+                        sort_override,
                         visual: EntityVisual::Quad {
                             atlas_key: Some(ext_key),
                             draw_min,
@@ -2331,6 +2474,7 @@ impl WgpuViewportRenderer {
                         scene_id: Some(id),
                         foot_pos: pos,
                         layer_pass: 2,
+                        sort_override,
                         visual: EntityVisual::NonCharacterPin {
                             color_rgba: pin_col,
                             missing_warning: explicit_sheet.is_some(),
@@ -2388,6 +2532,7 @@ impl WgpuViewportRenderer {
                         scene_id: Some(id),
                         foot_pos: foot_center,
                         layer_pass: 2,
+                        sort_override,
                         visual: EntityVisual::NonCharacterPin {
                             color_rgba: [218, 138, 82, 235],
                             missing_warning: false,
@@ -2404,6 +2549,7 @@ impl WgpuViewportRenderer {
                     scene_id: Some(id),
                     foot_pos: foot_center,
                     layer_pass: 1,
+                    sort_override,
                     visual: EntityVisual::Quad {
                         atlas_key: None,
                         draw_min,
@@ -2433,6 +2579,7 @@ impl WgpuViewportRenderer {
                 scene_id: None,
                 foot_pos: foot_center,
                 layer_pass: 1,
+                sort_override: None,
                 visual: EntityVisual::Quad {
                     atlas_key: None,
                     draw_min,
@@ -2445,19 +2592,26 @@ impl WgpuViewportRenderer {
         }
 
         drawables.sort_by(|a, b| {
-            a.layer_pass.cmp(&b.layer_pass).then_with(|| {
-                let ay = if is_iso {
-                    studio.camera.logical_to_view(a.foot_pos, ts).y
-                } else {
-                    a.foot_pos.y
+            let key_of = |d: &DrawableEntity| {
+                if let Some(k) = d.sort_override {
+                    return k;
+                }
+                let layer = match d.layer_pass {
+                    i32::MIN..=-1 => -15i16,
+                    0 => engine_core::RenderLayer::GROUND.0,
+                    1 => engine_core::RenderLayer::ACTORS.0,
+                    _ => engine_core::RenderLayer::OVERHEAD.0,
                 };
-                let by = if is_iso {
-                    studio.camera.logical_to_view(b.foot_pos, ts).y
+                let y = if is_iso {
+                    studio.camera.logical_to_view(d.foot_pos, ts).y
                 } else {
-                    b.foot_pos.y
+                    d.foot_pos.y
                 };
-                ay.total_cmp(&by)
-            })
+                engine_render::SpriteSortKey::from_parts(layer, 0.0, y, 0)
+            };
+            key_of(a)
+                .cmp(&key_of(b))
+                .then_with(|| a.scene_id.map(|s| s.0).cmp(&b.scene_id.map(|s| s.0)))
         });
 
         let show_transform_handles =

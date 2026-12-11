@@ -186,6 +186,7 @@ mod tests {
                                 linear: Mat2::from_diagonal(Vec2::splat(scale)),
                                 sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, 30.0),
                                 stable_id: 1,
+                                mask_interaction: Default::default(),
                             };
                             let mut swayed = base.clone();
                             assert!(shear_sprite(&mut swayed, dx, zt as f32, Some(&assets)));

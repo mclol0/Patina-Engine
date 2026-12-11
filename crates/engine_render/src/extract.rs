@@ -1,10 +1,13 @@
 //! `Stage::Extract`: copies visible sprites, the active camera and its zoom into the
 //! `RenderWorld`.
 
+use std::collections::BTreeMap;
+
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
     Color, Entity, GlobalTransform, InheritedVisibility, PreviousTransform, RenderLayer, Resources,
-    Time, Transform, ViewportConfig, Visibility, World, YSort,
+    SortingGroup, SpriteMask, SpriteMaskInteraction, Time, Transform, ViewportConfig, Visibility,
+    World, YSort,
 };
 use engine_ecs::Parent;
 use engine_platform::WindowResource;
@@ -46,6 +49,8 @@ pub struct ExtractedSprite {
     pub sort_key: SpriteSortKey,
     /// Stable tie-breaker (entity bits for ECS sprites), so equal keys never flicker.
     pub stable_id: u64,
+    /// Hardware stencil mask interaction (`None` by default).
+    pub mask_interaction: SpriteMaskInteraction,
 }
 
 impl ExtractedSprite {
@@ -66,8 +71,34 @@ impl ExtractedSprite {
             ),
             sort_key,
             stable_id,
+            mask_interaction: SpriteMaskInteraction::NONE,
         }
     }
+
+    /// Builder: sets the sprite's stencil mask interaction.
+    #[must_use]
+    pub const fn with_mask_interaction(mut self, interaction: SpriteMaskInteraction) -> Self {
+        self.mask_interaction = interaction;
+        self
+    }
+}
+
+/// One extracted 2D sprite mask cutout writing a hardware stencil bit (`1 << channel`).
+#[derive(Debug, Clone)]
+pub struct ExtractedSpriteMask {
+    /// Sprite geometry and image/palette defining the mask silhouette (`tint.a` holds `alpha_cutoff`).
+    pub sprite: ExtractedSprite,
+    /// Alpha threshold (`0.0..=1.0`, exclusive).
+    pub alpha_cutoff: f32,
+    /// Hardware stencil bit channel (`0..=7`).
+    pub channel: u8,
+}
+
+/// All active 2D sprite masks extracted for the current frame.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedSpriteMasks {
+    /// Extracted stencil cutout sprites.
+    pub masks: Vec<ExtractedSpriteMask>,
 }
 
 /// All sprites extracted this frame. [`extract_sprites`] clears and refills it; other plugins'
@@ -217,8 +248,16 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     surfaces.clear();
     #[cfg(feature = "materials")]
     let materials = res.get::<crate::material::MaterialLibrary>();
+    let mut sprite_masks = render_world
+        .remove::<ExtractedSpriteMasks>()
+        .unwrap_or_default();
+    sprite_masks.masks.clear();
     let out = render_world.get_or_insert_default::<ExtractedSprites>();
     out.sprites.clear();
+
+    // Shared-ID sorting groups (`group_id != 0`) pick a deterministic anchor (lowest entity bits)
+    // across all entities carrying that `group_id` so flat scene documents group atomically too.
+    let shared_group_anchors = collect_shared_group_anchors(world, alpha);
 
     let mut query = world.query::<(
         Entity,
@@ -239,6 +278,7 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
             Option<&SpriteEmissive>,
             Option<&LightGroup>,
         ),
+        (Option<&SpriteMask>, Option<&SpriteMaskInteraction>),
     )>();
     for (
         entity,
@@ -254,6 +294,7 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         caster,
         sway,
         lighting,
+        (mask, mask_interaction),
     ) in query.iter()
     {
         if vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0) {
@@ -261,11 +302,30 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
         }
         let world_matrix = interpolated_world_matrix(transform, previous, global, parent, alpha);
         let world_y = world_matrix.w_axis.y;
-        let key = SpriteSortKey::new(layer.copied().unwrap_or_default(), ysort, world_y);
+        let inner_key = SpriteSortKey::new(layer.copied().unwrap_or_default(), ysort, world_y);
+        let key = resolve_sorting_group_key(world, entity, inner_key, alpha, &shared_group_anchors);
+        let resolved_mask_interaction = resolve_mask_interaction(world, entity, mask_interaction);
         let mut extracted =
-            ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get());
+            ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get())
+                .with_mask_interaction(resolved_mask_interaction);
         if let (Some(clock), Some(sway)) = (&sway_clock, sway) {
             sway_sprite(&mut extracted, sway.amplitude, clock, assets);
+        }
+        if let Some(mask) = mask {
+            if mask.enabled {
+                let cutoff = mask.clamped_alpha_cutoff();
+                let mut mask_sprite = extracted.clone();
+                mask_sprite.tint = Color::rgba(1.0, 1.0, 1.0, cutoff);
+                mask_sprite.mask_interaction = SpriteMaskInteraction::NONE;
+                sprite_masks.masks.push(ExtractedSpriteMask {
+                    sprite: mask_sprite,
+                    alpha_cutoff: cutoff,
+                    channel: mask.clamped_channel(),
+                });
+            }
+            if !mask.draw_sprite {
+                continue;
+            }
         }
         #[cfg(feature = "materials")]
         if let Some(binding) = materials.and_then(|m| m.entity_surface(entity)) {
@@ -286,9 +346,156 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     #[cfg(feature = "materials")]
     render_world.insert(surfaces);
     render_world.insert(casters);
+    render_world.insert(sprite_masks);
     if let Some(lit) = lit {
         render_world.insert(lit);
     }
+}
+
+const MAX_GROUP_ANCESTOR_DEPTH: u32 = 64;
+
+#[derive(Clone, Copy)]
+struct SharedGroupAnchor {
+    anchor_bits: u64,
+    outer_key: SpriteSortKey,
+}
+
+fn entity_world_y(world: &World, entity: Entity, alpha: f32) -> f32 {
+    let transform = world.get::<&Transform>(entity).ok();
+    let previous = world.get::<&PreviousTransform>(entity).ok();
+    let global = world.get::<&GlobalTransform>(entity).ok();
+    let parent = world.get::<&Parent>(entity).ok();
+    interpolated_world_matrix(
+        transform.as_deref(),
+        previous.as_deref(),
+        global.as_deref(),
+        parent.as_deref(),
+        alpha,
+    )
+    .w_axis
+    .y
+}
+
+fn collect_shared_group_anchors(world: &World, alpha: f32) -> BTreeMap<u32, SharedGroupAnchor> {
+    let mut anchors: BTreeMap<u32, SharedGroupAnchor> = BTreeMap::new();
+    for (entity, group, vis, inherited, ysort) in world
+        .query::<(
+            Entity,
+            &SortingGroup,
+            Option<&Visibility>,
+            Option<&InheritedVisibility>,
+            Option<&YSort>,
+        )>()
+        .iter()
+    {
+        if group.group_id == 0 || vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0)
+        {
+            continue;
+        }
+        let bits = entity.to_bits().get();
+        let replace = anchors
+            .get(&group.group_id)
+            .is_none_or(|existing| bits < existing.anchor_bits);
+        if replace {
+            let y = entity_world_y(world, entity, alpha);
+            let elevation = ysort.map_or(0.0, |ys| ys.elevation);
+            let foot_y = y + ysort.map_or(0.0, |ys| ys.foot_offset_y);
+            let outer_key =
+                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order);
+            anchors.insert(
+                group.group_id,
+                SharedGroupAnchor {
+                    anchor_bits: bits,
+                    outer_key,
+                },
+            );
+        }
+    }
+    anchors
+}
+
+fn resolve_sorting_group_key(
+    world: &World,
+    entity: Entity,
+    inner_key: SpriteSortKey,
+    alpha: f32,
+    shared_anchors: &BTreeMap<u32, SharedGroupAnchor>,
+) -> SpriteSortKey {
+    let mut current = entity;
+    for _ in 0..=MAX_GROUP_ANCESTOR_DEPTH {
+        if let Ok(group) = world.get::<&SortingGroup>(current) {
+            let group = *group;
+            if group.group_id != 0 {
+                let token = u64::from(group.group_id);
+                let outer = if group.sort_at_root {
+                    shared_anchors
+                        .get(&group.group_id)
+                        .map_or(inner_key, |a| a.outer_key)
+                } else {
+                    SpriteSortKey::from_parts(
+                        group.layer.0,
+                        world.get::<&YSort>(entity).map_or(0.0, |ys| ys.elevation),
+                        entity_world_y(world, entity, alpha)
+                            + world
+                                .get::<&YSort>(entity)
+                                .map_or(0.0, |ys| ys.foot_offset_y),
+                        group.order,
+                    )
+                };
+                return SpriteSortKey::in_group(outer, token, inner_key);
+            }
+            // Hierarchy-scoped sorting group rooted at `current`.
+            let token = (1u64 << 63) | current.to_bits().get();
+            let outer = if group.sort_at_root {
+                let root_ysort = world.get::<&YSort>(current).ok();
+                let root_y = entity_world_y(world, current, alpha);
+                let elevation = root_ysort.as_deref().map_or(0.0, |ys| ys.elevation);
+                let foot_y = root_y + root_ysort.as_deref().map_or(0.0, |ys| ys.foot_offset_y);
+                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order)
+            } else {
+                let member_ysort = world.get::<&YSort>(entity).ok();
+                let member_y = entity_world_y(world, entity, alpha);
+                let elevation = member_ysort.as_deref().map_or(0.0, |ys| ys.elevation);
+                let foot_y = member_y + member_ysort.as_deref().map_or(0.0, |ys| ys.foot_offset_y);
+                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order)
+            };
+            return SpriteSortKey::in_group(outer, token, inner_key);
+        }
+        let Ok(parent) = world.get::<&Parent>(current) else {
+            break;
+        };
+        let next = parent.0;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    inner_key
+}
+
+fn resolve_mask_interaction(
+    world: &World,
+    entity: Entity,
+    direct: Option<&SpriteMaskInteraction>,
+) -> SpriteMaskInteraction {
+    if let Some(inter) = direct {
+        return *inter;
+    }
+    let mut current = entity;
+    for _ in 0..MAX_GROUP_ANCESTOR_DEPTH {
+        let Ok(parent) = world.get::<&Parent>(current) else {
+            break;
+        };
+        let next = parent.0;
+        if next == current {
+            break;
+        }
+        if let Ok(inter) = world.get::<&SpriteMaskInteraction>(next) {
+            return *inter;
+        }
+        current = next;
+    }
+    SpriteMaskInteraction::NONE
 }
 
 pub(crate) fn interpolated_world_matrix(
@@ -679,5 +886,117 @@ mod tests {
             .find(|s| s.stable_id == e_sway.to_bits().get())
             .unwrap();
         assert_eq!(swayed.linear.y_axis.x, -0.0625);
+    }
+
+    #[test]
+    fn extract_resolves_hierarchy_and_shared_sorting_groups_and_sprite_masks() {
+        let mut world = World::new();
+        let res = Resources::new();
+        let mut render_world = Resources::new();
+        let mut server = AssetServer::new("assets");
+        let img = server.insert(ImageAsset::solid(4, 4, [255, 255, 255, 255]));
+
+        // 1. Hierarchy-scoped SortingGroup rooted at y=100 with children at y=90 and y=110.
+        let root = world.spawn((
+            Transform::from_xy(0.0, 100.0),
+            SortingGroup::new(RenderLayer::ACTORS, 0),
+            SpriteMaskInteraction::visible_inside(1),
+        ));
+        let cape = world.spawn((
+            Sprite::new(img.clone()),
+            Transform::from_xy(0.0, -10.0),
+            GlobalTransform(Mat4::from_translation(Vec3::new(0.0, 90.0, 0.0))),
+            Parent(root),
+            YSort {
+                z_bias: -1,
+                ..Default::default()
+            },
+        ));
+        let hat = world.spawn((
+            Sprite::new(img.clone()),
+            Transform::from_xy(0.0, 10.0),
+            GlobalTransform(Mat4::from_translation(Vec3::new(0.0, 110.0, 0.0))),
+            Parent(root),
+            YSort {
+                z_bias: 1,
+                ..Default::default()
+            },
+            // Explicit NONE overrides inherited ancestor mask interaction.
+            SpriteMaskInteraction::NONE,
+        ));
+        let pillar = world.spawn((Sprite::new(img.clone()), Transform::from_xy(0.0, 102.0)));
+
+        // 2. Shared-ID SortingGroup (flat entities, no Parent) anchored at y=50.
+        let shared_a = world.spawn((
+            Sprite::new(img.clone()),
+            Transform::from_xy(0.0, 50.0),
+            SortingGroup::shared(7, RenderLayer::ACTORS, 0),
+        ));
+        let shared_b = world.spawn((
+            Sprite::new(img.clone()),
+            Transform::from_xy(0.0, 75.0),
+            SortingGroup::shared(7, RenderLayer::ACTORS, 0),
+        ));
+        let mid_outside = world.spawn((Sprite::new(img.clone()), Transform::from_xy(0.0, 60.0)));
+
+        // 3. Stencil-only SpriteMask (draw_sprite=false) + visible mask (draw_sprite=true).
+        let stencil_only = world.spawn((
+            Sprite::new(img.clone()),
+            Transform::from_xy(10.0, 20.0),
+            SpriteMask::new(1).with_alpha_cutoff(0.4),
+        ));
+        let visible_mask = world.spawn((
+            Sprite::new(img),
+            Transform::from_xy(30.0, 40.0),
+            SpriteMask::new(2)
+                .with_alpha_cutoff(0.25)
+                .with_draw_sprite(true),
+        ));
+
+        extract_sprites(&world, &res, &mut render_world);
+        let sprites = &render_world.get::<ExtractedSprites>().unwrap().sprites;
+        let masks = &render_world.get::<ExtractedSpriteMasks>().unwrap().masks;
+
+        assert_eq!(masks.len(), 2);
+        assert!(
+            masks
+                .iter()
+                .any(|m| m.channel == 1 && (m.alpha_cutoff - 0.4).abs() < 1e-6)
+        );
+        assert!(
+            masks
+                .iter()
+                .any(|m| m.channel == 2 && (m.alpha_cutoff - 0.25).abs() < 1e-6)
+        );
+        // Stencil-only mask is excluded from color sprites; draw_sprite=true mask is kept.
+        assert!(
+            sprites
+                .iter()
+                .all(|s| s.stable_id != stencil_only.to_bits().get())
+        );
+        assert!(
+            sprites
+                .iter()
+                .any(|s| s.stable_id == visible_mask.to_bits().get())
+        );
+
+        let by_entity = |e: Entity| {
+            sprites
+                .iter()
+                .find(|s| s.stable_id == e.to_bits().get())
+                .unwrap()
+        };
+        // Hierarchy group stays atomic before outside pillar at y=102.
+        assert!(by_entity(cape).sort_key < by_entity(hat).sort_key);
+        assert!(by_entity(hat).sort_key < by_entity(pillar).sort_key);
+        assert_eq!(
+            by_entity(cape).mask_interaction,
+            SpriteMaskInteraction::visible_inside(1)
+        );
+        assert_eq!(by_entity(hat).mask_interaction, SpriteMaskInteraction::NONE);
+
+        // Shared group_id=7 stays atomic before mid_outside at y=60.
+        assert!(by_entity(shared_a).sort_key < by_entity(shared_b).sort_key);
+        assert!(by_entity(shared_b).sort_key < by_entity(mid_outside).sort_key);
     }
 }

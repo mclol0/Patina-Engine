@@ -10,10 +10,10 @@ use crate::gpu::GpuContext;
 use crate::instance::{SpriteInstance, resolve_source_rect};
 use crate::look_passes::LookFrame;
 use crate::scene_target::SceneTarget;
-use crate::sprite_batch::SpriteBatcher;
+use crate::sprite_batch::{SpriteBatcher, mask_test_stencil};
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{AssetServer, Handle, ImageAsset};
-use engine_core::RenderLayer;
+use engine_core::{MaskInteraction, RenderLayer, SpriteMaskInteraction};
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -134,6 +134,7 @@ struct Batch {
     image: u64,
     palette: Option<u64>,
     mask: Option<u64>,
+    stencil_mask: SpriteMaskInteraction,
     range: Range<u32>,
 }
 #[derive(Debug)]
@@ -155,6 +156,7 @@ pub(crate) struct LitPass {
     graded: bool,
     graded_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     graded_oblique_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    masked_pipelines: HashMap<(bool, bool, bool, u8), wgpu::RenderPipeline>,
     rgba: wgpu::RenderPipeline,
     palette: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -211,6 +213,7 @@ impl LitPass {
                 entry,
                 wgpu::CompareFunction::Always,
                 false,
+                wgpu::StencilState::default(),
             )
         };
         let zero = Texture::new(gpu, 1, 1, wgpu::TextureFormat::R8Unorm);
@@ -237,6 +240,7 @@ impl LitPass {
             oblique_pipelines: None,
             graded_pipelines: None,
             graded_oblique_pipelines: None,
+            masked_pipelines: HashMap::new(),
             graded: false,
             layout,
             mask_layout,
@@ -334,6 +338,7 @@ impl LitPass {
                         entry,
                         wgpu::CompareFunction::LessEqual,
                         false,
+                        wgpu::StencilState::default(),
                     )
                 };
                 [
@@ -573,13 +578,19 @@ impl LitPass {
                 meta: [address as u32, mode, u32::from(group), 0],
             });
             match self.batches.last_mut() {
-                Some(b) if b.image == image && b.palette == palette && b.mask == mask_id => {
+                Some(b)
+                    if b.image == image
+                        && b.palette == palette
+                        && b.mask == mask_id
+                        && b.stencil_mask == sprite.mask_interaction =>
+                {
                     b.range.end = slot + 1
                 }
                 _ => self.batches.push(Batch {
                     image,
                     palette,
                     mask: mask_id,
+                    stencil_mask: sprite.mask_interaction,
                     range: slot..slot + 1,
                 }),
             }
@@ -749,6 +760,7 @@ impl LitPass {
                         entry,
                         compare,
                         true,
+                        wgpu::StencilState::default(),
                     )
                 };
                 [
@@ -756,6 +768,51 @@ impl LitPass {
                     pipeline(batcher.palette_layout(), entries[1]),
                 ]
             });
+        }
+        // Lazily compile stencil-tested lit pipelines only for mask channels actually used.
+        for b in &self.batches {
+            if !b.stencil_mask.is_masked() {
+                continue;
+            }
+            let indexed = b.palette.is_some();
+            let channel = b.stencil_mask.clamped_channel();
+            let key = (indexed, graded, oblique, channel);
+            if self.masked_pipelines.contains_key(&key) {
+                continue;
+            }
+            let (compare, entry) = match (oblique, graded, indexed) {
+                (true, true, false) => (wgpu::CompareFunction::LessEqual, "fs_graded_oblique_card"),
+                (true, true, true) => (
+                    wgpu::CompareFunction::LessEqual,
+                    "fs_graded_oblique_palette",
+                ),
+                (true, false, false) => (wgpu::CompareFunction::LessEqual, "fs_oblique_card"),
+                (true, false, true) => (wgpu::CompareFunction::LessEqual, "fs_oblique_palette"),
+                (false, true, false) => (wgpu::CompareFunction::Always, "fs_graded_sprite"),
+                (false, true, true) => (wgpu::CompareFunction::Always, "fs_graded_palette"),
+                (false, false, false) => (wgpu::CompareFunction::Always, "fs_lit"),
+                (false, false, true) => (wgpu::CompareFunction::Always, "fs_lit_palette"),
+            };
+            let tex = if indexed {
+                batcher.palette_layout()
+            } else {
+                batcher.texture_layout()
+            };
+            let pipeline = sprite_pipeline(
+                &gpu.device,
+                &self.shader,
+                [
+                    batcher.camera_layout(),
+                    tex,
+                    &self.layout,
+                    &self.mask_layout,
+                ],
+                entry,
+                compare,
+                graded,
+                mask_test_stencil(channel),
+            );
+            self.masked_pipelines.insert(key, pipeline);
         }
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batcher: &SpriteBatcher) -> u32 {
@@ -781,7 +838,21 @@ impl LitPass {
             let Some(image) = batcher.bind_group(b.image, b.palette) else {
                 continue;
             };
-            pass.set_pipeline(if oblique && self.graded {
+            let pipeline = if b.stencil_mask.is_masked() {
+                let ch = b.stencil_mask.clamped_channel();
+                let Some(p) =
+                    self.masked_pipelines
+                        .get(&(b.palette.is_some(), self.graded, oblique, ch))
+                else {
+                    continue;
+                };
+                let expected_ref = match b.stencil_mask.mode {
+                    MaskInteraction::VisibleInsideMask => 1u32 << ch,
+                    MaskInteraction::VisibleOutsideMask | MaskInteraction::None => 0,
+                };
+                pass.set_stencil_reference(expected_ref);
+                p
+            } else if oblique && self.graded {
                 &self
                     .graded_oblique_pipelines
                     .as_ref()
@@ -800,7 +871,8 @@ impl LitPass {
                 &self.palette
             } else {
                 &self.rgba
-            });
+            };
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, batcher.camera_bind_group(), &[]);
             pass.set_bind_group(1, image, &[]);
             pass.set_bind_group(2, &bindings.bind_group, &[]);
@@ -834,6 +906,7 @@ fn sprite_pipeline(
     entry: &str,
     compare: wgpu::CompareFunction,
     graded: bool,
+    stencil: wgpu::StencilState,
 ) -> wgpu::RenderPipeline {
     let pipelines = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(entry),
@@ -873,7 +946,7 @@ fn sprite_pipeline(
             format: SceneTarget::DEPTH_FORMAT,
             depth_write_enabled: Some(false),
             depth_compare: Some(compare),
-            stencil: Default::default(),
+            stencil,
             bias: Default::default(),
         }),
         multisample: Default::default(),

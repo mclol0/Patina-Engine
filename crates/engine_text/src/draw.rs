@@ -192,6 +192,7 @@ impl Font {
                     linear: Mat2::from_diagonal(scale),
                     sort_key,
                     stable_id,
+                    mask_interaction: Default::default(),
                 });
             },
         );

@@ -802,6 +802,7 @@ impl ShadowPass {
                 _ => self.batches.push(SpriteBatch {
                     image,
                     palette,
+                    mask: engine_core::SpriteMaskInteraction::NONE,
                     instances: slot..slot + 1,
                 }),
             }
@@ -1043,6 +1044,7 @@ mod tests {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, pos.y),
             stable_id: 1,
+            mask_interaction: Default::default(),
         }
     }
 

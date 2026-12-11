@@ -329,6 +329,11 @@ impl ComponentRegistry {
         }
         reg.register(builtin_transform_descriptor());
         reg.register(builtin_visibility_descriptor());
+        reg.register(crate::sorting_mask::render_layer_descriptor());
+        reg.register(crate::sorting_mask::ysort_descriptor());
+        reg.register(crate::sorting_mask::sorting_group_descriptor());
+        reg.register(crate::sorting_mask::sprite_mask_descriptor());
+        reg.register(crate::sorting_mask::sprite_mask_interaction_descriptor());
         reg.register(crate::ldtk::builtin_ldtk_entity_descriptor());
         reg.register(crate::localized_text::descriptor());
         reg.register(crate::proxy::descriptor());

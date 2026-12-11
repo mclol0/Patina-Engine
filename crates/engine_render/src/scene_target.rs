@@ -1,4 +1,4 @@
-//! The low-resolution offscreen scene (`(W+2)×(H+2)` `Rgba8Unorm` + `Depth24Plus`).
+//! The low-resolution offscreen scene (`(W+2)×(H+2)` `Rgba8Unorm` + `Depth24PlusStencil8`).
 
 use glam::UVec2;
 
@@ -22,8 +22,9 @@ pub struct SceneTarget {
 impl SceneTarget {
     /// Colour format: raw bytes, so artist hex colours and palette indices stay bit-exact.
     pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-    /// Depth format reserved for the Phase 2 3D path.
-    pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+    /// Depth + 8-bit hardware stencil format (shared by Phase 2 3D depth and 2D sprite masks;
+    /// universally required on WebGPU, WebGL2, Vulkan, and OpenGL/Mesa GL).
+    pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
     /// Margin in texels on each edge.
     pub const MARGIN: u32 = 1;
 

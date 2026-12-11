@@ -52,8 +52,9 @@ pub use jobs::{
 };
 pub use logging::init_logging;
 pub use render_types::{
-    ComputedViewport, EffectPreferences, InheritedVisibility, RenderLayer, ScalingMode,
-    ViewportConfig, Visibility, YSort,
+    ComputedViewport, EffectPreferences, InheritedVisibility, MAX_MASK_CHANNEL, MaskInteraction,
+    RenderLayer, ScalingMode, SortingGroup, SpriteMask, SpriteMaskInteraction, ViewportConfig,
+    Visibility, YSort,
 };
 pub use resources::Resources;
 pub use scene::{Scene, SceneCommand, SceneStack};

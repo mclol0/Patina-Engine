@@ -48,6 +48,8 @@ jobs:
             verify: tools/material_verify/saltworks.mjs
           - example: gate_intro
             verify: tools/timeline_verify/gate.mjs
+          - example: sprite_masks
+            verify: tools/sprite_mask_verify/masks.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

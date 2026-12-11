@@ -164,6 +164,7 @@ mod tests {
             linear: Mat2::IDENTITY,
             sort_key: SpriteSortKey::from_parts(0, 0.0, 0.0, 0),
             stable_id: 0,
+            mask_interaction: Default::default(),
         }
     }
 

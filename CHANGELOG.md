@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Added 2D atomic `SortingGroup`s (hierarchy-scoped via `Parent` and flat shared `group_id`) and 8-channel hardware stencil `SpriteMask` / `SpriteMaskInteraction` cutouts (`VisibleInsideMask`, `VisibleOutsideMask`, alpha cutoff, RGBA and indexed palette masks, unlit and Lit World2d) with reflected `engine_scene` components, Studio viewport/Inspector support, MCP reflection parity, Mesa Vulkan/GL readbacks, and the playable `sprite_masks` WebGPU/WebGL2 example.
+
 - Studio and MCP provide a unified Export game flow (`File → Export game…`, `scene_export_targets`, `scene_export`) listing Web, Windows, macOS and Linux. Web exports from any OS; native desktop exports build standalone per-OS executables/app bundles with packaged `assets/` on their matching host OS and disable non-host desktop targets with plain host-OS explanations. Release SDK bundles ship both the web player and host native player (`player/patina-player`) and verify clean-folder standalone launch.
 
 - Sprite recipes and native Aseprite import settings support per-frame and per-clip solid and sensor collision rectangles in untrimmed source coordinates, with clip fallback, empty-frame suppression, Studio visual rectangle editing, shared MCP `set_hitboxes` commands, and live `ColliderParts2d` physics synchronization across flips, trim and hot reload.

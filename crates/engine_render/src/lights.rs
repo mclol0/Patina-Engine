@@ -293,6 +293,7 @@ mod tests {
                     linear: Mat2::IDENTITY,
                     sort_key: SpriteSortKey::new(RenderLayer::ACTORS, None, pos.y),
                     stable_id: 1,
+                    mask_interaction: Default::default(),
                 };
                 let packed = pack_sprite_instance_for_zoom(&spr, UVec2::ONE, zoom).unwrap();
                 let mut out = Vec::new();

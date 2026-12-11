@@ -36,6 +36,7 @@ mod proxy;
 pub mod registry;
 #[cfg(feature = "save")]
 pub mod save_edit;
+pub mod sorting_mask;
 #[cfg(feature = "sprite-source")]
 pub mod sprite_source;
 #[cfg(feature = "terrain")]

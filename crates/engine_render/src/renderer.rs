@@ -161,7 +161,10 @@ fn begin_world_2d_pass<'e>(
                 load: wgpu::LoadOp::Clear(1.0),
                 store: wgpu::StoreOp::Discard,
             }),
-            stencil_ops: None,
+            stencil_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0),
+                store: wgpu::StoreOp::Discard,
+            }),
         }),
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -176,7 +179,9 @@ pub fn encode_world_2d_pass(
     clear: Color,
 ) -> u32 {
     let mut pass = begin_world_2d_pass(encoder, scene, clear, None);
-    sprites.draw(&mut pass)
+    let mut draws = sprites.draw_masks(&mut pass, false);
+    draws += sprites.draw(&mut pass);
+    draws
 }
 
 /// Like [`encode_world_2d_pass`], but records `between` after the receiver batches
@@ -190,8 +195,9 @@ pub fn encode_world_2d_pass_split(
     between: impl FnOnce(&mut wgpu::RenderPass<'_>) -> u32,
 ) -> u32 {
     let mut pass = begin_world_2d_pass(encoder, scene, clear, None);
+    let mut draws = sprites.draw_masks(&mut pass, false);
     let split = sprites.split_batch();
-    let mut draws = sprites.draw_batches(&mut pass, 0..split);
+    draws += sprites.draw_batches(&mut pass, 0..split);
     draws += between(&mut pass);
     draws + sprites.draw_batches(&mut pass, split..usize::MAX)
 }
@@ -826,6 +832,15 @@ impl Renderer {
         {
             geometry.prepare_lighting(&self.gpu, &self.sprites, lit);
         }
+        let sprite_masks = render_world
+            .get::<crate::extract::ExtractedSpriteMasks>()
+            .map_or(&[][..], |m| m.masks.as_slice());
+        #[cfg(feature = "mesh3d")]
+        let mask_graded = !route_a2 && self.look.grade_share().is_some();
+        #[cfg(not(feature = "mesh3d"))]
+        let mask_graded = self.look.grade_share().is_some();
+        self.sprites
+            .prepare_masks(&self.gpu, &view, sprite_masks, assets, mask_graded);
         // ADR-0010 §4.1.2 & M5: Route A2 suppresses 2D `PostLights` discs & 2D `PostFog` plane
         // fog while allowing `PostBloom` on `PostTarget` for 3D HDR emissive halos. Split-field
         // `Self::prepare_route_a2_scene3d` lives in the EOF `#[cfg(feature = "mesh3d")]` block
@@ -960,6 +975,9 @@ impl Renderer {
                         viewport.clear_color,
                         self.look.grade_share(),
                     );
+                    draw_calls += self
+                        .sprites
+                        .draw_masks(&mut pass, self.look.grade_share().is_some());
                     let receivers = self
                         .look
                         .lit
@@ -1014,6 +1032,9 @@ impl Renderer {
                         viewport.clear_color,
                         self.look.grade_share(),
                     );
+                    draw_calls += self
+                        .sprites
+                        .draw_masks(&mut pass, self.look.grade_share().is_some());
                     draw_calls += self
                         .look
                         .lit
@@ -1305,7 +1326,10 @@ fn begin_world_2d_overlay_pass<'e>(
                 load: wgpu::LoadOp::Clear(1.0),
                 store: wgpu::StoreOp::Discard,
             }),
-            stencil_ops: None,
+            stencil_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0),
+                store: wgpu::StoreOp::Discard,
+            }),
         }),
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -1320,7 +1344,9 @@ fn encode_world_2d_overlay_pass(
     sprites: &SpriteBatcher,
 ) -> u32 {
     let mut pass = begin_world_2d_overlay_pass(encoder, scene);
-    sprites.draw(&mut pass)
+    let mut draws = sprites.draw_masks(&mut pass, false);
+    draws += sprites.draw(&mut pass);
+    draws
 }
 
 #[cfg(feature = "mesh3d")]
@@ -1331,8 +1357,9 @@ fn encode_world_2d_overlay_pass_split(
     between: impl FnOnce(&mut wgpu::RenderPass<'_>) -> u32,
 ) -> u32 {
     let mut pass = begin_world_2d_overlay_pass(encoder, scene);
+    let mut draws = sprites.draw_masks(&mut pass, false);
     let split = sprites.split_batch();
-    let mut draws = sprites.draw_batches(&mut pass, 0..split);
+    draws += sprites.draw_batches(&mut pass, 0..split);
     draws += between(&mut pass);
     draws + sprites.draw_batches(&mut pass, split..usize::MAX)
 }

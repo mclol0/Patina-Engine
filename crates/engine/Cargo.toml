@@ -163,3 +163,7 @@ required-features = ["animator", "sprite-import", "input", "scene", "render"]
 [[example]]
 name = "dye_house"
 required-features = ["materials", "tilemap", "input"]
+
+[[example]]
+name = "sprite_masks"
+required-features = ["render", "input"]
