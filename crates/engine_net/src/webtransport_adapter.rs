@@ -275,6 +275,13 @@ mod browser {
                 Err(e) => Err(e),
             };
             if let Err(err) = ready {
+                // `closed` rejects too (Firefox: "close() called on WebTransport while
+                // connecting"); handle it so the page sees no unhandled rejection.
+                if let Ok(closed) = get(&wt, "closed") {
+                    spawn_local(async move {
+                        let _ = settle(closed).await;
+                    });
+                }
                 HANDLES.with(|map| map.borrow_mut().remove(&handle_id));
                 report_closed(
                     &shared,
