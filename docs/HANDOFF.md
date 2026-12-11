@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), export slice 4 push:** 68% used (287G free) before cleanup, 68% (290G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB; scratch Meadowbrook exports deleted.
 - **Disk (`df -h /`), export slice 3 push:** 68% used (287G free) before cleanup, 68% (289G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB and the scratch proof projects were deleted.
 - **Disk (`df -h /`), export slices 1-2 push:** 68% used (286G free) before cleanup, 68% after; `tools/cleanup_build_junk.py` removed stale debug artifacts and the scratch export projects were deleted.
 - **Disk (`df -h /`), P1-4 push:** 68% used (291G free); nothing to clean beyond the previous push an hour earlier.
@@ -315,6 +316,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `sample.npc` gained `look` (villager/guide), because export flattens away the prefab name Studio used to choose the art. That changed the starter prefab fingerprint, so the bundled Meadowbrook replay was re-pinned: with the old fingerprint ignored it still reaches the recorded checkpoint digest.
     - Proof: `engine_sprite/tests/starter_play.rs` (wall, oak, first spawn, patrol span; mutation-checked); MCP export keeps flattened starter components; a Linux export with `--smoke-move 1,0` stops at the wall (`player=232,96`); `tools/export_verify/starter.mjs` passes on Chromium WebGPU and WebGL2; `tools/export_verify/build_scenes.py` rebuilds the proof scenes through MCP. The original authored-scene export (`authored.mjs`) still passes on both backends.
     - Next: scripts (`patina.behavior` packaged and compiled, E/Space interact, dialogue banner), then lights/materials, then the full Meadowbrook proof.
+
+35. **Real-game export, slice 4: scripts; Meadowbrook exports and plays (`85f340e`).**
+    - `engine_script::scene_play`: Script Workspace compiler registry, 20 Hz authority tick, nearest scripted entity within 1.85 tiles, `say` to the local player. Export accepts `patina.behavior`, compile-checks every attached script (file and line of the first error) and instance parameters, and ships sources in `scene.json` under `scripts`. The player runs scripts on an integer-nanosecond 20 Hz clock; E/Space talks; a hint and a dialogue banner use the examples' pixel font (now proportional). Studio shares the parameter conversion, radius and speaker name.
+    - The `authored_scene` player now needs `script text` features (release workflow, docs and export hint updated; xtask reads required features).
+    - Proof: scene_play unit tests; MCP exports the unchanged Meadowbrook template with its script and refuses a broken one at `guide.pscript line 7`; Studio's export path exports Meadowbrook; a Linux export walks to Rowan and prints his greeting (`--smoke-interact`); `tools/export_verify/meadowbrook.mjs` passes in Chromium WebGPU and WebGL2 (hint, E, greeting text in the console and on screen). Original `authored.mjs` still passes.
+    - Not yet played by exports: script tweens, camera cues and other domain commands; Studio's export is still synchronous on the UI thread; export reads saved scripts, not unsaved drafts. Next: lights/materials and colliders, then non-blocking Studio export and the remaining parity items (slice 6).
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
