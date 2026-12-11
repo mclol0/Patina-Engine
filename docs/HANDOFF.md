@@ -9,6 +9,12 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `1adb2e3`.
+- **Disk (`df -h /`), S8 push:** 68% used (291G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.8 GiB:
+  - 374 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
+  - 12 MiB of `target/debug/examples`;
+  - 1.4 GiB of stale `target/debug/deps` artifacts.
+
+  `target/net-probe` and `target/release` were kept. The release-mode `v3_journal_cost` measurement added to `target/release`.
 - **Disk (`df -h /`), second review push:** 68% used (291G free) before cleanup, 68% (293G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
   - 753 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
   - 13 MiB of `target/debug/examples`;
@@ -95,7 +101,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `DedicatedServerHost` spawns nothing for a bare connection. It drops input before `Welcome`, checks version, schema, content hash, mode, transport security and the game's `Authenticator`, then sends sequenced `StateDelta` snapshots. A refused peer is disconnected with `rejected: <code>: <detail>`.
     - `patina-net-server` prints a `session` block (protocol version, hex schema/content hashes, mode), `authenticator: allow_all_local_dev` and `allow_unencrypted` (true only for a loopback WebSocket fallback).
     - The smoke checks and the cross-transport, shard-handoff and subprocess tests all join through `SessionClient`. New tests cover refusals, cleanup, early and late joins, exhausted IDs, wrong schema, refused tickets and plaintext.
-    - `DedicatedSimHook` stays a separate slice (Peter, hub #2356). The host still simulates only its built-in movement harness; `docs/networking.md` says so.
+    - `DedicatedSimHook` stayed a separate slice (Peter, hub #2356). It shipped as S8 (item 25).
 12. **Fixes from Antigravity's review of everything through `84be6c9`** (`~/WorkDIR/codex-patina/patina-landed-slices-review-2026-12-11.md`). Each new test fails on the old code.
     - **P0-C (`9ba8781`).** The host applies a tick's inputs in journal order, so UDP reordering no longer makes an honest replay diverge.
     - **P0-A (`e3740e5`).** The WebTransport CONNECT stream has a 64 KiB budget per session. The review called this unbounded memory; web-transport-proto actually caps a capsule at 64 KiB, so the real bug was reading forever.
@@ -122,7 +128,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **P1-G (`8fea001`):** the drop-under-load QUIC test now asserts `QueueFull`, and the reliable burst test asserts order.
     - **P1-B (`67d33cf`):** a failed reliable lane stream closes the peer on both sides with "reliable lane stream failed". The full-queue close now goes through the WebTransport session close. The browser side has no direct test: it would need a server that stops a browser's stream on purpose.
     - **P1-C (`47c7242`):** browser datagram writes in flight are capped at `max_send_queue` (64); past it, datagrams are shed and counted. `browser_transports.mjs` floods 500 datagrams in one turn: 64 sent and 436 shed in both browsers. The browser WebSocket client does not shed (new Known gap).
-    - **P1-E:** measured, not changed. Recording past the journal cap costs 3.4 µs per frame at 64 entities and 26.7 µs at 1,024 (Ryzen 7 9700X, release). Fixing the rebuild and the digest's missing roster both change the journal, so they go into the v3 journal with `DedicatedSimHook` (S8). Recorded in `docs/networking.md` Known gaps.
+    - **P1-E:** measured, not changed. Recording past the journal cap costs 3.4 µs per frame at 64 entities and 26.7 µs at 1,024 (Ryzen 7 9700X, release). Fixing the rebuild and the digest's missing roster both change the journal, so they went into the v3 journal with `DedicatedSimHook` (S8, item 25), which replaced both.
 
 17. **Gap specs 2A and 2C.**
     - **2A, WebSocket origin guard (`2a07506`):** `WsServerAdapter` refuses any `Origin` outside `allowed_origins` with `403`. Native clients without `Origin` are admitted unless `require_origin` is set.
@@ -209,9 +215,49 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - CI failed in two jobs. Mesa Vulkan: the M6 sky pass took 4.034 ms against a 4.0 ms budget. The wasmtime step also failed. Its log needs a GitHub token this machine lacks, and every command in it passes here.
       - 2D frame budgets failed on SwiftShader GPU p95 (89 and 96 ms against 66.7 ms), as on `218c766`; see `patina-ci-flaky-specs-2026-12-11.md`.
 
+25. **S8, `DedicatedSimHook` (`c937377`, `e6220c9`, `f5763a0`)** from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`.
+    - **`c937377`:** the `DedicatedSimHook` trait and `BuiltInMoveSim`, the old movement harness behind it. The checkpoint format (`PTCK` v1) has a golden digest on native and wasip1, and a bounded reader.
+    - **`e6220c9`:** version 3 replay journals.
+      - Contents: the `sim_id`, a starting checkpoint, and per tick the joins, inputs, leaves and world edits in the order the simulation received them.
+      - Replay: `verify_and_bisect_replay_with(&journal, &mut sim)`.
+      - Eviction: up to a checkpoint, past `max_frames` or 16 MiB of events. A tick over 64 KiB restarts the journal.
+      - Loading: hardened against hostile bundles.
+      - Studio and MCP: `replay_evidence_check` also records, reloads, replays and bisects a v3 built-in match (`sim_*` fields, digest `b427a580…` on native and wasip1). Studio shows it on a second line; the MCP stdio test asserts it.
+    - **`f5763a0`:** the host.
+      - `DedicatedServerHost<S = BuiltInMoveSim>` with `with_sim`.
+      - Inputs are applied sorted by peer, input tick and arrival.
+      - A player refused over its inputs leaves before the step.
+      - `edit_sim` records world edits such as shard takeovers.
+      - `journal_error()` and `journal_restarts()`.
+      - Tests run a game simulation end to end past `max_frames`, with tamper bisection and a sim ID mismatch.
+    - **Departures from the spec:**
+      - one trait for live play and replay;
+      - ordered per-tick events instead of separate join and raw-input lists;
+      - no preset `sim_id` field, because the simulation is chosen in code;
+      - an over-cap tick restarts the journal instead of dropping inputs.
+    - **Measured** (`v3_journal_cost`, ignored test, Ryzen 7 9700X, release): recording costs nothing measurable.
+      - With 64 players sending an input every tick and 1,024 entities, a step takes about 2.0 ms at p50, recording on or off.
+      - With 128 players it takes about 3.6 ms, and the journal keeps the newest 1,600 ticks. Under the first design (a per-frame share of 16 MiB / `max_frames`), it would have restarted every tick from about 95 players.
+    - **New Known gap:** an `edit_sim` on a world over about 48 KB of checkpoint restarts the journal each time. The built-in simulation's checkpoint stops recording past about 6,800 entities.
+    - **Mutation-checked:** removing the Restore, the input sort, the restart, the pre-step refusal, the frame cost cap, the legacy-mix check, the input cap, the join placement check or byte eviction each fails a test.
+    - **Verified at `f5763a0`:**
+      - fmt;
+      - Clippy `-D warnings` on every engine_net variant (wasm32 and wasip1 included) and on `engine_core`, `engine_mcp`, `engine_editor`, `engine` and `engine_scene`;
+      - `engine_net --features quic,test-hooks`: 113 lib tests plus integration tests;
+      - 69 wasip1 lib tests under wasmtime;
+      - MCP stdio `net` and editor `net_panel`;
+      - cargo-deny;
+      - `browser_transports.mjs` 8/8 in Chromium 159 and Firefox 159, and `browser_session.mjs`.
+    - **CI on `27feda5`:**
+      - **Format check failed** on a line in a `quic_adapter` test I committed unformatted in `8b1509c`; fixed in `6f2bacf`.
+      - **Windows failed** `websocket_echo_roundtrip_and_backpressure`. Its server closed with an unread frame, and on Windows that reset can lose the echo. Fixed in `7089b0b`, verified on Linux only.
+      - **Browser 2D** failed at the runner's apt step (exit 100, infrastructure).
+      - **Frame budgets** is the known SwiftShader p95 miss.
+      - The wasmtime step's result is not readable without a token.
+
 ### Open, in order
 
-1. **`DedicatedSimHook` (S8)** from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`. Also check that CI's wasmtime step passes on this push.
+1. **Check CI on this push,** especially the format, Windows and wasmtime jobs.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge. This needs root: unprivileged user namespaces are blocked by AppArmor, and `sch_netem`/`veth` are not loaded. I asked Peter in hub #2368 whether to use sudo; no answer yet. If refused, run an in-process adverse-network soak and record the netem gate as blocked.
 3. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`.
 4. **Antigravity's later audits** in `~/WorkDIR/codex-patina/`:
