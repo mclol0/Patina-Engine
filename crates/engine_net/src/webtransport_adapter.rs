@@ -286,19 +286,20 @@ mod browser {
         stream_read_timeout: web_time::Duration,
     ) {
         let wt: JsValue = wt.into();
+        // `closed` rejects when the session fails or is closed early (Firefox: "close() called
+        // on WebTransport while connecting"). Handle it before anything can return early, so
+        // no path leaves the page an unhandled rejection.
+        if let Ok(closed) = get(&wt, "closed") {
+            spawn_local(async move {
+                let _ = settle(closed).await;
+            });
+        }
         spawn_local(async move {
             let ready = match get(&wt, "ready") {
                 Ok(ready) => settle(ready).await,
                 Err(e) => Err(e),
             };
             if let Err(err) = ready {
-                // `closed` rejects too (Firefox: "close() called on WebTransport while
-                // connecting"); handle it so the page sees no unhandled rejection.
-                if let Ok(closed) = get(&wt, "closed") {
-                    spawn_local(async move {
-                        let _ = settle(closed).await;
-                    });
-                }
                 HANDLES.with(|map| map.borrow_mut().remove(&handle_id));
                 report_closed(
                     &shared,

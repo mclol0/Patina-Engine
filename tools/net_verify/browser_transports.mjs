@@ -18,8 +18,10 @@
 // 8. WebTransport read deadlines: an idle lane stream survives past the deadline, and streams the
 //    server stalls mid-message are cancelled (more than the stream slots), so the session goes
 //    on working.
-// 9. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
-//    again; disconnecting while a reconnect is pending cancels its timer and frees everything.
+// 9. Sessions the page closes while their handshake is finishing leave no unhandled rejection
+//    and no open handle.
+// 10. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
+//     again; disconnecting while a reconnect is pending cancels its timer and frees everything.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
 import assert from 'node:assert/strict';
@@ -264,6 +266,25 @@ async function deadlineInPage({port, pin}) {
     return out;
 }
 
+// Sessions closed by the page while their handshake is finishing, at delays from 0 to 57 ms: none
+// may leave an unhandled promise rejection or an open handle behind.
+async function earlyCloseInPage({port, pin}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const out = {connectedBeforeClose: 0};
+    for (let delay = 0; delay < 60; delay += 3) {
+        const probe = new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin);
+        await sleep(delay);
+        if (probe.poll().some(e => e.kind === 'connected')) out.connectedBeforeClose += 1;
+        probe.disconnect();
+        probe.free();
+    }
+    await sleep(1500);
+    out.handles = wasm.open_handles();
+    return out;
+}
+
 // WebSocket reconnect: a client the server drops reconnects after its backoff and echoes on the
 // new session; a disconnect while a reconnect is pending cancels it and releases everything.
 async function reconnectInPage({wsPort}) {
@@ -445,6 +466,21 @@ try {
                 deadline.pass = false;
                 deadline.error = String(error?.stack || error);
             }
+            const early = {};
+            results[name].earlyClose = early;
+            try {
+                const page = await openPage(browser, ALLOWED);
+                Object.assign(early, await page.page.evaluate(earlyCloseInPage, {port, pin}));
+                await new Promise(r => setTimeout(r, 300));
+                early.pageErrors = page.errors;
+                await page.context.close();
+                assert.equal(early.handles, 0, 'a session closed early kept its handles');
+                assert.deepEqual(early.pageErrors, []);
+                early.pass = true;
+            } catch (error) {
+                early.pass = false;
+                early.error = String(error?.stack || error);
+            }
             const reconnect = {};
             results[name].websocketReconnect = reconnect;
             try {
@@ -512,5 +548,5 @@ try {
     refusedPages.server.close();
 }
 console.log(JSON.stringify(results, null, 2));
-const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'earlyClose', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
 process.exit(passed ? 0 : 1);
