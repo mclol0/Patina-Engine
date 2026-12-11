@@ -104,9 +104,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **P1-D (`eafbce7`):** the replication server keeps its 256 most recent anomalies as a ring and counts all of them in `anomalies_total`. Before, after its 256th anomaly the server stopped calling the integrity hook and stopped refusing players.
     - Both changes have tests that fail without the fix.
 
+16. **Review P1-B, P1-C, P1-F, P1-G; P1-E measured and deferred.**
+    - **P1-F (`8e50d8a`):** the WebSocket client refuses frames over the lane cap as the server does. Both sides count refused frames in a new `TransportStats::packets_dropped_invalid` (serde default). The browser socket keeps a frame queued if `send` throws.
+    - **P1-G (`8fea001`):** the drop-under-load QUIC test now asserts `QueueFull`, and the reliable burst test asserts order.
+    - **P1-B (`67d33cf`):** a failed reliable lane stream closes the peer on both sides with "reliable lane stream failed". The full-queue close now goes through the WebTransport session close. The browser side has no direct test: it would need a server that stops a browser's stream on purpose.
+    - **P1-C (`47c7242`):** browser datagram writes in flight are capped at `max_send_queue` (64); past it, datagrams are shed and counted. `browser_transports.mjs` floods 500 datagrams in one turn: 64 sent and 436 shed in both browsers. The browser WebSocket client does not shed (new Known gap).
+    - **P1-E:** measured, not changed. Recording past the journal cap costs 3.4 µs per frame at 64 entities and 26.7 µs at 1,024 (Ryzen 7 9700X, release). Fixing the rebuild and the digest's missing roster both change the journal, so they go into the v3 journal with `DedicatedSimHook` (S8). Recorded in `docs/networking.md` Known gaps.
+
 ### Open, in order
 
-1. **Remaining review findings and gap specs.** P1-B, P1-C and P1-E to P1-G, then the P2s from `patina-landed-slices-review-2026-12-11.md`; WebSocket Origin checking, browser WebSocket reconnect and browser stream read deadlines from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (2B's socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
+1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; WebSocket Origin checking, browser WebSocket reconnect and browser stream read deadlines from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (2B's socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
 

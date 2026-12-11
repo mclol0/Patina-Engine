@@ -302,6 +302,7 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
+- Once a replay journal holds `max_frames` frames, recording a frame rebuilds a replication server to advance the journal's starting state past the evicted frame. Measured on Homebase (Ryzen 7 9700X, release, 64 peers each sending an input every frame): 0.1 µs per frame before the cap, 3.4 µs after it with 64 entities, 26.7 µs with 1,024 entities (0.16% of a 60 Hz tick). The canonical bundle digest also leaves out the starting roster and entities. Both are planned for the version 3 journal in the `DedicatedSimHook` slice, which changes the digest anyway.
 - `DedicatedServerHost` simulates only its built-in 2D movement harness (`MoveInput2d`). A game simulation hook needs a replay journal that records game-defined inputs; that is its own slice (`DedicatedSimHook`).
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
 - The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
