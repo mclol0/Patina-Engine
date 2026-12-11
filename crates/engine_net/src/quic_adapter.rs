@@ -1258,16 +1258,21 @@ const LOOPBACK_TEST_KEY_DER: &[u8] = &[
     0x7f, 0xca, 0xa2, 0xa3, 0xa2, 0xfe, 0x5b, 0x38, 0x48, 0x39,
 ];
 
+fn loopback_test_pin() -> CertSha256Pin {
+    let digest = ring::digest::digest(&ring::digest::SHA256, LOOPBACK_TEST_CERT_DER);
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(digest.as_ref());
+    CertSha256Pin(sha256)
+}
+
 /// Returns `(cert_der, key_der, sha256_pin)` for the built-in localhost (`127.0.0.1`) self-test
 /// fixture. Strictly for local loopback tests — NEVER deploy in production.
 #[must_use]
 pub fn loopback_test_credentials() -> (Vec<u8>, Vec<u8>, CertSha256Pin) {
-    let pin = CertSha256Pin::from_hex(&sha256_hex(LOOPBACK_TEST_CERT_DER))
-        .expect("static loopback cert SHA-256");
     (
         LOOPBACK_TEST_CERT_DER.to_vec(),
         LOOPBACK_TEST_KEY_DER.to_vec(),
-        pin,
+        loopback_test_pin(),
     )
 }
 
@@ -1277,7 +1282,7 @@ pub fn loopback_test_credentials() -> (Vec<u8>, Vec<u8>, CertSha256Pin) {
 /// 3. Connects `QuicClientAdapter` with the matching SHA-256 leaf pin, sends 100 encrypted RFC 9221
 ///    gameplay datagrams + 4 reliable control streams, and measures real encrypted per-packet cost.
 pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
-    let pin = CertSha256Pin::from_hex(&sha256_hex(LOOPBACK_TEST_CERT_DER))?;
+    let pin = loopback_test_pin();
     let mut server = QuicServerAdapter::bind(QuicServerConfig {
         bind_addr: "127.0.0.1:0".into(),
         cert_der: LOOPBACK_TEST_CERT_DER.to_vec(),
@@ -1447,6 +1452,15 @@ mod tests {
             })
             .collect();
         assert_eq!(messages, vec![&b"ok".to_vec()], "{events:?}");
+    }
+
+    /// The built-in pin is the certificate's SHA-256, as `engine_core` computes it.
+    #[test]
+    fn loopback_test_pin_is_the_certificate_digest() {
+        assert_eq!(
+            loopback_test_pin(),
+            CertSha256Pin::from_hex(&sha256_hex(LOOPBACK_TEST_CERT_DER)).unwrap()
+        );
     }
 
     /// Far more reliable messages than the per-peer stream limit all arrive, in both directions:

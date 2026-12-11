@@ -55,8 +55,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
    - `send` to a departed peer returns `Disconnected`, and its stats are untouched.
    - Silent WebSocket handshakes time out after 5 s.
    - New tests: four in `quic_conformance.rs` (each fails on the old adapter), a truncated-stream unit test and a WebSocket slot test.
-8. **S4, partial (`e819cc3`, plus the mutex locks in `76bc871`).** Session, replication and WebSocket paths no longer unwrap, and mutexes recover from poisoning.
-   - Still open: about 30 unwraps in the deterministic `run_conformance_profile` and replication-check harnesses (fixed messages, but reachable from MCP), and a static loopback-certificate `expect`.
+8. **S4, done (`e819cc3`, the mutex locks in `76bc871`, and the two commits after Slice C).** Session, replication and WebSocket paths no longer unwrap, and mutexes recover from poisoning.
+   - `run_conformance_profile` and `run_replication_check` return `Result<_, NetError>`. MCP reports `conformance_check_failed` / `replication_check_failed`, and Studio shows the error in red.
+   - The built-in loopback pin is hashed directly, with no `expect`.
+   - engine_net library code now has no `unwrap`, `expect` or `panic!` outside tests.
 9. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
    - The judge recommends a hand-rolled session layer on our `quinn::Endpoint` with `web-transport-proto =0.7.0`. The fallback is `web-transport-quinn =0.13.6` (never 0.14, which depends on `rind`). Reject `wtransport`: 68 extra crates, mandatory `rustls-native-certs`, and draft-02 only.
    - Spike to start from: `/tmp/claude-1000/s/417354763952/scratchpad/wt-vet-handrolled`, plus the ring-only certificate generator in `wt-vet-wtq/spike/src/cert.rs`.
@@ -74,9 +76,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 ### Open, in order
 
-1. **S4 remainder.** Make the conformance and replication-check harnesses fallible.
-2. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-3. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+1. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 
 **Gaps found in Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
 
