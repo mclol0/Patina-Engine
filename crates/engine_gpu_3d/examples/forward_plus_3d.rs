@@ -37,6 +37,11 @@ fn build_showcase_scene(
     let mut floor_mat = Material3d::pbr([0.36, 0.39, 0.44], 0.05, 0.72);
     floor_mat.checker_scale = 12.0;
 
+    let mut cel_pedestal = Material3d::cel([0.32, 0.36, 0.48], [0.65, 0.85, 1.0], 0.25);
+    cel_pedestal.outline_width = 0.0;
+    let mut pbr_gold = Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18);
+    pbr_gold.emissive_or_rim = [1.8, 1.25, 0.25];
+
     Scene3d {
         camera: Camera3d {
             position_world: [0.0, 2.05, 6.2],
@@ -59,6 +64,9 @@ fn build_showcase_scene(
         ground_ambient: [0.12, 0.13, 0.17],
         exposure: 1.05,
         tonemap_mode: TonemapMode::AcesFitted,
+        bloom_threshold: 0.95,
+        bloom_intensity: 0.42,
+        debug_view: engine_gpu_3d::DebugView3d::Lit,
         point_lights: vec![
             PointLight3d {
                 position_world: [-2.7, 1.35, 1.4],
@@ -107,7 +115,7 @@ fn build_showcase_scene(
                 position_world: [1.85, 0.15, 0.0],
                 rotation_y_radians: -0.15,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::cel([0.32, 0.36, 0.48], [0.65, 0.85, 1.0], 0.25),
+                material: cel_pedestal,
                 casts_shadow: true,
             },
             DrawItem3d {
@@ -131,7 +139,7 @@ fn build_showcase_scene(
                 position_world: [-0.68, 0.42, 1.15],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18),
+                material: pbr_gold,
                 casts_shadow: true,
             },
             DrawItem3d {
@@ -161,6 +169,8 @@ fn main() {
             height: HEIGHT,
             shadow_map_size: 512,
             enable_shadows: true,
+            enable_cel_outlines: true,
+            enable_bloom: true,
             force_cpu_clusters: false,
             present_format: None,
         },
@@ -255,6 +265,8 @@ mod wasm_entry {
                 height: HEIGHT,
                 shadow_map_size: 512,
                 enable_shadows: true,
+                enable_cel_outlines: true,
+                enable_bloom: true,
                 force_cpu_clusters: false,
                 present_format: Some(surface.format()),
             },
@@ -277,6 +289,36 @@ mod wasm_entry {
         let stats_json = serde_json::to_string(&stats).map_err(|e| e.to_string())?;
         let report_json =
             serde_json::to_string(gpu.diagnostic_report()).map_err(|e| e.to_string())?;
+
+        // Live 32-bit Wasm pointer-width verification (AGENTS.md Rule #11):
+        // 1. Assert cross-width golden digest matches 64-bit native bit-for-bit on 32-bit Wasm.
+        let digest = engine_gpu_3d::cross_width_golden_digest();
+        if digest != engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST {
+            return Err(format!(
+                "32-bit Wasm golden digest mismatch: got {digest:#018x}, expected {:#018x}",
+                engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST
+            ));
+        }
+        // 2. Assert > 4 GiB u64 offset arithmetic works cleanly inside 32-bit Wasm without truncation.
+        let mut ring_alloc = engine_gpu::RingAllocator::new(2u64 << 30, 3, 256)
+            .map_err(|e| format!("32-bit RingAllocator >4GiB failed: {e}"))?;
+        ring_alloc.begin_frame();
+        ring_alloc.begin_frame();
+        let (big_offset, _) = ring_alloc
+            .allocate("wasm32_big", 512)
+            .map_err(|e| format!("32-bit >4GiB allocate failed: {e}"))?;
+        if big_offset != (4u64 << 30) {
+            return Err(format!(
+                "expected 4 GiB offset on 32-bit Wasm, got {big_offset}"
+            ));
+        }
+        let _ = canvas.set_attribute(
+            "data-patina-32bit-golden",
+            &format!(
+                "ptr_bits={}:digest={digest:#018x}:big_off={big_offset}",
+                usize::BITS
+            ),
+        );
         let _ = canvas.set_attribute("data-patina-3d-stats", &stats_json);
         let _ = canvas.set_attribute("data-patina-gpu-report", &report_json);
         let _ = canvas.set_attribute("data-patina-gpu-ready", "1");

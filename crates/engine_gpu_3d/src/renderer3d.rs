@@ -56,11 +56,6 @@ impl RenderFeature for CoreForwardPlus3dFeature {
                     format: TextureFormat::Depth24Plus,
                     external: false,
                 },
-                DeclaredTarget {
-                    name: "ldr_color_3d".to_owned(),
-                    format: TextureFormat::Rgba8Unorm,
-                    external: false,
-                },
             ],
             declared_passes: vec![
                 DeclaredPass {
@@ -85,15 +80,37 @@ impl RenderFeature for CoreForwardPlus3dFeature {
                     outputs: vec!["hdr_color_3d".to_owned(), "scene_depth_3d".to_owned()],
                     ..DeclaredPass::default()
                 },
-                DeclaredPass {
-                    name: "tonemap_ldr_3d".to_owned(),
-                    kind: PassKind::Render,
-                    required_tier: GpuTier::Tier0WebGl2Compat,
-                    inputs: vec!["hdr_color_3d".to_owned()],
-                    outputs: vec!["ldr_color_3d".to_owned()],
-                    ..DeclaredPass::default()
-                },
             ],
+            ..FeatureManifest::default()
+        }
+    }
+}
+
+/// Required terminal HDR -> sRGB LDR tonemap feature (`TonemapPass`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Tonemap3dFeature;
+
+impl RenderFeature for Tonemap3dFeature {
+    fn manifest(&self) -> FeatureManifest {
+        FeatureManifest {
+            name: "tonemap_3d".to_owned(),
+            version: 1,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            optional: false,
+            fallback_description: "resolves HDR or scaled SDR scene into sRGB LDR".to_owned(),
+            declared_targets: vec![DeclaredTarget {
+                name: "ldr_color_3d".to_owned(),
+                format: TextureFormat::Rgba8Unorm,
+                external: false,
+            }],
+            declared_passes: vec![DeclaredPass {
+                name: "tonemap_ldr_3d".to_owned(),
+                kind: PassKind::Render,
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                inputs: vec!["hdr_color_3d".to_owned()],
+                outputs: vec!["ldr_color_3d".to_owned()],
+                ..DeclaredPass::default()
+            }],
             ..FeatureManifest::default()
         }
     }
@@ -126,6 +143,124 @@ impl RenderFeature for DirectionalShadow3dFeature {
             }],
             ..FeatureManifest::default()
         }
+    }
+}
+
+/// Removable stylized inverted-hull (`CullMode::Front`) ink outline pass for Cel materials.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CelOutline3dFeature;
+
+impl RenderFeature for CelOutline3dFeature {
+    fn manifest(&self) -> FeatureManifest {
+        FeatureManifest {
+            name: "cel_outline_3d".to_owned(),
+            version: 1,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            optional: true,
+            fallback_description: "disables inverted-hull cel ink outlines cleanly".to_owned(),
+            declared_targets: Vec::new(),
+            declared_passes: vec![DeclaredPass {
+                name: "cel_outline_3d".to_owned(),
+                kind: PassKind::Render,
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                outputs: vec!["hdr_color_3d".to_owned(), "scene_depth_3d".to_owned()],
+                optional: true,
+                ..DeclaredPass::default()
+            }],
+            ..FeatureManifest::default()
+        }
+    }
+}
+
+/// Removable half-resolution HDR bright-extract + separable 9-tap Gaussian bloom feature.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HdrBloom3dFeature;
+
+impl RenderFeature for HdrBloom3dFeature {
+    fn manifest(&self) -> FeatureManifest {
+        FeatureManifest {
+            name: "hdr_bloom_3d".to_owned(),
+            version: 1,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            optional: true,
+            fallback_description: "disables HDR bloom and passes direct HDR into tonemap"
+                .to_owned(),
+            declared_targets: vec![
+                DeclaredTarget {
+                    name: "bloom_ping_3d".to_owned(),
+                    format: TextureFormat::Rgba16Float,
+                    external: false,
+                },
+                DeclaredTarget {
+                    name: "bloom_pong_3d".to_owned(),
+                    format: TextureFormat::Rgba16Float,
+                    external: false,
+                },
+            ],
+            declared_passes: vec![
+                DeclaredPass {
+                    name: "bloom_extract_3d".to_owned(),
+                    kind: PassKind::Render,
+                    required_tier: GpuTier::Tier0WebGl2Compat,
+                    inputs: vec!["hdr_color_3d".to_owned()],
+                    outputs: vec!["bloom_ping_3d".to_owned()],
+                    optional: true,
+                    ..DeclaredPass::default()
+                },
+                DeclaredPass {
+                    name: "bloom_blur_h_3d".to_owned(),
+                    kind: PassKind::Render,
+                    required_tier: GpuTier::Tier0WebGl2Compat,
+                    inputs: vec!["bloom_ping_3d".to_owned()],
+                    outputs: vec!["bloom_pong_3d".to_owned()],
+                    optional: true,
+                    ..DeclaredPass::default()
+                },
+                DeclaredPass {
+                    name: "bloom_blur_v_3d".to_owned(),
+                    kind: PassKind::Render,
+                    required_tier: GpuTier::Tier0WebGl2Compat,
+                    inputs: vec!["bloom_pong_3d".to_owned()],
+                    outputs: vec!["bloom_ping_3d".to_owned()],
+                    optional: true,
+                    ..DeclaredPass::default()
+                },
+            ],
+            ..FeatureManifest::default()
+        }
+    }
+}
+
+/// Live visualization / diagnostic view mode for [`Renderer3d`].
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DebugView3d {
+    /// Full Forward+ PBR + Cel + Shadows + Bloom + Tonemap (default).
+    #[default]
+    Lit,
+    /// Unlit linear base albedo (with procedural checker).
+    Albedo,
+    /// Encoded unit world normals (`N * 0.5 + 0.5`).
+    WorldNormal,
+    /// Live 3D froxel cluster point-light occupancy heatmap (0..4+ active lights per cluster).
+    ClusterHeatmap,
+    /// Live 2x2 PCF directional shadow visibility (`0.0` shadowed -> `1.0` lit).
+    ShadowFactor,
+}
+
+impl DebugView3d {
+    const fn as_f32(self) -> f32 {
+        match self {
+            Self::Lit => 0.0,
+            Self::Albedo => 1.0,
+            Self::WorldNormal => 2.0,
+            Self::ClusterHeatmap => 3.0,
+            Self::ShadowFactor => 4.0,
+        }
+    }
+
+    const fn is_diagnostic(self) -> bool {
+        !matches!(self, Self::Lit)
     }
 }
 
@@ -182,6 +317,10 @@ pub struct Material3d {
     pub tonemap_influence: f32,
     /// Optional procedural UV checker frequency (`0.0` = solid albedo, `> 0.0` = tiled floor).
     pub checker_scale: f32,
+    /// Inverted-hull ink outline extrusion width (`0.0` disables outline for this mesh).
+    pub outline_width: f32,
+    /// Linear RGB ink color for inverted-hull cel outlines.
+    pub outline_color: [f32; 3],
 }
 
 impl Material3d {
@@ -197,10 +336,13 @@ impl Material3d {
             rim_strength: 0.0,
             tonemap_influence: 1.0,
             checker_scale: 0.0,
+            outline_width: 0.0,
+            outline_color: [0.0, 0.0, 0.0],
         }
     }
 
-    /// Stylized Cel-banded material preset with cool rim light and reduced tonemap desaturation.
+    /// Stylized Cel-banded material preset with cool rim light, deep indigo outline, and
+    /// reduced tonemap desaturation.
     #[must_use]
     pub const fn cel(base_color: [f32; 3], rim_color: [f32; 3], rim_strength: f32) -> Self {
         Self {
@@ -212,6 +354,8 @@ impl Material3d {
             rim_strength,
             tonemap_influence: 0.35,
             checker_scale: 0.0,
+            outline_width: 0.032,
+            outline_color: [0.04, 0.06, 0.14],
         }
     }
 }
@@ -262,6 +406,12 @@ pub struct Scene3d {
     pub exposure: f32,
     /// Active tonemap operator.
     pub tonemap_mode: TonemapMode,
+    /// Linear HDR luminance threshold for [`HdrBloom3dFeature`] bright-pass extraction.
+    pub bloom_threshold: f32,
+    /// Additive bloom composite strength (`0.0` = off, default `0.35`).
+    pub bloom_intensity: f32,
+    /// Live diagnostic/visualization mode (default [`DebugView3d::Lit`]).
+    pub debug_view: DebugView3d,
     /// Local point lights culled by the 3D froxel cluster grid (up to 32).
     pub point_lights: Vec<PointLight3d>,
     /// Mesh draw items (up to 64).
@@ -278,6 +428,9 @@ impl Default for Scene3d {
             ground_ambient: [0.11, 0.12, 0.15],
             exposure: 1.0,
             tonemap_mode: TonemapMode::AcesFitted,
+            bloom_threshold: 0.95,
+            bloom_intensity: 0.35,
+            debug_view: DebugView3d::Lit,
             point_lights: Vec::new(),
             items: Vec::new(),
         }
@@ -295,6 +448,10 @@ pub struct Renderer3dConfig {
     pub shadow_map_size: u32,
     /// Whether [`DirectionalShadow3dFeature`] is registered and active.
     pub enable_shadows: bool,
+    /// Whether [`CelOutline3dFeature`] (inverted-hull ink outlines) is registered and active.
+    pub enable_cel_outlines: bool,
+    /// Whether [`HdrBloom3dFeature`] (bright-extract + separable Gaussian bloom) is registered and active.
+    pub enable_bloom: bool,
     /// Force the CPU/uniform `Tier0` cluster culling path even on `Tier1+` adapters (for parity testing).
     pub force_cpu_clusters: bool,
     /// Optional swapchain surface format for browser/window presentation.
@@ -308,6 +465,8 @@ impl Default for Renderer3dConfig {
             height: 180,
             shadow_map_size: 512,
             enable_shadows: true,
+            enable_cel_outlines: true,
+            enable_bloom: true,
             force_cpu_clusters: false,
             present_format: None,
         }
@@ -323,6 +482,10 @@ pub struct Frame3dStats {
     pub used_compute_clusters: bool,
     /// Whether the `DirectionalShadow3dFeature` depth pass ran.
     pub shadows_enabled: bool,
+    /// Whether the `CelOutline3dFeature` inverted-hull pass ran.
+    pub cel_outlines_enabled: bool,
+    /// Whether the `HdrBloom3dFeature` multi-pass bloom pipeline ran.
+    pub bloom_enabled: bool,
     /// Whether the HDR scene buffer used native 16-bit half-float (`Rgba16Float`).
     pub used_hdr_float: bool,
     /// Total 3D froxel clusters (`256`).
@@ -333,11 +496,13 @@ pub struct Frame3dStats {
     pub shadow_draws: u32,
     /// Forward+ opaque draw calls issued.
     pub forward_draws: u32,
+    /// Inverted-hull cel outline draw calls issued.
+    pub outline_draws: u32,
     /// Active `RenderFeature` IDs in registry order.
     pub active_features: Vec<String>,
 }
 
-/// Per-frame camera, sun, cluster grid, and shadow uniform (`304` bytes).
+/// Per-frame camera, sun, cluster grid, shadow, and debug uniform (`320` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrameUniform3d {
@@ -361,9 +526,11 @@ pub struct FrameUniform3d {
     pub viewport_cluster: [f32; 4],
     /// `x = point_light_count`, `y = CLUSTER_X`, `z = CLUSTER_Y`, `w = CLUSTER_Z`.
     pub counts: [u32; 4],
+    /// `x = debug_view_mode`, `y = 0`, `z = 0`, `w = 0`.
+    pub debug_params: [f32; 4],
 }
 
-/// Per-draw object transform & PBR/Cel material entry (`160` bytes).
+/// Per-draw object transform & PBR/Cel material entry (`176` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectUniform3d {
@@ -379,11 +546,13 @@ pub struct ObjectUniform3d {
     pub base_color_tonemap: [f32; 4],
     /// `xyz` = linear emissive / rim color, `w` = `style_id` (`0.0` PBR, `1.0` Cel).
     pub emissive_style: [f32; 4],
-    /// `x = rim_strength`, `y = shadow_band_floor`, `z = spec_threshold`, `w = 0.0`.
+    /// `x = rim_strength`, `y = shadow_band_floor`, `z = spec_threshold`, `w = outline_width`.
     pub cel_params: [f32; 4],
+    /// `xyz` = linear cel ink outline color, `w = 0.0`.
+    pub outline_color_pad: [f32; 4],
 }
 
-/// Fixed-capacity object uniform table (`64 * 160 = 10,240` bytes, fits WebGL2 16 KiB UBO floor).
+/// Fixed-capacity object uniform table (`64 * 176 = 11,264` bytes, fits WebGL2 16 KiB UBO floor).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectTable3d {
@@ -419,7 +588,21 @@ pub struct SkyUniform3d {
     pub ground_color: [f32; 4],
 }
 
-/// Tonemap pass uniform (`16` bytes).
+/// Bloom extract / separable blur uniform (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct BloomUniform3d {
+    /// Extract: `threshold`, Blur: `dir_x`.
+    pub param0: f32,
+    /// Extract: `soft_knee`, Blur: `dir_y`.
+    pub param1: f32,
+    /// Extract: `hdr_decode_scale`, Blur: `texel_x`.
+    pub param2: f32,
+    /// Extract: `hdr_encode_scale`, Blur: `texel_y`.
+    pub param3: f32,
+}
+
+/// Tonemap pass uniform (`32` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TonemapUniform3d {
@@ -429,16 +612,25 @@ pub struct TonemapUniform3d {
     pub hdr_decode_scale: f32,
     /// Mode ID (`0.0` ACES, `1.0` PBR Neutral, `2.0` StylizedCel).
     pub mode: f32,
+    /// Additive bloom composite strength (`0.0` when bloom disabled or in debug view).
+    pub bloom_intensity: f32,
+    /// `1.0` to bypass filmic tonemapping for raw diagnostic views, `0.0` for normal lit output.
+    pub debug_bypass: f32,
     /// Explicit alignment padding.
-    pub _pad: f32,
+    pub _pad0: f32,
+    /// Explicit alignment padding.
+    pub _pad1: f32,
+    /// Explicit alignment padding.
+    pub _pad2: f32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FrameUniform3d>() == 304);
-    assert!(std::mem::size_of::<ObjectUniform3d>() == 160);
-    assert!(std::mem::size_of::<ObjectTable3d>() == 10_240);
+    assert!(std::mem::size_of::<FrameUniform3d>() == 320);
+    assert!(std::mem::size_of::<ObjectUniform3d>() == 176);
+    assert!(std::mem::size_of::<ObjectTable3d>() == 11_264);
     assert!(std::mem::size_of::<SkyUniform3d>() == 112);
-    assert!(std::mem::size_of::<TonemapUniform3d>() == 16);
+    assert!(std::mem::size_of::<BloomUniform3d>() == 16);
+    assert!(std::mem::size_of::<TonemapUniform3d>() == 32);
 };
 
 /// Directional shadow-map depth shader (`ShaderTier::WebGl2Compat`).
@@ -454,6 +646,7 @@ struct FrameUniform3d {
     ground_ambient_hdr_scale: vec4<f32>,
     viewport_cluster: vec4<f32>,
     counts: vec4<u32>,
+    debug_params: vec4<f32>,
 };
 
 struct ObjectUniform3d {
@@ -464,6 +657,7 @@ struct ObjectUniform3d {
     base_color_tonemap: vec4<f32>,
     emissive_style: vec4<f32>,
     cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -555,6 +749,7 @@ struct FrameUniform3d {
     ground_ambient_hdr_scale: vec4<f32>,
     viewport_cluster: vec4<f32>,
     counts: vec4<u32>,
+    debug_params: vec4<f32>,
 };
 
 struct PointLightGpu3d {
@@ -578,6 +773,7 @@ struct ObjectUniform3d {
     base_color_tonemap: vec4<f32>,
     emissive_style: vec4<f32>,
     cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -831,6 +1027,39 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
     }
 
     let hdr_scale = frame.ground_ambient_hdr_scale.w;
+    let debug_mode = frame.debug_params.x;
+    if (debug_mode > 0.5) {
+        var dbg = albedo;
+        if (debug_mode > 3.5) {
+            // ShadowFactor
+            dbg = vec3<f32>(shadow, shadow, shadow);
+        } else if (debug_mode > 2.5) {
+            // ClusterHeatmap: GLSL ES 3.00-safe bit count (no countOneBits).
+            var active_bits: u32 = 0u;
+            let light_count_dbg = min(frame.counts.x, 32u);
+            for (var b: u32 = 0u; b < light_count_dbg; b = b + 1u) {
+                if ((cluster_mask & (1u << b)) != 0u) {
+                    active_bits = active_bits + 1u;
+                }
+            }
+            if (active_bits == 0u) {
+                dbg = vec3<f32>(0.05, 0.08, 0.22);
+            } else if (active_bits == 1u) {
+                dbg = vec3<f32>(0.08, 0.55, 0.72);
+            } else if (active_bits == 2u) {
+                dbg = vec3<f32>(0.16, 0.84, 0.36);
+            } else if (active_bits == 3u) {
+                dbg = vec3<f32>(0.96, 0.68, 0.12);
+            } else {
+                dbg = vec3<f32>(0.96, 0.18, 0.58);
+            }
+        } else if (debug_mode > 1.5) {
+            // WorldNormal
+            dbg = n * 0.5 + vec3<f32>(0.5);
+        }
+        return vec4<f32>(dbg * hdr_scale, 0.0);
+    }
+
     let tonemap_influence = clamp(obj.base_color_tonemap.w, 0.0, 1.0);
     return vec4<f32>(color * hdr_scale, tonemap_influence);
 }
@@ -847,18 +1076,206 @@ pub const FORWARD_PLUS_STORAGE_WGSL: &str =
 pub const FORWARD_PLUS_UNIFORM_WGSL: &str =
     forward_plus_wgsl!("@group(0) @binding(2) var<uniform> clusters: ClusterMasks3d;");
 
-/// Declared HDR -> sRGB LDR tonemap shader (`ShaderTier::WebGl2Compat`).
+/// Stylized inverted-hull cel ink outline shader (`CullMode::Front`, `ShaderTier::WebGl2Compat`).
+pub const CEL_OUTLINE_WGSL: &str = r#"
+struct FrameUniform3d {
+    view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_shadow: vec4<f32>,
+    sky_horizon_near: vec4<f32>,
+    sky_zenith_far: vec4<f32>,
+    ground_ambient_hdr_scale: vec4<f32>,
+    viewport_cluster: vec4<f32>,
+    counts: vec4<u32>,
+    debug_params: vec4<f32>,
+};
+
+struct ObjectUniform3d {
+    model: mat4x4<f32>,
+    normal_c0_metallic: vec4<f32>,
+    normal_c1_roughness: vec4<f32>,
+    normal_c2_checker: vec4<f32>,
+    base_color_tonemap: vec4<f32>,
+    emissive_style: vec4<f32>,
+    cel_params: vec4<f32>,
+    outline_color_pad: vec4<f32>,
+};
+
+struct ObjectTable3d {
+    items: array<ObjectUniform3d, 64>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniform3d;
+@group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+
+struct OutlineVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) object_index: u32,
+};
+
+@vertex
+fn vs_outline(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(3) object_index: u32,
+) -> OutlineVsOut {
+    let idx = min(object_index, 63u);
+    let obj = objects.items[idx];
+    let rel_world = (obj.model * vec4<f32>(position, 1.0)).xyz;
+    let nmat = mat3x3<f32>(
+        obj.normal_c0_metallic.xyz,
+        obj.normal_c1_roughness.xyz,
+        obj.normal_c2_checker.xyz,
+    );
+    let world_n = normalize(nmat * normal);
+    let dist = length(rel_world);
+    let width = max(obj.cel_params.w, 0.0) * clamp(dist * 0.16, 0.55, 2.2);
+    let extruded = rel_world + world_n * width;
+
+    var out: OutlineVsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(extruded, 1.0);
+    out.object_index = idx;
+    return out;
+}
+
+@fragment
+fn fs_outline(in: OutlineVsOut) -> @location(0) vec4<f32> {
+    let obj = objects.items[in.object_index];
+    let hdr_scale = frame.ground_ambient_hdr_scale.w;
+    return vec4<f32>(obj.outline_color_pad.xyz * hdr_scale, 0.25);
+}
+"#;
+
+/// Half-resolution HDR bright-pass extraction shader (`ShaderTier::WebGl2Compat`).
+pub const BLOOM_EXTRACT_WGSL: &str = r#"
+struct BloomUniform3d {
+    param0: f32,
+    param1: f32,
+    param2: f32,
+    param3: f32,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: BloomUniform3d;
+
+struct BloomVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_bloom(@builtin(vertex_index) vid: u32) -> BloomVsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: BloomVsOut;
+    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+@fragment
+fn fs_bloom_extract(in: BloomVsOut) -> @location(0) vec4<f32> {
+    let threshold = params.param0;
+    let knee = max(params.param1, 0.001);
+    let decode_scale = params.param2;
+    let encode_scale = params.param3;
+
+    let hdr = max(textureSample(src_tex, src_sampler, in.uv).rgb * decode_scale, vec3<f32>(0.0));
+    let luma = max(hdr.r, max(hdr.g, hdr.b));
+    let soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
+    let soft_term = (soft * soft) / (4.0 * knee);
+    let contrib = max(luma - threshold, soft_term) / max(luma, 1e-4);
+    let bright = hdr * clamp(contrib, 0.0, 1.0);
+    return vec4<f32>(bright * encode_scale, 1.0);
+}
+"#;
+
+/// Separable 9-tap Gaussian bloom blur shader (`ShaderTier::WebGl2Compat`).
+pub const BLOOM_BLUR_WGSL: &str = r#"
+struct BloomUniform3d {
+    param0: f32,
+    param1: f32,
+    param2: f32,
+    param3: f32,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: BloomUniform3d;
+
+struct BlurVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blur(@builtin(vertex_index) vid: u32) -> BlurVsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: BlurVsOut;
+    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+@fragment
+fn fs_bloom_blur(in: BlurVsOut) -> @location(0) vec4<f32> {
+    let step_uv = vec2<f32>(params.param0 * params.param2, params.param1 * params.param3);
+    let w0 = 0.227027;
+    let w1 = 0.1945946;
+    let w2 = 0.1216216;
+    let w3 = 0.054054;
+    let w4 = 0.016216;
+
+    var acc = textureSample(src_tex, src_sampler, in.uv).rgb * w0;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv + step_uv * 1.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w1;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv - step_uv * 1.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w1;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv + step_uv * 2.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w2;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv - step_uv * 2.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w2;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv + step_uv * 3.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w3;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv - step_uv * 3.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w3;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv + step_uv * 4.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w4;
+    acc = acc + textureSample(src_tex, src_sampler, clamp(in.uv - step_uv * 4.0, vec2<f32>(0.001), vec2<f32>(0.999))).rgb * w4;
+    return vec4<f32>(acc, 1.0);
+}
+"#;
+
+/// Declared HDR -> sRGB LDR tonemap shader with optional HDR bloom composite (`ShaderTier::WebGl2Compat`).
 pub const TONEMAP_WGSL: &str = r#"
 struct TonemapUniform3d {
     exposure: f32,
     hdr_decode_scale: f32,
     mode: f32,
-    _pad: f32,
+    bloom_intensity: f32,
+    debug_bypass: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var hdr_sampler: sampler;
 @group(0) @binding(2) var<uniform> params: TonemapUniform3d;
+@group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 
 struct TmVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -924,7 +1341,22 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
 @fragment
 fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
     let sample_rgba = textureSample(hdr_tex, hdr_sampler, in.uv);
-    let hdr = max(sample_rgba.rgb * params.hdr_decode_scale * params.exposure, vec3<f32>(0.0));
+    let bloom_rgb = max(textureSample(bloom_tex, hdr_sampler, in.uv).rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+
+    if (params.debug_bypass > 0.5) {
+        let raw_dbg = clamp(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+        let srgb_dbg = vec3<f32>(
+            linear_to_srgb_channel(raw_dbg.r),
+            linear_to_srgb_channel(raw_dbg.g),
+            linear_to_srgb_channel(raw_dbg.b),
+        );
+        return vec4<f32>(srgb_dbg, 1.0);
+    }
+
+    let hdr = max(
+        (sample_rgba.rgb * params.hdr_decode_scale + bloom_rgb * params.bloom_intensity) * params.exposure,
+        vec3<f32>(0.0),
+    );
     let influence = clamp(sample_rgba.a, 0.0, 1.0);
 
     var mapped = tonemap_aces(hdr);
@@ -961,6 +1393,33 @@ struct ComputeClusterResources {
     cull_pipeline: ComputePipelineHandle,
 }
 
+#[derive(Debug)]
+struct CelOutlineResources {
+    frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    frame_bg: BindGroupHandle,
+    shader: ShaderHandle,
+    pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
+struct BloomResources {
+    width: u32,
+    height: u32,
+    ping_tex: TextureHandle,
+    pong_tex: TextureHandle,
+    extract_uniform_buf: BufferHandle,
+    blur_h_uniform_buf: BufferHandle,
+    blur_v_uniform_buf: BufferHandle,
+    pass_bgl: engine_gpu::BindGroupLayoutHandle,
+    extract_bg: BindGroupHandle,
+    blur_h_bg: BindGroupHandle,
+    blur_v_bg: BindGroupHandle,
+    extract_shader: ShaderHandle,
+    extract_pipeline: RenderPipelineHandle,
+    blur_shader: ShaderHandle,
+    blur_pipeline: RenderPipelineHandle,
+}
+
 /// Standalone Clustered Forward+ 3D renderer built strictly on `engine_gpu`.
 pub struct Renderer3d {
     config: Renderer3dConfig,
@@ -976,6 +1435,7 @@ pub struct Renderer3d {
     hdr_color_tex: TextureHandle,
     scene_depth_tex: TextureHandle,
     ldr_color_tex: TextureHandle,
+    black_fallback_tex: TextureHandle,
 
     // Samplers
     shadow_sampler: SamplerHandle,
@@ -1008,6 +1468,9 @@ pub struct Renderer3d {
     forward_shader: ShaderHandle,
     forward_pipeline: RenderPipelineHandle,
 
+    cel_outline: Option<CelOutlineResources>,
+    bloom: Option<BloomResources>,
+
     tonemap_bgl: engine_gpu::BindGroupLayoutHandle,
     tonemap_bg: BindGroupHandle,
     tonemap_shader: ShaderHandle,
@@ -1031,6 +1494,13 @@ impl Renderer3d {
             registry.register(Box::new(DirectionalShadow3dFeature))?;
         }
         registry.register(Box::new(CoreForwardPlus3dFeature))?;
+        if config.enable_cel_outlines {
+            registry.register(Box::new(CelOutline3dFeature))?;
+        }
+        if config.enable_bloom {
+            registry.register(Box::new(HdrBloom3dFeature))?;
+        }
+        registry.register(Box::new(Tonemap3dFeature))?;
         // Validate the declared feature pass plan right at startup!
         let compiled_plan =
             registry
@@ -1096,6 +1566,15 @@ impl Renderer3d {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
+        let black_fallback_tex = gpu.create_texture(&TextureDesc {
+            label: "black_fallback_3d".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(black_fallback_tex, &[0, 0, 0, 255])?;
 
         // 2. Samplers (hardware 2x2 PCF comparison sampler + linear tonemap sampler)
         let shadow_sampler = gpu.create_sampler(&SamplerDesc {
@@ -1394,7 +1873,7 @@ impl Renderer3d {
             vertex_entry: "vs_forward".to_owned(),
             fragment_entry: Some("fs_forward".to_owned()),
             bind_group_layouts: vec![forward_bgl_scene, object_bgl],
-            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout],
+            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
             color_targets: vec![ColorTargetState {
                 format: hdr_format,
                 blend: BlendMode::Opaque,
@@ -1409,6 +1888,277 @@ impl Renderer3d {
             cull_mode: CullMode::Back,
             sample_count: 1,
         })?;
+
+        // 7b. Removable CelOutline3dFeature pipeline (CullMode::Front inverted hull)
+        let cel_outline = if config.enable_cel_outlines {
+            let frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "cel_outline_frame_bgl_3d".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })?;
+            let frame_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "cel_outline_frame_bg_3d".to_owned(),
+                layout: frame_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?;
+            let shader = gpu.create_shader(&ShaderDesc {
+                label: "cel_outline_3d".to_owned(),
+                wgsl: CEL_OUTLINE_WGSL.to_owned(),
+            })?;
+            let pos_norm_layout = VertexBufferLayout {
+                array_stride: 32,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 12,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x3,
+                    },
+                ],
+            };
+            let pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "cel_outline_pipeline_3d".to_owned(),
+                shader,
+                vertex_entry: "vs_outline".to_owned(),
+                fragment_entry: Some("fs_outline".to_owned()),
+                bind_group_layouts: vec![frame_bgl, object_bgl],
+                vertex_buffers: vec![pos_norm_layout, instance_idx_layout],
+                color_targets: vec![ColorTargetState {
+                    format: hdr_format,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::Front,
+                sample_count: 1,
+            })?;
+            Some(CelOutlineResources {
+                frame_bgl,
+                frame_bg,
+                shader,
+                pipeline,
+            })
+        } else {
+            None
+        };
+
+        // 7c. Removable HdrBloom3dFeature resources (half-res bright extract + separable 9-tap blur)
+        let bloom = if config.enable_bloom {
+            let bw = (config.width / 2).max(16);
+            let bh = (config.height / 2).max(16);
+            let ping_tex = gpu.create_texture(&TextureDesc {
+                label: "bloom_ping_3d".to_owned(),
+                width: bw,
+                height: bh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let pong_tex = gpu.create_texture(&TextureDesc {
+                label: "bloom_pong_3d".to_owned(),
+                width: bw,
+                height: bh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let extract_uniform_buf = gpu.create_buffer_init(
+                "bloom_extract_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&BloomUniform3d::default()),
+            )?;
+            let bw_f = f32::from(u16::try_from(bw).unwrap_or(160));
+            let bh_f = f32::from(u16::try_from(bh).unwrap_or(90));
+            let blur_h_uniform_buf = gpu.create_buffer_init(
+                "bloom_blur_h_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&BloomUniform3d {
+                    param0: 1.0,
+                    param1: 0.0,
+                    param2: 1.0 / bw_f,
+                    param3: 1.0 / bh_f,
+                }),
+            )?;
+            let blur_v_uniform_buf = gpu.create_buffer_init(
+                "bloom_blur_v_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&BloomUniform3d {
+                    param0: 0.0,
+                    param1: 1.0,
+                    param2: 1.0 / bw_f,
+                    param3: 1.0 / bh_f,
+                }),
+            )?;
+            let pass_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "bloom_pass_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let extract_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_extract_bg_3d".to_owned(),
+                layout: pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(hdr_color_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: extract_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let blur_h_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_blur_h_bg_3d".to_owned(),
+                layout: pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(ping_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: blur_h_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let blur_v_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_blur_v_bg_3d".to_owned(),
+                layout: pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(pong_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: blur_v_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let extract_shader = gpu.create_shader(&ShaderDesc {
+                label: "bloom_extract_3d".to_owned(),
+                wgsl: BLOOM_EXTRACT_WGSL.to_owned(),
+            })?;
+            let extract_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "bloom_extract_pipeline_3d".to_owned(),
+                shader: extract_shader,
+                vertex_entry: "vs_bloom".to_owned(),
+                fragment_entry: Some("fs_bloom_extract".to_owned()),
+                bind_group_layouts: vec![pass_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: hdr_format,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            let blur_shader = gpu.create_shader(&ShaderDesc {
+                label: "bloom_blur_3d".to_owned(),
+                wgsl: BLOOM_BLUR_WGSL.to_owned(),
+            })?;
+            let blur_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "bloom_blur_pipeline_3d".to_owned(),
+                shader: blur_shader,
+                vertex_entry: "vs_blur".to_owned(),
+                fragment_entry: Some("fs_bloom_blur".to_owned()),
+                bind_group_layouts: vec![pass_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: hdr_format,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Some(BloomResources {
+                width: bw,
+                height: bh,
+                ping_tex,
+                pong_tex,
+                extract_uniform_buf,
+                blur_h_uniform_buf,
+                blur_v_uniform_buf,
+                pass_bgl,
+                extract_bg,
+                blur_h_bg,
+                blur_v_bg,
+                extract_shader,
+                extract_pipeline,
+                blur_shader,
+                blur_pipeline,
+            })
+        } else {
+            None
+        };
 
         // 8. Compute cluster culling resources (Tier1+ only)
         let compute_clusters = if use_compute_clusters {
@@ -1491,7 +2241,7 @@ impl Renderer3d {
             None
         };
 
-        // 9. Declared TonemapPass pipelines (HDR -> LDR offscreen + optional swapchain present)
+        // 9. Declared TonemapPass pipelines (HDR + optional bloom -> LDR offscreen + swapchain)
         let tonemap_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "tonemap_bgl_3d".to_owned(),
             entries: vec![
@@ -1513,8 +2263,15 @@ impl Renderer3d {
                     kind: BindingKind::UniformBuffer,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
             ],
         })?;
+        let bloom_bound_tex = bloom.as_ref().map_or(black_fallback_tex, |b| b.ping_tex);
         let tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "tonemap_bg_3d".to_owned(),
             layout: tonemap_bgl,
@@ -1534,6 +2291,10 @@ impl Renderer3d {
                         offset: 0,
                         size: None,
                     },
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(bloom_bound_tex),
                 },
             ],
         })?;
@@ -1590,6 +2351,7 @@ impl Renderer3d {
             hdr_color_tex,
             scene_depth_tex,
             ldr_color_tex,
+            black_fallback_tex,
             shadow_sampler,
             linear_sampler,
             frame_uniform_buf,
@@ -1613,6 +2375,8 @@ impl Renderer3d {
             forward_bg_scene,
             forward_shader,
             forward_pipeline,
+            cel_outline,
+            bloom,
             tonemap_bgl,
             tonemap_bg,
             tonemap_shader,
@@ -1758,7 +2522,13 @@ impl Renderer3d {
                     mat.emissive_or_rim[2],
                     style_f,
                 ],
-                cel_params: [mat.rim_strength, 0.20, 0.86, 0.0],
+                cel_params: [mat.rim_strength, 0.20, 0.86, mat.outline_width.max(0.0)],
+                outline_color_pad: [
+                    mat.outline_color[0],
+                    mat.outline_color[1],
+                    mat.outline_color[2],
+                    0.0,
+                ],
             };
             instance_indices.push(u32::try_from(i).unwrap_or(0));
         }
@@ -1774,12 +2544,24 @@ impl Renderer3d {
             None
         };
 
-        // 3. Upload FrameUniform3d, SkyUniform3d, TonemapUniform3d
+        // 3. Upload FrameUniform3d, SkyUniform3d, BloomUniform3d, TonemapUniform3d
         let shadows_enabled = self.config.enable_shadows
             && matches!(
                 self.compiled_plan
                     .feature_statuses
                     .get("directional_shadow_3d"),
+                Some(FeatureStatus::Active)
+            );
+        let cel_outlines_enabled = self.cel_outline.is_some()
+            && !scene.debug_view.is_diagnostic()
+            && matches!(
+                self.compiled_plan.feature_statuses.get("cel_outline_3d"),
+                Some(FeatureStatus::Active)
+            );
+        let bloom_enabled = self.bloom.is_some()
+            && !scene.debug_view.is_diagnostic()
+            && matches!(
+                self.compiled_plan.feature_statuses.get("hdr_bloom_3d"),
                 Some(FeatureStatus::Active)
             );
         let sun_dir: Vec3 = scene.sun.normalized_direction();
@@ -1821,8 +2603,20 @@ impl Renderer3d {
             ],
             viewport_cluster: [width_f, height_f, (far / near).ln(), shadow_texel],
             counts: [active_point_lights, CLUSTER_X, CLUSTER_Y, CLUSTER_Z],
+            debug_params: [scene.debug_view.as_f32(), 0.0, 0.0, 0.0],
         };
         gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
+
+        if let Some(bloom) = &self.bloom {
+            let _ = (bloom.width, bloom.height);
+            let extract_u = BloomUniform3d {
+                param0: scene.bloom_threshold.max(0.0),
+                param1: 0.25,
+                param2: self.hdr_decode_scale,
+                param3: self.hdr_encode_scale,
+            };
+            gpu.write_buffer(bloom.extract_uniform_buf, 0, bytemuck::bytes_of(&extract_u))?;
+        }
 
         let (cam_right, cam_up, cam_fwd) = scene.camera.basis_vectors();
         let sky_u = SkyUniform3d {
@@ -1860,7 +2654,19 @@ impl Renderer3d {
             exposure: scene.exposure.max(0.01),
             hdr_decode_scale: self.hdr_decode_scale,
             mode: scene.tonemap_mode.as_f32(),
-            _pad: 0.0,
+            bloom_intensity: if bloom_enabled {
+                scene.bloom_intensity.max(0.0)
+            } else {
+                0.0
+            },
+            debug_bypass: if scene.debug_view.is_diagnostic() {
+                1.0
+            } else {
+                0.0
+            },
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
         };
         gpu.write_buffer(self.tonemap_uniform_buf, 0, bytemuck::bytes_of(&tm_u))?;
 
@@ -1888,6 +2694,7 @@ impl Renderer3d {
         let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
         let mut forward_draws = 0u32;
+        let mut outline_draws = 0u32;
 
         // Pass A: Removable directional shadow-map pass
         if shadows_enabled {
@@ -1980,8 +2787,89 @@ impl Renderer3d {
                     forward_draws += 1;
                 }
             }
+
+            // Removable CelOutline3dFeature: inverted-hull CullMode::Front outlines for meshes with outline_width > 0
+            if cel_outlines_enabled
+                && let Some(outline) = &self.cel_outline
+                && let Some(ring_slice) = instance_slice
+            {
+                pass.set_pipeline(outline.pipeline)?;
+                pass.set_bind_group(0, outline.frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                    if item.material.outline_width <= 0.0 {
+                        continue;
+                    }
+                    let mesh = self
+                        .meshes
+                        .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                        .ok_or_else(|| GpuError::InvalidDescriptor {
+                            field: "DrawItem3d.mesh",
+                            detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                        })?;
+                    let inst_off = ring_slice
+                        .offset
+                        .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
+                        .ok_or(GpuError::ArithmeticOverflow {
+                            context: "outline_pass::instance_offset",
+                        })?;
+                    pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                    pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                    pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    outline_draws += 1;
+                }
+            }
             Ok(())
         })?;
+
+        // Pass C2 (Removable HdrBloom3dFeature): bright extract -> blur H -> blur V
+        if bloom_enabled && let Some(bloom) = &self.bloom {
+            let extract_desc = RenderPassDesc {
+                label: "bloom_extract_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    bloom.ping_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &extract_desc, |pass| {
+                pass.set_pipeline(bloom.extract_pipeline)?;
+                pass.set_bind_group(0, bloom.extract_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+
+            let blur_h_desc = RenderPassDesc {
+                label: "bloom_blur_h_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    bloom.pong_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &blur_h_desc, |pass| {
+                pass.set_pipeline(bloom.blur_pipeline)?;
+                pass.set_bind_group(0, bloom.blur_h_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+
+            let blur_v_desc = RenderPassDesc {
+                label: "bloom_blur_v_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    bloom.ping_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &blur_v_desc, |pass| {
+                pass.set_pipeline(bloom.blur_pipeline)?;
+                pass.set_bind_group(0, bloom.blur_v_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
 
         // Pass D: Declared TonemapPass -> offscreen LDR
         let tonemap_desc = RenderPassDesc {
@@ -2039,11 +2927,14 @@ impl Renderer3d {
                 tier: gpu.capabilities().tier,
                 used_compute_clusters: self.use_compute_clusters,
                 shadows_enabled,
+                cel_outlines_enabled,
+                bloom_enabled,
                 used_hdr_float: self.used_hdr_float,
                 cluster_count: CLUSTER_COUNT,
                 active_point_lights,
                 shadow_draws,
                 forward_draws,
+                outline_draws,
                 active_features,
             },
             timings,
@@ -2062,6 +2953,27 @@ impl Renderer3d {
             gpu.destroy_bind_group(c.cull_bg)?;
             gpu.destroy_bind_group_layout(c.cull_bgl)?;
             gpu.destroy_buffer(c.cull_uniform_buf)?;
+        }
+        if let Some(b) = self.bloom.take() {
+            gpu.destroy_render_pipeline(b.blur_pipeline)?;
+            gpu.destroy_shader(b.blur_shader)?;
+            gpu.destroy_render_pipeline(b.extract_pipeline)?;
+            gpu.destroy_shader(b.extract_shader)?;
+            gpu.destroy_bind_group(b.blur_v_bg)?;
+            gpu.destroy_bind_group(b.blur_h_bg)?;
+            gpu.destroy_bind_group(b.extract_bg)?;
+            gpu.destroy_bind_group_layout(b.pass_bgl)?;
+            gpu.destroy_buffer(b.blur_v_uniform_buf)?;
+            gpu.destroy_buffer(b.blur_h_uniform_buf)?;
+            gpu.destroy_buffer(b.extract_uniform_buf)?;
+            gpu.destroy_texture(b.pong_tex)?;
+            gpu.destroy_texture(b.ping_tex)?;
+        }
+        if let Some(o) = self.cel_outline.take() {
+            gpu.destroy_render_pipeline(o.pipeline)?;
+            gpu.destroy_shader(o.shader)?;
+            gpu.destroy_bind_group(o.frame_bg)?;
+            gpu.destroy_bind_group_layout(o.frame_bgl)?;
         }
         if let Some(p) = self.tonemap_present_pipeline.take() {
             gpu.destroy_render_pipeline(p)?;
@@ -2100,6 +3012,7 @@ impl Renderer3d {
         gpu.destroy_sampler(self.linear_sampler)?;
         gpu.destroy_sampler(self.shadow_sampler)?;
 
+        gpu.destroy_texture(self.black_fallback_tex)?;
         gpu.destroy_texture(self.ldr_color_tex)?;
         gpu.destroy_texture(self.scene_depth_tex)?;
         gpu.destroy_texture(self.hdr_color_tex)?;
@@ -2147,6 +3060,7 @@ mod shader_contract_tests {
                 offset_of!(FrameUniform3d, viewport_cluster),
             ),
             ("counts", offset_of!(FrameUniform3d, counts)),
+            ("debug_params", offset_of!(FrameUniform3d, debug_params)),
         ];
         let obj_fields: &[(&str, usize)] = &[
             ("model", offset_of!(ObjectUniform3d, model)),
@@ -2171,6 +3085,10 @@ mod shader_contract_tests {
                 offset_of!(ObjectUniform3d, emissive_style),
             ),
             ("cel_params", offset_of!(ObjectUniform3d, cel_params)),
+            (
+                "outline_color_pad",
+                offset_of!(ObjectUniform3d, outline_color_pad),
+            ),
         ];
         let obj_table_fields: &[(&str, usize)] = &[("items", offset_of!(ObjectTable3d, items))];
         let light_fields: &[(&str, usize)] = &[
@@ -2292,9 +3210,70 @@ mod shader_contract_tests {
                         offset_of!(TonemapUniform3d, hdr_decode_scale),
                     ),
                     ("mode", offset_of!(TonemapUniform3d, mode)),
-                    ("_pad", offset_of!(TonemapUniform3d, _pad)),
+                    (
+                        "bloom_intensity",
+                        offset_of!(TonemapUniform3d, bloom_intensity),
+                    ),
+                    ("debug_bypass", offset_of!(TonemapUniform3d, debug_bypass)),
+                    ("_pad0", offset_of!(TonemapUniform3d, _pad0)),
+                    ("_pad1", offset_of!(TonemapUniform3d, _pad1)),
+                    ("_pad2", offset_of!(TonemapUniform3d, _pad2)),
                 ],
             )
+            .unwrap();
+
+        let outline_val = validate_contract(&ShaderContract {
+            name: "cel_outline_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: CEL_OUTLINE_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_outline"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_outline"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("cel_outline_3d must validate for GLSL ES 3.00");
+        outline_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        outline_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
+
+        let bloom_fields: &[(&str, usize)] = &[
+            ("param0", offset_of!(BloomUniform3d, param0)),
+            ("param1", offset_of!(BloomUniform3d, param1)),
+            ("param2", offset_of!(BloomUniform3d, param2)),
+            ("param3", offset_of!(BloomUniform3d, param3)),
+        ];
+        let bloom_ext_val = validate_contract(&ShaderContract {
+            name: "bloom_extract_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: BLOOM_EXTRACT_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_bloom"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_extract"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("bloom_extract_3d must validate for GLSL ES 3.00");
+        bloom_ext_val
+            .assert_struct_layout::<BloomUniform3d>("BloomUniform3d", bloom_fields)
+            .unwrap();
+
+        let bloom_blur_val = validate_contract(&ShaderContract {
+            name: "bloom_blur_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: BLOOM_BLUR_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_blur"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_bloom_blur"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("bloom_blur_3d must validate for GLSL ES 3.00");
+        bloom_blur_val
+            .assert_struct_layout::<BloomUniform3d>("BloomUniform3d", bloom_fields)
             .unwrap();
 
         // 2. Tier1+ modern compute & storage shaders (must declare fallback_shader!)
@@ -2339,5 +3318,177 @@ mod shader_contract_tests {
         fwd_storage_val
             .assert_struct_layout::<ClusterMasks3d>("ClusterMasks3d", cluster_fields)
             .unwrap();
+    }
+}
+
+/// Pinned 64-bit FNV-1a digest of the serialized 3D feature plan and CPU cluster masks,
+/// proven identical on both 64-bit native (`usize::BITS == 64`) and 32-bit Wasm (`usize::BITS == 32`).
+pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0x7d89_47ec_c6fc_f2d5;
+
+/// Computes the deterministic cross-width golden digest over the compiled 5-feature 3D plan
+/// JSON bytes and little-endian `ClusterMasks3d` words (pointer-width clean).
+///
+/// # Panics
+/// Only if internal static feature registration fails (impossible by construction).
+#[must_use]
+pub fn cross_width_golden_digest() -> u64 {
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    let caps_t3 = synthetic_golden_caps(GpuTier::Tier3NativeModern);
+    let mut full_reg = RenderFeatureRegistry::new();
+    full_reg
+        .register(Box::new(DirectionalShadow3dFeature))
+        .expect("shadow feature");
+    full_reg
+        .register(Box::new(CoreForwardPlus3dFeature))
+        .expect("core feature");
+    full_reg
+        .register(Box::new(CelOutline3dFeature))
+        .expect("outline feature");
+    full_reg
+        .register(Box::new(HdrBloom3dFeature))
+        .expect("bloom feature");
+    full_reg
+        .register(Box::new(Tonemap3dFeature))
+        .expect("tonemap feature");
+
+    let plan_json = serde_json::to_vec(&full_reg.compile_plan(&caps_t3).expect("plan"))
+        .expect("serialize plan");
+    let cam = Camera3d::default();
+    let view = cam.view_matrix_camera_relative();
+    let (near, far) = cam.safe_clip_planes();
+    let (tan_x, tan_y) = cam.frustum_tangents(16.0 / 9.0);
+    let lights = [
+        PointLightGpu3d {
+            rel_pos_radius: [-2.0, 1.0, -5.0, 2.5],
+            color_intensity: [1.0, 0.5, 0.2, 4.0],
+        },
+        PointLightGpu3d {
+            rel_pos_radius: [2.0, 1.0, -5.0, 2.5],
+            color_intensity: [0.2, 0.8, 1.0, 4.0],
+        },
+    ];
+    let masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &lights);
+    let mut payload = Vec::with_capacity(plan_json.len() + 1024);
+    payload.extend_from_slice(&plan_json);
+    for word in &masks.packed {
+        for &lane in word {
+            payload.extend_from_slice(&lane.to_le_bytes());
+        }
+    }
+    fnv1a_64(&payload)
+}
+
+fn synthetic_golden_caps(tier: GpuTier) -> engine_gpu::GpuCapabilities {
+    let modern = !matches!(tier, GpuTier::Tier0WebGl2Compat);
+    engine_gpu::GpuCapabilities {
+        tier,
+        backend: if modern {
+            engine_gpu::BackendKind::Vulkan
+        } else {
+            engine_gpu::BackendKind::Gl
+        },
+        device_kind: engine_gpu::DeviceKind::DiscreteGpu,
+        adapter_name: "synthetic-golden".to_owned(),
+        has_compute: modern,
+        has_storage_buffers: modern,
+        has_indirect_draw: modern,
+        has_timestamps: modern,
+        has_hdr_render_targets: modern,
+        has_texture_binding_arrays: matches!(tier, GpuTier::Tier3NativeModern),
+        has_subgroups: false,
+        resource_table_mode: if matches!(tier, GpuTier::Tier3NativeModern) {
+            engine_gpu::ResourceTableMode::NativeBindingArray
+        } else if modern {
+            engine_gpu::ResourceTableMode::WebGpuBounded
+        } else {
+            engine_gpu::ResourceTableMode::CompatBatched
+        },
+        max_texture_dimension_2d: if modern { 8192 } else { 2048 },
+        max_texture_array_layers: 256,
+        max_bind_groups: 4,
+        max_sampled_textures_per_stage: 16,
+        max_storage_buffers_per_stage: if modern { 8 } else { 0 },
+        max_binding_array_elements: if matches!(tier, GpuTier::Tier3NativeModern) {
+            256
+        } else {
+            0
+        },
+        max_uniform_buffer_binding_bytes: 65_536,
+        max_storage_buffer_binding_bytes: if modern { 128 * 1024 * 1024 } else { 0 },
+        max_buffer_size_bytes: 256 * 1024 * 1024,
+        max_compute_workgroups_per_dim: if modern { 65_535 } else { 0 },
+        max_compute_invocations_per_workgroup: if modern { 256 } else { 0 },
+        max_msaa_samples_rgba8: 4,
+        max_msaa_samples_hdr: if modern { 4 } else { 1 },
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 256,
+        fallback_reason: None,
+    }
+}
+
+#[cfg(test)]
+mod cross_width_and_feature_tests {
+    use super::*;
+
+    #[test]
+    fn feature_registry_validates_all_optional_subsets_and_matches_golden_digest_across_widths() {
+        let caps_t0 = synthetic_golden_caps(GpuTier::Tier0WebGl2Compat);
+        let caps_t3 = synthetic_golden_caps(GpuTier::Tier3NativeModern);
+
+        // Verify all 8 combinations of the 3 removable features compile cleanly on BOTH tiers!
+        for mask in 0u8..8u8 {
+            let mut reg = RenderFeatureRegistry::new();
+            if (mask & 1) != 0 {
+                reg.register(Box::new(DirectionalShadow3dFeature)).unwrap();
+            }
+            reg.register(Box::new(CoreForwardPlus3dFeature)).unwrap();
+            if (mask & 2) != 0 {
+                reg.register(Box::new(CelOutline3dFeature)).unwrap();
+            }
+            if (mask & 4) != 0 {
+                reg.register(Box::new(HdrBloom3dFeature)).unwrap();
+            }
+            reg.register(Box::new(Tonemap3dFeature)).unwrap();
+
+            let p0 = reg.compile_plan(&caps_t0).unwrap();
+            let p3 = reg.compile_plan(&caps_t3).unwrap();
+            assert!(
+                p0.pass_plan
+                    .active_passes
+                    .contains(&"cluster_cull_cpu_3d".to_owned())
+            );
+            assert!(
+                p3.pass_plan
+                    .active_passes
+                    .contains(&"cluster_cull_compute_3d".to_owned())
+            );
+            assert_eq!(
+                p0.pass_plan.active_passes.last().map(String::as_str),
+                Some("tonemap_ldr_3d")
+            );
+            assert_eq!(
+                p3.pass_plan.active_passes.last().map(String::as_str),
+                Some("tonemap_ldr_3d")
+            );
+        }
+
+        let digest = cross_width_golden_digest();
+        assert_eq!(
+            digest,
+            EXPECTED_CROSS_WIDTH_DIGEST,
+            "cross-width golden digest mismatch on {}-bit target",
+            usize::BITS
+        );
+        assert_eq!(std::mem::size_of::<FrameUniform3d>(), 320);
+        assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 176);
+        assert_eq!(std::mem::size_of::<ClusterMasks3d>(), 1024);
     }
 }

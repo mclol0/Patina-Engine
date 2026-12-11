@@ -12,8 +12,12 @@
 //! - **Shared Forward+ PBR + Cel-Banded shading:** Clean Cook-Torrance GGX PBR and stylized
 //!   cel-banded materials (with cast shadows entering *before* banding) coexist in the same
 //!   pass, shadows, and light clusters.
-//! - **Removable `DirectionalShadow3dFeature`:** 2×2 hardware PCF depth shadow pass registered
-//!   through `engine_gpu::RenderFeatureRegistry`.
+//! - **Coarse removable `RenderFeature` plugins (`RenderFeatureRegistry`):**
+//!   - [`DirectionalShadow3dFeature`]: 2×2 hardware PCF directional shadow map.
+//!   - [`CelOutline3dFeature`]: inverted-hull (`CullMode::Front`) stylized ink outlines.
+//!   - [`HdrBloom3dFeature`]: half-resolution bright-extract + separable 9-tap Gaussian bloom.
+//! - **Live [`DebugView3d`] modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap` (live
+//!   froxel light occupancy), and `ShadowFactor`.
 //! - **Declared `TonemapPass`:** HDR (`Rgba16Float`, with scaled `Rgba8Unorm` fallback) resolved
 //!   to sRGB LDR with per-material `tonemap_influence` preserving crisp cel colors alongside
 //!   filmic PBR highlights.
@@ -41,7 +45,10 @@ pub use cluster::{
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use renderer3d::{
-    CoreForwardPlus3dFeature, DirectionalShadow3dFeature, DrawItem3d, Frame3dStats, FrameUniform3d,
-    MAX_OBJECTS_3D, Material3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d,
-    Renderer3dConfig, Scene3d, ShadingStyle3d, SkyUniform3d, TonemapMode, TonemapUniform3d,
+    BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL, CelOutline3dFeature,
+    CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature, DrawItem3d,
+    EXPECTED_CROSS_WIDTH_DIGEST, Frame3dStats, FrameUniform3d, HdrBloom3dFeature, MAX_OBJECTS_3D,
+    Material3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d, Renderer3dConfig,
+    Scene3d, ShadingStyle3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
+    cross_width_golden_digest,
 };

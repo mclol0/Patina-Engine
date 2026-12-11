@@ -371,6 +371,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                             path: c.getAttribute('data-patina-gpu-path'),
                             stats2d: c.getAttribute('data-patina-2d-stats'),
                             stats3d: c.getAttribute('data-patina-3d-stats'),
+                            golden32: c.getAttribute('data-patina-32bit-golden'),
                             report: c.getAttribute('data-patina-gpu-report'),
                         };
                     })()""",
@@ -398,11 +399,15 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         path = ready_state.get("path")
         stats2d = json.loads(ready_state["stats2d"]) if ready_state.get("stats2d") else None
         stats3d = json.loads(ready_state["stats3d"]) if ready_state.get("stats3d") else None
+        golden32 = ready_state.get("golden32")
         print(
             f"[{scene}:{backend}] backend={caps['backend']} tier={caps['tier']} "
             f"adapter={caps['adapter_name']!r} compute={caps['has_compute']} "
-            f"storage={caps['has_storage_buffers']} extra={path or stats2d or stats3d}"
+            f"storage={caps['has_storage_buffers']} golden32={golden32} extra={path or stats2d or stats3d}"
         )
+        if scene == "forward_plus_3d":
+            if not (golden32 and "ptr_bits=32:" in golden32 and "big_off=4294967296" in golden32):
+                raise RuntimeError(f"expected verified 32-bit Wasm golden proof, got {golden32!r}")
 
         if backend == "webgpu":
             if caps["backend"] != "BrowserWebGpu":
