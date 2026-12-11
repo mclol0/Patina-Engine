@@ -92,7 +92,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
   - **ECS integration, replication, modes, hardening, replay review, Play ×2, & dedicated host:**
-    `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`, in-process `SimulatedLink` only; injecting a real `TransportAdapter` is open), spatial/owner/team interest
+    `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`): in process over `SimulatedLink`, or `NetReplicationPlugin::remote_client(preset, transport, session)` to play against `patina-net-server` or any `DedicatedServerHost` over QUIC, WebTransport, the WebSocket fallback or a custom transport (the session handshake names the player and avatar; refusals land in `remote().last_reject`; an ECS listen-server host is open), spatial/owner/team interest
     security boundary, acknowledged-baseline delta snapshots, server input sanity anomaly detection,
     client prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
     `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`,
