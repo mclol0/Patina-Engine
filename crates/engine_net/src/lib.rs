@@ -225,10 +225,20 @@ struct SharedQueues {
     /// Messages start with a Patina lane byte, so unreliable ones may be shed when full.
     shed_unreliable_lanes: bool,
     /// Why the current connection must end; set when a message could not be kept.
+    // WASI has no WebSocket backend, so only the native and browser workers admit messages.
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "unknown")),
+        allow(dead_code)
+    )]
     fatal: Option<String>,
 }
 
 /// What [`SharedQueues::push_binary`] did with a message.
+// WASI has no WebSocket backend, so only the native and browser workers admit messages.
+#[cfg_attr(
+    all(target_family = "wasm", not(target_os = "unknown")),
+    allow(dead_code)
+)]
 #[derive(Debug, PartialEq, Eq)]
 enum Admitted {
     Queued,
@@ -246,6 +256,11 @@ impl SharedQueues {
     }
 
     /// Queue a received message within [`MAX_WS_INBOUND_EVENTS`] and [`MAX_WS_INBOUND_BYTES`].
+    // WASI has no WebSocket backend, so only the native and browser workers admit messages.
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "unknown")),
+        allow(dead_code)
+    )]
     fn push_binary(&mut self, message: Vec<u8>) -> Admitted {
         if self.fatal.is_some() {
             return Admitted::Shed;
@@ -281,6 +296,11 @@ impl SharedQueues {
     }
 
     /// A new connection starts with nothing doomed.
+    // WASI has no WebSocket backend, so only the native and browser workers admit messages.
+    #[cfg_attr(
+        all(target_family = "wasm", not(target_os = "unknown")),
+        allow(dead_code)
+    )]
     fn on_open(&mut self) {
         self.fatal = None;
     }

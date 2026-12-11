@@ -577,7 +577,7 @@ impl ServerSessionManager {
         manager
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn secret_key(&self) -> [u8; 32] {
         self.secret_key
     }
