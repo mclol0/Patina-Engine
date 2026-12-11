@@ -245,6 +245,12 @@ pub struct ViewportCamera {
 /// Supported pixel-clean logical zoom multipliers (`0.5x` overview + `1x..4x` integer pixel steps).
 pub const ZOOM_SCALES: [f32; 5] = [0.5, 1.0, 2.0, 3.0, 4.0];
 
+/// Flood fill reaches this many tiles before its start, along each axis. With
+/// [`FLOOD_FILL_AHEAD`] it bounds one fill to a 32 × 32 window, so a fill on an open map ends.
+pub const FLOOD_FILL_BEHIND: i32 = 15;
+/// Flood fill reaches this many tiles past its start, along each axis.
+pub const FLOOD_FILL_AHEAD: i32 = 16;
+
 impl Default for ViewportCamera {
     fn default() -> Self {
         Self {
@@ -373,12 +379,13 @@ impl SceneValidator for StudioSceneValidator {
             .filter_map(|l| l.painted_tile_bounds())
             .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
             .unwrap_or((IVec2::new(-32, -32), IVec2::new(32, 32)));
+        // Unsigned so a tile at i32::MIN cannot overflow `abs`; only a bound, so f32 is enough.
         let max_extent_tiles = bmin
             .x
-            .abs()
-            .max(bmin.y.abs())
-            .max(bmax.x.abs() + 2)
-            .max(bmax.y.abs() + 2)
+            .unsigned_abs()
+            .max(bmin.y.unsigned_abs())
+            .max(bmax.x.unsigned_abs().saturating_add(2))
+            .max(bmax.y.unsigned_abs().saturating_add(2))
             .max(32) as f32;
         let max_bound = (doc.tile_size.max(1) as f32) * max_extent_tiles;
 
@@ -2751,8 +2758,9 @@ impl StudioState {
             return Ok(0);
         }
 
-        let min_c = start_coord - IVec2::splat(15);
-        let max_c = start_coord + IVec2::splat(16);
+        // The fill window, clipped where it meets the edge of tile space.
+        let min_c = start_coord.saturating_sub(IVec2::splat(FLOOD_FILL_BEHIND));
+        let max_c = start_coord.saturating_add(IVec2::splat(FLOOD_FILL_AHEAD));
         let mut visited = std::collections::HashSet::new();
         let mut queue = VecDeque::new();
         let mut edits = Vec::new();
@@ -2771,7 +2779,9 @@ impl StudioState {
                 IVec2::new(0, 1),
                 IVec2::new(0, -1),
             ] {
-                let n = c + delta;
+                let Some(n) = c.checked_add(delta) else {
+                    continue;
+                };
                 if n.x >= min_c.x
                     && n.x <= max_c.x
                     && n.y >= min_c.y
