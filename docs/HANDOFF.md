@@ -133,9 +133,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Rest of the 8a556d0 run:** macOS, Mesa GL/Vulkan, WASI, frame budgets, and every lint/test step up to the web example build passed.
     - **Browser 2D:** `harbor_menu` failed on apt (infrastructure). `terrain_painter` failed at "Verify primary WebGPU presentation and input" on the hosted runner; it passes locally (WebGPU 3/3, WebGL2 1/1). It is unexplained without job logs.
 
+20. **Review P2s.**
+    - **P2-1 (`de5f7cb`):** dev certificates refuse validities under 120 s, which would expire at once given the 60 s backdate, and name `::1`.
+    - **P2-2/P2-3 (`6ad30c8`):** a browser's disconnect reason reaches the server; the server reports a WebTransport session's close reason instead of "QUIC connection closed". Browser `bytes_sent` counts payload bytes. Asserted in `browser_transports.mjs` in both browsers.
+    - **P2-4 (`a4fe605`):** metrics responses are written without blocking.
+    - **P2-5 (`7284892`, `6ad30c8`):** STATUS, TODO and the `webtransport_server.rs` module doc now describe browser networking as it stands.
+
 ### Open, in order
 
-1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`.
+1. **Review findings and gap specs are done**, except `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`, which comes after Slice E.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
 
