@@ -11,8 +11,9 @@ use crate::limits::{PeerRateLimiter, PeerRatePolicy};
 use crate::modes::{ShardLoadState, state_checksum};
 use crate::presets::NetPresetConfig;
 use crate::replay_evidence::{
-    IntegrityHook, IntegritySessionEvent, IntegrityVerdict, NetReplayJournal, ReplayJournalHeader,
-    ReplayPeerBinding, ReplayReviewIntegrityHook, TickNetTelemetry, verify_and_bisect_replay,
+    IntegrityHook, IntegritySessionEvent, IntegrityVerdict, NetReplayJournal, ReplayJoin,
+    ReplayJournalHeader, ReplayLeave, ReplayPeerBinding, ReplayReviewIntegrityHook,
+    TickNetTelemetry, verify_and_bisect_replay,
 };
 use crate::replication::{
     InterestScope, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationServer, SnapshotDelta,
@@ -158,6 +159,11 @@ pub struct DedicatedServerHost {
     next_player_id: u64,
     tick_us_ring: VecDeque<u64>,
     inbound_scratch: Vec<TransportEvent>,
+    /// Events polled while admitting peers before tick 1, handled by the next `step`.
+    deferred_events: Vec<TransportEvent>,
+    /// Roster changes since the last recorded frame, written with it.
+    pending_joins: Vec<ReplayJoin>,
+    pending_leaves: Vec<ReplayLeave>,
 }
 
 impl DedicatedServerHost {
@@ -192,17 +198,32 @@ impl DedicatedServerHost {
             next_player_id: 1,
             tick_us_ring: VecDeque::with_capacity(MAX_TICK_SAMPLES),
             inbound_scratch: Vec::new(),
+            deferred_events: Vec::new(),
+            pending_joins: Vec::new(),
+            pending_leaves: Vec::new(),
         }
     }
 
     /// Registers a connected peer, spawning its owned replicated avatar and recording it in the
-    /// replay journal roster.
-    pub fn register_connected_peer(&mut self, peer: PeerId) -> (PlayerId, ReplicatedId) {
+    /// replay journal: in the starting roster before the first frame, as a join afterwards.
+    pub fn register_connected_peer(
+        &mut self,
+        peer: PeerId,
+    ) -> Result<(PlayerId, ReplicatedId), NetError> {
         if let Some(slot) = self.peers.get(&peer) {
-            return (slot.player, slot.entity);
+            return Ok((slot.player, slot.entity));
         }
+        // Avatar IDs share the player counter; refuse rather than reuse an ID after u32::MAX.
+        let eid = u32::try_from(self.next_player_id)
+            .map(ReplicatedId)
+            .map_err(|_| NetError::Rejected {
+                code: "entity_id_exhausted",
+                detail: format!(
+                    "player {} has no free replicated avatar ID",
+                    self.next_player_id
+                ),
+            })?;
         let pid = PlayerId(self.next_player_id);
-        let eid = ReplicatedId(u32::try_from(self.next_player_id).unwrap_or(1));
         self.next_player_id = self.next_player_id.saturating_add(1);
         let start_x = ((pid.0.saturating_sub(1)) as f32) * 24.0;
         let avatar = ReplicatedState2d::from_pixels(
@@ -216,14 +237,12 @@ impl DedicatedServerHost {
         );
         self.replication.add_peer(peer, pid, 1, [start_x, 0.0]);
         self.replication.upsert_entity(avatar);
+        let binding = ReplayPeerBinding::new(peer, pid, 1, eid);
         if self.journal.frames.is_empty() {
-            self.journal.peers.push(ReplayPeerBinding {
-                peer,
-                player: pid,
-                team_id: 1,
-                controlled_entity: eid,
-            });
+            self.journal.peers.push(binding);
             self.journal.initial_entities.push(avatar);
+        } else {
+            self.pending_joins.push(ReplayJoin { binding, avatar });
         }
         let _ = self
             .integrity
@@ -240,7 +259,41 @@ impl DedicatedServerHost {
                 anomalies: 0,
             },
         );
-        (pid, eid)
+        Ok((pid, eid))
+    }
+
+    fn admit(&mut self, transport: &mut dyn TransportAdapter, peer: PeerId) {
+        let cap = usize::try_from(self.preset.max_players.max(1)).unwrap_or(16);
+        if self.peers.len() >= cap {
+            transport.disconnect(peer, "server_full");
+        } else if let Err(NetError::Rejected { code, .. }) = self.register_connected_peer(peer) {
+            transport.disconnect(peer, code);
+        }
+    }
+
+    /// Remove every trace of a peer. Idempotent: a refused peer's later `Disconnected` is a no-op.
+    fn cleanup_peer(&mut self, peer: PeerId) {
+        if let Some(slot) = self.peers.remove(&peer) {
+            self.replication.despawn_entity(slot.entity);
+            self.pending_leaves.push(ReplayLeave {
+                peer,
+                entity: slot.entity,
+            });
+            let _ = self
+                .integrity
+                .on_event(&IntegritySessionEvent::SessionEnded {
+                    player: slot.player,
+                    peer,
+                });
+        }
+        self.replication.remove_peer(peer);
+        self.limiter.remove_peer(peer);
+    }
+
+    /// Number of admitted peers.
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
     }
 
     /// Polls `transport` for initial peer connections prior to tick 1 without advancing the
@@ -255,12 +308,10 @@ impl DedicatedServerHost {
         let events = std::mem::take(&mut self.inbound_scratch);
         for ev in events {
             if let TransportEvent::Connected { peer, .. } = ev {
-                let cap = usize::try_from(self.preset.max_players.max(1)).unwrap_or(16);
-                if self.peers.len() >= cap {
-                    transport.disconnect(peer, "server_full");
-                } else {
-                    self.register_connected_peer(peer);
-                }
+                self.admit(transport, peer);
+            } else {
+                // Keep early input and disconnects for the first tick instead of dropping them.
+                self.deferred_events.push(ev);
             }
         }
     }
@@ -273,7 +324,8 @@ impl DedicatedServerHost {
 
         self.inbound_scratch.clear();
         transport.poll(now_ms, &mut self.inbound_scratch);
-        let events = std::mem::take(&mut self.inbound_scratch);
+        let mut events = std::mem::take(&mut self.deferred_events);
+        events.append(&mut self.inbound_scratch);
 
         let mut tick_inputs = Vec::new();
         let mut tick_bytes_in = 0u32;
@@ -282,26 +334,8 @@ impl DedicatedServerHost {
 
         for ev in events {
             match ev {
-                TransportEvent::Connected { peer, .. } => {
-                    let cap = usize::try_from(self.preset.max_players.max(1)).unwrap_or(16);
-                    if self.peers.len() >= cap {
-                        transport.disconnect(peer, "server_full");
-                    } else {
-                        self.register_connected_peer(peer);
-                    }
-                }
-                TransportEvent::Disconnected { peer, .. } => {
-                    if let Some(slot) = self.peers.remove(&peer) {
-                        self.replication.despawn_entity(slot.entity);
-                        let _ = self
-                            .integrity
-                            .on_event(&IntegritySessionEvent::SessionEnded {
-                                player: slot.player,
-                                peer,
-                            });
-                    }
-                    self.limiter.remove_peer(peer);
-                }
+                TransportEvent::Connected { peer, .. } => self.admit(transport, peer),
+                TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer),
                 TransportEvent::Message {
                     peer,
                     lane,
@@ -354,7 +388,7 @@ impl DedicatedServerHost {
         }
         for (peer, reason) in refuse_peers {
             transport.disconnect(peer, &reason);
-            self.peers.remove(&peer);
+            self.cleanup_peer(peer);
         }
 
         // Broadcast interest-filtered bitpacked snapshots to every connected peer.
@@ -388,9 +422,13 @@ impl DedicatedServerHost {
                 .saturating_sub(anomalies_before),
         )
         .unwrap_or(u32::MAX);
-        self.journal.record_frame(
+        let joins = std::mem::take(&mut self.pending_joins);
+        let leaves = std::mem::take(&mut self.pending_leaves);
+        self.journal.record_frame_with_roster(
             self.tick,
+            joins,
             tick_inputs,
+            leaves,
             csum,
             TickNetTelemetry {
                 bytes_in: tick_bytes_in,
@@ -663,5 +701,192 @@ mod tests {
         );
         assert!(rep.passed, "dedicated smoke failed: {rep:?}");
         assert!(rep.prometheus_text.contains("patina_net_active_peers 1"));
+    }
+
+    /// Hands out scripted events and records what the host sends and disconnects.
+    #[derive(Default)]
+    struct Scripted {
+        inbound: Vec<TransportEvent>,
+        sent: Vec<(PeerId, Lane, Vec<u8>)>,
+        disconnected: Vec<(PeerId, String)>,
+    }
+    impl TransportAdapter for Scripted {
+        fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+            out.append(&mut self.inbound);
+        }
+        fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+            self.sent.push((peer, lane, payload.to_vec()));
+            Ok(())
+        }
+        fn disconnect(&mut self, peer: PeerId, reason: &str) {
+            self.disconnected.push((peer, reason.to_owned()));
+        }
+        fn security(&self) -> crate::traits::TransportSecurity {
+            crate::traits::TransportSecurity::InProcess
+        }
+        fn stats(&self) -> crate::traits::TransportStats {
+            crate::traits::TransportStats::default()
+        }
+    }
+
+    fn connected(peer: u64) -> TransportEvent {
+        TransportEvent::Connected {
+            peer: PeerId(peer),
+            remote_label: "test".into(),
+        }
+    }
+
+    fn input(peer: u64, tick: u64, axis_x: i8) -> TransportEvent {
+        TransportEvent::Message {
+            peer: PeerId(peer),
+            lane: Lane::InputUnreliable,
+            payload: MoveInput2d {
+                tick,
+                axis_x,
+                axis_y: 0,
+                actions: 0,
+            }
+            .encode()
+            .unwrap(),
+        }
+    }
+
+    fn last_snapshot_for(t: &Scripted, peer: u64) -> SnapshotDelta {
+        let (_, _, wire) = t
+            .sent
+            .iter()
+            .rev()
+            .find(|(p, lane, _)| *p == PeerId(peer) && *lane == Lane::StateUnreliable)
+            .expect("snapshot sent");
+        SnapshotDelta::decode(wire).unwrap()
+    }
+
+    #[test]
+    fn refused_and_disconnected_peers_despawn_avatars_and_free_replication_state() {
+        let mut host = DedicatedServerHost::new("cleanup", Net::coop().dedicated());
+        let mut t = Scripted {
+            inbound: vec![connected(1), connected(2)],
+            ..Default::default()
+        };
+        host.step(&mut t, 0);
+        let hostile = host.peers[&PeerId(2)].entity;
+        assert_eq!(host.replication.peer_count(), 2);
+        assert!(
+            last_snapshot_for(&t, 1)
+                .upserts
+                .iter()
+                .any(|e| e.id == hostile)
+        );
+
+        // i8::MIN axes are anomalies; the review hook refuses the session after 8.
+        let mut tick = 1;
+        while host.peers.contains_key(&PeerId(2)) {
+            tick += 1;
+            assert!(tick < 40, "hostile peer never refused");
+            t.inbound = vec![input(2, tick, i8::MIN)];
+            host.step(&mut t, tick * 16);
+        }
+        assert!(t.disconnected.iter().any(|(p, _)| *p == PeerId(2)));
+        assert_eq!(host.replication.peer_count(), 1);
+        assert!(host.replication.entity(hostile).is_none());
+        // Without client acks every snapshot is full, so a despawn shows as absence.
+        let snap = last_snapshot_for(&t, 1);
+        assert!(
+            snap.removes.contains(&hostile)
+                || (snap.baseline_tick == 0 && snap.upserts.iter().all(|e| e.id != hostile)),
+            "{snap:?}"
+        );
+
+        // The transport's own Disconnected for the refused peer is a no-op.
+        t.inbound = vec![TransportEvent::Disconnected {
+            peer: PeerId(2),
+            reason: "closed".into(),
+        }];
+        host.step(&mut t, 1000);
+        assert_eq!(host.peer_count(), 1);
+
+        t.inbound = vec![TransportEvent::Disconnected {
+            peer: PeerId(1),
+            reason: "closed".into(),
+        }];
+        host.step(&mut t, 1016);
+        assert_eq!(host.replication.peer_count(), 0);
+        assert_eq!(host.peer_count(), 0);
+        assert!(verify_and_bisect_replay(&host.journal).verified);
+    }
+
+    #[test]
+    fn accept_pending_connections_keeps_early_messages_for_tick_one() {
+        let mut host = DedicatedServerHost::new("early", Net::coop().dedicated());
+        let mut t = Scripted {
+            inbound: vec![connected(1), input(1, 1, 127)],
+            ..Default::default()
+        };
+        host.accept_pending_connections(&mut t, 0);
+        let entity = host.peers[&PeerId(1)].entity;
+        let before = host.replication.entity(entity).unwrap().pos_x_q64;
+        host.step(&mut t, 16);
+        assert_ne!(host.replication.entity(entity).unwrap().pos_x_q64, before);
+        assert_eq!(host.journal.frames[0].inputs.len(), 1);
+    }
+
+    #[test]
+    fn late_joiners_and_leavers_replay_and_survive_journal_eviction() {
+        let mut preset = Net::coop().dedicated();
+        preset.max_players = 4;
+        let mut host = DedicatedServerHost::new("late", preset);
+        host.journal.max_frames = 8;
+        let mut t = Scripted {
+            inbound: vec![connected(1)],
+            ..Default::default()
+        };
+        host.step(&mut t, 0);
+        for tick in 2..=30u64 {
+            let mut events = vec![input(1, tick, 90)];
+            match tick {
+                5 => events.push(connected(2)),
+                6..=20 => events.push(input(2, tick, -60)),
+                21 => events.push(TransportEvent::Disconnected {
+                    peer: PeerId(2),
+                    reason: "left".into(),
+                }),
+                24 => events.push(connected(3)),
+                25..=30 => events.push(input(3, tick, 40)),
+                _ => {}
+            }
+            t.inbound = events;
+            host.step(&mut t, tick * 16);
+            let result = verify_and_bisect_replay(&host.journal);
+            assert!(result.verified, "tick {tick}: {result:?}");
+        }
+        // Eviction folded the early frames, including peer 2's join and leave, into the base.
+        assert_eq!(host.journal.frames.len(), 8);
+        assert!(host.journal.peers.iter().all(|p| p.peer != PeerId(2)));
+        assert!(
+            host.journal
+                .frames
+                .iter()
+                .any(|f| f.joins.iter().any(|j| j.binding.peer == PeerId(3)))
+        );
+        assert!(host.journal.peers.iter().any(|p| p.last_input_tick > 0));
+        let parsed =
+            NetReplayJournal::from_json_str(&host.journal.to_json_string().unwrap()).unwrap();
+        assert!(verify_and_bisect_replay(&parsed).verified);
+    }
+
+    #[test]
+    fn exhausted_avatar_ids_refuse_the_peer_instead_of_reusing_one() {
+        let mut host = DedicatedServerHost::new("ids", Net::coop().dedicated());
+        host.next_player_id = u64::from(u32::MAX) + 1;
+        let mut t = Scripted {
+            inbound: vec![connected(9)],
+            ..Default::default()
+        };
+        host.step(&mut t, 0);
+        assert_eq!(host.peer_count(), 0);
+        assert_eq!(
+            t.disconnected,
+            vec![(PeerId(9), "entity_id_exhausted".to_owned())]
+        );
     }
 }

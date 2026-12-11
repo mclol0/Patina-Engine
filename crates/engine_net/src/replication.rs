@@ -343,6 +343,30 @@ impl ReplicationServer {
         );
     }
 
+    /// Forget a peer and its sent baselines. Returns whether it was registered.
+    pub fn remove_peer(&mut self, peer: PeerId) -> bool {
+        self.peers.remove(&peer).is_some()
+    }
+
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Input-validation counters `(last_processed_input_tick, action_cooldown_until_tick)`.
+    pub(crate) fn peer_input_counters(&self, peer: PeerId) -> Option<(u64, u64)> {
+        self.peers
+            .get(&peer)
+            .map(|p| (p.last_processed_input_tick, p.action_cooldown_until_tick))
+    }
+
+    pub(crate) fn set_peer_input_counters(&mut self, peer: PeerId, last: u64, cooldown: u64) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.last_processed_input_tick = last;
+            p.action_cooldown_until_tick = cooldown;
+        }
+    }
+
     pub fn upsert_entity(&mut self, state: ReplicatedState2d) {
         self.entities.insert(state.id, state);
     }

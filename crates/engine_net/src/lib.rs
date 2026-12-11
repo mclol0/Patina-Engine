@@ -64,9 +64,9 @@ pub use quic_adapter::{
 pub use replay_evidence::{
     IntegrityHook, IntegritySessionEvent, IntegrityVerdict, MAX_INTEGRITY_PAYLOAD_BYTES,
     MAX_REPLAY_TICKS, NetReplayFrame, NetReplayJournal, NoOpIntegrityHook,
-    REPLAY_JOURNAL_FORMAT_VERSION, ReplayBisectResult, ReplayEvidenceReport, ReplayJournalHeader,
-    ReplayPeerBinding, ReplayReviewIntegrityHook, TickNetTelemetry, run_replay_evidence_check,
-    verify_and_bisect_replay,
+    REPLAY_JOURNAL_FORMAT_VERSION, ReplayBisectResult, ReplayEvidenceReport, ReplayJoin,
+    ReplayJournalHeader, ReplayLeave, ReplayPeerBinding, ReplayReviewIntegrityHook,
+    TickNetTelemetry, run_replay_evidence_check, verify_and_bisect_replay,
 };
 pub use replication::{
     AnomalyEvent, InterestScope, InterpolatedPose2d, MAX_BASELINE_HISTORY,

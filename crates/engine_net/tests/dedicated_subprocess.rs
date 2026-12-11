@@ -224,10 +224,10 @@ fn patina_net_server_exports_verified_replay_on_sigterm() {
         "{} frames",
         journal.frames.len()
     );
-    // The client joined after tick 0, and the journal records only peers present at its first
-    // frame, so this replay cannot verify yet. Late-join recording is the next fix; then assert
-    // `verify_and_bisect_replay(&journal).verified` here.
-    assert!(journal.initial_entities.is_empty());
+    // The client joined after the first frame, so the journal carries it as a join.
+    assert!(journal.frames.iter().any(|f| !f.joins.is_empty()));
+    let bisect = verify_and_bisect_replay(&journal);
+    assert!(bisect.verified, "{bisect:?}");
 }
 
 #[test]

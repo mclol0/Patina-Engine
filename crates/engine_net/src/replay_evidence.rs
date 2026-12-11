@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// Current fixed format version for serialized [`NetReplayJournal`] evidence bundles.
-pub const REPLAY_JOURNAL_FORMAT_VERSION: u16 = 1;
+/// Version 2 adds per-frame joins and leaves and per-peer input counters; version 1 bundles,
+/// which have neither, still load.
+pub const REPLAY_JOURNAL_FORMAT_VERSION: u16 = 2;
+const OLDEST_READABLE_REPLAY_FORMAT: u16 = 1;
 /// Hard retention cap on ticks retained per journal (10 minutes at 60 Hz).
 pub const MAX_REPLAY_TICKS: usize = 36_000;
 /// Hard cap on opaque challenge/response passthrough payload for `IntegrityHook`.
@@ -47,6 +50,26 @@ pub struct NetReplayFrame {
     pub server_checksum: String,
     /// Embedded network stats observed on this tick.
     pub telemetry: TickNetTelemetry,
+    /// Peers admitted since the previous frame, applied before `inputs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<ReplayJoin>,
+    /// Peers removed during this tick (disconnected or refused), applied after `inputs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaves: Vec<ReplayLeave>,
+}
+
+/// A peer that joined after the journal's first frame, with its spawned avatar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayJoin {
+    pub binding: ReplayPeerBinding,
+    pub avatar: ReplicatedState2d,
+}
+
+/// A peer removed from the match, with the avatar despawned alongside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayLeave {
+    pub peer: PeerId,
+    pub entity: ReplicatedId,
 }
 
 /// Peer roster binding recorded at match start (contains no IP addresses, tickets, or secrets).
@@ -56,6 +79,31 @@ pub struct ReplayPeerBinding {
     pub player: PlayerId,
     pub team_id: u16,
     pub controlled_entity: ReplicatedId,
+    /// Server input-validation state at the journal's first frame. Zero for a fresh peer; set
+    /// when old frames are evicted so replay continues from the same per-peer state.
+    #[serde(default)]
+    pub last_input_tick: u64,
+    #[serde(default)]
+    pub action_cooldown_until_tick: u64,
+}
+
+impl ReplayPeerBinding {
+    #[must_use]
+    pub fn new(
+        peer: PeerId,
+        player: PlayerId,
+        team_id: u16,
+        controlled_entity: ReplicatedId,
+    ) -> Self {
+        Self {
+            peer,
+            player,
+            team_id,
+            controlled_entity,
+            last_input_tick: 0,
+            action_cooldown_until_tick: 0,
+        }
+    }
 }
 
 /// Fixed-width metadata header recorded once at the start of a [`NetReplayJournal`].
@@ -109,27 +157,80 @@ impl NetReplayJournal {
         }
     }
 
-    /// Appends one recorded tick, canonically sorting its inputs and enforcing the retention cap.
+    /// Appends one recorded tick with a fixed roster; see [`Self::record_frame_with_roster`].
     pub fn record_frame(
         &mut self,
         tick: u64,
-        mut inputs: Vec<(PeerId, ReplicatedId, MoveInput2d)>,
+        inputs: Vec<(PeerId, ReplicatedId, MoveInput2d)>,
         server_checksum: String,
         telemetry: TickNetTelemetry,
     ) {
+        self.record_frame_with_roster(
+            tick,
+            Vec::new(),
+            inputs,
+            Vec::new(),
+            server_checksum,
+            telemetry,
+        );
+    }
+
+    /// Appends one recorded tick, canonically sorting its roster changes and inputs. When the
+    /// retention cap evicts the oldest frame, that frame is folded into the starting roster and
+    /// entities, so the retained frames still replay from a matching state.
+    pub fn record_frame_with_roster(
+        &mut self,
+        tick: u64,
+        mut joins: Vec<ReplayJoin>,
+        mut inputs: Vec<(PeerId, ReplicatedId, MoveInput2d)>,
+        mut leaves: Vec<ReplayLeave>,
+        server_checksum: String,
+        telemetry: TickNetTelemetry,
+    ) {
+        joins.sort_by_key(|j| (j.binding.peer, j.binding.player));
         inputs.sort_by_key(|(peer, ent, inp)| (*peer, *ent, inp.tick));
+        leaves.sort_by_key(|l| (l.peer, l.entity));
         let cap = usize::try_from(self.max_frames)
             .unwrap_or(MAX_REPLAY_TICKS)
             .min(MAX_REPLAY_TICKS);
         while self.frames.len() >= cap {
-            self.frames.pop_front();
+            if let Some(oldest) = self.frames.pop_front() {
+                self.rebase_past(&oldest);
+            }
         }
         self.frames.push_back(NetReplayFrame {
             tick,
             inputs,
             server_checksum,
             telemetry,
+            joins,
+            leaves,
         });
+    }
+
+    /// Advance the starting roster and entities past an evicted frame.
+    fn rebase_past(&mut self, frame: &NetReplayFrame) {
+        let mut server = replay_server(&self.peers, &self.initial_entities);
+        apply_replay_frame(&mut server, frame);
+        let mut peers: Vec<ReplayPeerBinding> = self
+            .peers
+            .iter()
+            .copied()
+            .chain(frame.joins.iter().map(|j| j.binding))
+            .filter(|b| !frame.leaves.iter().any(|l| l.peer == b.peer))
+            .collect();
+        for binding in &mut peers {
+            if let Some((last, cooldown)) = server.peer_input_counters(binding.peer) {
+                binding.last_input_tick = last;
+                binding.action_cooldown_until_tick = cooldown;
+            }
+        }
+        peers.sort_by_key(|p| (p.peer, p.player));
+        self.peers = peers;
+        self.initial_entities = server
+            .entity_ids()
+            .filter_map(|id| server.entity(id).copied())
+            .collect();
     }
 
     /// Computes a pointer-width-clean canonical SHA-256 digest of the entire evidence bundle.
@@ -149,6 +250,18 @@ impl NetReplayJournal {
             raw.extend_from_slice(&f.telemetry.bytes_in.to_le_bytes());
             raw.extend_from_slice(&f.telemetry.bytes_out.to_le_bytes());
             raw.extend_from_slice(&f.telemetry.anomalies.to_le_bytes());
+            // Roster changes are hashed only when present, so fixed-roster digests are unchanged.
+            for j in &f.joins {
+                raw.extend_from_slice(b"join");
+                raw.extend_from_slice(&j.binding.peer.0.to_le_bytes());
+                raw.extend_from_slice(&j.binding.player.0.to_le_bytes());
+                raw.extend_from_slice(&j.binding.controlled_entity.0.to_le_bytes());
+            }
+            for l in &f.leaves {
+                raw.extend_from_slice(b"leave");
+                raw.extend_from_slice(&l.peer.0.to_le_bytes());
+                raw.extend_from_slice(&l.entity.0.to_le_bytes());
+            }
         }
         sha256_hex(&raw)
     }
@@ -170,7 +283,9 @@ impl NetReplayJournal {
         let journal: Self = serde_json::from_str(raw).map_err(|e| NetError::Malformed {
             reason: format!("invalid replay evidence bundle JSON: {e}"),
         })?;
-        if journal.format_version != REPLAY_JOURNAL_FORMAT_VERSION {
+        if !(OLDEST_READABLE_REPLAY_FORMAT..=REPLAY_JOURNAL_FORMAT_VERSION)
+            .contains(&journal.format_version)
+        {
             return Err(NetError::Rejected {
                 code: "unsupported_replay_version",
                 detail: format!(
@@ -205,20 +320,11 @@ pub struct ReplayBisectResult {
 /// either full verification or the exact `first_divergent_tick` with forensic context.
 #[must_use]
 pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResult {
-    let mut server = ReplicationServer::new(0.0, 256);
-    for p in &journal.peers {
-        server.add_peer(p.peer, p.player, p.team_id, [0.0, 0.0]);
-    }
-    for &ent in &journal.initial_entities {
-        server.upsert_entity(ent);
-    }
+    let mut server = replay_server(&journal.peers, &journal.initial_entities);
 
     let mut verified_count = 0u64;
     for frame in &journal.frames {
-        server.tick = frame.tick;
-        for &(peer, ent_id, inp) in &frame.inputs {
-            let _ = server.apply_client_input(peer, ent_id, inp);
-        }
+        apply_replay_frame(&mut server, frame);
         let states: Vec<ReplicatedState2d> = server
             .entity_ids()
             .filter_map(|id| server.entity(id).copied())
@@ -253,6 +359,36 @@ pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResul
         culprit_inputs: Vec::new(),
         telemetry_at_divergence: None,
         total_anomalies_recorded: u64::try_from(server.anomalies.len()).unwrap_or(u64::MAX),
+    }
+}
+
+fn replay_server(peers: &[ReplayPeerBinding], entities: &[ReplicatedState2d]) -> ReplicationServer {
+    let mut server = ReplicationServer::new(0.0, 256);
+    for p in peers {
+        server.add_peer(p.peer, p.player, p.team_id, [0.0, 0.0]);
+        server.set_peer_input_counters(p.peer, p.last_input_tick, p.action_cooldown_until_tick);
+    }
+    for &ent in entities {
+        server.upsert_entity(ent);
+    }
+    server
+}
+
+/// Apply one frame in the server's order: admissions, then inputs, then removals.
+fn apply_replay_frame(server: &mut ReplicationServer, frame: &NetReplayFrame) {
+    server.tick = frame.tick;
+    for j in &frame.joins {
+        let b = j.binding;
+        server.add_peer(b.peer, b.player, b.team_id, [0.0, 0.0]);
+        server.set_peer_input_counters(b.peer, b.last_input_tick, b.action_cooldown_until_tick);
+        server.upsert_entity(j.avatar);
+    }
+    for &(peer, ent_id, inp) in &frame.inputs {
+        let _ = server.apply_client_input(peer, ent_id, inp);
+    }
+    for l in &frame.leaves {
+        server.despawn_entity(l.entity);
+        server.remove_peer(l.peer);
     }
 }
 
@@ -374,18 +510,8 @@ pub struct ReplayEvidenceReport {
 #[must_use]
 pub fn run_replay_evidence_check() -> ReplayEvidenceReport {
     let peers = vec![
-        ReplayPeerBinding {
-            peer: PeerId(1),
-            player: PlayerId(1),
-            team_id: 1,
-            controlled_entity: ReplicatedId(1),
-        },
-        ReplayPeerBinding {
-            peer: PeerId(2),
-            player: PlayerId(2),
-            team_id: 1,
-            controlled_entity: ReplicatedId(2),
-        },
+        ReplayPeerBinding::new(PeerId(1), PlayerId(1), 1, ReplicatedId(1)),
+        ReplayPeerBinding::new(PeerId(2), PlayerId(2), 1, ReplicatedId(2)),
     ];
     let initial = vec![
         ReplicatedState2d::from_pixels(
@@ -529,6 +655,79 @@ pub fn run_replay_evidence_check() -> ReplayEvidenceReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roster_journal() -> NetReplayJournal {
+        let header = ReplayJournalHeader {
+            protocol_version: 1,
+            schema_hash: 7,
+            content_hash: 8,
+            seed: 9,
+            impairment_profile: NetProfile::Lan,
+            max_frames: 4,
+        };
+        let mut journal = NetReplayJournal::new(header, Vec::new(), Vec::new());
+        let avatar = ReplicatedState2d::from_pixels(
+            ReplicatedId(2),
+            [24.0, 0.0],
+            [0.0, 0.0],
+            100,
+            0,
+            Some(PlayerId(2)),
+            InterestScope::SpatialPublic,
+        );
+        let join = ReplayJoin {
+            binding: ReplayPeerBinding::new(PeerId(2), PlayerId(2), 1, ReplicatedId(2)),
+            avatar,
+        };
+        let input = MoveInput2d {
+            tick: 3,
+            axis_x: 64,
+            axis_y: 0,
+            actions: 0,
+        };
+        journal.record_frame_with_roster(
+            3,
+            vec![join],
+            vec![(PeerId(2), ReplicatedId(2), input)],
+            vec![ReplayLeave {
+                peer: PeerId(2),
+                entity: ReplicatedId(2),
+            }],
+            "c".into(),
+            TickNetTelemetry::default(),
+        );
+        journal
+    }
+
+    /// The serialized bytes are fixed-width data only, so this golden holds on 64-bit native and
+    /// wasm32 alike (CI runs this crate's library tests on wasm32-wasip1).
+    #[test]
+    fn roster_journal_json_is_golden_and_digest_is_width_clean() {
+        let journal = roster_journal();
+        let json = journal.to_json_string().unwrap();
+        assert_eq!(json, GOLDEN_ROSTER_JSON);
+        assert_eq!(NetReplayJournal::from_json_str(&json).unwrap(), journal);
+        assert_eq!(journal.canonical_bundle_digest(), GOLDEN_ROSTER_DIGEST);
+    }
+
+    #[test]
+    fn version_one_bundles_without_roster_changes_still_load() {
+        let mut json = roster_journal().to_json_string().unwrap();
+        json = json.replacen("\"format_version\":2", "\"format_version\":1", 1);
+        let start = json.find(",\"joins\"").unwrap();
+        let end = json.find(",\"leaves\"").unwrap();
+        let leaves_end = json[end..].find("}]").unwrap() + end + 2;
+        json.replace_range(start..leaves_end, "");
+        let journal = NetReplayJournal::from_json_str(&json).unwrap();
+        assert_eq!(journal.format_version, 1);
+        assert!(journal.frames[0].joins.is_empty() && journal.frames[0].leaves.is_empty());
+        let newer = json.replacen("\"format_version\":1", "\"format_version\":3", 1);
+        assert!(NetReplayJournal::from_json_str(&newer).is_err());
+    }
+
+    const GOLDEN_ROSTER_JSON: &str = r#"{"format_version":2,"protocol_version":1,"schema_hash":7,"content_hash":8,"seed":9,"impairment_profile":"lan","max_frames":4,"peers":[],"initial_entities":[],"frames":[{"tick":3,"inputs":[[2,2,{"tick":3,"axis_x":64,"axis_y":0,"actions":0}]],"server_checksum":"c","telemetry":{"bytes_in":0,"bytes_out":0,"reconciliations":0,"anomalies":0,"median_rtt_ms":0},"joins":[{"binding":{"peer":2,"player":2,"team_id":1,"controlled_entity":2,"last_input_tick":0,"action_cooldown_until_tick":0},"avatar":{"id":2,"pos_x_q64":1536,"pos_y_q64":0,"vel_x_q16":0,"vel_y_q16":0,"health":100,"flags":0,"owner":2,"scope":{"kind":"spatial_public"}}}],"leaves":[{"peer":2,"entity":2}]}]}"#;
+    const GOLDEN_ROSTER_DIGEST: &str =
+        "ba47d3ce1d883c1897de1c8d949ec1271660e3e6b6842c458adaab1c9063f11f";
 
     #[test]
     fn replay_evidence_roundtrip_bisects_tampered_tick_and_is_width_clean() {
