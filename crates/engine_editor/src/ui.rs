@@ -11,6 +11,8 @@
 mod ai_preview;
 #[path = "animator_panel.rs"]
 mod animator_panel;
+#[path = "export_panel.rs"]
+mod export_panel;
 #[path = "material_editor.rs"]
 mod material_editor;
 #[path = "menu_access.rs"]
@@ -73,6 +75,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    export_panel: export_panel::Panel,
     new_project: new_project::Panel,
     ai_preview: ai_preview::Panel,
     animator_panel: animator_panel::Panel,
@@ -259,6 +262,7 @@ pub fn draw_studio_ui(
         .show(&ctx, studio, dt_secs, drop_world);
 
     ui_state.new_project.show(&ctx, studio);
+    ui_state.export_panel.show(&ctx, studio);
     ui_state.materials.show(&ctx, studio);
     ui_state
         .crash_inspector
@@ -701,8 +705,8 @@ fn draw_title_menu_bar(
                             ui_state.materials.open = true;
                             ui.close();
                         }
-                        if ui.button("Export playable 2D web scene…").clicked() {
-                            ui_state.sprite_import.export_web(studio);
+                        if ui.button("Export game…").clicked() {
+                            ui_state.export_panel.open();
                             ui.close();
                         }
                         if ui.button("Import sprite…").clicked() {

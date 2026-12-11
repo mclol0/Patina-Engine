@@ -1,10 +1,13 @@
-//! Export a saved authoring scene and its real source dependencies for the generic wasm player.
+//! Export a saved authoring scene and its verified source dependencies for Web, Linux,
+//! Windows, or macOS. Native desktop targets build on their matching host OS; Web builds
+//! from any OS.
 use super::{SpriteDocument, files};
 use engine_core::digest::sha256_hex;
 use engine_scene::{
     ComponentRegistry, PrefabRegistry, SceneDocument,
     sprite_source::{COMPONENT, SpriteSource, TILE_COMPONENT, TileSource, native},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHELL: &[&str] = &[
+const WEB_SHELL: &[&str] = &[
     "index.html",
     "authored_scene.js",
     "authored_scene_bg.wasm",
@@ -20,14 +23,106 @@ const SHELL: &[&str] = &[
     "icon-512.png",
     "manifest.webmanifest",
 ];
-const MAX_EXPORT: usize = 256 << 20;
+const MAX_EXPORT_BYTES: u64 = 768 << 20;
+const MAX_NATIVE_PLAYER_BYTES: u64 = 512 << 20;
+const MAX_ASSET_FILE_BYTES: u64 = 64 << 20;
+const MAX_SCENE_JSON_BYTES: u64 = 8 << 20;
 
+/// Target platform selectable in Studio's unified Export menu and MCP `scene_export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTarget {
+    Web,
+    Linux,
+    Windows,
+    #[serde(rename = "macos")]
+    MacOs,
+}
+
+impl ExportTarget {
+    pub const ALL: [Self; 4] = [Self::Web, Self::Windows, Self::MacOs, Self::Linux];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::MacOs => "macos",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Web => "Web (WebGPU / WebGL2)",
+            Self::Linux => "Linux (desktop build)",
+            Self::Windows => "Windows (desktop build)",
+            Self::MacOs => "macOS (app bundle)",
+        }
+    }
+
+    /// True when the current host OS can produce a verified build for this target.
+    pub const fn host_supported(self) -> bool {
+        match self {
+            Self::Web => true,
+            Self::Linux => cfg!(target_os = "linux"),
+            Self::Windows => cfg!(target_os = "windows"),
+            Self::MacOs => cfg!(target_os = "macos"),
+        }
+    }
+
+    /// Honest host-OS explanation when a desktop target cannot be built on this OS.
+    pub const fn unavailable_reason(self) -> Option<&'static str> {
+        if self.host_supported() {
+            return None;
+        }
+        match self {
+            Self::Web => None,
+            Self::Linux => Some("Build this target on Linux."),
+            Self::Windows => Some("Build this target on Windows."),
+            Self::MacOs => Some("Build this target on macOS."),
+        }
+    }
+
+    /// Native target matching the current host OS, if desktop.
+    pub const fn host_desktop() -> Option<Self> {
+        if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(target_os = "windows") {
+            Some(Self::Windows)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::MacOs)
+        } else {
+            None
+        }
+    }
+}
+
+/// Host capability record for one export target, shared by Studio and MCP `scene_export_targets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportTargetInfo {
+    pub target: ExportTarget,
+    pub label: &'static str,
+    pub available: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Report all four export targets and whether each can be built on this host OS.
+pub fn available_targets() -> [ExportTargetInfo; 4] {
+    ExportTarget::ALL.map(|target| ExportTargetInfo {
+        target,
+        label: target.label(),
+        available: target.host_supported(),
+        reason: target.unavailable_reason(),
+    })
+}
+
+/// Locate the bundled Web player template directory (`authored_scene_bg.wasm` and shell).
 pub fn player_template() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("PATINA_WEB_PLAYER") {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    for dir in exe.ancestors().skip(1).take(4) {
+    for dir in exe.ancestors().skip(1).take(5) {
         for sub in ["player", "web-dist/authored_scene"] {
             let candidate = dir.join(sub);
             if candidate.join("authored_scene_bg.wasm").is_file() {
@@ -35,11 +130,67 @@ pub fn player_template() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("Install the Patina SDK web player or build it with patina-build web-build --example authored_scene.".into())
+    Err(
+        "Install the Patina SDK web player or build it with patina-build web-build --example authored_scene."
+            .into(),
+    )
 }
 
-/// Publish an immutable export. A repeat with the same player and scene reuses the verified
-/// directory, while changed or user-added files in previous exports are never overwritten.
+/// Locate the bundled native player executable for the current host OS.
+pub fn native_player_template() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("PATINA_NATIVE_PLAYER") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "PATINA_NATIVE_PLAYER does not point to an executable: {}",
+            path.display()
+        ));
+    }
+    let suffix = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let installed = format!("player/patina-player{suffix}");
+    let example = format!("examples/authored_scene{suffix}");
+    let release_example = format!("release/examples/authored_scene{suffix}");
+    let debug_example = format!("debug/examples/authored_scene{suffix}");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    for dir in exe.ancestors().skip(1).take(5) {
+        for sub in [
+            installed.as_str(),
+            release_example.as_str(),
+            example.as_str(),
+            debug_example.as_str(),
+        ] {
+            let candidate = dir.join(sub);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(
+        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator\" --release"
+            .into(),
+    )
+}
+
+/// Resolve the player template path for `target` after verifying host-OS support.
+pub fn template_for(target: ExportTarget) -> Result<PathBuf, String> {
+    if let Some(reason) = target.unavailable_reason() {
+        return Err(reason.into());
+    }
+    match target {
+        ExportTarget::Web => player_template(),
+        ExportTarget::Linux | ExportTarget::Windows | ExportTarget::MacOs => {
+            native_player_template()
+        }
+    }
+}
+
+/// Publish an immutable web export. Delegates to [`export_scene`] with [`ExportTarget::Web`].
 pub fn export_web(
     root: &Path,
     doc: &SceneDocument,
@@ -47,6 +198,135 @@ pub fn export_web(
     prefabs: &PrefabRegistry,
     template: &Path,
 ) -> Result<Value, String> {
+    export_scene(root, doc, registry, prefabs, ExportTarget::Web, template)
+}
+
+fn project_title(root: &Path, fallback: &str) -> String {
+    if let Ok(raw) = files::read(root, "patina.project.json", 64 << 10)
+        && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+        && let Some(name) = v.get("name").and_then(Value::as_str)
+        && !name.trim().is_empty()
+    {
+        return name.trim().to_owned();
+    }
+    fallback.to_owned()
+}
+
+fn game_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !slug.is_empty() && !dash {
+            slug.push('-');
+            dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "patina-game".into()
+    } else {
+        slug
+    }
+}
+
+fn macos_bundle_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .take(48)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "Patina Game".into()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn verify_native_binary(target: ExportTarget, raw: &[u8]) -> Result<(), String> {
+    let ok = match target {
+        ExportTarget::Linux => raw.starts_with(b"\x7fELF"),
+        ExportTarget::Windows => raw.starts_with(b"MZ"),
+        ExportTarget::MacOs => {
+            raw.len() >= 4
+                && matches!(
+                    &raw[..4],
+                    [0xFE, 0xED, 0xFA, 0xCE]
+                        | [0xCE, 0xFA, 0xED, 0xFE]
+                        | [0xFE, 0xED, 0xFA, 0xCF]
+                        | [0xCF, 0xFA, 0xED, 0xFE]
+                        | [0xCA, 0xFE, 0xBA, 0xBE]
+                        | [0xBE, 0xBA, 0xFE, 0xCA]
+                )
+        }
+        ExportTarget::Web => raw.starts_with(b"\0asm\x01\0\0\0"),
+    };
+    if !ok {
+        return Err(format!("invalid Patina {} player binary", target.as_str()));
+    }
+    Ok(())
+}
+
+fn set_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn macos_info_plist(bundle_name: &str, executable: &str) -> String {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let title = escape(bundle_name);
+    let exec = escape(executable);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>CFBundleExecutable</key><string>{exec}</string>\n\
+           <key>CFBundleIdentifier</key><string>io.github.mclol0.patina.{exec}</string>\n\
+           <key>CFBundleName</key><string>{title}</string>\n\
+           <key>CFBundlePackageType</key><string>APPL</string>\n\
+           <key>CFBundleShortVersionString</key><string>0.1.0</string>\n\
+           <key>CFBundleVersion</key><string>0.1.0</string>\n\
+           <key>NSHighResolutionCapable</key><true/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+/// Publish an immutable standalone game export for `target`.
+/// A repeat with the same player and scene reuses the verified directory, while changed
+/// or user-added files in previous exports are never overwritten.
+pub fn export_scene(
+    root: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    target: ExportTarget,
+    template: &Path,
+) -> Result<Value, String> {
+    if let Some(reason) = target.unavailable_reason() {
+        return Err(reason.into());
+    }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let template = template.canonicalize().map_err(|e| e.to_string())?;
     let _lock = files::lock(&root)?;
@@ -64,7 +344,7 @@ pub fn export_web(
     let mut source_paths = BTreeSet::new();
     let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
-    let mut artwork = 0usize;
+    let mut artwork: u64 = 0;
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -154,63 +434,128 @@ pub fn export_web(
         fs::create_dir(&path).map_err(|e| e.to_string())?;
     }
     let stage = tempfile::Builder::new()
-        .prefix(".web-")
+        .prefix(&format!(".{}-", target.as_str()))
         .tempdir_in(&path)
         .map_err(|e| e.to_string())?;
     let mut receipt = BTreeMap::new();
-    let mut left = MAX_EXPORT;
-    let mut write = |relative: &str, data: &[u8]| -> Result<(), String> {
-        left = left
-            .checked_sub(data.len())
-            .ok_or("export exceeds 256 MiB")?;
+    let mut left: u64 = MAX_EXPORT_BYTES;
+    let mut write = |relative: &str, data: &[u8], exec: bool| -> Result<(), String> {
+        let len = u64::try_from(data.len()).map_err(|_| "export exceeds 768 MiB".to_owned())?;
+        left = left.checked_sub(len).ok_or("export exceeds 768 MiB")?;
         let file = stage.path().join(relative);
         fs::create_dir_all(file.parent().unwrap())
             .and_then(|_| fs::write(&file, data))
             .map_err(|e| e.to_string())?;
+        if exec {
+            set_executable(&file)?;
+        }
         receipt.insert(relative.to_owned(), sha256_hex(data));
         Ok(())
     };
-    for &name in SHELL {
-        let raw = files::read(&template, name, 64 << 20)?;
-        if name.ends_with(".wasm") && !raw.starts_with(b"\0asm\x01\0\0\0") {
-            return Err("invalid Patina wasm player".into());
+
+    let read_capped = |dir: &Path, name: &str, max: u64| -> Result<Vec<u8>, String> {
+        let limit =
+            usize::try_from(max).map_err(|_| format!("{name} limit exceeds address space"))?;
+        files::read(dir, name, limit)
+    };
+    let title = project_title(&root, &doc.name);
+    let slug = game_slug(&title);
+    let (entry_rel, assets_prefix) = match target {
+        ExportTarget::Web => {
+            for &name in WEB_SHELL {
+                let raw = read_capped(&template, name, MAX_ASSET_FILE_BYTES)?;
+                if name.ends_with(".wasm") {
+                    verify_native_binary(ExportTarget::Web, &raw)?;
+                }
+                write(name, &raw, false)?;
+            }
+            ("index.html".to_owned(), "assets".to_owned())
         }
-        write(name, &raw)?;
-    }
+        ExportTarget::Linux => {
+            let parent = template.parent().ok_or("invalid native player path")?;
+            let fname = template
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid native player filename")?;
+            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
+            verify_native_binary(ExportTarget::Linux, &raw)?;
+            write(&slug, &raw, true)?;
+            (slug.clone(), "assets".to_owned())
+        }
+        ExportTarget::Windows => {
+            let parent = template.parent().ok_or("invalid native player path")?;
+            let fname = template
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid native player filename")?;
+            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
+            verify_native_binary(ExportTarget::Windows, &raw)?;
+            let exe_name = format!("{slug}.exe");
+            write(&exe_name, &raw, false)?;
+            (exe_name, "assets".to_owned())
+        }
+        ExportTarget::MacOs => {
+            let parent = template.parent().ok_or("invalid native player path")?;
+            let fname = template
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid native player filename")?;
+            let raw = read_capped(parent, fname, MAX_NATIVE_PLAYER_BYTES)?;
+            verify_native_binary(ExportTarget::MacOs, &raw)?;
+            let bundle = macos_bundle_name(&title);
+            let app = format!("{bundle}.app");
+            let bin_rel = format!("{app}/Contents/MacOS/{slug}");
+            let plist_rel = format!("{app}/Contents/Info.plist");
+            write(&bin_rel, &raw, true)?;
+            write(
+                &plist_rel,
+                macos_info_plist(&bundle, &slug).as_bytes(),
+                false,
+            )?;
+            (app.clone(), format!("{app}/Contents/Resources/assets"))
+        }
+    };
+
     let manifest: BTreeMap<_, _> = source_paths.iter().map(|p| (p, p)).collect();
     let payload =
         serde_json::to_vec(&json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}}}))
             .map_err(|e| e.to_string())?;
-    if payload.len() > 8 << 20 {
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
         return Err("exported scene exceeds the player's 8 MiB scene limit".into());
     }
-    write("assets/scene.json", &payload)?;
+    write(&format!("{assets_prefix}/scene.json"), &payload, false)?;
     for source in &source_paths {
         if source.eq_ignore_ascii_case("scene.json") {
             return Err("scene.json is reserved by the player".into());
         }
-        let raw = files::read(&root, source, 64 << 20)?;
+        let raw = read_capped(&root, source, MAX_ASSET_FILE_BYTES)?;
         if verified.get(source).is_some_and(|d| *d != sha256_hex(&raw)) {
             return Err(format!("{source} changed during export; retry"));
         }
-        write(&format!("assets/{source}"), &raw)?;
+        write(&format!("{assets_prefix}/{source}"), &raw, false)?;
     }
+
     let digest = sha256_hex(&serde_json::to_vec(&receipt).map_err(|e| e.to_string())?);
-    let directory = format!("web-{digest}");
+    let directory = format!("{}-{digest}", target.as_str());
     let dest = path.join(&directory);
     if dest.try_exists().map_err(|e| e.to_string())? {
         if !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
             return Err("export destination is not a project directory".into());
         }
         for (file, hash) in &receipt {
-            if sha256_hex(&files::read(&dest, file, 64 << 20)?) != *hash {
+            if sha256_hex(&read_capped(&dest, file, MAX_NATIVE_PLAYER_BYTES)?) != *hash {
                 return Err(format!("previous export was modified: {file}"));
             }
         }
     } else {
         fs::rename(stage.path(), &dest).map_err(|e| e.to_string())?;
     }
-    Ok(
-        json!({"directory":format!("exports/{directory}"),"entry":format!("exports/{directory}/index.html"),"sha256":digest,"artwork":artwork,"files":receipt}),
-    )
+    Ok(json!({
+        "target": target.as_str(),
+        "directory": format!("exports/{directory}"),
+        "entry": format!("exports/{directory}/{entry_rel}"),
+        "sha256": digest,
+        "artwork": artwork,
+        "files": receipt,
+    }))
 }

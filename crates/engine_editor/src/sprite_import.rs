@@ -209,32 +209,6 @@ impl SpriteImportWizard {
         self.reload();
     }
 
-    pub fn export_web(&mut self, studio: &mut StudioState) {
-        self.open = true;
-        self.legacy = false;
-        let result = (|| {
-            let root = studio
-                .files
-                .project_root
-                .as_deref()
-                .ok_or("Open a project folder before exporting.")?;
-            let player = engine_sprite::project::export::player_template()?;
-            let receipt = engine_sprite::project::export::export_web(
-                root,
-                &studio.doc,
-                &studio.registry,
-                &studio.prefabs,
-                &player,
-            )?;
-            Ok::<_, String>(format!(
-                "Exported {}. Serve this folder over HTTP to play.",
-                root.join(receipt["directory"].as_str().unwrap_or_default())
-                    .display()
-            ))
-        })();
-        self.source_panel.error(result.unwrap_or_else(|e| e));
-    }
-
     pub fn show(
         &mut self,
         ctx: &egui::Context,

@@ -294,25 +294,56 @@ impl Session {
                 )
             });
         }
-        if name == "scene_export_web" {
-            let rev: Revision = arguments(args)?;
-            let expected = decimal(&rev.expected_revision, "expected_revision")?;
+        if name == "scene_export_targets" {
+            let _: Empty = arguments(args)?;
+            return Ok(json!({
+                "host_os": std::env::consts::OS,
+                "targets": engine_sprite::project::export::available_targets(),
+            }));
+        }
+        if matches!(name, "scene_export" | "scene_export_web") {
+            let (expected_revision, target) = if name == "scene_export" {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ExportArgs {
+                    expected_revision: String,
+                    target: engine_sprite::project::export::ExportTarget,
+                }
+                let a: ExportArgs = arguments(args)?;
+                (a.expected_revision, a.target)
+            } else {
+                let rev: Revision = arguments(args)?;
+                (
+                    rev.expected_revision,
+                    engine_sprite::project::export::ExportTarget::Web,
+                )
+            };
+            let expected = decimal(&expected_revision, "expected_revision")?;
             if self.history.revision() != expected {
                 return Err(conflict(expected, self.history.revision()));
             }
-            let player = engine_sprite::project::export::player_template().map_err(|e| {
+            if let Some(reason) = target.unavailable_reason() {
+                return Err(failure(
+                    "unsupported_target",
+                    reason,
+                    "target",
+                    "Call scene_export_targets to inspect targets available on this host OS.",
+                ));
+            }
+            let player = engine_sprite::project::export::template_for(target).map_err(|e| {
                 failure(
                     "player_unavailable",
                     e,
                     "player",
-                    "Install a complete Patina SDK.",
+                    "Install a complete Patina SDK or build the authored_scene player.",
                 )
             })?;
-            let receipt = engine_sprite::project::export::export_web(
+            let receipt = engine_sprite::project::export::export_scene(
                 &self.root,
                 &self.doc,
                 &self.registry,
                 &self.prefabs,
+                target,
                 &player,
             )
             .map_err(|e| {
@@ -323,7 +354,7 @@ impl Session {
                     "Check the source and selected clip.",
                 )
             })?;
-            self.record(name, "Export playable 2D scene");
+            self.record(name, "Export playable 2D game");
             return Ok(receipt);
         }
         if matches!(name, "sprite_place" | "sprite_place_tilemap") {

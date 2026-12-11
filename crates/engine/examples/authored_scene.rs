@@ -1,13 +1,16 @@
-//! Generic player for Studio's exported, authored 2D sprite scenes.
+//! Generic player for Studio's exported, authored 2D sprite scenes (Web and desktop).
 use engine::{
     assets::{Asset, AssetManifest},
     glam::{UVec2, Vec2},
+    physics2d::Physics2dPlugin,
     prelude::*,
     render::{Camera2d, RenderPlugin},
     scene_sdk::{ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT},
     sprite::SpriteAnimationPlugin,
     tilemap::TilemapPlugin,
 };
+#[cfg(not(target_family = "wasm"))]
+use engine::{physics2d::ColliderParts2d, tilemap::Tilemap};
 #[derive(serde::Deserialize)]
 struct Project {
     scene: SceneDocument,
@@ -18,6 +21,38 @@ struct Loading(Handle<Project>);
 struct Cast {
     actors: Vec<Entity>,
     active: usize,
+    #[cfg(not(target_family = "wasm"))]
+    ticks: u32,
+}
+
+fn asset_base_dir() -> String {
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("assets");
+        if beside.join("scene.json").is_file() {
+            return beside.to_string_lossy().into_owned();
+        }
+        if let Some(contents) = dir.parent() {
+            let bundle = contents.join("Resources").join("assets");
+            if bundle.join("scene.json").is_file() {
+                return bundle.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "assets".into()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn smoke_ticks_arg() -> Option<u32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--smoke-ticks" {
+            return args.next().and_then(|v| v.parse::<u32>().ok());
+        }
+    }
+    None
 }
 
 fn begin(_: &mut World, res: &mut Resources) {
@@ -70,6 +105,8 @@ fn load(world: &mut World, res: &mut Resources) {
             res.insert(Cast {
                 actors: actor_ids,
                 active: 0,
+                #[cfg(not(target_family = "wasm"))]
+                ticks: 0,
             });
         }
         Err(e) => eprintln!("Could not instantiate authored scene: {e}"),
@@ -90,6 +127,10 @@ fn interact(world: &mut World, res: &mut Resources) {
     let Some(cast) = res.get_mut::<Cast>() else {
         return;
     };
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cast.ticks = cast.ticks.saturating_add(1);
+    }
     if cast.actors.is_empty() {
         return;
     }
@@ -132,22 +173,70 @@ fn main() {
         },
         ..Default::default()
     });
-    app.add_plugin(PlatformPlugin {
-        window: WindowConfig {
-            initial_size: SIZE * 3,
-            ..Default::default()
-        },
+    #[cfg(not(target_family = "wasm"))]
+    let smoke_ticks = smoke_ticks_arg();
+    #[cfg(target_family = "wasm")]
+    let smoke_ticks: Option<u32> = None;
+
+    if smoke_ticks.is_none() {
+        app.add_plugin(PlatformPlugin {
+            window: WindowConfig {
+                initial_size: SIZE * 3,
+                ..Default::default()
+            },
+        });
+    }
+    app.add_plugin(AssetPlugin {
+        base_dir: asset_base_dir(),
     })
-    .add_plugin(AssetPlugin {
-        base_dir: "assets".into(),
-    })
-    .add_plugin(InputPlugin)
-    .add_plugin(RenderPlugin::default())
-    .add_plugin(TilemapPlugin)
-    .add_plugin(SpriteAnimationPlugin)
-    .add_system(Stage::Startup, begin)
-    .add_system(Stage::Update, load)
-    .add_system(Stage::Update, select_actor)
-    .add_system(Stage::FixedUpdate, interact);
+    .add_plugin(InputPlugin);
+    if smoke_ticks.is_none() {
+        app.add_plugin(RenderPlugin::default());
+    }
+    app.add_plugin(TilemapPlugin)
+        .add_plugin(SpriteAnimationPlugin)
+        .add_plugin(Physics2dPlugin)
+        .add_system(Stage::Startup, begin)
+        .add_system(Stage::Update, load)
+        .add_system(Stage::Update, select_actor)
+        .add_system(Stage::FixedUpdate, interact);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(limit) = smoke_ticks {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        app.run_startup_if_needed();
+        loop {
+            app.tick_frame_with_dt(std::time::Duration::from_millis(17));
+            let ready = app
+                .resources
+                .get::<Cast>()
+                .is_some_and(|c| c.ticks >= limit);
+            if ready {
+                let hitboxes: usize = app
+                    .world
+                    .query::<&ColliderParts2d>()
+                    .iter()
+                    .map(|p| p.0.len())
+                    .sum();
+                let tilemaps = app.world.query::<&Tilemap>().iter().count();
+                let actors = app.resources.get::<Cast>().map_or(0, |c| c.actors.len());
+                if (hitboxes > 0 && tilemaps > 0)
+                    || app
+                        .resources
+                        .get::<Cast>()
+                        .is_some_and(|c| c.ticks >= limit + 120)
+                {
+                    println!(
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps}"
+                    );
+                    return;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("Timed out waiting for authored scene assets and hitboxes to load");
+                std::process::exit(1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     app.run();
 }

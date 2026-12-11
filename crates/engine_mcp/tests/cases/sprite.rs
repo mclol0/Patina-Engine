@@ -414,3 +414,222 @@ fn sprite_hitbox_edits_discover_validate_preview_commit_undo_and_persist_over_st
         true
     );
 }
+
+#[test]
+fn unified_export_targets_and_empty_project_first_hour_exports_work_over_stdio() {
+    use engine_sprite::project::export::ExportTarget;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("PaperTown");
+    let templates = tempfile::tempdir().unwrap();
+
+    // Deterministic synthetic web and host-desktop player templates.
+    let web_dir = templates.path().join("web");
+    fs::create_dir(&web_dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(web_dir.join(name), name).unwrap();
+    }
+    fs::write(
+        web_dir.join("authored_scene_bg.wasm"),
+        b"\0asm\x01\0\0\0demo",
+    )
+    .unwrap();
+
+    let native_bin = templates.path().join("patina-player");
+    if let Some(desktop) = ExportTarget::host_desktop() {
+        let magic: &[u8] = match desktop {
+            ExportTarget::Linux => b"\x7fELFpatina-player",
+            ExportTarget::Windows => b"MZpatina-player",
+            ExportTarget::MacOs => b"\xCF\xFA\xED\xFEpatina-player",
+            ExportTarget::Web => unreachable!(),
+        };
+        fs::write(&native_bin, magic).unwrap();
+    }
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    cmd.arg("--stdio")
+        .arg("--project")
+        .arg(&root)
+        .arg("--write")
+        .env("PATINA_WEB_PLAYER", &web_dir)
+        .env("PATINA_NATIVE_PLAYER", &native_bin);
+    let mut client = Client::launch(cmd);
+
+    // 1. Cold empty-project creation and persistence.
+    client.call(
+        "project_create",
+        json!({"expected_revision":"0","project":{"name":"Paper Town","tile_size":16},"dry_run":false}),
+        true,
+    );
+    client.call(
+        "project_history",
+        json!({"expected_revision":"1","operation":"persist"}),
+        true,
+    );
+    let mut change = String::new();
+    client.output.read_line(&mut change).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&change).unwrap()["method"],
+        "notifications/tools/list_changed"
+    );
+
+    // 2. Discover unified export tools via docs_search and scene_export_targets.
+    let docs = client.call("docs_search", json!({"query": "export"}), true);
+    let hits = docs["matches"].as_array().unwrap();
+    assert!(hits.iter().any(|h| h["tool"] == "scene_export_targets"));
+    assert!(hits.iter().any(|h| h["tool"] == "scene_export"));
+
+    let targets = client.call("scene_export_targets", json!({}), true);
+    let list = targets["targets"].as_array().unwrap();
+    assert_eq!(list.len(), 4);
+    assert!(
+        list.iter()
+            .any(|t| t["target"] == "web" && t["available"] == true)
+    );
+    let mut unavailable_targets = Vec::new();
+    for entry in list {
+        if entry["available"] == false {
+            assert!(
+                entry["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Build this target on ")
+            );
+            unavailable_targets.push(entry["target"].as_str().unwrap().to_owned());
+        } else {
+            assert!(entry["reason"].is_null());
+        }
+    }
+    assert_eq!(unavailable_targets.len(), 2);
+
+    // 3. Import PNG sprite with authored hitbox + native Aseprite tilemap, place both, save scene.
+    fs::write(root.join("actor.png"), PNG).unwrap();
+    fs::write(
+        root.join("town.aseprite"),
+        include_bytes!("../../../../testdata/aseprite/tilemap.aseprite"),
+    )
+    .unwrap();
+    fs::write(root.join("unrelated.txt"), "must not ship").unwrap();
+
+    let stage = client.call(
+        "sprite_import_stage",
+        json!({"name": "pilot", "paths": ["actor.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    client.call(
+        "sprite_import_edit",
+        json!({
+            "source": source,
+            "expected_revision": "0",
+            "dry_run": false,
+            "edit": {
+                "op": "set_hitboxes",
+                "scope": "frame",
+                "key": "image_0",
+                "rectangles": [{"id": 1, "rect": [0, 0, 2, 2], "sensor": false}]
+            }
+        }),
+        true,
+    );
+    client.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "1", "operation": "persist"}),
+        true,
+    );
+    client.call(
+        "sprite_place",
+        json!({"source": source, "sheet": "merged", "clip": "default", "position": [48, 32], "expected_revision": "0", "dry_run": false}),
+        true,
+    );
+    client.call(
+        "sprite_place_tilemap",
+        json!({"source": "town.aseprite", "frame": 0, "include_hidden": false, "position": [8, 32], "expected_revision": "1", "dry_run": false}),
+        true,
+    );
+    client.call("scene_save", json!({"expected_revision": "2"}), true);
+
+    // 4. Reject non-host desktop targets with structured unsupported_target error.
+    for other in &unavailable_targets {
+        let err = client.call(
+            "scene_export",
+            json!({"expected_revision": "2", "target": other}),
+            false,
+        );
+        assert_eq!(err["code"], "unsupported_target");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Build this target on ")
+        );
+    }
+
+    // 5. Export Web build (and confirm scene_export_web alias produces identical receipt).
+    let web = client.call(
+        "scene_export",
+        json!({"expected_revision": "2", "target": "web"}),
+        true,
+    );
+    assert_eq!(web["target"], "web");
+    assert_eq!(
+        client.call("scene_export_web", json!({"expected_revision": "2"}), true),
+        web
+    );
+    let web_out = root.join(web["directory"].as_str().unwrap());
+    assert!(web_out.join("index.html").is_file());
+    assert!(web_out.join("assets/scene.json").is_file());
+    assert!(web_out.join("assets/sprites/pilot/actor.png").is_file());
+    assert!(web_out.join("assets/town.aseprite").is_file());
+    assert!(!web_out.join("assets/unrelated.txt").exists());
+    let shipped_recipe: Value = serde_json::from_slice(
+        &fs::read(web_out.join("assets/sprites/pilot/pilot.sprite.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shipped_recipe["hitboxes"]["frames"]["image_0"][0]["id"], 1);
+
+    // 6. Export host desktop build and verify standalone files + modified-export guard.
+    if let Some(desktop) = ExportTarget::host_desktop() {
+        let desk = client.call(
+            "scene_export",
+            json!({"expected_revision": "2", "target": desktop.as_str()}),
+            true,
+        );
+        assert_eq!(desk["target"], desktop.as_str());
+        let desk_dir = root.join(desk["directory"].as_str().unwrap());
+        let entry = root.join(desk["entry"].as_str().unwrap());
+        assert!(entry.exists());
+        let assets = if desktop == ExportTarget::MacOs {
+            entry.join("Contents/Resources/assets")
+        } else {
+            desk_dir.join("assets")
+        };
+        assert!(assets.join("scene.json").is_file());
+        assert!(assets.join("sprites/pilot/actor.png").is_file());
+        assert!(assets.join("town.aseprite").is_file());
+        assert!(!assets.join("unrelated.txt").exists());
+
+        // Modified desktop export must never be silently overwritten.
+        let shipped_png = assets.join("sprites/pilot/actor.png");
+        fs::write(&shipped_png, b"edited").unwrap();
+        let blocked = client.call(
+            "scene_export",
+            json!({"expected_revision": "2", "target": desktop.as_str()}),
+            false,
+        );
+        assert_eq!(blocked["code"], "export_error");
+        assert!(
+            blocked["message"]
+                .as_str()
+                .unwrap()
+                .contains("previous export was modified")
+        );
+        assert_eq!(fs::read(&shipped_png).unwrap(), b"edited");
+    }
+}

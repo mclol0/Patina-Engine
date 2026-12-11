@@ -18,7 +18,7 @@ Select **Play** in Studio to explore the map. Stop play mode to edit the map and
 
 ## Export your own sprite scene
 
-Open a project, drop a PNG or native Aseprite file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export playable 2D web scene** and serve the displayed folder over HTTP. This path uses the included web player and works without Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
+Open a project, drop a PNG or native Aseprite file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
 
 ## Build and export a Rust game
 

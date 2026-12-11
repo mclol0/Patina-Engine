@@ -84,6 +84,9 @@ class ReleaseTests(unittest.TestCase):
                 file = binaries / (source + suffix)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
+            native_player = binaries / ("examples/authored_scene" + suffix)
+            native_player.parent.mkdir(parents=True, exist_ok=True)
+            native_player.write_text("authored_scene")
             player = binaries.parent / "web-dist" / "authored_scene"
             player.mkdir(parents=True)
             for name in bundle.PLAYER_FILES:
@@ -109,6 +112,7 @@ class ReleaseTests(unittest.TestCase):
                     "examples/starter-replay/session_journal.jsonl",
                     *(name + suffix for name in bundle.TOOLS.values()),
                     *("player/" + name for name in bundle.PLAYER_FILES),
+                    "player/patina-player" + suffix,
                 }
                 self.assertTrue({f"{bundle.package_name(tag)}/{name}" for name in required} <= members)
                 (binaries / ("xtask" + suffix)).unlink()

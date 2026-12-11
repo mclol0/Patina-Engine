@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Studio and MCP provide a unified Export game flow (`File → Export game…`, `scene_export_targets`, `scene_export`) listing Web, Windows, macOS and Linux. Web exports from any OS; native desktop exports build standalone per-OS executables/app bundles with packaged `assets/` on their matching host OS and disable non-host desktop targets with plain host-OS explanations. Release SDK bundles ship both the web player and host native player (`player/patina-player`) and verify clean-folder standalone launch.
+
 - Sprite recipes and native Aseprite import settings support per-frame and per-clip solid and sensor collision rectangles in untrimmed source coordinates, with clip fallback, empty-frame suppression, Studio visual rectangle editing, shared MCP `set_hitboxes` commands, and live `ColliderParts2d` physics synchronization across flips, trim and hot reload.
 
 - Studio and MCP can start from an empty directory, preview and undo a new project, save it and open its map without installing sample art. The SDK smoke test starts from that command and exports a playable scene.

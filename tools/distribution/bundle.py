@@ -16,7 +16,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from authored_smoke import author
+from authored_smoke import author, verify_desktop_export
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -179,6 +179,10 @@ def build(tag, binary_dir, out):
         (stage / "player").mkdir()
         for name in PLAYER_FILES:
             shutil.copy2(player / name, stage / "player" / name)
+        shutil.copy2(
+            binary_dir / ("examples/authored_scene" + suffix),
+            stage / "player" / ("patina-player" + suffix),
+        )
         if platform.system() == "Darwin":
             assemble_macos_app(stage, tag)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
@@ -250,7 +254,17 @@ def verify(tag, archives, scratch, render):
         game = author(bundle / ("patina-mcp" + suffix), where / "authored-project", sdk / "testdata" / "aseprite")
         if checksum(game / "authored_scene_bg.wasm") != checksum(bundle / "player" / "authored_scene_bg.wasm"):
             raise ValueError("installed authoring tool used a different player")
-        print(f"Packaged and reloaded authored scene at {game}")
+        desktop, desktop_bin = verify_desktop_export(bundle / ("patina-mcp" + suffix), where / "authored-project")
+        if checksum(desktop_bin) != checksum(bundle / "player" / ("patina-player" + suffix)):
+            raise ValueError("installed authoring tool used a different native player")
+        # Run the exported standalone desktop game from a clean directory outside the project and SDK.
+        standalone = where / "standalone-game"
+        shutil.copytree(desktop, standalone)
+        standalone_bin = standalone / desktop_bin.relative_to(desktop)
+        smoke = subprocess.check_output([standalone_bin, "--smoke-ticks", "6"], cwd=where, text=True, timeout=30)
+        if "PATINA_AUTHORED_SCENE_READY actors=1 hitboxes=1 tilemaps=1" not in smoke:
+            raise ValueError(f"standalone exported desktop game failed smoke check: {smoke}")
+        print(f"Packaged and reloaded authored scenes at {game} and {desktop}: {smoke.strip()}")
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:

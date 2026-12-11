@@ -129,8 +129,26 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "scene_export_targets",
+            description: "List all game export targets (web, windows, macos, linux) and report which targets can be built on this host OS.",
+            access: Access::Read,
+            input: none.clone(),
+        },
+        Tool {
+            name: "scene_export",
+            description: "Export the current authored sprite/tilemap scene and validated project assets as a standalone build for web, linux, windows or macos (native targets build on their matching host OS).",
+            access: Access::Write,
+            input: object(
+                json!({
+                    "expected_revision": decimal(),
+                    "target": {"enum": ["web", "linux", "windows", "macos"]}
+                }),
+                &["expected_revision", "target"],
+            ),
+        },
+        Tool {
             name: "scene_export_web",
-            description: "Write the current authored sprite/tilemap scene and its validated project assets to a standalone, playable web directory.",
+            description: "Alias for scene_export with target=\"web\": write the current authored sprite/tilemap scene and its validated project assets to a standalone, playable web directory.",
             access: Access::Write,
             input: revision.clone(),
         },

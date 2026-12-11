@@ -32,15 +32,16 @@ Drop a sprite on the map, choose its sheet and clip, and click **Save and place 
 
 For native Aseprite tile layers, expand **Tile Set import**, select a frame and inspect its grids and cells. **Save and place tilemap on canvas** uses the tilemap renderer’s authored layer positions, embedded atlases and visibility settings. External tile documents must be declared by the source and present at their relative project paths. The inspector reports unsupported geometry or missing tileset data.
 
-Choose **File → Export playable 2D web scene**. Studio writes the current scene and its referenced source files to a new `exports/web-…/` directory. Upload that directory to a static web host or serve it locally over HTTP. The packaged SDK includes the required player. In a source checkout, build it with `cargo xtask web-build --example authored_scene`. The player opens on the first placed sprite. Use **WASD** or the **arrow keys** to move it, and **Tab** to select and center the next actor. This player covers imported sprite animations and native Aseprite tilemaps. A game using custom behavior systems or Studio’s separate sample-map drawing rules needs its own engine entry point.
+Choose **File → Export game…**. Studio opens the unified export window listing **Web**, **Windows**, **macOS**, and **Linux**. Web builds from any OS (`exports/web-…/` — serve locally over HTTP or upload to a static web host). Native desktop targets build on their matching host OS into a standalone directory (`exports/linux-…/`, `exports/windows-…/`, or a `*.app` bundle in `exports/macos-…/`) containing the player executable and packaged `assets/`; other desktop targets remain visible and disabled with a plain host-OS explanation. The packaged SDK includes both the web player and the host native player (`player/patina-player`). In a source checkout, build them with `cargo xtask web-build --example authored_scene` and `cargo build -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator" --release`. The player opens on the first placed sprite. Use **WASD** or the **arrow keys** to move it, and **Tab** to select and center the next actor. This player covers imported sprite animations, authored collision hitboxes and native Aseprite tilemaps. A game using custom behavior systems or Studio’s separate sample-map drawing rules needs its own engine entry point.
 
-MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap` and `scene_export_web`. Placement supports dry-run and commit against the current scene revision. Persist with `scene_save`. For shell automation, pipe an array of the same tool calls into `patina-mcp --batch --write --project <folder> --scene <map.scene.json>`. For a saved sprite and a fresh scene session, the complete placement and export commands are:
+MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap`, `scene_export_targets`, `scene_export` (with `target: "web" | "linux" | "windows" | "macos"`), and `scene_export_web` (alias for `target: "web"`). Placement supports dry-run and commit against the current scene revision. Persist with `scene_save`. For shell automation, pipe an array of the same tool calls into `patina-mcp --batch --write --project <folder> --scene <map.scene.json>`. For a saved sprite and a fresh scene session, the complete placement and export commands are:
 
 ```json
 [
   {"name":"sprite_place","arguments":{"source":"sprites/pilot/pilot.sprite.json","sheet":"merged","clip":"default","position":[48,32],"expected_revision":"0","dry_run":false}},
   {"name":"scene_save","arguments":{"expected_revision":"1"}},
-  {"name":"scene_export_web","arguments":{"expected_revision":"1"}}
+  {"name":"scene_export_targets","arguments":{}},
+  {"name":"scene_export","arguments":{"expected_revision":"1","target":"web"}}
 ]
 ```
 
