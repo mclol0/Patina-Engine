@@ -124,7 +124,7 @@ pub enum NetError {
     UnencryptedRefused { reason: String },
     #[error("malformed packet: {reason}")]
     Malformed { reason: String },
-    #[error("protocol policy rejected handshake: {code}")]
+    #[error("rejected ({code}): {detail}")]
     Rejected { code: &'static str, detail: String },
 }
 
