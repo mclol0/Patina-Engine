@@ -97,6 +97,7 @@ const TIMESTAMP_QUERY_COUNT: u32 = MAX_TIMESTAMP_PASSES * 2;
 struct TimestampPool {
     query_set: wgpu::QuerySet,
     resolve_buffer: wgpu::Buffer,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     period_ns: f32,
 }
 

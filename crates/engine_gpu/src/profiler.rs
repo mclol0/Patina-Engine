@@ -51,7 +51,12 @@ pub fn ticks_to_nanos(begin_tick: u64, end_tick: u64, period_ns: f32) -> u64 {
     if !ns_f64.is_finite() || ns_f64 <= 0.0 {
         return 0;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamp positive finite nanosecond duration to u64::MAX before integer conversion.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     let out = ns_f64.round().min(u64::MAX as f64) as u64;
     out
 }

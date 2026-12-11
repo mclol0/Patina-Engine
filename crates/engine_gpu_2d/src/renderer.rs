@@ -1,0 +1,1311 @@
+//! Lean 2D sprite batching and removable dual-tier 2D lighting renderer built purely on
+//! `engine_gpu` with zero direct `wgpu` dependency.
+
+use bytemuck::{Pod, Zeroable};
+use engine_gpu::{
+    AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
+    BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
+    BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
+    ColorTargetState, ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass,
+    DeclaredTarget, DynamicBufferRing, FeatureManifest, FilterMode, FrameEncoder, GpuDevice,
+    GpuError, GpuTier, IndexFormat, PassKind, PrimitiveTopology, RenderFeature,
+    RenderFeatureRegistry, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
+    ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderStages, SurfaceFrame,
+    TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc,
+    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::camera::Camera2d;
+use crate::lighting::{
+    DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings, pack_raw_lights,
+    preprocess_lights_cpu,
+};
+use crate::sort_key::{Layer2d, SortKey2d};
+
+/// Maximum texture slots inside the 2D sprite [`TextureTable`] (slot `0` is reserved error checker).
+pub const SPRITE_TABLE_SLOTS: u32 = 32;
+
+/// One sprite draw command submitted to [`Renderer2d::render`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sprite2d {
+    /// Logical texture slot handle registered via [`Renderer2d::register_texture`].
+    pub texture: TextureSlotHandle,
+    /// Top-left position in world pixels.
+    pub pos_px: [f32; 2],
+    /// Drawn width & height in world pixels.
+    pub size_px: [f32; 2],
+    /// Normalized UV rectangle `[u0, v0, u1, v1]` (default `[0, 0, 1, 1]`).
+    pub uv_rect: [f32; 4],
+    /// Linear RGBA tint multiplier.
+    pub tint: [f32; 4],
+    /// Logical render layer.
+    pub layer: Layer2d,
+    /// Blend pipeline (`Opaque`, `AlphaBlend`, or `Additive`).
+    pub blend: BlendMode,
+    /// Painter/Y-sort coordinate (larger values draw in front within the same layer/blend).
+    pub sort_y: f32,
+    /// Stable deterministic tie-breaker ID.
+    pub stable_id: u64,
+}
+
+impl Sprite2d {
+    /// Creates an opaque white sprite covering its full texture at `(x, y)` with `(w, h)`.
+    #[must_use]
+    pub fn new(texture: TextureSlotHandle, pos_px: [f32; 2], size_px: [f32; 2]) -> Self {
+        Self {
+            texture,
+            pos_px,
+            size_px,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+            layer: Layer2d::ACTORS,
+            blend: BlendMode::AlphaBlend,
+            sort_y: pos_px[1] + size_px[1],
+            stable_id: 0,
+        }
+    }
+}
+
+/// GPU per-instance sprite payload (`52` bytes, vertex step mode = `Instance`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct SpriteInstanceGpu {
+    pos_size: [f32; 4],
+    uv_rect: [f32; 4],
+    tint: [f32; 4],
+    tex_index: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SpriteInstanceGpu>() == 52);
+};
+
+/// Configuration for creating a [`Renderer2d`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Renderer2dConfig {
+    /// Logical 2D render target width in pixels.
+    pub width: u32,
+    /// Logical 2D render target height in pixels.
+    pub height: u32,
+    /// Clear color for the scene target.
+    pub clear_rgba8: [u8; 4],
+    /// Optional explicit texture-table lowering override (defaults to `gpu.capabilities().resource_table_mode`).
+    pub force_table_mode: Option<ResourceTableMode>,
+    /// Whether to register the removable [`DynamicLighting2dFeature`] at startup.
+    pub include_lighting_feature: bool,
+    /// Maximum sprites per frame buffered in the dynamic instance ring.
+    pub max_sprites_per_frame: u32,
+}
+
+impl Default for Renderer2dConfig {
+    fn default() -> Self {
+        Self {
+            width: 160,
+            height: 90,
+            clear_rgba8: [16, 22, 34, 255],
+            force_table_mode: None,
+            include_lighting_feature: true,
+            max_sprites_per_frame: 4096,
+        }
+    }
+}
+
+/// Per-frame telemetry returned by [`Renderer2d::render`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStats2d {
+    /// Total sprites submitted this frame.
+    pub sprite_count: u32,
+    /// Number of instanced sprite draw calls issued in the main 2D pass.
+    pub sprite_draw_calls: u32,
+    /// Active texture-table physical lowering.
+    pub table_mode: ResourceTableMode,
+    /// Whether the removable 2D lighting feature executed this frame.
+    pub lighting_active: bool,
+    /// Whether lighting used the `Tier1+` GPU compute+storage path (`false` = `Tier0` CPU+uniform fallback).
+    pub used_compute_lighting: bool,
+}
+
+struct CoreSprites2dFeature;
+
+impl RenderFeature for CoreSprites2dFeature {
+    fn manifest(&self) -> FeatureManifest {
+        FeatureManifest {
+            name: "core_sprites_2d".to_owned(),
+            version: 1,
+            required_tier: GpuTier::Tier0WebGl2Compat,
+            optional: false,
+            fallback_description: "core 2D sprite batching runs on every tier".to_owned(),
+            declared_targets: vec![DeclaredTarget {
+                name: "scene_color".to_owned(),
+                format: TextureFormat::Rgba8Unorm,
+                external: false,
+            }],
+            declared_passes: vec![DeclaredPass {
+                name: "sprites_2d".to_owned(),
+                kind: PassKind::Render,
+                required_tier: GpuTier::Tier0WebGl2Compat,
+                outputs: vec!["scene_color".to_owned()],
+                ..DeclaredPass::default()
+            }],
+            ..FeatureManifest::default()
+        }
+    }
+}
+
+/// WebGL2 / WebGPU portable sprite shader (`CompatBatched` & `WebGpuBounded`).
+pub const SPRITE_BOUNDED_WGSL: &str = r#"
+struct Camera2dUniform {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera2dUniform;
+@group(1) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(1) @binding(1) var sprite_samp: sampler;
+
+struct InstIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) tex_index: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let world_px = inst.pos_size.xy + corner * inst.pos_size.zw;
+    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.tint = inst.tint;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(sprite_tex, sprite_samp, in.uv);
+    return texel * in.tint;
+}
+"#;
+
+/// Native modern sprite shader (`Tier3NativeModern` `NativeBindingArray` single-draw-call batching!).
+pub const SPRITE_BINDING_ARRAY_WGSL: &str = r#"
+enable wgpu_binding_array;
+
+struct Camera2dUniform {
+    origin_inv_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera2dUniform;
+@group(1) @binding(0) var sprite_textures: binding_array<texture_2d<f32>, 32>;
+@group(1) @binding(1) var sprite_samp: sampler;
+
+struct InstIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) tex_index: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    @location(2) @interpolate(flat) tex_index: u32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let world_px = inst.pos_size.xy + corner * inst.pos_size.zw;
+    let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
+    let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
+    out.tint = inst.tint;
+    out.tex_index = inst.tex_index;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(sprite_textures[in.tex_index], sprite_samp, in.uv);
+    return texel * in.tint;
+}
+"#;
+
+/// Tier1+ GPU compute pass preprocessing active 2D point lights into a storage buffer.
+pub const LIGHTING_COMPUTE_PREP_WGSL: &str = r#"
+struct GpuLight2d {
+    pos_inv_r2_intensity: vec4<f32>,
+    color_enabled: vec4<f32>,
+};
+
+struct GpuLighting2dBlock {
+    ambient_count: vec4<f32>,
+    viewport_pad: vec4<f32>,
+    lights: array<GpuLight2d, 16>,
+};
+
+@group(0) @binding(0) var<storage, read> raw_lights: GpuLighting2dBlock;
+@group(0) @binding(1) var<storage, read_write> prepared_lights: GpuLighting2dBlock;
+
+@compute @workgroup_size(16)
+fn cs_prepare_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i == 0u) {
+        prepared_lights.ambient_count = raw_lights.ambient_count;
+        prepared_lights.viewport_pad = raw_lights.viewport_pad;
+    }
+    if (i < 16u) {
+        var light = raw_lights.lights[i];
+        if (light.color_enabled.w > 0.5) {
+            let r = max(light.pos_inv_r2_intensity.z, 1.0);
+            let intensity = max(light.pos_inv_r2_intensity.w, 0.0);
+            light.pos_inv_r2_intensity.z = 1.0 / (r * r);
+            light.color_enabled = vec4<f32>(light.color_enabled.rgb * intensity, 1.0);
+        }
+        prepared_lights.lights[i] = light;
+    }
+}
+"#;
+
+/// Tier1+ lit composite reading prepared lights directly from `var<storage, read>`.
+pub const LIGHTING_COMPOSITE_STORAGE_WGSL: &str = r#"
+struct GpuLight2d {
+    pos_inv_r2_intensity: vec4<f32>,
+    color_enabled: vec4<f32>,
+};
+
+struct GpuLighting2dBlock {
+    ambient_count: vec4<f32>,
+    viewport_pad: vec4<f32>,
+    lights: array<GpuLight2d, 16>,
+};
+
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var scene_samp: sampler;
+@group(0) @binding(2) var<storage, read> lighting: GpuLighting2dBlock;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0)
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
+    let albedo = textureSample(scene_tex, scene_samp, in.uv);
+    let px = in.uv * lighting.viewport_pad.xy;
+    var accum = lighting.ambient_count.rgb;
+    let count = u32(lighting.ambient_count.w + 0.5);
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        let l = lighting.lights[i];
+        let d = px - l.pos_inv_r2_intensity.xy;
+        let dist2 = dot(d, d);
+        let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
+        let falloff = (1.0 - norm2) * (1.0 - norm2);
+        accum = accum + l.color_enabled.rgb * falloff;
+    }
+    return vec4<f32>(clamp(albedo.rgb * accum, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
+}
+"#;
+
+/// Tier0WebGl2Compat lit composite reading CPU-prepared lights from `var<uniform>`.
+pub const LIGHTING_COMPOSITE_UNIFORM_WGSL: &str = r#"
+struct GpuLight2d {
+    pos_inv_r2_intensity: vec4<f32>,
+    color_enabled: vec4<f32>,
+};
+
+struct GpuLighting2dBlock {
+    ambient_count: vec4<f32>,
+    viewport_pad: vec4<f32>,
+    lights: array<GpuLight2d, 16>,
+};
+
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var scene_samp: sampler;
+@group(0) @binding(2) var<uniform> lighting: GpuLighting2dBlock;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0)
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
+    let albedo = textureSample(scene_tex, scene_samp, in.uv);
+    let px = in.uv * lighting.viewport_pad.xy;
+    var accum = lighting.ambient_count.rgb;
+    let count = u32(lighting.ambient_count.w + 0.5);
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        let l = lighting.lights[i];
+        let d = px - l.pos_inv_r2_intensity.xy;
+        let dist2 = dot(d, d);
+        let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
+        let falloff = (1.0 - norm2) * (1.0 - norm2);
+        accum = accum + l.color_enabled.rgb * falloff;
+    }
+    return vec4<f32>(clamp(albedo.rgb * accum, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
+}
+"#;
+
+/// Fullscreen nearest-neighbor presentation shader for upscaling the pixel-art frame to a canvas/surface.
+pub const PRESENT_NEAREST_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0)
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_samp, in.uv);
+}
+"#;
+
+enum LightingResources {
+    ComputeStorage {
+        raw_buf: BufferHandle,
+        prep_pipe: ComputePipelineHandle,
+        prep_bg: BindGroupHandle,
+        lit_pipe: RenderPipelineHandle,
+        lit_bg: BindGroupHandle,
+    },
+    UniformFallback {
+        ubo_buf: BufferHandle,
+        lit_pipe: RenderPipelineHandle,
+        lit_bg: BindGroupHandle,
+    },
+}
+
+/// Complete lean 2D renderer built exclusively on [`engine_gpu`].
+pub struct Renderer2d {
+    config: Renderer2dConfig,
+    features: RenderFeatureRegistry,
+    table: TextureTable,
+    quad_ib: BufferHandle,
+    camera_ubo: BufferHandle,
+    camera_bg: BindGroupHandle,
+    instance_ring: DynamicBufferRing,
+    pipe_opaque: RenderPipelineHandle,
+    pipe_alpha: RenderPipelineHandle,
+    pipe_additive: RenderPipelineHandle,
+    scene_color: TextureHandle,
+    lit_color: TextureHandle,
+    nearest_sampler: SamplerHandle,
+    lighting: Option<LightingResources>,
+    present_bgl: BindGroupLayoutHandle,
+    present_shader: engine_gpu::ShaderHandle,
+}
+
+impl Renderer2d {
+    /// Initializes the lean 2D renderer on `gpu`.
+    pub fn new(gpu: &mut GpuDevice, config: Renderer2dConfig) -> Result<Self, GpuError> {
+        let mut features = RenderFeatureRegistry::new();
+        features.register(Box::new(CoreSprites2dFeature))?;
+        if config.include_lighting_feature {
+            features.register(Box::new(DynamicLighting2dFeature))?;
+        }
+
+        let table = TextureTable::new(
+            gpu,
+            &TextureTableDesc {
+                label: "renderer2d_sprites".to_owned(),
+                max_slots: SPRITE_TABLE_SLOTS,
+                retirement_frames: 2,
+                force_mode: config.force_table_mode,
+            },
+        )?;
+
+        let quad_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let quad_ib = gpu.create_buffer_init(
+            "renderer2d_quad_ib",
+            BufferUsage::INDEX,
+            bytemuck::cast_slice(&quad_indices),
+        )?;
+
+        let camera_ubo = gpu.create_buffer(&BufferDesc {
+            label: "renderer2d_camera_ubo".to_owned(),
+            size_bytes: 16,
+            usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        })?;
+        let camera_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "renderer2d_camera_bgl".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let camera_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "renderer2d_camera_bg".to_owned(),
+            layout: camera_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: camera_ubo,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+
+        let inst_stride = u64::try_from(std::mem::size_of::<SpriteInstanceGpu>()).unwrap();
+        let ring_bytes_per_frame =
+            u64::from(config.max_sprites_per_frame.max(16)) * inst_stride + 256;
+        let instance_ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer2d_instance_ring".to_owned(),
+                bytes_per_frame: ring_bytes_per_frame,
+                frames_in_flight: 2,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+
+        let sprite_wgsl = match table.mode() {
+            ResourceTableMode::NativeBindingArray => SPRITE_BINDING_ARRAY_WGSL,
+            _ => SPRITE_BOUNDED_WGSL,
+        };
+        let sprite_shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_sprites_wgsl".to_owned(),
+            wgsl: sprite_wgsl.to_owned(),
+        })?;
+
+        let inst_layout = VertexBufferLayout {
+            array_stride: inst_stride,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+            ],
+        };
+
+        let make_pipe = |gpu: &mut GpuDevice, label: &str, blend: BlendMode| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader: sprite_shader,
+                vertex_entry: "vs_main".to_owned(),
+                fragment_entry: Some("fs_main".to_owned()),
+                bind_group_layouts: vec![camera_bgl, table.bind_group_layout()],
+                vertex_buffers: vec![inst_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let pipe_opaque = make_pipe(gpu, "renderer2d_opaque", BlendMode::Opaque)?;
+        let pipe_alpha = make_pipe(gpu, "renderer2d_alpha", BlendMode::AlphaBlend)?;
+        let pipe_additive = make_pipe(gpu, "renderer2d_additive", BlendMode::Additive)?;
+
+        let scene_color = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_scene_color".to_owned(),
+            width: config.width,
+            height: config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let lit_color = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_lit_color".to_owned(),
+            width: config.width,
+            height: config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "renderer2d_nearest".to_owned(),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+        })?;
+
+        let lighting = if config.include_lighting_feature {
+            Some(Self::init_lighting(gpu, scene_color, nearest_sampler)?)
+        } else {
+            None
+        };
+
+        let present_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "renderer2d_present_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let present_shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_present_wgsl".to_owned(),
+            wgsl: PRESENT_NEAREST_WGSL.to_owned(),
+        })?;
+
+        Ok(Self {
+            config,
+            features,
+            table,
+            quad_ib,
+            camera_ubo,
+            camera_bg,
+            instance_ring,
+            pipe_opaque,
+            pipe_alpha,
+            pipe_additive,
+            scene_color,
+            lit_color,
+            nearest_sampler,
+            lighting,
+            present_bgl,
+            present_shader,
+        })
+    }
+
+    fn init_lighting(
+        gpu: &mut GpuDevice,
+        scene_color: TextureHandle,
+        sampler: SamplerHandle,
+    ) -> Result<LightingResources, GpuError> {
+        let block_size = u64::try_from(std::mem::size_of::<GpuLighting2dBlock>()).unwrap();
+        if gpu.capabilities().has_compute && gpu.capabilities().has_storage_buffers {
+            let raw_buf = gpu.create_buffer(&BufferDesc {
+                label: "lighting2d_raw_storage".to_owned(),
+                size_bytes: block_size,
+                usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            })?;
+            let prep_buf = gpu.create_buffer(&BufferDesc {
+                label: "lighting2d_prepared_storage".to_owned(),
+                size_bytes: block_size,
+                usage: BufferUsage::STORAGE,
+            })?;
+            let prep_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "lighting2d_prep_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadOnly,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadWrite,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let prep_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "lighting2d_prep_bg".to_owned(),
+                layout: prep_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: raw_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: prep_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let prep_shader = gpu.create_shader(&ShaderDesc {
+                label: "lighting2d_compute_prep".to_owned(),
+                wgsl: LIGHTING_COMPUTE_PREP_WGSL.to_owned(),
+            })?;
+            let prep_pipe = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "lighting2d_prep_pipe".to_owned(),
+                shader: prep_shader,
+                entry_point: "cs_prepare_lights".to_owned(),
+                bind_group_layouts: vec![prep_bgl],
+            })?;
+
+            let lit_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "lighting2d_storage_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::StorageBufferReadOnly,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let lit_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "lighting2d_storage_bg".to_owned(),
+                layout: lit_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(scene_color),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: prep_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let lit_shader = gpu.create_shader(&ShaderDesc {
+                label: "lighting2d_composite_storage".to_owned(),
+                wgsl: LIGHTING_COMPOSITE_STORAGE_WGSL.to_owned(),
+            })?;
+            let lit_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "lighting2d_storage_pipe".to_owned(),
+                shader: lit_shader,
+                vertex_entry: "vs_fullscreen".to_owned(),
+                fragment_entry: Some("fs_lit".to_owned()),
+                bind_group_layouts: vec![lit_bgl],
+                vertex_buffers: vec![],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Ok(LightingResources::ComputeStorage {
+                raw_buf,
+                prep_pipe,
+                prep_bg,
+                lit_pipe,
+                lit_bg,
+            })
+        } else {
+            let ubo_buf = gpu.create_buffer(&BufferDesc {
+                label: "lighting2d_uniform_fallback".to_owned(),
+                size_bytes: block_size,
+                usage: BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            })?;
+            let lit_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "lighting2d_ubo_bgl".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let lit_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "lighting2d_ubo_bg".to_owned(),
+                layout: lit_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(scene_color),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ubo_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let lit_shader = gpu.create_shader(&ShaderDesc {
+                label: "lighting2d_composite_uniform".to_owned(),
+                wgsl: LIGHTING_COMPOSITE_UNIFORM_WGSL.to_owned(),
+            })?;
+            let lit_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "lighting2d_ubo_pipe".to_owned(),
+                shader: lit_shader,
+                vertex_entry: "vs_fullscreen".to_owned(),
+                fragment_entry: Some("fs_lit".to_owned()),
+                bind_group_layouts: vec![lit_bgl],
+                vertex_buffers: vec![],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Ok(LightingResources::UniformFallback {
+                ubo_buf,
+                lit_pipe,
+                lit_bg,
+            })
+        }
+    }
+
+    /// Uploads an RGBA8 sprite texture and registers it in the logical [`TextureTable`].
+    pub fn register_rgba8_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<TextureSlotHandle, GpuError> {
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(tex, rgba8)?;
+        self.table.insert(gpu, tex)
+    }
+
+    /// Toggles the removable `lighting_2d` feature on/off without rebuilding pipelines.
+    pub fn set_lighting_enabled(&mut self, enabled: bool) -> bool {
+        self.features.set_enabled("lighting_2d", enabled)
+    }
+
+    /// Unregisters the removable `lighting_2d` feature completely (strongest architectural test).
+    pub fn unregister_lighting_feature(&mut self) -> bool {
+        self.lighting = None;
+        self.features.unregister("lighting_2d")
+    }
+
+    /// Active texture-table lowering mode.
+    #[must_use]
+    pub const fn table_mode(&self) -> ResourceTableMode {
+        self.table.mode()
+    }
+
+    /// Renders a sorted batch of 2D sprites (plus optional dynamic 2D lighting) into the
+    /// offscreen target and returns the final output [`TextureHandle`] + [`FrameStats2d`].
+    pub fn render(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.table.begin_frame(gpu)?;
+        self.instance_ring.begin_frame();
+
+        let compiled = self
+            .features
+            .compile_plan(gpu.capabilities())
+            .map_err(|e| GpuError::InvalidDescriptor {
+                field: "RenderFeatureRegistry",
+                detail: e.to_string(),
+            })?;
+        let lighting_active = lighting_settings.is_some()
+            && self.lighting.is_some()
+            && compiled
+                .pass_plan
+                .active_passes
+                .iter()
+                .any(|p| p == "lighting_2d_composite");
+        let used_compute_lighting = lighting_active
+            && compiled
+                .pass_plan
+                .active_passes
+                .iter()
+                .any(|p| p == "lighting_2d_compute_prep");
+
+        let cam_ubo = camera.to_uniform();
+        gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
+
+        // Sort deterministically by (64-bit SortKey2d, stable_id).
+        let mut keyed: Vec<(SortKey2d, u64, &Sprite2d)> = sprites
+            .iter()
+            .enumerate()
+            .map(|(seq, s)| {
+                let tex_bucket =
+                    u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+                let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+                let key = SortKey2d::new(s.layer, s.blend, s.sort_y, tex_bucket, seq_u16);
+                (key, s.stable_id, s)
+            })
+            .collect();
+        keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
+
+        let mut instances = Vec::with_capacity(keyed.len());
+        let mut batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
+        for (_, _, sprite) in &keyed {
+            let resolved = self.table.resolve_or_error(sprite.texture);
+            let idx = u32::try_from(instances.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "Renderer2d::instance_index",
+            })?;
+            instances.push(SpriteInstanceGpu {
+                pos_size: [
+                    sprite.pos_px[0],
+                    sprite.pos_px[1],
+                    sprite.size_px[0],
+                    sprite.size_px[1],
+                ],
+                uv_rect: sprite.uv_rect,
+                tint: sprite.tint,
+                tex_index: resolved.shader_index,
+            });
+            // In NativeBindingArray mode, all textures share one BindGroupHandle, so consecutive
+            // sprites with the same BlendMode merge into ONE instanced draw call automatically!
+            if let Some(last) = batches.last_mut()
+                && last.0 == sprite.blend
+                && last.1 == resolved.bind_group
+            {
+                last.3 += 1;
+            } else {
+                batches.push((sprite.blend, resolved.bind_group, idx, idx + 1));
+            }
+        }
+
+        let instance_slice = if instances.is_empty() {
+            None
+        } else {
+            Some(self.instance_ring.write_slice(gpu, &instances)?)
+        };
+
+        // Upload lighting parameters if the removable lighting feature is active.
+        if lighting_active && let Some(settings) = lighting_settings {
+            let raw = pack_raw_lights(settings, [self.config.width, self.config.height]);
+            match self.lighting.as_ref() {
+                Some(LightingResources::ComputeStorage { raw_buf, .. }) => {
+                    gpu.write_buffer(*raw_buf, 0, bytemuck::bytes_of(&raw))?;
+                }
+                Some(LightingResources::UniformFallback { ubo_buf, .. }) => {
+                    let prepared = preprocess_lights_cpu(&raw);
+                    gpu.write_buffer(*ubo_buf, 0, bytemuck::bytes_of(&prepared))?;
+                }
+                None => {}
+            }
+        }
+
+        let mut enc: FrameEncoder = gpu.create_encoder("renderer2d_frame");
+        if used_compute_lighting
+            && let Some(LightingResources::ComputeStorage {
+                prep_pipe, prep_bg, ..
+            }) = self.lighting.as_ref()
+        {
+            enc.compute_pass(gpu, "lighting_2d_compute_prep", |cpass| {
+                cpass.set_pipeline(*prep_pipe)?;
+                cpass.set_bind_group(0, *prep_bg)?;
+                cpass.dispatch(1, 1, 1)
+            })?;
+        }
+
+        let [cr, cg, cb, ca] = self.config.clear_rgba8;
+        enc.render_pass(
+            gpu,
+            None,
+            &RenderPassDesc {
+                label: "sprites_2d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    self.scene_color,
+                    ClearColor::from_rgba8(cr, cg, cb, ca),
+                )],
+                depth_attachment: None,
+            },
+            |pass| {
+                if let Some(slice) = instance_slice {
+                    pass.set_bind_group(0, self.camera_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        slice.buffer,
+                        slice.offset,
+                        Some(slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(self.quad_ib, IndexFormat::Uint16)?;
+                    for &(blend, bg, start, end) in &batches {
+                        let pipe = match blend {
+                            BlendMode::Opaque => self.pipe_opaque,
+                            BlendMode::Additive => self.pipe_additive,
+                            _ => self.pipe_alpha,
+                        };
+                        pass.set_pipeline(pipe)?;
+                        pass.set_bind_group(1, bg)?;
+                        pass.draw_indexed(0..6, 0, start..end);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        let output_tex = if lighting_active {
+            if let Some(lighting) = self.lighting.as_ref() {
+                let (lit_pipe, lit_bg) = match lighting {
+                    LightingResources::ComputeStorage {
+                        lit_pipe, lit_bg, ..
+                    }
+                    | LightingResources::UniformFallback {
+                        lit_pipe, lit_bg, ..
+                    } => (*lit_pipe, *lit_bg),
+                };
+                enc.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "lighting_2d_composite".to_owned(),
+                        color_attachments: vec![ColorAttachment::clear_texture(
+                            self.lit_color,
+                            ClearColor::BLACK,
+                        )],
+                        depth_attachment: None,
+                    },
+                    |pass| {
+                        pass.set_pipeline(lit_pipe)?;
+                        pass.set_bind_group(0, lit_bg)?;
+                        pass.draw(0..3, 0..1);
+                        Ok(())
+                    },
+                )?;
+                self.lit_color
+            } else {
+                self.scene_color
+            }
+        } else {
+            self.scene_color
+        };
+
+        gpu.try_submit(enc)?;
+
+        Ok((
+            output_tex,
+            FrameStats2d {
+                sprite_count: u32::try_from(instances.len()).unwrap_or(u32::MAX),
+                sprite_draw_calls: u32::try_from(batches.len()).unwrap_or(u32::MAX),
+                table_mode: self.table.mode(),
+                lighting_active,
+                used_compute_lighting,
+            },
+        ))
+    }
+
+    /// Blits `output_tex` nearest-neighbor onto an acquired [`SurfaceFrame`] (e.g. browser canvas).
+    pub fn present_to_surface(
+        &mut self,
+        gpu: &mut GpuDevice,
+        surface_format: TextureFormat,
+        frame: &SurfaceFrame,
+        output_tex: TextureHandle,
+    ) -> Result<(), GpuError> {
+        let pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "renderer2d_present_pipe".to_owned(),
+            shader: self.present_shader,
+            vertex_entry: "vs_fullscreen".to_owned(),
+            fragment_entry: Some("fs_present".to_owned()),
+            bind_group_layouts: vec![self.present_bgl],
+            vertex_buffers: vec![],
+            color_targets: vec![ColorTargetState {
+                format: surface_format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "renderer2d_present_bg".to_owned(),
+            layout: self.present_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(output_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.nearest_sampler),
+                },
+            ],
+        })?;
+        let mut enc = gpu.create_encoder("renderer2d_present");
+        enc.render_pass(
+            gpu,
+            Some(frame),
+            &RenderPassDesc {
+                label: "renderer2d_present_pass".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_surface(ClearColor::BLACK)],
+                depth_attachment: None,
+            },
+            |pass| {
+                pass.set_pipeline(pipe)?;
+                pass.set_bind_group(0, bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            },
+        )?;
+        gpu.try_submit(enc)?;
+        let _ = gpu.destroy_bind_group(bg);
+        let _ = gpu.destroy_render_pipeline(pipe);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "naga-validate"))]
+mod shader_tests {
+    use std::mem::offset_of;
+
+    use engine_gpu::{EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, validate_contract};
+
+    use super::*;
+    use crate::camera::Camera2dUniform;
+    use crate::lighting::GpuLight2d;
+
+    #[test]
+    fn all_2d_shaders_validate_for_their_tiers_and_match_rust_struct_layouts() {
+        let bounded = validate_contract(&ShaderContract {
+            name: "sprite_bounded".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SPRITE_BOUNDED_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        bounded
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
+            )
+            .unwrap();
+
+        let _array = validate_contract(&ShaderContract {
+            name: "sprite_binding_array".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: SPRITE_BINDING_ARRAY_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            fallback_shader: Some("sprite_bounded".to_owned()),
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let lit_ubo = validate_contract(&ShaderContract {
+            name: "lighting_2d_uniform".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: LIGHTING_COMPOSITE_UNIFORM_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_lit"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        lit_ubo
+            .assert_struct_layout::<GpuLight2d>(
+                "GpuLight2d",
+                &[
+                    (
+                        "pos_inv_r2_intensity",
+                        offset_of!(GpuLight2d, pos_inv_r2_intensity),
+                    ),
+                    ("color_enabled", offset_of!(GpuLight2d, color_enabled)),
+                ],
+            )
+            .unwrap();
+        lit_ubo
+            .assert_struct_layout::<GpuLighting2dBlock>(
+                "GpuLighting2dBlock",
+                &[
+                    (
+                        "ambient_count",
+                        offset_of!(GpuLighting2dBlock, ambient_count),
+                    ),
+                    ("viewport_pad", offset_of!(GpuLighting2dBlock, viewport_pad)),
+                    ("lights", offset_of!(GpuLighting2dBlock, lights)),
+                ],
+            )
+            .unwrap();
+
+        let _compute = validate_contract(&ShaderContract {
+            name: "lighting_2d_compute_prep".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: LIGHTING_COMPUTE_PREP_WGSL.to_owned(),
+            entry_points: vec![EntryPointSpec::new(
+                ShaderStage::Compute,
+                "cs_prepare_lights",
+            )],
+            fallback_shader: Some("preprocess_lights_cpu".to_owned()),
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let _lit_storage = validate_contract(&ShaderContract {
+            name: "lighting_2d_storage".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: LIGHTING_COMPOSITE_STORAGE_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_lit"),
+            ],
+            fallback_shader: Some("lighting_2d_uniform".to_owned()),
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let _present = validate_contract(&ShaderContract {
+            name: "present_nearest".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: PRESENT_NEAREST_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_present"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+    }
+}

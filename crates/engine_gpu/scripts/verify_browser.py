@@ -32,25 +32,26 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-INDEX_HTML = """<!DOCTYPE html>
+def make_index_html(module_name: str, width: int, height: int) -> str:
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Patina engine_gpu lean_proof</title>
+  <title>Patina {module_name}</title>
   <style>
-    html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
-    canvas { position: fixed; left: 0; top: 0; width: 256px; height: 256px; display: block; }
+    html, body {{ margin: 0; padding: 0; background: #000; overflow: hidden; }}
+    canvas {{ position: fixed; left: 0; top: 0; width: {width}px; height: {height}px; display: block; }}
   </style>
 </head>
 <body>
-  <canvas id="engine-canvas" width="256" height="256"></canvas>
+  <canvas id="engine-canvas" width="{width}" height="{height}"></canvas>
   <script type="module">
-    import init from './lean_proof.js';
-    init().catch((err) => {
+    import init from './{module_name}.js';
+    init().catch((err) => {{
       console.error('Wasm init error:', err);
       const c = document.getElementById('engine-canvas');
       if (c) c.setAttribute('data-patina-gpu-error', String(err));
-    });
+    }});
   </script>
 </body>
 </html>
@@ -264,8 +265,17 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
-    (bundle_dir / "index.html").write_text(INDEX_HTML)
+def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | None):
+    if scene == "lean_proof":
+        module_name, exp_w, exp_h = "lean_proof", 256, 256
+    elif scene == "courtyard_2d":
+        module_name, exp_w, exp_h = "courtyard_2d", 320, 180
+    elif scene == "forward_plus_3d":
+        module_name, exp_w, exp_h = "forward_plus_3d", 320, 180
+    else:
+        raise ValueError(f"unknown scene {scene!r}")
+
+    (bundle_dir / "index.html").write_text(make_index_html(module_name, exp_w, exp_h))
     handler = functools.partial(QuietHandler, directory=str(bundle_dir))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
@@ -287,7 +297,7 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
         "--no-default-browser-check",
         "--disable-background-networking",
         "--disable-sync",
-        "--window-size=400,400",
+        "--window-size=480,360",
     ]
     if backend == "webgl2":
         chrome_args += [
@@ -359,6 +369,8 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
                             ready: c.getAttribute('data-patina-gpu-ready'),
                             error: c.getAttribute('data-patina-gpu-error'),
                             path: c.getAttribute('data-patina-gpu-path'),
+                            stats2d: c.getAttribute('data-patina-2d-stats'),
+                            stats3d: c.getAttribute('data-patina-3d-stats'),
                             report: c.getAttribute('data-patina-gpu-report'),
                         };
                     })()""",
@@ -383,11 +395,13 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
 
         report = json.loads(ready_state["report"])
         caps = report["capabilities"]
-        path = ready_state["path"]
+        path = ready_state.get("path")
+        stats2d = json.loads(ready_state["stats2d"]) if ready_state.get("stats2d") else None
+        stats3d = json.loads(ready_state["stats3d"]) if ready_state.get("stats3d") else None
         print(
-            f"[{backend}] backend={caps['backend']} tier={caps['tier']} "
+            f"[{scene}:{backend}] backend={caps['backend']} tier={caps['tier']} "
             f"adapter={caps['adapter_name']!r} compute={caps['has_compute']} "
-            f"storage={caps['has_storage_buffers']} path={path}"
+            f"storage={caps['has_storage_buffers']} extra={path or stats2d or stats3d}"
         )
 
         if backend == "webgpu":
@@ -397,8 +411,12 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
                 raise RuntimeError(f"unexpected WebGPU tier: {caps['tier']}")
             if not (caps["has_compute"] and caps["has_storage_buffers"]):
                 raise RuntimeError("WebGPU tier must expose compute + storage buffers")
-            if path != "compute+storage+raster":
+            if scene == "lean_proof" and path != "compute+storage+raster":
                 raise RuntimeError(f"expected compute+storage+raster on WebGPU, got {path}")
+            if scene == "courtyard_2d" and not (stats2d and stats2d.get("used_compute_lighting")):
+                raise RuntimeError(f"expected compute 2D lighting on WebGPU, got {stats2d}")
+            if scene == "forward_plus_3d" and not (stats3d and stats3d.get("used_compute_clusters")):
+                raise RuntimeError(f"expected compute cluster culling on WebGPU, got {stats3d}")
         else:
             if caps["backend"] != "Gl":
                 raise RuntimeError(f"requested webgl2 but engine_gpu selected {caps['backend']}")
@@ -406,8 +424,12 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
                 raise RuntimeError(f"unexpected WebGL2 tier: {caps['tier']}")
             if caps["has_compute"] or caps["has_storage_buffers"]:
                 raise RuntimeError("WebGL2 Tier0 must not report compute or storage buffers")
-            if path != "cpu+raster-fallback":
+            if scene == "lean_proof" and path != "cpu+raster-fallback":
                 raise RuntimeError(f"expected cpu+raster-fallback on WebGL2, got {path}")
+            if scene == "courtyard_2d" and (not stats2d or stats2d.get("used_compute_lighting")):
+                raise RuntimeError(f"expected CPU/uniform 2D lighting on WebGL2, got {stats2d}")
+            if scene == "forward_plus_3d" and (not stats3d or stats3d.get("used_compute_clusters")):
+                raise RuntimeError(f"expected CPU cluster fallback on WebGL2, got {stats3d}")
 
         # Let Chromium present one rAF before screenshot capture.
         cdp.send(
@@ -421,7 +443,7 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
             "Page.captureScreenshot",
             {
                 "format": "png",
-                "clip": {"x": 0, "y": 0, "width": 256, "height": 256, "scale": 1},
+                "clip": {"x": 0, "y": 0, "width": exp_w, "height": exp_h, "scale": 1},
             },
         )
         png_bytes = base64.b64decode(shot["data"])
@@ -430,17 +452,53 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
             save_png.write_bytes(png_bytes)
 
         width, height, rgba = decode_png_rgba(png_bytes)
-        if (width, height) != (256, 256):
-            raise RuntimeError(f"expected 256x256 screenshot, got {width}x{height}")
+        if (width, height) != (exp_w, exp_h):
+            raise RuntimeError(f"expected {exp_w}x{exp_h} screenshot, got {width}x{height}")
 
-        for label, x, y, expected, tol in PIXEL_CHECKS:
-            idx = (y * width + x) * 4
-            got = (rgba[idx], rgba[idx + 1], rgba[idx + 2])
-            if any(abs(got[c] - expected[c]) > tol for c in range(3)):
-                raise RuntimeError(
-                    f"[{backend}] pixel mismatch at {label} ({x},{y}): got {got}, expected {expected} (tol {tol})"
-                )
-        print(f"[{backend}] ALL 7 screenshot pixel checks PASSED (256x256)")
+        def rgb_at(px, py):
+            i = (py * width + px) * 4
+            return (rgba[i], rgba[i + 1], rgba[i + 2])
+
+        if scene == "lean_proof":
+            for label, x, y, expected, tol in PIXEL_CHECKS:
+                got = rgb_at(x, y)
+                if any(abs(got[c] - expected[c]) > tol for c in range(3)):
+                    raise RuntimeError(
+                        f"[{backend}] pixel mismatch at {label} ({x},{y}): got {got}, expected {expected} (tol {tol})"
+                    )
+            print(f"[{scene}:{backend}] ALL 7 screenshot pixel checks PASSED ({exp_w}x{exp_h})")
+        elif scene == "courtyard_2d":
+            # 2x upscaled from 160x90 -> 320x180
+            hero = rgb_at(46 * 2, 56 * 2)
+            ranger = rgb_at(62 * 2, 30 * 2)
+            guard = rgb_at(124 * 2, 42 * 2)
+            glow = rgb_at(52 * 2, 44 * 2)
+            if not (hero[0] > 180 and hero[0] > hero[1] * 1.4):
+                raise RuntimeError(f"expected brightly lit coral hero, got {hero}")
+            if not (ranger[1] > 100 and ranger[1] > ranger[0]):
+                raise RuntimeError(f"expected lit emerald ranger above hero, got {ranger}")
+            if not (guard[2] < 120 and guard[2] > guard[0]):
+                raise RuntimeError(f"expected moonlight-dimmed azure guard, got {guard}")
+            if not (glow[0] > 230 and glow[1] > 180):
+                raise RuntimeError(f"expected bright additive lantern glow, got {glow}")
+            print(
+                f"[{scene}:{backend}] ALL 4 lit 2D courtyard pixel checks PASSED "
+                f"(hero={hero}, ranger={ranger}, guard={guard}, glow={glow})"
+            )
+        elif scene == "forward_plus_3d":
+            # Split screen 320x180: left half = Clean PBR, right half = Cel-banded; sky at top, lit spheres/pedestals in center.
+            sky = rgb_at(160, 8)
+            pbr_lit = rgb_at(80, 96)
+            cel_lit = rgb_at(240, 96)
+            if sky[2] <= sky[0]:
+                raise RuntimeError(f"expected blue procedural sky at top, got {sky}")
+            if max(pbr_lit) < 40 or max(cel_lit) < 40:
+                raise RuntimeError(f"expected visible lit 3D geometry on both halves: pbr={pbr_lit}, cel={cel_lit}")
+            print(
+                f"[{scene}:{backend}] ALL 3D PBR+Cel screenshot checks PASSED "
+                f"(sky={sky}, pbr={pbr_lit}, cel={cel_lit})"
+            )
+        return rgba
     finally:
         if cdp:
             cdp.close()
@@ -456,13 +514,26 @@ def verify_backend(bundle_dir: Path, backend: str, save_png: Path | None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "forward_plus_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
+    parser.add_argument("--max-cross-diff", type=int, default=4)
     args = parser.parse_args()
 
+    captures = {}
     for backend in [b.strip() for b in args.backends.split(",") if b.strip()]:
-        out_png = (args.save_dir / f"lean_proof_{backend}.png") if args.save_dir else None
-        verify_backend(args.bundle_dir, backend, out_png)
+        out_png = (args.save_dir / f"{args.scene}_{backend}.png") if args.save_dir else None
+        captures[backend] = verify_backend(args.bundle_dir, backend, args.scene, out_png)
+
+    if "webgpu" in captures and "webgl2" in captures:
+        a, b = captures["webgpu"], captures["webgl2"]
+        max_diff = max(abs(x - y) for x, y in zip(a, b))
+        differing = sum(1 for x, y in zip(a, b) if x != y)
+        print(f"[{args.scene}] WebGPU vs WebGL2 cross-backend diff: max_channel_diff={max_diff}, differing={differing}/{len(a)}")
+        if max_diff > args.max_cross_diff:
+            raise RuntimeError(
+                f"[{args.scene}] WebGPU vs WebGL2 diverged by {max_diff} > {args.max_cross_diff}"
+            )
 
 
 if __name__ == "__main__":
