@@ -220,6 +220,23 @@ pub fn prepare(
                 )),
             }
         }
+        "listen_check" => {
+            let cfg = doc
+                .properties
+                .get(engine_scene::net::FIELD)
+                .and_then(|v| serde_json::from_value::<NetPresetConfig>(v.clone()).ok())
+                .unwrap_or_else(Net::coop)
+                .listen();
+            match engine_net::run_listen_server_check(&cfg) {
+                Ok(report) => Ok(Action::Respond(json!(report))),
+                Err(err) => Err(failure(
+                    "listen_check_failed",
+                    err.to_string(),
+                    "op",
+                    "Check the scene's network_session preset; the check runs in memory.",
+                )),
+            }
+        }
         "schema_manifest" => {
             let manifest = SchemaManifest::default_2d_for_game(&doc.name, a.seed.unwrap_or(0));
             Ok(Action::Respond(json!(manifest)))
@@ -245,7 +262,7 @@ pub fn prepare(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"webtransport_check\", \"fallback_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", \"schema_manifest\", or \"dedicated_metrics\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"webtransport_check\", \"fallback_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", \"listen_check\", \"schema_manifest\", or \"dedicated_metrics\".",
         )),
     }
 }
@@ -253,14 +270,14 @@ pub fn prepare(
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, browser WebTransport and origin guards, UDP-dropped WebSocket fallback, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, webtransport_check, fallback_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
+        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, browser WebTransport and origin guards, UDP-dropped WebSocket fallback, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, in-memory listen server (host plays on its own server beside a remote player), schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, webtransport_check, fallback_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
         access: Access::PreviewOrWrite,
         input: json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "fallback_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "schema_manifest", "dedicated_metrics"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "fallback_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "listen_check", "schema_manifest", "dedicated_metrics"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },

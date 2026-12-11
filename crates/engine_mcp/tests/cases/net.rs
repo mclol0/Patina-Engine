@@ -341,3 +341,20 @@ fn net_preset_enforces_write_and_execute_permission_tiers() {
         );
     }
 }
+
+/// A read-only session runs the in-memory listen server check, the same one Studio's
+/// "Run listen server check" runs: the host plays on its own server beside a remote player.
+#[test]
+fn net_preset_runs_the_listen_server_check_without_execute() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("Listen", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut read = Client::with_permissions(root.path(), false, false);
+    let report = read.call("net_preset", json!({"op": "listen_check"}), true);
+    assert_eq!(report["passed"], true, "{report}");
+    assert_eq!(report["players"], 2);
+    assert_eq!(report["worlds_match_server"], true);
+    assert!(report["host_moved_px"][0].as_f64().unwrap() > 0.0);
+    assert!(report["remote_moved_px"][1].as_f64().unwrap() > 0.0);
+}

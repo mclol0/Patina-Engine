@@ -5,12 +5,13 @@ use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
     ConformanceReport, DedicatedServerReport, DeploymentPreflightReport,
-    FallbackSessionCheckReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
-    PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport, ReplicationReport,
-    SchemaManifest, WarningSeverity, WebTransportCheckReport, check_deployment_preflight,
-    run_conformance_profile, run_dedicated_server_smoke, run_fallback_session_check,
-    run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
-    run_replay_evidence_check, run_replication_check, run_webtransport_loopback_check,
+    FallbackSessionCheckReport, HardeningReport, ListenServerReport, ModesReport, Net,
+    NetPresetConfig, NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport,
+    ReplicationReport, SchemaManifest, WarningSeverity, WebTransportCheckReport,
+    check_deployment_preflight, run_conformance_profile, run_dedicated_server_smoke,
+    run_fallback_session_check, run_hardening_check, run_listen_server_check, run_modes_check,
+    run_play_x2_session, run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
+    run_webtransport_loopback_check,
 };
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -27,6 +28,7 @@ enum NetCheckOutcome {
     Replay(ReplayEvidenceReport),
     PlayX2(Result<PlayX2Report, String>),
     Dedicated(Result<DedicatedServerReport, String>),
+    Listen(Result<ListenServerReport, String>),
 }
 
 /// A check to run off the UI thread.
@@ -54,6 +56,7 @@ pub(crate) struct Panel {
     last_play_x2: Option<Result<PlayX2Report, String>>,
     last_schema: Option<SchemaManifest>,
     last_dedicated: Option<Result<DedicatedServerReport, String>>,
+    last_listen: Option<Result<ListenServerReport, String>>,
 }
 
 impl Panel {
@@ -104,6 +107,7 @@ impl Panel {
             NetCheckOutcome::Replay(r) => self.last_replay = Some(r),
             NetCheckOutcome::PlayX2(r) => self.last_play_x2 = Some(r),
             NetCheckOutcome::Dedicated(r) => self.last_dedicated = Some(r),
+            NetCheckOutcome::Listen(r) => self.last_listen = Some(r),
         }
         Ok(())
     }
@@ -294,6 +298,18 @@ impl Panel {
                         Box::new(move || {
                             NetCheckOutcome::Dedicated(
                                 run_dedicated_server_smoke(&cfg).map_err(|e| e.to_string()),
+                            )
+                        }),
+                    ));
+                }
+                if button(ui, "Run listen server check") {
+                    // The same in-memory check as MCP `net_preset` op `listen_check`.
+                    let cfg = active_cfg.clone().unwrap_or_else(Net::coop).listen();
+                    start = Some((
+                        "listen",
+                        Box::new(move || {
+                            NetCheckOutcome::Listen(
+                                run_listen_server_check(&cfg).map_err(|e| e.to_string()),
                             )
                         }),
                     ));
@@ -635,6 +651,32 @@ impl Panel {
                         );
                     }
                 }
+            }
+            if let Some(listen) = &self.last_listen {
+                let (text, ok) = match listen {
+                    Ok(r) => (
+                        format!(
+                            "Listen server: {} · {} players · host moved {:.0},{:.0} px · remote moved {:.0},{:.0} px · snapshots {}/{} · worlds match server: {}",
+                            if r.passed { "PASS" } else { "FAIL" },
+                            r.players,
+                            r.host_moved_px[0],
+                            r.host_moved_px[1],
+                            r.remote_moved_px[0],
+                            r.remote_moved_px[1],
+                            r.host_snapshots,
+                            r.remote_snapshots,
+                            r.worlds_match_server
+                        ),
+                        r.passed,
+                    ),
+                    Err(e) => (format!("Listen server check error: {e}"), false),
+                };
+                let col = if ok {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(RichText::new(text).color(col));
             }
         });
     }

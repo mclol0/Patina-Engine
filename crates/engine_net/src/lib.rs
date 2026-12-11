@@ -27,6 +27,8 @@ pub mod fallback_check;
 pub mod fallback_client;
 pub mod hardening;
 pub mod limits;
+pub mod listen_server;
+pub mod memory_transport;
 pub mod modes;
 pub mod multi_transport;
 pub mod play_x2;
@@ -65,6 +67,10 @@ pub use hardening::{
     check_deployment_preflight, run_bot_soak_check, run_hardening_check, run_parser_fuzz_check,
 };
 pub use limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow, TokenBucket};
+pub use listen_server::{
+    ListenServer, ListenServerPlugin, ListenServerReport, ListenTransport, run_listen_server_check,
+};
+pub use memory_transport::{MAX_MEMORY_QUEUE, MemoryClientEnd, MemoryServerEnd, memory_pair};
 pub use modes::{
     DEFAULT_MAX_REWIND_MS, DesyncReport, LockstepCommand, LockstepSession, MAX_COMMANDS_PER_TURN,
     MAX_PENDING_HANDOFFS, MAX_REWIND_SNAPSHOTS, MAX_ROLLBACK_FRAMES, MAX_ROLLBACK_HISTORY,

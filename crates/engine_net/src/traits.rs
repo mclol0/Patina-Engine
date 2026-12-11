@@ -187,6 +187,29 @@ pub trait TransportAdapter: Send + Sync {
     fn stats(&self) -> TransportStats;
 }
 
+/// A boxed adapter is an adapter, so a host can combine boxed transports (for example in a
+/// [`crate::MultiTransportAdapter`]).
+impl<T: TransportAdapter + ?Sized> TransportAdapter for Box<T> {
+    fn poll(&mut self, now_ms: u64, out: &mut Vec<TransportEvent>) {
+        (**self).poll(now_ms, out);
+    }
+    fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+        (**self).send(peer, lane, payload)
+    }
+    fn disconnect(&mut self, peer: PeerId, reason: &str) {
+        (**self).disconnect(peer, reason);
+    }
+    fn security(&self) -> TransportSecurity {
+        (**self).security()
+    }
+    fn peer_security(&self, peer: PeerId) -> TransportSecurity {
+        (**self).peer_security(peer)
+    }
+    fn stats(&self) -> TransportStats {
+        (**self).stats()
+    }
+}
+
 /// Engine-enforced caps passed into every [`NetCodec`] so custom codecs cannot widen bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodecLimits {
