@@ -39,8 +39,10 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
             "--preset",
             "coop",
             "--dev-loopback-cert",
+            // 5 s at 60 Hz: the server must outlive the QUIC handshake and metrics scrapes below,
+            // which take far longer on slow CI runners than on a desktop.
             "--max-ticks",
-            "20",
+            "300",
             "--export-replay",
             replay_path.to_str().unwrap(),
         ])
@@ -113,7 +115,7 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
     assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
     // Wait for clean exit and verify exported replay journal!
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
@@ -130,7 +132,7 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
     let raw_journal = std::fs::read_to_string(&replay_path).expect("read exported replay journal");
     let _ = std::fs::remove_file(&replay_path);
     let journal = NetReplayJournal::from_json_str(&raw_journal).expect("parse replay journal");
-    assert_eq!(journal.frames.len(), 20);
+    assert_eq!(journal.frames.len(), 300);
     let bisect = verify_and_bisect_replay(&journal);
     assert!(
         bisect.verified,
@@ -169,6 +171,7 @@ fn spawn_with_cert(cert: &str, extra: &[&str]) -> (std::process::Child, serde_js
     (child, ready)
 }
 
+#[cfg(unix)]
 fn wait_exit(child: &mut std::process::Child, within: Duration) -> std::process::ExitStatus {
     let deadline = Instant::now() + within;
     loop {
