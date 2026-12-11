@@ -51,6 +51,9 @@ pollster.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_physics_rapier2d = { workspace = true, features = ["solver"] }
+
 [dev-dependencies]
 engine_scene = { workspace = true, features = ["save"] }
 engine_save.workspace = true

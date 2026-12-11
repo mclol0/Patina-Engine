@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_core::{Time, Transform, ViewportConfig, World};
+use engine_core::{EventReader, Time, Transform, ViewportConfig, World};
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
     debug_pins::{
@@ -26,6 +26,10 @@ use engine_debug::{
 };
 use engine_ecs::physics2d::{
     Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
+};
+use engine_physics_rapier2d::{
+    BodyKind, DynamicContact, DynamicsIssues, DynamicsWorld, Joint2d, RigidBody2d,
+    Settings as DynamicsSettings, Shape as DynamicsShape, step_dynamics,
 };
 use engine_scene::{
     ComponentRegistry, PrefabRegistry, PreviewSession, SceneDocument, SceneEntityId,
@@ -134,6 +138,7 @@ struct IsolatedSim {
     hz: u32,
     tick: u64,
     events: VecDeque<Value>,
+    dynamic_contact_reader: EventReader<DynamicContact>,
 }
 
 impl IsolatedSim {
@@ -143,13 +148,25 @@ impl IsolatedSim {
         prefabs: &PrefabRegistry,
         hz: u32,
     ) -> Result<Self, String> {
+        let hz = hz.max(1);
         let mut preview =
             PreviewSession::start(doc, registry, prefabs).map_err(|e| e.to_string())?;
-        preview.app.resources.get_or_insert_default::<Time>();
+        preview.app.resources.insert(Time::new(f64::from(hz)));
         preview
             .app
             .resources
             .get_or_insert_default::<CollisionWorld2d>();
+        let has_dynamics = preview
+            .world()
+            .query::<&RigidBody2d>()
+            .iter()
+            .next()
+            .is_some()
+            || preview.world().query::<&Joint2d>().iter().next().is_some();
+        if has_dynamics {
+            let sim = DynamicsWorld::new(DynamicsSettings::default())?;
+            preview.app.resources.insert(sim);
+        }
         attach_scene_collision_tiles(doc, preview.world_mut());
         step_physics2d(&mut preview.app.world, &mut preview.app.resources);
         engine_ecs::propagate_transforms_and_visibility(
@@ -161,9 +178,10 @@ impl IsolatedSim {
             registry: registry.clone(),
             prefabs: prefabs.clone(),
             preview,
-            hz: hz.max(1),
+            hz,
             tick: 0,
             events: VecDeque::new(),
+            dynamic_contact_reader: EventReader::default(),
         })
     }
 
@@ -175,13 +193,29 @@ impl IsolatedSim {
     }
 
     fn default_actor(&self) -> Option<SceneEntityId> {
-        self.doc.entities.keys().copied().find(|id| {
-            self.preview
-                .map
-                .scene_to_ecs
-                .get(id)
-                .is_some_and(|e| self.preview.world().get::<&Transform>(*e).is_ok())
-        })
+        self.doc
+            .entities
+            .keys()
+            .copied()
+            .find(|id| {
+                self.preview.map.scene_to_ecs.get(id).is_some_and(|e| {
+                    self.preview.world().get::<&Transform>(*e).is_ok()
+                        && self
+                            .preview
+                            .world()
+                            .get::<&RigidBody2d>(*e)
+                            .is_ok_and(|b| b.kind == BodyKind::Kinematic)
+                })
+            })
+            .or_else(|| {
+                self.doc.entities.keys().copied().find(|id| {
+                    self.preview
+                        .map
+                        .scene_to_ecs
+                        .get(id)
+                        .is_some_and(|e| self.preview.world().get::<&Transform>(*e).is_ok())
+                })
+            })
     }
 
     fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), String> {
@@ -253,6 +287,25 @@ impl IsolatedSim {
                 }));
             }
         }
+        if self.preview.app.resources.contains::<DynamicsWorld>() {
+            step_dynamics(&mut self.preview.app.world, &mut self.preview.app.resources);
+            let contacts: Vec<DynamicContact> = self
+                .preview
+                .app
+                .resources
+                .events::<DynamicContact>()
+                .map(|ev| self.dynamic_contact_reader.read(ev).cloned().collect())
+                .unwrap_or_default();
+            for contact in contacts {
+                self.push_event(json!({
+                    "tick": self.tick,
+                    "kind": "dynamic_contact",
+                    "entered": contact.entered,
+                    "first": contact.pair.first,
+                    "second": contact.pair.second,
+                }));
+            }
+        }
         engine_ecs::propagate_transforms_and_visibility(
             &mut self.preview.app.world,
             &mut self.preview.app.resources,
@@ -303,6 +356,15 @@ impl IsolatedSim {
             }
         }
         Some(out)
+    }
+
+    fn dynamics_issues(&self) -> Vec<String> {
+        self.preview
+            .app
+            .resources
+            .get::<DynamicsIssues>()
+            .map(|i| i.0.clone())
+            .unwrap_or_default()
     }
 
     fn entity_summary(&self) -> Vec<Value> {
@@ -402,15 +464,101 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
             }
         }
     }
+    let put_px = |img: &mut RgbaImage, x: i32, y: i32, color: [u8; 4]| {
+        if (0..PREVIEW_W as i32).contains(&x) && (0..PREVIEW_H as i32).contains(&y) {
+            let i = ((y as u32 * img.width + x as u32) * 4) as usize;
+            img.rgba8[i..i + 4].copy_from_slice(&color);
+        }
+    };
+    let draw_line = |img: &mut RgbaImage, a: Vec2, b: Vec2, color: [u8; 4]| {
+        let steps = a.distance(b).ceil().max(1.0) as i32;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            let p = a.lerp(b, t);
+            put_px(img, p.x.round() as i32, p.y.round() as i32, color);
+        }
+    };
+    let rotate_2d = |v: Vec2, rad: f32| {
+        let (s, c) = rad.sin_cos();
+        Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+    };
     if let Some(sim) = sim {
+        let mut body_poses: BTreeMap<String, (Vec2, f32)> = BTreeMap::new();
         for &e in sim.preview.map.scene_to_ecs.values() {
             if let Ok(t) = sim.preview.world().get::<&Transform>(e) {
-                draw_rect(
-                    &mut img,
-                    t.xy() - focus + half,
-                    Vec2::splat(ts.max(8.0)),
-                    [240, 200, 72, 255],
-                );
+                if let Ok(body) = sim.preview.world().get::<&RigidBody2d>(e) {
+                    let pos = t.xy();
+                    let rot = t.rotation_2d();
+                    body_poses.insert(body.id.clone(), (pos, rot));
+                    let color = if body.collider.sensor {
+                        [214, 140, 255, 255]
+                    } else {
+                        match body.kind {
+                            BodyKind::Dynamic => [245, 164, 66, 255],
+                            BodyKind::Kinematic => [79, 195, 247, 255],
+                            BodyKind::Fixed => [126, 200, 164, 255],
+                        }
+                    };
+                    let offset = Vec2::from_array(body.collider.offset);
+                    match body.collider.shape {
+                        DynamicsShape::Box { half: ext } => {
+                            let corners = [
+                                Vec2::new(-ext[0], -ext[1]),
+                                Vec2::new(ext[0], -ext[1]),
+                                Vec2::new(ext[0], ext[1]),
+                                Vec2::new(-ext[0], ext[1]),
+                            ]
+                            .map(|c| pos + rotate_2d(offset + c, rot) - focus + half);
+                            for i in 0..4 {
+                                draw_line(&mut img, corners[i], corners[(i + 1) % 4], color);
+                            }
+                        }
+                        DynamicsShape::Circle { radius } => {
+                            let center = pos + rotate_2d(offset, rot) - focus + half;
+                            let segs = 24u32;
+                            let mut prev = center + rotate_2d(Vec2::new(radius, 0.0), rot);
+                            for i in 1..=segs {
+                                let angle =
+                                    rot + std::f32::consts::TAU * (i as f32) / (segs as f32);
+                                let (s, c) = angle.sin_cos();
+                                let cur = center + Vec2::new(c * radius, s * radius);
+                                draw_line(&mut img, prev, cur, color);
+                                prev = cur;
+                            }
+                            let spoke = center + rotate_2d(Vec2::new(radius, 0.0), rot);
+                            draw_line(&mut img, center, spoke, color);
+                        }
+                    }
+                } else {
+                    draw_rect(
+                        &mut img,
+                        t.xy() - focus + half,
+                        Vec2::splat(ts.max(8.0)),
+                        [240, 200, 72, 255],
+                    );
+                }
+            }
+        }
+        for &e in sim.preview.map.scene_to_ecs.values() {
+            if let Ok(joint) = sim.preview.world().get::<&Joint2d>(e) {
+                let first = body_poses
+                    .get(&joint.first)
+                    .map(|&(p, r)| (p, p + rotate_2d(Vec2::from_array(joint.anchor_first), r)));
+                let second = body_poses
+                    .get(&joint.second)
+                    .map(|&(p, r)| (p, p + rotate_2d(Vec2::from_array(joint.anchor_second), r)));
+                if let (Some((_, a)), Some((_, b))) = (first, second) {
+                    let link_col = if a.distance(b) > 2.5 {
+                        [255, 107, 107, 255]
+                    } else {
+                        [255, 214, 96, 255]
+                    };
+                    let pa = a - focus + half;
+                    let pb = b - focus + half;
+                    draw_line(&mut img, pa, pb, link_col);
+                    draw_rect(&mut img, pa - Vec2::splat(1.0), Vec2::splat(3.0), link_col);
+                    draw_rect(&mut img, pb - Vec2::splat(1.0), Vec2::splat(3.0), link_col);
+                }
             }
         }
     }
@@ -950,6 +1098,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "state_digest": digest,
                 "entities": active.sim.entity_summary(),
                 "entity_detail": entity_detail,
+                "dynamics_issues": active.sim.dynamics_issues(),
                 "events": events,
                 "scene_revision": scene_revision.to_string(),
             }))

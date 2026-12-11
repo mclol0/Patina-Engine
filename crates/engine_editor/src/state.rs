@@ -556,6 +556,10 @@ pub struct LivePieRuntime {
     pub(crate) sensor_reader: engine_core::EventReader<engine_ecs::physics2d::SensorEvent2d>,
     /// Accumulated seconds toward the next `20 Hz` (`0.05 s`) fixed script tick.
     pub fixed_tick_accum: f32,
+    /// Accumulated seconds toward the next `60 Hz` optional dynamic physics step.
+    pub dynamics_accum: f32,
+    /// Monotonic `60 Hz` step counter for optional dynamic physics in Play mode.
+    pub dynamics_tick: u64,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
     pub next_intent_seq: u64,
     /// Latest dialogue cue `(speaker, text)` emitted by a `.pscript` handler during Play.
@@ -3553,6 +3557,15 @@ impl StudioState {
                     })
                     .map(|(e, tf, _)| (e, tf.position.truncate(), true))
             });
+        #[cfg(not(target_family = "wasm"))]
+        let found_player = found_player.or_else(|| {
+            session
+                .world()
+                .query::<(Entity, &Transform, &engine_physics_rapier2d::RigidBody2d)>()
+                .iter()
+                .find(|(_, _, body)| body.kind == engine_physics_rapier2d::BodyKind::Kinematic)
+                .map(|(e, tf, _)| (e, tf.position.truncate(), true))
+        });
 
         let ts = self.doc.tile_size.max(1) as f32;
         let player_entity = match found_player {
@@ -3622,6 +3635,30 @@ impl StudioState {
             );
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let has_dynamics = session
+                .world()
+                .query::<&engine_physics_rapier2d::RigidBody2d>()
+                .iter()
+                .next()
+                .is_some()
+                || session
+                    .world()
+                    .query::<&engine_physics_rapier2d::Joint2d>()
+                    .iter()
+                    .next()
+                    .is_some();
+            if has_dynamics
+                && let Ok(sim) = engine_physics_rapier2d::DynamicsWorld::new(
+                    engine_physics_rapier2d::Settings::default(),
+                )
+            {
+                session.app.resources.insert(engine_core::Time::new(60.0));
+                session.app.resources.insert(sim);
+            }
+        }
+
         let (client_transport, server_transport) = LoopbackTransport::pair(256);
         let _ = client_transport.poll_events();
         let _ = server_transport.poll_events();
@@ -3643,6 +3680,8 @@ impl StudioState {
             script_tick: 1,
             sensor_reader: Default::default(),
             fixed_tick_accum: 0.0,
+            dynamics_accum: 0.0,
+            dynamics_tick: 0,
             next_intent_seq: 1,
             scripted_dialogue: None,
             discarded_edit_notice: None,
@@ -3836,6 +3875,25 @@ impl StudioState {
             }
         }
         player_pos = crate::triggers::move_player(pie, from, player_pos, dt);
+
+        #[cfg(not(target_family = "wasm"))]
+        if pie
+            .session
+            .app
+            .resources
+            .contains::<engine_physics_rapier2d::DynamicsWorld>()
+        {
+            const DYNAMICS_STEP: f32 = 1.0 / 60.0;
+            pie.dynamics_accum += dt;
+            while pie.dynamics_accum + 1e-6 >= DYNAMICS_STEP {
+                pie.dynamics_accum = (pie.dynamics_accum - DYNAMICS_STEP).max(0.0);
+                engine_physics_rapier2d::step_dynamics(
+                    &mut pie.session.app.world,
+                    &mut pie.session.app.resources,
+                );
+                pie.dynamics_tick = pie.dynamics_tick.saturating_add(1);
+            }
+        }
 
         // Emit authoritative preview state over `LoopbackTransport` and drain on client half (`editor-sdk-v1` §3).
         if let Ok(resp_bytes) = serde_json::to_vec(&PieServerPacket::PlayerState {

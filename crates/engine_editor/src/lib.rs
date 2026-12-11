@@ -26,6 +26,8 @@ pub mod files_ui;
 mod lighting_gizmos;
 #[cfg(not(target_arch = "wasm32"))]
 mod media_editor;
+#[cfg(not(target_family = "wasm"))]
+mod physics_gizmos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod replay;
 #[cfg(not(target_arch = "wasm32"))]

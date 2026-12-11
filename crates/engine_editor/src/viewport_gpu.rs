@@ -2555,11 +2555,16 @@ impl WgpuViewportRenderer {
                 Vec2::new(pos.x + ts * 0.5, pos.y + ts)
             };
             if missing_pin {
-                if !hide_editor_chrome && studio.pie.is_none() {
+                if !hide_editor_chrome
+                    && studio.pie.is_none()
+                    && !resolved.contains_key(crate::physics_gizmos::JOINT_COMPONENT)
+                {
                     let pin_color = if resolved.contains_key(engine_scene::particles::COMPONENT) {
                         [246, 174, 72, 240]
                     } else if resolved.contains_key(engine_scene::audio_emitter::COMPONENT) {
                         [78, 214, 198, 240]
+                    } else if resolved.contains_key(crate::physics_gizmos::RIGID_BODY_COMPONENT) {
+                        [128, 176, 248, 220]
                     } else {
                         [218, 138, 82, 235]
                     };

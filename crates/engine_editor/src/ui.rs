@@ -84,6 +84,7 @@ pub struct StudioUiInteraction {
     materials: material_editor::MaterialEditor,
     media_preview: crate::media_editor::MediaPreview,
     lighting_gizmos: crate::lighting_gizmos::LightingGizmos,
+    physics_gizmos: crate::physics_gizmos::PhysicsGizmos,
     pub(crate) comments: crate::comments::StudioComments,
     pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
     /// Last applied theme so we only re-style `egui::Context` when changed.
@@ -850,6 +851,7 @@ fn draw_title_menu_bar(
                             ui.close();
                         }
                         ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
+                        ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
                         ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
                         ui.checkbox(&mut studio.camera.show_collision, "Collision Overlay  (C)");
                         ui.checkbox(
@@ -3547,6 +3549,11 @@ fn draw_central_workspace(
                     .lighting_gizmos
                     .draw(ui, studio, rect, vp_px_vec, ppp);
             }
+            if ui_state.physics_gizmos.visible {
+                ui_state
+                    .physics_gizmos
+                    .draw(ui, studio, rect, vp_px_vec, ppp);
+            }
             draw_viewport_overlays(
                 ui,
                 rect,
@@ -3732,6 +3739,7 @@ fn draw_viewport_toolbar(
                             }
                             ui.checkbox(&mut studio.snap_to_grid, "Grid Snap  (Alt+S)");
                             ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
+                            ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
                             ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
                             ui.checkbox(
                                 &mut studio.camera.show_collision,
