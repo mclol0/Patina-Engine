@@ -542,7 +542,9 @@ impl ReplicationServer {
             .map(|(_, ent)| (ent.id, ent))
             .collect();
 
-        let p_mut = self.peers.get_mut(&peer).unwrap();
+        let Some(p_mut) = self.peers.get_mut(&peer) else {
+            return Err(NetError::Disconnected { peer });
+        };
         let baseline = if p_mut.last_acked_tick > 0 {
             p_mut
                 .sent_baselines

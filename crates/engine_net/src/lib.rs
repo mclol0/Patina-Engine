@@ -321,9 +321,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
 
                         match socket.read() {
                             Ok(Message::Binary(b)) => {
-                                shared
-                                    .lock()
-                                    .unwrap()
+                                lock_or_recover(&shared)
                                     .inbound
                                     .push_back(NetEvent::Binary(b.to_vec()));
                             }
@@ -366,9 +364,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
             attempt = attempt.saturating_add(1);
             let delay_ms =
                 compute_backoff_ms(attempt, config.initial_backoff_ms, config.max_backoff_ms);
-            shared
-                .lock()
-                .unwrap()
+            lock_or_recover(&shared)
                 .inbound
                 .push_back(NetEvent::Reconnecting { attempt, delay_ms });
             std::thread::sleep(Duration::from_millis(delay_ms));
@@ -382,9 +378,7 @@ fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     use wasm_bindgen::closure::Closure;
 
     let Ok(ws) = web_sys::WebSocket::new(&config.url) else {
-        shared
-            .lock()
-            .unwrap()
+        lock_or_recover(&shared)
             .inbound
             .push_back(NetEvent::Error("Failed to construct WebSocket".into()));
         return;

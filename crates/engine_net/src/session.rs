@@ -522,6 +522,12 @@ pub struct ServerSessionManager {
 }
 
 impl ServerSessionManager {
+    fn set_state(&mut self, peer: PeerId, state: SessionState) {
+        if let Some(entry) = self.peers.get_mut(&peer) {
+            entry.state = state;
+        }
+    }
+
     #[must_use]
     pub fn new(policy: ServerPolicy) -> Self {
         let cap = usize::try_from(policy.max_players)
@@ -640,7 +646,7 @@ impl ServerSessionManager {
                     return Ok((Vec::new(), None));
                 }
                 if !security.is_encrypted_or_in_process() && !self.policy.allow_unencrypted {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -653,7 +659,7 @@ impl ServerSessionManager {
                 if protocol_version < self.policy.min_protocol_version
                     || self.policy.protocol_version < min_version
                 {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -667,7 +673,7 @@ impl ServerSessionManager {
                     return Ok((replies, None));
                 }
                 if schema_hash != self.policy.schema_hash {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -678,7 +684,7 @@ impl ServerSessionManager {
                     return Ok((replies, None));
                 }
                 if content_hash != self.policy.content_hash {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -689,7 +695,7 @@ impl ServerSessionManager {
                     return Ok((replies, None));
                 }
                 if mode_id != self.policy.mode_id {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -700,7 +706,7 @@ impl ServerSessionManager {
                     return Ok((replies, None));
                 }
                 if self.active_players() >= usize::try_from(self.policy.max_players).unwrap_or(0) {
-                    self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                    self.set_state(peer, SessionState::Failed);
                     replies.push((
                         Lane::ControlReliable,
                         SessionMessage::Reject {
@@ -711,7 +717,7 @@ impl ServerSessionManager {
                     return Ok((replies, None));
                 }
                 let server_nonce = self.next_secret(peer.0, now_ms);
-                self.peers.get_mut(&peer).unwrap().state = SessionState::Authenticating;
+                self.set_state(peer, SessionState::Authenticating);
                 replies.push((
                     Lane::ControlReliable,
                     SessionMessage::ServerHello {
@@ -735,7 +741,7 @@ impl ServerSessionManager {
                 let (session_id, player_id, epoch) = if is_resume {
                     let digest = sha256_hex(&payload);
                     let Some(rec) = self.resume_hashes.remove(&digest) else {
-                        self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                        self.set_state(peer, SessionState::Failed);
                         replies.push((
                             Lane::ControlReliable,
                             SessionMessage::Reject {
@@ -762,7 +768,7 @@ impl ServerSessionManager {
                             (sid, pid, 1)
                         }
                         Err(refusal) => {
-                            self.peers.get_mut(&peer).unwrap().state = SessionState::Failed;
+                            self.set_state(peer, SessionState::Failed);
                             replies.push((
                                 Lane::ControlReliable,
                                 SessionMessage::Reject {
@@ -787,7 +793,10 @@ impl ServerSessionManager {
                         },
                     );
                 }
-                let entry = self.peers.get_mut(&peer).unwrap();
+                // `slot` came from this map above, so the peer is present; stay fallible anyway.
+                let Some(entry) = self.peers.get_mut(&peer) else {
+                    return Ok((Vec::new(), None));
+                };
                 entry.state = SessionState::Active;
                 entry.player_id = Some(player_id);
                 entry.session_id = Some(session_id);
@@ -828,7 +837,10 @@ impl ServerSessionManager {
                     self.dropped_pre_active += 1;
                     return Ok((Vec::new(), None));
                 }
-                let entry = self.peers.get_mut(&peer).unwrap();
+                // `slot` came from this map above, so the peer is present; stay fallible anyway.
+                let Some(entry) = self.peers.get_mut(&peer) else {
+                    return Ok((Vec::new(), None));
+                };
                 if !entry.input_replay.accept(seq) {
                     self.dropped_replays += 1;
                     return Ok((Vec::new(), None));
