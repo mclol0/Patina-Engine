@@ -189,12 +189,12 @@ fn control(world: &mut World, res: &mut Resources) {
             * dt;
     if dy != 0.0 {
         for (_, tf) in world.query::<(&GroupRoot, &mut Transform)>().iter() {
-            tf.position.y = (tf.position.y + dy).clamp(56.0, 108.0);
+            tf.position.y = (tf.position.y + dy).clamp(56.0, 94.0);
         }
     }
     if dx != 0.0 {
         for (_, tf) in world.query::<(&SlidingMask, &mut Transform)>().iter() {
-            tf.position.x = (tf.position.x + dx).clamp(168.0, 236.0);
+            tf.position.x = (tf.position.x + dx).clamp(176.0, 224.0);
         }
     }
 }
