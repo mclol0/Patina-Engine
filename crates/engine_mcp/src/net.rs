@@ -135,13 +135,25 @@ pub fn prepare(
         "conformance" => {
             let profile = a.profile.unwrap_or(NetProfile::WifiJitter);
             let seed = a.seed.unwrap_or(0xC0DE_2026);
-            let report = run_conformance_profile(profile, seed);
-            Ok(Action::Respond(json!(report)))
+            match run_conformance_profile(profile, seed) {
+                Ok(report) => Ok(Action::Respond(json!(report))),
+                Err(err) => Err(failure(
+                    "conformance_check_failed",
+                    err.to_string(),
+                    "op",
+                    "The check builds its own messages, so this is an engine bug; report it with the profile and seed.",
+                )),
+            }
         }
-        "replication_check" => {
-            let report = run_replication_check();
-            Ok(Action::Respond(json!(report)))
-        }
+        "replication_check" => match run_replication_check() {
+            Ok(report) => Ok(Action::Respond(json!(report))),
+            Err(err) => Err(failure(
+                "replication_check_failed",
+                err.to_string(),
+                "op",
+                "The check builds its own messages, so this is an engine bug; report it with this error.",
+            )),
+        },
         "modes_check" => {
             let report = run_modes_check();
             Ok(Action::Respond(json!(report)))

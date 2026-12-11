@@ -8,8 +8,8 @@ use crate::session::{
 };
 use crate::sim_transport::{NetProfile, SimulatedLink};
 use crate::traits::{
-    AllowAllLocalAuth, AuthRefusal, Authenticator, ConnectionFacts, Lane, PeerId, PlayerId,
-    TransportAdapter, TransportEvent, TransportSecurity,
+    AllowAllLocalAuth, AuthRefusal, Authenticator, ConnectionFacts, Lane, NetError, PeerId,
+    PlayerId, TransportAdapter, TransportEvent, TransportSecurity,
 };
 use serde::{Deserialize, Serialize};
 use web_time::Instant;
@@ -112,8 +112,14 @@ fn exchange_once(
 /// 4. Authenticated handshake + clock sync + adverse-network input stream + replay & flood checks.
 /// 5. Single-use rotated resume secret verification (old secret rejected on reuse).
 /// 6. Measured encode+decode nanoseconds/packet with full validation enabled.
-#[must_use]
-pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceReport {
+///
+/// # Errors
+/// Returns the first encode or decode error. The check builds every message itself, so an error
+/// means the codec is broken, not the profile.
+pub fn run_conformance_profile(
+    profile: NetProfile,
+    seed: u64,
+) -> Result<ConformanceReport, NetError> {
     // 1. Plaintext refusal check.
     let mut plain_link = SimulatedLink::pair(profile, seed).with_unencrypted_server();
     let mut plain_srv = ServerSessionManager::new(ServerPolicy::default());
@@ -124,7 +130,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         b"valid-ticket".to_vec(),
     );
     let mut auth_local = AllowAllLocalAuth::default();
-    let hello = plain_cli.begin_handshake([1; 16]).encode().unwrap();
+    let hello = plain_cli.begin_handshake([1; 16]).encode()?;
     let _ = plain_link
         .client
         .send(PeerId(1), Lane::ControlReliable, &hello);
@@ -148,7 +154,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
     let mut bad_schema_link = SimulatedLink::pair(NetProfile::Lan, seed + 1);
     let mut bad_schema_srv = ServerSessionManager::new(ServerPolicy::default());
     let mut bad_schema_cli = ClientSession::new(0xDEAD_BEEF, 1, 1, b"valid-ticket".to_vec());
-    let hello = bad_schema_cli.begin_handshake([2; 16]).encode().unwrap();
+    let hello = bad_schema_cli.begin_handshake([2; 16]).encode()?;
     let _ = bad_schema_link
         .client
         .send(PeerId(1), Lane::ControlReliable, &hello);
@@ -176,7 +182,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         b"wrong-ticket".to_vec(),
     );
     let mut strict_auth = RejectingAuth;
-    let hello = bad_auth_cli.begin_handshake([3; 16]).encode().unwrap();
+    let hello = bad_auth_cli.begin_handshake([3; 16]).encode()?;
     let _ = bad_auth_link
         .client
         .send(PeerId(1), Lane::ControlReliable, &hello);
@@ -217,8 +223,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         tick: 0,
         payload: vec![1, 2, 3, 4],
     }
-    .encode()
-    .unwrap();
+    .encode()?;
     let _ = link
         .client
         .send(PeerId(1), Lane::InputUnreliable, &pre_active_pkt);
@@ -242,7 +247,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
     }
 
     // Complete handshake under adverse network profile.
-    let hello = cli.begin_handshake([4; 16]).encode().unwrap();
+    let hello = cli.begin_handshake([4; 16]).encode()?;
     let _ = link.client.send(PeerId(1), Lane::ControlReliable, &hello);
     let mut clock_ms = 10u64;
     while clock_ms <= 4_000 && cli.state != SessionState::Active {
@@ -265,7 +270,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
     for tick in 1..=40u64 {
         clock_ms += 20;
         if let Some(frame) = cli.make_input_frame(tick, vec![(tick & 0xFF) as u8, 0, 128, 1]) {
-            let encoded = frame.encode().unwrap();
+            let encoded = frame.encode()?;
             sample_input_bytes = u32::try_from(encoded.len()).unwrap_or(0);
             if tick == 10 {
                 replay_copy = Some(encoded.clone());
@@ -307,8 +312,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
             tick: 50 + u64::from(f),
             payload: vec![7; 32],
         }
-        .encode()
-        .unwrap();
+        .encode()?;
         let _ = srv.on_message(
             PeerId(1),
             Lane::InputUnreliable,
@@ -337,7 +341,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         let mut rlink = SimulatedLink::pair(NetProfile::Lan, seed + 4);
         srv.on_disconnected(PeerId(1));
         cli.prepare_resume(old_secret);
-        let hello = cli.begin_handshake([5; 16]).encode().unwrap();
+        let hello = cli.begin_handshake([5; 16]).encode()?;
         let _ = rlink.client.send(PeerId(1), Lane::ControlReliable, &hello);
         let mut t = clock_ms + 10;
         for _ in 0..20 {
@@ -365,7 +369,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
             Vec::new(),
         );
         attacker.prepare_resume(old_secret);
-        let hello2 = attacker.begin_handshake([6; 16]).encode().unwrap();
+        let hello2 = attacker.begin_handshake([6; 16]).encode()?;
         let _ = rlink2
             .client
             .send(PeerId(1), Lane::ControlReliable, &hello2);
@@ -393,8 +397,8 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
     let bench_iters = 1_000u64;
     let start = Instant::now();
     for _ in 0..bench_iters {
-        let enc = bench_msg.encode().unwrap();
-        let dec = SessionMessage::decode(&enc).unwrap();
+        let enc = bench_msg.encode()?;
+        let dec = SessionMessage::decode(&enc)?;
         std::hint::black_box(dec);
     }
     let elapsed_ns = start.elapsed().as_nanos();
@@ -412,7 +416,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         && resume_rotation_ok
         && accepted_inputs >= 20;
 
-    ConformanceReport {
+    Ok(ConformanceReport {
         profile,
         handshake_ok,
         auth_refusal_ok,
@@ -430,7 +434,7 @@ pub fn run_conformance_profile(profile: NetProfile, seed: u64) -> ConformanceRep
         codec_ns_per_packet,
         degraded_transport,
         passed,
-    }
+    })
 }
 
 impl SimulatedLink {
@@ -455,7 +459,7 @@ mod tests {
             NetProfile::BadMobile,
             NetProfile::DegradedWebSocket,
         ] {
-            let report = run_conformance_profile(profile, 0xC0DE_2026);
+            let report = run_conformance_profile(profile, 0xC0DE_2026).unwrap();
             assert!(
                 report.passed,
                 "conformance failed for {profile:?}: {report:?}"

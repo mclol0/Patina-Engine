@@ -7,7 +7,7 @@ use engine_net::{
 
 #[test]
 fn authoritative_replication_negative_wire_and_measured_budgets() {
-    let report = run_replication_check();
+    let report = run_replication_check().unwrap();
     assert!(report.passed, "replication check failed: {report:?}");
     assert!(report.interest_hidden_absent_from_wire);
     assert!(report.delta_snapshot_bytes < report.full_snapshot_bytes);

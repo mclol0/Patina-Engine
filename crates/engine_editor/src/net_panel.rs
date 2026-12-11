@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(crate) struct Panel {
     profile: Option<NetProfile>,
-    last_report: Option<ConformanceReport>,
-    last_replication: Option<ReplicationReport>,
+    last_report: Option<Result<ConformanceReport, String>>,
+    last_replication: Option<Result<ReplicationReport, String>>,
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
     last_webtransport: Option<Result<WebTransportCheckReport, String>>,
@@ -111,10 +111,12 @@ impl Panel {
                     });
                 self.profile = Some(chosen);
                 if ui.button("Run conformance check").clicked() {
-                    self.last_report = Some(run_conformance_profile(chosen, 0xC0DE_2026));
+                    self.last_report = Some(
+                        run_conformance_profile(chosen, 0xC0DE_2026).map_err(|e| e.to_string()),
+                    );
                 }
                 if ui.button("Run replication check").clicked() {
-                    self.last_replication = Some(run_replication_check());
+                    self.last_replication = Some(run_replication_check().map_err(|e| e.to_string()));
                 }
                 if ui.button("Run mode & shard check").clicked() {
                     self.last_modes = Some(run_modes_check());
@@ -153,7 +155,13 @@ impl Panel {
                 }
             });
 
-            if let Some(r) = &self.last_report {
+            if let Some(Err(e)) = &self.last_report {
+                ui.label(
+                    RichText::new(format!("Conformance check error: {e}"))
+                        .color(Color32::from_rgb(248, 113, 113)),
+                );
+            }
+            if let Some(Ok(r)) = &self.last_report {
                 let col = if r.passed {
                     Color32::from_rgb(108, 224, 152)
                 } else {
@@ -173,7 +181,13 @@ impl Panel {
                     .color(col),
                 );
             }
-            if let Some(rep) = &self.last_replication {
+            if let Some(Err(e)) = &self.last_replication {
+                ui.label(
+                    RichText::new(format!("Replication check error: {e}"))
+                        .color(Color32::from_rgb(248, 113, 113)),
+                );
+            }
+            if let Some(Ok(rep)) = &self.last_replication {
                 let col = if rep.passed {
                     Color32::from_rgb(108, 224, 152)
                 } else {

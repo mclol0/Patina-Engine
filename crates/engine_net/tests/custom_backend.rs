@@ -218,7 +218,7 @@ fn external_custom_transport_codec_auth_and_mode_work_via_public_api_only() {
     let preset = Net::turn_based().players(4);
     assert!(preset.validate().is_ok());
 
-    let report = run_conformance_profile(NetProfile::WifiJitter, 42);
+    let report = run_conformance_profile(NetProfile::WifiJitter, 42).unwrap();
     assert!(report.passed);
     println!(
         "CONFORMANCE_WIFI_JITTER: bytes_per_input={} codec_ns_per_pkt={} rtt_ms={:?} rx={}/{}",

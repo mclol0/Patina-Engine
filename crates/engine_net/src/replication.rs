@@ -810,8 +810,11 @@ pub struct ReplicationReport {
 
 /// Deterministic end-to-end authoritative replication, interest-boundary, anti-cheat sanity, and
 /// client prediction reconciliation check runnable in tests, Studio, and MCP.
-#[must_use]
-pub fn run_replication_check() -> ReplicationReport {
+///
+/// # Errors
+/// Returns the first snapshot, codec or input error. The check builds every message itself, so an
+/// error means replication is broken, not the caller's input.
+pub fn run_replication_check() -> Result<ReplicationReport, NetError> {
     use web_time::Instant;
 
     let mut srv = ReplicationServer::new(150.0, 64);
@@ -874,12 +877,12 @@ pub fn run_replication_check() -> ReplicationReport {
     ));
 
     srv.tick = 1;
-    let snap_a1 = srv.build_snapshot_for_peer(peer_a).unwrap();
-    let snap_b1 = srv.build_snapshot_for_peer(peer_b).unwrap();
-    let wire_a1 = snap_a1.encode().unwrap();
-    let wire_b1 = snap_b1.encode().unwrap();
-    let dec_a1 = SnapshotDelta::decode(&wire_a1).unwrap();
-    let dec_b1 = SnapshotDelta::decode(&wire_b1).unwrap();
+    let snap_a1 = srv.build_snapshot_for_peer(peer_a)?;
+    let snap_b1 = srv.build_snapshot_for_peer(peer_b)?;
+    let wire_a1 = snap_a1.encode()?;
+    let wire_b1 = snap_b1.encode()?;
+    let dec_a1 = SnapshotDelta::decode(&wire_a1)?;
+    let dec_b1 = SnapshotDelta::decode(&wire_b1)?;
 
     // Negative wire security check: Peer B MUST NOT receive OwnerOnly(30), TeamOnly(40), or Far(50)!
     let b_ids: BTreeSet<u32> = dec_b1.upserts.iter().map(|s| s.id.0).collect();
@@ -907,8 +910,7 @@ pub fn run_replication_check() -> ReplicationReport {
         };
         client_a.predict_local_input(inp);
         if t <= 3 {
-            srv.apply_client_input(peer_a, ReplicatedId(10), inp)
-                .unwrap();
+            srv.apply_client_input(peer_a, ReplicatedId(10), inp)?;
         }
     }
     // Hostile Peer B attempts unowned control of Entity 10 + illegal i8::MIN axis + rapid action spam.
@@ -934,9 +936,9 @@ pub fn run_replication_check() -> ReplicationReport {
     );
 
     srv.tick = 2;
-    let delta_a2 = srv.build_snapshot_for_peer(peer_a).unwrap();
-    let wire_a2 = delta_a2.encode().unwrap();
-    let dec_a2 = SnapshotDelta::decode(&wire_a2).unwrap();
+    let delta_a2 = srv.build_snapshot_for_peer(peer_a)?;
+    let wire_a2 = delta_a2.encode()?;
+    let dec_a2 = SnapshotDelta::decode(&wire_a2)?;
     client_a.apply_snapshot(&dec_a2);
 
     // Server catches up inputs 4..=5 and sends tick 3 -> client predicted pos MUST match server bit-for-bit!
@@ -950,14 +952,18 @@ pub fn run_replication_check() -> ReplicationReport {
                 axis_y: 0,
                 actions: 0,
             },
-        )
-        .unwrap();
+        )?;
     }
     srv.tick = 3;
-    let delta_a3 = srv.build_snapshot_for_peer(peer_a).unwrap();
-    let dec_a3 = SnapshotDelta::decode(&delta_a3.encode().unwrap()).unwrap();
+    let delta_a3 = srv.build_snapshot_for_peer(peer_a)?;
+    let dec_a3 = SnapshotDelta::decode(&delta_a3.encode()?)?;
     client_a.apply_snapshot(&dec_a3);
-    let auth_ent = srv.entity(ReplicatedId(10)).unwrap();
+    let auth_ent = srv
+        .entity(ReplicatedId(10))
+        .ok_or_else(|| NetError::Rejected {
+            code: "replication_check_entity_missing",
+            detail: "authoritative entity 10 was not spawned".into(),
+        })?;
     let prediction_matched_authority = client_a.predicted_pos_q64
         == [auth_ent.pos_x_q64, auth_ent.pos_y_q64]
         && client_a.reconciliations == 0;
@@ -967,9 +973,9 @@ pub fn run_replication_check() -> ReplicationReport {
     let t0 = Instant::now();
     for i in 0..iters {
         srv.tick = 10 + i;
-        let d = srv.build_snapshot_for_peer(peer_a).unwrap();
-        let w = d.encode().unwrap();
-        let dec = SnapshotDelta::decode(&w).unwrap();
+        let d = srv.build_snapshot_for_peer(peer_a)?;
+        let w = d.encode()?;
+        let dec = SnapshotDelta::decode(&w)?;
         std::hint::black_box(dec);
     }
     let snapshot_ns_per_client =
@@ -983,7 +989,7 @@ pub fn run_replication_check() -> ReplicationReport {
         && hostile_anomalies_recorded >= 3
         && prediction_matched_authority;
 
-    ReplicationReport {
+    Ok(ReplicationReport {
         full_snapshot_bytes,
         delta_snapshot_bytes,
         interest_hidden_absent_from_wire,
@@ -991,7 +997,7 @@ pub fn run_replication_check() -> ReplicationReport {
         prediction_matched_authority,
         snapshot_ns_per_client,
         passed,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1000,7 +1006,7 @@ mod tests {
 
     #[test]
     fn replication_interest_security_delta_savings_and_prediction_reconciliation_pass() {
-        let rep = run_replication_check();
+        let rep = run_replication_check().unwrap();
         assert!(rep.passed, "replication check failed: {rep:?}");
         assert!(rep.delta_snapshot_bytes < rep.full_snapshot_bytes);
         assert!(rep.interest_hidden_absent_from_wire);
