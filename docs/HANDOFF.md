@@ -8,7 +8,13 @@
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
-- **HEAD:** see `git log -1`. This batch sits on `218c766`.
+- **HEAD:** see `git log -1`. This batch sits on `1adb2e3`.
+- **Disk (`df -h /`), second review push:** 68% used (291G free) before cleanup, 68% (293G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
+  - 753 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
+  - 13 MiB of `target/debug/examples`;
+  - 1.6 GiB of stale `target/debug/deps` artifacts.
+
+  `target/net-probe` and `target/release` were kept.
 - **Disk (`df -h /`), S7 review push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
   - 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
   - 18 MiB of `target/debug/examples`;
@@ -171,9 +177,41 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - cargo-deny;
       - `browser_transports.mjs` (7 sections) and `browser_session.mjs` in Chromium 159 and Firefox 159.
 
+23. **The rest of the S7/Slice D review, P2-1 to P2-7.**
+    - **P2-1 (`163e866`):** `FallbackClient::disconnect` before the primary connects reports the `Disconnected` and never tries the fallback.
+    - **P2-2 (`41168cd`):** a WebTransport or WebSocket request with two `Origin` headers is refused.
+    - **P2-3 (`f255a26`):** `patina-net-server` advertises WebSocket origins only when a fallback is bound.
+    - **P2-4 (`672e246`):** every browser stream reader `cancel()` has its promise settled.
+    - **P2-5 (`9860c0d`):** the native WebSocket worker re-queues an unsent `Binary` as well as a `Frame`. This is defensive: the pinned tungstenite only returns `Frame`.
+    - **P2-6 (`bfc6089`):** the dedicated host's replay journal header carries the session's protocol version and hashes, not placeholders.
+    - **P2-7:** `STATUS.md` and `TODO.md` had already been corrected in `7284892`.
+    - **Test harness (`84387b8`):** the subprocess tests kill their `patina-net-server` children when an assertion fails. A failing test used to leak a `--max-ticks 0` server.
+24. **Antigravity's review of `218c766..1adb2e3`** (`~/WorkDIR/codex-patina/patina-218c766-1adb2e3-review-2026-12-11.md`): 0 P0, 4 P1, 3 P2.
+    - **P1-1 (`8b1509c`):** a QUIC disconnect is never lost to a full command queue. Reliable sends leave 32 slots for disconnects. A disconnect that still finds no room closes the peer from the caller's thread. A test hook pauses the I/O thread to fill the queue for real.
+    - **P1-4 (`8b1509c`):** a non-blocking QUIC client checks for a disconnect before it reports `Connected`. A closed WebTransport connection frees its slot before waiting for the session's close reason, and does not wait after a timeout or reset.
+    - **P1-2 (`0fd3aae`):** `ClientSession` decodes each message once, counts wrong-lane drops, and ignores messages once closed or failed.
+    - **P1-3 (`ae5e6df`):** resume secrets and nonces are HMAC-SHA256 (`engine_core::digest::hmac_sha256`, RFC 4231 vectors). A native host without OS randomness refuses every connection, and `patina-net-server` exits at startup.
+    - **P2-1 (`5dfc7ad`):** `/metrics` retries an interrupted read or write.
+    - **P2-3 (`c0245ea`):** four stale networking statements corrected.
+    - **P2-2 is not done.** The Studio network panel's background check thread is detached and unlabelled. The review rates it acceptable as is.
+    - **Also fixed (`16f9152`):** `437efa7` broke `clippy -D warnings` on `wasm32-wasip1` with dead WebSocket code. It was caught before push.
+    - **Verified at `c0245ea`:**
+      - fmt;
+      - Clippy `-D warnings` on `engine_net` (default, quic, test-hooks, quic+test-hooks, wasm32 lib and examples, wasip1 lib and tests), `engine_core`, `engine_mcp`, `engine_editor`, `engine` and `engine_scene`;
+      - `engine_net --features quic,test-hooks`: 101 lib tests plus integration tests;
+      - 57 wasip1 lib tests under wasmtime;
+      - every command of CI's wasmtime step, run locally;
+      - `engine_mcp` stdio `net` and `engine_editor` `net_panel`;
+      - cargo-deny;
+      - `browser_transports.mjs` (8 sections) and `browser_session.mjs` in Chromium 159 and Firefox 159.
+    - **Intermittent, not fixed:** in 1 of 9 Chromium runs today, the page saw the server's WebTransport close as "Connection lost" instead of "closed by the echo server". The other 8 runs and every Firefox run passed. The cause is not known.
+    - **CI on `1adb2e3`:** Browser 2D and Patina download pass.
+      - CI failed in two jobs. Mesa Vulkan: the M6 sky pass took 4.034 ms against a 4.0 ms budget. The wasmtime step also failed. Its log needs a GitHub token this machine lacks, and every command in it passes here.
+      - 2D frame budgets failed on SwiftShader GPU p95 (89 and 96 ms against 66.7 ms), as on `218c766`; see `patina-ci-flaky-specs-2026-12-11.md`.
+
 ### Open, in order
 
-1. **S7 review P2-1 to P2-7** (same review file), then `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`.
+1. **`DedicatedSimHook` (S8)** from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`. Also check that CI's wasmtime step passes on this push.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge. This needs root: unprivileged user namespaces are blocked by AppArmor, and `sch_netem`/`veth` are not loaded. I asked Peter in hub #2368 whether to use sudo; no answer yet. If refused, run an in-process adverse-network soak and record the netem gate as blocked.
 3. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`.
 4. **Antigravity's later audits** in `~/WorkDIR/codex-patina/`:
