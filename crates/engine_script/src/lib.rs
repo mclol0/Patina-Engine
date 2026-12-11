@@ -27,13 +27,13 @@ pub use compiler::{
     PackageCompileResult, SUPPORTED_LANGUAGE_MAJOR, compile_package, compile_package_with_version,
     compile_pscript, compile_pscript_with_version,
 };
-pub use parser::parse_pscript;
+pub use parser::{MAX_NESTING_DEPTH, parse_pscript};
 pub use runtime::{
     CameraCueDropReason, ClientCueInbox, CueLimiterState, CueRateLimit, DialogueCue,
     DroppedCameraCue, ExecutionLimits, HostActionValidatorFn, HostQueryFn, InstanceRuntimeState,
-    InteractionIntent, PatinaBehavior, PendingTimer, RuntimeCheckpoint, ScriptCameraCue,
-    ScriptCameraKind, ScriptRuntime, StagedDomainCommand, TickOutcome, UiActionIntent,
-    patina_behavior_descriptor,
+    InteractionIntent, MAX_VM_NESTING, PatinaBehavior, PendingTimer, RuntimeCheckpoint,
+    ScriptCameraCue, ScriptCameraKind, ScriptRuntime, StagedDomainCommand, TickOutcome,
+    UiActionIntent, patina_behavior_descriptor,
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION, DiagnosticSeverity,

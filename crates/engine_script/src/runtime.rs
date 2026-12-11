@@ -21,6 +21,12 @@ use crate::ast::{BinOp, UnaryOp};
 use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
 use crate::types::{CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, ScriptValue, Span};
 
+/// Deepest a handler may nest blocks, expressions and procedure calls while it runs, whatever
+/// its [`ExecutionLimits`]: each level is a native stack frame, so the cap keeps a script that
+/// recurses without end (or a host with raised limits) from overflowing the stack (1 MiB on
+/// the web). It fails the invocation with PS0201 and rolls it back like any runtime error.
+pub const MAX_VM_NESTING: u32 = 256;
+
 /// Resource caps enforced per handler invocation (`SCRIPTING_DESIGN.md` §Fixed ticks item 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionLimits {
@@ -1212,6 +1218,7 @@ where
         timers: Vec::new(),
         instructions: 0,
         call_depth: 0,
+        nesting: 0,
         limits,
         host_queries,
         host_validators,
@@ -1336,12 +1343,34 @@ struct InvocationVm<'a> {
     timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
     instructions: u32,
     call_depth: u32,
+    /// Blocks and expressions being evaluated, nested; see [`MAX_VM_NESTING`].
+    nesting: u32,
     limits: ExecutionLimits,
     host_queries: &'a BTreeMap<String, HostQueryFn>,
     host_validators: &'a BTreeMap<String, HostActionValidatorFn>,
 }
 
 impl<'a> InvocationVm<'a> {
+    /// Run `f` one nesting level deeper, or fail with PS0201 past [`MAX_VM_NESTING`].
+    fn nested<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> VmResult<T>) -> VmResult<T> {
+        if self.nesting >= MAX_VM_NESTING {
+            return Err(self.rt_err(
+                span,
+                "Script nested too deeply",
+                format!(
+                    "Handler on `{}` (instance #{}) nested more than {MAX_VM_NESTING} blocks, \
+                     expressions and procedure calls at tick {}. A procedure that calls \
+                     itself needs a case that stops.",
+                    self.behavior.object_name, self.self_id, self.tick
+                ),
+            ));
+        }
+        self.nesting += 1;
+        let out = f(self);
+        self.nesting -= 1;
+        out
+    }
+
     fn charge(&mut self, span: Span) -> VmResult<()> {
         self.instructions = self.instructions.saturating_add(1);
         if self.instructions > self.limits.max_instructions {
@@ -1377,6 +1406,15 @@ impl<'a> InvocationVm<'a> {
     }
 
     fn exec_block(
+        &mut self,
+        stmts: &[IrStmt],
+        locals: &mut BTreeMap<String, ScriptValue>,
+    ) -> VmResult<Option<ScriptValue>> {
+        let span = stmts.first().map(stmt_span).unwrap_or_default();
+        self.nested(span, |vm| vm.exec_block_inner(stmts, locals))
+    }
+
+    fn exec_block_inner(
         &mut self,
         stmts: &[IrStmt],
         locals: &mut BTreeMap<String, ScriptValue>,
@@ -1595,6 +1633,14 @@ impl<'a> InvocationVm<'a> {
     }
 
     fn eval_expr(
+        &mut self,
+        expr: &IrExpr,
+        locals: &BTreeMap<String, ScriptValue>,
+    ) -> VmResult<ScriptValue> {
+        self.nested(expr.span, |vm| vm.eval_expr_inner(expr, locals))
+    }
+
+    fn eval_expr_inner(
         &mut self,
         expr: &IrExpr,
         locals: &BTreeMap<String, ScriptValue>,

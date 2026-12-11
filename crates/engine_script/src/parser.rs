@@ -49,6 +49,8 @@ pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>
         tokens,
         pos: 0,
         diags,
+        depth: 0,
+        too_deep: false,
     };
     let file = parser.parse_file();
     (file, parser.diags)
@@ -317,13 +319,55 @@ fn lex(source: &str, diags: &mut Vec<ScriptDiagnostic>) -> Vec<Token> {
     out
 }
 
+/// Deepest a script may nest blocks, parentheses, operator chains and `not`/`-` together.
+/// Parsing, checking, running and dropping a script all recurse once per level, so the cap
+/// keeps a hostile or generated file from overflowing the stack (1 MiB on the web) in Studio,
+/// export or a game. A policy limit: raise it by decision, not to make a file fit.
+pub const MAX_NESTING_DEPTH: u32 = 128;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     diags: Vec<ScriptDiagnostic>,
+    /// Nesting levels open at the current token; see [`MAX_NESTING_DEPTH`].
+    depth: u32,
+    /// Set once the cap is hit; parsing stops there.
+    too_deep: bool,
 }
 
 impl Parser {
+    /// Open one nesting level, or report the file as too deeply nested and stop parsing.
+    fn enter(&mut self) -> Option<()> {
+        if self.too_deep {
+            return None;
+        }
+        if self.depth >= MAX_NESTING_DEPTH {
+            let span = self.peek().span;
+            self.error(
+                span,
+                "Script nested too deeply",
+                format!(
+                    "Blocks, parentheses, operator chains and `not`/`-` nest at most \
+                     {MAX_NESTING_DEPTH} levels here. Split this into procs or local variables."
+                ),
+            );
+            // Stop: nothing after this point is parsed, and it raises no further errors.
+            self.too_deep = true;
+            self.pos = self.tokens.len().saturating_sub(1);
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    /// Run `f` and close every level it opened, however it returns.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let base = self.depth;
+        let out = f(self);
+        self.depth = base;
+        out
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -372,6 +416,9 @@ impl Parser {
     }
 
     fn error(&mut self, span: Span, title: impl Into<String>, message: impl Into<String>) {
+        if self.too_deep {
+            return;
+        }
         self.diags.push(ScriptDiagnostic {
             code: "PS0001".to_owned(),
             severity: DiagnosticSeverity::Error,
@@ -797,6 +844,15 @@ impl Parser {
     }
 
     fn parse_block_until(&mut self, terminators: &[&str]) -> Vec<Stmt> {
+        self.nested(|s| {
+            if s.enter().is_none() {
+                return Vec::new();
+            }
+            s.parse_block_until_inner(terminators)
+        })
+    }
+
+    fn parse_block_until_inner(&mut self, terminators: &[&str]) -> Vec<Stmt> {
         let mut stmts = Vec::new();
         self.skip_newlines();
         while !matches!(self.peek().kind, TokKind::Eof) {
@@ -1017,12 +1073,20 @@ impl Parser {
 
     // Precedence: or < and < ==/!= < </<=/ >/>= < +/- < *///% < unary not/- < primary
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.parse_or()
+        self.nested(|s| {
+            s.enter()?;
+            s.parse_or()
+        })
     }
 
     fn parse_or(&mut self) -> Option<Expr> {
+        self.nested(|s| s.parse_or_inner())
+    }
+
+    fn parse_or_inner(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_and()?;
         while self.eat_kw("or").is_some() {
+            self.enter()?;
             let rhs = self.parse_and()?;
             let sp = lhs.span.cover(rhs.span);
             lhs = Expr {
@@ -1038,8 +1102,13 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Option<Expr> {
+        self.nested(|s| s.parse_and_inner())
+    }
+
+    fn parse_and_inner(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_equality()?;
         while self.eat_kw("and").is_some() {
+            self.enter()?;
             let rhs = self.parse_equality()?;
             let sp = lhs.span.cover(rhs.span);
             lhs = Expr {
@@ -1123,6 +1192,10 @@ impl Parser {
     }
 
     fn parse_additive(&mut self) -> Option<Expr> {
+        self.nested(|s| s.parse_additive_inner())
+    }
+
+    fn parse_additive_inner(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_multiplicative()?;
         loop {
             let op = match self.peek().kind {
@@ -1132,6 +1205,7 @@ impl Parser {
             };
             let Some(op) = op else { break };
             self.bump();
+            self.enter()?;
             let rhs = self.parse_multiplicative()?;
             let sp = lhs.span.cover(rhs.span);
             lhs = Expr {
@@ -1147,6 +1221,10 @@ impl Parser {
     }
 
     fn parse_multiplicative(&mut self) -> Option<Expr> {
+        self.nested(|s| s.parse_multiplicative_inner())
+    }
+
+    fn parse_multiplicative_inner(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = match self.peek().kind {
@@ -1157,6 +1235,7 @@ impl Parser {
             };
             let Some(op) = op else { break };
             self.bump();
+            self.enter()?;
             let rhs = self.parse_unary()?;
             let sp = lhs.span.cover(rhs.span);
             lhs = Expr {
@@ -1172,7 +1251,12 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
+        self.nested(|s| s.parse_unary_inner())
+    }
+
+    fn parse_unary_inner(&mut self) -> Option<Expr> {
         if let Some(sp) = self.eat_kw("not") {
+            self.enter()?;
             let inner = self.parse_unary()?;
             let full = sp.cover(inner.span);
             return Some(Expr {
@@ -1185,6 +1269,7 @@ impl Parser {
         }
         if matches!(self.peek().kind, TokKind::Minus) {
             let sp = self.bump().span;
+            self.enter()?;
             let inner = self.parse_unary()?;
             let full = sp.cover(inner.span);
             return Some(Expr {
