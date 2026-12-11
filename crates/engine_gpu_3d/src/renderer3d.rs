@@ -409,6 +409,9 @@ pub struct Material3d {
     pub normal_strength: f32,
     /// Whether the ORM texture's Occlusion (R), Roughness (G), Metallic (B) channels modulate the material.
     pub use_orm_maps: bool,
+    /// Whether back faces are rendered (`CullMode::None`) with `@builtin(front_facing)` normal flip
+    /// (for foliage cards, cloth banners, thin architecture, and glTF 2.0 `doubleSided: true`).
+    pub double_sided: bool,
 }
 
 impl Material3d {
@@ -432,6 +435,7 @@ impl Material3d {
             uv_scale: 1.0,
             normal_strength: 0.0,
             use_orm_maps: false,
+            double_sided: false,
         }
     }
 
@@ -470,7 +474,15 @@ impl Material3d {
             uv_scale: 1.0,
             normal_strength: 0.0,
             use_orm_maps: false,
+            double_sided: false,
         }
+    }
+
+    /// Enables or disables two-sided rendering (`CullMode::None` + back-face normal flip).
+    #[must_use]
+    pub const fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
     }
 
     /// Attaches an uploaded 3-map PBR texture bundle (Albedo + Normal + ORM) to this material.
@@ -1493,7 +1505,7 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
     );
 }
 
-fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
+fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool) -> vec4<f32> {
     let obj = objects.items[in.object_index];
     let tex_uv = in.uv * max(obj.uv_normal_params.x, 0.001);
     let raw_albedo_rgba = sample_mat_albedo(tex_uv, obj.texture_slots.x);
@@ -1509,8 +1521,10 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
         }
     }
 
-    // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map).
-    let n_geom = normalize(in.world_normal);
+    // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map),
+    // with glTF 2.0 double-sided back-face normal flip via @builtin(front_facing).
+    let face_sign = select(-1.0, 1.0, front_facing);
+    let n_geom = normalize(in.world_normal) * face_sign;
     let t_raw = in.world_tangent.xyz;
     let t_proj = t_raw - n_geom * dot(n_geom, t_raw);
     let t_ortho = normalize(select(vec3<f32>(1.0, 0.0, 0.0), t_proj, dot(t_proj, t_proj) > 1e-6));
@@ -1745,13 +1759,19 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
 }
 
 @fragment
-fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
-    return shade_forward_internal(in, false);
+fn fs_forward(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    return shade_forward_internal(in, false, front_facing);
 }
 
 @fragment
-fn fs_forward_transparent(in: VsOut3d) -> @location(0) vec4<f32> {
-    return shade_forward_internal(in, true);
+fn fs_forward_transparent(
+    in: VsOut3d,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    return shade_forward_internal(in, true, front_facing);
 }
 "#
         )
@@ -2234,6 +2254,7 @@ struct SsaoResources {
     prepass_frame_bg: BindGroupHandle,
     prepass_shader: ShaderHandle,
     prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
     quad_bgl: engine_gpu::BindGroupLayoutHandle,
     occ_bg: BindGroupHandle,
     blur_h_bg: BindGroupHandle,
@@ -2316,6 +2337,7 @@ pub struct Renderer3d {
     object_bg: BindGroupHandle,
     shadow_shader: ShaderHandle,
     shadow_pipeline: RenderPipelineHandle,
+    shadow_double_sided_pipeline: RenderPipelineHandle,
 
     sky_bgl: engine_gpu::BindGroupLayoutHandle,
     sky_bg: BindGroupHandle,
@@ -2326,7 +2348,9 @@ pub struct Renderer3d {
     forward_bg_scene: BindGroupHandle,
     forward_shader: ShaderHandle,
     forward_pipeline: RenderPipelineHandle,
+    forward_double_sided_pipeline: RenderPipelineHandle,
     forward_transparent_pipeline: RenderPipelineHandle,
+    forward_transparent_double_sided_pipeline: RenderPipelineHandle,
 
     ssao: Option<SsaoResources>,
     cel_outline: Option<CelOutlineResources>,
@@ -2904,7 +2928,7 @@ impl Renderer3d {
             vertex_entry: "vs_shadow".to_owned(),
             fragment_entry: Some("fs_shadow".to_owned()),
             bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
-            vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
+            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
             color_targets: Vec::new(),
             depth: Some(DepthState {
                 format: TextureFormat::Depth24Plus,
@@ -2914,6 +2938,24 @@ impl Renderer3d {
             }),
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "shadow_depth_double_sided_pipeline_3d".to_owned(),
+            shader: shadow_shader,
+            vertex_entry: "vs_shadow".to_owned(),
+            fragment_entry: Some("fs_shadow".to_owned()),
+            bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
+            vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::shadow_default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
             sample_count: 1,
         })?;
 
@@ -3088,7 +3130,7 @@ impl Renderer3d {
                 vertex_entry: "vs_ssao_prepass".to_owned(),
                 fragment_entry: Some("fs_ssao_prepass".to_owned()),
                 bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
-                vertex_buffers: vec![prepass_vtx_layout, instance_idx_layout.clone()],
+                vertex_buffers: vec![prepass_vtx_layout.clone(), instance_idx_layout.clone()],
                 color_targets: vec![ColorTargetState {
                     format: TextureFormat::Rgba8Unorm,
                     blend: BlendMode::Opaque,
@@ -3103,6 +3145,28 @@ impl Renderer3d {
                 cull_mode: CullMode::Back,
                 sample_count: 1,
             })?;
+            let prepass_double_sided_pipeline =
+                gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: "ssao_prepass_double_sided_pipeline_3d".to_owned(),
+                    shader: prepass_shader,
+                    vertex_entry: "vs_ssao_prepass".to_owned(),
+                    fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                    vertex_buffers: vec![prepass_vtx_layout, instance_idx_layout.clone()],
+                    color_targets: vec![ColorTargetState {
+                        format: TextureFormat::Rgba8Unorm,
+                        blend: BlendMode::Opaque,
+                    }],
+                    depth: Some(DepthState {
+                        format: TextureFormat::Depth24Plus,
+                        depth_write: true,
+                        depth_compare: CompareOp::LessEqual,
+                        ..DepthState::default()
+                    }),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })?;
             let quad_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "ssao_quad_bgl_3d".to_owned(),
                 entries: vec![
@@ -3247,6 +3311,7 @@ impl Renderer3d {
                 prepass_frame_bg,
                 prepass_shader,
                 prepass_pipeline,
+                prepass_double_sided_pipeline,
                 quad_bgl,
                 occ_bg,
                 blur_h_bg,
@@ -3422,6 +3487,27 @@ impl Renderer3d {
             cull_mode: CullMode::Back,
             sample_count: active_msaa_samples,
         })?;
+        let forward_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "forward_plus_double_sided_pipeline_3d".to_owned(),
+            shader: forward_shader,
+            vertex_entry: "vs_forward".to_owned(),
+            fragment_entry: Some("fs_forward".to_owned()),
+            bind_group_layouts: vec![forward_bgl_scene, object_bgl, forward_mat_bgl],
+            vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: active_msaa_samples,
+        })?;
         let forward_transparent_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "forward_plus_transparent_pipeline_3d".to_owned(),
             shader: forward_shader,
@@ -3443,6 +3529,28 @@ impl Renderer3d {
             cull_mode: CullMode::Back,
             sample_count: active_msaa_samples,
         })?;
+        let forward_transparent_double_sided_pipeline =
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "forward_plus_transparent_double_sided_pipeline_3d".to_owned(),
+                shader: forward_shader,
+                vertex_entry: "vs_forward".to_owned(),
+                fragment_entry: Some("fs_forward_transparent".to_owned()),
+                bind_group_layouts: vec![forward_bgl_scene, object_bgl, forward_mat_bgl],
+                vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: hdr_format,
+                    blend: BlendMode::AlphaBlend,
+                }],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: false,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: active_msaa_samples,
+            })?;
 
         // 7b. Removable CelOutline3dFeature pipeline (CullMode::Front inverted hull)
         let cel_outline = if config.enable_cel_outlines {
@@ -4044,6 +4152,7 @@ impl Renderer3d {
             object_bg,
             shadow_shader,
             shadow_pipeline,
+            shadow_double_sided_pipeline,
             sky_bgl,
             sky_bg,
             sky_shader,
@@ -4052,7 +4161,9 @@ impl Renderer3d {
             forward_bg_scene,
             forward_shader,
             forward_pipeline,
+            forward_double_sided_pipeline,
             forward_transparent_pipeline,
+            forward_transparent_double_sided_pipeline,
             ssao,
             cel_outline,
             bloom,
@@ -5274,6 +5385,7 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(self.shadow_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &shadow_desc, |pass| {
+                let mut shadow_is_ds = false;
                 pass.set_pipeline(self.shadow_pipeline)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 for (cascade_idx, cascade_bg) in
@@ -5288,6 +5400,14 @@ impl Renderer3d {
                         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
                             if !item.casts_shadow {
                                 continue;
+                            }
+                            if item.material.double_sided != shadow_is_ds {
+                                shadow_is_ds = item.material.double_sided;
+                                pass.set_pipeline(if shadow_is_ds {
+                                    self.shadow_double_sided_pipeline
+                                } else {
+                                    self.shadow_pipeline
+                                })?;
                             }
                             let mesh = self
                                 .meshes
@@ -5323,6 +5443,14 @@ impl Renderer3d {
                             continue;
                         }
                         if let Some(slice) = batch.shadow_slice {
+                            if batch.material.double_sided != shadow_is_ds {
+                                shadow_is_ds = batch.material.double_sided;
+                                pass.set_pipeline(if shadow_is_ds {
+                                    self.shadow_double_sided_pipeline
+                                } else {
+                                    self.shadow_pipeline
+                                })?;
+                            }
                             let mesh = &self.meshes[batch.mesh_index];
                             pass.set_vertex_buffer(0, mesh.vertex_buf)?;
                             pass.set_vertex_buffer_slice(
@@ -5379,6 +5507,7 @@ impl Renderer3d {
                 depth_attachment: Some(DepthAttachment::clear(ssao.prepass_depth_tex, 1.0)),
             };
             enc.render_pass(gpu, None, &prepass_desc, |pass| {
+                let mut ssao_is_ds = false;
                 pass.set_pipeline(ssao.prepass_pipeline)?;
                 pass.set_bind_group(0, ssao.prepass_frame_bg)?;
                 pass.set_bind_group(1, self.object_bg)?;
@@ -5393,6 +5522,14 @@ impl Renderer3d {
                             && cpu_batch.forward[i].instance_count == 0
                         {
                             continue;
+                        }
+                        if item.material.double_sided != ssao_is_ds {
+                            ssao_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if ssao_is_ds {
+                                ssao.prepass_double_sided_pipeline
+                            } else {
+                                ssao.prepass_pipeline
+                            })?;
                         }
                         let mesh = self
                             .meshes
@@ -5433,6 +5570,14 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != ssao_is_ds {
+                            ssao_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if ssao_is_ds {
+                                ssao.prepass_double_sided_pipeline
+                            } else {
+                                ssao.prepass_pipeline
+                            })?;
+                        }
                         let mesh = &self.meshes[batch.mesh_index];
                         pass.set_vertex_buffer(0, mesh.vertex_buf)?;
                         pass.set_vertex_buffer_slice(
@@ -5527,6 +5672,7 @@ impl Renderer3d {
             pass.draw(0..3, 0..1);
 
             // Opaque textured PBR + Cel meshes
+            let mut fwd_is_ds = false;
             pass.set_pipeline(self.forward_pipeline)?;
             pass.set_bind_group(0, self.forward_bg_scene)?;
             pass.set_bind_group(1, self.object_bg)?;
@@ -5546,6 +5692,14 @@ impl Renderer3d {
                         && cpu_batch.forward[i].instance_count == 0
                     {
                         continue;
+                    }
+                    if item.material.double_sided != fwd_is_ds {
+                        fwd_is_ds = item.material.double_sided;
+                        pass.set_pipeline(if fwd_is_ds {
+                            self.forward_double_sided_pipeline
+                        } else {
+                            self.forward_pipeline
+                        })?;
                     }
                     if !self.use_binding_array_materials {
                         let mat_set = self
@@ -5601,6 +5755,14 @@ impl Renderer3d {
                     continue;
                 }
                 if let Some(slice) = batch.visible_slice {
+                    if batch.material.double_sided != fwd_is_ds {
+                        fwd_is_ds = batch.material.double_sided;
+                        pass.set_pipeline(if fwd_is_ds {
+                            self.forward_double_sided_pipeline
+                        } else {
+                            self.forward_pipeline
+                        })?;
+                    }
                     if !self.use_binding_array_materials {
                         let mat_set = self
                             .material_sets
@@ -5713,6 +5875,7 @@ impl Renderer3d {
             if (!transparent_order.is_empty() && instance_slice.is_some())
                 || has_transparent_batches
             {
+                let mut trans_is_ds = false;
                 pass.set_pipeline(self.forward_transparent_pipeline)?;
                 pass.set_bind_group(0, self.forward_bg_scene)?;
                 pass.set_bind_group(1, self.object_bg)?;
@@ -5730,6 +5893,14 @@ impl Renderer3d {
                             continue;
                         }
                         let item = &scene.items[i];
+                        if item.material.double_sided != trans_is_ds {
+                            trans_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if trans_is_ds {
+                                self.forward_transparent_double_sided_pipeline
+                            } else {
+                                self.forward_transparent_pipeline
+                            })?;
+                        }
                         if !self.use_binding_array_materials {
                             let mat_set = self
                                 .material_sets
@@ -5784,6 +5955,14 @@ impl Renderer3d {
                         continue;
                     }
                     if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != trans_is_ds {
+                            trans_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if trans_is_ds {
+                                self.forward_transparent_double_sided_pipeline
+                            } else {
+                                self.forward_transparent_pipeline
+                            })?;
+                        }
                         if !self.use_binding_array_materials {
                             let mat_set = self
                                 .material_sets
@@ -5998,6 +6177,7 @@ impl Renderer3d {
             gpu.destroy_bind_group(s.blur_h_bg)?;
             gpu.destroy_bind_group(s.occ_bg)?;
             gpu.destroy_bind_group_layout(s.quad_bgl)?;
+            gpu.destroy_render_pipeline(s.prepass_double_sided_pipeline)?;
             gpu.destroy_render_pipeline(s.prepass_pipeline)?;
             gpu.destroy_shader(s.prepass_shader)?;
             gpu.destroy_bind_group(s.prepass_frame_bg)?;
@@ -6019,7 +6199,9 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.tonemap_bg)?;
         gpu.destroy_bind_group_layout(self.tonemap_bgl)?;
 
+        gpu.destroy_render_pipeline(self.forward_transparent_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_transparent_pipeline)?;
+        gpu.destroy_render_pipeline(self.forward_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.forward_pipeline)?;
         gpu.destroy_shader(self.forward_shader)?;
         gpu.destroy_bind_group(self.forward_bg_scene)?;
@@ -6030,6 +6212,7 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.sky_bg)?;
         gpu.destroy_bind_group_layout(self.sky_bgl)?;
 
+        gpu.destroy_render_pipeline(self.shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.shadow_pipeline)?;
         gpu.destroy_shader(self.shadow_shader)?;
         gpu.destroy_bind_group(self.shadow_bg_c1)?;

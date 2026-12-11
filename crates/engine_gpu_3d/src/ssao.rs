@@ -250,8 +250,12 @@ fn vs_ssao_prepass(
 }
 
 @fragment
-fn fs_ssao_prepass(in: SsaoPrepassOut) -> @location(0) vec4<f32> {
-    let enc_n = oct_encode_view_n(in.view_normal);
+fn fs_ssao_prepass(
+    in: SsaoPrepassOut,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let face_n = select(-in.view_normal, in.view_normal, front_facing);
+    let enc_n = oct_encode_view_n(face_n);
     let max_d = max(frame.sky_zenith_far.w, 1.0);
     let d_norm = clamp(in.view_depth / max_d, 0.0, 0.996);
     let scaled = d_norm * 255.0;

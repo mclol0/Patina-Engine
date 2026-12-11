@@ -24,10 +24,11 @@ use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat}
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, Fog3dSettings,
-    FrustumPlanes3d, IndirectBatch3d, InstancedBatch3d, Material3d, MaterialTexturesHandle3d,
-    MeshHandle3d, MeshInstance3d, PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d,
-    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode,
-    TwoBoneIk3d, assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures,
+    FrustumPlanes3d, GlbSceneMeshInput, GlbSceneNodeInput, IndirectBatch3d, InstancedBatch3d,
+    Material3d, MaterialTexturesHandle3d, MeshData3d, MeshHandle3d, MeshInstance3d, PointLight3d,
+    PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2,
+    Skeleton3d, SkinPalette3d, SpotLight3d, TonemapMode, TwoBoneIk3d, Vertex3d,
+    assign_clusters_cpu, cull_objects_cpu, encode_glb_scene, encode_glb_with_textures,
     generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
     generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
     generate_uv_sphere, parse_glb, solve_two_bone_ik, world_bounding_sphere_from_model,
@@ -1492,6 +1493,264 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
         gpu.capabilities().tier,
         stats.forward_draws,
         cel_stats.outline_draws,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_glb_scene() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live GPU double-sided + GLB scene proof (set ENGINE_GPU_TESTS=1)");
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_ssao: true,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new failed");
+
+    // Single-sided vertical banner quad facing +Z in local space (CCW winding from +Z).
+    let banner_quad = MeshData3d {
+        vertices: vec![
+            Vertex3d {
+                position: [-1.1, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [1.1, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [1.1, 2.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+            Vertex3d {
+                position: [-1.1, 2.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+    };
+
+    // Round-trip a 2-mesh hierarchical scene (floor + rotated double-sided banner child!) via .glb!
+    let floor_data = generate_ground_plane(10.0, 10.0);
+    let floor_mat = Material3d::pbr([0.56, 0.58, 0.62], 0.05, 0.78);
+    let ds_banner_mat = Material3d::pbr([0.96, 0.14, 0.22], 0.05, 0.45).with_double_sided(true);
+    let rot_180_y = [0.0f32, 1.0, 0.0, 0.0]; // 180 deg around Y -> local +Z faces AWAY (-Z) from camera!
+
+    let glb_bytes = encode_glb_scene(
+        &[
+            GlbSceneMeshInput {
+                name: "floor",
+                mesh: &floor_data,
+                material: &floor_mat,
+            },
+            GlbSceneMeshInput {
+                name: "crimson_banner",
+                mesh: &banner_quad,
+                material: &ds_banner_mat,
+            },
+        ],
+        &[
+            GlbSceneNodeInput {
+                name: "courtyard_root",
+                mesh_index: Some(0),
+                parent: None,
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            GlbSceneNodeInput {
+                name: "banner_backfacing",
+                mesh_index: Some(1),
+                parent: Some(0),
+                translation: [0.0, 0.0, 0.0],
+                rotation: rot_180_y,
+                scale: [1.0, 1.0, 1.0],
+            },
+        ],
+    );
+    let parsed = parse_glb(&glb_bytes).expect("hierarchical GLB must parse");
+    let instances = parsed
+        .resolve_scene_instances()
+        .expect("scene hierarchy must resolve");
+    assert_eq!(instances.len(), 2);
+    assert!(parsed.primitives[1].material.double_sided);
+
+    let floor_handle = renderer
+        .upload_mesh(&mut gpu, "ds_floor", &parsed.primitives[0].mesh)
+        .unwrap();
+    let banner_handle = renderer
+        .upload_mesh(&mut gpu, "ds_banner", &parsed.primitives[1].mesh)
+        .unwrap();
+
+    let make_scene = |banner_double_sided: bool, casts_shadow: bool, debug_view: DebugView3d| {
+        let mut bmat = parsed.primitives[1].material;
+        bmat.double_sided = banner_double_sided;
+        Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 1.4, 4.6],
+                target_world: [0.0, 0.9, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.85, 0.52, 0.35],
+                color: [1.0, 0.96, 0.90],
+                intensity: 2.8,
+                shadow_extent: 4.5,
+                shadow_far_extent: 12.0,
+                csm_split_distance: 8.0,
+                csm_max_distance: 24.0,
+                shadow_distance: 12.0,
+                shadow_focus_world: [0.0, 0.5, 0.0],
+                stabilize_texels: true,
+            },
+            debug_view,
+            items: vec![
+                DrawItem3d {
+                    mesh: floor_handle,
+                    position_world: [
+                        f64::from(instances[0].translation[0]),
+                        f64::from(instances[0].translation[1]),
+                        f64::from(instances[0].translation[2]),
+                    ],
+                    rotation_y_radians: 0.0,
+                    scale: instances[0].scale,
+                    material: parsed.primitives[0].material,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: banner_handle,
+                    position_world: [
+                        f64::from(instances[1].translation[0]),
+                        f64::from(instances[1].translation[1]),
+                        f64::from(instances[1].translation[2]),
+                    ],
+                    rotation_y_radians: std::f32::consts::PI,
+                    scale: instances[1].scale,
+                    material: bmat,
+                    casts_shadow,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Back-facing quad with double_sided = false MUST be back-face culled completely!
+    let _ = renderer
+        .render_frame(&mut gpu, &make_scene(false, false, DebugView3d::Lit), None)
+        .unwrap();
+    let culled_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let culled_red_px = culled_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > px[1].saturating_add(50) && px[0] > px[2].saturating_add(50))
+        .count();
+    assert_eq!(
+        culled_red_px, 0,
+        "back-facing single-sided quad must be culled (0 crimson pixels), got {culled_red_px}"
+    );
+
+    // 2. Back-facing quad with double_sided = true renders visibly AND casts shadows!
+    let _ = renderer
+        .render_frame(&mut gpu, &make_scene(true, true, DebugView3d::Lit), None)
+        .unwrap();
+    let ds_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let ds_red_px = ds_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > px[1].saturating_add(50) && px[0] > px[2].saturating_add(50))
+        .count();
+    assert!(
+        ds_red_px > 2000,
+        "double_sided=true back-facing banner must render > 2000 brightly lit crimson pixels, got {ds_red_px}"
+    );
+
+    let _ = renderer
+        .render_frame(&mut gpu, &make_scene(true, false, DebugView3d::Lit), None)
+        .unwrap();
+    let ds_noshadow_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let ds_shadow_px = ds_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ds_noshadow_rgba.as_chunks::<4>().0.iter())
+        .filter(|(with_s, no_s)| {
+            let l_with = u16::from(with_s[0]) + u16::from(with_s[1]) + u16::from(with_s[2]);
+            let l_no = u16::from(no_s[0]) + u16::from(no_s[1]) + u16::from(no_s[2]);
+            l_no > l_with.saturating_add(36)
+        })
+        .count();
+    assert!(
+        ds_shadow_px > 300,
+        "double_sided=true back-facing banner must cast > 300 shadow pixels onto floor, got {ds_shadow_px}"
+    );
+
+    // 3. Verify @builtin(front_facing) flipped the back-face geometric normal from -Z to +Z!
+    //    At center pixel (160, 90), outward +Z normal encodes as [0.5, 0.5, 1.0] -> sRGB blue ~ 255!
+    let _ = renderer
+        .render_frame(
+            &mut gpu,
+            &make_scene(true, false, DebugView3d::WorldNormal),
+            None,
+        )
+        .unwrap();
+    let nrm_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let center_nrm = rgb_at(&nrm_rgba, 320, 160, 90);
+    assert!(
+        center_nrm[2] > 235 && center_nrm[0].abs_diff(188) < 16 && center_nrm[1].abs_diff(188) < 16,
+        "back-facing double_sided quad must flip world normal to +Z (expected ~[188,188,255]), got {center_nrm:?}"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] double_sided_glb_scene_ok: backend={:?} culled_red_px=0 ds_red_px={ds_red_px} ds_shadow_px={ds_shadow_px} flipped_normal_rgb={center_nrm:?}",
+        gpu.capabilities().backend,
     );
 
     renderer.destroy(&mut gpu).unwrap();

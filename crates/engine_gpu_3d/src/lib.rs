@@ -61,9 +61,11 @@ pub use culling::{
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{
-    GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbPrimitive3d, MAX_GLB_BYTES,
-    MAX_GLB_IMAGE_BYTES, MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES,
-    MAX_GLB_VERTICES, encode_glb, encode_glb_with_textures, parse_glb,
+    GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbNode3d, GlbPrimitive3d,
+    GlbSceneInstance3d, GlbSceneMeshInput, GlbSceneNodeInput, MAX_GLB_BYTES, MAX_GLB_IMAGE_BYTES,
+    MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES, MAX_GLB_NODES,
+    MAX_GLB_SCENE_DEPTH, MAX_GLB_VERTICES, encode_glb, encode_glb_scene, encode_glb_with_textures,
+    parse_glb,
 };
 pub use ibl::{
     BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,

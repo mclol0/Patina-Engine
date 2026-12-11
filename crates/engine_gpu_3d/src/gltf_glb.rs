@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{MeshData3d, Vertex3d};
@@ -32,6 +32,10 @@ pub const MAX_GLB_IMAGES: u32 = 64;
 pub const MAX_GLB_IMAGE_DIM: u32 = 2048;
 /// Explicit policy cap on decoded RGBA8 bytes per embedded image (`16 MiB`).
 pub const MAX_GLB_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Explicit policy cap on scene graph nodes per `.glb` file.
+pub const MAX_GLB_NODES: u32 = 4096;
+/// Explicit policy cap on scene node hierarchy nesting depth (prevents stack exhaustion).
+pub const MAX_GLB_SCENE_DEPTH: u32 = 64;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -144,14 +148,52 @@ pub struct GlbMaterialTextures3d {
 pub struct GlbPrimitive3d {
     /// Mesh/primitive debug name.
     pub name: String,
+    /// Zero-based glTF `meshes` array index owning this primitive.
+    pub mesh_index: u32,
     /// Parsed triangle mesh with outward normals, UVs, tangents, and optional skin weights.
     pub mesh: MeshData3d,
-    /// Parsed PBR material factors.
+    /// Parsed PBR material factors (including `double_sided`, `alpha_mode`, `opacity`).
     pub material: Material3d,
     /// Image indices into [`GlbAsset3d::images`] referenced by this primitive's material.
     pub textures: GlbMaterialTextures3d,
-    /// Whether the glTF 2.0 material sets `doubleSided: true`.
+    /// Whether the glTF 2.0 material sets `doubleSided: true` (mirrored on `material.double_sided`).
     pub double_sided: bool,
+}
+
+/// One parsed scene-graph node from the glTF 2.0 `nodes` array.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbNode3d {
+    /// Node debug name.
+    pub name: String,
+    /// Zero-based child node indices in [`GlbAsset3d::nodes`].
+    pub children: Vec<u32>,
+    /// Optional zero-based glTF `meshes` index attached to this node.
+    pub mesh_index: Option<u32>,
+    /// Optional zero-based glTF `skins` index attached to this node.
+    pub skin_index: Option<u32>,
+    /// Column-major local-to-parent 4×4 matrix (from explicit `matrix` or composed `T * R * S`).
+    pub local_matrix: [[f32; 4]; 4],
+}
+
+/// One resolved mesh-primitive instance produced by evaluating a glTF 2.0 node hierarchy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbSceneInstance3d {
+    /// Source node index in [`GlbAsset3d::nodes`].
+    pub node_index: u32,
+    /// Source node name.
+    pub node_name: String,
+    /// Index into [`GlbAsset3d::primitives`].
+    pub primitive_index: u32,
+    /// Optional skin index attached to the node.
+    pub skin_index: Option<u32>,
+    /// Composed root-to-world column-major 4×4 matrix (`parent_world * local_matrix`).
+    pub world_matrix: [[f32; 4]; 4],
+    /// Decomposed world translation `[x, y, z]`.
+    pub translation: [f32; 3],
+    /// Decomposed unit world rotation quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Decomposed world scale `[sx, sy, sz]`.
+    pub scale: [f32; 3],
 }
 
 /// Result of importing a glTF 2.0 `.glb` binary asset via [`parse_glb`].
@@ -161,6 +203,10 @@ pub struct GlbAsset3d {
     pub primitives: Vec<GlbPrimitive3d>,
     /// Decoded embedded RGBA8 images (PNG chunks from the `.glb` BIN payload).
     pub images: Vec<GlbImageRgba8>,
+    /// Parsed glTF 2.0 scene-graph nodes with local TRS/matrix transforms and children.
+    pub nodes: Vec<GlbNode3d>,
+    /// Root node indices for the active glTF 2.0 scene (or parentless roots when `scenes` is omitted).
+    pub scene_roots: Vec<u32>,
     /// Optional parsed skeleton (first `skins[0]` entry when present).
     pub skeleton: Option<Skeleton3d>,
     /// Parsed keyframe animation clips referencing `skeleton`.
@@ -250,11 +296,97 @@ impl GlbAsset3d {
             orm_rgba8,
         })
     }
+
+    /// Evaluates the glTF 2.0 scene node hierarchy starting from [`Self::scene_roots`], composing
+    /// parent-to-child transforms into world-space [`GlbSceneInstance3d`] placements.
+    ///
+    /// Guards against cyclic node graphs and excessive recursion depth (`MAX_GLB_SCENE_DEPTH`).
+    pub fn resolve_scene_instances(&self) -> Result<Vec<GlbSceneInstance3d>, GlbError> {
+        let mut out = Vec::new();
+        let mut ancestors = Vec::new();
+        for &root_idx in &self.scene_roots {
+            self.visit_scene_node(root_idx, Mat4::IDENTITY, 0, &mut ancestors, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn visit_scene_node(
+        &self,
+        node_idx: u32,
+        parent_world: Mat4,
+        depth: u32,
+        ancestors: &mut Vec<u32>,
+        out: &mut Vec<GlbSceneInstance3d>,
+    ) -> Result<(), GlbError> {
+        if depth > MAX_GLB_SCENE_DEPTH {
+            return Err(GlbError::TooLarge {
+                context: "glb_scene_depth",
+                actual: u64::from(depth),
+                limit: u64::from(MAX_GLB_SCENE_DEPTH),
+            });
+        }
+        if ancestors.contains(&node_idx) {
+            return Err(GlbError::InvalidJson {
+                detail: format!("cyclic glTF node hierarchy involving node {node_idx}"),
+            });
+        }
+        let n_usize = usize::try_from(node_idx).unwrap_or(usize::MAX);
+        let node = self.nodes.get(n_usize).ok_or(GlbError::OutOfBounds {
+            context: "scene_node_index",
+            requested: u64::from(node_idx),
+            available: u64::try_from(self.nodes.len()).unwrap_or(0),
+        })?;
+        let local = Mat4::from_cols_array_2d(&node.local_matrix);
+        let world = parent_world * local;
+
+        if let Some(mesh_idx) = node.mesh_index {
+            let (scale, rotation, translation) =
+                if world.is_finite() && world.determinant().abs() > 1e-8 {
+                    let (s, r, t) = world.to_scale_rotation_translation();
+                    (s.to_array(), r.normalize().to_array(), t.to_array())
+                } else {
+                    (
+                        [
+                            world.x_axis.truncate().length(),
+                            world.y_axis.truncate().length(),
+                            world.z_axis.truncate().length(),
+                        ],
+                        [0.0, 0.0, 0.0, 1.0],
+                        world.w_axis.truncate().to_array(),
+                    )
+                };
+            for (prim_i, prim) in self.primitives.iter().enumerate() {
+                if prim.mesh_index == mesh_idx {
+                    out.push(GlbSceneInstance3d {
+                        node_index: node_idx,
+                        node_name: node.name.clone(),
+                        primitive_index: u32::try_from(prim_i).unwrap_or(0),
+                        skin_index: node.skin_index,
+                        world_matrix: world.to_cols_array_2d(),
+                        translation,
+                        rotation,
+                        scale,
+                    });
+                }
+            }
+        }
+
+        ancestors.push(node_idx);
+        for &child_idx in &node.children {
+            self.visit_scene_node(child_idx, world, depth.saturating_add(1), ancestors, out)?;
+        }
+        ancestors.pop();
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct GltfRoot {
     asset: GltfAssetMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scene: Option<u32>,
+    #[serde(default)]
+    scenes: Vec<GltfScene>,
     #[serde(default)]
     buffers: Vec<GltfBuffer>,
     #[serde(default, rename = "bufferViews")]
@@ -275,6 +407,14 @@ struct GltfRoot {
     skins: Vec<GltfSkin>,
     #[serde(default)]
     animations: Vec<GltfAnimation>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfScene {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default)]
+    nodes: Vec<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -400,16 +540,34 @@ struct GltfPrimitive {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct GltfNode {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     children: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skin: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matrix: Option<[f32; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     translation: Option<[f32; 3]>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rotation: Option<[f32; 4]>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scale: Option<[f32; 3]>,
+}
+
+impl GltfNode {
+    fn local_mat4(&self) -> Mat4 {
+        if let Some(m) = self.matrix {
+            return Mat4::from_cols_array(&m);
+        }
+        let t = Vec3::from_array(self.translation.unwrap_or([0.0, 0.0, 0.0]));
+        let r = Quat::from_array(self.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0])).normalize();
+        let s = Vec3::from_array(self.scale.unwrap_or([1.0, 1.0, 1.0]));
+        Mat4::from_scale_rotation_translation(s, r, t)
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1239,6 +1397,8 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 if metallic_roughness_image.is_some() || occlusion_image.is_some() {
                     mat.use_orm_maps = true;
                 }
+                let ds = gm.double_sided.unwrap_or(false);
+                mat.double_sided = ds;
                 (
                     mat,
                     GlbMaterialTextures3d {
@@ -1247,7 +1407,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         metallic_roughness_image,
                         occlusion_image,
                     },
-                    gm.double_sided.unwrap_or(false),
+                    ds,
                 )
             } else {
                 (
@@ -1259,6 +1419,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
             primitives.push(GlbPrimitive3d {
                 name: format!("{base_name}_{prim_i}"),
+                mesh_index: u32::try_from(mesh_i).unwrap_or(0),
                 mesh: MeshData3d { vertices, indices },
                 material,
                 textures,
@@ -1266,6 +1427,87 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             });
         }
     }
+
+    // Parse glTF 2.0 scene-graph nodes & active scene root list (enforcing explicit node cap).
+    if u32::try_from(root.nodes.len()).unwrap_or(u32::MAX) > MAX_GLB_NODES {
+        return Err(GlbError::TooLarge {
+            context: "glb_nodes",
+            actual: u64::try_from(root.nodes.len()).unwrap_or(u64::MAX),
+            limit: u64::from(MAX_GLB_NODES),
+        });
+    }
+    let mesh_count_u32 = u32::try_from(root.meshes.len()).unwrap_or(0);
+    let skin_count_u32 = u32::try_from(root.skins.len()).unwrap_or(0);
+    let node_count_u32 = u32::try_from(root.nodes.len()).unwrap_or(0);
+    let mut has_parent = vec![false; root.nodes.len()];
+    let mut parsed_nodes = Vec::with_capacity(root.nodes.len());
+    for (n_i, node) in root.nodes.iter().enumerate() {
+        if let Some(m_idx) = node.mesh
+            && m_idx >= mesh_count_u32
+        {
+            return Err(GlbError::OutOfBounds {
+                context: "node_mesh_index",
+                requested: u64::from(m_idx),
+                available: u64::from(mesh_count_u32),
+            });
+        }
+        if let Some(s_idx) = node.skin
+            && s_idx >= skin_count_u32
+        {
+            return Err(GlbError::OutOfBounds {
+                context: "node_skin_index",
+                requested: u64::from(s_idx),
+                available: u64::from(skin_count_u32),
+            });
+        }
+        for &c_idx in &node.children {
+            if c_idx >= node_count_u32 {
+                return Err(GlbError::OutOfBounds {
+                    context: "node_child_index",
+                    requested: u64::from(c_idx),
+                    available: u64::from(node_count_u32),
+                });
+            }
+            if let Ok(c_u) = usize::try_from(c_idx) {
+                has_parent[c_u] = true;
+            }
+        }
+        parsed_nodes.push(GlbNode3d {
+            name: node.name.clone().unwrap_or_else(|| format!("node_{n_i}")),
+            children: node.children.clone(),
+            mesh_index: node.mesh,
+            skin_index: node.skin,
+            local_matrix: node.local_mat4().to_cols_array_2d(),
+        });
+    }
+    let scene_roots = if !root.scenes.is_empty() {
+        let active_scene_idx = root.scene.unwrap_or(0);
+        let active_scene = root
+            .scenes
+            .get(usize::try_from(active_scene_idx).unwrap_or(usize::MAX))
+            .ok_or(GlbError::OutOfBounds {
+                context: "scene_index",
+                requested: u64::from(active_scene_idx),
+                available: u64::try_from(root.scenes.len()).unwrap_or(0),
+            })?;
+        for &r_idx in &active_scene.nodes {
+            if r_idx >= node_count_u32 {
+                return Err(GlbError::OutOfBounds {
+                    context: "scene_root_node",
+                    requested: u64::from(r_idx),
+                    available: u64::from(node_count_u32),
+                });
+            }
+        }
+        active_scene.nodes.clone()
+    } else {
+        has_parent
+            .iter()
+            .enumerate()
+            .filter(|&(_, &is_child)| !is_child)
+            .map(|(i, _)| u32::try_from(i).unwrap_or(0))
+            .collect()
+    };
 
     // Parse optional first skeleton + node -> joint mapping
     let mut node_to_joint = std::collections::BTreeMap::<u32, u32>::new();
@@ -1394,6 +1636,8 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
     Ok(GlbAsset3d {
         primitives,
         images,
+        nodes: parsed_nodes,
+        scene_roots,
         skeleton,
         animations,
     })
@@ -1591,6 +1835,9 @@ pub fn encode_glb_with_textures(
             nodes.push(GltfNode {
                 name: Some(joint.name.clone()),
                 children: Vec::new(),
+                mesh: None,
+                skin: None,
+                matrix: None,
                 translation: Some(joint.rest_local.translation),
                 rotation: Some(joint.rest_local.rotation),
                 scale: Some(joint.rest_local.scale),
@@ -1716,10 +1963,37 @@ pub fn encode_glb_with_textures(
         bin.push(0);
     }
 
+    // Attach a default scene root node referencing mesh 0 (and skin 0 when skinned).
+    let mut scene_root_nodes: Vec<u32> = Vec::new();
+    if let Some(skel) = skeleton {
+        for (j_i, joint) in skel.joints.iter().enumerate() {
+            if joint.parent.is_none() {
+                scene_root_nodes.push(u32::try_from(j_i).unwrap_or(0));
+            }
+        }
+    }
+    let mesh_node_id = u32::try_from(nodes.len()).unwrap_or(0);
+    nodes.push(GltfNode {
+        name: Some(name.to_owned()),
+        children: Vec::new(),
+        mesh: Some(0),
+        skin: skeleton.map(|_| 0),
+        matrix: None,
+        translation: None,
+        rotation: None,
+        scale: None,
+    });
+    scene_root_nodes.push(mesh_node_id);
+
     let root = GltfRoot {
         asset: GltfAssetMeta {
             version: "2.0".to_owned(),
         },
+        scene: Some(0),
+        scenes: vec![GltfScene {
+            name: Some(format!("{name}_scene")),
+            nodes: scene_root_nodes,
+        }],
         buffers: vec![GltfBuffer {
             byte_length: u64::try_from(bin.len()).unwrap_or(0),
         }],
@@ -1753,7 +2027,7 @@ pub fn encode_glb_with_textures(
                 AlphaMode3d::Mask { cutoff } => Some(cutoff.clamp(0.0, 1.0)),
                 _ => None,
             },
-            double_sided: None,
+            double_sided: material.double_sided.then_some(true),
         }],
         meshes: vec![GltfMesh {
             name: Some(name.to_owned()),
@@ -1769,7 +2043,267 @@ pub fn encode_glb_with_textures(
         animations,
     };
 
-    let mut json = serde_json::to_vec(&root).expect("serialize gltf root");
+    finalize_glb_bytes(&root, &bin)
+}
+
+/// Mesh + material entry for [`encode_glb_scene`].
+#[derive(Debug, Clone, Copy)]
+pub struct GlbSceneMeshInput<'a> {
+    /// Mesh debug name.
+    pub name: &'a str,
+    /// Triangle mesh geometry.
+    pub mesh: &'a MeshData3d,
+    /// Material factors (`base_color`, `metallic`, `roughness`, `alpha_mode`, `double_sided`).
+    pub material: &'a Material3d,
+}
+
+/// Scene-graph node entry for [`encode_glb_scene`].
+#[derive(Debug, Clone, Copy)]
+pub struct GlbSceneNodeInput<'a> {
+    /// Node debug name.
+    pub name: &'a str,
+    /// Optional index into the `meshes` slice passed to [`encode_glb_scene`].
+    pub mesh_index: Option<u32>,
+    /// Optional parent node index inside the `nodes` slice (`None` = root node in `scenes[0]`).
+    pub parent: Option<u32>,
+    /// Local translation `[x, y, z]`.
+    pub translation: [f32; 3],
+    /// Local unit quaternion rotation `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Local scale `[sx, sy, sz]`.
+    pub scale: [f32; 3],
+}
+
+/// Encodes a multi-mesh, multi-node hierarchical glTF 2.0 `.glb` v2 scene (preserving parent-child
+/// node transforms, per-mesh PBR/alpha/`doubleSided` materials, and `scenes[0]` roots).
+#[must_use]
+pub fn encode_glb_scene(
+    meshes_in: &[GlbSceneMeshInput<'_>],
+    nodes_in: &[GlbSceneNodeInput<'_>],
+) -> Vec<u8> {
+    let mut bin = Vec::<u8>::new();
+    let mut buffer_views = Vec::<GltfBufferView>::new();
+    let mut accessors = Vec::<GltfAccessor>::new();
+    let mut materials = Vec::<GltfMaterial>::with_capacity(meshes_in.len());
+    let mut meshes = Vec::<GltfMesh>::with_capacity(meshes_in.len());
+
+    let push_accessor = |bin: &mut Vec<u8>,
+                         bvs: &mut Vec<GltfBufferView>,
+                         accs: &mut Vec<GltfAccessor>,
+                         raw: &[u8],
+                         comp_ty: u32,
+                         count: u32,
+                         acc_ty: &str|
+     -> u32 {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
+        bin.extend_from_slice(raw);
+        let byte_length = u64::try_from(raw.len()).unwrap_or(0);
+        let bv_idx = u32::try_from(bvs.len()).unwrap_or(0);
+        bvs.push(GltfBufferView {
+            buffer: 0,
+            byte_offset,
+            byte_length,
+            byte_stride: None,
+        });
+        let acc_idx = u32::try_from(accs.len()).unwrap_or(0);
+        accs.push(GltfAccessor {
+            buffer_view: Some(bv_idx),
+            byte_offset: 0,
+            component_type: comp_ty,
+            count,
+            accessor_type: acc_ty.to_owned(),
+            min: None,
+            max: None,
+        });
+        acc_idx
+    };
+
+    for (m_i, entry) in meshes_in.iter().enumerate() {
+        let vcount = u32::try_from(entry.mesh.vertices.len()).unwrap_or(0);
+        let icount = u32::try_from(entry.mesh.indices.len()).unwrap_or(0);
+        let pos_bytes: Vec<u8> = entry
+            .mesh
+            .vertices
+            .iter()
+            .flat_map(|v| bytemuck::bytes_of(&v.position).iter().copied())
+            .collect();
+        let norm_bytes: Vec<u8> = entry
+            .mesh
+            .vertices
+            .iter()
+            .flat_map(|v| bytemuck::bytes_of(&v.normal).iter().copied())
+            .collect();
+        let uv_bytes: Vec<u8> = entry
+            .mesh
+            .vertices
+            .iter()
+            .flat_map(|v| bytemuck::bytes_of(&v.uv).iter().copied())
+            .collect();
+        let tan_bytes: Vec<u8> = entry
+            .mesh
+            .vertices
+            .iter()
+            .flat_map(|v| bytemuck::bytes_of(&v.tangent).iter().copied())
+            .collect();
+        let idx_bytes: Vec<u8> = entry
+            .mesh
+            .indices
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+
+        let pos_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &pos_bytes,
+            COMP_FLOAT,
+            vcount,
+            "VEC3",
+        );
+        let norm_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &norm_bytes,
+            COMP_FLOAT,
+            vcount,
+            "VEC3",
+        );
+        let uv_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &uv_bytes,
+            COMP_FLOAT,
+            vcount,
+            "VEC2",
+        );
+        let tan_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &tan_bytes,
+            COMP_FLOAT,
+            vcount,
+            "VEC4",
+        );
+        let idx_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &idx_bytes,
+            COMP_UNSIGNED_INT,
+            icount,
+            "SCALAR",
+        );
+
+        let mut attributes = std::collections::BTreeMap::new();
+        attributes.insert("POSITION".to_owned(), pos_acc);
+        attributes.insert("NORMAL".to_owned(), norm_acc);
+        attributes.insert("TEXCOORD_0".to_owned(), uv_acc);
+        attributes.insert("TANGENT".to_owned(), tan_acc);
+
+        let mat = entry.material;
+        materials.push(GltfMaterial {
+            name: Some(format!("{}_mat", entry.name)),
+            pbr_metallic_roughness: Some(GltfPbrMr {
+                base_color_factor: Some([
+                    mat.base_color[0],
+                    mat.base_color[1],
+                    mat.base_color[2],
+                    mat.opacity.clamp(0.0, 1.0),
+                ]),
+                base_color_texture: None,
+                metallic_factor: Some(mat.metallic),
+                roughness_factor: Some(mat.roughness),
+                metallic_roughness_texture: None,
+            }),
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_factor: Some(mat.emissive_or_rim),
+            alpha_mode: match mat.alpha_mode {
+                AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
+                AlphaMode3d::Mask { .. } => Some("MASK".to_owned()),
+                AlphaMode3d::Blend => Some("BLEND".to_owned()),
+            },
+            alpha_cutoff: match mat.alpha_mode {
+                AlphaMode3d::Mask { cutoff } => Some(cutoff.clamp(0.0, 1.0)),
+                _ => None,
+            },
+            double_sided: mat.double_sided.then_some(true),
+        });
+        meshes.push(GltfMesh {
+            name: Some(entry.name.to_owned()),
+            primitives: vec![GltfPrimitive {
+                attributes,
+                indices: Some(idx_acc),
+                material: Some(u32::try_from(m_i).unwrap_or(0)),
+                mode: Some(4),
+            }],
+        });
+    }
+
+    let mut nodes: Vec<GltfNode> = nodes_in
+        .iter()
+        .map(|n| GltfNode {
+            name: Some(n.name.to_owned()),
+            children: Vec::new(),
+            mesh: n.mesh_index,
+            skin: None,
+            matrix: None,
+            translation: Some(n.translation),
+            rotation: Some(n.rotation),
+            scale: Some(n.scale),
+        })
+        .collect();
+    let mut scene_roots = Vec::new();
+    for (n_i, n_in) in nodes_in.iter().enumerate() {
+        let n_u32 = u32::try_from(n_i).unwrap_or(0);
+        if let Some(p_idx) = n_in.parent
+            && let Ok(p_u) = usize::try_from(p_idx)
+            && let Some(parent_node) = nodes.get_mut(p_u)
+        {
+            parent_node.children.push(n_u32);
+        } else {
+            scene_roots.push(n_u32);
+        }
+    }
+
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let root = GltfRoot {
+        asset: GltfAssetMeta {
+            version: "2.0".to_owned(),
+        },
+        scene: Some(0),
+        scenes: vec![GltfScene {
+            name: Some("scene_0".to_owned()),
+            nodes: scene_roots,
+        }],
+        buffers: vec![GltfBuffer {
+            byte_length: u64::try_from(bin.len()).unwrap_or(0),
+        }],
+        buffer_views,
+        accessors,
+        images: Vec::new(),
+        textures: Vec::new(),
+        materials,
+        meshes,
+        nodes,
+        skins: Vec::new(),
+        animations: Vec::new(),
+    };
+    finalize_glb_bytes(&root, &bin)
+}
+
+fn finalize_glb_bytes(root: &GltfRoot, bin: &[u8]) -> Vec<u8> {
+    let mut json = serde_json::to_vec(root).expect("serialize gltf root");
     while !json.len().is_multiple_of(4) {
         json.push(b' ');
     }
@@ -1786,7 +2320,7 @@ pub fn encode_glb_with_textures(
 
     out.extend_from_slice(&u32::try_from(bin.len()).unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
-    out.extend_from_slice(&bin);
+    out.extend_from_slice(bin);
     out
 }
 
@@ -1922,6 +2456,105 @@ mod tests {
         assert!(matches!(
             parse_glb(&corrupt_png_glb),
             Err(GlbError::InvalidChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn glb_scene_hierarchy_composes_parent_child_transforms_preserves_double_sided_and_rejects_cycles()
+     {
+        let cube = crate::geometry::generate_box([0.5, 0.5, 0.5]);
+        let banner_mat = Material3d::pbr([0.92, 0.24, 0.36], 0.05, 0.55).with_double_sided(true);
+        let base_mat = Material3d::pbr([0.35, 0.42, 0.55], 0.3, 0.6);
+
+        let rot90_y = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array();
+        let glb = encode_glb_scene(
+            &[
+                GlbSceneMeshInput {
+                    name: "pedestal",
+                    mesh: &cube,
+                    material: &base_mat,
+                },
+                GlbSceneMeshInput {
+                    name: "banner",
+                    mesh: &cube,
+                    material: &banner_mat,
+                },
+            ],
+            &[
+                GlbSceneNodeInput {
+                    name: "root_group",
+                    mesh_index: None,
+                    parent: None,
+                    translation: [10.0, 2.0, -3.0],
+                    rotation: rot90_y,
+                    scale: [2.0, 2.0, 2.0],
+                },
+                GlbSceneNodeInput {
+                    name: "pedestal_node",
+                    mesh_index: Some(0),
+                    parent: Some(0),
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+                GlbSceneNodeInput {
+                    name: "banner_child",
+                    mesh_index: Some(1),
+                    parent: Some(1),
+                    translation: [1.0, 0.5, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [0.5, 1.0, 0.5],
+                },
+            ],
+        );
+
+        let parsed = parse_glb(&glb).expect("hierarchical scene GLB must parse cleanly");
+        assert_eq!(parsed.primitives.len(), 2);
+        assert!(!parsed.primitives[0].material.double_sided);
+        assert!(parsed.primitives[1].material.double_sided);
+        assert!(parsed.primitives[1].double_sided);
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.scene_roots, vec![0]);
+
+        let instances = parsed
+            .resolve_scene_instances()
+            .expect("acyclic scene must resolve cleanly");
+        assert_eq!(instances.len(), 2);
+
+        // Pedestal sits at root_group origin [10, 2, -3] with scale [2, 2, 2].
+        let ped = &instances[0];
+        assert_eq!(ped.node_name, "pedestal_node");
+        assert_eq!(ped.primitive_index, 0);
+        assert!((ped.translation[0] - 10.0).abs() < 1e-4);
+        assert!((ped.translation[1] - 2.0).abs() < 1e-4);
+        assert!((ped.translation[2] - (-3.0)).abs() < 1e-4);
+
+        // Banner child local [1, 0.5, 0] rotated +90 deg around Y -> [0, 0.5, -1], scaled 2x -> [0, 1, -2],
+        // added to root [10, 2, -3] => [10.0, 3.0, -5.0]!
+        let ban = &instances[1];
+        assert_eq!(ban.node_name, "banner_child");
+        assert_eq!(ban.primitive_index, 1);
+        assert!(
+            (ban.translation[0] - 10.0).abs() < 1e-4
+                && (ban.translation[1] - 3.0).abs() < 1e-4
+                && (ban.translation[2] - (-5.0)).abs() < 1e-4,
+            "expected composed world translation [10, 3, -5], got {:?}",
+            ban.translation
+        );
+        assert!(
+            (ban.scale[0] - 1.0).abs() < 1e-4
+                && (ban.scale[1] - 2.0).abs() < 1e-4
+                && (ban.scale[2] - 1.0).abs() < 1e-4,
+            "expected composed world scale [1, 2, 1], got {:?}",
+            ban.scale
+        );
+
+        // Injecting a cycle into parsed.nodes must fail cleanly instead of looping or overflowing stack!
+        let mut cyclic = parsed;
+        cyclic.nodes[2].children.push(0);
+        assert!(matches!(
+            cyclic.resolve_scene_instances(),
+            Err(GlbError::InvalidJson { .. })
         ));
     }
 }
