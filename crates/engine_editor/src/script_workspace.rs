@@ -477,7 +477,8 @@ impl ScriptDocument {
     #[cfg(not(target_arch = "wasm32"))]
     fn save_under(&mut self, root: &Path) -> Result<(), String> {
         use std::io::Write;
-        let path = root.join(&self.asset_path);
+        let path = engine_scene::project_path::confined_join(root, &self.asset_path)
+            .map_err(|reason| format!("Not saving script `{}`: {reason}.", self.asset_path))?;
         engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
             .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
         self.mark_saved();
@@ -761,7 +762,12 @@ impl ScriptWorkspaceState {
     }
 
     /// Opens `asset_path` inside `WorkspaceSurface::Script` beside/in place of the Map.
+    /// A path outside the project is refused: nothing opens, and a warning is logged.
     pub fn open_script(&mut self, asset_path: &str, owner: Option<SceneEntityId>) {
+        if let Err(reason) = engine_scene::project_path::validate_rel(asset_path) {
+            log::warn!("Not opening script `{asset_path}`: {reason}.");
+            return;
+        }
         if !self.documents.contains_key(asset_path) {
             let doc = ScriptDocument::new(
                 asset_path.to_owned(),
@@ -989,7 +995,10 @@ impl ScriptWorkspaceState {
         referenced_assets: impl IntoIterator<Item = &'a str>,
     ) {
         for rel in referenced_assets {
-            let full = root.join(rel);
+            // A scene from an untrusted project may name any path; read only inside it.
+            let Ok(full) = engine_scene::project_path::confined_join(root, rel) else {
+                continue;
+            };
             if let Ok(text) = std::fs::read_to_string(&full) {
                 let doc = ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
                 self.documents.insert(rel.to_owned(), doc);

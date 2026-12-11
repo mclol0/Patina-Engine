@@ -1102,8 +1102,22 @@ impl WgpuViewportRenderer {
             #[cfg(not(target_arch = "wasm32"))]
             let resolved_file = {
                 let scene_dir = studio.scene_path.parent().unwrap_or_else(|| Path::new("."));
-                let direct = scene_dir.join(stem_or_rel);
-                if direct.is_file() {
+                // A path the scene names is relative to its folder and may climb to the
+                // project folder, never past it: a scene must not show files from elsewhere.
+                let direct = root_opt.as_ref().and_then(|root| {
+                    let base = scene_dir
+                        .strip_prefix(root)
+                        .ok()?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let rel = engine_scene::project_path::resolve_rel(
+                        &base,
+                        &stem_or_rel.replace('\\', "/"),
+                    )
+                    .ok()?;
+                    engine_scene::project_path::confined_join(root, &rel).ok()
+                });
+                if let Some(direct) = direct.filter(|p| p.is_file()) {
                     Some(direct)
                 } else if let Some(ref root) = root_opt {
                     let norm = stem_or_rel.replace('\\', "/").to_ascii_lowercase();

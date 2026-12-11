@@ -34,6 +34,7 @@ pub mod persistence;
 pub mod preview;
 #[cfg(not(target_family = "wasm"))]
 pub mod project;
+pub mod project_path;
 #[cfg(not(target_family = "wasm"))]
 mod project_prefabs;
 mod proxy;

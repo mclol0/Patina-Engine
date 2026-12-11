@@ -219,13 +219,23 @@ impl FieldSpec {
                     fail("expected 4 channels [r, g, b, a] in 0.0..=1.0".into())
                 }
             }
-            FieldKind::String | FieldKind::Text | FieldKind::Asset { .. } => {
+            FieldKind::String | FieldKind::Text => {
                 if val.is_string() {
                     Ok(())
                 } else {
                     fail("expected a string".into())
                 }
             }
+            // An asset is a file inside the project (or none); a scene must not point a
+            // read, a save or a delete at anything else.
+            FieldKind::Asset { .. } => match val.as_str() {
+                None => fail("expected a project-relative path string".into()),
+                Some("") => Ok(()),
+                Some(path) => match crate::project_path::validate_rel(path) {
+                    Ok(()) => Ok(()),
+                    Err(reason) => fail(reason),
+                },
+            },
             FieldKind::Enum(variants) => {
                 let Some(s) = val.as_str() else {
                     return fail("expected an enum string".into());

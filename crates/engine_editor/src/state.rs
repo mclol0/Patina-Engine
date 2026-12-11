@@ -2590,6 +2590,25 @@ impl StudioState {
                 reason: "use a PNG path relative to the scene".into(),
             });
         }
+        // Relative to the scene's folder; it may climb to the project folder, not past it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !path.is_empty()
+            && let Some(root) = self.files.project_root.clone()
+            && let Some(base) = self
+                .scene_path
+                .parent()
+                .and_then(|dir| dir.strip_prefix(&root).ok())
+            && let Err(reason) = engine_scene::project_path::resolve_rel(
+                &base.to_string_lossy().replace('\\', "/"),
+                &path,
+            )
+        {
+            return Err(SceneSdkError::ValidationFailed {
+                component: name,
+                field: "tileset_rel_path".into(),
+                reason,
+            });
+        }
         let path = (!path.is_empty()).then_some(path);
         if self
             .doc
@@ -3296,6 +3315,8 @@ impl StudioState {
                         .replace('\\', "/"),
                 )
             })
+            // Only files inside the project are loaded or listed; validation reports the rest.
+            .filter(|asset| engine_scene::project_path::validate_rel(asset).is_ok())
             .collect()
     }
 
@@ -4313,6 +4334,12 @@ impl StudioState {
 
     /// Opens `asset_path` in the Script Workspace for `entity_id` (and registers/focuses its persistent Document Tab!).
     pub fn open_script_for_entity(&mut self, entity_id: SceneEntityId, asset_path: &str) {
+        if self
+            .check_project_rel(&asset_path.replace('\\', "/"))
+            .is_err()
+        {
+            return;
+        }
         self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
         self.files.register_script_entry(asset_path, false);
@@ -4960,7 +4987,7 @@ end
                     self.scripts.surface = WorkspaceSurface::Map;
                 }
             }
-        } else if norm.ends_with(".pscript") {
+        } else if norm.ends_with(".pscript") && self.check_project_rel(&norm).is_ok() {
             self.files.register_script_entry(&norm, false);
             self.files.open_or_focus_tab(OpenTabKind::Script {
                 rel_path: norm.clone(),
@@ -5427,6 +5454,34 @@ end
         deps
     }
 
+    /// `root.join(rel)` once `rel` is a path inside the project (see
+    /// [`engine_scene::project_path::confined_join`]); otherwise a validation error, also shown
+    /// in the banner.
+    fn project_file_path(
+        &mut self,
+        root: &std::path::Path,
+        rel: &str,
+    ) -> Result<std::path::PathBuf, SceneSdkError> {
+        engine_scene::project_path::confined_join(root, rel)
+            .map_err(|reason| self.project_path_error(reason))
+    }
+
+    /// Check that `rel` names a file inside the project, as [`Self::project_file_path`] does
+    /// without a folder on disk.
+    fn check_project_rel(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        engine_scene::project_path::validate_rel(rel)
+            .map_err(|reason| self.project_path_error(reason))
+    }
+
+    fn project_path_error(&mut self, reason: String) -> SceneSdkError {
+        self.last_error_banner = Some(format!("Project files stay inside the project: {reason}."));
+        SceneSdkError::ValidationFailed {
+            component: "project".to_owned(),
+            field: "rel_path".to_owned(),
+            reason,
+        }
+    }
+
     /// Creates a new `.pscript` file inside the project (`behaviors/...`), writing to `project_root`
     /// when open on disk and recording a reversible `FileUndoRecord::Created` action!
     pub fn create_project_script(&mut self, rel_path: &str) -> Result<String, SceneSdkError> {
@@ -5440,6 +5495,7 @@ end
         if !norm.contains('/') {
             norm = format!("behaviors/{norm}");
         }
+        self.check_project_rel(&norm)?;
         if self.files.entries.contains_key(&norm) {
             let msg = format!("A project file already exists at `{norm}`.");
             self.last_error_banner = Some(msg.clone());
@@ -5450,8 +5506,8 @@ end
         #[cfg(target_arch = "wasm32")]
         let wrote_disk = false;
         #[cfg(not(target_arch = "wasm32"))]
-        let wrote_disk = if let Some(ref root) = self.files.project_root {
-            let full = root.join(&norm);
+        let wrote_disk = if let Some(root) = self.files.project_root.clone() {
+            let full = self.project_file_path(&root, &norm)?;
             if full.exists() {
                 let msg = format!("File `{}` already exists on disk.", full.display());
                 self.last_error_banner = Some(msg.clone());
@@ -5554,6 +5610,8 @@ end
         if old_norm == new_norm {
             return Ok(new_norm);
         }
+        self.check_project_rel(&old_norm)?;
+        self.check_project_rel(&new_norm)?;
         let Some(old_entry) = self.files.entries.get(&old_norm).cloned() else {
             let msg = format!("Project file `{old_norm}` not found.");
             self.last_error_banner = Some(msg.clone());
@@ -5715,6 +5773,7 @@ end
     /// Moves `rel_path` to recoverable Trash (`studio-project-files.md` §3), preserving undo state!
     pub fn trash_project_file(&mut self, rel_path: &str) -> Result<(), SceneSdkError> {
         let norm = rel_path.trim().replace('\\', "/");
+        self.check_project_rel(&norm)?;
         let Some(entry) = self.files.entries.get(&norm).cloned() else {
             let msg = format!("Project file `{norm}` not found.");
             self.last_error_banner = Some(msg.clone());
@@ -5734,8 +5793,8 @@ end
         #[cfg(target_arch = "wasm32")]
         let disk_bytes: Option<Vec<u8>> = None;
         #[cfg(not(target_arch = "wasm32"))]
-        let disk_bytes = if let Some(ref root) = self.files.project_root {
-            let full = root.join(&norm);
+        let disk_bytes = if let Some(root) = self.files.project_root.clone() {
+            let full = self.project_file_path(&root, &norm)?;
             if full.exists() {
                 let bytes = std::fs::read(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
                 std::fs::remove_file(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
@@ -5809,11 +5868,12 @@ end
                 wrote_disk,
             } => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if wrote_disk && let Some(ref root) = self.files.project_root {
-                    let full = root.join(&rel_path);
-                    if full.exists() {
-                        let _ = std::fs::remove_file(&full);
-                    }
+                if wrote_disk
+                    && let Some(root) = self.files.project_root.clone()
+                    && let Ok(full) = engine_scene::project_path::confined_join(&root, &rel_path)
+                    && full.exists()
+                {
+                    let _ = std::fs::remove_file(&full);
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = wrote_disk;
@@ -5886,8 +5946,8 @@ end
                 entry.is_missing = false;
                 let rel = entry.rel_path.clone();
                 #[cfg(not(target_arch = "wasm32"))]
-                if let (Some(root), Some(bytes)) = (&self.files.project_root, &disk_bytes) {
-                    let full = root.join(&rel);
+                if let (Some(root), Some(bytes)) = (self.files.project_root.clone(), &disk_bytes) {
+                    let full = self.project_file_path(&root, &rel)?;
                     if let Some(parent) = full.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| SceneSdkError::Io(e.to_string()))?;
