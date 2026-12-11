@@ -42,6 +42,7 @@ pub mod gltf_glb;
 pub mod ibl;
 pub mod renderer3d;
 pub mod skinning;
+pub mod ssao;
 pub mod textures;
 
 pub use camera3d::{Camera3d, DirectionalLight3d, PointLight3d, normal_matrix_from_model};
@@ -79,6 +80,10 @@ pub use renderer3d::{
 pub use skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
     SkinPalette3d, generate_articulated_pillar, pack_joint_indices, pack_joint_weights,
+};
+pub use ssao::{
+    SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
+    SsaoUniform3d,
 };
 pub use textures::{
     PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,

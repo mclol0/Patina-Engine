@@ -232,6 +232,8 @@ fn build_showcase_scene(
         tonemap_mode: TonemapMode::AcesFitted,
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
+        ssao_radius: 0.90,
+        ssao_intensity: 1.15,
         debug_view: DebugView3d::Lit,
         custom_sh_irradiance: None,
         skin_palette,
@@ -402,6 +404,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             height,
             shadow_map_size: 512,
             enable_shadows: true,
+            enable_ssao: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 1,
@@ -423,6 +426,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert_eq!(stats.cluster_count, CLUSTER_COUNT);
     assert_eq!(stats.active_point_lights, 4);
     assert!(stats.shadows_enabled);
+    assert!(stats.ssao_enabled);
     assert!(stats.cel_outlines_enabled);
     assert!(stats.bloom_enabled);
     assert_eq!(stats.msaa_samples, 1);
@@ -668,6 +672,37 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         "[gpu_3d_proof] spec_ibl_ok: debug_bright_px={spec_bright_px} warm_env_shifted_px={spec_ibl_shifted_px}"
     );
 
+    // 3d. Live half-res SSAO contact-occlusion proof (DebugView3d::Ssao)
+    let mut ssao_dbg_scene = scene_origin.clone();
+    ssao_dbg_scene.debug_view = DebugView3d::Ssao;
+    let _ = renderer
+        .render_frame(&mut gpu, &ssao_dbg_scene, None)
+        .unwrap();
+    let ssao_dbg_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let ssao_crevice_px = ssao_dbg_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 215 && px[0].abs_diff(px[1]) <= 2 && px[1].abs_diff(px[2]) <= 2)
+        .count();
+    let ssao_unoccluded_px = ssao_dbg_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 240 && px[1] > 240 && px[2] > 240)
+        .count();
+    eprintln!(
+        "[gpu_3d_proof] ssao_ok: crevice_px={ssao_crevice_px} unoccluded_px={ssao_unoccluded_px}"
+    );
+    assert!(
+        ssao_crevice_px > 500,
+        "expected > 500 darkened SSAO contact crevice pixels, got {ssao_crevice_px}"
+    );
+    assert!(
+        ssao_unoccluded_px > 5000,
+        "expected > 5000 open unoccluded pixels in SSAO view, got {ssao_unoccluded_px}"
+    );
+
     // 4. Live GPU skeletal skinning proof (rest t=0.0 vs bent t=0.5) in BOTH Forward+CelOutline
     //    AND ShadowFactor (proving cast directional shadows deform with the skeleton!).
     let scene_rest = build_showcase_scene(&assets, [0.0, 0.0, 0.0], 0.0);
@@ -869,6 +904,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 height,
                 shadow_map_size: 512,
                 enable_shadows: true,
+                enable_ssao: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
                 msaa_samples: 1,
@@ -910,6 +946,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             height,
             shadow_map_size: 512,
             enable_shadows: true,
+            enable_ssao: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 4,
@@ -960,6 +997,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 height,
                 shadow_map_size: 512,
                 enable_shadows: true,
+                enable_ssao: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
                 msaa_samples: 1,
@@ -988,6 +1026,75 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .unwrap_or(0);
         assert!(max_diff <= 1);
         cpu_renderer.destroy(&mut gpu).unwrap();
+    }
+
+    // 8b. Removable Ssao3dFeature proof (enable_ssao = false binds neutral AO = 1.0 fallback)
+    {
+        let mut no_ssao_renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width,
+                height,
+                shadow_map_size: 512,
+                enable_shadows: true,
+                enable_ssao: false,
+                enable_cel_outlines: true,
+                enable_bloom: true,
+                msaa_samples: 1,
+                force_cpu_clusters: false,
+                force_cpu_culling: false,
+                force_table_mode: None,
+                present_format: None,
+            },
+        )
+        .unwrap();
+        let ns_assets = upload_assets(&mut no_ssao_renderer, &mut gpu);
+        let ns_scene = build_showcase_scene(&ns_assets, [0.0, 0.0, 0.0], 0.5);
+        let (ns_stats, _) = no_ssao_renderer
+            .render_frame(&mut gpu, &ns_scene, None)
+            .unwrap();
+        assert!(!ns_stats.ssao_enabled);
+        assert!(!ns_stats.active_features.iter().any(|f| f == "ssao_3d"));
+        let no_ssao_lit_rgba = gpu
+            .readback_rgba8(no_ssao_renderer.ldr_output_texture())
+            .unwrap();
+        let ssao_darkened_lit_px = origin_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(no_ssao_lit_rgba.as_chunks::<4>().0.iter())
+            .filter(|(with_ao, no_ao)| {
+                no_ao[0] > with_ao[0].saturating_add(5)
+                    || no_ao[1] > with_ao[1].saturating_add(5)
+                    || no_ao[2] > with_ao[2].saturating_add(5)
+            })
+            .count();
+        assert!(
+            ssao_darkened_lit_px > 200,
+            "active Ssao3dFeature must visibly darken > 200 PBR crevice pixels vs disabled SSAO, got {ssao_darkened_lit_px}"
+        );
+        let mut ns_dbg = ns_scene;
+        ns_dbg.debug_view = DebugView3d::Ssao;
+        let _ = no_ssao_renderer
+            .render_frame(&mut gpu, &ns_dbg, None)
+            .unwrap();
+        let ns_dbg_rgba = gpu
+            .readback_rgba8(no_ssao_renderer.ldr_output_texture())
+            .unwrap();
+        let min_white_ao = ns_dbg_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 250 && px[1] > 250 && px[2] > 250)
+            .count();
+        assert!(
+            min_white_ao > 20_000,
+            "disabled SSAO fallback must bind neutral 1.0 across geometry, got {min_white_ao}"
+        );
+        eprintln!(
+            "[gpu_3d_proof] ssao_removable_ok: darkened_lit_px={ssao_darkened_lit_px} neutral_fallback_px={min_white_ao}"
+        );
+        no_ssao_renderer.destroy(&mut gpu).unwrap();
     }
 
     // 9. Clean teardown check: zero leaked GPU handles!

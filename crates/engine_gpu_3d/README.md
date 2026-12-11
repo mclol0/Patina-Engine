@@ -29,10 +29,13 @@
 - **Physically-Based Diffuse + Split-Sum Specular IBL (`ibl.rs`, `renderer3d.rs`):**
   - **Diffuse IBL (`ShIrradianceL2`):** pre-convolves sky/horizon/ground/sun radiance (or any custom `ShIrradianceL2::project` probe) via deterministic 256-point Fibonacci-sphere quadrature into 9 RGB coefficients (`144` bytes `Pod`).
   - **Specular IBL (`PrefilteredEnvMap3d` + `BrdfLut3d`):** 5-mip `64×64` octahedral GGX prefiltered environment map (`roughness = 0.0..=1.0`, smooth hardware-filterable Reinhard HDR-in-RGBA8 encoding uploaded via `write_texture_2d_mip`) paired with a `64×64` Karis/UE4 split-sum GGX BRDF integration LUT (`Rgba8Unorm`), swappable live via `Renderer3d::set_environment_ibl` and restored across device loss on all tiers (Vulkan, WebGPU, GL, and WebGL2).
-- **Coarse Removable `RenderFeature` Plugins (`RenderFeatureRegistry`):** `DirectionalShadow3dFeature`, `CelOutline3dFeature`, `HdrBloom3dFeature` — all 8 optional subsets validated on both Tier0 and Tier3.
-- **Live `DebugView3d` Modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, `ShadowFactor`, `ShadowCascades`, and `SpecularIbl`.
+- **Removable Half-Resolution Screen-Space Ambient Occlusion (`Ssao3dFeature`, `ssao.rs`):**
+  - Renders a half-res 1× View-Space Normal (octahedral `.rg`) + 16-bit Packed Linear Depth (`.ba`) prepass in `Rgba8Unorm` (with GPU skeletal skinning + GPU/CPU frustum culling), followed by a 12-tap Interleaved-Gradient-Noise rotated Vogel-spiral horizon SSAO pass and a separable 5-tap depth-aware bilateral blur.
+  - Works identically across MSAA 4× & MSAA 1× and across Vulkan, WebGPU, GL, and WebGL2 (`GLSL ES 3.00`); disabling `enable_ssao` binds a 1×1 neutral `AO = 1.0` fallback with zero shader permutations.
+- **Coarse Removable `RenderFeature` Plugins (`RenderFeatureRegistry`):** `DirectionalShadow3dFeature`, `Ssao3dFeature`, `CelOutline3dFeature`, `HdrBloom3dFeature` — all 16 optional subsets validated on both Tier0 and Tier3.
+- **Live `DebugView3d` Modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, `ShadowFactor`, `ShadowCascades`, `SpecularIbl`, and `Ssao`.
 - **Live viewport resize & handle-preserving device-loss recovery (`renderer3d.rs`):** `Renderer3d::resize(gpu, w, h)` reallocates only viewport-dependent targets (HDR/MSAA/depth/bloom/LDR) with zero mesh/texture/pipeline reloads and zero leaked handles; `GpuDevice::recreate_device_blocking()` recovers the entire live 3D renderer (including `NativeBindingArray`, embedded `.glb` PNG textures, meshes, CSM, bloom, and compute pipelines) and reproduces bit-identical frames without rebuilding `Renderer3d`.
-- **Naga shader-contract + live 32-bit Wasm pointer-width verification:** all 11 3D WGSL shaders + 15 GPU structs validated via `naga-validate` (including GLSL ES 3.00 for Tier0, `FRUSTUM_CULL_COMPUTE_WGSL` + `DrawIndexedIndirectArgs` for Tier1+, and `enable wgpu_binding_array;` for Tier3); cross-width golden digest (`0x448f940ec9ef8365`) + `> 4 GiB` `u64` `RingAllocator` arithmetic verified at runtime on both 64-bit native and 32-bit Chromium Wasm.
+- **Naga shader-contract + live 32-bit Wasm pointer-width verification:** all 14 3D WGSL shaders + 17 GPU structs validated via `naga-validate` (including GLSL ES 3.00 for Tier0, `FRUSTUM_CULL_COMPUTE_WGSL` + `DrawIndexedIndirectArgs` for Tier1+, and `enable wgpu_binding_array;` for Tier3); cross-width golden digest (`0xaadf5b98a87e232b`) + `> 4 GiB` `u64` `RingAllocator` arithmetic verified at runtime on both 64-bit native and 32-bit Chromium Wasm.
 
 ## Explicitly NOT Done Yet
 
@@ -40,5 +43,5 @@
 - GPU frustum culling uses 1 `draw_indexed_indirect` call per submitted item (multi-draw-indirect / compacted single MDI buffer + Hi-Z occlusion culling are not wired yet).
 - No morph targets / blend shapes, IK solvers, or animation state-machine crossfading yet.
 - CSM uses 2 cascades (not 4), and Specular IBL prefiltering currently runs deterministically on CPU for sky/procedural probes rather than baking dynamic runtime cubemaps on GPU.
-- No SSAO or screen-space reflections yet.
+- No screen-space reflections (SSR) yet.
 - No Studio/MCP command integration or replacement of legacy `engine_render` yet (intentionally isolated until the lean graphics layer is proven and approved).

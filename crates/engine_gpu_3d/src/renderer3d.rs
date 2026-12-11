@@ -37,6 +37,10 @@ use crate::ibl::{
     ShIrradianceL2,
 };
 use crate::skinning::SkinPalette3d;
+use crate::ssao::{
+    SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
+    SsaoUniform3d,
+};
 use crate::textures::PbrTextureSet;
 
 /// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`13,312` bytes UBO).
@@ -279,6 +283,8 @@ pub enum DebugView3d {
     ShadowCascades,
     /// Live Split-Sum GGX prefiltered specular IBL reflection contribution (PBR surfaces).
     SpecularIbl,
+    /// Live half-resolution bilateral-blurred Screen-Space Ambient Occlusion factor (`0..1`).
+    Ssao,
 }
 
 impl DebugView3d {
@@ -291,6 +297,7 @@ impl DebugView3d {
             Self::ShadowFactor => 4.0,
             Self::ShadowCascades => 5.0,
             Self::SpecularIbl => 6.0,
+            Self::Ssao => 7.0,
         }
     }
 
@@ -532,6 +539,10 @@ pub struct Scene3d {
     pub bloom_threshold: f32,
     /// Additive bloom composite strength (`0.0` = off, default `0.35`).
     pub bloom_intensity: f32,
+    /// World-space sampling radius in meters for [`Ssao3dFeature`] (default `0.80`).
+    pub ssao_radius: f32,
+    /// Occlusion strength multiplier for [`Ssao3dFeature`] (`0.0` = neutral, default `1.40`).
+    pub ssao_intensity: f32,
     /// Live diagnostic/visualization mode (default [`DebugView3d::Lit`]).
     pub debug_view: DebugView3d,
     /// Optional custom Order-2 SH environment irradiance probe (`None` auto-projects from sky/sun/ground).
@@ -556,6 +567,8 @@ impl Default for Scene3d {
             tonemap_mode: TonemapMode::AcesFitted,
             bloom_threshold: 0.95,
             bloom_intensity: 0.35,
+            ssao_radius: 0.90,
+            ssao_intensity: 1.15,
             debug_view: DebugView3d::Lit,
             custom_sh_irradiance: None,
             skin_palette: SkinPalette3d::default(),
@@ -576,6 +589,8 @@ pub struct Renderer3dConfig {
     pub shadow_map_size: u32,
     /// Whether [`DirectionalShadow3dFeature`] is registered and active.
     pub enable_shadows: bool,
+    /// Whether [`Ssao3dFeature`] (half-res screen-space ambient occlusion) is registered and active.
+    pub enable_ssao: bool,
     /// Whether [`CelOutline3dFeature`] (inverted-hull ink outlines) is registered and active.
     pub enable_cel_outlines: bool,
     /// Whether [`HdrBloom3dFeature`] (bright-extract + separable Gaussian bloom) is registered and active.
@@ -600,6 +615,7 @@ impl Default for Renderer3dConfig {
             height: 180,
             shadow_map_size: 512,
             enable_shadows: true,
+            enable_ssao: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 1,
@@ -628,6 +644,8 @@ pub struct Frame3dStats {
     pub cpu_culled_items: u32,
     /// Whether the `DirectionalShadow3dFeature` depth pass ran.
     pub shadows_enabled: bool,
+    /// Whether the `Ssao3dFeature` half-res ambient occlusion pipeline ran.
+    pub ssao_enabled: bool,
     /// Whether the `CelOutline3dFeature` inverted-hull pass ran.
     pub cel_outlines_enabled: bool,
     /// Whether the `HdrBloom3dFeature` multi-pass bloom pipeline ran.
@@ -1022,6 +1040,7 @@ struct SkinPalette3d {
 @group(0) @binding(5) var env_prefilter_tex: texture_2d<f32>;
 @group(0) @binding(6) var brdf_lut_tex: texture_2d<f32>;
 @group(0) @binding(7) var ibl_sampler: sampler;
+@group(0) @binding(8) var ssao_tex: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 "#,
@@ -1329,6 +1348,16 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
 
     let use_orm = obj.uv_normal_params.z > 0.5;
     let ao = select(1.0, clamp(raw_orm_tex.r, 0.05, 1.0), use_orm);
+    let screen_uv = clamp(
+        in.clip_pos.xy / max(frame.viewport_cluster.xy, vec2<f32>(1.0)),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let ssao_factor = select(
+        clamp(textureSampleLevel(ssao_tex, ibl_sampler, screen_uv, 0.0).r, 0.14, 1.0),
+        1.0,
+        is_transparent,
+    );
     let roughness = clamp(
         select(obj.normal_c1_roughness.w, obj.normal_c1_roughness.w * raw_orm_tex.g, use_orm),
         0.04,
@@ -1369,7 +1398,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
         ).rg;
         let env_spec = prefiltered * (f0_amb * brdf.x + vec3<f32>(brdf.y));
         env_spec_dbg = env_spec;
-        let ambient = (irradiance * k_d_amb * albedo + env_spec) * ao;
+        let ambient = (irradiance * k_d_amb * albedo + env_spec) * (ao * ssao_factor);
         color = ambient + obj.emissive_style.xyz;
         color = color + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
 
@@ -1436,7 +1465,10 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
     let debug_mode = frame.debug_params.x;
     if (debug_mode > 0.5) {
         var dbg = albedo;
-        if (debug_mode > 5.5) {
+        if (debug_mode > 6.5) {
+            // Ssao: half-res bilateral-blurred screen-space ambient occlusion factor.
+            dbg = vec3<f32>(ssao_factor, ssao_factor, ssao_factor);
+        } else if (debug_mode > 5.5) {
             // SpecularIbl: prefiltered roughness environment reflection * split-sum GGX BRDF LUT.
             dbg = env_spec_dbg;
         } else if (debug_mode > 4.5) {
@@ -1948,6 +1980,32 @@ struct CelOutlineResources {
 }
 
 #[derive(Debug)]
+struct SsaoResources {
+    width: u32,
+    height: u32,
+    nearest_sampler: SamplerHandle,
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    ping_tex: TextureHandle,
+    pong_tex: TextureHandle,
+    ssao_uniform_buf: BufferHandle,
+    blur_h_uniform_buf: BufferHandle,
+    blur_v_uniform_buf: BufferHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    quad_bgl: engine_gpu::BindGroupLayoutHandle,
+    occ_bg: BindGroupHandle,
+    blur_h_bg: BindGroupHandle,
+    blur_v_bg: BindGroupHandle,
+    occ_shader: ShaderHandle,
+    occ_pipeline: RenderPipelineHandle,
+    blur_shader: ShaderHandle,
+    blur_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 struct BloomResources {
     width: u32,
     height: u32,
@@ -1986,6 +2044,7 @@ pub struct Renderer3d {
     scene_depth_tex: TextureHandle,
     ldr_color_tex: TextureHandle,
     black_fallback_tex: TextureHandle,
+    white_fallback_tex: TextureHandle,
     env_prefilter_tex: TextureHandle,
     brdf_lut_tex: TextureHandle,
 
@@ -2030,6 +2089,7 @@ pub struct Renderer3d {
     forward_pipeline: RenderPipelineHandle,
     forward_transparent_pipeline: RenderPipelineHandle,
 
+    ssao: Option<SsaoResources>,
     cel_outline: Option<CelOutlineResources>,
     bloom: Option<BloomResources>,
 
@@ -2055,6 +2115,9 @@ impl Renderer3d {
         let mut registry = RenderFeatureRegistry::new();
         if config.enable_shadows {
             registry.register(Box::new(DirectionalShadow3dFeature))?;
+        }
+        if config.enable_ssao {
+            registry.register(Box::new(Ssao3dFeature))?;
         }
         registry.register(Box::new(CoreForwardPlus3dFeature))?;
         if config.enable_cel_outlines {
@@ -2167,6 +2230,15 @@ impl Renderer3d {
             ..TextureDesc::default()
         })?;
         gpu.write_texture_2d(black_fallback_tex, &[0, 0, 0, 255])?;
+        let white_fallback_tex = gpu.create_texture(&TextureDesc {
+            label: "white_fallback_3d".to_owned(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(white_fallback_tex, &[255, 255, 255, 255])?;
 
         // 1b. Split-Sum Specular IBL textures (5-mip octahedral prefilter + 64x64 GGX BRDF LUT)
         let default_env_map = PrefilteredEnvMap3d::default();
@@ -2627,6 +2699,302 @@ impl Renderer3d {
             sample_count: active_msaa_samples,
         })?;
 
+        // 6b. Removable Ssao3dFeature (half-res 1x Normal+LinearDepth prepass + 12-tap SSAO + bilateral blur)
+        let ssao = if config.enable_ssao {
+            let sw = (config.width / 2).max(16);
+            let sh = (config.height / 2).max(16);
+            let sw_f = f32::from(u16::try_from(sw).unwrap_or(160));
+            let sh_f = f32::from(u16::try_from(sh).unwrap_or(90));
+            let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+                label: "ssao_nearest_sampler_3d".to_owned(),
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Nearest,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            })?;
+            let prepass_tex = gpu.create_texture(&TextureDesc {
+                label: "ssao_prepass_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+                label: "ssao_prepass_depth_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let ping_tex = gpu.create_texture(&TextureDesc {
+                label: "ssao_ping_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let pong_tex = gpu.create_texture(&TextureDesc {
+                label: "ssao_pong_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let ssao_uniform_buf = gpu.create_buffer_init(
+                "ssao_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SsaoUniform3d::default()),
+            )?;
+            let blur_h_uniform_buf = gpu.create_buffer_init(
+                "ssao_blur_h_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SsaoBlurUniform3d {
+                    dir_thresh: [1.0 / sw_f, 0.0, 0.006, 0.0],
+                }),
+            )?;
+            let blur_v_uniform_buf = gpu.create_buffer_init(
+                "ssao_blur_v_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SsaoBlurUniform3d {
+                    dir_thresh: [0.0, 1.0 / sh_f, 0.006, 0.0],
+                }),
+            )?;
+            let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ssao_prepass_frame_bgl_3d".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })?;
+            let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_prepass_frame_bg_3d".to_owned(),
+                layout: prepass_frame_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?;
+            let prepass_shader = gpu.create_shader(&ShaderDesc {
+                label: "ssao_prepass_3d".to_owned(),
+                wgsl: SSAO_PREPASS_WGSL.to_owned(),
+            })?;
+            let prepass_vtx_layout = VertexBufferLayout {
+                array_stride: 56,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 12,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 5,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 52,
+                        shader_location: 6,
+                        format: VertexFormat::Unorm8x4,
+                    },
+                ],
+            };
+            let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ssao_prepass_pipeline_3d".to_owned(),
+                shader: prepass_shader,
+                vertex_entry: "vs_ssao_prepass".to_owned(),
+                fragment_entry: Some("fs_ssao_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                vertex_buffers: vec![prepass_vtx_layout, instance_idx_layout.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::Back,
+                sample_count: 1,
+            })?;
+            let quad_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ssao_quad_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let occ_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_occlusion_bg_3d".to_owned(),
+                layout: quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(prepass_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ssao_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let blur_h_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_blur_h_bg_3d".to_owned(),
+                layout: quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(ping_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: blur_h_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let blur_v_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_blur_v_bg_3d".to_owned(),
+                layout: quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(pong_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: blur_v_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let occ_shader = gpu.create_shader(&ShaderDesc {
+                label: "ssao_occlusion_3d".to_owned(),
+                wgsl: SSAO_OCCLUSION_WGSL.to_owned(),
+            })?;
+            let occ_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ssao_occlusion_pipeline_3d".to_owned(),
+                shader: occ_shader,
+                vertex_entry: "vs_ssao_quad".to_owned(),
+                fragment_entry: Some("fs_ssao_occlusion".to_owned()),
+                bind_group_layouts: vec![quad_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            let blur_shader = gpu.create_shader(&ShaderDesc {
+                label: "ssao_blur_3d".to_owned(),
+                wgsl: SSAO_BLUR_WGSL.to_owned(),
+            })?;
+            let blur_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ssao_blur_pipeline_3d".to_owned(),
+                shader: blur_shader,
+                vertex_entry: "vs_ssao_blur".to_owned(),
+                fragment_entry: Some("fs_ssao_blur".to_owned()),
+                bind_group_layouts: vec![quad_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Some(SsaoResources {
+                width: sw,
+                height: sh,
+                nearest_sampler,
+                prepass_tex,
+                prepass_depth_tex,
+                ping_tex,
+                pong_tex,
+                ssao_uniform_buf,
+                blur_h_uniform_buf,
+                blur_v_uniform_buf,
+                prepass_frame_bgl,
+                prepass_frame_bg,
+                prepass_shader,
+                prepass_pipeline,
+                quad_bgl,
+                occ_bg,
+                blur_h_bg,
+                blur_v_bg,
+                occ_shader,
+                occ_pipeline,
+                blur_shader,
+                blur_pipeline,
+            })
+        } else {
+            None
+        };
+        let ssao_bound_tex = ssao.as_ref().map_or(white_fallback_tex, |s| s.ping_tex);
+
         // 7. Forward+ PBR + Cel pipeline (storage clusters on Tier1+, uniform clusters on Tier0)
         let cluster_binding_kind = if use_compute_clusters {
             BindingKind::StorageBufferReadOnly
@@ -2684,6 +3052,12 @@ impl Renderer3d {
                     kind: BindingKind::Sampler,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
             ],
         })?;
         let forward_bg_scene = gpu.create_bind_group(&BindGroupDesc {
@@ -2733,6 +3107,10 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 7,
                     resource: BindingResource::Sampler(ibl_sampler),
+                },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: BindingResource::Texture(ssao_bound_tex),
                 },
             ],
         })?;
@@ -3373,6 +3751,7 @@ impl Renderer3d {
             scene_depth_tex,
             ldr_color_tex,
             black_fallback_tex,
+            white_fallback_tex,
             env_prefilter_tex,
             brdf_lut_tex,
             shadow_sampler,
@@ -3408,6 +3787,7 @@ impl Renderer3d {
             forward_shader,
             forward_pipeline,
             forward_transparent_pipeline,
+            ssao,
             cel_outline,
             bloom,
             tonemap_bgl,
@@ -3759,6 +4139,202 @@ impl Renderer3d {
         } else {
             self.black_fallback_tex
         };
+
+        // 2b. Rebuild half-resolution SSAO targets & bind groups + refresh forward_bg_scene if SSAO is active.
+        if let Some(ssao) = &mut self.ssao {
+            let sw = (new_w / 2).max(16);
+            let sh = (new_h / 2).max(16);
+            let sw_f = f32::from(u16::try_from(sw).unwrap_or(160));
+            let sh_f = f32::from(u16::try_from(sh).unwrap_or(90));
+            let new_prepass = gpu.create_texture(&TextureDesc {
+                label: "ssao_prepass_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_prepass_depth = gpu.create_texture(&TextureDesc {
+                label: "ssao_prepass_depth_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_ping = gpu.create_texture(&TextureDesc {
+                label: "ssao_ping_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_pong = gpu.create_texture(&TextureDesc {
+                label: "ssao_pong_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_occ_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_occlusion_bg_3d".to_owned(),
+                layout: ssao.quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_prepass),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(ssao.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ssao.ssao_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let new_blur_h_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_blur_h_bg_3d".to_owned(),
+                layout: ssao.quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_ping),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(ssao.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ssao.blur_h_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let new_blur_v_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssao_blur_v_bg_3d".to_owned(),
+                layout: ssao.quad_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_pong),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(ssao.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ssao.blur_v_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            gpu.write_buffer(
+                ssao.blur_h_uniform_buf,
+                0,
+                bytemuck::bytes_of(&SsaoBlurUniform3d {
+                    dir_thresh: [1.0 / sw_f, 0.0, 0.006, 0.0],
+                }),
+            )?;
+            gpu.write_buffer(
+                ssao.blur_v_uniform_buf,
+                0,
+                bytemuck::bytes_of(&SsaoBlurUniform3d {
+                    dir_thresh: [0.0, 1.0 / sh_f, 0.006, 0.0],
+                }),
+            )?;
+            let new_forward_bg_scene = gpu.create_bind_group(&BindGroupDesc {
+                label: "forward_scene_bg_3d".to_owned(),
+                layout: self.forward_bgl_scene,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: self.frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: self.light_table_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: self.cluster_masks_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(self.shadow_depth_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(self.shadow_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Texture(self.env_prefilter_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 6,
+                        resource: BindingResource::Texture(self.brdf_lut_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 7,
+                        resource: BindingResource::Sampler(self.ibl_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 8,
+                        resource: BindingResource::Texture(new_ping),
+                    },
+                ],
+            })?;
+
+            let old_forward_bg =
+                std::mem::replace(&mut self.forward_bg_scene, new_forward_bg_scene);
+            let old_occ_bg = std::mem::replace(&mut ssao.occ_bg, new_occ_bg);
+            let old_blur_h_bg = std::mem::replace(&mut ssao.blur_h_bg, new_blur_h_bg);
+            let old_blur_v_bg = std::mem::replace(&mut ssao.blur_v_bg, new_blur_v_bg);
+            let old_prepass = std::mem::replace(&mut ssao.prepass_tex, new_prepass);
+            let old_prepass_depth =
+                std::mem::replace(&mut ssao.prepass_depth_tex, new_prepass_depth);
+            let old_ping = std::mem::replace(&mut ssao.ping_tex, new_ping);
+            let old_pong = std::mem::replace(&mut ssao.pong_tex, new_pong);
+            ssao.width = sw;
+            ssao.height = sh;
+
+            gpu.destroy_bind_group(old_forward_bg)?;
+            gpu.destroy_bind_group(old_blur_v_bg)?;
+            gpu.destroy_bind_group(old_blur_h_bg)?;
+            gpu.destroy_bind_group(old_occ_bg)?;
+            gpu.destroy_texture(old_pong)?;
+            gpu.destroy_texture(old_ping)?;
+            gpu.destroy_texture(old_prepass_depth)?;
+            gpu.destroy_texture(old_prepass)?;
+        }
 
         // 3. Rebuild tonemap bind group pointing at new HDR + bloom textures.
         let new_tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
@@ -4114,6 +4690,16 @@ impl Renderer3d {
         };
         gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
 
+        if let Some(ssao) = &self.ssao {
+            let sw_f = f32::from(u16::try_from(ssao.width).unwrap_or(160));
+            let sh_f = f32::from(u16::try_from(ssao.height).unwrap_or(90));
+            let ssao_u = SsaoUniform3d {
+                params0: [tan_x, tan_y, far, scene.ssao_radius.max(0.05)],
+                params1: [0.06, scene.ssao_intensity.max(0.0), 1.0 / sw_f, 1.0 / sh_f],
+            };
+            gpu.write_buffer(ssao.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u))?;
+        }
+
         if let Some(bloom) = &self.bloom {
             let _ = (bloom.width, bloom.height);
             let extract_u = BloomUniform3d {
@@ -4307,6 +4893,130 @@ impl Renderer3d {
                 cpass.set_pipeline(fcull.cull_pipeline)?;
                 cpass.set_bind_group(0, fcull.cull_bg)?;
                 cpass.dispatch(1, 1, 1)?;
+                Ok(())
+            })?;
+        }
+
+        // Pass B2: Removable half-res SSAO pipeline (prepass -> 12-tap occlusion -> H/V bilateral blur)
+        let ssao_enabled = self.ssao.is_some();
+        if let Some(ssao) = &self.ssao {
+            // Clear to neutral view normal + far linear depth (1.0 -> sky skip).
+            let prepass_desc = RenderPassDesc {
+                label: "ssao_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssao.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(ssao.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &prepass_desc, |pass| {
+                pass.set_pipeline(ssao.prepass_pipeline)?;
+                pass.set_bind_group(0, ssao.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        // Only fully opaque geometry writes to the untextured SSAO depth/normal prepass
+                        // so transparent glass and alpha-cutout cards never cast phantom quad AO.
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(4))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "ssao_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+
+            let occ_desc = RenderPassDesc {
+                label: "ssao_occlusion_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssao.ping_tex,
+                    ClearColor {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &occ_desc, |pass| {
+                pass.set_pipeline(ssao.occ_pipeline)?;
+                pass.set_bind_group(0, ssao.occ_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+
+            let blur_h_desc = RenderPassDesc {
+                label: "ssao_blur_h_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssao.pong_tex,
+                    ClearColor {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &blur_h_desc, |pass| {
+                pass.set_pipeline(ssao.blur_pipeline)?;
+                pass.set_bind_group(0, ssao.blur_h_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+
+            let blur_v_desc = RenderPassDesc {
+                label: "ssao_blur_v_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssao.ping_tex,
+                    ClearColor {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &blur_v_desc, |pass| {
+                pass.set_pipeline(ssao.blur_pipeline)?;
+                pass.set_bind_group(0, ssao.blur_v_bg)?;
+                pass.draw(0..3, 0..1);
                 Ok(())
             })?;
         }
@@ -4611,6 +5321,7 @@ impl Renderer3d {
                 used_gpu_frustum_culling: self.compute_frustum_cull.is_some(),
                 cpu_culled_items,
                 shadows_enabled,
+                ssao_enabled,
                 cel_outlines_enabled,
                 bloom_enabled,
                 used_hdr_float: self.used_hdr_float,
@@ -4670,6 +5381,28 @@ impl Renderer3d {
             gpu.destroy_bind_group(o.frame_bg)?;
             gpu.destroy_bind_group_layout(o.frame_bgl)?;
         }
+        if let Some(s) = self.ssao.take() {
+            gpu.destroy_render_pipeline(s.blur_pipeline)?;
+            gpu.destroy_shader(s.blur_shader)?;
+            gpu.destroy_render_pipeline(s.occ_pipeline)?;
+            gpu.destroy_shader(s.occ_shader)?;
+            gpu.destroy_bind_group(s.blur_v_bg)?;
+            gpu.destroy_bind_group(s.blur_h_bg)?;
+            gpu.destroy_bind_group(s.occ_bg)?;
+            gpu.destroy_bind_group_layout(s.quad_bgl)?;
+            gpu.destroy_render_pipeline(s.prepass_pipeline)?;
+            gpu.destroy_shader(s.prepass_shader)?;
+            gpu.destroy_bind_group(s.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(s.prepass_frame_bgl)?;
+            gpu.destroy_buffer(s.blur_v_uniform_buf)?;
+            gpu.destroy_buffer(s.blur_h_uniform_buf)?;
+            gpu.destroy_buffer(s.ssao_uniform_buf)?;
+            gpu.destroy_texture(s.pong_tex)?;
+            gpu.destroy_texture(s.ping_tex)?;
+            gpu.destroy_texture(s.prepass_depth_tex)?;
+            gpu.destroy_texture(s.prepass_tex)?;
+            gpu.destroy_sampler(s.nearest_sampler)?;
+        }
         if let Some(p) = self.tonemap_present_pipeline.take() {
             gpu.destroy_render_pipeline(p)?;
         }
@@ -4728,6 +5461,7 @@ impl Renderer3d {
 
         gpu.destroy_texture(self.brdf_lut_tex)?;
         gpu.destroy_texture(self.env_prefilter_tex)?;
+        gpu.destroy_texture(self.white_fallback_tex)?;
         gpu.destroy_texture(self.black_fallback_tex)?;
         gpu.destroy_texture(self.ldr_color_tex)?;
         gpu.destroy_texture(self.scene_depth_tex)?;
@@ -5028,6 +5762,63 @@ mod shader_contract_tests {
             .assert_struct_layout::<BloomUniform3d>("BloomUniform3d", bloom_fields)
             .unwrap();
 
+        let ssao_prepass_val = validate_contract(&ShaderContract {
+            name: "ssao_prepass_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SSAO_PREPASS_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_ssao_prepass"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_ssao_prepass"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ssao_prepass_3d must validate for GLSL ES 3.00");
+        ssao_prepass_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        ssao_prepass_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
+
+        let ssao_occ_val = validate_contract(&ShaderContract {
+            name: "ssao_occlusion_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SSAO_OCCLUSION_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_ssao_quad"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_ssao_occlusion"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ssao_occlusion_3d must validate for GLSL ES 3.00");
+        ssao_occ_val
+            .assert_struct_layout::<SsaoUniform3d>(
+                "SsaoUniform3d",
+                &[
+                    ("params0", offset_of!(SsaoUniform3d, params0)),
+                    ("params1", offset_of!(SsaoUniform3d, params1)),
+                ],
+            )
+            .unwrap();
+
+        let ssao_blur_val = validate_contract(&ShaderContract {
+            name: "ssao_blur_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SSAO_BLUR_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_ssao_blur"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_ssao_blur"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ssao_blur_3d must validate for GLSL ES 3.00");
+        ssao_blur_val
+            .assert_struct_layout::<SsaoBlurUniform3d>(
+                "SsaoBlurUniform3d",
+                &[("dir_thresh", offset_of!(SsaoBlurUniform3d, dir_thresh))],
+            )
+            .unwrap();
+
         // 2. Tier1+ modern compute & storage shaders (must declare fallback_shader!)
         let cull_val = validate_contract(&ShaderContract {
             name: "cluster_cull_compute_3d".to_owned(),
@@ -5172,9 +5963,9 @@ mod shader_contract_tests {
 
 /// Pinned 64-bit FNV-1a digest of the serialized 3D feature plan and CPU cluster masks,
 /// proven identical on both 64-bit native (`usize::BITS == 64`) and 32-bit Wasm (`usize::BITS == 32`).
-pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0x448f_940e_c9ef_8365;
+pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0xaadf_5b98_a87e_232b;
 
-/// Computes the deterministic cross-width golden digest over the compiled 5-feature 3D plan
+/// Computes the deterministic cross-width golden digest over the compiled 6-feature 3D plan
 /// JSON bytes and little-endian `ClusterMasks3d` words (pointer-width clean).
 ///
 /// # Panics
@@ -5195,6 +5986,9 @@ pub fn cross_width_golden_digest() -> u64 {
     full_reg
         .register(Box::new(DirectionalShadow3dFeature))
         .expect("shadow feature");
+    full_reg
+        .register(Box::new(Ssao3dFeature))
+        .expect("ssao feature");
     full_reg
         .register(Box::new(CoreForwardPlus3dFeature))
         .expect("core feature");
@@ -5292,11 +6086,14 @@ mod cross_width_and_feature_tests {
         let caps_t0 = synthetic_golden_caps(GpuTier::Tier0WebGl2Compat);
         let caps_t3 = synthetic_golden_caps(GpuTier::Tier3NativeModern);
 
-        // Verify all 8 combinations of the 3 removable features compile cleanly on BOTH tiers!
-        for mask in 0u8..8u8 {
+        // Verify all 16 combinations of the 4 removable features compile cleanly on BOTH tiers!
+        for mask in 0u8..16u8 {
             let mut reg = RenderFeatureRegistry::new();
             if (mask & 1) != 0 {
                 reg.register(Box::new(DirectionalShadow3dFeature)).unwrap();
+            }
+            if (mask & 8) != 0 {
+                reg.register(Box::new(Ssao3dFeature)).unwrap();
             }
             reg.register(Box::new(CoreForwardPlus3dFeature)).unwrap();
             if (mask & 2) != 0 {
