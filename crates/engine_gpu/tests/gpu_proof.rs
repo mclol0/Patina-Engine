@@ -311,6 +311,7 @@ fn render_dual_tier_scene(gpu: &mut GpuDevice, enable_post: bool) -> (Vec<u8>, b
             mipmap_filter: FilterMode::Nearest,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
         })
         .unwrap();
 
@@ -534,6 +535,7 @@ fn render_dual_tier_scene(gpu: &mut GpuDevice, enable_post: bool) -> (Vec<u8>, b
                 format: TextureFormat::Depth24Plus,
                 depth_write: true,
                 depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
             }),
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
@@ -557,6 +559,7 @@ fn render_dual_tier_scene(gpu: &mut GpuDevice, enable_post: bool) -> (Vec<u8>, b
                 format: TextureFormat::Depth24Plus,
                 depth_write: false,
                 depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
             }),
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,

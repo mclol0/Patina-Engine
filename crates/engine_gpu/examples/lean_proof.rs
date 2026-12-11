@@ -287,6 +287,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
         mipmap_filter: FilterMode::Nearest,
         address_u: AddressMode::ClampToEdge,
         address_v: AddressMode::ClampToEdge,
+        ..SamplerDesc::default()
     })?;
 
     let scene_color = gpu.create_texture(&TextureDesc {
@@ -474,6 +475,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             format: TextureFormat::Depth24Plus,
             depth_write: true,
             depth_compare: CompareOp::LessEqual,
+            ..DepthState::default()
         }),
         topology: PrimitiveTopology::TriangleList,
         cull_mode: CullMode::None,
@@ -494,6 +496,7 @@ fn render_offscreen(gpu: &mut GpuDevice) -> Result<RenderedScene, engine_gpu::Gp
             format: TextureFormat::Depth24Plus,
             depth_write: false,
             depth_compare: CompareOp::LessEqual,
+            ..DepthState::default()
         }),
         topology: PrimitiveTopology::TriangleList,
         cull_mode: CullMode::None,

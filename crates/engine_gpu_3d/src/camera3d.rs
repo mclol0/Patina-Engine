@@ -1,0 +1,330 @@
+//! Camera-relative `f64` 3D camera, directional sun light, and local point light math.
+//!
+//! World positions are authored in `f64` so large worlds (tens or hundreds of kilometers from
+//! origin) never suffer single-precision jitter: every mesh, point light, and shadow focus is
+//! translated relative to [`Camera3d::position_world`] in `f64` *before* narrowing to `f32`
+//! matrices for GPU upload.
+
+use glam::{Mat3, Mat4, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+
+fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize_or(Vec3::NEG_Z);
+    let s = f.cross(up).normalize_or(Vec3::X);
+    let u = s.cross(f);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+fn perspective_rh_zo(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y * 0.5).tan();
+    let inv_nf = 1.0 / (near - far);
+    Mat4::from_cols(
+        Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, f, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, far * inv_nf, -1.0),
+        Vec4::new(0.0, 0.0, far * near * inv_nf, 0.0),
+    )
+}
+
+fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rl = 1.0 / (right - left);
+    let tb = 1.0 / (top - bottom);
+    let fn_inv = 1.0 / (near - far);
+    Mat4::from_cols(
+        Vec4::new(2.0 * rl, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 2.0 * tb, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, fn_inv, 0.0),
+        Vec4::new(
+            -(right + left) * rl,
+            -(top + bottom) * tb,
+            near * fn_inv,
+            1.0,
+        ),
+    )
+}
+
+/// Narrows a camera-relative `f64` delta (within view frustum precision) to `f32` for GPU matrices.
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+pub(crate) fn f64_to_f32_camera_rel(delta: f64) -> f32 {
+    delta as f32
+}
+
+/// Perspective 3D camera with `f64` world-space origin for jitter-free camera-relative rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Camera3d {
+    /// Camera eye position in double-precision world coordinates.
+    pub position_world: [f64; 3],
+    /// Look-at target in double-precision world coordinates.
+    pub target_world: [f64; 3],
+    /// World up axis (normalized automatically).
+    pub up: [f32; 3],
+    /// Vertical field of view in radians (clamped to `0.1..=2.8`).
+    pub fov_y_radians: f32,
+    /// Positive near clip plane distance (`> 0.0`).
+    pub near: f32,
+    /// Positive far clip plane distance (`> near`).
+    pub far: f32,
+}
+
+impl Default for Camera3d {
+    fn default() -> Self {
+        Self {
+            position_world: [0.0, 2.2, 6.2],
+            target_world: [0.0, 0.85, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 42.0_f32.to_radians(),
+            near: 0.2,
+            far: 80.0,
+        }
+    }
+}
+
+impl Camera3d {
+    /// Converts a double-precision world position into single-precision camera-relative space.
+    #[must_use]
+    pub fn relative_position(&self, world_pos: [f64; 3]) -> Vec3 {
+        Vec3::new(
+            f64_to_f32_camera_rel(world_pos[0] - self.position_world[0]),
+            f64_to_f32_camera_rel(world_pos[1] - self.position_world[1]),
+            f64_to_f32_camera_rel(world_pos[2] - self.position_world[2]),
+        )
+    }
+
+    /// Clamped vertical FOV in radians.
+    #[must_use]
+    pub fn safe_fov_y(&self) -> f32 {
+        self.fov_y_radians.clamp(0.1, 2.8)
+    }
+
+    /// Clamped `(near, far)` clip planes ensuring `0 < near < far`.
+    #[must_use]
+    pub fn safe_clip_planes(&self) -> (f32, f32) {
+        let near = self.near.max(0.01);
+        let far = self.far.max(near + 0.5);
+        (near, far)
+    }
+
+    /// Camera-relative right-handed view matrix (camera placed at origin `Vec3::ZERO`).
+    #[must_use]
+    pub fn view_matrix_camera_relative(&self) -> Mat4 {
+        let rel_target = self.relative_position(self.target_world);
+        let target = if rel_target.length_squared() < 1e-8 {
+            Vec3::NEG_Z
+        } else {
+            rel_target
+        };
+        let up = Vec3::from_array(self.up).normalize_or(Vec3::Y);
+        look_at_rh(Vec3::ZERO, target, up)
+    }
+
+    /// Right-handed perspective projection matrix using WebGPU `[0, 1]` NDC depth.
+    #[must_use]
+    pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        let (near, far) = self.safe_clip_planes();
+        perspective_rh_zo(self.safe_fov_y(), aspect.max(0.05), near, far)
+    }
+
+    /// Combined `proj * view` in camera-relative coordinates.
+    #[must_use]
+    pub fn view_proj_camera_relative(&self, aspect: f32) -> Mat4 {
+        self.proj_matrix(aspect) * self.view_matrix_camera_relative()
+    }
+
+    /// Builds a camera-relative model matrix (`T_rel * R_y * S`).
+    #[must_use]
+    pub fn model_matrix_camera_relative(
+        &self,
+        world_pos: [f64; 3],
+        rotation_y_radians: f32,
+        scale: [f32; 3],
+    ) -> Mat4 {
+        let rel = self.relative_position(world_pos);
+        Mat4::from_translation(rel)
+            * Mat4::from_rotation_y(rotation_y_radians)
+            * Mat4::from_scale(Vec3::from_array(scale))
+    }
+
+    /// Returns orthonormal camera basis `(right, up, forward)` in world/camera-relative axes.
+    #[must_use]
+    pub fn basis_vectors(&self) -> (Vec3, Vec3, Vec3) {
+        let forward = self
+            .relative_position(self.target_world)
+            .normalize_or(Vec3::NEG_Z);
+        let up_hint = Vec3::from_array(self.up).normalize_or(Vec3::Y);
+        let right = forward.cross(up_hint).normalize_or(Vec3::X);
+        let up = right.cross(forward).normalize_or(Vec3::Y);
+        (right, up, forward)
+    }
+
+    /// Returns `(tan_half_fov_x, tan_half_fov_y)` for frustum/froxel reconstruction.
+    #[must_use]
+    pub fn frustum_tangents(&self, aspect: f32) -> (f32, f32) {
+        let tan_y = (self.safe_fov_y() * 0.5).tan();
+        let tan_x = tan_y * aspect.max(0.05);
+        (tan_x, tan_y)
+    }
+}
+
+/// Computes the exact column-major `3x3` normal matrix (`inverse(transpose(upper3x3(model)))`).
+#[must_use]
+pub fn normal_matrix_from_model(model: Mat4) -> [[f32; 3]; 3] {
+    let upper = Mat3::from_mat4(model);
+    let det = upper.determinant();
+    let n = if det.abs() > 1e-8 {
+        upper.inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    };
+    [
+        n.x_axis.to_array(),
+        n.y_axis.to_array(),
+        n.z_axis.to_array(),
+    ]
+}
+
+/// Primary directional light (sun/moon) with orthographic shadow frustum parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DirectionalLight3d {
+    /// Vector pointing *toward* the light source (normalized automatically).
+    pub direction_to_light: [f32; 3],
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Linear radiant intensity multiplier.
+    pub intensity: f32,
+    /// Half-width/height of the orthographic shadow map frustum in world units.
+    pub shadow_extent: f32,
+    /// Distance behind the shadow focus along `direction_to_light`.
+    pub shadow_distance: f32,
+    /// World-space shadow focus center (`f64`, shifted identically with camera-relative scenes).
+    pub shadow_focus_world: [f64; 3],
+}
+
+impl Default for DirectionalLight3d {
+    fn default() -> Self {
+        Self {
+            direction_to_light: [0.52, 0.86, 0.42],
+            color: [1.0, 0.96, 0.88],
+            intensity: 2.35,
+            shadow_extent: 6.5,
+            shadow_distance: 12.0,
+            shadow_focus_world: [0.0, 0.6, 0.0],
+        }
+    }
+}
+
+impl DirectionalLight3d {
+    /// Normalized direction pointing toward the light.
+    #[must_use]
+    pub fn normalized_direction(&self) -> Vec3 {
+        Vec3::from_array(self.direction_to_light).normalize_or(Vec3::Y)
+    }
+
+    /// Orthographic light-space `proj * view` matrix in camera-relative coordinates (`[0, 1]` Z).
+    #[must_use]
+    pub fn light_view_proj_camera_relative(&self, camera: &Camera3d) -> Mat4 {
+        let dir = self.normalized_direction();
+        let focus = camera.relative_position(self.shadow_focus_world);
+        let dist = self.shadow_distance.max(2.0);
+        let extent = self.shadow_extent.max(1.0);
+        let eye = focus + dir * dist;
+        let up = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
+        let view = look_at_rh(eye, focus, up);
+        let proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.1, dist * 2.5);
+        proj * view
+    }
+}
+
+/// Local dynamic point light culled by the 3D froxel cluster grid.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PointLight3d {
+    /// Double-precision world-space light center.
+    pub position_world: [f64; 3],
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Linear light intensity.
+    pub intensity: f32,
+    /// Maximum attenuation and cluster-culling radius (`> 0.0`).
+    pub radius: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perspective_projection_maps_near_to_zero_and_far_to_one() {
+        let cam = Camera3d::default();
+        let proj = cam.proj_matrix(16.0 / 9.0);
+        let near_clip = proj * glam::Vec4::new(0.0, 0.0, -cam.near, 1.0);
+        let far_clip = proj * glam::Vec4::new(0.0, 0.0, -cam.far, 1.0);
+        let z_near = near_clip.z / near_clip.w;
+        let z_far = far_clip.z / far_clip.w;
+        assert!(z_near.abs() < 1e-5, "expected near Z ~0.0, got {z_near}");
+        assert!(
+            (z_far - 1.0).abs() < 1e-5,
+            "expected far Z ~1.0, got {z_far}"
+        );
+    }
+
+    #[test]
+    fn camera_relative_matrices_are_bit_identical_at_100km_world_offset() {
+        let offset = [100_000.0, -25_000.0, 100_000.0];
+        let origin_cam = Camera3d::default();
+        let shifted_cam = Camera3d {
+            position_world: [
+                origin_cam.position_world[0] + offset[0],
+                origin_cam.position_world[1] + offset[1],
+                origin_cam.position_world[2] + offset[2],
+            ],
+            target_world: [
+                origin_cam.target_world[0] + offset[0],
+                origin_cam.target_world[1] + offset[1],
+                origin_cam.target_world[2] + offset[2],
+            ],
+            ..origin_cam
+        };
+
+        let origin_vp = origin_cam.view_proj_camera_relative(16.0 / 9.0);
+        let shifted_vp = shifted_cam.view_proj_camera_relative(16.0 / 9.0);
+        assert_eq!(origin_vp.to_cols_array(), shifted_vp.to_cols_array());
+
+        let mesh_origin = [-1.6, 0.9, 0.2];
+        let mesh_shifted = [
+            mesh_origin[0] + offset[0],
+            mesh_origin[1] + offset[1],
+            mesh_origin[2] + offset[2],
+        ];
+        assert_eq!(
+            origin_cam
+                .model_matrix_camera_relative(mesh_origin, 0.3, [1.0, 1.2, 1.0])
+                .to_cols_array(),
+            shifted_cam
+                .model_matrix_camera_relative(mesh_shifted, 0.3, [1.0, 1.2, 1.0])
+                .to_cols_array()
+        );
+
+        let sun_origin = DirectionalLight3d::default();
+        let sun_shifted = DirectionalLight3d {
+            shadow_focus_world: [
+                sun_origin.shadow_focus_world[0] + offset[0],
+                sun_origin.shadow_focus_world[1] + offset[1],
+                sun_origin.shadow_focus_world[2] + offset[2],
+            ],
+            ..sun_origin
+        };
+        assert_eq!(
+            sun_origin
+                .light_view_proj_camera_relative(&origin_cam)
+                .to_cols_array(),
+            sun_shifted
+                .light_view_proj_camera_relative(&shifted_cam)
+                .to_cols_array()
+        );
+    }
+}

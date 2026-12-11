@@ -410,6 +410,9 @@ pub struct SamplerDesc {
     pub address_u: AddressMode,
     /// Vertical address mode.
     pub address_v: AddressMode,
+    /// Optional depth comparison function (`Some(...)` creates a hardware comparison sampler
+    /// for PCF shadow maps bound as [`BindingKind::ComparisonSampler`]).
+    pub compare: Option<CompareOp>,
 }
 
 impl Default for SamplerDesc {
@@ -421,6 +424,7 @@ impl Default for SamplerDesc {
             mipmap_filter: FilterMode::Nearest,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
+            compare: None,
         }
     }
 }
@@ -504,8 +508,12 @@ pub enum BindingKind {
     StorageBufferReadWrite,
     /// 2D sampled float texture (filterable).
     Texture2d,
-    /// Filtering sampler.
+    /// 2D sampled depth texture (`texture_depth_2d`, e.g. shadow map).
+    DepthTexture2d,
+    /// Filtering sampler (`sampler`).
     Sampler,
+    /// Depth comparison sampler (`sampler_comparison`, for hardware PCF shadow sampling).
+    ComparisonSampler,
 }
 
 /// One entry in a [`BindGroupLayoutDesc`].
@@ -732,6 +740,44 @@ impl CompareOp {
     }
 }
 
+/// Hardware polygon depth bias applied during rasterization (commonly used for shadow maps).
+///
+/// Slope and clamp parameters are stored as fixed-point hundredths (`i16`) so [`DepthState`]
+/// and [`RenderPipelineDesc`] remain deterministically `Eq + Hash` across all targets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DepthBias {
+    /// Constant depth bias in minimum resolvable depth units (default `0`).
+    pub constant: i32,
+    /// Slope-scaled bias in hundredths (`200` = `2.0`; default `0`).
+    pub slope_scale_hundredths: i16,
+    /// Maximum depth bias clamp in hundredths (`0` disables clamping; default `0`).
+    pub clamp_hundredths: i16,
+}
+
+impl DepthBias {
+    /// Recommended shadow-map bias (`constant = 2`, `slope_scale = 2.0`).
+    #[must_use]
+    pub const fn shadow_default() -> Self {
+        Self {
+            constant: 2,
+            slope_scale_hundredths: 200,
+            clamp_hundredths: 0,
+        }
+    }
+
+    /// Converts slope-scale hundredths losslessly to `f32`.
+    #[must_use]
+    pub fn slope_scale(self) -> f32 {
+        f32::from(self.slope_scale_hundredths) * 0.01
+    }
+
+    /// Converts clamp hundredths losslessly to `f32`.
+    #[must_use]
+    pub fn clamp(self) -> f32 {
+        f32::from(self.clamp_hundredths) * 0.01
+    }
+}
+
 /// Depth testing configuration for a render pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DepthState {
@@ -741,6 +787,8 @@ pub struct DepthState {
     pub depth_write: bool,
     /// Depth test comparison function.
     pub depth_compare: CompareOp,
+    /// Optional hardware depth bias (default all zeros).
+    pub bias: DepthBias,
 }
 
 impl Default for DepthState {
@@ -749,6 +797,7 @@ impl Default for DepthState {
             format: TextureFormat::Depth24Plus,
             depth_write: true,
             depth_compare: CompareOp::LessEqual,
+            bias: DepthBias::default(),
         }
     }
 }

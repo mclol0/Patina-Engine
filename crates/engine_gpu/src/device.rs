@@ -34,9 +34,9 @@ use crate::shader_contract::{ShaderContract, ValidatedShader, validate_contract}
 use crate::types::checked_readback_layout;
 use crate::types::{
     BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BufferDesc, BufferUsage,
-    ColorTarget, ComputePipelineDesc, IndexFormat, LoadOp, RenderPassDesc, RenderPipelineDesc,
-    SamplerDesc, ShaderDesc, SurfaceConfig, TextureDesc, TextureFormat, TextureUsage,
-    checked_buffer_range, checked_texture_byte_size,
+    ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, RenderPassDesc,
+    RenderPipelineDesc, SamplerDesc, ShaderDesc, SurfaceConfig, TextureDesc, TextureFormat,
+    TextureUsage, checked_buffer_range, checked_texture_byte_size,
 };
 
 #[derive(Debug)]
@@ -617,6 +617,7 @@ impl GpuDevice {
                 mag_filter: desc.mag_filter.to_wgpu(),
                 min_filter: desc.min_filter.to_wgpu(),
                 mipmap_filter: desc.mipmap_filter.to_wgpu_mipmap(),
+                compare: desc.compare.map(CompareOp::to_wgpu),
                 ..wgpu::SamplerDescriptor::default()
             });
             let _ = self.samplers.replace(
@@ -1119,6 +1120,7 @@ impl GpuDevice {
             mag_filter: desc.mag_filter.to_wgpu(),
             min_filter: desc.min_filter.to_wgpu(),
             mipmap_filter: desc.mipmap_filter.to_wgpu_mipmap(),
+            compare: desc.compare.map(CompareOp::to_wgpu),
             ..wgpu::SamplerDescriptor::default()
         });
         let (idx, generation) = self.samplers.insert(SamplerEntry {
@@ -1387,8 +1389,16 @@ impl GpuDevice {
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
+                BindingKind::DepthTexture2d => wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
                 BindingKind::Sampler => {
                     wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+                }
+                BindingKind::ComparisonSampler => {
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
                 }
             };
             entries.push(wgpu::BindGroupLayoutEntry {
@@ -1612,7 +1622,11 @@ impl GpuDevice {
             depth_write_enabled: Some(d.depth_write),
             depth_compare: Some(d.depth_compare.to_wgpu()),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: d.bias.constant,
+                slope_scale: d.bias.slope_scale(),
+                clamp: d.bias.clamp(),
+            },
         });
 
         Ok(self

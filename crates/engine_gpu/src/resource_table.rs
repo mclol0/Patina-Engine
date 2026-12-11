@@ -202,6 +202,7 @@ impl TextureTable {
             mipmap_filter: FilterMode::Nearest,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
         })?;
 
         let layout = gpu.create_bind_group_layout(&BindGroupLayoutDesc {

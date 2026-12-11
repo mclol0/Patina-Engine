@@ -619,6 +619,7 @@ impl Renderer2d {
             mipmap_filter: FilterMode::Nearest,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
         })?;
 
         let lighting = if config.include_lighting_feature {
