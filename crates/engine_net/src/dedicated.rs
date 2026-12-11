@@ -198,8 +198,34 @@ pub struct DedicatedServerHost {
     pending_leaves: Vec<ReplayLeave>,
 }
 
+/// 32 bytes of OS randomness for the session manager's secret key. Wasm hosts cannot accept
+/// remote connections, so they keep the deterministic key.
+fn session_secret_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    #[cfg(not(target_family = "wasm"))]
+    if let Err(e) = getrandom::getrandom(&mut key) {
+        // Every supported native OS provides randomness; if it fails anyway, std's per-process
+        // random hash keys and the clock still make the key unguessable from outside.
+        log::error!("no OS randomness for the session key ({e}); using std's hash keys instead");
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for (i, chunk) in key.chunks_mut(8).enumerate() {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(nanos);
+            hasher.write_u64(u64::from(std::process::id()));
+            hasher.write_u64(u64::try_from(i).unwrap_or(u64::MAX));
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+    }
+    key
+}
+
 impl DedicatedServerHost {
     #[must_use]
+    /// A host for `preset`. On native targets its session secrets are keyed with 32 bytes of OS
+    /// randomness, so resume secrets cannot be guessed.
     pub fn new(name: impl Into<String>, preset: NetPresetConfig) -> Self {
         let max_peers = usize::try_from(preset.max_players.max(1)).unwrap_or(16);
         let replication =
@@ -220,7 +246,7 @@ impl DedicatedServerHost {
         let policy = dedicated_session_policy(&preset);
         Self {
             name: name.into(),
-            sessions: ServerSessionManager::new(policy.clone()),
+            sessions: ServerSessionManager::with_secret_key(policy.clone(), session_secret_key()),
             policy,
             authenticator: Box::new(AllowAllLocalAuth::default()),
             preset,
@@ -840,6 +866,16 @@ fn run_dedicated_sim_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each native host keys its session secrets with its own OS randomness.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn dedicated_hosts_key_session_secrets_with_os_randomness() {
+        let a = DedicatedServerHost::new("a", Net::coop().dedicated());
+        let b = DedicatedServerHost::new("b", Net::coop().dedicated());
+        assert_ne!(a.sessions.secret_key(), [0; 32]);
+        assert_ne!(a.sessions.secret_key(), b.sessions.secret_key());
+    }
     use crate::presets::Net;
 
     #[test]

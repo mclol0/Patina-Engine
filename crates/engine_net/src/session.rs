@@ -536,6 +536,9 @@ pub struct ServerSessionManager {
     limiter: PeerRateLimiter,
     next_session_id: u64,
     nonce_counter: u64,
+    /// Mixed into every nonce and resume secret, so they cannot be predicted from the counter,
+    /// session ids and clock that clients see. See [`Self::with_secret_key`].
+    secret_key: [u8; 32],
     pub server_tick: u64,
     pub dropped_pre_active: u64,
     pub dropped_replays: u64,
@@ -550,6 +553,24 @@ impl ServerSessionManager {
         }
     }
 
+    /// A manager whose secrets are keyed by `secret_key`. A server reachable over a real
+    /// network must pass 32 random bytes: with [`Self::new`]'s fixed all-zero key, resume
+    /// secrets follow from values clients can observe, and a client could take over another
+    /// player's session. `DedicatedServerHost` does this for you.
+    #[must_use]
+    pub fn with_secret_key(policy: ServerPolicy, secret_key: [u8; 32]) -> Self {
+        let mut manager = Self::new(policy);
+        manager.secret_key = secret_key;
+        manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn secret_key(&self) -> [u8; 32] {
+        self.secret_key
+    }
+
+    /// A manager with a fixed all-zero secret key: deterministic, for simulations and tests.
+    /// Use [`Self::with_secret_key`] for a reachable server.
     #[must_use]
     pub fn new(policy: ServerPolicy) -> Self {
         let cap = usize::try_from(policy.max_players)
@@ -564,6 +585,7 @@ impl ServerSessionManager {
             limiter,
             next_session_id: 1,
             nonce_counter: 1,
+            secret_key: [0; 32],
             server_tick: 0,
             dropped_pre_active: 0,
             dropped_replays: 0,
@@ -623,10 +645,11 @@ impl ServerSessionManager {
 
     fn next_secret(&mut self, seed_a: u64, seed_b: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        let mut raw = [0u8; 24];
-        raw[0..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
-        raw[8..16].copy_from_slice(&seed_a.to_le_bytes());
-        raw[16..24].copy_from_slice(&seed_b.to_le_bytes());
+        let mut raw = [0u8; 56];
+        raw[0..32].copy_from_slice(&self.secret_key);
+        raw[32..40].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        raw[40..48].copy_from_slice(&seed_a.to_le_bytes());
+        raw[48..56].copy_from_slice(&seed_b.to_le_bytes());
         let hex = sha256_hex(&raw);
         let mut out = [0u8; 16];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -1213,6 +1236,58 @@ mod tests {
             let bytes = welcome.encode().unwrap();
             assert_eq!(SessionMessage::decode(&bytes).unwrap(), welcome);
         }
+    }
+
+    /// Resume secrets depend on the server's secret key, not only on the counter, session id
+    /// and clock a client can see: two servers that differ only in key issue different secrets,
+    /// and a secret from one does not resume on the other.
+    #[test]
+    fn resume_secrets_depend_on_the_server_secret_key() {
+        let mut issued = Vec::new();
+        let mut servers = Vec::new();
+        for key in [[1u8; 32], [2u8; 32]] {
+            let mut server = ServerSessionManager::with_secret_key(ServerPolicy::default(), key);
+            let mut client = client();
+            handshake(&mut server, &mut client, PeerId(4), &mut |_, _| Ok(None));
+            assert_eq!(client.state, SessionState::Active);
+            issued.push(client.resume_secret.unwrap());
+            servers.push(server);
+        }
+        assert_ne!(issued[0], issued[1]);
+
+        // Present the first server's secret to the second.
+        let mut thief = client();
+        thief.prepare_resume(issued[0]);
+        let mut auth = AllowAllLocalAuth::default();
+        let server = &mut servers[1];
+        server.on_connected(PeerId(9), "thief".into());
+        let mut outbound = vec![thief.begin_handshake([8; 16])];
+        while let Some(msg) = outbound.pop() {
+            let (replies, _) = server
+                .on_message_assigning(
+                    PeerId(9),
+                    Lane::ControlReliable,
+                    &msg.encode().unwrap(),
+                    1_000,
+                    &TransportSecurity::InProcess,
+                    &mut auth,
+                    &mut |_, _| Ok(None),
+                )
+                .unwrap();
+            for (_, reply) in replies {
+                if let (Some((_, next)), _) =
+                    thief.on_message(&reply.encode().unwrap(), 1_000).unwrap()
+                    && !matches!(next, SessionMessage::ClockPing { .. })
+                {
+                    outbound.push(next);
+                }
+            }
+        }
+        assert_ne!(
+            thief.state,
+            SessionState::Active,
+            "a foreign secret resumed"
+        );
     }
 
     #[test]

@@ -28,6 +28,9 @@ web-time.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tungstenite.workspace = true
+# OS randomness for the dedicated host's session secret key (already in the tree via ring).
+getrandom = "0.2"
+
 quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
