@@ -119,9 +119,37 @@ mod native {
         stream: TcpStream,
         accepted: Instant,
         request: Vec<u8>,
+        /// The response once the request is read, and how much of it is written.
+        response: Option<(Vec<u8>, usize)>,
     }
 
     impl PendingRequest {
+        /// Advance the connection without blocking. Returns false once it is finished or failed.
+        fn poll(&mut self, snapshot: &Mutex<ServerMetricsSnapshot>) -> bool {
+            if self.response.is_none() {
+                match self.read_available() {
+                    Ok(true) => self.response = Some((response(&self.request, snapshot), 0)),
+                    Ok(false) => return true,
+                    Err(_) => return false,
+                }
+            }
+            let Some((bytes, written)) = self.response.as_mut() else {
+                return false;
+            };
+            // Written as the socket takes it, so a client that does not read cannot stall
+            // other scrapes; the request deadline covers the write too.
+            while *written < bytes.len() {
+                match self.stream.write(&bytes[*written..]) {
+                    Ok(0) => return false,
+                    Ok(n) => *written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                    Err(_) => return false,
+                }
+            }
+            let _ = self.stream.flush();
+            false
+        }
+
         /// Read what is available. Returns true once the request is complete or the peer stopped sending.
         fn read_available(&mut self) -> std::io::Result<bool> {
             let mut chunk = [0u8; 512];
@@ -148,7 +176,8 @@ mod native {
         }
     }
 
-    fn respond(stream: &mut TcpStream, request: &[u8], snapshot: &Mutex<ServerMetricsSnapshot>) {
+    /// The HTTP response to `request`.
+    fn response(request: &[u8], snapshot: &Mutex<ServerMetricsSnapshot>) -> Vec<u8> {
         let line = std::str::from_utf8(request)
             .unwrap_or("")
             .lines()
@@ -174,15 +203,11 @@ mod native {
                 "not found\n".into(),
             )
         };
-        let resp = format!(
+        format!(
             "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        );
-        // The response is small; a blocking write with a deadline keeps it whole without stalling long.
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_write_timeout(Some(METRICS_REQUEST_DEADLINE));
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
+        )
+        .into_bytes()
     }
 
     struct CliArgs {
@@ -395,6 +420,7 @@ mod native {
                                         stream,
                                         accepted: Instant::now(),
                                         request: Vec::new(),
+                                        response: None,
                                     });
                                 }
                             }
@@ -402,13 +428,8 @@ mod native {
                             Err(_) => return,
                         }
                     }
-                    pending.retain_mut(|conn| match conn.read_available() {
-                        Ok(true) => {
-                            respond(&mut conn.stream, &conn.request, &snapshot);
-                            false
-                        }
-                        Ok(false) => conn.accepted.elapsed() < METRICS_REQUEST_DEADLINE,
-                        Err(_) => false,
+                    pending.retain_mut(|conn| {
+                        conn.poll(&snapshot) && conn.accepted.elapsed() < METRICS_REQUEST_DEADLINE
                     });
                     std::thread::sleep(Duration::from_millis(5));
                 }
