@@ -885,15 +885,17 @@ end
 
     {
         let pie = studio.pie.as_mut().unwrap();
-        pie.script_runtime.schedule_trigger(
-            pie.script_tick + 1,
-            portal_id.0,
-            "patina.enter_zone",
-            std::collections::BTreeMap::from([(
-                "player".to_owned(),
-                engine_script::ScriptValue::Entity(1),
-            )]),
-        );
+        pie.script_runtime
+            .schedule_trigger(
+                pie.script_tick + 1,
+                portal_id.0,
+                "patina.enter_zone",
+                std::collections::BTreeMap::from([(
+                    "player".to_owned(),
+                    engine_script::ScriptValue::Entity(1),
+                )]),
+            )
+            .unwrap();
         let outcome = pie.script_runtime.step_tick(pie.script_tick + 1, &[], None);
         assert_eq!(outcome.dialogue.len(), 1);
         assert_eq!(outcome.commands.len(), 1);

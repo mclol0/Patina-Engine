@@ -48,7 +48,7 @@ pub fn dispatch_script(
         }
     }
     for (target, signal) in signals {
-        runtime.schedule_trigger(global_tick, target, signal, Default::default());
+        runtime.schedule_trigger(global_tick, target, signal, Default::default())?;
     }
     Ok(())
 }

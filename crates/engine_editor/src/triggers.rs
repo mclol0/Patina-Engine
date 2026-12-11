@@ -145,13 +145,14 @@ pub(crate) fn move_player(pie: &mut LivePieRuntime, from: Vec2, to: Vec2, dt: f3
                 && let ColliderId::Entity(sensor) | ColliderId::Part { entity: sensor, .. } =
                     e.sensor
                 && let Some(target) = pie.session.map.ecs_to_scene.get(&sensor)
-            {
-                pie.script_runtime.schedule_trigger(
+                && let Err(error) = pie.script_runtime.schedule_trigger(
                     pie.script_tick,
                     target.0,
                     "patina.enter_zone",
                     BTreeMap::from([("player".into(), ScriptValue::Entity(player))]),
-                );
+                )
+            {
+                log::warn!("Play: {error}");
             }
         }
     }

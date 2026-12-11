@@ -27,6 +27,11 @@ use crate::types::{CAMERA_SHAKE_ACTION, DiagnosticSeverity, ScriptDiagnostic, Sc
 /// the web). It fails the invocation with PS0201 and rolls it back like any runtime error.
 pub const MAX_VM_NESTING: u32 = 256;
 
+/// Highest `next_delivery_id` / `next_timer_order` a checkpoint may carry. A runtime issues at
+/// most a few IDs a tick, so it never gets near this from a real save; a larger value is a
+/// corrupt or hand-made checkpoint, refused before it can run a counter out. A policy limit.
+pub const MAX_CHECKPOINT_COUNTER: u64 = 1 << 62;
+
 /// Resource caps enforced per handler invocation (`SCRIPTING_DESIGN.md` §Fixed ticks item 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionLimits {
@@ -457,23 +462,28 @@ impl ScriptRuntime {
     }
 
     /// Queues a deterministic trigger (`"patina.enter_zone"` or any custom `TriggerDescriptor` ID)
-    /// to execute on `target` during `step_tick(due_tick, ...)`.
+    /// to execute on `target` during `step_tick(due_tick, ...)`. Fails, queueing nothing, only
+    /// if the timer counter is exhausted.
     pub fn schedule_trigger(
         &mut self,
         due_tick: u64,
         target: u64,
         trigger_id: impl Into<String>,
         args: BTreeMap<String, ScriptValue>,
-    ) {
+    ) -> Result<(), String> {
+        let trigger_id = trigger_id.into();
         let order = self.next_timer_order;
-        self.next_timer_order += 1;
+        self.next_timer_order = order.checked_add(1).ok_or_else(|| {
+            format!("Cannot schedule `{trigger_id}` on #{target}: the timer counter is exhausted.")
+        })?;
         self.timers.push(PendingTimer {
             due_tick,
             order,
             target,
-            trigger_id: trigger_id.into(),
+            trigger_id,
             args,
         });
+        Ok(())
     }
 
     /// Spawns a behavior instance with optional parameter overrides (`stable_id -> ScriptValue`).
@@ -684,6 +694,22 @@ impl ScriptRuntime {
         mut cp: RuntimeCheckpoint,
         allow_compatible_hash_change: bool,
     ) -> Result<(), String> {
+        for (name, value) in [
+            ("next_delivery_id", cp.next_delivery_id),
+            ("next_timer_order", cp.next_timer_order),
+        ] {
+            if !(1..=MAX_CHECKPOINT_COUNTER).contains(&value) {
+                return Err(format!(
+                    "Corrupted checkpoint: {name} is {value}, expected 1..={MAX_CHECKPOINT_COUNTER}."
+                ));
+            }
+        }
+        if let Some(timer) = cp.timers.iter().find(|t| t.order >= cp.next_timer_order) {
+            return Err(format!(
+                "Corrupted checkpoint: pending timer `{}` has order {}, but next_timer_order is {}.",
+                timer.trigger_id, timer.order, cp.next_timer_order
+            ));
+        }
         for (&id, inst) in &cp.instances {
             if inst.instance_id != id {
                 return Err(format!(
@@ -717,6 +743,24 @@ impl ScriptRuntime {
                         saved_val.script_type().display_name(),
                         sf.ty.display_name()
                     ));
+                }
+            }
+            if !allow_compatible_hash_change {
+                for sf in beh.states.values() {
+                    if !inst.state.contains_key(&sf.stable_id) {
+                        return Err(format!(
+                            "Incompatible checkpoint for `{}` on #{id}: state field `{}` is missing; use migrate_checkpoint to fill defaults.",
+                            inst.asset_id, sf.stable_id
+                        ));
+                    }
+                }
+                for pf in beh.params.values() {
+                    if !inst.params.contains_key(&pf.stable_id) {
+                        return Err(format!(
+                            "Incompatible checkpoint for `{}` on #{id}: parameter `{}` is missing; use migrate_checkpoint to fill defaults.",
+                            inst.asset_id, pf.stable_id
+                        ));
+                    }
                 }
             }
             for (saved_pid, saved_pval) in &inst.params {
@@ -1103,13 +1147,38 @@ impl ScriptRuntime {
                     });
                     return;
                 }
+                // Every ID this commit could take must exist before anything is committed.
+                let ids_needed =
+                    u64::try_from(cues.len() + commands.len() + camera.len()).unwrap_or(u64::MAX);
+                let orders_needed = u64::try_from(timers.len()).unwrap_or(u64::MAX);
+                if self.next_delivery_id.checked_add(ids_needed).is_none()
+                    || self.next_timer_order.checked_add(orders_needed).is_none()
+                {
+                    if let Some((old_state, old_rng)) = prev_state
+                        && let Some(inst) = self.instances.get_mut(&target)
+                    {
+                        inst.state = old_state;
+                        inst.rng_state = old_rng;
+                    }
+                    outcome.diagnostics.push(ScriptDiagnostic {
+                        code: "PS0201".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: "Delivery counter exhausted".to_owned(),
+                        message: format!(
+                            "Instance #{target} could not commit at tick {tick}: the runtime has run out of delivery IDs or timer orders. The checkpoint it was restored from is corrupt."
+                        ),
+                        span: Span::default(),
+                        quick_fix: None,
+                    });
+                    return;
+                }
                 for (from, to, line) in cues {
                     let (text, key) = match line {
                         DialogueLine::Literal(line) => (line, None),
                         DialogueLine::Key(key) => (format!("⟦{}⟧", key.0), Some(key)),
                     };
                     let id = self.next_delivery_id;
-                    self.next_delivery_id += 1;
+                    self.next_delivery_id += 1; // Preflighted above.
                     outcome.dialogue.push(DialogueCue {
                         delivery_id: id,
                         tick,
@@ -1121,7 +1190,7 @@ impl ScriptRuntime {
                 }
                 for (action_id, args) in commands {
                     let id = self.next_delivery_id;
-                    self.next_delivery_id += 1;
+                    self.next_delivery_id += 1; // Preflighted above.
                     outcome.commands.push(StagedDomainCommand {
                         delivery_id: id,
                         tick,
@@ -1140,7 +1209,7 @@ impl ScriptRuntime {
                     {
                         Ok(()) => {
                             let id = self.next_delivery_id;
-                            self.next_delivery_id += 1;
+                            self.next_delivery_id += 1; // Preflighted above.
                             outcome.camera.push(ScriptCameraCue {
                                 delivery_id: id,
                                 tick,
@@ -1160,7 +1229,7 @@ impl ScriptRuntime {
                 }
                 for (due_tick, trigger_id, args) in timers {
                     let ord = self.next_timer_order;
-                    self.next_timer_order += 1;
+                    self.next_timer_order += 1; // Preflighted above.
                     self.timers.push(PendingTimer {
                         due_tick,
                         order: ord,
@@ -1855,5 +1924,71 @@ pub fn patina_behavior_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, PatinaBehavior { asset, params });
             Ok(())
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BehaviorRegistry, compile_pscript};
+
+    fn guide_runtime() -> ScriptRuntime {
+        let out = compile_pscript(
+            "behaviors/guide.pscript",
+            include_str!("../../../testdata/patina-script/guide.pscript"),
+            &BehaviorRegistry::with_patina_defaults(),
+        );
+        let mut rt = ScriptRuntime::new();
+        rt.register_behavior(out.artifact.expect("guide compiles"));
+        rt.register_session("alice", 3);
+        rt.spawn_instance(1, "behaviors/guide.pscript", BTreeMap::new())
+            .unwrap();
+        rt
+    }
+
+    fn tap(rt: &mut ScriptRuntime) -> TickOutcome {
+        rt.step_tick(
+            1,
+            &[InteractionIntent {
+                session: "alice".to_owned(),
+                sequence: 1,
+                target: 1,
+            }],
+            None,
+        )
+    }
+
+    // A checkpoint cannot carry counters this high (restore caps them), so set them directly:
+    // the runtime must still refuse rather than overflow or reuse an ID.
+    #[test]
+    fn an_exhausted_delivery_counter_rolls_the_commit_back() {
+        let mut rt = guide_runtime();
+        let before = rt.checkpoint();
+        rt.next_delivery_id = u64::MAX;
+        let out = tap(&mut rt);
+        assert!(out.dialogue.is_empty(), "{:?}", out.dialogue);
+        assert_eq!(out.diagnostics[0].title, "Delivery counter exhausted");
+        assert_eq!(rt.next_delivery_id, u64::MAX);
+        assert_eq!(
+            rt.instances()[&1].state,
+            before.instances[&1].state,
+            "the guide's state write is rolled back"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_timer_counter_refuses_the_trigger() {
+        let mut rt = guide_runtime();
+        rt.next_timer_order = u64::MAX;
+        let err = rt
+            .schedule_trigger(
+                5,
+                1,
+                "patina.interact",
+                BTreeMap::from([("player".to_owned(), ScriptValue::Entity(3))]),
+            )
+            .unwrap_err();
+        assert!(err.contains("exhausted"), "{err}");
+        assert!(rt.checkpoint().timers.is_empty(), "nothing was queued");
     }
 }
