@@ -1,12 +1,13 @@
 //! Reflected 2D sprite, tile and post-material bindings on authored scene entities.
 use crate::{ComponentDescriptor, FieldKind, FieldSpec, registry::JsonField};
-use engine_material::Parameter;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
 pub mod project;
 
-pub use engine_material::MaterialInstance2d;
+pub use engine_material::{
+    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, UniformDef,
+};
 pub const COMPONENT: &str = "engine.material2d";
 pub fn material_path(s: &str) -> bool {
     engine_material::logical_path(s) && s.ends_with(".material.json")

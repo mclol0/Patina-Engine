@@ -4,7 +4,7 @@ Open **File → 2D materials** in Studio. Select a project asset or enter a proj
 
 Set the definition’s `shader` field to the path of its WGSL file relative to the project root. The WGSL source is visible below the definition. **Validate** checks the declared bindings, hook signatures, shader syntax and WebGL2 translation. Existing referenced textures must also resolve inside the project. **Apply** records one undoable material change. **Save material** applies pending text and writes the validated definition. If another editor saves first, the external-change check preserves that file.
 
-Select a scene entity, then choose **Assign to selected entity**. Edit **Uniform overrides** in the Inspector to customize named scalar, vec2 or vec4 values for that instance. An omitted value uses the material’s default. Scene assignments and material asset changes have separate undo histories.
+Select a scene entity, then choose **Assign to selected entity**, **Assign + default overrides** (populating all declared uniforms in one atomic undoable transaction), or — for `"stage": "surface"` materials — **Assign + tile surface filter**. Use **Surface template** or **Post template** to seed new drafts, and edit **Uniform overrides** in the Inspector to customize named scalar, vec2 or vec4 values for that instance. An omitted value uses the material’s default. Scene assignments and material asset changes have separate undo histories.
 
 ## Stdio authoring
 
