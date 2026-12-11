@@ -298,6 +298,7 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 
 - `WsServerAdapter` does not check the WebSocket `Origin` header; the WebTransport server does.
 - The browser WebSocket client does not reconnect on its own.
+- The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
 - A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
