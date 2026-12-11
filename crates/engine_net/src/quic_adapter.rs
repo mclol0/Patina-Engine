@@ -43,6 +43,10 @@ const MAX_INBOUND_DATAGRAMS: usize = 2048;
 /// reliable data. A single message is always admitted when the peer has nothing waiting.
 const MAX_PENDING_RELIABLE_BYTES_PER_PEER: usize = 4 * MAX_RELIABLE_MESSAGE_BYTES;
 const MAX_OUTBOUND_CMDS: usize = 512;
+/// Outbound command slots datagrams may not take, so a burst of them never leaves reliable
+/// messages or a disconnect without room. Past their share, datagrams are refused with
+/// `QueueFull`; they were stale anyway.
+const RESERVED_NON_DATAGRAM_CMDS: usize = 128;
 /// Each reliable lane is one long-lived unidirectional stream per direction, so a well-behaved
 /// peer keeps two open. QUIC flow control caps how many a peer may open, and the reader serves at
 /// most this many at once.
@@ -209,6 +213,22 @@ enum Wire {
 type PeerMap = Arc<Mutex<BTreeMap<PeerId, PeerEntry>>>;
 
 /// Map a failed command enqueue to the error a caller can act on.
+/// Queue `cmd`, refusing a datagram when only the reserved slots are left.
+fn enqueue(
+    tx: &tokio::sync::mpsc::Sender<IoCmd>,
+    cmd: IoCmd,
+    peer: PeerId,
+    lane: Lane,
+) -> Result<(), NetError> {
+    if !lane.is_reliable() && tx.capacity() <= RESERVED_NON_DATAGRAM_CMDS {
+        return Err(NetError::QueueFull {
+            lane,
+            capacity: MAX_OUTBOUND_CMDS - RESERVED_NON_DATAGRAM_CMDS,
+        });
+    }
+    tx.try_send(cmd).map_err(|e| queue_error(&e, peer, lane))
+}
+
 fn queue_error(
     error: &tokio::sync::mpsc::error::TrySendError<IoCmd>,
     peer: PeerId,
@@ -1093,12 +1113,16 @@ impl TransportAdapter for QuicServerAdapter {
             .tx_cmd
             .as_ref()
             .ok_or(NetError::Disconnected { peer })?;
-        tx.try_send(IoCmd::Send {
+        enqueue(
+            tx,
+            IoCmd::Send {
+                peer,
+                lane,
+                payload: payload.to_vec(),
+            },
             peer,
             lane,
-            payload: payload.to_vec(),
-        })
-        .map_err(|e| queue_error(&e, peer, lane))?;
+        )?;
         self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
         self.stats.bytes_sent = self
             .stats
@@ -1392,12 +1416,16 @@ impl TransportAdapter for QuicClientAdapter {
             .tx_cmd
             .as_ref()
             .ok_or(NetError::Disconnected { peer })?;
-        tx.try_send(IoCmd::Send {
+        enqueue(
+            tx,
+            IoCmd::Send {
+                peer,
+                lane,
+                payload: payload.to_vec(),
+            },
             peer,
             lane,
-            payload: payload.to_vec(),
-        })
-        .map_err(|e| queue_error(&e, peer, lane))?;
+        )?;
         self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
         self.stats.bytes_sent = self
             .stats
@@ -1853,6 +1881,69 @@ mod tests {
 
     /// Far more reliable messages than the per-peer stream limit, sent at once, all arrive in the
     /// order they were sent, in both directions: each lane is one long-lived stream.
+    /// A datagram burst that fills the send queue cannot crowd out reliable messages: the
+    /// datagrams past the queue's share are refused, and every reliable send still succeeds.
+    #[test]
+    fn a_datagram_burst_leaves_room_for_reliable_messages() {
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let mut server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut client = QuicClientAdapter::connect(QuicClientConfig {
+            server_addr: server.local_addr().to_string(),
+            server_name: "localhost".into(),
+            pinned_cert_sha256: pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut server_events = Vec::new();
+        poll_until(&mut server, &mut server_events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, .. }) = server_events.first().cloned() else {
+            panic!("no peer: {server_events:?}");
+        };
+        let mut refused = 0;
+        for i in 0..5_000u32 {
+            if server
+                .send(peer, Lane::StateUnreliable, &i.to_le_bytes())
+                .is_err()
+            {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "the burst never filled the queue");
+        for i in 0..64u32 {
+            server
+                .send(peer, Lane::GameplayReliable, &i.to_le_bytes())
+                .unwrap_or_else(|e| panic!("reliable send {i} refused: {e}"));
+        }
+        let mut client_events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let reliable = |events: &[TransportEvent]| {
+            events
+                .iter()
+                .filter(|e| {
+                    matches!(e, TransportEvent::Message { lane, .. } if *lane == Lane::GameplayReliable)
+                })
+                .count()
+        };
+        while reliable(&client_events) < 64 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reliable messages lost"
+            );
+            client.poll(0, &mut client_events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A reliable message that was waiting for queue room when its peer disconnected is
     /// dropped, not delivered after the `Disconnected`: a `MultiTransportAdapter` would map such
     /// a message to a new peer that never goes away.
