@@ -47,6 +47,9 @@ const MAX_OUTBOUND_CMDS: usize = 512;
 /// messages or a disconnect without room. Past their share, datagrams are refused with
 /// `QueueFull`; they were stale anyway.
 const RESERVED_NON_DATAGRAM_CMDS: usize = 128;
+/// Outbound command slots reliable messages may not take either, kept for disconnects. A
+/// disconnect that still finds the queue full closes its peer directly; see `close_peer_now`.
+const RESERVED_CONTROL_CMDS: usize = 32;
 /// Each reliable lane is one long-lived unidirectional stream per direction, so a well-behaved
 /// peer keeps two open. QUIC flow control caps how many a peer may open, and the reader serves at
 /// most this many at once.
@@ -212,21 +215,73 @@ enum Wire {
 
 type PeerMap = Arc<Mutex<BTreeMap<PeerId, PeerEntry>>>;
 
-/// Map a failed command enqueue to the error a caller can act on.
-/// Queue `cmd`, refusing a datagram when only the reserved slots are left.
+/// Queue `cmd`, refusing a datagram, then a reliable message, when only the slots reserved for
+/// what comes after it are left.
 fn enqueue(
     tx: &tokio::sync::mpsc::Sender<IoCmd>,
     cmd: IoCmd,
     peer: PeerId,
     lane: Lane,
 ) -> Result<(), NetError> {
-    if !lane.is_reliable() && tx.capacity() <= RESERVED_NON_DATAGRAM_CMDS {
+    let reserved = if lane.is_reliable() {
+        RESERVED_CONTROL_CMDS
+    } else {
+        RESERVED_NON_DATAGRAM_CMDS
+    };
+    if tx.capacity() <= reserved {
         return Err(NetError::QueueFull {
             lane,
-            capacity: MAX_OUTBOUND_CMDS - RESERVED_NON_DATAGRAM_CMDS,
+            capacity: MAX_OUTBOUND_CMDS - reserved,
         });
     }
     tx.try_send(cmd).map_err(|e| queue_error(&e, peer, lane))
+}
+
+/// Whether a closed WebTransport connection's session may still report why it ended. It may
+/// after a deliberate close by either side (the server's session task closes the connection once
+/// a browser's close capsule arrives), not after a timeout, reset or protocol error.
+fn session_may_say_why(error: Option<&quinn::ConnectionError>) -> bool {
+    use quinn::ConnectionError as E;
+    match error {
+        Some(E::ApplicationClosed(_) | E::LocallyClosed | E::ConnectionClosed(_)) => true,
+        Some(_) | None => false,
+    }
+}
+
+/// Close a peer whose entry was just removed from the map, and report it. Runs on the I/O
+/// thread, or on the caller's when the command queue had no room for the disconnect.
+fn close_removed_peer(peer: PeerId, entry: PeerEntry, reason: String, inbound: &Inbound) {
+    // A browser hears the reason in a session close first.
+    let closing = entry
+        .session_close
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(reason.clone()).is_ok());
+    if !closing {
+        entry.conn.close(0u32.into(), reason.as_bytes());
+    }
+    inbound.push_lifecycle(TransportEvent::Disconnected { peer, reason });
+}
+
+/// Queue a disconnect for the I/O thread, behind the sends already queued. When the queue is
+/// full, close the peer from this thread instead: a lost disconnect would leave the connection
+/// and its peer slot open until the idle timeout.
+fn queue_disconnect(
+    tx: &tokio::sync::mpsc::Sender<IoCmd>,
+    peers: &PeerMap,
+    inbound: &Inbound,
+    peer: PeerId,
+    reason: &str,
+) {
+    let cmd = IoCmd::Disconnect {
+        peer,
+        reason: reason.to_owned(),
+    };
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(cmd) {
+        let removed = lock_or_recover(peers).remove(&peer);
+        if let Some(entry) = removed {
+            close_removed_peer(peer, entry, reason.to_owned(), inbound);
+        }
+    }
 }
 
 fn queue_error(
@@ -319,6 +374,9 @@ enum IoCmd {
         peer: PeerId,
         stopped: Arc<std::sync::atomic::AtomicU64>,
     },
+    /// Test only: stop the I/O thread until the sender is dropped or sends.
+    #[cfg(feature = "test-hooks")]
+    Pause(std::sync::mpsc::Receiver<()>),
     Shutdown,
 }
 
@@ -568,17 +626,8 @@ fn spawn_connection_readers(
                 in_dg.push_datagram(peer, lane, bytes[1..].to_vec());
             }
         }
-        // A WebTransport session says why it ended (a browser's close reason, say). The
-        // connection can close before the session's close capsule is read, so wait briefly.
-        let mut reason = String::from("QUIC connection closed");
-        if let Some(mut ended) = session_end
-            && let Ok(Ok(why)) =
-                tokio::time::timeout(SESSION_END_WAIT, ended.wait_for(Option::is_some)).await
-            && let Some(why) = why.as_ref()
-        {
-            reason.clone_from(why);
-        }
-        // A local disconnect already removed the entry and reported it; report remote closes once.
+        // A local disconnect already removed the entry and reported it; report remote closes
+        // once. Removing the entry frees the peer slot, before any wait below.
         let removed = {
             let mut map = lock_or_recover(&peers);
             match map.get(&peer) {
@@ -586,9 +635,23 @@ fn spawn_connection_readers(
                 _ => None,
             }
         };
-        if removed.is_some() {
-            in_dg.push_lifecycle(TransportEvent::Disconnected { peer, reason });
+        if removed.is_none() {
+            return;
         }
+        drop(removed);
+        // A WebTransport session says why it ended (a browser's close reason, say). On a
+        // graceful close the connection can end before the session's close capsule is read, so
+        // wait briefly; a connection that timed out or was reset has nothing more to say.
+        let mut reason = String::from("QUIC connection closed");
+        if let Some(mut ended) = session_end
+            && session_may_say_why(conn_dg.close_reason().as_ref())
+            && let Ok(Ok(why)) =
+                tokio::time::timeout(SESSION_END_WAIT, ended.wait_for(Option::is_some)).await
+            && let Some(why) = why.as_ref()
+        {
+            reason.clone_from(why);
+        }
+        in_dg.push_lifecycle(TransportEvent::Disconnected { peer, reason });
     });
 
     // 2. Reliable length-prefixed unidirectional stream readers, bounded per connection.
@@ -817,6 +880,16 @@ impl QuicServerAdapter {
         }
     }
 
+    /// Test only: stop the I/O thread until the returned sender is dropped, so commands queue up.
+    #[cfg(feature = "test-hooks")]
+    pub fn pause_io(&mut self) -> std::sync::mpsc::Sender<()> {
+        let (resume, paused) = std::sync::mpsc::channel();
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.try_send(IoCmd::Pause(paused));
+        }
+        resume
+    }
+
     /// Test only: stalled streams the peer has stopped reading.
     #[cfg(feature = "test-hooks")]
     #[must_use]
@@ -1014,19 +1087,13 @@ impl QuicServerAdapter {
                             IoCmd::Disconnect { peer, reason } => {
                                 let removed = lock_or_recover(&peers).remove(&peer);
                                 if let Some(entry) = removed {
-                                    // A browser hears the reason in a session close first.
-                                    let closing = entry
-                                        .session_close
-                                        .as_ref()
-                                        .is_some_and(|tx| tx.try_send(reason.clone()).is_ok());
-                                    if !closing {
-                                        entry.conn.close(0u32.into(), reason.as_bytes());
-                                    }
-                                    inbound_io.push_lifecycle(TransportEvent::Disconnected {
-                                        peer,
-                                        reason,
-                                    });
+                                    close_removed_peer(peer, entry, reason, &inbound_io);
                                 }
+                            }
+                            #[cfg(feature = "test-hooks")]
+                            IoCmd::Pause(resume) => {
+                                // Blocks the whole runtime, so commands pile up meanwhile.
+                                let _ = resume.recv();
                             }
                             #[cfg(feature = "test-hooks")]
                             IoCmd::OpenStalledStream { peer, stopped } => {
@@ -1133,10 +1200,7 @@ impl TransportAdapter for QuicServerAdapter {
 
     fn disconnect(&mut self, peer: PeerId, reason: &str) {
         if let Some(tx) = &self.tx_cmd {
-            let _ = tx.try_send(IoCmd::Disconnect {
-                peer,
-                reason: reason.to_owned(),
-            });
+            queue_disconnect(tx, &self.peers, &self.inbound, peer, reason);
         }
     }
 
@@ -1315,11 +1379,13 @@ impl QuicClientAdapter {
                     let mut handshake =
                         std::pin::pin!(tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting));
                     let conn = loop {
+                        // Commands first: a disconnect that arrives with the handshake's end wins,
+                        // so a cancelled client never reports `Connected`.
                         let next = std::future::poll_fn(|cx| {
-                            if let std::task::Poll::Ready(outcome) = handshake.as_mut().poll(cx) {
-                                return std::task::Poll::Ready(Ok(outcome));
+                            if let std::task::Poll::Ready(cmd) = rx_cmd.poll_recv(cx) {
+                                return std::task::Poll::Ready(Err(cmd));
                             }
-                            rx_cmd.poll_recv(cx).map(Err)
+                            handshake.as_mut().poll(cx).map(Ok)
                         })
                         .await;
                         match next {
@@ -1393,6 +1459,10 @@ impl QuicClientAdapter {
                             }
                             #[cfg(feature = "test-hooks")]
                             IoCmd::OpenStalledStream { .. } => {}
+                            #[cfg(feature = "test-hooks")]
+                            IoCmd::Pause(resume) => {
+                                let _ = resume.recv();
+                            }
                             IoCmd::Disconnect { reason, .. } => {
                                 if lock_or_recover(&peers_io).remove(&peer).is_some() {
                                     inbound_io.push_lifecycle(TransportEvent::Disconnected {
@@ -1491,10 +1561,7 @@ impl TransportAdapter for QuicClientAdapter {
         if peer == self.peer_id
             && let Some(tx) = &self.tx_cmd
         {
-            let _ = tx.try_send(IoCmd::Disconnect {
-                peer,
-                reason: reason.to_owned(),
-            });
+            queue_disconnect(tx, &self.peers, &self.inbound, peer, reason);
         }
     }
 
@@ -2073,6 +2140,106 @@ mod tests {
             client.poll(0, &mut client_events);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Only a deliberate close waits for the WebTransport session's reason; a timed-out or reset
+    /// connection is reported at once.
+    #[test]
+    fn only_a_deliberate_close_waits_for_the_session_reason() {
+        let app = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: 0u32.into(),
+            reason: bytes::Bytes::from_static(b"bye"),
+        });
+        assert!(session_may_say_why(Some(&app)));
+        assert!(session_may_say_why(Some(&quinn::ConnectionError::LocallyClosed)));
+        assert!(!session_may_say_why(Some(
+            &quinn::ConnectionError::TimedOut
+        )));
+        assert!(!session_may_say_why(Some(&quinn::ConnectionError::Reset)));
+        assert!(!session_may_say_why(None));
+    }
+
+    /// A disconnect is never lost to a full command queue: it closes the peer at once and the
+    /// slot is free for the next player.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_disconnect_behind_a_full_command_queue_still_closes_the_peer() {
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let mut server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 1,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let config = QuicClientConfig {
+            server_addr: server.local_addr().to_string(),
+            server_name: "localhost".into(),
+            pinned_cert_sha256: pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        };
+        let mut client = QuicClientAdapter::connect(config.clone()).unwrap();
+        let mut server_events = Vec::new();
+        poll_until(&mut server, &mut server_events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, .. }) = server_events.first().cloned() else {
+            panic!("no peer: {server_events:?}");
+        };
+        server_events.clear();
+
+        let resume = server.pause_io();
+        let mut queued = 0;
+        while server.send(peer, Lane::GameplayReliable, b"queued").is_ok() {
+            queued += 1;
+        }
+        // Reliable messages leave room for disconnects; fill that room too.
+        for _ in 0..RESERVED_CONTROL_CMDS {
+            server.open_stalled_stream(PeerId(u64::MAX));
+        }
+        assert!(queued > 0);
+        server.disconnect(peer, "kicked while busy");
+        let mut events = Vec::new();
+        server.poll(0, &mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TransportEvent::Disconnected { peer: p, reason } if *p == peer && reason == "kicked while busy"
+            )),
+            "{events:?}"
+        );
+        drop(resume);
+
+        // The client sees its connection close, and the one slot takes a new player.
+        let mut client_events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !client_events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline, "{client_events:?}");
+            client.poll(0, &mut client_events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _second = QuicClientAdapter::connect(config).unwrap();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { peer: p, .. } if *p != peer))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Connected { peer: p, .. } if *p != peer)),
+            "the freed slot took no new player: {events:?}"
+        );
+        // The disconnect is reported once, not again when the I/O thread catches up.
+        let reports = events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Disconnected { peer: p, .. } if *p == peer))
+            .count();
+        assert_eq!(reports, 1, "{events:?}");
     }
 
     /// A reliable message that was waiting for queue room when its peer disconnected is

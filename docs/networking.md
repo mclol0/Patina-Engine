@@ -29,7 +29,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        only (`0-RTT` disabled, ALPN `patina-1`, constant-time SHA-256 leaf certificate pinning,
        RFC 9221 datagrams for unreliable lanes, one long-lived ordered QUIC stream per reliable lane
        carrying bounded length-prefixed messages, `tokio` strictly quarantined on a dedicated OS thread — zero async types in public
-       API, zero Wasm/default-game linkage).
+       API, zero Wasm/default-game linkage). Sends go through a 512-command queue to that thread.
+       Datagrams may not take its last 128 slots, and reliable messages may not take its last 32,
+       which stay free for disconnects. A disconnect that still finds the queue full closes the
+       peer directly, so a kicked peer's slot is always freed.
     2. **WebTransport over HTTP/3, server and browser client:**
        - **Server (`webtransport_server.rs`, feature `quic`):** `QuicServerAdapter::bind_with_webtransport`
          serves ALPN `h3` browsers and `patina-1` native clients on the same UDP port and peer
