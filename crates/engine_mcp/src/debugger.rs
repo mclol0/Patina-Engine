@@ -60,7 +60,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene.",
+            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene. capture returns a deterministic CPU schematic of tiles, colliders and entities (capture_mode cpu_schematic_2d), not GPU-rendered pixels.",
             access: Access::Execute,
             input: json!({
                 "type": "object",
@@ -1137,9 +1137,18 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                         })
                     }
                     "field_change" => {
-                        let id = cond_entity.unwrap();
-                        let comp = cond.component.as_deref().unwrap();
-                        let field = cond.field.as_deref().unwrap();
+                        let (Some(id), Some(comp), Some(field)) = (
+                            cond_entity,
+                            cond.component.as_deref(),
+                            cond.field.as_deref(),
+                        ) else {
+                            return Err(debug_err(
+                                "invalid_arguments",
+                                "field_change requires condition.entity, condition.component and condition.field",
+                                "condition",
+                                "Provide entity, component and field.",
+                            ));
+                        };
                         let now = active
                             .sim
                             .inspect_entity_components(id)
@@ -1302,6 +1311,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 "tick": active.sim.tick,
                 "frozen": active.frozen,
                 "state_digest": digest,
+                "capture_mode": "cpu_schematic_2d",
                 "focus": [focus.x, focus.y],
                 "width": img.width,
                 "height": img.height,

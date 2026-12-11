@@ -8,7 +8,7 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
         .save_to_path(&root.path().join("map.scene.json"))
         .unwrap();
 
-    let mut c = Client::new(root.path(), true);
+    let mut c = Client::with_permissions(root.path(), true, true);
 
     // 1. tools/list remains compact (< 32 KiB) and docs_search finds network_session.
     let tools_list = c.rpc("tools/list", json!({}));
@@ -242,4 +242,57 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
             .unwrap()
             .contains("patina_net_tick_us{quantile=\"0.99\"}")
     );
+}
+
+fn net_preset_read_only_hint(c: &mut Client) -> Value {
+    let listed = c.rpc("tools/list", json!({}));
+    listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "net_preset")
+        .expect("net_preset listed in every session")["annotations"]["readOnlyHint"]
+        .clone()
+}
+
+#[test]
+fn net_preset_enforces_write_and_execute_permission_tiers() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("NetStage", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let live = ["quic_check", "play_x2", "dedicated_metrics"];
+
+    let mut read = Client::with_permissions(root.path(), false, false);
+    assert_eq!(net_preset_read_only_hint(&mut read), json!(true));
+    read.call("net_preset", json!({"op": "list"}), true);
+    let preview = read.call(
+        "net_preset",
+        json!({"op": "set_preset", "preset": "coop", "expected_revision": "0", "dry_run": true}),
+        true,
+    );
+    assert_eq!(preview["preset"], "coop");
+    let denied = read.call(
+        "net_preset",
+        json!({"op": "set_preset", "preset": "coop", "expected_revision": "0"}),
+        false,
+    );
+    assert_eq!(denied["code"], "permission_denied");
+    for op in live {
+        let denied = read.call("net_preset", json!({"op": op}), false);
+        assert_eq!(
+            denied["code"], "permission_denied",
+            "{op} in a read-only session"
+        );
+    }
+
+    let mut write = Client::with_permissions(root.path(), true, false);
+    assert_eq!(net_preset_read_only_hint(&mut write), json!(false));
+    for op in live {
+        let denied = write.call("net_preset", json!({"op": op}), false);
+        assert_eq!(
+            denied["code"], "permission_denied",
+            "{op} without --execute"
+        );
+    }
 }

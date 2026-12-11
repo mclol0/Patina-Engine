@@ -36,8 +36,27 @@ pub enum Action {
     },
 }
 
-pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Action, Value> {
+/// Ops that bind real local sockets and start runtime threads; they need the execute tier.
+const LIVE_SOCKET_OPS: [&str; 3] = ["quic_check", "play_x2", "dedicated_metrics"];
+
+pub fn prepare(
+    doc: &SceneDocument,
+    args: Value,
+    writable: bool,
+    executable: bool,
+) -> Result<Action, Value> {
     let a: Request = arguments(args)?;
+    if !executable && LIVE_SOCKET_OPS.contains(&a.op.as_str()) {
+        return Err(failure(
+            "permission_denied",
+            format!(
+                "Execute permission is required for the live loopback socket check `{}`",
+                a.op
+            ),
+            "op",
+            "Start patina-mcp with --execute, or use an in-process check such as conformance.",
+        ));
+    }
     match a.op.as_str() {
         "list" => {
             let current = doc
@@ -197,8 +216,8 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks.",
-        access: Access::Read,
+        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
+        access: Access::PreviewOrWrite,
         input: json!({
             "type": "object",
             "additionalProperties": false,

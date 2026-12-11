@@ -189,6 +189,7 @@ fn debugger_session_controls_pins_zip_export_and_fix_replay_work_over_stdio() {
         true,
     );
     assert_eq!(captured["tick"], mid_tick);
+    assert_eq!(captured["capture_mode"], "cpu_schematic_2d");
     assert_eq!(captured["image"]["mimeType"], "image/png");
     assert!(!captured["image"]["data"].as_str().unwrap().is_empty());
     assert_eq!(captured["sha256"].as_str().unwrap().len(), 64);
