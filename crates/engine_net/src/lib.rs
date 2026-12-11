@@ -91,8 +91,8 @@ pub use schema_manifest::{
     SchemaFieldSpec, SchemaManifest, inspect_input_packet, inspect_snapshot_packet,
 };
 pub use session::{
-    ClientInboundOutcome, ClientSession, ClockSync, RejectCode, ServerInboundOutcome, ServerPolicy,
-    ServerSessionManager, SessionMessage, SessionState,
+    AssignRefusal, ClientInboundOutcome, ClientSession, ClockSync, RejectCode,
+    ServerInboundOutcome, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
 };
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
 pub use traits::{

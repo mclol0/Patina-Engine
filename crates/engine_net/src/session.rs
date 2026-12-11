@@ -6,6 +6,7 @@
 
 use crate::bitstream::{BitReader, BitWriter};
 use crate::limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow};
+use crate::replication::ReplicatedId;
 use crate::traits::{
     Authenticator, ConnectionFacts, Lane, MAX_AUTH_TICKET_BYTES, MAX_DATAGRAM_BYTES,
     MAX_RELIABLE_MESSAGE_BYTES, NET_API_VERSION, NetError, PeerId, PlayerId, TransportSecurity,
@@ -78,6 +79,8 @@ pub enum SessionMessage {
         replication_epoch: u32,
         /// Fresh single-use 128-bit resume secret (stored only as a SHA-256 hash on the server).
         resume_secret: [u8; 16],
+        /// The replicated entity this player controls, if the game gives it one.
+        controlled_entity: Option<ReplicatedId>,
     },
     ClockPing {
         seq: u32,
@@ -227,6 +230,7 @@ impl SessionMessage {
                 server_tick,
                 replication_epoch,
                 resume_secret,
+                controlled_entity,
             } => {
                 w.write_ranged_u32(4, 0, 8)?;
                 w.write_u64(*session_id)?;
@@ -235,6 +239,10 @@ impl SessionMessage {
                 w.write_u32(*replication_epoch)?;
                 for &b in resume_secret {
                     w.write_u8(b)?;
+                }
+                w.write_bool(controlled_entity.is_some())?;
+                if let Some(entity) = controlled_entity {
+                    w.write_u32(entity.0)?;
                 }
             }
             Self::ClockPing {
@@ -361,12 +369,18 @@ impl SessionMessage {
                 for b in &mut resume_secret {
                     *b = r.read_u8()?;
                 }
+                let controlled_entity = if r.read_bool()? {
+                    Some(ReplicatedId(r.read_u32()?))
+                } else {
+                    None
+                };
                 Self::Welcome {
                     session_id,
                     player_id,
                     server_tick,
                     replication_epoch,
                     resume_secret,
+                    controlled_entity,
                 }
             }
             5 => Self::ClockPing {
@@ -502,7 +516,15 @@ struct ServerPeerSlot {
     remote_label: String,
     player_id: Option<PlayerId>,
     session_id: Option<u64>,
+    replication_epoch: u32,
     input_replay: ReplayWindow,
+}
+
+/// Why the game refused to place an authenticated player; sent to the client as a `Reject`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignRefusal {
+    pub code: RejectCode,
+    pub detail: String,
 }
 
 /// Deterministic sans-I/O server session manager enforcing exact handshake, auth hooks, single-use
@@ -573,9 +595,25 @@ impl ServerSessionManager {
                 remote_label,
                 player_id: None,
                 session_id: None,
+                replication_epoch: 0,
                 input_replay: ReplayWindow::new(),
             },
         );
+    }
+
+    /// The player an `Active` peer authenticated as.
+    #[must_use]
+    pub fn peer_player(&self, peer: PeerId) -> Option<PlayerId> {
+        self.peers.get(&peer).and_then(|p| p.player_id)
+    }
+
+    /// The replication epoch an `Active` peer was welcomed with; snapshots must carry it.
+    #[must_use]
+    pub fn peer_epoch(&self, peer: PeerId) -> Option<u32> {
+        self.peers
+            .get(&peer)
+            .filter(|p| p.state == SessionState::Active)
+            .map(|p| p.replication_epoch)
     }
 
     pub fn on_disconnected(&mut self, peer: PeerId) {
@@ -598,6 +636,10 @@ impl ServerSessionManager {
     }
 
     /// Processes one inbound transport message for `peer`, emitting replies or accepted inputs.
+    /// Welcomed players control no entity; see [`Self::on_message_assigning`].
+    ///
+    /// # Errors
+    /// Never in practice: malformed, replayed and rate-limited packets are counted and dropped.
     pub fn on_message(
         &mut self,
         peer: PeerId,
@@ -606,6 +648,32 @@ impl ServerSessionManager {
         now_ms: u64,
         security: &TransportSecurity,
         auth: &mut dyn Authenticator,
+    ) -> Result<ServerInboundOutcome, NetError> {
+        self.on_message_assigning(peer, lane, bytes, now_ms, security, auth, &mut |_, _| {
+            Ok(None)
+        })
+    }
+
+    /// Like [`Self::on_message`], but once a player authenticates, `assign` places them in the
+    /// game and returns the entity they control, which `Welcome` carries. If `assign` refuses,
+    /// the peer gets a `Reject` with its code, no resume secret is issued, and a resume secret
+    /// that was presented stays valid.
+    ///
+    /// # Errors
+    /// Never in practice: malformed, replayed and rate-limited packets are counted and dropped.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "on_message's arguments plus the game's placement callback"
+    )]
+    pub fn on_message_assigning(
+        &mut self,
+        peer: PeerId,
+        lane: Lane,
+        bytes: &[u8],
+        now_ms: u64,
+        security: &TransportSecurity,
+        auth: &mut dyn Authenticator,
+        assign: &mut dyn FnMut(PeerId, PlayerId) -> Result<Option<ReplicatedId>, AssignRefusal>,
     ) -> Result<ServerInboundOutcome, NetError> {
         if self
             .limiter
@@ -738,6 +806,7 @@ impl ServerSessionManager {
                     return Ok((Vec::new(), None));
                 }
                 self.resume_hashes.retain(|_, rec| rec.expires_ms > now_ms);
+                let mut consumed_resume = None;
                 let (session_id, player_id, epoch) = if is_resume {
                     let digest = sha256_hex(&payload);
                     let Some(rec) = self.resume_hashes.remove(&digest) else {
@@ -751,7 +820,13 @@ impl ServerSessionManager {
                         ));
                         return Ok((replies, None));
                     };
-                    (rec.session_id, rec.player_id, rec.replication_epoch + 1)
+                    let resumed = (
+                        rec.session_id,
+                        rec.player_id,
+                        rec.replication_epoch.saturating_add(1),
+                    );
+                    consumed_resume = Some((digest, rec));
+                    resumed
                 } else {
                     let facts = ConnectionFacts {
                         peer,
@@ -780,6 +855,23 @@ impl ServerSessionManager {
                         }
                     }
                 };
+                let controlled_entity = match assign(peer, player_id) {
+                    Ok(entity) => entity,
+                    Err(refusal) => {
+                        if let Some((digest, rec)) = consumed_resume {
+                            self.resume_hashes.insert(digest, rec);
+                        }
+                        self.set_state(peer, SessionState::Failed);
+                        replies.push((
+                            Lane::ControlReliable,
+                            SessionMessage::Reject {
+                                code: refusal.code,
+                                detail: refusal.detail,
+                            },
+                        ));
+                        return Ok((replies, None));
+                    }
+                };
                 // Issue a fresh single-use 128-bit resume secret and store only its SHA-256 hash.
                 let new_secret = self.next_secret(session_id, now_ms);
                 if self.resume_hashes.len() < 4096 {
@@ -800,6 +892,7 @@ impl ServerSessionManager {
                 entry.state = SessionState::Active;
                 entry.player_id = Some(player_id);
                 entry.session_id = Some(session_id);
+                entry.replication_epoch = epoch;
                 replies.push((
                     Lane::ControlReliable,
                     SessionMessage::Welcome {
@@ -808,6 +901,7 @@ impl ServerSessionManager {
                         server_tick: self.server_tick,
                         replication_epoch: epoch,
                         resume_secret: new_secret,
+                        controlled_entity,
                     },
                 ));
             }
@@ -866,6 +960,8 @@ pub struct ClientSession {
     pub content_hash: u64,
     pub mode_id: u8,
     pub player_id: Option<PlayerId>,
+    /// The entity the server said this player controls, from `Welcome`.
+    pub controlled_entity: Option<ReplicatedId>,
     pub session_id: Option<u64>,
     pub replication_epoch: u32,
     pub resume_secret: Option<[u8; 16]>,
@@ -888,6 +984,7 @@ impl ClientSession {
             content_hash,
             mode_id,
             player_id: None,
+            controlled_entity: None,
             session_id: None,
             replication_epoch: 0,
             resume_secret: None,
@@ -981,6 +1078,7 @@ impl ClientSession {
                 player_id,
                 replication_epoch,
                 resume_secret,
+                controlled_entity,
                 ..
             } => {
                 if self.state != SessionState::Authenticating {
@@ -988,6 +1086,7 @@ impl ClientSession {
                 }
                 self.session_id = Some(session_id);
                 self.player_id = Some(player_id);
+                self.controlled_entity = controlled_entity;
                 self.replication_epoch = replication_epoch;
                 self.resume_secret = Some(resume_secret);
                 self.use_resume = false;
@@ -1034,5 +1133,127 @@ impl ClientSession {
             }
             _ => Ok((None, None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::AllowAllLocalAuth;
+
+    type Assign<'a> =
+        &'a mut dyn FnMut(PeerId, PlayerId) -> Result<Option<ReplicatedId>, AssignRefusal>;
+
+    /// Run a client handshake against `server` in-process until the client stops replying.
+    fn handshake(
+        server: &mut ServerSessionManager,
+        client: &mut ClientSession,
+        peer: PeerId,
+        assign: Assign<'_>,
+    ) {
+        let mut auth = AllowAllLocalAuth::default();
+        server.on_connected(peer, "test".into());
+        let mut outbound = vec![client.begin_handshake([7; 16])];
+        while let Some(msg) = outbound.pop() {
+            let bytes = msg.encode().unwrap();
+            let (replies, _) = server
+                .on_message_assigning(
+                    peer,
+                    Lane::ControlReliable,
+                    &bytes,
+                    1_000,
+                    &TransportSecurity::InProcess,
+                    &mut auth,
+                    assign,
+                )
+                .unwrap();
+            for (_, reply) in replies {
+                if let (Some((_, next)), _) =
+                    client.on_message(&reply.encode().unwrap(), 1_000).unwrap()
+                    && !matches!(next, SessionMessage::ClockPing { .. })
+                {
+                    outbound.push(next);
+                }
+            }
+        }
+    }
+
+    fn client() -> ClientSession {
+        let policy = ServerPolicy::default();
+        ClientSession::new(
+            policy.schema_hash,
+            policy.content_hash,
+            policy.mode_id,
+            b"t".to_vec(),
+        )
+    }
+
+    #[test]
+    fn welcome_round_trips_with_and_without_a_controlled_entity() {
+        for controlled_entity in [None, Some(ReplicatedId(0)), Some(ReplicatedId(u32::MAX))] {
+            let welcome = SessionMessage::Welcome {
+                session_id: 3,
+                player_id: PlayerId(9),
+                server_tick: 77,
+                replication_epoch: 2,
+                resume_secret: [5; 16],
+                controlled_entity,
+            };
+            let bytes = welcome.encode().unwrap();
+            assert_eq!(SessionMessage::decode(&bytes).unwrap(), welcome);
+        }
+    }
+
+    #[test]
+    fn welcome_carries_the_entity_the_game_assigns() {
+        let mut server = ServerSessionManager::new(ServerPolicy::default());
+        let mut client = client();
+        handshake(&mut server, &mut client, PeerId(4), &mut |peer, player| {
+            assert_eq!((peer, player), (PeerId(4), PlayerId(1)));
+            Ok(Some(ReplicatedId(41)))
+        });
+        assert_eq!(client.state, SessionState::Active);
+        assert_eq!(client.controlled_entity, Some(ReplicatedId(41)));
+        assert_eq!(server.peer_player(PeerId(4)), Some(PlayerId(1)));
+        assert_eq!(server.peer_epoch(PeerId(4)), Some(1));
+    }
+
+    #[test]
+    fn refused_placement_rejects_and_keeps_the_resume_secret_valid() {
+        let mut server = ServerSessionManager::new(ServerPolicy::default());
+        let mut first = client();
+        handshake(&mut server, &mut first, PeerId(1), &mut |_, _| {
+            Ok(Some(ReplicatedId(1)))
+        });
+        let secret = first.resume_secret.unwrap();
+        server.on_disconnected(PeerId(1));
+
+        // The game refuses the resumed player; the client is told why and nothing goes Active.
+        let mut refused = client();
+        refused.prepare_resume(secret);
+        handshake(&mut server, &mut refused, PeerId(2), &mut |_, _| {
+            Err(AssignRefusal {
+                code: RejectCode::ServerFull,
+                detail: "no room".into(),
+            })
+        });
+        assert_eq!(refused.state, SessionState::Failed);
+        assert_eq!(
+            refused.last_reject,
+            Some((RejectCode::ServerFull, "no room".into()))
+        );
+        assert_eq!(server.peer_state(PeerId(2)), SessionState::Failed);
+        assert_eq!(server.peer_epoch(PeerId(2)), None);
+
+        // The same secret still resumes the same player, one epoch later.
+        let mut resumed = client();
+        resumed.prepare_resume(secret);
+        handshake(&mut server, &mut resumed, PeerId(3), &mut |_, player| {
+            Ok(Some(ReplicatedId(u32::try_from(player.0).unwrap())))
+        });
+        assert_eq!(resumed.state, SessionState::Active);
+        assert_eq!(resumed.player_id, Some(PlayerId(1)));
+        assert_eq!(resumed.controlled_entity, Some(ReplicatedId(1)));
+        assert_eq!(resumed.replication_epoch, 2);
     }
 }
