@@ -11,7 +11,7 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{MeshData3d, Vertex3d};
-use crate::renderer3d::Material3d;
+use crate::renderer3d::{AlphaMode3d, Material3d};
 use crate::skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
     pack_joint_indices, pack_joint_weights,
@@ -150,6 +150,8 @@ pub struct GlbPrimitive3d {
     pub material: Material3d,
     /// Image indices into [`GlbAsset3d::images`] referenced by this primitive's material.
     pub textures: GlbMaterialTextures3d,
+    /// Whether the glTF 2.0 material sets `doubleSided: true`.
+    pub double_sided: bool,
 }
 
 /// Result of importing a glTF 2.0 `.glb` binary asset via [`parse_glb`].
@@ -355,6 +357,12 @@ struct GltfMaterial {
     occlusion_texture: Option<GltfTextureInfo>,
     #[serde(default, rename = "emissiveFactor")]
     emissive_factor: Option<[f32; 3]>,
+    #[serde(default, rename = "alphaMode")]
+    alpha_mode: Option<String>,
+    #[serde(default, rename = "alphaCutoff")]
+    alpha_cutoff: Option<f32>,
+    #[serde(default, rename = "doubleSided")]
+    double_sided: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1175,18 +1183,32 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 (0..u32::try_from(vcount).unwrap_or(0)).collect()
             };
 
-            let (material, textures) = if let Some(gm) = prim
+            let (material, textures, double_sided) = if let Some(gm) = prim
                 .material
                 .and_then(|m| usize::try_from(m).ok())
                 .and_then(|m| root.materials.get(m))
             {
                 let pbr = gm.pbr_metallic_roughness.as_ref();
-                let base = pbr
+                let base_rgba = pbr
                     .and_then(|p| p.base_color_factor)
-                    .map_or([0.8, 0.8, 0.8], |c| [c[0], c[1], c[2]]);
+                    .unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                let base = [base_rgba[0], base_rgba[1], base_rgba[2]];
                 let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0);
                 let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5);
                 let mut mat = Material3d::pbr(base, metallic, roughness);
+                mat.opacity = base_rgba[3].clamp(0.0, 1.0);
+                mat.alpha_mode = match gm.alpha_mode.as_deref() {
+                    None | Some("OPAQUE") => AlphaMode3d::Opaque,
+                    Some("MASK") => AlphaMode3d::Mask {
+                        cutoff: gm.alpha_cutoff.unwrap_or(0.5).clamp(0.0, 1.0),
+                    },
+                    Some("BLEND") => AlphaMode3d::Blend,
+                    Some(other) => {
+                        return Err(GlbError::UnsupportedFormat {
+                            detail: format!("unsupported glTF alphaMode `{other}`"),
+                        });
+                    }
+                };
                 if let Some(em) = gm.emissive_factor {
                     mat.emissive_or_rim = em;
                 }
@@ -1225,11 +1247,13 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                         metallic_roughness_image,
                         occlusion_image,
                     },
+                    gm.double_sided.unwrap_or(false),
                 )
             } else {
                 (
                     Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
                     GlbMaterialTextures3d::default(),
+                    false,
                 )
             };
 
@@ -1238,6 +1262,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 mesh: MeshData3d { vertices, indices },
                 material,
                 textures,
+                double_sided,
             });
         }
     }
@@ -1709,7 +1734,7 @@ pub fn encode_glb_with_textures(
                     material.base_color[0],
                     material.base_color[1],
                     material.base_color[2],
-                    1.0,
+                    material.opacity.clamp(0.0, 1.0),
                 ]),
                 base_color_texture,
                 metallic_factor: Some(material.metallic),
@@ -1719,6 +1744,16 @@ pub fn encode_glb_with_textures(
             normal_texture,
             occlusion_texture,
             emissive_factor: Some(material.emissive_or_rim),
+            alpha_mode: match material.alpha_mode {
+                AlphaMode3d::Opaque => Some("OPAQUE".to_owned()),
+                AlphaMode3d::Mask { .. } => Some("MASK".to_owned()),
+                AlphaMode3d::Blend => Some("BLEND".to_owned()),
+            },
+            alpha_cutoff: match material.alpha_mode {
+                AlphaMode3d::Mask { cutoff } => Some(cutoff.clamp(0.0, 1.0)),
+                _ => None,
+            },
+            double_sided: None,
         }],
         meshes: vec![GltfMesh {
             name: Some(name.to_owned()),
@@ -1818,6 +1853,31 @@ mod tests {
         assert_eq!(decoded_set.orm_rgba8, orig_tex.orm_rgba8);
         assert!((parsed.primitives[0].material.normal_strength - 0.75).abs() < 1e-6);
         assert!(parsed.primitives[0].material.use_orm_maps);
+    }
+
+    #[test]
+    fn glb_roundtrip_preserves_alpha_mode_cutoff_and_opacity() {
+        let (mesh, _, _) = generate_articulated_pillar(1.0, 0.2, 8, 4);
+
+        let glass = Material3d::pbr_transparent([0.3, 0.7, 0.9], 0.05, 0.12, 0.42);
+        let glass_glb = encode_glb("glass_orb", &mesh, &glass, None, None);
+        let parsed_glass = parse_glb(&glass_glb).expect("BLEND glb parses");
+        assert_eq!(
+            parsed_glass.primitives[0].material.alpha_mode,
+            AlphaMode3d::Blend
+        );
+        assert!((parsed_glass.primitives[0].material.opacity - 0.42).abs() < 1e-6);
+
+        let mut foliage = Material3d::pbr([0.2, 0.65, 0.25], 0.0, 0.65);
+        foliage.alpha_mode = AlphaMode3d::Mask { cutoff: 0.35 };
+        foliage.opacity = 0.9;
+        let foliage_glb = encode_glb("foliage_card", &mesh, &foliage, None, None);
+        let parsed_foliage = parse_glb(&foliage_glb).expect("MASK glb parses");
+        assert_eq!(
+            parsed_foliage.primitives[0].material.alpha_mode,
+            AlphaMode3d::Mask { cutoff: 0.35 }
+        );
+        assert!((parsed_foliage.primitives[0].material.opacity - 0.9).abs() < 1e-6);
     }
 
     #[test]

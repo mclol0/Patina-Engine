@@ -32,7 +32,10 @@ use crate::culling::{
     FrustumPlanes3d, IndirectBatch3d, cull_objects_cpu, world_bounding_sphere_from_model,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
-use crate::ibl::ShIrradianceL2;
+use crate::ibl::{
+    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
+    ShIrradianceL2,
+};
 use crate::skinning::SkinPalette3d;
 use crate::textures::PbrTextureSet;
 
@@ -274,6 +277,8 @@ pub enum DebugView3d {
     ShadowFactor,
     /// Live 2-cascade CSM split visualization (emerald = near cascade 0, gold = blend, azure = far cascade 1).
     ShadowCascades,
+    /// Live Split-Sum GGX prefiltered specular IBL reflection contribution (PBR surfaces).
+    SpecularIbl,
 }
 
 impl DebugView3d {
@@ -285,6 +290,7 @@ impl DebugView3d {
             Self::ClusterHeatmap => 3.0,
             Self::ShadowFactor => 4.0,
             Self::ShadowCascades => 5.0,
+            Self::SpecularIbl => 6.0,
         }
     }
 
@@ -1013,6 +1019,9 @@ struct SkinPalette3d {
             r#"
 @group(0) @binding(3) var shadow_map: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+@group(0) @binding(5) var env_prefilter_tex: texture_2d<f32>;
+@group(0) @binding(6) var brdf_lut_tex: texture_2d<f32>;
+@group(0) @binding(7) var ibl_sampler: sampler;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 "#,
@@ -1117,6 +1126,29 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let t = clamp(1.0 - cos_theta, 0.0, 1.0);
     let t2 = t * t;
     return f0 + (vec3<f32>(1.0) - f0) * (t2 * t2 * t);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let t = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let t2 = t * t;
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * (t2 * t2 * t);
+}
+
+fn oct_encode_env(dir: vec3<f32>) -> vec2<f32> {
+    let n = normalize(dir);
+    let denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    var p = vec2<f32>(n.x / denom, n.z / denom);
+    if (n.y < 0.0) {
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sz = select(-1.0, 1.0, p.y >= 0.0);
+        p = vec2<f32>((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sz);
+    }
+    return p * 0.5 + vec2<f32>(0.5);
+}
+
+fn decode_env_hdr(enc: vec3<f32>) -> vec3<f32> {
+    let c = clamp(enc, vec3<f32>(0.0), vec3<f32>(0.98));
+    return c / max(vec3<f32>(1.0) - c, vec3<f32>(0.02));
 }
 
 fn eval_pbr_light(
@@ -1317,14 +1349,26 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
     let sun_rad = frame.sun_color_shadow.xyz * frame.sun_dir_intensity.w;
 
     var color = vec3<f32>(0.0);
+    var env_spec_dbg = vec3<f32>(0.0);
     if (!is_cel) {
-        // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + Order-2 SH Diffuse IBL) ---
+        // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + SH Diffuse + Split-Sum Specular IBL) ---
         let irradiance = eval_sh_irradiance(n);
         let f0_amb = mix(vec3<f32>(0.04), albedo, metallic);
-        let k_s_amb = fresnel_schlick(n_dot_v, f0_amb) * (1.0 - roughness * 0.72);
+        let k_s_amb = fresnel_schlick_roughness(n_dot_v, f0_amb, roughness);
         let k_d_amb = (vec3<f32>(1.0) - k_s_amb) * (1.0 - metallic);
         let refl_dir = reflect(-v, n);
-        let env_spec = eval_sh_irradiance(refl_dir) * k_s_amb * (0.45 + 0.55 * (1.0 - roughness));
+        let env_uv = oct_encode_env(refl_dir);
+        let prefiltered = decode_env_hdr(
+            textureSampleLevel(env_prefilter_tex, ibl_sampler, env_uv, roughness * 4.0).rgb
+        );
+        let brdf = textureSampleLevel(
+            brdf_lut_tex,
+            ibl_sampler,
+            vec2<f32>(clamp(n_dot_v, 0.01, 0.99), clamp(roughness, 0.01, 0.99)),
+            0.0,
+        ).rg;
+        let env_spec = prefiltered * (f0_amb * brdf.x + vec3<f32>(brdf.y));
+        env_spec_dbg = env_spec;
         let ambient = (irradiance * k_d_amb * albedo + env_spec) * ao;
         color = ambient + obj.emissive_style.xyz;
         color = color + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
@@ -1392,7 +1436,10 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool) -> vec4<f32> {
     let debug_mode = frame.debug_params.x;
     if (debug_mode > 0.5) {
         var dbg = albedo;
-        if (debug_mode > 4.5) {
+        if (debug_mode > 5.5) {
+            // SpecularIbl: prefiltered roughness environment reflection * split-sum GGX BRDF LUT.
+            dbg = env_spec_dbg;
+        } else if (debug_mode > 4.5) {
             // ShadowCascades: emerald = Cascade 0 (near), gold = blend zone, azure = Cascade 1 (far).
             let c0_col = vec3<f32>(0.10, 0.86, 0.44);
             let blend_col = vec3<f32>(0.96, 0.78, 0.14);
@@ -1939,10 +1986,13 @@ pub struct Renderer3d {
     scene_depth_tex: TextureHandle,
     ldr_color_tex: TextureHandle,
     black_fallback_tex: TextureHandle,
+    env_prefilter_tex: TextureHandle,
+    brdf_lut_tex: TextureHandle,
 
     // Samplers & Material TextureTable
     shadow_sampler: SamplerHandle,
     linear_sampler: SamplerHandle,
+    ibl_sampler: SamplerHandle,
     texture_table: TextureTable,
     material_bounded_bgl: Option<engine_gpu::BindGroupLayoutHandle>,
     material_sets: Vec<MaterialTextureSetEntry>,
@@ -2118,7 +2168,34 @@ impl Renderer3d {
         })?;
         gpu.write_texture_2d(black_fallback_tex, &[0, 0, 0, 255])?;
 
-        // 2. Samplers (hardware 2x2 PCF comparison sampler + linear tonemap sampler)
+        // 1b. Split-Sum Specular IBL textures (5-mip octahedral prefilter + 64x64 GGX BRDF LUT)
+        let default_env_map = PrefilteredEnvMap3d::default();
+        let env_prefilter_tex = gpu.create_texture(&TextureDesc {
+            label: "ibl_env_prefilter_3d".to_owned(),
+            width: PREFILTER_ENV_BASE_DIM,
+            height: PREFILTER_ENV_BASE_DIM,
+            mip_levels: PREFILTER_ENV_MIP_LEVELS,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        for (mip_idx, mip_bytes) in default_env_map.mips.iter().enumerate() {
+            let mip_u32 = u32::try_from(mip_idx).unwrap_or(0);
+            gpu.write_texture_2d_mip(env_prefilter_tex, mip_u32, mip_bytes)?;
+        }
+        let brdf_lut = BrdfLut3d::generate();
+        let brdf_lut_tex = gpu.create_texture(&TextureDesc {
+            label: "ibl_brdf_lut_3d".to_owned(),
+            width: BRDF_LUT_DIM,
+            height: BRDF_LUT_DIM,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(brdf_lut_tex, &brdf_lut.rgba8)?;
+
+        // 2. Samplers (hardware 2x2 PCF comparison + linear tonemap + trilinear IBL sampler)
         let shadow_sampler = gpu.create_sampler(&SamplerDesc {
             label: "shadow_pcf_sampler".to_owned(),
             min_filter: FilterMode::Linear,
@@ -2133,6 +2210,15 @@ impl Renderer3d {
             min_filter: FilterMode::Linear,
             mag_filter: FilterMode::Linear,
             mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let ibl_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "ibl_trilinear_sampler".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
             ..SamplerDesc::default()
@@ -2580,6 +2666,24 @@ impl Renderer3d {
                     kind: BindingKind::ComparisonSampler,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
             ],
         })?;
         let forward_bg_scene = gpu.create_bind_group(&BindGroupDesc {
@@ -2617,6 +2721,18 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 4,
                     resource: BindingResource::Sampler(shadow_sampler),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Texture(env_prefilter_tex),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: BindingResource::Texture(brdf_lut_tex),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: BindingResource::Sampler(ibl_sampler),
                 },
             ],
         })?;
@@ -3257,8 +3373,11 @@ impl Renderer3d {
             scene_depth_tex,
             ldr_color_tex,
             black_fallback_tex,
+            env_prefilter_tex,
+            brdf_lut_tex,
             shadow_sampler,
             linear_sampler,
+            ibl_sampler,
             texture_table,
             material_bounded_bgl,
             material_sets,
@@ -3721,6 +3840,35 @@ impl Renderer3d {
     #[must_use]
     pub const fn ldr_output_texture(&self) -> TextureHandle {
         self.ldr_color_tex
+    }
+
+    /// Uploads a new 5-mip octahedral [`PrefilteredEnvMap3d`] into the Split-Sum Specular IBL
+    /// texture in place (all mip levels `0..5` updated via `write_texture_2d_mip`, automatically
+    /// retained for device-loss recovery with zero bind-group rebuilds).
+    pub fn set_environment_ibl(
+        &mut self,
+        gpu: &mut GpuDevice,
+        env_map: &PrefilteredEnvMap3d,
+    ) -> Result<(), GpuError> {
+        if env_map.width != PREFILTER_ENV_BASE_DIM
+            || env_map.height != PREFILTER_ENV_BASE_DIM
+            || u32::try_from(env_map.mips.len()).unwrap_or(0) != PREFILTER_ENV_MIP_LEVELS
+        {
+            return Err(GpuError::InvalidDescriptor {
+                field: "PrefilteredEnvMap3d",
+                detail: format!(
+                    "expected {PREFILTER_ENV_BASE_DIM}x{PREFILTER_ENV_BASE_DIM} with {PREFILTER_ENV_MIP_LEVELS} mips, got {}x{} with {} mips",
+                    env_map.width,
+                    env_map.height,
+                    env_map.mips.len()
+                ),
+            });
+        }
+        for (mip_idx, mip_bytes) in env_map.mips.iter().enumerate() {
+            let mip_u32 = u32::try_from(mip_idx).unwrap_or(0);
+            gpu.write_texture_2d_mip(self.env_prefilter_tex, mip_u32, mip_bytes)?;
+        }
+        Ok(())
     }
 
     /// Returns the GPU cluster mask buffer handle (readable on native `Tier1+` for bit-exact tests).
@@ -4574,9 +4722,12 @@ impl Renderer3d {
             gpu.destroy_texture(tex)?;
         }
 
+        gpu.destroy_sampler(self.ibl_sampler)?;
         gpu.destroy_sampler(self.linear_sampler)?;
         gpu.destroy_sampler(self.shadow_sampler)?;
 
+        gpu.destroy_texture(self.brdf_lut_tex)?;
+        gpu.destroy_texture(self.env_prefilter_tex)?;
         gpu.destroy_texture(self.black_fallback_tex)?;
         gpu.destroy_texture(self.ldr_color_tex)?;
         gpu.destroy_texture(self.scene_depth_tex)?;

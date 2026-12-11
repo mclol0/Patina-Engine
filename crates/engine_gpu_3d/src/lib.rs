@@ -61,7 +61,11 @@ pub use gltf_glb::{
     MAX_GLB_IMAGE_BYTES, MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES,
     MAX_GLB_VERTICES, encode_glb, encode_glb_with_textures, parse_glb,
 };
-pub use ibl::ShIrradianceL2;
+pub use ibl::{
+    BRDF_LUT_DIM, BrdfLut3d, PREFILTER_ENV_BASE_DIM, PREFILTER_ENV_MIP_LEVELS, PrefilteredEnvMap3d,
+    ShIrradianceL2, decode_hdr_reinhard_f32, encode_hdr_reinhard_u8, oct_decode_dir,
+    oct_encode_dir,
+};
 pub use renderer3d::{
     AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,
     CelOutline3dFeature, CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature,

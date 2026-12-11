@@ -25,11 +25,12 @@ use engine_gpu_3d::{
     AlphaMode3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, CullObjectGpu3d,
     CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d,
     IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d,
-    PointLightGpu3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d,
-    SkinPalette3d, TonemapMode, assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures,
-    generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
-    generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
-    generate_uv_sphere, parse_glb, world_bounding_sphere_from_model,
+    PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2,
+    Skeleton3d, SkinPalette3d, TonemapMode, assign_clusters_cpu, cull_objects_cpu,
+    encode_glb_with_textures, generate_articulated_pillar, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -614,6 +615,59 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         "expected custom Order-2 SH IBL probe to shift > 3000 PBR pixels, got {sh_shifted_px}"
     );
 
+    // 3c. Split-Sum GGX Specular IBL proof (5-mip octahedral prefilter + 64x64 BRDF LUT):
+    //     1) DebugView3d::SpecularIbl renders crisp metallic/Fresnel specular reflections.
+    //     2) Swapping PrefilteredEnvMap3d live via set_environment_ibl visibly shifts PBR reflections.
+    //     3) Restoring default PrefilteredEnvMap3d reproduces origin_rgba bit-for-bit.
+    let mut spec_dbg_scene = scene_origin.clone();
+    spec_dbg_scene.debug_view = DebugView3d::SpecularIbl;
+    let _ = renderer
+        .render_frame(&mut gpu, &spec_dbg_scene, None)
+        .unwrap();
+    let spec_dbg_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let spec_bright_px = spec_dbg_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 45 || px[1] > 45 || px[2] > 45)
+        .count();
+    assert!(
+        spec_bright_px > 2000,
+        "expected DebugView3d::SpecularIbl to show > 2000 active PBR reflection pixels, got {spec_bright_px}"
+    );
+
+    let warm_env = PrefilteredEnvMap3d::from_radiance(|_| glam::Vec3::new(3.2, 0.25, 0.08));
+    renderer.set_environment_ibl(&mut gpu, &warm_env).unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
+    let warm_spec_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let spec_ibl_shifted_px = origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(warm_spec_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| b[0] > a[0].saturating_add(18))
+        .count();
+    assert!(
+        spec_ibl_shifted_px > 1000,
+        "swapping PrefilteredEnvMap3d must visibly shift > 1000 PBR specular reflection pixels, got {spec_ibl_shifted_px}"
+    );
+    renderer
+        .set_environment_ibl(&mut gpu, &PrefilteredEnvMap3d::default())
+        .unwrap();
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
+    let restored_ibl_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, restored_ibl_rgba,
+        "restoring default PrefilteredEnvMap3d must match origin_rgba bit-for-bit"
+    );
+    eprintln!(
+        "[gpu_3d_proof] spec_ibl_ok: debug_bright_px={spec_bright_px} warm_env_shifted_px={spec_ibl_shifted_px}"
+    );
+
     // 4. Live GPU skeletal skinning proof (rest t=0.0 vs bent t=0.5) in BOTH Forward+CelOutline
     //    AND ShadowFactor (proving cast directional shadows deform with the skeleton!).
     let scene_rest = build_showcase_scene(&assets, [0.0, 0.0, 0.0], 0.0);
@@ -782,8 +836,8 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(recovery.recreated_buffers >= 10);
     assert!(recovery.recreated_textures >= 10);
     assert!(
-        recovery.restored_texture_uploads >= 70,
-        "expected full trilinear mip-chains restored on device loss (>= 70 mip uploads), got {}",
+        recovery.restored_texture_uploads >= 75,
+        "expected full trilinear PBR + 5-mip Specular IBL + BRDF LUT restored on device loss (>= 75 mip uploads), got {}",
         recovery.restored_texture_uploads
     );
     assert!(recovery.recreated_render_pipelines >= 5);
