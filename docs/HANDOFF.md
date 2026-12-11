@@ -8,7 +8,13 @@
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
-- **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
+- **HEAD:** see `git log -1`. This batch sits on `218c766`.
+- **Disk (`df -h /`), S7 review push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
+  - 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
+  - 18 MiB of `target/debug/examples`;
+  - 2.0 GiB of stale `target/debug/deps` artifacts.
+
+  `target/net-probe` and `target/release` were kept.
 - **Disk (`df -h /`), gap specs 2A–2C push:** 68% used (291G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.8 GiB: 687 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 18 MiB of `target/debug/examples` and 2.1 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
 - **Disk, Slice D + P1-A/P1-D push:** 68% used (292G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.9 GiB: 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.5 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
 - **Disk, Slice C push:** 68% before, 67% after; 4.0 GiB removed.
@@ -139,11 +145,44 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **P2-4 (`a4fe605`):** metrics responses are written without blocking.
     - **P2-5 (`7284892`, `6ad30c8`):** STATUS, TODO and the `webtransport_server.rs` module doc now describe browser networking as it stands.
 
+21. **Engine P1 specs P1-2 and P1-3** (`~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`).
+    - **P1-3 (`f3a3ef0`):** the Comments, prefab and trigger panels no longer panic on a missing preview, draft or player.
+    - **P1-2 (`54b872b`):** Studio's networking checks run on a worker thread. The panel shows a spinner and stays responsive; preflight and schema still run inline.
+
+22. **Antigravity's S7/Slice D review** (`~/WorkDIR/codex-patina/patina-s7-slice-d-review-2026-12-11.md`, hub #2369). Every fix has a test that fails without it.
+    - **P0-1 (`d50dc66`):** a peer that has not finished the session handshake 5 s after connecting (`ServerPolicy::handshake_timeout_ms`) is disconnected, so silent connections cannot hold every slot.
+    - **P0-2 (`24ef75a`):** session messages are accepted only on their own lanes, on both the server and the client.
+    - **P0-3 (`f6ae2e4`):** a QUIC reliable message that was waiting for queue room when its peer left is dropped. `MultiTransportAdapter` used to turn it into a peer that never went away.
+    - **P0-4 (`f847700`, `951aa17`):** resume secrets are keyed with 32 bytes of OS randomness per dedicated host.
+    - **P0-5 (`859feee`):** a welcomed client restarts its snapshot replay window and input numbering, so resumed sessions accept snapshots again.
+    - **P1-1 (`cf6e247`):** the browser WebTransport reader copies one checked message at a time into Wasm memory. Readers waiting for queue room wake on `poll` instead of checking every 4 ms. A new browser inbound-flood check measured 3 and 6 timers in a 300 ms pause, against 74 and 69 before. It does not exercise a hostile oversized chunk.
+    - **Found by that check (`d511721`):** a datagram burst filled the QUIC adapters' shared command queue, so reliable sends failed with `QueueFull`. Datagrams now leave 128 of the 512 slots free.
+    - **P1-2 (`c40dcfd`):** a WebTransport session's `closed` promise is handled on every path. The new early-close browser check passes with and without the change; the race was not reproduced live.
+    - **P1-4 (`6ff8dce`):** `QuicClientAdapter::connect_nonblocking`. The fallback check now moves on at the 3 s deadline, in about 3.6 s instead of about 6 s.
+    - **P1-5 (`7abdc43`):** past 256 KiB on an HTTP/3 control or QPACK stream, the connection is closed with `H3_EXCESSIVE_LOAD`.
+    - **P1-6 (`f774c31`):** a native WebSocket client without auto-reconnect reports a failed connect as `Disconnected` and refuses further sends, as the browser client does.
+    - **Verified at `6ff8dce`:**
+      - fmt;
+      - Clippy `-D warnings` on `engine_net` (default, quic, test-hooks, wasm32 lib and examples, wasip1), `engine_mcp`, `engine_editor`, `engine` and `engine_scene`;
+      - `engine_net --features quic`: 91 lib tests plus 19 integration tests;
+      - 51 wasip1 lib tests under wasmtime;
+      - `engine_mcp` stdio `net` and `engine_editor` `net_panel`;
+      - cargo-deny;
+      - `browser_transports.mjs` (7 sections) and `browser_session.mjs` in Chromium 159 and Firefox 159.
+
 ### Open, in order
 
-1. **Review findings and gap specs are done**, except `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`, which comes after Slice E.
-2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
-3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
+1. **S7 review P2-1 to P2-7** (same review file), then `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`.
+2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge. This needs root: unprivileged user namespaces are blocked by AppArmor, and `sch_netem`/`veth` are not loaded. I asked Peter in hub #2368 whether to use sudo; no answer yet. If refused, run an in-process adverse-network soak and record the netem gate as blocked.
+3. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`.
+4. **Antigravity's later audits** in `~/WorkDIR/codex-patina/`:
+   - Studio robustness: `patina-studio-robustness-audit-2026-12-11.md`, 5 P0;
+   - scripting: `patina-scripting-audit-2026-12-11.md`, 5 P0;
+   - export parity: `patina-export-studio-mcp-spec-2026-12-11.md`;
+   - CI flakes: `patina-ci-flaky-specs-2026-12-11.md`;
+   - lean graphics/3D first slices: `patina-lean-3d-first-slices-2026-12-11.md`.
+
+   They are not yet triaged against networking.
 
 **Gap still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not shed stale datagrams under congestion.
 
