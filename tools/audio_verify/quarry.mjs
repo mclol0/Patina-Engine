@@ -1,6 +1,7 @@
 // Verify navigation around the actual acoustic wall, room transitions, and real device buffers.
 import assert from 'node:assert/strict';
 import {openGame,count} from '../browser_verify/game.mjs';
+import {waitForAudio} from '../browser_verify/engines.mjs';
 const [bundle,backend]=process.argv.slice(2);
 const {browser,page,canvas,read,logs,errors,adapter}=await openGame('echo_quarry',[360,184],bundle,backend,
     page=>page.addInitScript(()=>{
@@ -8,6 +9,7 @@ const {browser,page,canvas,read,logs,errors,adapter}=await openGame('echo_quarry
         const start=AudioBufferSourceNode.prototype.start;
         AudioBufferSourceNode.prototype.start=function(...args){
             const ret=start.apply(this,args);
+            (window.__patinaAudioStates??=new Set()).add(this.context.state);
             if(this.context.state==='running' && this.buffer){
                 let energy=0,peak=0;
                 for(const v of this.buffer.getChannelData(0)){energy+=v*v;peak=Math.max(peak,Math.abs(v));}
@@ -41,7 +43,7 @@ try{
     await line(s=>s.includes('state=Combat')&&s.includes('rain=true'));
     const cave=await walk('ArrowRight',s=>s.includes('room=0.95')&&s.includes('rain=true'));
     await read([0,145,360,20],p=>count(p,[238,224,196])>40,'cave');
-    await page.waitForFunction(()=>window.quarrySound.buffers>=12,{},{timeout:10000});
+    await waitForAudio(page,()=>window.quarrySound.buffers>=12);
     const sound=await page.evaluate(()=>window.quarrySound);assert.ok(sound.peak>0.02 && sound.peak<=1);
     assert.deepEqual(errors,[]);console.log(JSON.stringify({adapter:await adapter(),wall,cave,sound}));
 }finally{await browser.close();}

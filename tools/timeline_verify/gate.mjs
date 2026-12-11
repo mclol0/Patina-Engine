@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {openGame} from '../browser_verify/game.mjs';
+import {waitForAudio} from '../browser_verify/engines.mjs';
 const [bundle,backend]=process.argv.slice(2);
 const {browser,page,canvas,logs,errors,read,adapter}=await openGame('gate_intro',[370,192],bundle,backend,
     page=>page.addInitScript(()=>{
@@ -10,6 +11,7 @@ const {browser,page,canvas,logs,errors,read,adapter}=await openGame('gate_intro'
         const start=AudioBufferSourceNode.prototype.start;
         AudioBufferSourceNode.prototype.start=function(...args){
             const ret=start.apply(this,args);
+            (window.__patinaAudioStates??=new Set()).add(this.context.state);
             if(this.context.state==='running' && this.buffer){
                 const samples=this.buffer.getChannelData(0);
                 let squares=0;
@@ -40,7 +42,7 @@ try {
     await canvas.click({position:{x:10,y:10}});
     await page.keyboard.press('Space',{delay:110});
     await lineAfter('gate-intro audio=gate-bell tick=90');
-    await page.waitForFunction(()=>gateAudio.peak>.03);
+    await waitForAudio(page,()=>gateAudio.peak>.03,30_000);
     // Clicking the exact midpoint of the scrub bar selects tick 900.
     await canvas.click({position:{x:370,y:348},delay:110});
     await lineAfter('gate-intro frame=900 playing=false');

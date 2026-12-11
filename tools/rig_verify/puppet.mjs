@@ -24,9 +24,11 @@ try {
     //    and clears the lower region [176..196, 94..108].
     await canvas.click();
     await page.keyboard.down('ArrowUp');
+    // Keep the key held until the lantern has fully left the lower region; releasing as soon as it
+    // enters the upper region can stop it mid-travel on browsers with longer present latency.
     const lanternRaised = await read([174, 60, 28, 26], p => count(p, LANTERN) >= 40, 'ik-lantern-raised');
-    await page.keyboard.up('ArrowUp');
     const lowerCleared = await read([176, 94, 20, 14], p => count(p, LANTERN) === 0, 'ik-lower-cleared');
+    await page.keyboard.up('ArrowUp');
 
     // 3. Press Space to live-swap tool slot from amber lantern -> emerald banner.
     await page.keyboard.press('Space', {delay: 80});

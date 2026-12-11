@@ -1,14 +1,11 @@
 // Build with `cargo xtask web-build --example oblique_world2d`. Set PATINA_PLAYWRIGHT_ROOT
 // to an installed Playwright package root. Select webgpu or webgl2 as the second argument.
 import assert from 'node:assert/strict';
-import {launchOptions, watchDevice, compositorInfo} from '../browser_verify/chromium.mjs';
+import {browserName, browserType, launchOptions, watchDevice, compositorInfo, BackendUnavailable} from '../browser_verify/engines.mjs';
 import {awaitingPresentation} from './presentation.mjs';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
-import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 
-const require = createRequire(resolve(process.env.PATINA_PLAYWRIGHT_ROOT || '.', 'package.json'));
-const {chromium} = require('playwright');
 const [bundle, backend = 'webgl2'] = process.argv.slice(2); // Retain the original fallback command.
 assert.ok(bundle, 'supply the oblique_world2d web bundle directory');
 assert.ok(['webgpu', 'webgl2'].includes(backend), 'backend must be webgpu or webgl2');
@@ -23,8 +20,8 @@ const files = new Map(Object.entries({
     '/manifest.webmanifest':'application/manifest+json', '/icon-192.png':'image/png', '/icon-512.png':'image/png',
 }));
 const points = [[9,13],[20,13],[23,13],[18,12],[19,22],[4,4]];
-const browser = await chromium.launch(options);
-const evidence = {chromium: browser.version(), backend: expected, options, compositor:await compositorInfo(browser), modes: {}, frames: [], errors: []};
+const browser = await browserType().launch(options);
+const evidence = {browser: browserName(), version: browser.version(), backend: expected, options, compositor:await compositorInfo(browser), modes: {}, frames: [], errors: []};
 async function saveEvidence() {
     if (artifacts) await writeFile(resolve(artifacts, backend+'-presentation.json'), JSON.stringify(evidence, null, 2)+'\n');
 }
@@ -45,7 +42,7 @@ try {
         await route.fulfill({contentType:files.get(path), body:await readFile(resolve(bundle,path === '/' ? 'index.html' : path.slice(1)))});
     });
     await page.goto(origin);
-    if (backend === 'webgpu') assert.ok(await page.evaluate(() => !!navigator.gpu), 'WebGPU must exist in the browser');
+    if (backend === 'webgpu' && !await page.evaluate(() => !!navigator.gpu)) throw new BackendUnavailable(`${browserName()} offers no navigator.gpu`);
     const canvas = page.locator('canvas');
     await canvas.click();
 
