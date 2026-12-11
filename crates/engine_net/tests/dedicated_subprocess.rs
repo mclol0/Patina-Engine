@@ -174,13 +174,37 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
     );
 }
 
+/// A running server, killed and reaped when dropped: an unbounded server outlives a failed
+/// assertion otherwise, and holds the test's output pipe open forever.
+struct Server(std::process::Child);
+
+impl std::ops::Deref for Server {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Start an unbounded server (`--max-ticks 0`) and return it with its parsed ready line.
-fn spawn_unbounded(extra: &[&str]) -> (std::process::Child, serde_json::Value) {
+fn spawn_unbounded(extra: &[&str]) -> (Server, serde_json::Value) {
     spawn_with_cert("--dev-loopback-cert", extra)
 }
 
-fn spawn_with_cert(cert: &str, extra: &[&str]) -> (std::process::Child, serde_json::Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
+fn spawn_with_cert(cert: &str, extra: &[&str]) -> (Server, serde_json::Value) {
+    let child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
         .args([
             "--bind",
             "127.0.0.1:0",
@@ -197,6 +221,7 @@ fn spawn_with_cert(cert: &str, extra: &[&str]) -> (std::process::Child, serde_js
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn patina-net-server");
+    let mut child = Server(child);
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
