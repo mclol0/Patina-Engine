@@ -573,10 +573,21 @@ mod web_ws {
                     wasm_bindgen_futures::spawn_local(async move { drop(socket) });
                 }
                 let mut g = lock_or_recover(&shared_close);
+                // Browsers hide why an upgrade failed (a refused origin's 403 included), and
+                // most closes carry no reason; say at least whether the socket ever opened.
+                let reason = match (e.reason(), g.connected) {
+                    (reason, _) if !reason.is_empty() => reason,
+                    (_, true) => format!("websocket closed (code {})", e.code()),
+                    (_, false) => format!(
+                        "websocket failed to open (code {}): the server refused the upgrade or \
+                         could not be reached",
+                        e.code()
+                    ),
+                };
                 g.connected = false;
                 if !g.closing {
                     g.closing = true;
-                    g.push_inbound(NetEvent::Disconnected { reason: e.reason() });
+                    g.push_inbound(NetEvent::Disconnected { reason });
                 }
             });
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
