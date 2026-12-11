@@ -35,6 +35,12 @@ const STREAM_QPACK_DECODER: u64 = 0x03;
 /// WebTransport unidirectional stream.
 pub(crate) const STREAM_WEBTRANSPORT_UNI: u64 = 0x54;
 const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+/// RFC 9114 `H3_EXCESSIVE_LOAD`.
+const H3_EXCESSIVE_LOAD: u32 = 0x107;
+/// Most bytes a peer may send on its HTTP/3 control and QPACK streams over a connection. The
+/// server allows no dynamic QPACK table, so browsers send only SETTINGS and a few small frames;
+/// past this the connection is closed rather than read for free indefinitely.
+pub(crate) const MAX_H3_CONTROL_STREAM_BYTES: u64 = 256 * 1024;
 /// Unidirectional streams an HTTP/3 peer keeps open for itself: control and the two QPACK streams.
 pub(crate) const H3_CONTROL_STREAMS: u32 = 3;
 /// HTTP/3 application error codes used when closing browser connections.
@@ -375,10 +381,21 @@ pub(crate) fn close_for_duplicate_stream(conn: &quinn::Connection) {
     );
 }
 
-/// Discard a long-lived HTTP/3 stream's bytes without buffering them.
-pub(crate) async fn drain(mut recv: quinn::RecvStream) {
+/// Discard a long-lived HTTP/3 stream's bytes without buffering them, closing `conn` once the
+/// stream has carried more than [`MAX_H3_CONTROL_STREAM_BYTES`].
+pub(crate) async fn drain(mut recv: quinn::RecvStream, conn: &quinn::Connection) {
     let mut sink = [0u8; 512];
-    while let Ok(Some(_)) = recv.read(&mut sink).await {}
+    let mut total = 0u64;
+    while let Ok(Some(read)) = recv.read(&mut sink).await {
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if total > MAX_H3_CONTROL_STREAM_BYTES {
+            conn.close(
+                quinn::VarInt::from_u32(H3_EXCESSIVE_LOAD),
+                b"HTTP/3 control or QPACK stream sent too much",
+            );
+            return;
+        }
+    }
 }
 
 /// A browser's side of a session, for the loopback check and tests: HTTP/3 SETTINGS, then an

@@ -613,7 +613,7 @@ fn spawn_connection_readers(
                                 if duplicate {
                                     close_for_duplicate_stream(&conn);
                                 } else {
-                                    drain(recv).await;
+                                    drain(recv, &conn).await;
                                 }
                             }
                             IncomingUni::Refused => {}
@@ -2220,6 +2220,53 @@ mod tests {
                 .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
             "{events:?}"
         );
+    }
+
+    /// An HTTP/3 control or QPACK stream may carry only so much; past the cap the connection is
+    /// closed with `H3_EXCESSIVE_LOAD` instead of read for free.
+    #[test]
+    fn a_flooded_qpack_stream_closes_the_connection() {
+        let (mut server, pin) = webtransport_server(4);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_endpoint, conn, _control, _connect_send, status) = rt.block_on(open_browser_session(
+            addr,
+            pin,
+            "/patina",
+            "https://game.example",
+        ));
+        assert_eq!(status, 200);
+        let reason = rt.block_on(async {
+            let mut encoder = conn.open_uni().await.unwrap();
+            // Stream type 0x02, QPACK encoder, then twice the cap.
+            encoder.write_all(&[0x02]).await.unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            let cap = crate::webtransport_server::MAX_H3_CONTROL_STREAM_BYTES;
+            let mut sent = 0u64;
+            while sent <= 2 * cap {
+                if encoder.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                sent += 64 * 1024;
+            }
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("the server kept the connection")
+        });
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(0x107));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        });
     }
 
     /// A browser-style client opens a WebTransport session on the shared endpoint, both lane
