@@ -110,6 +110,7 @@ mod math;
 #[cfg(feature = "mesh3d")]
 pub mod mesh3d;
 pub mod oblique;
+mod oblique_sync;
 mod overlay;
 pub mod palette;
 pub mod particles;

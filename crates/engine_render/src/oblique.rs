@@ -59,6 +59,12 @@ impl ObliqueGeometry {
             indices: indices.into_boxed_slice(),
         })
     }
+
+    /// The vertices, for tests and inspection.
+    #[must_use]
+    pub fn vertices(&self) -> &[ObliqueVertex] {
+        &self.vertices
+    }
 }
 
 /// Opaque or cutout textured geometry in a 2D scene. The entity's 2D affine transform
