@@ -15,21 +15,25 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–11 ship the complete networking foundation:
+- **Current status:** Foundation Slices 1–11 provide the protocol core, native QUIC, the
+  WebSocket fallback, replication, modes and a dedicated host. **A browser cannot yet connect to a
+  Patina server.** See [Known gaps](#known-gaps) for what is still missing before browser play
+  over a real network:
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
     seeded adverse-network simulator, one-line presets with Studio + MCP parity, and conformance kit.
-  - **All four transports behind `TransportAdapter`:**
+  - **Transports behind `TransportAdapter`:**
     1. **Native QUIC (`quic_adapter.rs`, feature `quic`, desktop-only):** `quinn` + `rustls` TLS 1.3
        only (`0-RTT` disabled, ALPN `patina-1`, constant-time SHA-256 leaf certificate pinning,
        RFC 9221 datagrams for unreliable lanes, bounded length-prefixed QUIC streams for reliable
        lanes, `tokio` strictly quarantined on a dedicated OS thread — zero async types in public
        API, zero Wasm/default-game linkage).
-    2. **Browser WebTransport (`webtransport_adapter.rs`):** `HTTP/3` QUIC TLS 1.3 via browser
-       `WebTransport` (`js_sys::Reflect`, zero `--cfg=web_sys_unstable_apis` trap, zero crypto in
-       Wasm, fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` pinning),
-       plus real Chromium UDP-blocked fallback verification (`tools/net_verify/webtransport_fallback.mjs`).
+    2. **Browser WebTransport client (`webtransport_adapter.rs`), incomplete:** opens a browser
+       `WebTransport` session (`js_sys::Reflect`, no crypto in Wasm, `https://` only, optional
+       SHA-256 `serverCertificateHashes` pins). It does not yet read incoming datagrams or streams,
+       and it sends reliable lanes as datagrams. No Patina server speaks HTTP/3 WebTransport yet,
+       so this client has never completed a session with a Patina server.
     3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` /
        `WsFallbackAdapter` and native non-blocking `WsServerAdapter` (loopback-guarded by default
        unless explicitly opted in behind a TLS reverse proxy) with 1-byte lane framing,
@@ -52,7 +56,8 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     (`schema_manifest.rs`), zero-config local `Play ×2` Host+Client runner via `PinnedInviteCode`
     (`play_x2.rs`), transport-agnostic `DedicatedServerHost` + scrapeable OpenMetrics/Prometheus
     text & JSON metrics snapshot (`dedicated.rs`, zero phone-home), plus the playable `coop_relay`
-    browser demo verified on real Chromium WebGPU and WebGL2.
+    browser demo, which runs its server and both clients in one page over `SimulatedLink`, verified
+    on real Chromium WebGPU and WebGL2.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -126,7 +131,9 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     bit-flips across `SessionMessage`, `SnapshotDelta`, `MoveInput2d`, `BitReader`, pins, URLs):
     `1,324/1,564` hostile cases rejected cleanly with **0 panics** at **`92 ns/case` native x86_64**
     / **`103 ns/case` `wasm32-wasip1`**.
-  - 12-bot × 120-tick `WifiJitter` soak (11 honest bots + 1 flooding/spoofing hostile bot):
+  - 12-bot × 120-tick (about 2 s) in-process `WifiJitter` soak (11 honest bots + 1
+    flooding/spoofing hostile bot). This is a hardening check, not the multi-hour socket soak the
+    networking plan requires:
     - Server tick time (with rate limits, validation, interest filtering, & delta encoding ON):
       **`p50 = 11 µs`, `p95 = 22 µs`, `p99 = 28 µs`** native x86_64 (`20/35/35 µs` `wasm32-wasip1`)
     - Average egress: **`69 B/bot/tick`** (`~33.1 kbit/s` @ 60 Hz)
@@ -152,11 +159,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
     `patina_net_anomalies_total`) with zero phone-home.
   - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`.
-- **Real Chromium WebTransport UDP-blocked fallback (`tools/net_verify/webtransport_fallback.mjs`):**
-  - Verifies Chromium exposes `WebTransport` (`apiPresent = true`), detects closed-UDP failure by
-    actual session attempt (`WebTransportError: Opening handshake failed.`) in **`1 ms`**, and
-    immediately falls back to degraded binary WebSocket (`degraded = true`, Patina 1-byte
-    `Lane::ControlReliable` & `Lane::StateUnreliable` framing roundtrip verified).
+- **Chromium WebTransport failure probe (`tools/net_verify/webtransport_fallback.mjs`):**
+  - Page JavaScript, not Patina Wasm. Chromium exposes `WebTransport`; a session to a just-closed
+    loopback UDP port fails at once (the port answers with ICMP unreachable), and the page then
+    exchanges Patina's 1-byte lane framing with a small Node WebSocket echo server. A firewall that
+    silently drops UDP is not covered, and no WebTransport session is ever established.
 - **Remote interpolation & live two-shard QUIC border handoff:**
   - `SnapshotInterpolator2d` provides fixed-point `1/64 px` remote entity interpolation across
     bracketing server snapshots with clean underrun clamping & telemetry counting (native & WASI).
@@ -172,3 +179,14 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     Prometheus metrics (`patina_net_active_peers 2`, `degraded = true`), and verified
     `NetReplayJournal` playback. `patina-net-server` exposes this directly via
     `--ws-fallback-bind <addr>`.
+
+## Known gaps
+
+Recorded 2026-12-11. These are the remaining parts of the browser and real-network gate, in the order they are being worked. Progress is tracked in [the handoff](HANDOFF.md).
+
+- No HTTP/3 WebTransport endpoint exists on the server side. `patina-net-server` negotiates ALPN `patina-1` only.
+- The browser WebTransport client has no receive path and no reliable streams.
+- The built-in loopback certificate is valid for ten years. Browsers accept `serverCertificateHashes` only for certificates valid for 14 days or less, so local browser tests need a short-lived ECDSA P-256 certificate.
+- `DedicatedServerHost` admits any connected peer without a handshake and never tells a client which player it controls.
+- No example plays against a separate server process in a browser.
+- Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

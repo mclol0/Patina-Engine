@@ -14,7 +14,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 ### In progress
 
 1. **Hosted `2D frame budgets` is red.** It failed on 13 of the last 15 pushes to `main`, including `f76fd73`. The failing step is always `Measure WebGPU`, on `navigation_town`, `town_day` or `dynamics_depot`. The note below that this workflow passed 4/4 cites the single green run (`48729410761` on `e176c50`). On Homebase the same step passed 6/6, with CPU p95 at 0.7–1.9 ms and GPU p95 at about 10 ms against a 66.7 ms limit. Reading job logs and artifacts requires repository admin rights, so `tools/performance_verify/browser.mjs` now writes the failure reason and the report summary as a public GitHub annotation. Next: read the annotations from the next run on `main`, using the public `check-runs/<job>/annotations` API. Then fix the actual cause without raising a real budget to hide a regression.
-2. **Multi-browser and real-internet playtest gate.** Mapping in progress. `tools/net_verify/webtransport_fallback.mjs` runs JavaScript only against a closed UDP port and never reaches an engine server. The native QUIC server negotiates ALPN `patina-1` rather than HTTP/3. Browser WebTransport to `patina-net-server` therefore still needs confirmation. Homebase candidates: Playwright Firefox and WebKit on Linux, and a two-host network emulation with namespaces and `tc netem`. Known external blockers: real Safari on macOS/iOS, a real internet path between two machines, and a public HTTPS + HTTP/3 endpoint.
+2. **Multi-browser and real-internet playtest gate.** Mapping is done (hub #2342). No browser can connect to a Patina server today:
+   - The server negotiates only ALPN `patina-1` (`quic_adapter.rs:31`) and has no HTTP/3 WebTransport.
+   - The browser `WebTransportAdapter` cannot receive, and it sends reliable lanes as datagrams.
+   - `coop_relay` runs fully in-process over `SimulatedLink`.
+   - The dev certificate is valid for 10 years. Browser hash pinning requires 14 days or less.
+   - The hardening soak is 120 in-process ticks.
+
+   Slices, in order:
+   - **A. Doc corrections.** Done in this batch: `docs/networking.md` Known gaps, TODO N2 unticked with the open items, STATUS, CHANGELOG, README.
+   - **B. Multi-browser harness.** Playwright Firefox 159 and WebKit 27.2 install into `target/proxy-browser/browsers` only. Never use `~/.cache/ms-playwright`, which belongs to DBZFE. Assert the wgpu backend from the engine's `engine_render adapter:` console line.
+   - **C. Server HTTP/3 WebTransport.** A vetted crate with ring only and clean cargo-deny, a 14-day ECDSA P-256 dev certificate, fixes to the WebTransport and WebSocket clients, and Studio/MCP parity.
+   - **D. Networked browser client.** A welcome message with player assignment, then end-to-end runs of `patina-net-server` with two browser pages over WebTransport and over the WebSocket fallback with UDP dropped.
+   - **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+
+   External blockers: physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase).
 
 ## Active handoff state
 
@@ -65,7 +79,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 1. **Next slices (for Claude's morning pickup or continued autonomous execution):**
    - **Multi-Browser & Real-Internet Playtest Gate:** real-internet two-machine co-op soak + Safari 26.4 / Firefox WebTransport interop check (requires physical non-Linux devices / public HTTPS+HTTP/3 endpoint).
    - **Phase 2 3D M7–M9** (when Matthew directs resuming 3D) or **Lean Graphics API** (only after Matthew decides on Peter's research per `#2313`/`#2314`).
-   - **All software-verifiable items in Expanded 2D AND the Networking Foundation (Slices 1–11)** are complete and verified on `main` (`1,049/1,049` mesh3d workspace tests, `25/25` `engine_net` WASI, `36/36` `engine_net --features quic`, `19/19` hosted Chromium WebGPU + WebGL2 examples including `coop_relay` + `webtransport_fallback.mjs`, hosted `CI` 6/6 GREEN across Linux/Windows/macOS/Mesa/WASI/QUIC/`cargo-deny`, hosted `Patina download` 3/3 OS GREEN).
+   - **All software-verifiable items in Expanded 2D are complete. The Networking Foundation (Slices 1–11) is not:** browser-to-server play is still open (see Current owner above and [Known gaps](networking.md#known-gaps)). The earlier tallies were (`1,049/1,049` mesh3d workspace tests, `25/25` `engine_net` WASI, `36/36` `engine_net --features quic`, `19/19` hosted Chromium WebGPU + WebGL2 examples including `coop_relay` + `webtransport_fallback.mjs`, hosted `CI` 6/6 GREEN across Linux/Windows/macOS/Mesa/WASI/QUIC/`cargo-deny`, hosted `Patina download` 3/3 OS GREEN).
    - Preserve all standing hard rules (WebGPU primary + WebGL2 fallback, no GUI-only features, pointer-width clean, preserve 3D M2–M6 builds/tests, `CARGO_INCREMENTAL=0`, run `python3 tools/cleanup_build_junk.py` before every push, check `cargo-deny` whenever adding new crates) and stop cleanly around ~3% weekly usage for Claude's morning handoff.
 
 **Completed at transfer (`08ede47`).** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
@@ -77,7 +91,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 - **Surface materials.** `640ef18` adds sprite and selected tile surface shaders. Native Vulkan and GL verified lit neutral pixels, indexed palettes, original caster masks, invalid shader recovery and retirement after the last owner. Both browsers matched eight pixel probes in each of four states, including fractional alpha.
 - **2D-F diagnostics.** `b3f326e` records local Rust panics with a bounded journal and explicit save/settings policy. The real subprocess test recovered tick 3,673, including rollover, and recovered tick 59 from an interruption during tick 60. Studio and MCP inspect the local bundle. Core debugger on WASI remains blocked by its existing windowing dependency. Four-game frame-budget gates passed all 12 local captures. Review [the measurements and reproduction steps](frame-budgets.md) and the hosted workflow. The Navigation Town bot uses the playable town’s map and character path. Its 360-tick native/WASI digest is `d51ca8ef4c335bd0c0c427de4c9614c3305de767900cada5a3a06206d3d42d02`. Its deliberately jammed gate reports failure at tick 278. The empty project path also passed the local UI and browser export proof.
 - **Networking.** Accepted owner order #2266. Read the December 10 networking security plan and supporting research with the brief. Preserve speed budgets, independent transport/mode/hosting, built-in presets and custom public implementations. An isolated localhost QUIC/WebTransport risk probe may proceed alongside current work. Foundation and later game modes follow expanded 2D. No networking feature is marked shipped.
-- **Next implementation.** All software-verifiable Expanded 2D roadmap items and Networking Foundation Slices 1–11 are landed & verified on `main` with full-board hosted CI green; next work awaits Matthew's direction (real-internet / multi-browser playtest, Phase 2 3D M7–M9, or Lean Graphics API decision per `#2313`/`#2314`) or additional gameplay polish/SDK packaging tasks.
+- **Next implementation.** Superseded by the Current owner section above. Expanded 2D items are landed; browser-to-server networking is not, and hosted `2D frame budgets` was red; next work awaits Matthew's direction (real-internet / multi-browser playtest, Phase 2 3D M7–M9, or Lean Graphics API decision per `#2313`/`#2314`) or additional gameplay polish/SDK packaging tasks.
 
 ## Done and verified
 
