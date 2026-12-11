@@ -9,18 +9,19 @@
 //!     culling writing `var<storage, read_write>` consumed directly by the Forward+ pass.
 //!   - `Tier0WebGl2Compat` (GL / Browser WebGL2): identical CPU froxel culling uploaded via
 //!     `var<uniform>` so WebGL2 remains a genuine fallback without capping modern tiers.
-//! - **Shared Forward+ PBR + Cel-Banded shading:** Clean Cook-Torrance GGX PBR and stylized
-//!   cel-banded materials (with cast shadows entering *before* banding) coexist in the same
-//!   pass, shadows, and light clusters.
+//! - **Textured Normal-Mapped PBR + Cel-Banded shading across all 3 `TextureTable` lowerings:**
+//!   - Procedural or custom Albedo + Tangent-Space Normal + ORM (Occlusion/Roughness/Metallic)
+//!     maps driven through `engine_gpu::TextureTable`: `NativeBindingArray` binds all material
+//!     textures in 1 bind-group switch on `Tier3NativeModern`, while `WebGpuBounded` and
+//!     `CompatBatched` lower identically on WebGPU/WebGL2/GL.
+//!   - Tangent-space normal mapping using glTF 2.0-standard 48-byte `Vertex3d` tangents.
+//! - **Negotiated MSAA 4× HDR Forward Resolve:** automatically resolves 4× multisampled
+//!   `Rgba16Float` HDR into single-sample HDR for Bloom + Tonemap when `max_msaa_samples_hdr >= 4`.
 //! - **Coarse removable `RenderFeature` plugins (`RenderFeatureRegistry`):**
 //!   - [`DirectionalShadow3dFeature`]: 2×2 hardware PCF directional shadow map.
 //!   - [`CelOutline3dFeature`]: inverted-hull (`CullMode::Front`) stylized ink outlines.
 //!   - [`HdrBloom3dFeature`]: half-resolution bright-extract + separable 9-tap Gaussian bloom.
-//! - **Live [`DebugView3d`] modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap` (live
-//!   froxel light occupancy), and `ShadowFactor`.
-//! - **Declared `TonemapPass`:** HDR (`Rgba16Float`, with scaled `Rgba8Unorm` fallback) resolved
-//!   to sRGB LDR with per-material `tonemap_influence` preserving crisp cel colors alongside
-//!   filmic PBR highlights.
+//! - **Live [`DebugView3d`] modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, `ShadowFactor`.
 
 #![forbid(unsafe_code)]
 #![warn(
@@ -36,6 +37,7 @@ pub mod camera3d;
 pub mod cluster;
 pub mod geometry;
 pub mod renderer3d;
+pub mod textures;
 
 pub use camera3d::{Camera3d, DirectionalLight3d, PointLight3d, normal_matrix_from_model};
 pub use cluster::{
@@ -47,8 +49,13 @@ pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, ge
 pub use renderer3d::{
     BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL, CelOutline3dFeature,
     CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature, DrawItem3d,
-    EXPECTED_CROSS_WIDTH_DIGEST, Frame3dStats, FrameUniform3d, HdrBloom3dFeature, MAX_OBJECTS_3D,
-    Material3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d, Renderer3dConfig,
-    Scene3d, ShadingStyle3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
-    cross_width_golden_digest,
+    EXPECTED_CROSS_WIDTH_DIGEST, FORWARD_PLUS_BINDING_ARRAY_WGSL, FORWARD_PLUS_STORAGE_WGSL,
+    FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d, HdrBloom3dFeature, MAX_OBJECTS_3D,
+    Material3d, MaterialTexturesHandle3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d,
+    Renderer3dConfig, Scene3d, ShadingStyle3d, SkyUniform3d, Tonemap3dFeature, TonemapMode,
+    TonemapUniform3d, cross_width_golden_digest,
+};
+pub use textures::{
+    PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,
+    generate_riveted_metal_textures, heightfield_to_normal_rgba8,
 };

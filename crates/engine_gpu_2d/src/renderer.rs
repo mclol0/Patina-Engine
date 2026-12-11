@@ -488,6 +488,7 @@ impl Renderer2d {
                 max_slots: SPRITE_TABLE_SLOTS,
                 retirement_frames: 2,
                 force_mode: config.force_table_mode,
+                ..TextureTableDesc::default()
             },
         )?;
 

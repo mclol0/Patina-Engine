@@ -1,46 +1,90 @@
-//! Dual-target native + browser Wasm proof for `engine_gpu_3d` (Clustered Forward+ PBR + Cel).
+//! Dual-target native + browser Wasm proof for `engine_gpu_3d`
+//! (Clustered Forward+ Textured Normal-Mapped PBR + Cel + Outlines + HDR Bloom + Shadows).
 //!
 //! - Native (`cargo run -p engine_gpu_3d --example forward_plus_3d -- [out.png]`):
-//!   renders `320x180` split-style showcase (left: Clean GGX PBR, right: Cel-Banded, shared
-//!   directional 2x2 PCF shadow map + 4 clustered dynamic point lights + procedural sky),
-//!   verifies camera-relative `f64` shift parity, prints stats + timings, and optionally saves PNG.
+//!   renders `320x180` showcase with procedural stone masonry + riveted metal + painted cel
+//!   albedo/normal/ORM texture maps, directional 2x2 PCF shadow map, 4 clustered local point
+//!   lights, inverted-hull cel ink outlines, HDR bloom, and procedural sky.
 //! - Browser Wasm (`wasm32-unknown-unknown`):
-//!   presents onto `#engine-canvas` (`320x180`) using WebGPU primary or WebGL2 fallback and
-//!   publishes `data-patina-gpu-ready`, `data-patina-3d-stats`, and `data-patina-gpu-report`
-//!   for automated verification by `crates/engine_gpu/scripts/verify_browser.py --scene forward_plus_3d`.
+//!   presents onto `#engine-canvas` (`320x180`) on WebGPU primary or WebGL2 fallback, verifies
+//!   the live 32-bit Wasm golden digest (`0x7d8947ecc6fcf2d5`) + `> 4 GiB` `u64` offsets, and
+//!   publishes DOM attributes checked by `crates/engine_gpu/scripts/verify_browser.py --scene forward_plus_3d`.
 
 use engine_gpu_3d::{
-    Camera3d, DirectionalLight3d, DrawItem3d, Material3d, MeshHandle3d, PointLight3d, Renderer3d,
-    Scene3d, TonemapMode, generate_box, generate_ground_plane, generate_uv_sphere,
+    Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Material3d, MaterialTexturesHandle3d,
+    MeshHandle3d, PointLight3d, Renderer3d, Scene3d, TonemapMode, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere,
 };
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
 
-fn upload_showcase_meshes(
-    renderer: &mut Renderer3d,
-    gpu: &mut engine_gpu::GpuDevice,
-) -> Result<(MeshHandle3d, MeshHandle3d, MeshHandle3d, MeshHandle3d), engine_gpu::GpuError> {
-    let floor = renderer.upload_mesh(gpu, "floor", &generate_ground_plane(8.5, 8.5))?;
-    let pedestal = renderer.upload_mesh(gpu, "pedestal", &generate_box([1.05, 0.15, 1.05]))?;
-    let hero = renderer.upload_mesh(gpu, "hero_sphere", &generate_uv_sphere(0.88, 32, 20))?;
-    let accent = renderer.upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))?;
-    Ok((floor, pedestal, hero, accent))
-}
-
-fn build_showcase_scene(
+#[derive(Clone, Copy)]
+struct ShowcaseAssets {
     floor: MeshHandle3d,
     pedestal: MeshHandle3d,
     hero: MeshHandle3d,
     accent: MeshHandle3d,
-) -> Scene3d {
+    stone_tex: MaterialTexturesHandle3d,
+    metal_tex: MaterialTexturesHandle3d,
+    cel_tex: MaterialTexturesHandle3d,
+}
+
+fn upload_showcase_assets(
+    renderer: &mut Renderer3d,
+    gpu: &mut engine_gpu::GpuDevice,
+) -> Result<ShowcaseAssets, engine_gpu::GpuError> {
+    let floor = renderer.upload_mesh(gpu, "floor", &generate_ground_plane(8.5, 8.5))?;
+    let pedestal = renderer.upload_mesh(gpu, "pedestal", &generate_box([1.05, 0.15, 1.05]))?;
+    let hero = renderer.upload_mesh(gpu, "hero_sphere", &generate_uv_sphere(0.88, 32, 20))?;
+    let accent = renderer.upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))?;
+    let stone_tex =
+        renderer.upload_pbr_texture_set(gpu, "stone", &generate_brushed_stone_textures(64))?;
+    let metal_tex =
+        renderer.upload_pbr_texture_set(gpu, "metal", &generate_riveted_metal_textures(64))?;
+    let cel_tex =
+        renderer.upload_pbr_texture_set(gpu, "cel_paint", &generate_painted_cel_textures(64))?;
+    Ok(ShowcaseAssets {
+        floor,
+        pedestal,
+        hero,
+        accent,
+        stone_tex,
+        metal_tex,
+        cel_tex,
+    })
+}
+
+fn build_showcase_scene(assets: ShowcaseAssets) -> Scene3d {
     let mut floor_mat = Material3d::pbr([0.36, 0.39, 0.44], 0.05, 0.72);
     floor_mat.checker_scale = 12.0;
 
+    let pbr_pedestal = Material3d::pbr([0.38, 0.42, 0.48], 0.90, 0.65).with_textures(
+        assets.metal_tex,
+        2.0,
+        1.0,
+        true,
+    );
     let mut cel_pedestal = Material3d::cel([0.32, 0.36, 0.48], [0.65, 0.85, 1.0], 0.25);
     cel_pedestal.outline_width = 0.0;
+
+    let pbr_hero = Material3d::pbr([0.92, 0.38, 0.28], 0.22, 0.58).with_textures(
+        assets.stone_tex,
+        2.0,
+        1.0,
+        true,
+    );
+    let cel_hero = Material3d::cel([0.24, 0.66, 0.94], [0.85, 0.95, 1.0], 0.55).with_textures(
+        assets.cel_tex,
+        1.5,
+        0.45,
+        false,
+    );
+
     let mut pbr_gold = Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18);
     pbr_gold.emissive_or_rim = [1.8, 1.25, 0.25];
+    let cel_emerald = Material3d::cel([0.24, 0.84, 0.48], [0.95, 1.0, 0.75], 0.50);
 
     Scene3d {
         camera: Camera3d {
@@ -66,7 +110,7 @@ fn build_showcase_scene(
         tonemap_mode: TonemapMode::AcesFitted,
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
-        debug_view: engine_gpu_3d::DebugView3d::Lit,
+        debug_view: DebugView3d::Lit,
         point_lights: vec![
             PointLight3d {
                 position_world: [-2.7, 1.35, 1.4],
@@ -95,7 +139,7 @@ fn build_showcase_scene(
         ],
         items: vec![
             DrawItem3d {
-                mesh: floor,
+                mesh: assets.floor,
                 position_world: [0.0, 0.0, 0.0],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -103,15 +147,15 @@ fn build_showcase_scene(
                 casts_shadow: false,
             },
             DrawItem3d {
-                mesh: pedestal,
+                mesh: assets.pedestal,
                 position_world: [-1.85, 0.15, 0.0],
                 rotation_y_radians: 0.15,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::pbr([0.28, 0.30, 0.36], 0.65, 0.32),
+                material: pbr_pedestal,
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: pedestal,
+                mesh: assets.pedestal,
                 position_world: [1.85, 0.15, 0.0],
                 rotation_y_radians: -0.15,
                 scale: [1.0, 1.0, 1.0],
@@ -119,23 +163,23 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: hero,
+                mesh: assets.hero,
                 position_world: [-1.85, 1.18, 0.0],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::pbr([0.84, 0.28, 0.22], 0.18, 0.22),
+                material: pbr_hero,
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: hero,
+                mesh: assets.hero,
                 position_world: [1.85, 1.18, 0.0],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::cel([0.22, 0.64, 0.92], [0.85, 0.95, 1.0], 0.55),
+                material: cel_hero,
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: accent,
+                mesh: assets.accent,
                 position_world: [-0.68, 0.42, 1.15],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -143,11 +187,11 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: accent,
+                mesh: assets.accent,
                 position_world: [0.68, 0.42, 1.15],
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
-                material: Material3d::cel([0.24, 0.84, 0.48], [0.95, 1.0, 0.75], 0.50),
+                material: cel_emerald,
                 casts_shadow: true,
             },
         ],
@@ -171,15 +215,16 @@ fn main() {
             enable_shadows: true,
             enable_cel_outlines: true,
             enable_bloom: true,
+            msaa_samples: 4,
             force_cpu_clusters: false,
+            force_table_mode: None,
             present_format: None,
         },
     )
     .expect("Renderer3d::new failed");
 
-    let (floor, pedestal, hero, accent) =
-        upload_showcase_meshes(&mut renderer, &mut gpu).expect("mesh upload failed");
-    let scene = build_showcase_scene(floor, pedestal, hero, accent);
+    let assets = upload_showcase_assets(&mut renderer, &mut gpu).expect("asset upload failed");
+    let scene = build_showcase_scene(assets);
 
     let (stats, timings) = renderer
         .render_frame(&mut gpu, &scene, None)
@@ -222,7 +267,7 @@ mod wasm_entry {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
 
-    use super::{HEIGHT, WIDTH, build_showcase_scene, upload_showcase_meshes};
+    use super::{HEIGHT, WIDTH, build_showcase_scene, upload_showcase_assets};
 
     #[wasm_bindgen(start)]
     pub fn start() {
@@ -267,15 +312,16 @@ mod wasm_entry {
                 enable_shadows: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
+                msaa_samples: 1,
                 force_cpu_clusters: false,
+                force_table_mode: None,
                 present_format: Some(surface.format()),
             },
         )
         .map_err(|e| e.to_string())?;
 
-        let (floor, pedestal, hero, accent) =
-            upload_showcase_meshes(&mut renderer, &mut gpu).map_err(|e| e.to_string())?;
-        let scene = build_showcase_scene(floor, pedestal, hero, accent);
+        let assets = upload_showcase_assets(&mut renderer, &mut gpu).map_err(|e| e.to_string())?;
+        let scene = build_showcase_scene(assets);
 
         let frame = surface
             .acquire(&gpu)
@@ -291,7 +337,6 @@ mod wasm_entry {
             serde_json::to_string(gpu.diagnostic_report()).map_err(|e| e.to_string())?;
 
         // Live 32-bit Wasm pointer-width verification (AGENTS.md Rule #11):
-        // 1. Assert cross-width golden digest matches 64-bit native bit-for-bit on 32-bit Wasm.
         let digest = engine_gpu_3d::cross_width_golden_digest();
         if digest != engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST {
             return Err(format!(
@@ -299,7 +344,6 @@ mod wasm_entry {
                 engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST
             ));
         }
-        // 2. Assert > 4 GiB u64 offset arithmetic works cleanly inside 32-bit Wasm without truncation.
         let mut ring_alloc = engine_gpu::RingAllocator::new(2u64 << 30, 3, 256)
             .map_err(|e| format!("32-bit RingAllocator >4GiB failed: {e}"))?;
         ring_alloc.begin_frame();

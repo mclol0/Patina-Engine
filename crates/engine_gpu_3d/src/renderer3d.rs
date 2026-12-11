@@ -13,9 +13,10 @@ use engine_gpu::{
     DepthAttachment, DepthBias, DepthState, DynamicBufferRing, FeatureManifest, FeatureStatus,
     FilterMode, FrameTimings, GpuDevice, GpuError, GpuTier, IndexFormat, PassKind,
     PrimitiveTopology, RenderFeature, RenderFeatureRegistry, RenderPassDesc, RenderPipelineDesc,
-    RenderPipelineHandle, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages,
-    SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureUsage, VertexAttribute,
-    VertexBufferLayout, VertexFormat, VertexStepMode,
+    RenderPipelineHandle, ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
+    ShaderStages, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle,
+    TextureTable, TextureTableDesc, TextureUsage, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexStepMode,
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
@@ -27,9 +28,13 @@ use crate::cluster::{
     assign_clusters_cpu,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
+use crate::textures::PbrTextureSet;
 
-/// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`10,240` bytes UBO).
+/// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`13,312` bytes UBO).
 pub const MAX_OBJECTS_3D: u32 = 64;
+
+/// Physical slot capacity of the 3D material [`TextureTable`] (slot 0 reserved for error texture).
+const MATERIAL_TEXTURE_TABLE_SLOTS: u32 = 32;
 
 /// Core Forward+ 3D render feature (required, non-removable).
 #[derive(Debug, Default, Clone, Copy)]
@@ -298,12 +303,27 @@ impl TonemapMode {
     }
 }
 
+/// Stable index handle to an uploaded 3-map PBR texture bundle (Albedo + Normal + ORM).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MaterialTexturesHandle3d(u32);
+
+impl MaterialTexturesHandle3d {
+    /// Built-in neutral default texture set (1x1 white albedo, flat `(0,0,1)` normal, neutral ORM).
+    pub const DEFAULT: Self = Self(0);
+
+    /// Zero-based texture-set slot index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// Authoring material for a 3D mesh instance.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Material3d {
     /// Shading model (`Pbr` or `Cel`).
     pub style: ShadingStyle3d,
-    /// Linear RGB base albedo.
+    /// Linear RGB base albedo multiplier.
     pub base_color: [f32; 3],
     /// Metallic factor (`0.0..=1.0`, used by `Pbr`).
     pub metallic: f32,
@@ -321,6 +341,14 @@ pub struct Material3d {
     pub outline_width: f32,
     /// Linear RGB ink color for inverted-hull cel outlines.
     pub outline_color: [f32; 3],
+    /// Uploaded Albedo/Normal/ORM texture set (default [`MaterialTexturesHandle3d::DEFAULT`]).
+    pub textures: MaterialTexturesHandle3d,
+    /// UV tiling multiplier applied when sampling `textures` (default `1.0`).
+    pub uv_scale: f32,
+    /// Tangent-space normal map perturbation strength (`0.0` = geometric normal, `1.0` = full map).
+    pub normal_strength: f32,
+    /// Whether the ORM texture's Occlusion (R), Roughness (G), Metallic (B) channels modulate the material.
+    pub use_orm_maps: bool,
 }
 
 impl Material3d {
@@ -338,6 +366,10 @@ impl Material3d {
             checker_scale: 0.0,
             outline_width: 0.0,
             outline_color: [0.0, 0.0, 0.0],
+            textures: MaterialTexturesHandle3d::DEFAULT,
+            uv_scale: 1.0,
+            normal_strength: 0.0,
+            use_orm_maps: false,
         }
     }
 
@@ -356,7 +388,27 @@ impl Material3d {
             checker_scale: 0.0,
             outline_width: 0.032,
             outline_color: [0.04, 0.06, 0.14],
+            textures: MaterialTexturesHandle3d::DEFAULT,
+            uv_scale: 1.0,
+            normal_strength: 0.0,
+            use_orm_maps: false,
         }
+    }
+
+    /// Attaches an uploaded 3-map PBR texture bundle (Albedo + Normal + ORM) to this material.
+    #[must_use]
+    pub const fn with_textures(
+        mut self,
+        textures: MaterialTexturesHandle3d,
+        uv_scale: f32,
+        normal_strength: f32,
+        use_orm_maps: bool,
+    ) -> Self {
+        self.textures = textures;
+        self.uv_scale = uv_scale;
+        self.normal_strength = normal_strength;
+        self.use_orm_maps = use_orm_maps;
+        self
     }
 }
 
@@ -452,8 +504,13 @@ pub struct Renderer3dConfig {
     pub enable_cel_outlines: bool,
     /// Whether [`HdrBloom3dFeature`] (bright-extract + separable Gaussian bloom) is registered and active.
     pub enable_bloom: bool,
+    /// Requested MSAA sample count for the HDR Forward+ pass (`1` or `4`, clamped automatically
+    /// to `capabilities.max_msaa_samples_hdr` / `max_msaa_samples_rgba8`).
+    pub msaa_samples: u32,
     /// Force the CPU/uniform `Tier0` cluster culling path even on `Tier1+` adapters (for parity testing).
     pub force_cpu_clusters: bool,
+    /// Optional explicit [`ResourceTableMode`] override for material textures (for cross-lowering testing).
+    pub force_table_mode: Option<ResourceTableMode>,
     /// Optional swapchain surface format for browser/window presentation.
     pub present_format: Option<TextureFormat>,
 }
@@ -467,7 +524,9 @@ impl Default for Renderer3dConfig {
             enable_shadows: true,
             enable_cel_outlines: true,
             enable_bloom: true,
+            msaa_samples: 1,
             force_cpu_clusters: false,
+            force_table_mode: None,
             present_format: None,
         }
     }
@@ -478,6 +537,10 @@ impl Default for Renderer3dConfig {
 pub struct Frame3dStats {
     /// Active `engine_gpu` capability tier.
     pub tier: GpuTier,
+    /// Active `TextureTable` lowering mode (`CompatBatched`, `WebGpuBounded`, or `NativeBindingArray`).
+    pub resource_table_mode: ResourceTableMode,
+    /// Active MSAA sample count used by the HDR Forward+ pass (`1` or `4`).
+    pub msaa_samples: u32,
     /// Whether GPU `@compute` froxel light culling ran (`true` on Tier1+, `false` on Tier0).
     pub used_compute_clusters: bool,
     /// Whether the `DirectionalShadow3dFeature` depth pass ran.
@@ -498,6 +561,8 @@ pub struct Frame3dStats {
     pub forward_draws: u32,
     /// Inverted-hull cel outline draw calls issued.
     pub outline_draws: u32,
+    /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
+    pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
     pub active_features: Vec<String>,
 }
@@ -530,7 +595,7 @@ pub struct FrameUniform3d {
     pub debug_params: [f32; 4],
 }
 
-/// Per-draw object transform & PBR/Cel material entry (`176` bytes).
+/// Per-draw object transform & PBR/Cel material entry (`208` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectUniform3d {
@@ -550,9 +615,13 @@ pub struct ObjectUniform3d {
     pub cel_params: [f32; 4],
     /// `xyz` = linear cel ink outline color, `w = 0.0`.
     pub outline_color_pad: [f32; 4],
+    /// `x = albedo_slot`, `y = normal_slot`, `z = orm_slot`, `w = 0` (`NativeBindingArray` indices).
+    pub texture_slots: [u32; 4],
+    /// `x = uv_scale`, `y = normal_strength`, `z = use_orm_maps (1.0/0.0)`, `w = 0.0`.
+    pub uv_normal_params: [f32; 4],
 }
 
-/// Fixed-capacity object uniform table (`64 * 176 = 11,264` bytes, fits WebGL2 16 KiB UBO floor).
+/// Fixed-capacity object uniform table (`64 * 208 = 13,312` bytes, fits WebGL2 16 KiB UBO floor).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ObjectTable3d {
@@ -626,8 +695,8 @@ pub struct TonemapUniform3d {
 
 const _: () = {
     assert!(std::mem::size_of::<FrameUniform3d>() == 320);
-    assert!(std::mem::size_of::<ObjectUniform3d>() == 176);
-    assert!(std::mem::size_of::<ObjectTable3d>() == 11_264);
+    assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
+    assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
     assert!(std::mem::size_of::<SkyUniform3d>() == 112);
     assert!(std::mem::size_of::<BloomUniform3d>() == 16);
     assert!(std::mem::size_of::<TonemapUniform3d>() == 32);
@@ -658,6 +727,8 @@ struct ObjectUniform3d {
     emissive_style: vec4<f32>,
     cel_params: vec4<f32>,
     outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -735,8 +806,9 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {
 "#;
 
 macro_rules! forward_plus_wgsl {
-    ($cluster_binding:literal) => {
+    ($header:literal, $cluster_binding:literal, $mat_bindings:literal, $mat_samplers:literal) => {
         concat!(
+            $header,
             r#"
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
@@ -774,6 +846,8 @@ struct ObjectUniform3d {
     emissive_style: vec4<f32>,
     cel_params: vec4<f32>,
     outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -788,12 +862,16 @@ struct ObjectTable3d {
 @group(0) @binding(3) var shadow_map: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+"#,
+            $mat_bindings,
+            r#"
 
 struct VsIn3d {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) object_index: u32,
+    @location(4) tangent: vec4<f32>,
 };
 
 struct VsOut3d {
@@ -804,6 +882,7 @@ struct VsOut3d {
     @location(3) view_pos: vec3<f32>,
     @location(4) light_clip: vec4<f32>,
     @location(5) @interpolate(flat) object_index: u32,
+    @location(6) world_tangent: vec4<f32>,
 };
 
 @vertex
@@ -824,9 +903,12 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     out.view_pos = (frame.view * rel_world).xyz;
     out.light_clip = frame.light_view_proj * rel_world;
     out.object_index = idx;
+    out.world_tangent = vec4<f32>(normalize(nmat * in.tangent.xyz), in.tangent.w);
     return out;
 }
-
+"#,
+            $mat_samplers,
+            r#"
 const PI: f32 = 3.14159265;
 
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
@@ -935,12 +1017,29 @@ fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
 @fragment
 fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
     let obj = objects.items[in.object_index];
-    let n = normalize(in.world_normal);
+    let tex_uv = in.uv * max(obj.uv_normal_params.x, 0.001);
+    let raw_albedo_tex = sample_mat_albedo(tex_uv, obj.texture_slots.x);
+    let raw_normal_tex = sample_mat_normal(tex_uv, obj.texture_slots.y);
+    let raw_orm_tex = sample_mat_orm(tex_uv, obj.texture_slots.z);
+
+    // Gram-Schmidt tangent-space normal mapping (identity when normal_strength == 0.0 or flat map).
+    let n_geom = normalize(in.world_normal);
+    let t_raw = in.world_tangent.xyz;
+    let t_proj = t_raw - n_geom * dot(n_geom, t_raw);
+    let t_ortho = normalize(select(vec3<f32>(1.0, 0.0, 0.0), t_proj, dot(t_proj, t_proj) > 1e-6));
+    let b_ortho = cross(n_geom, t_ortho) * in.world_tangent.w;
+    let ts_raw = raw_normal_tex * 2.0 - vec3<f32>(1.0);
+    let n_strength = max(obj.uv_normal_params.y, 0.0);
+    let ts_n = normalize(vec3<f32>(ts_raw.xy * n_strength, max(ts_raw.z, 0.05)));
+    let n = normalize(t_ortho * ts_n.x + b_ortho * ts_n.y + n_geom * ts_n.z);
+
     // Camera is at origin (0, 0, 0) in camera-relative world space!
     let v = normalize(-in.rel_world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
 
-    var albedo = obj.base_color_tonemap.xyz;
+    // Decode sRGB albedo texture to linear and multiply with authored base_color.
+    let albedo_tex_lin = pow(max(raw_albedo_tex, vec3<f32>(0.0)), vec3<f32>(2.2));
+    var albedo = obj.base_color_tonemap.xyz * albedo_tex_lin;
     let checker_scale = obj.normal_c2_checker.w;
     if (checker_scale > 0.0) {
         let cx = i32(floor(in.uv.x * checker_scale));
@@ -950,8 +1049,18 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
         albedo = albedo * tint;
     }
 
-    let metallic = clamp(obj.normal_c0_metallic.w, 0.0, 1.0);
-    let roughness = clamp(obj.normal_c1_roughness.w, 0.04, 1.0);
+    let use_orm = obj.uv_normal_params.z > 0.5;
+    let ao = select(1.0, clamp(raw_orm_tex.r, 0.05, 1.0), use_orm);
+    let roughness = clamp(
+        select(obj.normal_c1_roughness.w, obj.normal_c1_roughness.w * raw_orm_tex.g, use_orm),
+        0.04,
+        1.0,
+    );
+    let metallic = clamp(
+        select(obj.normal_c0_metallic.w, obj.normal_c0_metallic.w * raw_orm_tex.b, use_orm),
+        0.0,
+        1.0,
+    );
     let is_cel = obj.emissive_style.w > 0.5;
     let shadow = sample_shadow_pcf(in.light_clip);
     let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos);
@@ -963,7 +1072,7 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
     if (!is_cel) {
         // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX) ---
         let hemi = mix(frame.ground_ambient_hdr_scale.xyz, frame.sky_horizon_near.xyz * 0.35, n.y * 0.5 + 0.5);
-        let ambient = hemi * albedo * (1.0 - metallic * 0.65);
+        let ambient = hemi * albedo * ao * (1.0 - metallic * 0.65);
         color = ambient + obj.emissive_style.xyz;
         color = color + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
 
@@ -1068,13 +1177,59 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
     };
 }
 
-/// Forward+ PBR + Cel shader reading `var<storage, read>` cluster masks (`Tier1WebGpuCore+`).
-pub const FORWARD_PLUS_STORAGE_WGSL: &str =
-    forward_plus_wgsl!("@group(0) @binding(2) var<storage, read> clusters: ClusterMasks3d;");
+/// Forward+ PBR + Cel shader using native `binding_array<texture_2d<f32>, 32>` (`Tier3NativeModern`).
+pub const FORWARD_PLUS_BINDING_ARRAY_WGSL: &str = forward_plus_wgsl!(
+    "enable wgpu_binding_array;\n",
+    "@group(0) @binding(2) var<storage, read> clusters: ClusterMasks3d;",
+    "@group(2) @binding(0) var mat_textures: binding_array<texture_2d<f32>, 32>;\n@group(2) @binding(1) var mat_sampler: sampler;",
+    r#"
+fn sample_mat_albedo(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
+}
+fn sample_mat_normal(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
+}
+fn sample_mat_orm(uv: vec2<f32>, slot: u32) -> vec3<f32> {
+    return textureSample(mat_textures[min(slot, 31u)], mat_sampler, uv).rgb;
+}
+"#
+);
 
-/// Forward+ PBR + Cel fallback shader reading `var<uniform>` cluster masks (`Tier0WebGl2Compat`).
-pub const FORWARD_PLUS_UNIFORM_WGSL: &str =
-    forward_plus_wgsl!("@group(0) @binding(2) var<uniform> clusters: ClusterMasks3d;");
+/// Forward+ PBR + Cel shader reading `var<storage, read>` cluster masks with bounded `@group(2)` maps (`Tier1WebGpuCore+`).
+pub const FORWARD_PLUS_STORAGE_WGSL: &str = forward_plus_wgsl!(
+    "",
+    "@group(0) @binding(2) var<storage, read> clusters: ClusterMasks3d;",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;",
+    r#"
+fn sample_mat_albedo(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(albedo_tex, mat_sampler, uv).rgb;
+}
+fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(normal_tex, mat_sampler, uv).rgb;
+}
+fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(orm_tex, mat_sampler, uv).rgb;
+}
+"#
+);
+
+/// Forward+ PBR + Cel fallback shader reading `var<uniform>` cluster masks with bounded `@group(2)` maps (`Tier0WebGl2Compat`).
+pub const FORWARD_PLUS_UNIFORM_WGSL: &str = forward_plus_wgsl!(
+    "",
+    "@group(0) @binding(2) var<uniform> clusters: ClusterMasks3d;",
+    "@group(2) @binding(0) var albedo_tex: texture_2d<f32>;\n@group(2) @binding(1) var normal_tex: texture_2d<f32>;\n@group(2) @binding(2) var orm_tex: texture_2d<f32>;\n@group(2) @binding(3) var mat_sampler: sampler;",
+    r#"
+fn sample_mat_albedo(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(albedo_tex, mat_sampler, uv).rgb;
+}
+fn sample_mat_normal(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(normal_tex, mat_sampler, uv).rgb;
+}
+fn sample_mat_orm(uv: vec2<f32>, _slot: u32) -> vec3<f32> {
+    return textureSample(orm_tex, mat_sampler, uv).rgb;
+}
+"#
+);
 
 /// Stylized inverted-hull cel ink outline shader (`CullMode::Front`, `ShaderTier::WebGl2Compat`).
 pub const CEL_OUTLINE_WGSL: &str = r#"
@@ -1101,6 +1256,8 @@ struct ObjectUniform3d {
     emissive_style: vec4<f32>,
     cel_params: vec4<f32>,
     outline_color_pad: vec4<f32>,
+    texture_slots: vec4<u32>,
+    uv_normal_params: vec4<f32>,
 };
 
 struct ObjectTable3d {
@@ -1385,6 +1542,15 @@ struct UploadedMesh3d {
 }
 
 #[derive(Debug)]
+struct MaterialTextureSetEntry {
+    albedo_slot: TextureSlotHandle,
+    normal_slot: TextureSlotHandle,
+    orm_slot: TextureSlotHandle,
+    /// Per-set `@group(2)` bind group used by `CompatBatched` / `WebGpuBounded` lowerings.
+    bounded_bg: Option<BindGroupHandle>,
+}
+
+#[derive(Debug)]
 struct ComputeClusterResources {
     cull_uniform_buf: BufferHandle,
     cull_bgl: engine_gpu::BindGroupLayoutHandle,
@@ -1426,20 +1592,27 @@ pub struct Renderer3d {
     registry: RenderFeatureRegistry,
     compiled_plan: CompiledFeaturePlan,
     use_compute_clusters: bool,
+    use_binding_array_materials: bool,
+    active_msaa_samples: u32,
     used_hdr_float: bool,
     hdr_encode_scale: f32,
     hdr_decode_scale: f32,
 
     // Targets
     shadow_depth_tex: TextureHandle,
+    hdr_msaa_tex: Option<TextureHandle>,
     hdr_color_tex: TextureHandle,
     scene_depth_tex: TextureHandle,
     ldr_color_tex: TextureHandle,
     black_fallback_tex: TextureHandle,
 
-    // Samplers
+    // Samplers & Material TextureTable
     shadow_sampler: SamplerHandle,
     linear_sampler: SamplerHandle,
+    texture_table: TextureTable,
+    material_bounded_bgl: Option<engine_gpu::BindGroupLayoutHandle>,
+    material_sets: Vec<MaterialTextureSetEntry>,
+    owned_textures: Vec<TextureHandle>,
 
     // Buffers + DynamicBufferRing for per-draw instance object indices
     frame_uniform_buf: BufferHandle,
@@ -1520,6 +1693,17 @@ impl Renderer3d {
         } else {
             TextureFormat::Rgba8Unorm
         };
+        let max_msaa = if used_hdr_float {
+            gpu.capabilities().max_msaa_samples_hdr
+        } else {
+            gpu.capabilities().max_msaa_samples_rgba8
+        };
+        let active_msaa_samples = if config.msaa_samples >= 4 && max_msaa >= 4 {
+            4
+        } else {
+            1
+        };
+
         // On restricted Tier0 adapters without Rgba16Float renderability, scale HDR by 0.25x on
         // write and 4.0x on tonemap read to retain 4.0x highlight headroom inside 8-bit targets.
         let (hdr_encode_scale, hdr_decode_scale) = if used_hdr_float {
@@ -1542,6 +1726,19 @@ impl Renderer3d {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
             ..TextureDesc::default()
         })?;
+        let hdr_msaa_tex = if active_msaa_samples > 1 {
+            Some(gpu.create_texture(&TextureDesc {
+                label: "hdr_msaa_3d".to_owned(),
+                width: config.width,
+                height: config.height,
+                sample_count: active_msaa_samples,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?)
+        } else {
+            None
+        };
         let hdr_color_tex = gpu.create_texture(&TextureDesc {
             label: "hdr_color_3d".to_owned(),
             width: config.width,
@@ -1554,6 +1751,7 @@ impl Renderer3d {
             label: "scene_depth_3d".to_owned(),
             width: config.width,
             height: config.height,
+            sample_count: active_msaa_samples,
             format: TextureFormat::Depth24Plus,
             usage: TextureUsage::RENDER_ATTACHMENT,
             ..TextureDesc::default()
@@ -1595,6 +1793,138 @@ impl Renderer3d {
             address_v: AddressMode::ClampToEdge,
             ..SamplerDesc::default()
         })?;
+
+        // 2b. Material TextureTable (all 3 lowerings; binding-array requires compute+storage too)
+        let effective_table_override = if use_compute_clusters {
+            config.force_table_mode
+        } else {
+            Some(ResourceTableMode::CompatBatched)
+        };
+        let mut texture_table = TextureTable::new(
+            gpu,
+            &TextureTableDesc {
+                label: "renderer3d_materials".to_owned(),
+                max_slots: MATERIAL_TEXTURE_TABLE_SLOTS,
+                retirement_frames: 2,
+                force_mode: effective_table_override,
+                filter: FilterMode::Linear,
+                address_mode: AddressMode::Repeat,
+            },
+        )?;
+        let use_binding_array_materials =
+            texture_table.mode() == ResourceTableMode::NativeBindingArray && use_compute_clusters;
+
+        let material_bounded_bgl = if !use_binding_array_materials {
+            Some(gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "material_maps_bounded_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                ],
+            })?)
+        } else {
+            None
+        };
+
+        let mut owned_textures = Vec::new();
+        let make_1x1 = |gpu: &mut GpuDevice,
+                        owned: &mut Vec<TextureHandle>,
+                        label: &str,
+                        rgba: [u8; 4]|
+         -> Result<TextureHandle, GpuError> {
+            let tex = gpu.create_texture(&TextureDesc {
+                label: label.to_owned(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })?;
+            gpu.write_texture_2d(tex, &rgba)?;
+            owned.push(tex);
+            Ok(tex)
+        };
+        let def_white_tex = make_1x1(
+            gpu,
+            &mut owned_textures,
+            "default_albedo_1x1",
+            [255, 255, 255, 255],
+        )?;
+        let def_normal_tex = make_1x1(
+            gpu,
+            &mut owned_textures,
+            "default_normal_1x1",
+            [128, 128, 255, 255],
+        )?;
+        let def_orm_tex = make_1x1(
+            gpu,
+            &mut owned_textures,
+            "default_orm_1x1",
+            [255, 255, 255, 255],
+        )?;
+        let def_white_slot = texture_table.insert(gpu, def_white_tex)?;
+        let def_normal_slot = texture_table.insert(gpu, def_normal_tex)?;
+        let def_orm_slot = texture_table.insert(gpu, def_orm_tex)?;
+        let def_bounded_bg = if let Some(bgl) = material_bounded_bgl {
+            Some(gpu.create_bind_group(&BindGroupDesc {
+                label: "material_default_bounded_bg_3d".to_owned(),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(
+                            texture_table.texture_or_error(def_white_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(
+                            texture_table.texture_or_error(def_normal_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(
+                            texture_table.texture_or_error(def_orm_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(texture_table.default_sampler()),
+                    },
+                ],
+            })?)
+        } else {
+            None
+        };
+        let material_sets = vec![MaterialTextureSetEntry {
+            albedo_slot: def_white_slot,
+            normal_slot: def_normal_slot,
+            orm_slot: def_orm_slot,
+            bounded_bg: def_bounded_bg,
+        }];
 
         // 3. Buffers & DynamicBufferRing
         let frame_uniform_buf = gpu.create_buffer_init(
@@ -1701,7 +2031,7 @@ impl Renderer3d {
             }],
         };
         let shadow_pos_layout = VertexBufferLayout {
-            array_stride: 32,
+            array_stride: 48,
             step_mode: VertexStepMode::Vertex,
             attributes: vec![VertexAttribute {
                 offset: 0,
@@ -1773,7 +2103,7 @@ impl Renderer3d {
             }),
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::None,
-            sample_count: 1,
+            sample_count: active_msaa_samples,
         })?;
 
         // 7. Forward+ PBR + Cel pipeline (storage clusters on Tier1+, uniform clusters on Tier0)
@@ -1856,23 +2186,32 @@ impl Renderer3d {
             ],
         })?;
         let forward_shader = gpu.create_shader(&ShaderDesc {
-            label: if use_compute_clusters {
+            label: if use_binding_array_materials {
+                "forward_plus_binding_array_3d".to_owned()
+            } else if use_compute_clusters {
                 "forward_plus_storage_3d".to_owned()
             } else {
                 "forward_plus_uniform_3d".to_owned()
             },
-            wgsl: if use_compute_clusters {
+            wgsl: if use_binding_array_materials {
+                FORWARD_PLUS_BINDING_ARRAY_WGSL.to_owned()
+            } else if use_compute_clusters {
                 FORWARD_PLUS_STORAGE_WGSL.to_owned()
             } else {
                 FORWARD_PLUS_UNIFORM_WGSL.to_owned()
             },
         })?;
+        let forward_mat_bgl = if use_binding_array_materials {
+            texture_table.bind_group_layout()
+        } else {
+            material_bounded_bgl.expect("bounded material bgl present when not binding-array")
+        };
         let forward_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "forward_plus_pipeline_3d".to_owned(),
             shader: forward_shader,
             vertex_entry: "vs_forward".to_owned(),
             fragment_entry: Some("fs_forward".to_owned()),
-            bind_group_layouts: vec![forward_bgl_scene, object_bgl],
+            bind_group_layouts: vec![forward_bgl_scene, object_bgl, forward_mat_bgl],
             vertex_buffers: vec![Vertex3d::layout(), instance_idx_layout.clone()],
             color_targets: vec![ColorTargetState {
                 format: hdr_format,
@@ -1886,7 +2225,7 @@ impl Renderer3d {
             }),
             topology: PrimitiveTopology::TriangleList,
             cull_mode: CullMode::Back,
-            sample_count: 1,
+            sample_count: active_msaa_samples,
         })?;
 
         // 7b. Removable CelOutline3dFeature pipeline (CullMode::Front inverted hull)
@@ -1917,7 +2256,7 @@ impl Renderer3d {
                 wgsl: CEL_OUTLINE_WGSL.to_owned(),
             })?;
             let pos_norm_layout = VertexBufferLayout {
-                array_stride: 32,
+                array_stride: 48,
                 step_mode: VertexStepMode::Vertex,
                 attributes: vec![
                     VertexAttribute {
@@ -1951,7 +2290,7 @@ impl Renderer3d {
                 }),
                 topology: PrimitiveTopology::TriangleList,
                 cull_mode: CullMode::Front,
-                sample_count: 1,
+                sample_count: active_msaa_samples,
             })?;
             Some(CelOutlineResources {
                 frame_bgl,
@@ -2344,16 +2683,23 @@ impl Renderer3d {
             registry,
             compiled_plan,
             use_compute_clusters,
+            use_binding_array_materials,
+            active_msaa_samples,
             used_hdr_float,
             hdr_encode_scale,
             hdr_decode_scale,
             shadow_depth_tex,
+            hdr_msaa_tex,
             hdr_color_tex,
             scene_depth_tex,
             ldr_color_tex,
             black_fallback_tex,
             shadow_sampler,
             linear_sampler,
+            texture_table,
+            material_bounded_bgl,
+            material_sets,
+            owned_textures,
             frame_uniform_buf,
             light_table_buf,
             cluster_masks_buf,
@@ -2423,6 +2769,97 @@ impl Renderer3d {
             index_count,
         });
         Ok(MeshHandle3d(slot))
+    }
+
+    /// Uploads a 3-map PBR texture bundle (Albedo + Tangent-Space Normal + ORM) into the
+    /// renderer's [`TextureTable`] and returns its [`MaterialTexturesHandle3d`].
+    pub fn upload_pbr_texture_set(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        set: &PbrTextureSet,
+    ) -> Result<MaterialTexturesHandle3d, GpuError> {
+        let upload_map = |gpu: &mut GpuDevice,
+                          owned: &mut Vec<TextureHandle>,
+                          suffix: &str,
+                          bytes: &[u8]|
+         -> Result<TextureHandle, GpuError> {
+            let tex = gpu.create_texture(&TextureDesc {
+                label: format!("{label}_{suffix}"),
+                width: set.width,
+                height: set.height,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ..TextureDesc::default()
+            })?;
+            gpu.write_texture_2d(tex, bytes)?;
+            owned.push(tex);
+            Ok(tex)
+        };
+        let albedo_tex = upload_map(gpu, &mut self.owned_textures, "albedo", &set.albedo_rgba8)?;
+        let normal_tex = upload_map(gpu, &mut self.owned_textures, "normal", &set.normal_rgba8)?;
+        let orm_tex = upload_map(gpu, &mut self.owned_textures, "orm", &set.orm_rgba8)?;
+
+        let albedo_slot = self.texture_table.insert(gpu, albedo_tex)?;
+        let normal_slot = self.texture_table.insert(gpu, normal_tex)?;
+        let orm_slot = self.texture_table.insert(gpu, orm_tex)?;
+
+        let bounded_bg = if let Some(bgl) = self.material_bounded_bgl {
+            Some(gpu.create_bind_group(&BindGroupDesc {
+                label: format!("{label}_bounded_mat_bg"),
+                layout: bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(albedo_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(normal_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(
+                            self.texture_table.texture_or_error(orm_slot),
+                        ),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.texture_table.default_sampler()),
+                    },
+                ],
+            })?)
+        } else {
+            None
+        };
+
+        let slot =
+            u32::try_from(self.material_sets.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "upload_pbr_texture_set::slot",
+            })?;
+        self.material_sets.push(MaterialTextureSetEntry {
+            albedo_slot,
+            normal_slot,
+            orm_slot,
+            bounded_bg,
+        });
+        Ok(MaterialTexturesHandle3d(slot))
+    }
+
+    /// Returns the active [`ResourceTableMode`] used for material textures.
+    #[must_use]
+    pub fn resource_table_mode(&self) -> ResourceTableMode {
+        self.texture_table.mode()
+    }
+
+    /// Returns the active MSAA sample count used by the HDR Forward+ pass (`1` or `4`).
+    #[must_use]
+    pub const fn active_msaa_samples(&self) -> u32 {
+        self.active_msaa_samples
     }
 
     /// Returns the registered [`RenderFeatureRegistry`].
@@ -2505,6 +2942,22 @@ impl Renderer3d {
                 ShadingStyle3d::Pbr => 0.0,
                 ShadingStyle3d::Cel => 1.0,
             };
+            let mat_set = self
+                .material_sets
+                .get(usize::try_from(mat.textures.0).unwrap_or(0))
+                .unwrap_or(&self.material_sets[0]);
+            let alb_idx = self
+                .texture_table
+                .resolve_or_error(mat_set.albedo_slot)
+                .shader_index;
+            let nrm_idx = self
+                .texture_table
+                .resolve_or_error(mat_set.normal_slot)
+                .shader_index;
+            let orm_idx = self
+                .texture_table
+                .resolve_or_error(mat_set.orm_slot)
+                .shader_index;
             object_table.items[i] = ObjectUniform3d {
                 model: model.to_cols_array_2d(),
                 normal_c0_metallic: [nmat[0][0], nmat[0][1], nmat[0][2], mat.metallic],
@@ -2527,6 +2980,13 @@ impl Renderer3d {
                     mat.outline_color[0],
                     mat.outline_color[1],
                     mat.outline_color[2],
+                    0.0,
+                ],
+                texture_slots: [alb_idx, nrm_idx, orm_idx, 0],
+                uv_normal_params: [
+                    mat.uv_scale.max(0.01),
+                    mat.normal_strength.max(0.0),
+                    if mat.use_orm_maps { 1.0 } else { 0.0 },
                     0.0,
                 ],
             };
@@ -2695,6 +3155,7 @@ impl Renderer3d {
         let mut shadow_draws = 0u32;
         let mut forward_draws = 0u32;
         let mut outline_draws = 0u32;
+        let mut material_bind_group_switches = 0u32;
 
         // Pass A: Removable directional shadow-map pass
         if shadows_enabled {
@@ -2746,13 +3207,15 @@ impl Renderer3d {
             })?;
         }
 
-        // Pass C: Forward+ HDR pass (procedural sky + PBR & Cel meshes sharing clusters + shadow map)
+        // Pass C: Forward+ HDR pass (procedural sky + textured PBR & Cel meshes + optional MSAA 4x resolve)
+        let forward_color_attachment = if let Some(msaa_tex) = self.hdr_msaa_tex {
+            ColorAttachment::clear_texture_msaa(msaa_tex, self.hdr_color_tex, ClearColor::BLACK)
+        } else {
+            ColorAttachment::clear_texture(self.hdr_color_tex, ClearColor::BLACK)
+        };
         let forward_desc = RenderPassDesc {
             label: "forward_plus_hdr_3d".to_owned(),
-            color_attachments: vec![ColorAttachment::clear_texture(
-                self.hdr_color_tex,
-                ClearColor::BLACK,
-            )],
+            color_attachments: vec![forward_color_attachment],
             depth_attachment: Some(DepthAttachment::clear(self.scene_depth_tex, 1.0)),
         };
         enc.render_pass(gpu, None, &forward_desc, |pass| {
@@ -2761,12 +3224,33 @@ impl Renderer3d {
             pass.set_bind_group(0, self.sky_bg)?;
             pass.draw(0..3, 0..1);
 
-            // Opaque PBR + Cel meshes
+            // Opaque textured PBR + Cel meshes
             pass.set_pipeline(self.forward_pipeline)?;
             pass.set_bind_group(0, self.forward_bg_scene)?;
             pass.set_bind_group(1, self.object_bg)?;
+            let mut bound_mat_bg: Option<BindGroupHandle> = None;
+            if self.use_binding_array_materials {
+                let array_bg = self.texture_table.error_binding().bind_group;
+                pass.set_bind_group(2, array_bg)?;
+                bound_mat_bg = Some(array_bg);
+                material_bind_group_switches = 1;
+            }
             if let Some(ring_slice) = instance_slice {
                 for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                    if !self.use_binding_array_materials {
+                        let mat_set = self
+                            .material_sets
+                            .get(usize::try_from(item.material.textures.0).unwrap_or(0))
+                            .unwrap_or(&self.material_sets[0]);
+                        let target_bg = mat_set
+                            .bounded_bg
+                            .expect("bounded material bind group present");
+                        if bound_mat_bg != Some(target_bg) {
+                            pass.set_bind_group(2, target_bg)?;
+                            bound_mat_bg = Some(target_bg);
+                            material_bind_group_switches += 1;
+                        }
+                    }
                     let mesh = self
                         .meshes
                         .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
@@ -2925,6 +3409,8 @@ impl Renderer3d {
         Ok((
             Frame3dStats {
                 tier: gpu.capabilities().tier,
+                resource_table_mode: self.texture_table.mode(),
+                msaa_samples: self.active_msaa_samples,
                 used_compute_clusters: self.use_compute_clusters,
                 shadows_enabled,
                 cel_outlines_enabled,
@@ -2935,6 +3421,7 @@ impl Renderer3d {
                 shadow_draws,
                 forward_draws,
                 outline_draws,
+                material_bind_group_switches,
                 active_features,
             },
             timings,
@@ -3009,6 +3496,19 @@ impl Renderer3d {
         gpu.destroy_buffer(self.light_table_buf)?;
         gpu.destroy_buffer(self.frame_uniform_buf)?;
 
+        for entry in self.material_sets.drain(..) {
+            if let Some(bg) = entry.bounded_bg {
+                gpu.destroy_bind_group(bg)?;
+            }
+        }
+        if let Some(bgl) = self.material_bounded_bgl.take() {
+            gpu.destroy_bind_group_layout(bgl)?;
+        }
+        self.texture_table.destroy(gpu)?;
+        for tex in self.owned_textures.drain(..) {
+            gpu.destroy_texture(tex)?;
+        }
+
         gpu.destroy_sampler(self.linear_sampler)?;
         gpu.destroy_sampler(self.shadow_sampler)?;
 
@@ -3016,6 +3516,9 @@ impl Renderer3d {
         gpu.destroy_texture(self.ldr_color_tex)?;
         gpu.destroy_texture(self.scene_depth_tex)?;
         gpu.destroy_texture(self.hdr_color_tex)?;
+        if let Some(msaa_tex) = self.hdr_msaa_tex.take() {
+            gpu.destroy_texture(msaa_tex)?;
+        }
         gpu.destroy_texture(self.shadow_depth_tex)?;
         Ok(())
     }
@@ -3088,6 +3591,11 @@ mod shader_contract_tests {
             (
                 "outline_color_pad",
                 offset_of!(ObjectUniform3d, outline_color_pad),
+            ),
+            ("texture_slots", offset_of!(ObjectUniform3d, texture_slots)),
+            (
+                "uv_normal_params",
+                offset_of!(ObjectUniform3d, uv_normal_params),
             ),
         ];
         let obj_table_fields: &[(&str, usize)] = &[("items", offset_of!(ObjectTable3d, items))];
@@ -3318,6 +3826,22 @@ mod shader_contract_tests {
         fwd_storage_val
             .assert_struct_layout::<ClusterMasks3d>("ClusterMasks3d", cluster_fields)
             .unwrap();
+
+        let fwd_array_val = validate_contract(&ShaderContract {
+            name: "forward_plus_binding_array_3d".to_owned(),
+            tier: ShaderTier::NativeModern,
+            wgsl: FORWARD_PLUS_BINDING_ARRAY_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_forward"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_forward"),
+            ],
+            fallback_shader: Some("forward_plus_storage_3d".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("forward_plus_binding_array_3d must validate for Tier3NativeModern");
+        fwd_array_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
     }
 }
 
@@ -3488,7 +4012,7 @@ mod cross_width_and_feature_tests {
             usize::BITS
         );
         assert_eq!(std::mem::size_of::<FrameUniform3d>(), 320);
-        assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 176);
+        assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 208);
         assert_eq!(std::mem::size_of::<ClusterMasks3d>(), 1024);
     }
 }

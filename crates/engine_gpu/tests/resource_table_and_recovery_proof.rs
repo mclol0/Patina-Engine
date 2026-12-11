@@ -305,6 +305,7 @@ fn texture_table_lowerings_match_pixels_and_enforce_error_slot_retirement_and_ho
                 max_slots: 8,
                 retirement_frames: 2,
                 force_mode: Some(mode),
+                ..TextureTableDesc::default()
             },
         )
         .unwrap();

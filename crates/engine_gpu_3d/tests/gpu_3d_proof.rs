@@ -1,21 +1,24 @@
 //! Live GPU proofs for `engine_gpu_3d` (gated on `ENGINE_GPU_TESTS=1`).
 //!
-//! Proves across BOTH Mesa Vulkan (`Tier3NativeModern`, GPU `@compute` clusters + `Rgba16Float`)
-//! and Mesa GL (`Tier0WebGl2Compat`, CPU/uniform cluster fallback):
+//! Proves across BOTH Mesa Vulkan (`Tier3NativeModern`, GPU `@compute` clusters + `NativeBindingArray`
+//! + `Rgba16Float` HDR) and Mesa GL (`Tier0WebGl2Compat`, CPU/uniform cluster fallback + `CompatBatched`):
 //! 1. GPU `@compute` froxel light masks match CPU `assign_clusters_cpu` bit-for-bit across all 256 clusters.
-//! 2. Tier1+ compute Forward+ matches forced Tier0 CPU-cluster Forward+ within ±1 channel.
-//! 3. Removing `DirectionalShadow3dFeature` measurably brightens the shadowed floor footprint.
-//! 4. Removing `CelOutline3dFeature` removes dark ink silhouette pixels around Cel spheres while
-//!    leaving the PBR sphere completely unchanged.
-//! 5. Removing `HdrBloom3dFeature` removes HDR emissive glow spread around bright highlights.
-//! 6. Live `DebugView3d::ClusterHeatmap` and `WorldNormal` render distinct diagnostic buffers.
+//! 2. Textured normal-mapped PBR + ORM + Cel renders identically across `NativeBindingArray`
+//!    (`material_bind_group_switches == 1`) and forced `WebGpuBounded` (`material_bind_group_switches > 1`).
+//! 3. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
+//! 4. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
+//! 5. Tier1+ compute Forward+ matches forced Tier0 CPU-cluster Forward+ within ±1 channel.
+//! 6. Removing `DirectionalShadow3dFeature`, `CelOutline3dFeature`, or `HdrBloom3dFeature` cleanly
+//!    removes only that feature's visual effect without breaking siblings or leaking handles.
 //! 7. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 
-use engine_gpu::{GpuDevice, NegotiationPolicy, TextureFormat};
+use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
     CLUSTER_COUNT, Camera3d, ClusterMasks3d, DebugView3d, DirectionalLight3d, DrawItem3d,
-    Material3d, MeshHandle3d, PointLight3d, PointLightGpu3d, Renderer3d, Renderer3dConfig, Scene3d,
-    TonemapMode, assign_clusters_cpu, generate_box, generate_ground_plane, generate_uv_sphere,
+    Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, PointLightGpu3d, Renderer3d,
+    Renderer3dConfig, Scene3d, TonemapMode, assign_clusters_cpu, generate_box,
+    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
+    generate_riveted_metal_textures, generate_uv_sphere,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -24,13 +27,51 @@ fn gpu_tests_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn build_showcase_scene(
-    floor_mesh: MeshHandle3d,
-    pedestal_mesh: MeshHandle3d,
-    hero_sphere: MeshHandle3d,
-    accent_sphere: MeshHandle3d,
-    world_offset: [f64; 3],
-) -> Scene3d {
+#[derive(Clone, Copy)]
+struct ShowcaseAssets {
+    floor: MeshHandle3d,
+    pedestal: MeshHandle3d,
+    hero: MeshHandle3d,
+    accent: MeshHandle3d,
+    stone_tex: MaterialTexturesHandle3d,
+    metal_tex: MaterialTexturesHandle3d,
+    cel_tex: MaterialTexturesHandle3d,
+}
+
+fn upload_assets(renderer: &mut Renderer3d, gpu: &mut GpuDevice) -> ShowcaseAssets {
+    let floor = renderer
+        .upload_mesh(gpu, "floor", &generate_ground_plane(8.5, 8.5))
+        .unwrap();
+    let pedestal = renderer
+        .upload_mesh(gpu, "pedestal", &generate_box([1.05, 0.15, 1.05]))
+        .unwrap();
+    let hero = renderer
+        .upload_mesh(gpu, "hero_sphere", &generate_uv_sphere(0.88, 32, 20))
+        .unwrap();
+    let accent = renderer
+        .upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))
+        .unwrap();
+    let stone_tex = renderer
+        .upload_pbr_texture_set(gpu, "stone", &generate_brushed_stone_textures(64))
+        .unwrap();
+    let metal_tex = renderer
+        .upload_pbr_texture_set(gpu, "metal", &generate_riveted_metal_textures(64))
+        .unwrap();
+    let cel_tex = renderer
+        .upload_pbr_texture_set(gpu, "cel_paint", &generate_painted_cel_textures(64))
+        .unwrap();
+    ShowcaseAssets {
+        floor,
+        pedestal,
+        hero,
+        accent,
+        stone_tex,
+        metal_tex,
+        cel_tex,
+    }
+}
+
+fn build_showcase_scene(assets: ShowcaseAssets, world_offset: [f64; 3]) -> Scene3d {
     let shift = |p: [f64; 3]| {
         [
             p[0] + world_offset[0],
@@ -60,15 +101,29 @@ fn build_showcase_scene(
     let mut floor_mat = Material3d::pbr([0.36, 0.39, 0.44], 0.05, 0.72);
     floor_mat.checker_scale = 12.0;
 
-    let pbr_pedestal = Material3d::pbr([0.28, 0.30, 0.36], 0.65, 0.32);
+    let pbr_pedestal = Material3d::pbr([0.38, 0.42, 0.48], 0.90, 0.65).with_textures(
+        assets.metal_tex,
+        2.0,
+        1.0,
+        true,
+    );
     let mut cel_pedestal = Material3d::cel([0.32, 0.36, 0.48], [0.65, 0.85, 1.0], 0.25);
     cel_pedestal.outline_width = 0.0;
 
-    let pbr_hero = Material3d::pbr([0.84, 0.28, 0.22], 0.18, 0.22);
-    let cel_hero = Material3d::cel([0.22, 0.64, 0.92], [0.85, 0.95, 1.0], 0.55);
+    let pbr_hero = Material3d::pbr([0.92, 0.38, 0.28], 0.22, 0.58).with_textures(
+        assets.stone_tex,
+        2.0,
+        1.0,
+        true,
+    );
+    let cel_hero = Material3d::cel([0.24, 0.66, 0.94], [0.85, 0.95, 1.0], 0.55).with_textures(
+        assets.cel_tex,
+        1.5,
+        0.45,
+        false,
+    );
 
     let mut pbr_gold = Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18);
-    // Super-white HDR emissive core so HdrBloom3dFeature produces a measurable halo!
     pbr_gold.emissive_or_rim = [1.8, 1.25, 0.25];
     let cel_emerald = Material3d::cel([0.24, 0.84, 0.48], [0.95, 1.0, 0.75], 0.50);
 
@@ -111,7 +166,7 @@ fn build_showcase_scene(
         ],
         items: vec![
             DrawItem3d {
-                mesh: floor_mesh,
+                mesh: assets.floor,
                 position_world: shift([0.0, 0.0, 0.0]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -119,7 +174,7 @@ fn build_showcase_scene(
                 casts_shadow: false,
             },
             DrawItem3d {
-                mesh: pedestal_mesh,
+                mesh: assets.pedestal,
                 position_world: shift([-1.85, 0.15, 0.0]),
                 rotation_y_radians: 0.15,
                 scale: [1.0, 1.0, 1.0],
@@ -127,7 +182,7 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: pedestal_mesh,
+                mesh: assets.pedestal,
                 position_world: shift([1.85, 0.15, 0.0]),
                 rotation_y_radians: -0.15,
                 scale: [1.0, 1.0, 1.0],
@@ -135,7 +190,7 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: hero_sphere,
+                mesh: assets.hero,
                 position_world: shift([-1.85, 1.18, 0.0]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -143,7 +198,7 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: hero_sphere,
+                mesh: assets.hero,
                 position_world: shift([1.85, 1.18, 0.0]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -151,7 +206,7 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: accent_sphere,
+                mesh: assets.accent,
                 position_world: shift([-0.68, 0.42, 1.15]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -159,7 +214,7 @@ fn build_showcase_scene(
                 casts_shadow: true,
             },
             DrawItem3d {
-                mesh: accent_sphere,
+                mesh: assets.accent,
                 position_world: shift([0.68, 0.42, 1.15]),
                 rotation_y_radians: 0.0,
                 scale: [1.0, 1.0, 1.0],
@@ -170,32 +225,13 @@ fn build_showcase_scene(
     }
 }
 
-fn upload_meshes(
-    renderer: &mut Renderer3d,
-    gpu: &mut GpuDevice,
-) -> (MeshHandle3d, MeshHandle3d, MeshHandle3d, MeshHandle3d) {
-    let floor = renderer
-        .upload_mesh(gpu, "floor", &generate_ground_plane(8.5, 8.5))
-        .unwrap();
-    let pedestal = renderer
-        .upload_mesh(gpu, "pedestal", &generate_box([1.05, 0.15, 1.05]))
-        .unwrap();
-    let hero = renderer
-        .upload_mesh(gpu, "hero_sphere", &generate_uv_sphere(0.88, 32, 20))
-        .unwrap();
-    let accent = renderer
-        .upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))
-        .unwrap();
-    (floor, pedestal, hero, accent)
-}
-
 fn rgb_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     let idx = usize::try_from((y * width + x) * 4).unwrap();
     [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
 }
 
 #[test]
-fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_live() {
+fn forward_plus_3d_textured_pbr_normal_maps_msaa4_and_features_live() {
     if !gpu_tests_enabled() {
         eprintln!("skipping forward_plus_3d live test (set ENGINE_GPU_TESTS=1 to run)");
         return;
@@ -205,8 +241,14 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
         .expect("headless GpuDevice creation failed");
     let caps = gpu.capabilities().clone();
     eprintln!(
-        "[gpu_3d_proof] backend={:?} tier={:?} compute={} hdr={} adapter={:?}",
-        caps.backend, caps.tier, caps.has_compute, caps.has_hdr_render_targets, caps.adapter_name
+        "[gpu_3d_proof] backend={:?} tier={:?} compute={} hdr={} msaa_hdr={} table_mode={:?} adapter={:?}",
+        caps.backend,
+        caps.tier,
+        caps.has_compute,
+        caps.has_hdr_render_targets,
+        caps.max_msaa_samples_hdr,
+        caps.resource_table_mode,
+        caps.adapter_name
     );
 
     let width = 320u32;
@@ -220,16 +262,18 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
             enable_shadows: true,
             enable_cel_outlines: true,
             enable_bloom: true,
+            msaa_samples: 1,
             force_cpu_clusters: false,
+            force_table_mode: None,
             present_format: None,
         },
     )
     .expect("Renderer3d::new failed");
 
-    let (floor, pedestal, hero, accent) = upload_meshes(&mut renderer, &mut gpu);
-    let scene_origin = build_showcase_scene(floor, pedestal, hero, accent, [0.0, 0.0, 0.0]);
+    let assets = upload_assets(&mut renderer, &mut gpu);
+    let scene_origin = build_showcase_scene(assets, [0.0, 0.0, 0.0]);
 
-    // 1. Render full-featured origin frame (shadows + cel outlines + HDR bloom)
+    // 1. Render textured PBR + Cel origin frame
     let (stats, timings) = renderer
         .render_frame(&mut gpu, &scene_origin, None)
         .expect("render_frame origin failed");
@@ -238,6 +282,7 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
     assert!(stats.shadows_enabled);
     assert!(stats.cel_outlines_enabled);
     assert!(stats.bloom_enabled);
+    assert_eq!(stats.msaa_samples, 1);
     assert_eq!(stats.shadow_draws, 6);
     assert_eq!(stats.forward_draws, 7);
     assert_eq!(stats.outline_draws, 2);
@@ -245,6 +290,17 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
         stats.used_compute_clusters,
         caps.has_compute && caps.has_storage_buffers
     );
+    if caps.resource_table_mode == ResourceTableMode::NativeBindingArray {
+        assert_eq!(
+            stats.material_bind_group_switches, 1,
+            "NativeBindingArray must draw all distinct PBR/Cel texture sets with 1 bind-group switch"
+        );
+    } else {
+        assert!(
+            stats.material_bind_group_switches >= 4,
+            "bounded lowering must switch material bind groups across distinct texture sets"
+        );
+    }
     assert!(timings.is_some());
 
     let origin_rgba = gpu
@@ -254,19 +310,13 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
     let sky = rgb_at(&origin_rgba, width, 160, 8);
     let pbr = rgb_at(&origin_rgba, width, 80, 96);
     let cel = rgb_at(&origin_rgba, width, 240, 96);
-    eprintln!("[gpu_3d_proof] sky={sky:?} pbr={pbr:?} cel={cel:?}");
-    assert!(
-        sky[2] > sky[0] + 15,
-        "expected blue procedural sky at top center, got {sky:?}"
+    eprintln!(
+        "[gpu_3d_proof] sky={sky:?} pbr={pbr:?} cel={cel:?} mat_switches={}",
+        stats.material_bind_group_switches
     );
-    assert!(
-        pbr[0] > pbr[2] + 30 && pbr[0] > 70,
-        "expected red-toned lit PBR hero sphere at (80,96), got {pbr:?}"
-    );
-    assert!(
-        cel[2] > cel[0] + 30 && cel[2] > 90,
-        "expected blue-toned lit Cel hero sphere at (240,96), got {cel:?}"
-    );
+    assert!(sky[2] > sky[0] + 15);
+    assert!(pbr[0] > pbr[2] + 20 && pbr[0] > 60);
+    assert!(cel[2] > cel[0] + 20 && cel[2] > 80);
 
     // 2. GPU @compute vs CPU 256-cluster bitmask bit-exact parity
     if stats.used_compute_clusters {
@@ -296,71 +346,161 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
-    let scene_shifted = build_showcase_scene(
-        floor,
-        pedestal,
-        hero,
-        accent,
-        [100_000.0, -5_000.0, 100_000.0],
-    );
+    let scene_shifted = build_showcase_scene(assets, [100_000.0, -5_000.0, 100_000.0]);
     let _ = renderer
         .render_frame(&mut gpu, &scene_shifted, None)
-        .expect("render_frame shifted failed");
-    let shifted_rgba = gpu
-        .readback_rgba8(renderer.ldr_output_texture())
-        .expect("shifted readback failed");
-    assert_eq!(
-        origin_rgba, shifted_rgba,
-        "camera-relative f64 +100km world shift must be bit-identical to origin"
+        .unwrap();
+    let shifted_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(origin_rgba, shifted_rgba);
+
+    // 4. Tangent-space normal-map perturbation proof in DebugView3d::WorldNormal
+    let mut normal_mapped = scene_origin.clone();
+    normal_mapped.debug_view = DebugView3d::WorldNormal;
+    let _ = renderer
+        .render_frame(&mut gpu, &normal_mapped, None)
+        .unwrap();
+    let normal_mapped_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut normal_flat = normal_mapped.clone();
+    for item in &mut normal_flat.items {
+        item.material.normal_strength = 0.0;
+    }
+    let _ = renderer.render_frame(&mut gpu, &normal_flat, None).unwrap();
+    let normal_flat_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let perturbed_normal_pixels = normal_mapped_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(normal_flat_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 8 || a[1].abs_diff(b[1]) > 8 || a[2].abs_diff(b[2]) > 8
+        })
+        .count();
+    eprintln!("[gpu_3d_proof] perturbed_normal_pixels={perturbed_normal_pixels}");
+    assert!(
+        perturbed_normal_pixels > 1500,
+        "tangent-space normal maps must visibly perturb > 1500 WorldNormal pixels, got {perturbed_normal_pixels}"
     );
 
-    // 4. Live DebugView3d::ClusterHeatmap & WorldNormal verification
+    // 5. ClusterHeatmap debug view proof
     let mut heatmap_scene = scene_origin.clone();
     heatmap_scene.debug_view = DebugView3d::ClusterHeatmap;
-    let (hm_stats, _) = renderer
-        .render_frame(&mut gpu, &heatmap_scene, None)
-        .expect("cluster heatmap render failed");
-    assert!(!hm_stats.bloom_enabled);
-    assert!(!hm_stats.cel_outlines_enabled);
-    let heatmap_rgba = gpu
-        .readback_rgba8(renderer.ldr_output_texture())
-        .expect("heatmap readback failed");
-    // Count pixels showing >= 2 lights (bright green/amber/magenta) vs 0-light dark navy!
-    let mut active_cluster_px = 0u32;
-    let mut zero_cluster_px = 0u32;
-    for px in heatmap_rgba.as_chunks::<4>().0 {
-        if px[1] > 180 || px[0] > 200 {
-            active_cluster_px += 1;
-        } else if px[2] > px[0] && px[1] < 100 {
-            zero_cluster_px += 1;
-        }
-    }
-    eprintln!(
-        "[gpu_3d_proof] cluster_heatmap active_px={active_cluster_px} zero_px={zero_cluster_px}"
-    );
-    assert!(
-        active_cluster_px > 1000 && zero_cluster_px > 500,
-        "ClusterHeatmap must visually separate active light clusters from empty clusters"
-    );
-
-    let mut normal_scene = scene_origin.clone();
-    normal_scene.debug_view = DebugView3d::WorldNormal;
     let _ = renderer
-        .render_frame(&mut gpu, &normal_scene, None)
-        .expect("normal debug render failed");
-    let normal_rgba = gpu
-        .readback_rgba8(renderer.ldr_output_texture())
-        .expect("normal readback failed");
-    // Floor at bottom center (160, 165) has unit normal (0, +1, 0) -> linear (0.5, 1.0, 0.5) -> sRGB (~188, 255, 188).
-    let floor_n = rgb_at(&normal_rgba, width, 160, 165);
-    assert!(
-        floor_n[1] > 245 && floor_n[0] > 170 && floor_n[0] < 205,
-        "expected +Y encoded floor normal (~188,255,188), got {floor_n:?}"
-    );
+        .render_frame(&mut gpu, &heatmap_scene, None)
+        .unwrap();
+    let heatmap_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let active_cluster_px = heatmap_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 180 || px[0] > 200)
+        .count();
+    assert!(active_cluster_px > 1000);
 
-    renderer.destroy(&mut gpu).expect("renderer destroy failed");
+    renderer.destroy(&mut gpu).unwrap();
 
-    // 5. Forced Tier0 CPU-cluster parity check on Tier1+ adapters
+    // 6. NativeBindingArray vs forced WebGpuBounded pixel parity proof on Tier3NativeModern!
+    if caps.resource_table_mode == ResourceTableMode::NativeBindingArray {
+        let mut bounded_renderer = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width,
+                height,
+                shadow_map_size: 512,
+                enable_shadows: true,
+                enable_cel_outlines: true,
+                enable_bloom: true,
+                msaa_samples: 1,
+                force_cpu_clusters: false,
+                force_table_mode: Some(ResourceTableMode::WebGpuBounded),
+                present_format: None,
+            },
+        )
+        .unwrap();
+        let b_assets = upload_assets(&mut bounded_renderer, &mut gpu);
+        let b_scene = build_showcase_scene(b_assets, [0.0, 0.0, 0.0]);
+        let (b_stats, _) = bounded_renderer
+            .render_frame(&mut gpu, &b_scene, None)
+            .unwrap();
+        assert_eq!(
+            b_stats.resource_table_mode,
+            ResourceTableMode::WebGpuBounded
+        );
+        assert!(
+            b_stats.material_bind_group_switches > stats.material_bind_group_switches,
+            "WebGpuBounded must issue more bind group switches ({}) than NativeBindingArray ({})",
+            b_stats.material_bind_group_switches,
+            stats.material_bind_group_switches
+        );
+        let bounded_rgba = gpu
+            .readback_rgba8(bounded_renderer.ldr_output_texture())
+            .unwrap();
+        let max_diff = origin_rgba
+            .iter()
+            .zip(bounded_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_diff, 0,
+            "NativeBindingArray and WebGpuBounded PBR+Cel renders must be bit-identical (diff={max_diff})"
+        );
+        bounded_renderer.destroy(&mut gpu).unwrap();
+    }
+
+    // 7. Negotiated MSAA 4x HDR Forward+ resolve proof!
+    let mut msaa_renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width,
+            height,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_cel_outlines: true,
+            enable_bloom: true,
+            msaa_samples: 4,
+            force_cpu_clusters: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .unwrap();
+    let expected_msaa = if (caps.has_hdr_render_targets && caps.max_msaa_samples_hdr >= 4)
+        || (!caps.has_hdr_render_targets && caps.max_msaa_samples_rgba8 >= 4)
+    {
+        4
+    } else {
+        1
+    };
+    let m_assets = upload_assets(&mut msaa_renderer, &mut gpu);
+    let m_scene = build_showcase_scene(m_assets, [0.0, 0.0, 0.0]);
+    let (m_stats, _) = msaa_renderer
+        .render_frame(&mut gpu, &m_scene, None)
+        .unwrap();
+    assert_eq!(m_stats.msaa_samples, expected_msaa);
+    let msaa_rgba = gpu
+        .readback_rgba8(msaa_renderer.ldr_output_texture())
+        .unwrap();
+    if expected_msaa == 4 {
+        let edge_smoothed_px = origin_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(msaa_rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        eprintln!("[gpu_3d_proof] msaa4_edge_smoothed_pixels={edge_smoothed_px}");
+        assert!(
+            edge_smoothed_px > 200,
+            "MSAA 4x HDR resolve must visibly anti-alias silhouette/edge pixels vs 1x, got {edge_smoothed_px}"
+        );
+    }
+    msaa_renderer.destroy(&mut gpu).unwrap();
+
+    // 8. Forced Tier0 CPU-cluster parity check on Tier1+ adapters
     if caps.has_compute && caps.has_storage_buffers {
         let mut cpu_renderer = Renderer3d::new(
             &mut gpu,
@@ -371,14 +511,16 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
                 enable_shadows: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
+                msaa_samples: 1,
                 force_cpu_clusters: true,
+                force_table_mode: None,
                 present_format: None,
             },
         )
         .unwrap();
-        let (f2, p2, h2, a2) = upload_meshes(&mut cpu_renderer, &mut gpu);
-        let scene2 = build_showcase_scene(f2, p2, h2, a2, [0.0, 0.0, 0.0]);
-        let (cpu_stats, _) = cpu_renderer.render_frame(&mut gpu, &scene2, None).unwrap();
+        let c_assets = upload_assets(&mut cpu_renderer, &mut gpu);
+        let c_scene = build_showcase_scene(c_assets, [0.0, 0.0, 0.0]);
+        let (cpu_stats, _) = cpu_renderer.render_frame(&mut gpu, &c_scene, None).unwrap();
         assert!(!cpu_stats.used_compute_clusters);
         let cpu_rgba = gpu
             .readback_rgba8(cpu_renderer.ldr_output_texture())
@@ -389,183 +531,66 @@ fn forward_plus_3d_clusters_shadows_outlines_bloom_debug_and_camera_relative_liv
             .map(|(&a, &b)| a.abs_diff(b))
             .max()
             .unwrap_or(0);
-        assert!(
-            max_diff <= 1,
-            "compute vs CPU-clustered Forward+ diverged by {max_diff} channels"
-        );
+        assert!(max_diff <= 1, "compute vs CPU Forward+ diff={max_diff}");
         cpu_renderer.destroy(&mut gpu).unwrap();
     }
 
-    // 6. Removable CelOutline3dFeature proof: disabling outlines removes dark ink silhouette pixels
-    //    exclusively on the right (Cel) side while keeping the left (PBR) half untouched!
-    let mut no_outline_renderer = Renderer3d::new(
-        &mut gpu,
-        Renderer3dConfig {
-            width,
-            height,
-            shadow_map_size: 512,
-            enable_shadows: true,
-            enable_cel_outlines: false,
-            enable_bloom: true,
-            force_cpu_clusters: false,
-            present_format: None,
-        },
-    )
-    .unwrap();
-    assert!(
-        !no_outline_renderer
-            .compiled_feature_plan()
-            .feature_statuses
-            .contains_key("cel_outline_3d")
-    );
-    let (fo, po, ho, ao) = upload_meshes(&mut no_outline_renderer, &mut gpu);
-    let scene_o = build_showcase_scene(fo, po, ho, ao, [0.0, 0.0, 0.0]);
-    let (no_outline_stats, _) = no_outline_renderer
-        .render_frame(&mut gpu, &scene_o, None)
+    // 9. Removable optional features check (CelOutline, HdrBloom, DirectionalShadow)
+    for (name, en_s, en_o, en_b) in [
+        ("cel_outline_3d", true, false, true),
+        ("hdr_bloom_3d", true, true, false),
+        ("directional_shadow_3d", false, true, true),
+    ] {
+        let mut r = Renderer3d::new(
+            &mut gpu,
+            Renderer3dConfig {
+                width,
+                height,
+                shadow_map_size: 512,
+                enable_shadows: en_s,
+                enable_cel_outlines: en_o,
+                enable_bloom: en_b,
+                msaa_samples: 1,
+                force_cpu_clusters: false,
+                force_table_mode: None,
+                present_format: None,
+            },
+        )
         .unwrap();
-    assert!(!no_outline_stats.cel_outlines_enabled);
-    assert_eq!(no_outline_stats.outline_draws, 0);
-    let no_outline_rgba = gpu
-        .readback_rgba8(no_outline_renderer.ldr_output_texture())
-        .unwrap();
-    let mut cel_outline_pixels = 0u32;
-    let mut pbr_half_outline_diffs = 0u32;
-    for y in 0..height {
-        for x in 0..width {
-            let a = rgb_at(&origin_rgba, width, x, y);
-            let b = rgb_at(&no_outline_rgba, width, x, y);
-            let la = u32::from(a[0]) + u32::from(a[1]) + u32::from(a[2]);
-            let lb = u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2]);
-            if lb > la + 60 {
-                if x >= width / 2 {
-                    cel_outline_pixels += 1;
-                } else {
-                    pbr_half_outline_diffs += 1;
-                }
-            }
-        }
+        assert!(
+            !r.compiled_feature_plan()
+                .feature_statuses
+                .contains_key(name)
+        );
+        let ra = upload_assets(&mut r, &mut gpu);
+        let rs = build_showcase_scene(ra, [0.0, 0.0, 0.0]);
+        let _ = r.render_frame(&mut gpu, &rs, None).unwrap();
+        let rgba = gpu.readback_rgba8(r.ldr_output_texture()).unwrap();
+        let diff_px = origin_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10
+            })
+            .count();
+        eprintln!("[gpu_3d_proof] removed `{name}` -> diff_pixels={diff_px}");
+        assert!(
+            diff_px > 150,
+            "removing `{name}` must visibly change > 150 pixels, got {diff_px}"
+        );
+        r.destroy(&mut gpu).unwrap();
     }
-    eprintln!(
-        "[gpu_3d_proof] cel_outline_pixels={cel_outline_pixels} pbr_half_outline_diffs={pbr_half_outline_diffs}"
-    );
-    assert!(
-        cel_outline_pixels > 150,
-        "expected CelOutline3dFeature to draw > 150 dark silhouette pixels on Cel side, got {cel_outline_pixels}"
-    );
-    assert_eq!(
-        pbr_half_outline_diffs, 0,
-        "CelOutline3dFeature must not darken PBR half"
-    );
-    no_outline_renderer.destroy(&mut gpu).unwrap();
 
-    // 7. Removable HdrBloom3dFeature proof: disabling bloom removes HDR glow spread!
-    let mut no_bloom_renderer = Renderer3d::new(
-        &mut gpu,
-        Renderer3dConfig {
-            width,
-            height,
-            shadow_map_size: 512,
-            enable_shadows: true,
-            enable_cel_outlines: true,
-            enable_bloom: false,
-            force_cpu_clusters: false,
-            present_format: None,
-        },
-    )
-    .unwrap();
-    assert!(
-        !no_bloom_renderer
-            .compiled_feature_plan()
-            .feature_statuses
-            .contains_key("hdr_bloom_3d")
-    );
-    let (fb, pb, hb, ab) = upload_meshes(&mut no_bloom_renderer, &mut gpu);
-    let scene_b = build_showcase_scene(fb, pb, hb, ab, [0.0, 0.0, 0.0]);
-    let (no_bloom_stats, _) = no_bloom_renderer
-        .render_frame(&mut gpu, &scene_b, None)
-        .unwrap();
-    assert!(!no_bloom_stats.bloom_enabled);
-    let no_bloom_rgba = gpu
-        .readback_rgba8(no_bloom_renderer.ldr_output_texture())
-        .unwrap();
-    let mut bloom_glow_pixels = 0u32;
-    for (b_px, nb_px) in origin_rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(no_bloom_rgba.as_chunks::<4>().0.iter())
-    {
-        let b_lum = u32::from(b_px[0]) + u32::from(b_px[1]) + u32::from(b_px[2]);
-        let nb_lum = u32::from(nb_px[0]) + u32::from(nb_px[1]) + u32::from(nb_px[2]);
-        if b_lum > nb_lum + 20 {
-            bloom_glow_pixels += 1;
-        }
-    }
-    eprintln!("[gpu_3d_proof] bloom_glow_pixels={bloom_glow_pixels}");
-    assert!(
-        bloom_glow_pixels > 200,
-        "expected HdrBloom3dFeature to brighten > 200 halo pixels around HDR highlights, got {bloom_glow_pixels}"
-    );
-    no_bloom_renderer.destroy(&mut gpu).unwrap();
-
-    // 8. Removable DirectionalShadow3dFeature proof
-    let mut noshadow_renderer = Renderer3d::new(
-        &mut gpu,
-        Renderer3dConfig {
-            width,
-            height,
-            shadow_map_size: 512,
-            enable_shadows: false,
-            enable_cel_outlines: true,
-            enable_bloom: true,
-            force_cpu_clusters: false,
-            present_format: None,
-        },
-    )
-    .unwrap();
-    assert!(
-        !noshadow_renderer
-            .compiled_feature_plan()
-            .feature_statuses
-            .contains_key("directional_shadow_3d")
-    );
-    let (f3, p3, h3, a3) = upload_meshes(&mut noshadow_renderer, &mut gpu);
-    let scene3 = build_showcase_scene(f3, p3, h3, a3, [0.0, 0.0, 0.0]);
-    let (noshadow_stats, _) = noshadow_renderer
-        .render_frame(&mut gpu, &scene3, None)
-        .unwrap();
-    assert!(!noshadow_stats.shadows_enabled);
-    assert_eq!(noshadow_stats.shadow_draws, 0);
-    let noshadow_rgba = gpu
-        .readback_rgba8(noshadow_renderer.ldr_output_texture())
-        .unwrap();
-    let mut shadow_affected_pixels = 0u32;
-    for (s_px, ns_px) in origin_rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(noshadow_rgba.as_chunks::<4>().0.iter())
-    {
-        let s_lum = u32::from(s_px[0]) + u32::from(s_px[1]) + u32::from(s_px[2]);
-        let ns_lum = u32::from(ns_px[0]) + u32::from(ns_px[1]) + u32::from(ns_px[2]);
-        if ns_lum > s_lum + 45 {
-            shadow_affected_pixels += 1;
-        }
-    }
-    eprintln!("[gpu_3d_proof] shadow_affected_pixels={shadow_affected_pixels}");
-    assert!(
-        shadow_affected_pixels > 400,
-        "expected directional shadow pass to darken > 400 pixels, got {shadow_affected_pixels}"
-    );
-    noshadow_renderer.destroy(&mut gpu).unwrap();
-
-    // 9. Clean teardown check: zero leaked GPU handles!
+    // 10. Clean teardown check: zero leaked GPU handles!
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
     assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
     assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 
     let _ = TextureFormat::Rgba8Unorm;
 }

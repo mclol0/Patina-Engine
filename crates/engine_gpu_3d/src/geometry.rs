@@ -1,9 +1,11 @@
-//! Deterministic procedural 3D meshes with outward CCW winding and exact unit normals.
+//! Deterministic procedural 3D meshes with outward CCW winding, unit normals, and
+//! orthogonal glTF 2.0-standard tangent frames (`tangent.xyz` + handedness sign `tangent.w`).
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode};
+use glam::Vec3;
 
-/// Packed 32-byte 3D mesh vertex (`position`, `normal`, `uv`).
+/// Packed 48-byte 3D mesh vertex (`position`, `normal`, `uv`, `tangent` with bitangent sign).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex3d {
@@ -13,10 +15,12 @@ pub struct Vertex3d {
     pub normal: [f32; 3],
     /// Texture coordinates (`@location(2)`).
     pub uv: [f32; 2],
+    /// Unit tangent along `+U` (`xyz`) and bitangent handedness sign (`w`: `+1.0` or `-1.0`, `@location(4)`).
+    pub tangent: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Vertex3d>() == 32);
+    assert!(std::mem::size_of::<Vertex3d>() == 48);
 };
 
 impl Vertex3d {
@@ -24,7 +28,7 @@ impl Vertex3d {
     #[must_use]
     pub fn layout() -> VertexBufferLayout {
         VertexBufferLayout {
-            array_stride: 32,
+            array_stride: 48,
             step_mode: VertexStepMode::Vertex,
             attributes: vec![
                 VertexAttribute {
@@ -42,6 +46,11 @@ impl Vertex3d {
                     shader_location: 2,
                     format: VertexFormat::Float32x2,
                 },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x4,
+                },
             ],
         }
     }
@@ -50,13 +59,13 @@ impl Vertex3d {
 /// CPU-side indexed 3D mesh data ready to upload into [`crate::Renderer3d`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshData3d {
-    /// Interleaved 32-byte vertices.
+    /// Interleaved 48-byte vertices.
     pub vertices: Vec<Vertex3d>,
     /// Counter-clockwise outward triangle list indices (`u32`).
     pub indices: Vec<u32>,
 }
 
-/// Generates a smooth UV sphere centered at the origin with outward CCW triangles.
+/// Generates a smooth UV sphere centered at the origin with outward CCW triangles and exact tangents.
 #[must_use]
 pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d {
     let segments = segments.clamp(6, 128);
@@ -80,9 +89,14 @@ pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d 
         for seg in 0..=segments {
             let u = f64::from(seg) / seg_f;
             let theta = u * std::f64::consts::TAU;
-            let nx = crate::camera3d::f64_to_f32_camera_rel(sin_phi * theta.cos());
+            let sin_t = theta.sin();
+            let cos_t = theta.cos();
+            let nx = crate::camera3d::f64_to_f32_camera_rel(sin_phi * cos_t);
             let ny = crate::camera3d::f64_to_f32_camera_rel(cos_phi);
-            let nz = crate::camera3d::f64_to_f32_camera_rel(sin_phi * theta.sin());
+            let nz = crate::camera3d::f64_to_f32_camera_rel(sin_phi * sin_t);
+            // dP/dtheta = (-sin(theta), 0, cos(theta)) — unit length & strictly orthogonal to N!
+            let tx = crate::camera3d::f64_to_f32_camera_rel(-sin_t);
+            let tz = crate::camera3d::f64_to_f32_camera_rel(cos_t);
             vertices.push(Vertex3d {
                 position: [nx * r, ny * r, nz * r],
                 normal: [nx, ny, nz],
@@ -90,6 +104,7 @@ pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d 
                     crate::camera3d::f64_to_f32_camera_rel(u),
                     crate::camera3d::f64_to_f32_camera_rel(v),
                 ],
+                tangent: [tx, 0.0, tz, 1.0],
             });
         }
     }
@@ -100,7 +115,6 @@ pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d 
             let b = (ring + 1) * stride + seg;
             let c = ring * stride + seg + 1;
             let d = (ring + 1) * stride + seg + 1;
-            // Outward CCW winding verified by cross product: (c - a) x (b - a) points outward.
             if ring > 0 {
                 indices.extend_from_slice(&[a, c, b]);
             }
@@ -113,7 +127,22 @@ pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d 
     MeshData3d { vertices, indices }
 }
 
-/// Generates a hard-edged 24-vertex box centered at the origin with outward CCW faces.
+fn quad_tangent(corners: &[[f32; 3]; 4], normal: [f32; 3]) -> [f32; 4] {
+    let n = Vec3::from_array(normal).normalize_or(Vec3::Y);
+    let c0 = Vec3::from_array(corners[0]);
+    let c1 = Vec3::from_array(corners[1]);
+    let c3 = Vec3::from_array(corners[3]);
+    let t = (c1 - c0).normalize_or(Vec3::X);
+    let b_expected = (c0 - c3).normalize_or(Vec3::Z);
+    let sign = if n.cross(t).dot(b_expected) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    [t.x, t.y, t.z, sign]
+}
+
+/// Generates a hard-edged 24-vertex box centered at the origin with outward CCW faces and exact tangents.
 #[must_use]
 pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
     let hx = half_extents[0].max(0.01);
@@ -173,12 +202,14 @@ pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
     let mut indices = Vec::with_capacity(36);
 
     for (face_idx, (corners, normal)) in faces.iter().enumerate() {
+        let tangent = quad_tangent(corners, *normal);
         let base = u32::try_from(face_idx * 4).unwrap_or(0);
         for (corner, uv) in corners.iter().zip(uvs.iter()) {
             vertices.push(Vertex3d {
                 position: *corner,
                 normal: *normal,
                 uv: *uv,
+                tangent,
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -187,47 +218,65 @@ pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
     MeshData3d { vertices, indices }
 }
 
-/// Generates a horizontal XZ ground plane at `y = 0` facing `+Y` with outward CCW winding.
+/// Generates a horizontal XZ ground plane at `y = 0` facing `+Y` with outward CCW winding and tangents.
 #[must_use]
 pub fn generate_ground_plane(half_x: f32, half_z: f32) -> MeshData3d {
     let hx = half_x.max(0.1);
     let hz = half_z.max(0.1);
     let n = [0.0, 1.0, 0.0];
-    let vertices = vec![
-        Vertex3d {
-            position: [-hx, 0.0, hz],
-            normal: n,
-            uv: [0.0, 1.0],
-        },
-        Vertex3d {
-            position: [hx, 0.0, hz],
-            normal: n,
-            uv: [1.0, 1.0],
-        },
-        Vertex3d {
-            position: [hx, 0.0, -hz],
-            normal: n,
-            uv: [1.0, 0.0],
-        },
-        Vertex3d {
-            position: [-hx, 0.0, -hz],
-            normal: n,
-            uv: [0.0, 0.0],
-        },
+    let corners = [
+        [-hx, 0.0, hz],
+        [hx, 0.0, hz],
+        [hx, 0.0, -hz],
+        [-hx, 0.0, -hz],
     ];
+    let tangent = quad_tangent(&corners, n);
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let vertices = corners
+        .iter()
+        .zip(uvs.iter())
+        .map(|(&position, &uv)| Vertex3d {
+            position,
+            normal: n,
+            uv,
+            tangent,
+        })
+        .collect();
     let indices = vec![0, 1, 2, 0, 2, 3];
     MeshData3d { vertices, indices }
 }
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
 
-    fn assert_outward_ccw(mesh: &MeshData3d, label: &str) {
+    fn assert_outward_ccw_and_orthonormal_tangents(mesh: &MeshData3d, label: &str) {
         assert!(!mesh.indices.is_empty());
         assert_eq!(mesh.indices.len() % 3, 0);
+        for (vi, v) in mesh.vertices.iter().enumerate() {
+            let n = Vec3::from_array(v.normal);
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            assert!(
+                (n.length() - 1.0).abs() < 1e-4,
+                "{label}[{vi}]: normal not unit length: {}",
+                n.length()
+            );
+            assert!(
+                (t.length() - 1.0).abs() < 1e-4,
+                "{label}[{vi}]: tangent not unit length: {}",
+                t.length()
+            );
+            assert!(
+                n.dot(t).abs() < 1e-4,
+                "{label}[{vi}]: tangent not orthogonal to normal (dot={})",
+                n.dot(t)
+            );
+            assert!(
+                (v.tangent[3].abs() - 1.0).abs() < 1e-5,
+                "{label}[{vi}]: invalid tangent handedness {}",
+                v.tangent[3]
+            );
+        }
         for tri in mesh.indices.as_chunks::<3>().0 {
             let v0 = mesh.vertices[usize::try_from(tri[0]).unwrap()];
             let v1 = mesh.vertices[usize::try_from(tri[1]).unwrap()];
@@ -250,9 +299,12 @@ mod tests {
     }
 
     #[test]
-    fn all_procedural_meshes_have_outward_ccw_winding() {
-        assert_outward_ccw(&generate_uv_sphere(1.0, 24, 16), "uv_sphere");
-        assert_outward_ccw(&generate_box([1.0, 0.5, 0.75]), "box");
-        assert_outward_ccw(&generate_ground_plane(6.0, 6.0), "ground_plane");
+    fn all_procedural_meshes_have_outward_ccw_winding_and_orthonormal_tangents() {
+        assert_outward_ccw_and_orthonormal_tangents(&generate_uv_sphere(1.0, 24, 16), "uv_sphere");
+        assert_outward_ccw_and_orthonormal_tangents(&generate_box([1.0, 0.5, 0.75]), "box");
+        assert_outward_ccw_and_orthonormal_tangents(
+            &generate_ground_plane(6.0, 6.0),
+            "ground_plane",
+        );
     }
 }

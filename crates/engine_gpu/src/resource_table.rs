@@ -82,6 +82,10 @@ pub struct TextureTableDesc {
     /// Optional explicit lowering override (for testing fallback modes on modern adapters).
     /// When `None`, uses `gpu.capabilities().resource_table_mode`.
     pub force_mode: Option<ResourceTableMode>,
+    /// Min/mag filter mode for the table's default sampler (default `Nearest` for crisp 2D).
+    pub filter: FilterMode,
+    /// UV wrap/clamp address mode for the table's default sampler (default `ClampToEdge`).
+    pub address_mode: AddressMode,
 }
 
 impl Default for TextureTableDesc {
@@ -91,6 +95,8 @@ impl Default for TextureTableDesc {
             max_slots: 64,
             retirement_frames: 2,
             force_mode: None,
+            filter: FilterMode::Nearest,
+            address_mode: AddressMode::ClampToEdge,
         }
     }
 }
@@ -197,11 +203,11 @@ impl TextureTable {
 
         let default_sampler = gpu.create_sampler(&SamplerDesc {
             label: format!("{}_default_sampler", desc.label),
-            min_filter: FilterMode::Nearest,
-            mag_filter: FilterMode::Nearest,
-            mipmap_filter: FilterMode::Nearest,
-            address_u: AddressMode::ClampToEdge,
-            address_v: AddressMode::ClampToEdge,
+            min_filter: desc.filter,
+            mag_filter: desc.filter,
+            mipmap_filter: desc.filter,
+            address_u: desc.address_mode,
+            address_v: desc.address_mode,
             ..SamplerDesc::default()
         })?;
 
@@ -439,6 +445,22 @@ impl TextureTable {
             .unwrap_or_else(|_| self.error_binding())
     }
 
+    /// Returns the physical [`TextureHandle`] stored in `handle`, or reserved slot `0`'s
+    /// built-in error checkerboard texture if `handle` is stale or invalid.
+    #[must_use]
+    pub fn texture_or_error(&self, handle: TextureSlotHandle) -> TextureHandle {
+        self.validate_user_slot(handle)
+            .ok()
+            .and_then(|slot| slot.texture)
+            .unwrap_or(self.error_texture)
+    }
+
+    /// Returns the table's default sampler handle.
+    #[must_use]
+    pub const fn default_sampler(&self) -> SamplerHandle {
+        self.default_sampler
+    }
+
     /// Binding for the built-in magenta/black error texture at reserved slot `0`.
     #[must_use]
     pub fn error_binding(&self) -> ResolvedTextureBinding {
@@ -525,6 +547,23 @@ impl TextureTable {
                 self.array_dirty = false;
             }
         }
+        Ok(())
+    }
+
+    /// Destroys all GPU bind groups, layout, default sampler, and the built-in error texture
+    /// owned by this table (caller-inserted user textures remain owned by the caller).
+    pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if let Some(bg) = self.array_bind_group.take() {
+            gpu.destroy_bind_group(bg)?;
+        }
+        for slot in &mut self.slots {
+            if let Some(bg) = slot.bind_group.take() {
+                gpu.destroy_bind_group(bg)?;
+            }
+        }
+        gpu.destroy_bind_group_layout(self.layout)?;
+        gpu.destroy_sampler(self.default_sampler)?;
+        gpu.destroy_texture(self.error_texture)?;
         Ok(())
     }
 
