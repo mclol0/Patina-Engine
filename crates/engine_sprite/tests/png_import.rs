@@ -44,6 +44,11 @@ fn scene_source_reimport_updates_instances_and_preserves_last_good_binding() {
         std::process::id()
     ));
     fs::create_dir_all(&dir).unwrap();
+    // Hot reload compares modification time and length. The 4- and 3-pixel-wide images encode
+    // to the same length, and on Windows two quick writes can share a timestamp, so give each
+    // write its own time.
+    let base_time = std::time::SystemTime::now();
+    let writes = std::cell::Cell::new(0u64);
     let write_png = |w: u32, c: u8| {
         let mut data = Vec::new();
         {
@@ -57,6 +62,13 @@ fn scene_source_reimport_updates_instances_and_preserves_last_good_binding() {
                 .unwrap();
         }
         fs::write(dir.join("art.png"), data).unwrap();
+        writes.set(writes.get() + 1);
+        fs::File::options()
+            .write(true)
+            .open(dir.join("art.png"))
+            .unwrap()
+            .set_modified(base_time + std::time::Duration::from_secs(writes.get()))
+            .unwrap();
     };
     write_png(4, 18);
     fs::write(dir.join("badge.sprite.json"), DOC).unwrap();
