@@ -120,8 +120,8 @@ impl SessionClient {
                     let hello = self.session.begin_handshake(self.client_nonce);
                     let _ = self.send(transport, Lane::ControlReliable, &hello);
                 }
-                TransportEvent::Message { payload, .. } => {
-                    self.on_message(transport, payload, now_ms, out);
+                TransportEvent::Message { lane, payload, .. } => {
+                    self.on_message(transport, *lane, payload, now_ms, out);
                 }
                 TransportEvent::Disconnected { reason, .. } => {
                     out.push(SessionEvent::Disconnected {
@@ -136,13 +136,14 @@ impl SessionClient {
     fn on_message(
         &mut self,
         transport: &mut dyn TransportAdapter,
+        lane: Lane,
         payload: &[u8],
         now_ms: u64,
         out: &mut Vec<SessionEvent>,
     ) {
         let was_active = self.is_active();
         let was_failed = self.session.state == SessionState::Failed;
-        match self.session.on_message(payload, now_ms) {
+        match self.session.on_lane_message(lane, payload, now_ms) {
             Ok((reply, state)) => {
                 if let Some((lane, message)) = reply {
                     let _ = self.send(transport, lane, &message);

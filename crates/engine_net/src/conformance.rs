@@ -96,8 +96,9 @@ fn exchange_once(
     let mut c_events = Vec::new();
     link.client.poll(now_ms, &mut c_events);
     for ev in c_events {
-        if let TransportEvent::Message { payload, .. } = ev
-            && let Ok((Some((rlane, rmsg)), _)) = client_sess.on_message(&payload, now_ms)
+        if let TransportEvent::Message { lane, payload, .. } = ev
+            && let Ok((Some((rlane, rmsg)), _)) =
+                client_sess.on_lane_message(lane, &payload, now_ms)
             && let Ok(bytes) = rmsg.encode()
         {
             let _ = link.client.send(PeerId(1), rlane, &bytes);

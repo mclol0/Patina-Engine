@@ -931,7 +931,7 @@ impl ServerSessionManager {
             SessionMessage::ClockPing {
                 seq,
                 client_time_ms,
-            } => {
+            } if lane == Lane::ControlReliable => {
                 if !matches!(
                     slot.state,
                     SessionState::Synchronizing | SessionState::Active
@@ -949,7 +949,9 @@ impl ServerSessionManager {
                     },
                 ));
             }
-            SessionMessage::InputFrame { seq, tick, payload } => {
+            // Inputs travel unreliably and are shed under congestion; on a reliable lane they
+            // would take the peer's reliable buffer instead.
+            SessionMessage::InputFrame { seq, tick, payload } if lane == Lane::InputUnreliable => {
                 if slot.state != SessionState::Active {
                     self.dropped_pre_active += 1;
                     return Ok((Vec::new(), None));
@@ -1053,7 +1055,28 @@ impl ClientSession {
         Some(SessionMessage::InputFrame { seq, tick, payload })
     }
 
-    /// Processes an inbound message from the server, returning optional reply or accepted state delta.
+    /// Like [`Self::on_message`], for a message that arrived on `lane`. A message on a lane its
+    /// kind never uses (a `Welcome` as a datagram, a `StateDelta` on a reliable stream) is
+    /// ignored, as the server ignores such messages from clients.
+    pub fn on_lane_message(
+        &mut self,
+        lane: Lane,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<ClientInboundOutcome, NetError> {
+        let expected = match SessionMessage::decode(bytes)? {
+            SessionMessage::StateDelta { .. } => Lane::StateUnreliable,
+            _ => Lane::ControlReliable,
+        };
+        if lane != expected {
+            return Ok((None, None));
+        }
+        self.on_message(bytes, now_ms)
+    }
+
+    /// Processes an inbound message from the server, returning optional reply or accepted state
+    /// delta. Does not check the lane; a client on a real transport uses
+    /// [`Self::on_lane_message`].
     pub fn on_message(
         &mut self,
         bytes: &[u8],
@@ -1240,6 +1263,81 @@ mod tests {
             let bytes = welcome.encode().unwrap();
             assert_eq!(SessionMessage::decode(&bytes).unwrap(), welcome);
         }
+    }
+
+    /// Each message kind is accepted only on its own lane. On the server, a `ClockPing` sent as a
+    /// datagram would draw a reliable `ClockPong`, and an `InputFrame` on a reliable lane would
+    /// take the reliable buffer. On the client, session control arrives reliably and snapshots
+    /// unreliably.
+    #[test]
+    fn session_messages_are_accepted_only_on_their_lanes() {
+        let mut server = ServerSessionManager::new(ServerPolicy::default());
+        let mut client = client();
+        handshake(&mut server, &mut client, PeerId(4), &mut |_, _| Ok(None));
+        let mut auth = AllowAllLocalAuth::default();
+        let mut send = |server: &mut ServerSessionManager, lane: Lane, msg: &SessionMessage| {
+            server
+                .on_message(
+                    PeerId(4),
+                    lane,
+                    &msg.encode().unwrap(),
+                    1_000,
+                    &TransportSecurity::InProcess,
+                    &mut auth,
+                )
+                .unwrap()
+        };
+        let ping = SessionMessage::ClockPing {
+            seq: 9,
+            client_time_ms: 5,
+        };
+        let input = SessionMessage::InputFrame {
+            seq: 1,
+            tick: 1,
+            payload: vec![1],
+        };
+        let malformed = server.dropped_malformed;
+        let (replies, accepted) = send(&mut server, Lane::InputUnreliable, &ping);
+        assert!(replies.is_empty() && accepted.is_none());
+        let (replies, accepted) = send(&mut server, Lane::ControlReliable, &input);
+        assert!(replies.is_empty() && accepted.is_none());
+        assert_eq!(server.dropped_malformed, malformed + 2);
+        // On their own lanes both still work.
+        let (replies, _) = send(&mut server, Lane::ControlReliable, &ping);
+        assert_eq!(replies.len(), 1);
+        let (_, accepted) = send(&mut server, Lane::InputUnreliable, &input);
+        assert!(accepted.is_some());
+
+        let delta = SessionMessage::StateDelta {
+            seq: 1,
+            epoch: client.replication_epoch,
+            tick: 1,
+            payload: vec![1],
+        }
+        .encode()
+        .unwrap();
+        let (_, state) = client
+            .on_lane_message(Lane::GameplayReliable, &delta, 1_000)
+            .unwrap();
+        assert!(state.is_none(), "a snapshot on a reliable lane was taken");
+        let reject = SessionMessage::Reject {
+            code: RejectCode::ServerFull,
+            detail: "spoofed".into(),
+        }
+        .encode()
+        .unwrap();
+        client
+            .on_lane_message(Lane::StateUnreliable, &reject, 1_000)
+            .unwrap();
+        assert_eq!(
+            client.state,
+            SessionState::Active,
+            "a datagram Reject ended the session"
+        );
+        let (_, state) = client
+            .on_lane_message(Lane::StateUnreliable, &delta, 1_000)
+            .unwrap();
+        assert!(state.is_some());
     }
 
     /// A resumed session starts its snapshot sequence again at 1; the client must accept it
