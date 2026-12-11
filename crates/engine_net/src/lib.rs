@@ -478,12 +478,19 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                                 // A would-block write still queued the frame for the next flush.
                                 Ok(()) => {}
                                 Err(ref e) if ws_adapter::ws_would_block(e) => {}
-                                Err(tungstenite::Error::WriteBufferFull(frame)) => {
+                                Err(tungstenite::Error::WriteBufferFull(message)) => {
                                     // Not queued: put it back at the front, in order.
-                                    if let Message::Frame(frame) = *frame {
-                                        lock_or_recover(&shared)
-                                            .outbound
-                                            .push_front(frame.into_payload().to_vec());
+                                    // tungstenite returns a data frame as `Frame` today; take
+                                    // `Binary` too, so no version can make it vanish.
+                                    let unsent = match *message {
+                                        Message::Frame(frame) => {
+                                            Some(frame.into_payload().to_vec())
+                                        }
+                                        Message::Binary(bytes) => Some(bytes.to_vec()),
+                                        _ => None,
+                                    };
+                                    if let Some(bytes) = unsent {
+                                        lock_or_recover(&shared).outbound.push_front(bytes);
                                     }
                                     break;
                                 }
