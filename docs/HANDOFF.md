@@ -9,7 +9,8 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
-- **Disk (`df -h /`), Slice C push:** 68% used (290G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 4.0 GiB: 648 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser checks had passed), 29 MiB of `target/debug/examples` and 3.4 GiB of stale `target/debug/deps` artifacts. `target/net-probe` was deleted too. `target/release` was not touched.
+- **Disk (`df -h /`), S7 + review-fix push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.0 GiB: 368 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.6 GiB of stale `target/debug/deps` artifacts. `target/net-probe` was deleted too. `target/release` was not touched.
+- **Disk, Slice C push:** 68% before, 67% after; 4.0 GiB removed.
 
 ### Done in this batch
 
@@ -74,10 +75,27 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Browser check.** `tools/net_verify/browser_transports.mjs` drives the real Wasm adapters (`net_probe`) against `net_echo` in Chromium 159 and Firefox 159. It covers WebTransport, the WebSocket fallback and a refused origin. It passed 6/6 checks on 7 consecutive runs; the last 4 also asserted burst ordering. Steps are in `docs/networking.md`.
     - **Gate.** `fmt`; clippy `-D warnings` on engine_net (quic, default, wasm32 examples, wasip1), engine_mcp, engine_editor and `coop_relay` wasm; engine_net tests (quic 64, default 38); MCP `stdio net` 2/2; editor `net_panel`; cargo-deny.
 
+11. **S7, dedicated players join through the session handshake (`4cb23f8` to `0f2e88f`).**
+    - `Welcome` now names the player's `controlled_entity`. `ServerSessionManager::on_message_assigning` lets the host place the player; a refusal restores a consumed resume record and sends `Reject`.
+    - `TransportAdapter::peer_security(peer)` reports each peer's own path. `MultiTransportAdapter` routes it, so a plaintext WebSocket fallback peer is refused even when QUIC on the same host is encrypted.
+    - `SessionClient` (new) drives the handshake over any transport and returns `Welcomed`, `Rejected`, `State` and `Disconnected` events.
+    - `DedicatedServerHost` spawns nothing for a bare connection. It drops input before `Welcome`, checks version, schema, content hash, mode, transport security and the game's `Authenticator`, then sends sequenced `StateDelta` snapshots. A refused peer is disconnected with `rejected: <code>: <detail>`.
+    - `patina-net-server` prints a `session` block (protocol version, hex schema/content hashes, mode), `authenticator: allow_all_local_dev` and `allow_unencrypted` (true only for a loopback WebSocket fallback).
+    - The smoke checks and the cross-transport, shard-handoff and subprocess tests all join through `SessionClient`. New tests cover refusals, cleanup, early and late joins, exhausted IDs, wrong schema, refused tickets and plaintext.
+    - `DedicatedSimHook` stays a separate slice (Peter, hub #2356). The host still simulates only its built-in movement harness; `docs/networking.md` says so.
+12. **Fixes from Antigravity's review of everything through `84be6c9`** (`~/WorkDIR/codex-patina/patina-landed-slices-review-2026-12-11.md`). Each new test fails on the old code.
+    - **P0-C (`9ba8781`).** The host applies a tick's inputs in journal order, so UDP reordering no longer makes an honest replay diverge.
+    - **P0-A (`e3740e5`).** The WebTransport CONNECT stream has a 64 KiB budget per session. The review called this unbounded memory; web-transport-proto actually caps a capsule at 64 KiB, so the real bug was reading forever.
+    - **P0-B + P1-H (`aa99508`).** WebSockets have a 256 KiB write buffer. `QueueFull` now means "not queued", so a retry is never duplicated. Unreliable frames are shed while a peer is backlogged, `poll` flushes backlogs, and a failed send reports `Disconnected`. The native client pushes back through its own queue instead of dropping the connection.
+    - **P0-E (`8449e94`).** Datagram floods can no longer evict connection or reliable events. Datagrams are dropped newest-first past 2048 and counted; reliable messages wait on a 256 KiB per-peer budget (flow control slows the sender); lanes must arrive on their own channel. The browser adapter follows the same rules. `browser_transports.mjs` passed 3/3 in Chromium 159 and Firefox 159 after it.
+    - **Gate:** fmt; clippy `-D warnings` on engine_net (quic, default, wasm32 lib and examples, wasip1), engine_mcp and engine_editor; engine_net tests (quic lib 62, plus the integration tests), wasip1 lib 39 under wasmtime; MCP `stdio net` 2/2; editor `net_panel`; cargo-deny.
+    - **Hosted CI on `84be6c9`:** the `Format, Clippy, Tests & License Audit` job, macOS and both Mesa GPU jobs passed. Windows failed on dead code in `dedicated_subprocess.rs`, fixed in `28baffd`. Browser 2D failed at the runner's apt step (exit 100, infrastructure). Frame budgets is the known hosted SwiftShader GPU p95 issue.
+
 ### Open, in order
 
-1. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+1. **D. A networked browser client** using `SessionClient` on wasm, with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+2. **Remaining review findings.** P0-D (browser `WebTransportAdapter`/`WsClient` have no `Drop` and keep handles after a remote close), then P1-A to P1-G and the P2s. Antigravity is writing exact specs for the Slice C gaps and `DedicatedSimHook` (`~/WorkDIR/codex-patina/patina-networking-gaps-and-simhook-spec-2026-12-11.md`).
+3. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 
 **Gaps found in Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
 
