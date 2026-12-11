@@ -493,7 +493,8 @@ impl DedicatedServerHost {
 
         let mut tick_inputs = Vec::new();
         let mut tick_bytes_out = 0u32;
-        let anomalies_before = self.replication.anomalies.len();
+        let anomalies_before = self.replication.anomalies_total;
+        let mut tick_anomalies = Vec::new();
         let mut inputs = std::mem::take(&mut self.deferred_inputs);
         let tick_bytes_in = self.handle_events(transport, events, now_ms, &mut inputs);
         // Apply in the order the replay journal records them: by peer (each peer has one
@@ -502,25 +503,26 @@ impl DedicatedServerHost {
         for (peer, input) in inputs {
             if let Some(slot) = self.peers.get(&peer) {
                 let entity = slot.entity;
+                let before = self.replication.anomalies_total;
                 let _ = self.replication.apply_client_input(peer, entity, input);
+                // Taken per input: the replication server keeps only recent anomalies.
+                tick_anomalies.extend(self.replication.anomalies_since(before).cloned());
                 tick_inputs.push((peer, entity, input));
             }
         }
 
         // Feed any new anomalies through the game-owned IntegrityHook.
         let mut refuse_peers = Vec::new();
-        for anomaly in self.replication.anomalies.iter().skip(anomalies_before) {
+        for anomaly in tick_anomalies {
             if let Some((&peer, slot)) = self
                 .peers
                 .iter_mut()
                 .find(|(_, s)| s.player == anomaly.player)
             {
                 slot.anomalies = slot.anomalies.saturating_add(1);
-                if let IntegrityVerdict::RefuseSession { reason, .. } =
-                    self.integrity
-                        .on_event(&IntegritySessionEvent::ServerAnomaly {
-                            anomaly: anomaly.clone(),
-                        })
+                if let IntegrityVerdict::RefuseSession { reason, .. } = self
+                    .integrity
+                    .on_event(&IntegritySessionEvent::ServerAnomaly { anomaly })
                 {
                     refuse_peers.push((peer, reason));
                 }
@@ -571,8 +573,7 @@ impl DedicatedServerHost {
         let csum = state_checksum(self.tick, &states);
         let new_anoms = u32::try_from(
             self.replication
-                .anomalies
-                .len()
+                .anomalies_total
                 .saturating_sub(anomalies_before),
         )
         .unwrap_or(u32::MAX);
@@ -670,7 +671,7 @@ impl DedicatedServerHost {
             total_bytes_in,
             total_bytes_out,
             rate_limited_packets: self.rate_limited_packets,
-            anomalies_recorded: u64::try_from(self.replication.anomalies.len()).unwrap_or(u64::MAX),
+            anomalies_recorded: self.replication.anomalies_total,
             shedding_state,
             per_peer,
         }
@@ -1021,6 +1022,40 @@ mod tests {
 
     fn entity_count(host: &DedicatedServerHost) -> usize {
         host.replication.entity_ids().count()
+    }
+
+    /// The replication server keeps only its 256 most recent anomalies. Every later anomaly must
+    /// still reach the integrity hook and the metrics, or a long-running server stops refusing
+    /// cheaters.
+    #[test]
+    fn anomalies_past_the_recent_window_still_reach_the_integrity_hook() {
+        let mut host = DedicatedServerHost::new("anomalies", Net::coop().dedicated());
+        host.integrity = ReplayReviewIntegrityHook::new(250, 300);
+        let mut t = Scripted::default();
+        let (mut p1, mut p2) = (Player::new(&host, 1), Player::new(&host, 2));
+        join_before_start(&mut host, &mut t, &mut [&mut p1, &mut p2]);
+        let mut tick = 0;
+        while host.peers.contains_key(&PeerId(2)) {
+            tick += 1;
+            assert!(
+                tick <= 300,
+                "hostile peer never refused: total {} slot {}",
+                host.replication.anomalies_total,
+                host.peers[&PeerId(2)].anomalies
+            );
+            t.inbound = vec![p2.input(tick, i8::MIN), p1.input(tick, 0)];
+            host.step(&mut t, tick * 16);
+        }
+        assert_eq!(tick, 300, "refused at the 300th anomaly");
+        assert!(t.disconnected.iter().any(|(p, _)| *p == PeerId(2)));
+        assert_eq!(host.replication.anomalies_total, 300);
+        assert_eq!(
+            host.replication.anomalies.len(),
+            crate::replication::MAX_RECENT_ANOMALIES
+        );
+        assert_eq!(host.replication.anomalies.back().unwrap().tick, 300);
+        assert_eq!(host.metrics_snapshot(&t).anomalies_recorded, 300);
+        assert_eq!(host.journal.frames.back().unwrap().telemetry.anomalies, 1);
     }
 
     #[test]

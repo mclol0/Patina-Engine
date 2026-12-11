@@ -307,7 +307,23 @@ pub struct ReplicationServer {
     pub tick: u64,
     entities: BTreeMap<ReplicatedId, ReplicatedState2d>,
     peers: BTreeMap<PeerId, PeerReplicaState>,
-    pub anomalies: Vec<AnomalyEvent>,
+    /// The most recent anomalies, oldest first, at most [`MAX_RECENT_ANOMALIES`]. Older ones are
+    /// evicted, never refused: [`Self::anomalies_total`] counts every anomaly.
+    pub anomalies: VecDeque<AnomalyEvent>,
+    /// Every anomaly recorded since this server was created.
+    pub anomalies_total: u64,
+}
+
+/// How many recent anomalies [`ReplicationServer::anomalies`] keeps for inspection.
+pub const MAX_RECENT_ANOMALIES: usize = 256;
+
+/// Takes the two fields, not the server, so a caller can hold a peer's state meanwhile.
+fn record_anomaly(recent: &mut VecDeque<AnomalyEvent>, total: &mut u64, event: AnomalyEvent) {
+    if recent.len() >= MAX_RECENT_ANOMALIES {
+        recent.pop_front();
+    }
+    recent.push_back(event);
+    *total = total.saturating_add(1);
 }
 
 impl ReplicationServer {
@@ -321,8 +337,19 @@ impl ReplicationServer {
             tick: 0,
             entities: BTreeMap::new(),
             peers: BTreeMap::new(),
-            anomalies: Vec::new(),
+            anomalies: VecDeque::new(),
+            anomalies_total: 0,
         }
+    }
+
+    /// The anomalies recorded after the total was `total_before`, oldest first. Only the most
+    /// recent [`MAX_RECENT_ANOMALIES`] are kept, so call this at least that often.
+    pub fn anomalies_since(&self, total_before: u64) -> impl Iterator<Item = &AnomalyEvent> {
+        let new = self.anomalies_total.saturating_sub(total_before);
+        let new = usize::try_from(new)
+            .unwrap_or(usize::MAX)
+            .min(self.anomalies.len());
+        self.anomalies.iter().skip(self.anomalies.len() - new)
     }
 
     pub fn add_peer(&mut self, peer: PeerId, player: PlayerId, team_id: u16, pos_px: [f32; 2]) {
@@ -431,28 +458,32 @@ impl ReplicationServer {
         }
         // Sanity check 1: detect impossible > 1.0 diagonal/axis spoofing or illegal -128 value.
         if input.axis_x == i8::MIN || input.axis_y == i8::MIN {
-            if self.anomalies.len() < 256 {
-                self.anomalies.push(AnomalyEvent {
+            record_anomaly(
+                &mut self.anomalies,
+                &mut self.anomalies_total,
+                AnomalyEvent {
                     player,
                     tick: input.tick,
                     code: "input_axis_out_of_bounds",
                     detail: format!("clamped illegal axis ({}, {})", input.axis_x, input.axis_y),
-                });
-            }
+                },
+            );
             input.axis_x = input.axis_x.clamp(-127, 127);
             input.axis_y = input.axis_y.clamp(-127, 127);
         }
         // Sanity check 2: enforce action cooldown budget on the server.
         if input.actions != 0 {
             if input.tick < peer_state.action_cooldown_until_tick {
-                if self.anomalies.len() < 256 {
-                    self.anomalies.push(AnomalyEvent {
+                record_anomaly(
+                    &mut self.anomalies,
+                    &mut self.anomalies_total,
+                    AnomalyEvent {
                         player,
                         tick: input.tick,
                         code: "action_rate_exceeded",
                         detail: "stripped client action inside server cooldown window".into(),
-                    });
-                }
+                    },
+                );
                 input.actions = 0;
             } else {
                 peer_state.action_cooldown_until_tick =
@@ -466,14 +497,16 @@ impl ReplicationServer {
             return Ok(());
         };
         if ent.owner != Some(player) {
-            if self.anomalies.len() < 256 {
-                self.anomalies.push(AnomalyEvent {
+            record_anomaly(
+                &mut self.anomalies,
+                &mut self.anomalies_total,
+                AnomalyEvent {
                     player,
                     tick: input.tick,
                     code: "unowned_entity_control",
                     detail: format!("player {:?} attempted to control {:?}", player, entity_id),
-                });
-            }
+                },
+            );
             return Ok(());
         }
         let ([nx, ny], [vx, vy]) = integrate_step_q64(
@@ -983,7 +1016,7 @@ pub fn run_replication_check() -> Result<ReplicationReport, NetError> {
 
     let full_snapshot_bytes = u32::try_from(wire_a1.len()).unwrap_or(0);
     let delta_snapshot_bytes = u32::try_from(wire_a2.len()).unwrap_or(0);
-    let hostile_anomalies_recorded = u32::try_from(srv.anomalies.len()).unwrap_or(0);
+    let hostile_anomalies_recorded = u32::try_from(srv.anomalies_total).unwrap_or(u32::MAX);
     let passed = interest_hidden_absent_from_wire
         && delta_snapshot_bytes < full_snapshot_bytes
         && hostile_anomalies_recorded >= 3

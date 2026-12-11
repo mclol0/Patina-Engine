@@ -344,7 +344,7 @@ pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResul
                 actual_checksum: Some(actual),
                 culprit_inputs,
                 telemetry_at_divergence: Some(frame.telemetry),
-                total_anomalies_recorded: u64::try_from(server.anomalies.len()).unwrap_or(u64::MAX),
+                total_anomalies_recorded: server.anomalies_total,
             };
         }
         verified_count = verified_count.saturating_add(1);
@@ -358,7 +358,7 @@ pub fn verify_and_bisect_replay(journal: &NetReplayJournal) -> ReplayBisectResul
         actual_checksum: None,
         culprit_inputs: Vec::new(),
         telemetry_at_divergence: None,
-        total_anomalies_recorded: u64::try_from(server.anomalies.len()).unwrap_or(u64::MAX),
+        total_anomalies_recorded: server.anomalies_total,
     }
 }
 

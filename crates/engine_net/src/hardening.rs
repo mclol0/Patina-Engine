@@ -441,9 +441,9 @@ pub fn run_bot_soak_check(
                 .max(1)),
     )
     .unwrap_or(u32::MAX);
-    let anomalies = u32::try_from(server.anomalies.len()).unwrap_or(u32::MAX);
+    let anomalies = u32::try_from(server.anomalies_total).unwrap_or(u32::MAX);
     let cap_held = server.max_baseline_history_observed() <= MAX_BASELINE_HISTORY
-        && server.anomalies.len() <= 256;
+        && server.anomalies.len() <= crate::replication::MAX_RECENT_ANOMALIES;
 
     let passed = honest_converged == expected_honest
         && anomalies >= 1
