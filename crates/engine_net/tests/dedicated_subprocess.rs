@@ -318,6 +318,9 @@ fn patina_net_server_advertises_webtransport_with_a_browser_certificate() {
         format!("https://localhost:{port}/patina")
     );
     assert_eq!(ready["webtransport_origins"][0], "http://127.0.0.1:8080");
+    // No WebSocket fallback is bound, so none admits these origins.
+    assert_eq!(ready["ws_fallback_addr"], serde_json::Value::Null);
+    assert_eq!(ready["ws_origins"], serde_json::json!([]));
     let pin = ready["cert_sha256"].as_str().unwrap();
     assert_eq!(pin.len(), 64);
     let not_after = ready["cert_not_after_unix"].as_u64().unwrap();

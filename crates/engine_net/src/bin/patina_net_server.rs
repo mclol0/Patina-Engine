@@ -358,8 +358,9 @@ mod native {
         if (!out.ws_origins.is_empty() || out.ws_require_origin) && out.ws_fallback_bind.is_none() {
             return Err("--ws-origin and --ws-require-origin need --ws-fallback-bind".into());
         }
-        // Browsers reaching the fallback come from the same pages as WebTransport ones.
-        if out.ws_origins.is_empty() {
+        // Browsers reaching the fallback come from the same pages as WebTransport ones. Without
+        // a fallback there is nothing to admit them to.
+        if out.ws_origins.is_empty() && out.ws_fallback_bind.is_some() {
             out.ws_origins = out.webtransport_origins.clone();
         }
         let sources = [
