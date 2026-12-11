@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), WebSocket shedding push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasm intermediates kept until the browser check passed, then pruned).
 - **Disk (`df -h /`), export slice 6 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 5 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 4 push:** 68% used (287G free) before cleanup, 68% (290G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB; scratch Meadowbrook exports deleted.
@@ -336,16 +337,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Proof: MCP read-only dry run of Meadowbrook (script, entity count, 1 asset file, nothing under `exports/`), read-only export denied, spot-light refusal path; Studio panel test (check runs off the UI thread, not repeated for an unchanged scene, background export digest equals a direct export). Meadowbrook and material browser proofs on WebGPU/WebGL2 and the Linux lit/Meadowbrook smokes re-run green.
     - Gaps: export errors are still message strings inside the structured MCP failure (one `export_error` code; entity path only when the message names one), not per-issue codes; Studio's Play view is 640×360 while games are 320×180; script tweens/camera cues, dynamics and spot lights are not exported; Studio's map viewport does not draw lights or materials. Item 3 is otherwise done; moving to item 4.
 
+38. **WebSocket clients shed stale datagrams under congestion (`279543a`).**
+    - The browser client stops handing frames to the socket while `bufferedAmount` is at 4 × (64 KiB + 16), the native write buffer's size, and flushes on poll. With lane shedding (`WsFallbackAdapter`), at most half the send queue holds unreliable frames and the oldest is dropped for a newer one (native and browser). Dropped frames move from `packets_sent` to `packets_dropped_stale`.
+    - Proof: two unit tests (queue keeps the newest states and never drops reliable ones; an unconnected adapter keeps 8 newest of 100, 92 shed); `browser_transports.mjs` congestion step in Chromium and Firefox: 128 kept, 372 shed, states 372–499 arrive in order. Full browser transport check and `engine_net` tests pass.
+    - Not covered: the server side's own backlog shedding (unchanged) and the soak's WebSocket outage backlog, which is server→client; the soak running now predates this change.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
 3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
-4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.**
+4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4): an in-memory transport pair so a host can run `DedicatedServerHost` for remote peers and its own player through `NetReplicationPlugin::remote_client`.
 
-**Gap still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not shed stale datagrams under congestion.
+**Slice C gap closed** (`279543a`): the browser WebSocket client now sheds stale datagrams under congestion.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
