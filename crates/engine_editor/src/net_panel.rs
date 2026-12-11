@@ -4,13 +4,13 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, DedicatedServerReport, DeploymentPreflightReport, HardeningReport,
-    ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport,
-    ReplayEvidenceReport, ReplicationReport, SchemaManifest, WarningSeverity,
-    WebTransportCheckReport, check_deployment_preflight, run_conformance_profile,
-    run_dedicated_server_smoke, run_hardening_check, run_modes_check, run_play_x2_session,
-    run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
-    run_webtransport_loopback_check,
+    ConformanceReport, DedicatedServerReport, DeploymentPreflightReport,
+    FallbackSessionCheckReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
+    PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport, ReplicationReport,
+    SchemaManifest, WarningSeverity, WebTransportCheckReport, check_deployment_preflight,
+    run_conformance_profile, run_dedicated_server_smoke, run_fallback_session_check,
+    run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
+    run_replay_evidence_check, run_replication_check, run_webtransport_loopback_check,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +22,7 @@ pub(crate) struct Panel {
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
     last_webtransport: Option<Result<WebTransportCheckReport, String>>,
+    last_fallback: Option<Result<FallbackSessionCheckReport, String>>,
     last_hardening: Option<HardeningReport>,
     last_preflight: Option<DeploymentPreflightReport>,
     last_replay: Option<ReplayEvidenceReport>,
@@ -127,6 +128,10 @@ impl Panel {
                 if ui.button("Run WebTransport check").clicked() {
                     self.last_webtransport =
                         Some(run_webtransport_loopback_check().map_err(|e| e.to_string()));
+                }
+                if ui.button("Run fallback check").clicked() {
+                    self.last_fallback =
+                        Some(run_fallback_session_check().map_err(|e| e.to_string()));
                 }
                 if ui.button("Run fuzz & bot soak").clicked() {
                     self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
@@ -254,6 +259,38 @@ impl Panel {
                     Err(e) => {
                         ui.label(
                             RichText::new(format!("QUIC check error: {e}"))
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                }
+            }
+            if let Some(fb) = &self.last_fallback {
+                match fb {
+                    Ok(f) => {
+                        let col = if f.passed {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "UDP-dropped fallback: {} · fallback used {} ({}) · welcomed in {} ms as player {} controlling entity {} · {} snapshots · avatar x {} -> {} (1/64 px)",
+                                if f.passed { "PASS" } else { "FAIL" },
+                                f.used_fallback,
+                                f.fallback_reason,
+                                f.welcomed_after_ms,
+                                f.player,
+                                f.controlled_entity,
+                                f.snapshots_received,
+                                f.first_x_q64,
+                                f.last_x_q64
+                            ))
+                            .color(col),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("Fallback check error: {e}"))
                                 .color(Color32::from_rgb(248, 113, 113)),
                         );
                     }
@@ -460,10 +497,13 @@ mod tests {
         // WebTransport check MCP runs.
         let webtransport = run_webtransport_loopback_check().unwrap();
         assert!(webtransport.passed, "{webtransport:?}");
+        let fallback = run_fallback_session_check().unwrap();
+        assert!(fallback.passed, "{fallback:?}");
         let mut panel = Panel {
             last_preflight: Some(check_deployment_preflight(&stored, None, None)),
             last_schema: Some(SchemaManifest::default_2d_for_game(&studio.doc.name, 0)),
             last_webtransport: Some(Ok(webtransport)),
+            last_fallback: Some(Ok(fallback)),
             ..Panel::default()
         };
         let current = studio.doc.properties[engine_scene::net::FIELD].clone();

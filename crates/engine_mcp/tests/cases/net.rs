@@ -176,6 +176,21 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(wt["native_client_on_same_port"], true);
     assert!(wt["dev_cert_validity_secs"].as_u64().unwrap() <= 14 * 24 * 60 * 60);
 
+    // 8c. A player whose UDP is dropped falls back to the WebSocket path, joins a dedicated host
+    //     through the session handshake and moves its avatar.
+    let fb = c.call("net_preset", json!({"op": "fallback_check"}), true);
+    assert_eq!(fb["passed"], true, "{fb}");
+    assert_eq!(fb["used_fallback"], true);
+    assert!(
+        fb["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("primary transport")
+    );
+    assert_eq!(fb["peer_security"]["kind"], "unencrypted");
+    assert!(fb["controlled_entity"].as_u64().unwrap() > 0);
+    assert!(fb["last_x_q64"].as_i64().unwrap() > fb["first_x_q64"].as_i64().unwrap());
+
     // 9. Run hostile-input parser fuzzing + 12-bot adverse-network soak + deployment preflight over MCP.
     let harden = c.call(
         "net_preset",
@@ -278,6 +293,7 @@ fn net_preset_enforces_write_and_execute_permission_tiers() {
     let live = [
         "quic_check",
         "webtransport_check",
+        "fallback_check",
         "play_x2",
         "dedicated_metrics",
     ];

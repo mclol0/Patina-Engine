@@ -22,6 +22,9 @@ pub mod dedicated;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod dev_cert;
 pub mod ecs_bridge;
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub mod fallback_check;
+pub mod fallback_client;
 pub mod hardening;
 pub mod limits;
 pub mod modes;
@@ -52,6 +55,9 @@ pub use ecs_bridge::{
     NetReplicationPlugin, NetReplicationResource, Replicated, apply_client_replication_to_ecs,
     step_ecs_replication_system, sync_ecs_to_server_replication,
 };
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub use fallback_check::{FallbackSessionCheckReport, run_fallback_session_check};
+pub use fallback_client::{DEFAULT_PRIMARY_CONNECT_DEADLINE_MS, FallbackClient};
 pub use hardening::{
     BotSoakReport, DeploymentPreflightReport, FuzzCheckReport, HardeningReport, PreflightCheck,
     check_deployment_preflight, run_bot_soak_check, run_hardening_check, run_parser_fuzz_check,

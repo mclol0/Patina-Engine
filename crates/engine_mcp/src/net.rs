@@ -6,9 +6,9 @@ use crate::{
 };
 use engine_net::{
     Net, NetPresetConfig, NetProfile, PRESET_CARDS, SchemaManifest, check_deployment_preflight,
-    run_conformance_profile, run_dedicated_server_smoke, run_hardening_check, run_modes_check,
-    run_play_x2_session, run_quic_loopback_check, run_replay_evidence_check, run_replication_check,
-    run_webtransport_loopback_check,
+    run_conformance_profile, run_dedicated_server_smoke, run_fallback_session_check,
+    run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
+    run_replay_evidence_check, run_replication_check, run_webtransport_loopback_check,
 };
 use engine_scene::SceneDocument;
 use serde::Deserialize;
@@ -38,9 +38,10 @@ pub enum Action {
 }
 
 /// Ops that bind real local sockets and start runtime threads; they need the execute tier.
-const LIVE_SOCKET_OPS: [&str; 4] = [
+const LIVE_SOCKET_OPS: [&str; 5] = [
     "quic_check",
     "webtransport_check",
+    "fallback_check",
     "play_x2",
     "dedicated_metrics",
 ];
@@ -176,6 +177,15 @@ pub fn prepare(
                 "Verify local UDP loopback sockets are permitted on this host.",
             )),
         },
+        "fallback_check" => match run_fallback_session_check() {
+            Ok(report) => Ok(Action::Respond(json!(report))),
+            Err(err) => Err(failure(
+                "fallback_check_failed",
+                err.to_string(),
+                "op",
+                "Verify local UDP and TCP loopback sockets are permitted on this host.",
+            )),
+        },
         "hardening_check" => {
             let seed = a.seed.unwrap_or(0xCAFE_2026);
             let report = run_hardening_check(seed);
@@ -235,7 +245,7 @@ pub fn prepare(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"webtransport_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", \"schema_manifest\", or \"dedicated_metrics\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"webtransport_check\", \"fallback_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", \"schema_manifest\", or \"dedicated_metrics\".",
         )),
     }
 }
@@ -243,14 +253,14 @@ pub fn prepare(
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, browser WebTransport, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, webtransport_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
+        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, browser WebTransport, UDP-dropped WebSocket fallback, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks. set_preset needs --write unless dry_run; quic_check, webtransport_check, fallback_check, play_x2 and dedicated_metrics open loopback sockets and need --execute.",
         access: Access::PreviewOrWrite,
         input: json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "schema_manifest", "dedicated_metrics"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "fallback_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "schema_manifest", "dedicated_metrics"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },

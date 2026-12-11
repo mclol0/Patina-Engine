@@ -349,6 +349,12 @@ impl DedicatedServerHost {
         self.peers.len()
     }
 
+    /// Transport peers of the players that completed the handshake, in ID order.
+    #[must_use]
+    pub fn peer_ids(&self) -> Vec<PeerId> {
+        self.peers.keys().copied().collect()
+    }
+
     /// Polls `transport` and runs handshakes before tick 1, without advancing the simulation or
     /// recording empty pre-match frames into `self.journal`. Inputs accepted meanwhile are
     /// applied on the first tick.
