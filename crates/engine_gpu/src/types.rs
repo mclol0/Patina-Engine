@@ -1226,6 +1226,191 @@ pub fn checked_readback_layout(
     Ok((unpadded, padded, total_bytes))
 }
 
+/// Computes the full 2D mip-chain level count for a texture of size `width x height` (`>= 1`).
+#[must_use]
+pub const fn mip_level_count_2d(width: u32, height: u32) -> u32 {
+    let max_dim = if width > height { width } else { height };
+    if max_dim == 0 {
+        1
+    } else {
+        32 - max_dim.leading_zeros()
+    }
+}
+
+/// Computes the `(width, height)` pixel dimensions at `mip_level` (`>= 1 x 1`).
+#[must_use]
+pub const fn mip_extent_2d(width: u32, height: u32, mip_level: u32) -> (u32, u32) {
+    if mip_level >= 32 {
+        return (1, 1);
+    }
+    let mw = width >> mip_level;
+    let mh = height >> mip_level;
+    (if mw == 0 { 1 } else { mw }, if mh == 0 { 1 } else { mh })
+}
+
+/// Filtering policy for CPU mip-chain generation via [`generate_rgba8_mip_chain`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MipFilterMode {
+    /// Gamma-correct linear-space box filter for sRGB albedo/color textures.
+    SrgbColor,
+    /// Straight linear box filter for linear data maps (ORM, roughness, occlusion, metallic).
+    LinearData,
+    /// Tangent-space normal-map box filter with unit-vector renormalization per mip level.
+    TangentNormal,
+}
+
+fn srgb_u8_to_lin(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn lin_to_srgb_u8(l: f32) -> u8 {
+    let x = l.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    out
+}
+
+fn unit_to_u8(v: f32) -> u8 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    out
+}
+
+/// Generates a complete deterministic RGBA8 mipmap chain starting with `(width, height, mip0)`
+/// down to `1 x 1` using `filter`.
+///
+/// Returns `Vec<(mip_w, mip_h, rgba8_bytes)>` indexed by mip level `0..mip_level_count_2d(w, h)`.
+#[must_use]
+pub fn generate_rgba8_mip_chain(
+    width: u32,
+    height: u32,
+    mip0: &[u8],
+    filter: MipFilterMode,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).unwrap_or(0);
+    if mip0.len() != expected {
+        return Vec::new();
+    }
+    let levels = mip_level_count_2d(width, height);
+    let mut chain = Vec::with_capacity(usize::try_from(levels).unwrap_or(1));
+    chain.push((width, height, mip0.to_vec()));
+
+    let mut cur_w = width;
+    let mut cur_h = height;
+    for _ in 1..levels {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let prev = &chain.last().expect("mip0 present").2;
+        let next_bytes = usize::try_from(u64::from(next_w) * u64::from(next_h) * 4).unwrap_or(0);
+        let mut next = vec![0u8; next_bytes];
+
+        let sample = |x: u32, y: u32| -> [u8; 4] {
+            let cx = x.min(cur_w - 1);
+            let cy = y.min(cur_h - 1);
+            let i = usize::try_from((u64::from(cy) * u64::from(cur_w) + u64::from(cx)) * 4)
+                .unwrap_or(0);
+            [prev[i], prev[i + 1], prev[i + 2], prev[i + 3]]
+        };
+
+        for y in 0..next_h {
+            let sy0 = y * 2;
+            let sy1 = (sy0 + 1).min(cur_h - 1);
+            for x in 0..next_w {
+                let sx0 = x * 2;
+                let sx1 = (sx0 + 1).min(cur_w - 1);
+                let p00 = sample(sx0, sy0);
+                let p10 = sample(sx1, sy0);
+                let p01 = sample(sx0, sy1);
+                let p11 = sample(sx1, sy1);
+                let out_px = match filter {
+                    MipFilterMode::SrgbColor => {
+                        let r = (srgb_u8_to_lin(p00[0])
+                            + srgb_u8_to_lin(p10[0])
+                            + srgb_u8_to_lin(p01[0])
+                            + srgb_u8_to_lin(p11[0]))
+                            * 0.25;
+                        let g = (srgb_u8_to_lin(p00[1])
+                            + srgb_u8_to_lin(p10[1])
+                            + srgb_u8_to_lin(p01[1])
+                            + srgb_u8_to_lin(p11[1]))
+                            * 0.25;
+                        let b = (srgb_u8_to_lin(p00[2])
+                            + srgb_u8_to_lin(p10[2])
+                            + srgb_u8_to_lin(p01[2])
+                            + srgb_u8_to_lin(p11[2]))
+                            * 0.25;
+                        let a = (f32::from(p00[3])
+                            + f32::from(p10[3])
+                            + f32::from(p01[3])
+                            + f32::from(p11[3]))
+                            * (0.25 / 255.0);
+                        [
+                            lin_to_srgb_u8(r),
+                            lin_to_srgb_u8(g),
+                            lin_to_srgb_u8(b),
+                            unit_to_u8(a),
+                        ]
+                    }
+                    MipFilterMode::LinearData => {
+                        let avg = |c: usize| -> u8 {
+                            let sum = u16::from(p00[c])
+                                + u16::from(p10[c])
+                                + u16::from(p01[c])
+                                + u16::from(p11[c])
+                                + 2;
+                            u8::try_from(sum / 4).unwrap_or(255)
+                        };
+                        [avg(0), avg(1), avg(2), avg(3)]
+                    }
+                    MipFilterMode::TangentNormal => {
+                        let mut nx = 0.0_f32;
+                        let mut ny = 0.0_f32;
+                        let mut nz = 0.0_f32;
+                        for p in [p00, p10, p01, p11] {
+                            nx += (f32::from(p[0]) / 255.0) * 2.0 - 1.0;
+                            ny += (f32::from(p[1]) / 255.0) * 2.0 - 1.0;
+                            nz += (f32::from(p[2]) / 255.0) * 2.0 - 1.0;
+                        }
+                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                        let (ux, uy, uz) = if len > 1e-5 {
+                            (nx / len, ny / len, nz / len)
+                        } else {
+                            (0.0, 0.0, 1.0)
+                        };
+                        [
+                            unit_to_u8(ux * 0.5 + 0.5),
+                            unit_to_u8(uy * 0.5 + 0.5),
+                            unit_to_u8(uz * 0.5 + 0.5),
+                            255,
+                        ]
+                    }
+                };
+                let dst = usize::try_from((u64::from(y) * u64::from(next_w) + u64::from(x)) * 4)
+                    .unwrap_or(0);
+                next[dst..dst + 4].copy_from_slice(&out_px);
+            }
+        }
+        chain.push((next_w, next_h, next));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    chain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,5 +1460,34 @@ mod tests {
     fn zero_dimension_texture_is_rejected() {
         let err = checked_texture_byte_size("empty", 0, 16, 4).unwrap_err();
         assert!(matches!(err, GpuError::InvalidDescriptor { .. }));
+    }
+
+    #[test]
+    fn mip_chain_generation_handles_srgb_linear_and_renormalized_normals() {
+        assert_eq!(mip_level_count_2d(64, 64), 7);
+        assert_eq!(mip_extent_2d(64, 32, 2), (16, 8));
+        assert_eq!(mip_extent_2d(64, 32, 6), (1, 1));
+
+        // 4x4 flat normal map -> 3 mip levels (4x4, 2x2, 1x1), all renormalized to (128,128,255,255)
+        let mut flat_n = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            flat_n.extend_from_slice(&[128, 128, 255, 255]);
+        }
+        let n_chain = generate_rgba8_mip_chain(4, 4, &flat_n, MipFilterMode::TangentNormal);
+        assert_eq!(n_chain.len(), 3);
+        assert_eq!((n_chain[2].0, n_chain[2].1), (1, 1));
+        assert_eq!(n_chain[2].2, vec![128, 128, 255, 255]);
+
+        // 2x2 black + white sRGB checker averages in linear light (~0.5 linear -> ~188 sRGB, NOT 128!)
+        let checker = [
+            0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+        ];
+        let srgb_chain = generate_rgba8_mip_chain(2, 2, &checker, MipFilterMode::SrgbColor);
+        assert_eq!(srgb_chain.len(), 2);
+        assert!(
+            srgb_chain[1].2[0] > 180 && srgb_chain[1].2[0] < 195,
+            "sRGB linear-space mip average of black+white should be ~188, got {}",
+            srgb_chain[1].2[0]
+        );
     }
 }

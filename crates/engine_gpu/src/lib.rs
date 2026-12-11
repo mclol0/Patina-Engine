@@ -75,8 +75,9 @@ pub use types::{
     BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
     ColorTarget, ColorTargetState, CompareOp, ComputePipelineDesc, CullMode, DepthAttachment,
     DepthBias, DepthState, DispatchIndirectArgs, DrawIndexedIndirectArgs, DrawIndirectArgs,
-    FilterMode, IndexFormat, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
-    SamplerDesc, ShaderDesc, ShaderStages, StoreOp, SurfaceConfig, TextureDesc, TextureFormat,
-    TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    FilterMode, IndexFormat, LoadOp, MipFilterMode, PrimitiveTopology, RenderPassDesc,
+    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, StoreOp, SurfaceConfig, TextureDesc,
+    TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
     checked_buffer_range, checked_readback_layout, checked_texture_byte_size,
+    generate_rgba8_mip_chain, mip_extent_2d, mip_level_count_2d,
 };

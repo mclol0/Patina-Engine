@@ -63,13 +63,14 @@ pub use gltf_glb::{
 };
 pub use ibl::ShIrradianceL2;
 pub use renderer3d::{
-    BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL, CelOutline3dFeature,
-    CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature, DrawItem3d,
-    EXPECTED_CROSS_WIDTH_DIGEST, FORWARD_PLUS_BINDING_ARRAY_WGSL, FORWARD_PLUS_STORAGE_WGSL,
-    FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d, HdrBloom3dFeature, MAX_OBJECTS_3D,
-    Material3d, MaterialTexturesHandle3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d,
-    Renderer3dConfig, Scene3d, ShadingStyle3d, ShadowCascadeUniform3d, SkyUniform3d,
-    Tonemap3dFeature, TonemapMode, TonemapUniform3d, cross_width_golden_digest,
+    AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,
+    CelOutline3dFeature, CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature,
+    DrawItem3d, EXPECTED_CROSS_WIDTH_DIGEST, FORWARD_PLUS_BINDING_ARRAY_WGSL,
+    FORWARD_PLUS_STORAGE_WGSL, FORWARD_PLUS_UNIFORM_WGSL, Frame3dStats, FrameUniform3d,
+    HdrBloom3dFeature, MAX_OBJECTS_3D, Material3d, MaterialTexturesHandle3d, MeshHandle3d,
+    ObjectTable3d, ObjectUniform3d, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
+    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
+    cross_width_golden_digest,
 };
 pub use skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,

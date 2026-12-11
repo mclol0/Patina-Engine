@@ -16,9 +16,11 @@
   - On `Tier0WebGl2Compat` (GL / Browser WebGL2): runs the identical CPU frustum cull and skips off-screen draws directly (while keeping off-screen shadow casters active in the CSM shadow pass).
 - **GPU linear-blend skeletal skinning + deterministic TRS/SLERP animation (`skinning.rs`, `renderer3d.rs`):**
   - Shared `SkinPalette3d` (`64` `mat4x4<f32>` = 4 KiB UBO at `@group(1) @binding(1)`) deforms vertices, normals, and tangents identically across **directional shadow depth**, **Forward+ PBR+Cel**, and **Cel inverted-hull ink outlines** (zero extra bind groups; zero cost for unskinned static meshes).
-- **Textured Normal-Mapped PBR + ORM across all 3 `TextureTable` lowerings (`textures.rs`, `renderer3d.rs`):**
-  - Procedural Albedo (sRGB decoded) + Sobel Tangent-Space Normal Map (Gram-Schmidt TBN) + Linear ORM (Occlusion / Roughness / Metallic) maps managed through `engine_gpu::TextureTable`.
+- **Textured Normal-Mapped PBR + ORM with trilinear mipmaps across all 3 `TextureTable` lowerings (`textures.rs`, `renderer3d.rs`):**
+  - Procedural or `.glb`-embedded Albedo (sRGB-correct linear-space mip chain) + Sobel Tangent-Space Normal Map (renormalized normal mip chain + Gram-Schmidt TBN) + Linear ORM (box-filtered mip chain) maps managed through `engine_gpu::TextureTable` (full power-of-two mip chains uploaded via `write_texture_2d_mip` and restored automatically across device loss).
   - `Tier3NativeModern` (`NativeBindingArray`): `binding_array<texture_2d<f32>, 32>` renders all distinct material texture sets in **1 bind-group switch per frame**, verified bit-identical (`max_diff=0`) to `WebGpuBounded`.
+- **Transparent & Alpha-Cutout 3D Materials (`AlphaMode3d::Opaque | Mask { cutoff } | Blend`):**
+  - Back-to-front camera-depth sorted HDR alpha blending (`depth_write: false`, Fresnel rim opacity boost, composited over opaque geometry + cel outlines before Bloom and Tonemap) plus hard `discard` alpha-cutout masking.
 - **Negotiated MSAA 4× HDR Forward Resolve:** 4× MSAA on `Rgba16Float` HDR (or `Rgba8Unorm` fallback) gated on `capabilities.max_msaa_samples_hdr` / `max_msaa_samples_rgba8`, resolving cleanly into single-sample HDR for Bloom + Tonemap.
 - **Dual-tier 3D froxel light clustering (`8 × 4 × 8 = 256` clusters, up to 32 local point lights):** `@compute @workgroup_size(64)` on `Tier1+` vs bit-exact CPU fallback on `Tier0WebGl2Compat`.
 - **Texel-snapped 2-cascade directional shadow maps (CSM `1024×512` atlas, `camera3d.rs`, `renderer3d.rs`):**

@@ -36,7 +36,8 @@ use crate::types::{
     BindGroupDesc, BindGroupLayoutDesc, BindingKind, BindingResource, BufferDesc, BufferUsage,
     ColorTarget, CompareOp, ComputePipelineDesc, IndexFormat, LoadOp, RenderPassDesc,
     RenderPipelineDesc, SamplerDesc, ShaderDesc, SurfaceConfig, TextureDesc, TextureFormat,
-    TextureUsage, checked_buffer_range, checked_texture_byte_size,
+    TextureUsage, checked_buffer_range, checked_texture_byte_size, mip_extent_2d,
+    mip_level_count_2d,
 };
 
 #[derive(Debug)]
@@ -51,7 +52,7 @@ struct TextureEntry {
     raw: wgpu::Texture,
     view: wgpu::TextureView,
     desc: TextureDesc,
-    retained_texels: Option<Vec<u8>>,
+    retained_mips: Vec<(u32, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -410,13 +411,12 @@ impl GpuDevice {
     /// occurs later the caller must re-upload its texels after [`Self::recreate_device`].
     pub fn drop_retained_texture_copy(&mut self, handle: TextureHandle) -> Result<u64, GpuError> {
         let entry = self.textures.get_mut(handle.index(), handle.generation())?;
-        if let Some(bytes) = entry.retained_texels.take() {
-            let freed = u64::try_from(bytes.len()).unwrap_or(0);
-            self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
-            Ok(freed)
-        } else {
-            Ok(0)
+        let mut freed = 0u64;
+        for (_, bytes) in entry.retained_mips.drain(..) {
+            freed = freed.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
         }
+        self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
+        Ok(freed)
     }
 
     /// Re-negotiates a fresh `wgpu::Device`/`Queue` using the saved [`NegotiationPolicy`] and
@@ -539,14 +539,26 @@ impl GpuDevice {
             )?;
         }
 
-        // 2. Recreate textures and restore retained CPU mip-0 texels.
-        let live_textures: Vec<(u32, u32, TextureDesc, Option<Vec<u8>>)> = self
+        // 2. Recreate textures and restore all retained CPU mip levels.
+        struct TextureSnapshot {
+            idx: u32,
+            generation: u32,
+            desc: TextureDesc,
+            retained_mips: Vec<(u32, Vec<u8>)>,
+        }
+        let live_textures: Vec<TextureSnapshot> = self
             .textures
             .iter_live()
-            .map(|(i, g, e)| (i, g, e.desc.clone(), e.retained_texels.clone()))
+            .map(|(idx, generation, entry)| TextureSnapshot {
+                idx,
+                generation,
+                desc: entry.desc.clone(),
+                retained_mips: entry.retained_mips.clone(),
+            })
             .collect();
         let mut restored_texture_uploads = 0u32;
-        for (idx, generation, desc, retained) in &live_textures {
+        for snap in &live_textures {
+            let desc = &snap.desc;
             let raw = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&desc.label),
                 size: wgpu::Extent3d {
@@ -561,43 +573,46 @@ impl GpuDevice {
                 usage: desc.usage.to_wgpu(),
                 view_formats: &[],
             });
-            if let Some(bytes) = retained
-                && desc.usage.contains(TextureUsage::COPY_DST)
+            if desc.usage.contains(TextureUsage::COPY_DST)
                 && let Some(bpp) = desc.format.bytes_per_texel()
-                && let Ok((bpr, expected)) =
-                    checked_texture_byte_size(&desc.label, desc.width, desc.height, bpp)
-                && u64::try_from(bytes.len()).ok() == Some(expected)
             {
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &raw,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytes,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(bpr),
-                        rows_per_image: Some(desc.height),
-                    },
-                    wgpu::Extent3d {
-                        width: desc.width,
-                        height: desc.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                restored_texture_uploads = restored_texture_uploads.saturating_add(1);
+                for (mip_level, bytes) in &snap.retained_mips {
+                    let (mw, mh) = mip_extent_2d(desc.width, desc.height, *mip_level);
+                    if let Ok((bpr, expected)) = checked_texture_byte_size(&desc.label, mw, mh, bpp)
+                        && u64::try_from(bytes.len()).ok() == Some(expected)
+                    {
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &raw,
+                                mip_level: *mip_level,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            bytes,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(bpr),
+                                rows_per_image: Some(mh),
+                            },
+                            wgpu::Extent3d {
+                                width: mw,
+                                height: mh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        restored_texture_uploads = restored_texture_uploads.saturating_add(1);
+                    }
+                }
             }
             let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
             let _ = self.textures.replace(
-                *idx,
-                *generation,
+                snap.idx,
+                snap.generation,
                 TextureEntry {
                     raw,
                     view,
                     desc: desc.clone(),
-                    retained_texels: retained.clone(),
+                    retained_mips: snap.retained_mips.clone(),
                 },
             )?;
         }
@@ -997,6 +1012,17 @@ impl GpuDevice {
             });
         }
 
+        let max_mips = mip_level_count_2d(desc.width, desc.height);
+        let mip_levels = desc.mip_levels.max(1);
+        if mip_levels > max_mips {
+            return Err(GpuError::InvalidDescriptor {
+                field: "TextureDesc.mip_levels",
+                detail: format!(
+                    "texture `{}` mip_levels {mip_levels} exceeds max {max_mips} for {}x{}",
+                    desc.label, desc.width, desc.height
+                ),
+            });
+        }
         let raw = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&desc.label),
             size: wgpu::Extent3d {
@@ -1004,7 +1030,7 @@ impl GpuDevice {
                 height: desc.height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: desc.mip_levels.max(1),
+            mip_level_count: mip_levels,
             sample_count: desc.sample_count.max(1),
             dimension: wgpu::TextureDimension::D2,
             format: desc.format.to_wgpu(),
@@ -1016,7 +1042,7 @@ impl GpuDevice {
             raw,
             view,
             desc: desc.clone(),
-            retained_texels: None,
+            retained_mips: Vec::new(),
         })?;
         Ok(TextureHandle::from_raw_parts(idx, generation))
     }
@@ -1027,12 +1053,33 @@ impl GpuDevice {
     /// automatic restoration in [`Self::recreate_device`]. Call [`Self::drop_retained_texture_copy`]
     /// to release the CPU copy immediately when tight on memory.
     pub fn write_texture_2d(&mut self, handle: TextureHandle, data: &[u8]) -> Result<(), GpuError> {
+        self.write_texture_2d_mip(handle, 0, data)
+    }
+
+    /// Uploads tightly packed pixel data into a specific `mip_level` (`0..desc.mip_levels`) of a
+    /// 2D texture, retaining a droppable CPU shadow copy for device-loss recovery within budget.
+    pub fn write_texture_2d_mip(
+        &mut self,
+        handle: TextureHandle,
+        mip_level: u32,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
         let entry = self.textures.get_mut(handle.index(), handle.generation())?;
         if !entry.desc.usage.contains(TextureUsage::COPY_DST) {
             return Err(GpuError::InvalidDescriptor {
                 field: "TextureDesc.usage",
                 detail: format!(
-                    "texture `{}` lacks COPY_DST usage required for write_texture_2d",
+                    "texture `{}` lacks COPY_DST usage required for write_texture_2d_mip",
+                    entry.desc.label
+                ),
+            });
+        }
+        let mip_count = entry.desc.mip_levels.max(1);
+        if mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                field: "mip_level",
+                detail: format!(
+                    "texture `{}` mip_level {mip_level} >= mip_levels {mip_count}",
                     entry.desc.label
                 ),
             });
@@ -1049,24 +1096,25 @@ impl GpuDevice {
                         entry.desc.format
                     ),
                 })?;
+        let (mip_w, mip_h) = mip_extent_2d(entry.desc.width, entry.desc.height, mip_level);
         let (bytes_per_row, expected_bytes) =
-            checked_texture_byte_size(&entry.desc.label, entry.desc.width, entry.desc.height, bpp)?;
+            checked_texture_byte_size(&entry.desc.label, mip_w, mip_h, bpp)?;
         let actual_bytes = u64::try_from(data.len()).map_err(|_| GpuError::ArithmeticOverflow {
-            context: "write_texture_2d::actual_bytes",
+            context: "write_texture_2d_mip::actual_bytes",
         })?;
         if actual_bytes != expected_bytes {
             return Err(GpuError::InvalidDescriptor {
                 field: "data.len()",
                 detail: format!(
-                    "texture `{}` expected {expected_bytes} bytes ({}x{}x{bpp}), got {actual_bytes}",
-                    entry.desc.label, entry.desc.width, entry.desc.height
+                    "texture `{}` mip {mip_level} expected {expected_bytes} bytes ({mip_w}x{mip_h}x{bpp}), got {actual_bytes}",
+                    entry.desc.label
                 ),
             });
         }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &entry.raw,
-                mip_level: 0,
+                mip_level,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
@@ -1074,26 +1122,32 @@ impl GpuDevice {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(entry.desc.height),
+                rows_per_image: Some(mip_h),
             },
             wgpu::Extent3d {
-                width: entry.desc.width,
-                height: entry.desc.height,
+                width: mip_w,
+                height: mip_h,
                 depth_or_array_layers: 1,
             },
         );
 
-        let prev_len = entry
-            .retained_texels
-            .as_ref()
-            .and_then(|v| u64::try_from(v.len()).ok())
+        let existing_slot = entry
+            .retained_mips
+            .iter()
+            .position(|(lvl, _)| *lvl == mip_level);
+        let prev_len = existing_slot
+            .and_then(|pos| u64::try_from(entry.retained_mips[pos].1.len()).ok())
             .unwrap_or(0);
         let projected = self
             .retained_cpu_bytes
             .saturating_sub(prev_len)
             .checked_add(actual_bytes);
         if projected.is_some_and(|total| total <= self.policy.max_retained_recovery_bytes) {
-            entry.retained_texels = Some(data.to_vec());
+            if let Some(pos) = existing_slot {
+                entry.retained_mips[pos].1 = data.to_vec();
+            } else {
+                entry.retained_mips.push((mip_level, data.to_vec()));
+            }
             self.retained_cpu_bytes = projected.unwrap_or(self.retained_cpu_bytes);
         }
         Ok(())
@@ -1102,7 +1156,7 @@ impl GpuDevice {
     /// Destroys a texture handle and invalidates all copies of that generation.
     pub fn destroy_texture(&mut self, handle: TextureHandle) -> Result<(), GpuError> {
         let entry = self.textures.remove(handle.index(), handle.generation())?;
-        if let Some(retained) = entry.retained_texels {
+        for (_, retained) in entry.retained_mips {
             let freed = u64::try_from(retained.len()).unwrap_or(0);
             self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
         }

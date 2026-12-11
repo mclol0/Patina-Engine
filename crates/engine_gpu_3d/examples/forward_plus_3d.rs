@@ -257,6 +257,16 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
                 casts_shadow: true,
                 skin_joint_base: Some(0),
             },
+            // Translucent frosted-crystal PBR orb (back-to-front sorted HDR alpha blend!)
+            DrawItem3d {
+                mesh: assets.accent,
+                position_world: [0.0, 0.56, 1.85],
+                rotation_y_radians: 0.0,
+                scale: [0.85, 0.85, 0.85],
+                material: Material3d::pbr_transparent([0.32, 0.86, 1.0], 0.05, 0.12, 0.42),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
             // Off-frustum items culled by GPU @compute (WebGPU) or CPU fallback (WebGL2).
             DrawItem3d {
                 mesh: assets.hero,

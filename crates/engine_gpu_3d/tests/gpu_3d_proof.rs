@@ -18,17 +18,18 @@
 //! 6. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
 //! 7. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
+#![cfg(not(target_family = "wasm"))]
 
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
-    AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, CullObjectGpu3d, CullObjectTable3d,
-    DebugView3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d, IndirectBatch3d, Material3d,
-    MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, PointLightGpu3d, Renderer3d,
-    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode,
-    assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar,
-    generate_box, generate_brushed_stone_textures, generate_ground_plane,
-    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
-    world_bounding_sphere_from_model,
+    AlphaMode3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, CullObjectGpu3d,
+    CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d,
+    IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d,
+    PointLightGpu3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d,
+    SkinPalette3d, TonemapMode, assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures,
+    generate_articulated_pillar, generate_box, generate_brushed_stone_textures,
+    generate_ground_plane, generate_painted_cel_textures, generate_riveted_metal_textures,
+    generate_uv_sphere, parse_glb, world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -332,6 +333,16 @@ fn build_showcase_scene(
                 casts_shadow: true,
                 skin_joint_base: Some(0),
             },
+            // Translucent frosted-crystal PBR orb (back-to-front sorted HDR alpha blend!)
+            DrawItem3d {
+                mesh: assets.accent,
+                position_world: shift([0.0, 0.56, 1.85]),
+                rotation_y_radians: 0.0,
+                scale: [0.85, 0.85, 0.85],
+                material: Material3d::pbr_transparent([0.32, 0.86, 1.0], 0.05, 0.12, 0.42),
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
             // Two off-frustum items (behind camera & far right) proving GPU @compute + CPU frustum culling!
             DrawItem3d {
                 mesh: assets.hero,
@@ -418,11 +429,13 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     let expected_gpu_cull = caps.has_compute && caps.has_storage_buffers && caps.has_indirect_draw;
     assert_eq!(stats.used_gpu_frustum_culling, expected_gpu_cull);
     if expected_gpu_cull {
-        assert_eq!(stats.forward_draws, 10); // 10 indirect draws submitted (2 culled on GPU!)
+        assert_eq!(stats.forward_draws, 10); // 10 opaque indirect draws submitted (2 culled on GPU!)
+        assert_eq!(stats.transparent_draws, 1); // 1 translucent crystal orb
         assert_eq!(stats.outline_draws, 4); // 4 indirect outline draws (1 culled on GPU!)
         assert_eq!(stats.cpu_culled_items, 0);
     } else {
         assert_eq!(stats.forward_draws, 8); // 2 off-frustum items skipped on CPU!
+        assert_eq!(stats.transparent_draws, 1);
         assert_eq!(stats.outline_draws, 3);
         assert_eq!(stats.cpu_culled_items, 2);
     }
@@ -520,20 +533,20 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             gpu_batch, cpu_batch,
             "GPU @compute IndirectBatch3d must match CPU cull_objects_cpu bit-for-bit!"
         );
-        assert_eq!(gpu_batch.visible_forward_count(scene_origin.items.len()), 8);
-        assert_eq!(
-            gpu_batch.forward[8].instance_count, 0,
-            "item 8 behind camera must be GPU-culled"
-        );
+        assert_eq!(gpu_batch.visible_forward_count(scene_origin.items.len()), 9);
         assert_eq!(
             gpu_batch.forward[9].instance_count, 0,
-            "item 9 far right must be GPU-culled"
+            "item 9 behind camera must be GPU-culled"
         );
         assert_eq!(
-            gpu_batch.outline[9].instance_count, 0,
-            "item 9 outline must be GPU-culled"
+            gpu_batch.forward[10].instance_count, 0,
+            "item 10 far right must be GPU-culled"
         );
-        eprintln!("[gpu_3d_proof] gpu_frustum_cull_exact=true visible=8/10 gpu_culled=2");
+        assert_eq!(
+            gpu_batch.outline[10].instance_count, 0,
+            "item 10 outline must be GPU-culled"
+        );
+        eprintln!("[gpu_3d_proof] gpu_frustum_cull_exact=true visible=9/11 gpu_culled=2");
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
@@ -670,6 +683,42 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     eprintln!("[gpu_3d_proof] perturbed_normal_pixels={perturbed_normal_pixels}");
     assert!(perturbed_normal_pixels > 1500);
 
+    // 5a. Transparent crystal orb + AlphaMode3d::Mask cutout verification!
+    let mut no_glass = scene_origin.clone();
+    no_glass
+        .items
+        .retain(|it| !matches!(it.material.alpha_mode, AlphaMode3d::Blend));
+    let _ = renderer.render_frame(&mut gpu, &no_glass, None).unwrap();
+    let no_glass_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let glass_blended_px = origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(no_glass_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a[2] > b[2].saturating_add(18))
+        .count();
+    assert!(
+        glass_blended_px > 250,
+        "transparent crystal orb must visibly blend > 250 cyan pixels over background, got {glass_blended_px}"
+    );
+    // Alpha-cutout Mask with opacity < cutoff must discard completely -> identical to no_glass!
+    let mut masked_out = scene_origin.clone();
+    for it in &mut masked_out.items {
+        if matches!(it.material.alpha_mode, AlphaMode3d::Blend) {
+            it.material.alpha_mode = AlphaMode3d::Mask { cutoff: 0.8 };
+            it.material.opacity = 0.2;
+        }
+    }
+    let _ = renderer.render_frame(&mut gpu, &masked_out, None).unwrap();
+    let masked_out_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        masked_out_rgba, no_glass_rgba,
+        "AlphaMode3d::Mask with opacity < cutoff must discard fragments cleanly"
+    );
+    eprintln!(
+        "[gpu_3d_proof] transparency_ok: glass_blended_px={glass_blended_px} alpha_mask_discard_exact=true"
+    );
+
     // 5b. Multi-frame animated camera orbit + ring-buffer wraparound (6 frames > 3 frames_in_flight)
     let mut prev_orbit_rgba: Option<Vec<u8>> = None;
     let mut orbit_changed_frames = 0u32;
@@ -732,7 +781,12 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(recovery.recovery_epoch >= 1);
     assert!(recovery.recreated_buffers >= 10);
     assert!(recovery.recreated_textures >= 10);
-    assert!(recovery.recreated_render_pipelines >= 4);
+    assert!(
+        recovery.restored_texture_uploads >= 70,
+        "expected full trilinear mip-chains restored on device loss (>= 70 mip uploads), got {}",
+        recovery.restored_texture_uploads
+    );
+    assert!(recovery.recreated_render_pipelines >= 5);
     let _ = renderer
         .render_frame(&mut gpu, &scene_origin, None)
         .expect("render_frame immediately after device-loss recovery failed");
