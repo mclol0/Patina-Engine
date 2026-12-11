@@ -173,6 +173,12 @@ pub trait TransportAdapter: Send + Sync {
     fn disconnect(&mut self, peer: PeerId, reason: &str);
     /// Declares this transport's encryption and authentication posture.
     fn security(&self) -> TransportSecurity;
+    /// The posture of one peer's connection. Session checks use this, so an adapter whose peers
+    /// can arrive over different paths (see [`crate::MultiTransportAdapter`]) must override it.
+    /// Defaults to [`Self::security`].
+    fn peer_security(&self, _peer: PeerId) -> TransportSecurity {
+        self.security()
+    }
     /// Returns cumulative fixed-width transport telemetry counters.
     fn stats(&self) -> TransportStats;
 }

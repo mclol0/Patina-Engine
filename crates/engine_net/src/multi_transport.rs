@@ -209,6 +209,21 @@ impl<P: TransportAdapter, F: TransportAdapter> TransportAdapter for MultiTranspo
         }
     }
 
+    /// The posture of the transport that owns `peer`, so a plaintext fallback peer is never
+    /// reported with the primary's encryption.
+    fn peer_security(&self, peer: PeerId) -> TransportSecurity {
+        match self.exposed_to_raw.get(&peer) {
+            Some(&(TransportSlot::Primary, raw)) => self.primary.peer_security(raw),
+            Some(&(TransportSlot::Fallback, raw)) => match self.fallback.as_ref() {
+                Some(fb) => fb.peer_security(raw),
+                None => self.security(),
+            },
+            None => TransportSecurity::Unencrypted {
+                reason: format!("peer {} is not connected", peer.0),
+            },
+        }
+    }
+
     fn stats(&self) -> TransportStats {
         let mut s = self.primary.stats();
         if let Some(fb) = self.fallback.as_ref() {
@@ -234,6 +249,48 @@ impl<P: TransportAdapter, F: TransportAdapter> TransportAdapter for MultiTranspo
 mod tests {
     use super::*;
     use crate::sim_transport::{NetProfile, SimulatedLink};
+
+    /// A plaintext fallback peer reports plaintext, though the primary is encrypted.
+    #[test]
+    fn peer_security_reports_the_owning_transport() {
+        let mut link_primary = SimulatedLink::pair(NetProfile::Lan, 0xA103);
+        let link_fallback = SimulatedLink::pair(NetProfile::Lan, 0xB204);
+        let mut fallback_client = link_fallback.client;
+        let fallback_server = link_fallback
+            .server
+            .with_security(TransportSecurity::Unencrypted {
+                reason: "loopback ws fallback".into(),
+            });
+        link_primary
+            .client
+            .send(PeerId(1), Lane::ControlReliable, b"primary")
+            .unwrap();
+        fallback_client
+            .send(PeerId(1), Lane::ControlReliable, b"fallback")
+            .unwrap();
+        let mut multi = MultiTransportAdapter::new(link_primary.server, Some(fallback_server));
+        link_primary.client.pump_into(multi.primary_mut(), 1_000);
+        fallback_client.pump_into(multi.fallback_mut().unwrap(), 1_000);
+        let mut events = Vec::new();
+        multi.poll(1_000, &mut events);
+        let peer_for = |text: &[u8]| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    TransportEvent::Message { peer, payload, .. } if payload == text => Some(*peer),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (primary, fallback) = (peer_for(b"primary"), peer_for(b"fallback"));
+        assert!(multi.peer_security(primary).is_encrypted_or_in_process());
+        assert!(!multi.peer_security(fallback).is_encrypted_or_in_process());
+        assert!(
+            !multi
+                .peer_security(PeerId(999))
+                .is_encrypted_or_in_process()
+        );
+    }
 
     #[test]
     fn multi_transport_routes_disjoint_peers_across_primary_and_fallback() {
