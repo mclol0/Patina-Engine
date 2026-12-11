@@ -18,6 +18,8 @@
 // 8. WebTransport read deadlines: an idle lane stream survives past the deadline, and streams the
 //    server stalls mid-message are cancelled (more than the stream slots), so the session goes
 //    on working.
+// 9. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
+//    again; disconnecting while a reconnect is pending cancels its timer and frees everything.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
 import assert from 'node:assert/strict';
@@ -258,6 +260,63 @@ async function deadlineInPage({port, pin}) {
     return out;
 }
 
+// WebSocket reconnect: a client the server drops reconnects after its backoff and echoes on the
+// new session; a disconnect while a reconnect is pending cancels it and releases everything.
+async function reconnectInPage({wsPort}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const url = `ws://127.0.0.1:${wsPort}/`;
+    const out = {};
+    const run = async (probe, events, label, predicate) => {
+        for (let i = 0; i < 300; i++) {
+            for (const e of probe.poll()) events.push(e);
+            if (predicate()) return;
+            await sleep(10);
+        }
+        throw Error('page timed out waiting for ' + label);
+    };
+    const text = e => new TextDecoder().decode(e.payload);
+    const kinds = events => events.map(e => e.kind === 'message' ? 'message:' + text(e) : e.kind);
+
+    // 1. Dropped by the server, back after the backoff.
+    let events = [];
+    let probe = wasm.WsProbe.new_with_reconnect(url, 50, 200);
+    await run(probe, events, 'connected', () => events.some(e => e.kind === 'connected'));
+    probe.send(0, new TextEncoder().encode('before'));
+    await run(probe, events, 'the first echo', () => kinds(events).includes('message:before'));
+    probe.send(0, new TextEncoder().encode('close'));
+    let attempt = 0;
+    await run(probe, events, 'a second connection', () => {
+        attempt = Math.max(attempt, probe.reconnecting_attempt());
+        return events.filter(e => e.kind === 'connected').length === 2;
+    });
+    out.reconnectAttemptSeen = attempt;
+    out.attemptAfterReconnect = probe.reconnecting_attempt();
+    probe.send(0, new TextEncoder().encode('after'));
+    await run(probe, events, 'an echo after reconnecting', () => kinds(events).includes('message:after'));
+    out.events = kinds(events);
+    out.handlesWhileConnected = wasm.open_handles();
+    probe.disconnect();
+    probe.free();
+    out.handlesAfterDisconnect = wasm.open_handles();
+
+    // 2. Disconnected while the reconnect waits out a 1 s backoff.
+    events = [];
+    probe = wasm.WsProbe.new_with_reconnect(url, 1000, 1000);
+    await run(probe, events, 'connected', () => events.some(e => e.kind === 'connected'));
+    probe.send(0, new TextEncoder().encode('close'));
+    await run(probe, events, 'a pending reconnect', () => probe.reconnecting_attempt() >= 1);
+    out.handlesWhilePending = wasm.open_handles();
+    probe.disconnect();
+    out.handlesAfterCancel = wasm.open_handles();
+    await sleep(1500);
+    for (const e of probe.poll()) events.push(e);
+    out.cancelledEvents = kinds(events);
+    probe.free();
+    return out;
+}
+
 // Both transports from a page whose origin the server does not allow.
 async function refusedInPage({port, wsPort, pin}) {
     const wasm = await import('/net_probe.js');
@@ -379,6 +438,35 @@ try {
                 deadline.pass = false;
                 deadline.error = String(error?.stack || error);
             }
+            const reconnect = {};
+            results[name].websocketReconnect = reconnect;
+            try {
+                const before = server.lines.length;
+                const seen = () => server.lines.slice(before).filter(e => e.transport === 'websocket');
+                const page = await openPage(browser, ALLOWED);
+                Object.assign(reconnect, await page.page.evaluate(reconnectInPage, {wsPort}));
+                await new Promise(r => setTimeout(r, 300));
+                reconnect.serverConnects = seen().filter(e => e.event === 'connected').length;
+                reconnect.serverDisconnects = seen().filter(e => e.event === 'disconnected').length;
+                reconnect.pageErrors = page.errors;
+                await page.context.close();
+                assert.deepEqual(reconnect.events, ['connected', 'message:before', 'disconnected', 'connected', 'message:after']);
+                assert.ok(reconnect.reconnectAttemptSeen >= 1, 'no reconnect attempt was reported');
+                assert.equal(reconnect.attemptAfterReconnect, 0);
+                assert.equal(reconnect.handlesWhileConnected, 1);
+                assert.equal(reconnect.handlesAfterDisconnect, 0);
+                assert.equal(reconnect.handlesWhilePending, 1, 'the pending reconnect is not held');
+                assert.equal(reconnect.handlesAfterCancel, 0, 'a cancelled reconnect kept its timer');
+                assert.deepEqual(reconnect.cancelledEvents, ['connected', 'disconnected', 'disconnected']);
+                // Two sessions in the first part and one in the second; none after the cancel.
+                assert.equal(reconnect.serverConnects, 3);
+                assert.equal(reconnect.serverDisconnects, 3);
+                assert.deepEqual(reconnect.pageErrors, []);
+                reconnect.pass = true;
+            } catch (error) {
+                reconnect.pass = false;
+                reconnect.error = String(error?.stack || error);
+            }
             const refusal = {};
             results[name].refusedOrigin = refusal;
             try {
@@ -417,5 +505,5 @@ try {
     refusedPages.server.close();
 }
 console.log(JSON.stringify(results, null, 2));
-const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
 process.exit(passed ? 0 : 1);

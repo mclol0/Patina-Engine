@@ -22,6 +22,7 @@ pub struct WsFallbackAdapter {
     max_queue: usize,
     unreliable_soft_cap: usize,
     stats: TransportStats,
+    reconnecting_attempt: Option<u32>,
 }
 
 impl WsFallbackAdapter {
@@ -42,12 +43,20 @@ impl WsFallbackAdapter {
                 degraded: true,
                 ..TransportStats::default()
             },
+            reconnecting_attempt: None,
         }
     }
 
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.client.is_connected()
+    }
+
+    /// With `auto_reconnect`, the reconnect attempt waiting or in progress, as of the last
+    /// `poll`; `None` while connected, before the first failure, or once disconnected for good.
+    #[must_use]
+    pub fn reconnecting_attempt(&self) -> Option<u32> {
+        self.reconnecting_attempt
     }
 }
 
@@ -80,10 +89,13 @@ impl TransportAdapter for WsFallbackAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
         for ev in self.client.drain_events() {
             match ev {
-                NetEvent::Connected { url } => out.push(TransportEvent::Connected {
-                    peer: self.peer,
-                    remote_label: url,
-                }),
+                NetEvent::Connected { url } => {
+                    self.reconnecting_attempt = None;
+                    out.push(TransportEvent::Connected {
+                        peer: self.peer,
+                        remote_label: url,
+                    });
+                }
                 NetEvent::Binary(bytes) => {
                     if let Some((lane, body)) = accept_frame(&bytes, &mut self.stats) {
                         out.push(TransportEvent::Message {
@@ -97,7 +109,10 @@ impl TransportAdapter for WsFallbackAdapter {
                     peer: self.peer,
                     reason,
                 }),
-                NetEvent::Reconnecting { .. } | NetEvent::Error(_) => {}
+                NetEvent::Reconnecting { attempt, .. } => {
+                    self.reconnecting_attempt = Some(attempt);
+                }
+                NetEvent::Error(_) => {}
             }
         }
     }
@@ -1098,6 +1113,120 @@ mod tests {
             server.poll(0, &mut events);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// With `auto_reconnect`, a client the server drops reports the disconnect, reports its
+    /// reconnect attempt, connects again as a new server peer, and still stops on drop.
+    #[test]
+    fn fallback_client_reconnects_after_the_server_drops_it_and_stops_on_drop() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 2,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: true,
+                initial_backoff_ms: 50,
+                max_backoff_ms: 200,
+                ..WsConfig::default()
+            },
+        );
+        let mut server_events = Vec::new();
+        let mut client_events = Vec::new();
+        let pump = |server: &mut WsServerAdapter,
+                    client: &mut WsFallbackAdapter,
+                    server_events: &mut Vec<TransportEvent>,
+                    client_events: &mut Vec<TransportEvent>,
+                    until: &dyn Fn(&[TransportEvent], &[TransportEvent]) -> bool,
+                    what: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !until(server_events, client_events) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: server {server_events:?} client {client_events:?}"
+                );
+                server.poll(0, server_events);
+                client.poll(0, client_events);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let connects = |events: &[TransportEvent]| {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    TransportEvent::Connected { peer, .. } => Some(*peer),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        pump(
+            &mut server,
+            &mut client,
+            &mut server_events,
+            &mut client_events,
+            &|s, c| !connects(s).is_empty() && !connects(c).is_empty(),
+            "first connection",
+        );
+        let first = connects(&server_events)[0];
+        server.disconnect(first, "dropped by the test");
+        pump(
+            &mut server,
+            &mut client,
+            &mut server_events,
+            &mut client_events,
+            &|s, c| connects(s).len() == 2 && connects(c).len() == 2,
+            "reconnection",
+        );
+        let second = connects(&server_events)[1];
+        assert_ne!(first, second, "a reconnect is a new server peer");
+        let client_disconnects: Vec<_> = client_events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Disconnected { .. }))
+            .collect();
+        assert_eq!(client_disconnects.len(), 1, "{client_events:?}");
+        assert_eq!(client.reconnecting_attempt(), None, "connected again");
+        assert!(client.is_connected());
+        // The reconnected session carries messages.
+        client
+            .send(PeerId(1), Lane::GameplayReliable, b"again")
+            .unwrap();
+        pump(
+            &mut server,
+            &mut client,
+            &mut server_events,
+            &mut client_events,
+            &|s, _| {
+                s.iter().any(|e| {
+                    matches!(e, TransportEvent::Message { peer, payload, .. }
+                        if *peer == second && payload == b"again")
+                })
+            },
+            "a message on the new session",
+        );
+        drop(client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !server_events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Disconnected { peer, .. } if *peer == second))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped client is still connected: {server_events:?}"
+            );
+            server.poll(0, &mut server_events);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Nothing reconnects after the drop.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        server.poll(0, &mut server_events);
+        assert_eq!(connects(&server_events).len(), 2, "{server_events:?}");
     }
 
     /// The fallback client sends a burst to a server that never speaks first, reports its own

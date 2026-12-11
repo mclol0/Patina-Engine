@@ -154,6 +154,32 @@ mod probe {
             }
         }
 
+        /// Connect to `url`, reconnecting after a close with backoff from `initial_backoff_ms`
+        /// up to `max_backoff_ms`.
+        pub fn new_with_reconnect(
+            url: String,
+            initial_backoff_ms: u32,
+            max_backoff_ms: u32,
+        ) -> WsProbe {
+            WsProbe {
+                adapter: WsFallbackAdapter::connect(
+                    PeerId(1),
+                    WsConfig {
+                        url,
+                        auto_reconnect: true,
+                        initial_backoff_ms: u64::from(initial_backoff_ms),
+                        max_backoff_ms: u64::from(max_backoff_ms),
+                        ..WsConfig::default()
+                    },
+                ),
+            }
+        }
+
+        /// The reconnect attempt under way, or 0.
+        pub fn reconnecting_attempt(&self) -> u32 {
+            self.adapter.reconnecting_attempt().unwrap_or(0)
+        }
+
         pub fn send(&mut self, lane: u8, payload: &[u8]) -> Result<(), JsValue> {
             send(&mut self.adapter, lane, payload)
         }

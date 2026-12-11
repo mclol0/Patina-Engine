@@ -58,6 +58,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        `MultiTransportAdapter<P, F>` (`multi_transport.rs`) so ONE `DedicatedServerHost` or
        `patina-net-server --ws-fallback-bind <addr>` can serve encrypted Native QUIC TLS 1.3 and
        degraded WebSocket fallback peers simultaneously in one authoritative world.
+       - **Reconnect:** with `WsConfig::auto_reconnect`, `WsClient` replaces a closed socket
+         after `compute_backoff_ms` (doubling from `initial_backoff_ms` up to
+         `max_backoff_ms`), natively and in the browser alike, reporting
+         `NetEvent::Reconnecting { attempt, delay_ms }`;
+         `WsFallbackAdapter::reconnecting_attempt()` exposes it. Frames still queued when a
+         session ends are dropped, never sent into the next session. `disconnect()` or drop
+         cancels a pending reconnect; in the browser that clears its timer.
        - **Origin guard:** `WsServerConfig::allowed_origins` lists the page origins whose
          browsers may connect (exact match; `*` for local development only). Any other
          `Origin`, including `null`, gets `403`, so a page on another site cannot reach the
@@ -287,6 +294,10 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     eight stream slots) are all cancelled by the browser while the session keeps echoing. The
     stall comes from `net_echo`'s `stall` command, built with the test-only `test-hooks`
     feature.
+  - WebSocket reconnect: a client the server drops reports the disconnect and attempt 1, then
+    connects again after its 50 ms backoff and echoes on the new session. Disconnecting while
+    a 1 s reconnect is pending clears the timer: the page holds nothing afterwards, and the
+    server sees no further connection.
   - Run it with `cargo build -p engine_net --features test-hooks --example net_echo`,
     `cargo build -p engine_net --example net_probe --target wasm32-unknown-unknown`,
     `wasm-bindgen --target web --out-dir target/net-probe target/wasm32-unknown-unknown/debug/examples/net_probe.wasm`,
@@ -316,7 +327,6 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
 
 Recorded 2026-12-11. These are the remaining parts of the browser and real-network gate, in the order they are being worked. Progress is tracked in [the handoff](HANDOFF.md).
 
-- The browser WebSocket client does not reconnect on its own.
 - The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.

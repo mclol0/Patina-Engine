@@ -269,7 +269,7 @@ impl WsClient {
 
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         {
-            self.web_socket = web_ws::open(&config, shared);
+            self.web_socket = Some(web_ws::open(&config, shared));
         }
 
         #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
@@ -444,6 +444,8 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     if g.closing {
                         return;
                     }
+                    // Frames queued for the session that ended must not reach the next one.
+                    g.outbound.clear();
                     g.push_inbound(NetEvent::Disconnected {
                         reason: closed_reason,
                     });
@@ -476,15 +478,17 @@ pub fn open_browser_websockets() -> usize {
 }
 
 /// Browser WebSocket glue. Sockets live in a thread-local table keyed by a plain ID, so
-/// `WsClient` stays `Send + Sync`. Browsers do not reconnect automatically.
+/// `WsClient` stays `Send + Sync`. One ID serves a client for its whole life: with
+/// `auto_reconnect`, a closed socket is replaced after `compute_backoff_ms`, as on native.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web_ws {
-    use super::{NetEvent, SharedQueues, WsConfig, lock_or_recover};
+    use super::{NetEvent, SharedQueues, WsConfig, compute_backoff_ms, lock_or_recover};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
-    use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
 
     /// A browser socket and the event handlers it calls, released together.
     struct OpenSocket {
@@ -505,42 +509,88 @@ mod web_ws {
         }
     }
 
+    /// A reconnect waiting for its backoff: the browser timer and the callback it will run.
+    struct PendingReconnect {
+        timer: JsValue,
+        _callback: Closure<dyn FnMut()>,
+    }
+
     thread_local! {
         static SOCKETS: RefCell<BTreeMap<u64, OpenSocket>> =
+            const { RefCell::new(BTreeMap::new()) };
+        static RECONNECTS: RefCell<BTreeMap<u64, PendingReconnect>> =
             const { RefCell::new(BTreeMap::new()) };
         static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     }
 
-    /// Browser sockets still open in this page (for leak checks).
+    /// Browser sockets and pending reconnect timers still held in this page (for leak checks).
     pub(super) fn open_sockets() -> usize {
-        SOCKETS.with(|map| map.borrow().len())
+        SOCKETS.with(|map| map.borrow().len()) + RECONNECTS.with(|map| map.borrow().len())
     }
 
-    /// Open `config.url`; `None` if the browser refused to create the socket.
-    pub(super) fn open(config: &WsConfig, shared: Arc<Mutex<SharedQueues>>) -> Option<u64> {
+    fn global_call(method: &str, args: &[&JsValue]) -> Option<JsValue> {
+        let global = js_sys::global();
+        let function = js_sys::Reflect::get(&global, &JsValue::from_str(method))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let list = js_sys::Array::new();
+        for arg in args {
+            list.push(arg);
+        }
+        js_sys::Reflect::apply(&function, &global, &list).ok()
+    }
+
+    /// Open `config.url` for a new client and return the client's ID.
+    pub(super) fn open(config: &WsConfig, shared: Arc<Mutex<SharedQueues>>) -> u64 {
+        let id = NEXT_ID.with(|next| {
+            let id = next.get();
+            next.set(id.saturating_add(1));
+            id
+        });
+        dial(id, Rc::new(config.clone()), shared, Rc::new(Cell::new(0)));
+        id
+    }
+
+    /// One connection attempt for client `id`; `attempt` counts failures since the last success.
+    fn dial(
+        id: u64,
+        config: Rc<WsConfig>,
+        shared: Arc<Mutex<SharedQueues>>,
+        attempt: Rc<Cell<u32>>,
+    ) {
+        if lock_or_recover(&shared).closing {
+            return;
+        }
         let ws = match web_sys::WebSocket::new(&config.url) {
             Ok(ws) => ws,
             Err(err) => {
                 lock_or_recover(&shared).push_inbound(NetEvent::Error(format!(
                     "Failed to construct WebSocket: {err:?}"
                 )));
-                return None;
+                if config.auto_reconnect {
+                    schedule_reconnect(id, config, shared, attempt);
+                } else {
+                    let mut g = lock_or_recover(&shared);
+                    g.closing = true;
+                    g.push_inbound(NetEvent::Disconnected {
+                        reason: format!("websocket could not be created: {err:?}"),
+                    });
+                }
+                return;
             }
         };
         ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-        let id = NEXT_ID.with(|next| {
-            let id = next.get();
-            next.set(id.saturating_add(1));
-            id
-        });
 
         let shared_open = Arc::clone(&shared);
+        let attempt_open = Rc::clone(&attempt);
         let url = config.url.clone();
         let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
             let mut g = lock_or_recover(&shared_open);
             if g.closing {
                 return;
             }
+            attempt_open.set(0);
             g.connected = true;
             g.push_inbound(NetEvent::Connected { url: url.clone() });
             flush(id, &mut g);
@@ -573,9 +623,15 @@ mod web_ws {
                     wasm_bindgen_futures::spawn_local(async move { drop(socket) });
                 }
                 let mut g = lock_or_recover(&shared_close);
+                if g.closing {
+                    g.connected = false;
+                    return;
+                }
+                let was_connected = g.connected;
+                g.connected = false;
                 // Browsers hide why an upgrade failed (a refused origin's 403 included), and
                 // most closes carry no reason; say at least whether the socket ever opened.
-                let reason = match (e.reason(), g.connected) {
+                let reason = match (e.reason(), was_connected) {
                     (reason, _) if !reason.is_empty() => reason,
                     (_, true) => format!("websocket closed (code {})", e.code()),
                     (_, false) => format!(
@@ -584,11 +640,25 @@ mod web_ws {
                         e.code()
                     ),
                 };
-                g.connected = false;
-                if !g.closing {
+                if !config.auto_reconnect {
                     g.closing = true;
                     g.push_inbound(NetEvent::Disconnected { reason });
+                    return;
                 }
+                if was_connected {
+                    // Frames queued for the session that ended must not reach the next one.
+                    g.outbound.clear();
+                    g.push_inbound(NetEvent::Disconnected { reason });
+                } else {
+                    g.push_inbound(NetEvent::Error(reason));
+                }
+                drop(g);
+                schedule_reconnect(
+                    id,
+                    Rc::clone(&config),
+                    Arc::clone(&shared_close),
+                    Rc::clone(&attempt),
+                );
             });
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         SOCKETS.with(|map| {
@@ -603,7 +673,52 @@ mod web_ws {
                 },
             )
         });
-        Some(id)
+    }
+
+    /// Report the next attempt and dial again after its backoff.
+    fn schedule_reconnect(
+        id: u64,
+        config: Rc<WsConfig>,
+        shared: Arc<Mutex<SharedQueues>>,
+        attempt: Rc<Cell<u32>>,
+    ) {
+        attempt.set(attempt.get().saturating_add(1));
+        let delay_ms = compute_backoff_ms(
+            attempt.get(),
+            config.initial_backoff_ms,
+            config.max_backoff_ms,
+        );
+        lock_or_recover(&shared).push_inbound(NetEvent::Reconnecting {
+            attempt: attempt.get(),
+            delay_ms,
+        });
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            // This callback is the pending reconnect being released; free it after it returns.
+            if let Some(pending) = RECONNECTS.with(|map| map.borrow_mut().remove(&id)) {
+                wasm_bindgen_futures::spawn_local(async move { drop(pending) });
+            }
+            dial(
+                id,
+                Rc::clone(&config),
+                Arc::clone(&shared),
+                Rc::clone(&attempt),
+            );
+        });
+        // Backoffs are capped by the config; a delay past i32::MAX ms waits the longest a
+        // browser timer can.
+        let delay = JsValue::from(i32::try_from(delay_ms).unwrap_or(i32::MAX));
+        let Some(timer) = global_call("setTimeout", &[callback.as_ref(), &delay]) else {
+            return;
+        };
+        RECONNECTS.with(|map| {
+            map.borrow_mut().insert(
+                id,
+                PendingReconnect {
+                    timer,
+                    _callback: callback,
+                },
+            )
+        });
     }
 
     /// Hand every queued frame to the open browser socket.
@@ -624,10 +739,14 @@ mod web_ws {
         });
     }
 
+    /// Close client `id`'s socket and cancel a pending reconnect.
     pub(super) fn close(id: u64) {
         if let Some(socket) = SOCKETS.with(|map| map.borrow_mut().remove(&id)) {
             socket.detach();
             let _ = socket.ws.close();
+        }
+        if let Some(pending) = RECONNECTS.with(|map| map.borrow_mut().remove(&id)) {
+            let _ = global_call("clearTimeout", &[&pending.timer]);
         }
     }
 }
