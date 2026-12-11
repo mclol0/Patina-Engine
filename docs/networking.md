@@ -47,7 +47,8 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          between messages is never timed out.
        - **Browser certificates (`dev_cert.rs`):** browsers accept `serverCertificateHashes` only
          for ECDSA certificates valid for 14 days or less. `generate_browser_dev_certificate`
-         makes one. `patina-net-server --dev-browser-cert --webtransport-path /patina
+         makes one, naming `localhost`, `127.0.0.1` and `::1`; it starts a minute early for
+         clock skew, so it refuses validities under 120 s. `patina-net-server --dev-browser-cert --webtransport-path /patina
          --webtransport-origin https://game.example` serves browsers with a 13-day certificate
          and reports `webtransport_url`, `cert_sha256` and `cert_not_after_unix` in its ready
          line.

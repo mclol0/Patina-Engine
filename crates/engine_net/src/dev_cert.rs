@@ -1,6 +1,6 @@
 //! Short-lived self-signed certificates that browsers accept through WebTransport
 //! `serverCertificateHashes` pinning: X.509 v3, ECDSA P-256 with SHA-256, valid for at most 14
-//! days, SAN `DNS:localhost` and `IP:127.0.0.1`. Built with `ring` only.
+//! days, SAN `DNS:localhost`, `IP:127.0.0.1` and `IP:::1`. Built with `ring` only.
 //!
 //! For local development and tests. A public server uses a certificate from a real CA.
 #![forbid(unsafe_code)]
@@ -12,6 +12,13 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 
 /// Browsers reject a pinned certificate whose validity period exceeds 14 days.
 pub const MAX_BROWSER_PIN_VALIDITY_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// The certificate starts this long before now, for clock skew.
+const BACKDATE_SECS: u64 = 60;
+
+/// The shortest validity accepted: the certificate is then still valid for a minute after it
+/// is made, past the backdate.
+pub const MIN_DEV_CERT_VALIDITY_SECS: u64 = 2 * BACKDATE_SECS;
 
 /// A generated certificate, its PKCS#8 key and the SHA-256 pin a browser passes.
 #[derive(Clone, Debug)]
@@ -113,16 +120,20 @@ fn utc_time(unix: u64) -> Result<Vec<u8>, NetError> {
     tlv(0x17, s.as_bytes())
 }
 
-/// Generate a certificate valid from `now_unix - 60` for `validity_secs`.
+/// Generate a certificate valid from `now_unix - 60` for `validity_secs`
+/// (`MIN_DEV_CERT_VALIDITY_SECS..=MAX_BROWSER_PIN_VALIDITY_SECS`).
 pub fn generate_dev_certificate(
     now_unix: u64,
     validity_secs: u64,
 ) -> Result<DevCertificate, NetError> {
-    if validity_secs == 0 || validity_secs > MAX_BROWSER_PIN_VALIDITY_SECS {
+    if !(MIN_DEV_CERT_VALIDITY_SECS..=MAX_BROWSER_PIN_VALIDITY_SECS).contains(&validity_secs) {
         return Err(NetError::Rejected {
             code: "dev_cert_validity",
             detail: format!(
-                "validity {validity_secs} s must be between 1 s and {MAX_BROWSER_PIN_VALIDITY_SECS} s (14 days), the browser limit for serverCertificateHashes"
+                "validity {validity_secs} s must be between {MIN_DEV_CERT_VALIDITY_SECS} s (the \
+                 certificate starts {BACKDATE_SECS} s early, and must outlast now) and \
+                 {MAX_BROWSER_PIN_VALIDITY_SECS} s (14 days, the browser limit for \
+                 serverCertificateHashes)"
             ),
         });
     }
@@ -134,7 +145,7 @@ pub fn generate_dev_certificate(
 
     // Backdate one minute for clock skew; total window stays <= validity_secs.
     let not_before = now_unix
-        .checked_sub(60)
+        .checked_sub(BACKDATE_SECS)
         .ok_or_else(|| cert_error("clock"))?;
     let not_after = not_before
         .checked_add(validity_secs)
@@ -157,7 +168,11 @@ pub fn generate_dev_certificate(
         &seq(&[OID_EC_PUBLIC_KEY, OID_PRIME256V1])?,
         &tlv(0x03, &pubkey_bits)?,
     ])?;
-    let san_value = seq(&[&tlv(0x82, b"localhost")?, &tlv(0x87, &[127, 0, 0, 1])?])?;
+    let san_value = seq(&[
+        &tlv(0x82, b"localhost")?,
+        &tlv(0x87, &[127, 0, 0, 1])?,
+        &tlv(0x87, &std::net::Ipv6Addr::LOCALHOST.octets())?,
+    ])?;
     let san_ext = seq(&[OID_SUBJECT_ALT_NAME, &tlv(0x04, &san_value)?])?;
     let extensions = tlv(0xA3, &seq(&[&san_ext])?)?;
 
@@ -214,6 +229,40 @@ mod tests {
             })
         ));
         assert!(generate_dev_certificate(1_796_995_662, 0).is_err());
+    }
+
+    /// A validity no longer than the backdate would make a certificate that has already
+    /// expired.
+    #[test]
+    fn validity_must_outlast_the_backdate() {
+        let now = 1_796_995_662;
+        for short in [1, 30, BACKDATE_SECS, MIN_DEV_CERT_VALIDITY_SECS - 1] {
+            assert!(
+                matches!(
+                    generate_dev_certificate(now, short),
+                    Err(NetError::Rejected {
+                        code: "dev_cert_validity",
+                        ..
+                    })
+                ),
+                "{short} s"
+            );
+        }
+        let cert = generate_dev_certificate(now, MIN_DEV_CERT_VALIDITY_SECS).unwrap();
+        assert_eq!(cert.not_after_unix, now + BACKDATE_SECS);
+        assert!(cert.not_after_unix > now);
+    }
+
+    /// The certificate names IPv6 loopback as well as IPv4, so `https://[::1]:port` works.
+    #[test]
+    fn subject_alt_names_cover_both_loopbacks() {
+        let cert = generate_dev_certificate(1_796_995_662, 3600).unwrap();
+        let has = |name: &[u8]| cert.cert_der.windows(name.len()).any(|w| w == name);
+        let mut v6 = vec![0x87, 16];
+        v6.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        assert!(has(&v6), "no IP:::1 SAN");
+        assert!(has(&[0x87, 4, 127, 0, 0, 1]), "no IP:127.0.0.1 SAN");
+        assert!(has(b"\x82\x09localhost"), "no DNS:localhost SAN");
     }
 
     #[test]
