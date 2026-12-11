@@ -97,6 +97,25 @@ impl Preview {
             sources: BTreeMap::new(),
         }
     }
+    /// One note per cooked page larger than every WebGL2 device must accept. Such a page draws
+    /// with WebGPU and on desktop, but a browser on the WebGL2 fallback whose texture limit is
+    /// below it skips the sprite (with a logged warning).
+    pub fn webgl2_warnings(&self) -> Vec<String> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| engine_sprite_import::exceeds_webgl2_texture_side(p.width, p.height))
+            .map(|(i, p)| {
+                format!(
+                    "Atlas page {i} is {}x{}, over the {}px WebGL2 floor: it needs WebGPU, \
+                     desktop, or a WebGL2 device that supports textures this large.",
+                    p.width,
+                    p.height,
+                    engine_sprite_import::MAX_SIDE_WEBGL2
+                )
+            })
+            .collect()
+    }
     pub fn source_digest(&self) -> String {
         sha256_hex(&serde_json::to_vec(&self.sources).expect("source digest map"))
     }
@@ -108,7 +127,7 @@ impl Preview {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        json!({"native":self.native,"sources":self.sources,"source_digest":self.source_digest(),"pages":self.pages.iter().map(|p|json!({"size":[p.width,p.height],"rgba_sha256":sha256_hex(&p.rgba8)})).collect::<Vec<_>>(),
+        json!({"native":self.native,"sources":self.sources,"source_digest":self.source_digest(),"pages":self.pages.iter().map(|p|json!({"size":[p.width,p.height],"rgba_sha256":sha256_hex(&p.rgba8),"webgl2_fallback_exceeded":engine_sprite_import::exceeds_webgl2_texture_side(p.width,p.height)})).collect::<Vec<_>>(),"warnings":self.webgl2_warnings(),
             "frames":window(&self.frames),"frame_count":self.frames.len(),"catalog":window(&self.catalog),"catalog_count":self.catalog.len(),
             "clips":window(&self.clips),"clip_count":self.clips.len(),"layers":window(&self.layers),"layer_count":self.layers.len()})
     }

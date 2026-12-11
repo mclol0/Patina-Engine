@@ -7,7 +7,7 @@
 //! merged-image fallback for flat single-layer `.psd` files.
 #![forbid(unsafe_code)]
 
-use crate::{MAX_SIDE, MAX_SOURCE_BYTES};
+use crate::{MAX_SIDE_WEBGL2, MAX_SOURCE_BYTES};
 use engine_assets::ImageAsset;
 use engine_core::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 /// Hard policy cap on PSD file size (24 MiB, matching `MAX_SOURCE_BYTES`).
 pub const MAX_PSD_BYTES: u64 = MAX_SOURCE_BYTES as u64;
 /// Hard policy cap on canvas width or height (WebGL2-safe 2048 px).
-pub const MAX_PSD_SIDE: u32 = MAX_SIDE;
+/// Layered documents stay within the WebGL2 side: every layer is decoded to RGBA, so a larger
+/// document multiplies decode memory by its layer count.
+pub const MAX_PSD_SIDE: u32 = MAX_SIDE_WEBGL2;
 /// Hard policy cap on decoded layer count.
 pub const MAX_PSD_LAYERS: usize = 256;
 /// Hard policy cap on channels per layer or document.

@@ -1,6 +1,7 @@
 use crate::{
-    CookedClip, CookedFrame, CookedSprite, Direction, Layout, MAX_SIDE, MAX_SOURCE_BYTES,
-    PsdDocument, PsdSourceOptions, Recipe, SourceFrame, decode_psd, grid, is_psd_path,
+    CookedClip, CookedFrame, CookedSprite, Direction, Layout, MAX_SIDE, MAX_SIDE_WEBGL2,
+    MAX_SOURCE_BYTES, PsdDocument, PsdSourceOptions, Recipe, SourceFrame, decode_psd, grid,
+    is_psd_path,
 };
 use engine_assets::{ImageAsset, validate_png_chunk_framing};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,7 +44,7 @@ pub fn decode_png(data: &[u8]) -> Result<ImageAsset, String> {
     }
     let h = validate_png_chunk_framing(data).map_err(|e| e.to_string())?;
     if h.width > MAX_SIDE || h.height > MAX_SIDE {
-        return Err("PNG exceeds 2048x2048".into());
+        return Err(format!("PNG exceeds {MAX_SIDE}x{MAX_SIDE}"));
     }
     ImageAsset::from_png_bytes(data).map_err(|e| e.to_string())
 }
@@ -340,44 +341,36 @@ pub fn cook_with_sources<'a>(
         .map(|(_, r)| u64::from(r[2]) * u64::from(r[3]))
         .sum();
     if area > u64::from(MAX_SIDE).pow(2) {
-        return Err("sprite frames exceed the 2048x2048 atlas budget".into());
+        return Err(format!(
+            "sprite frames exceed the {MAX_SIDE}x{MAX_SIDE} atlas budget"
+        ));
     }
-    let widths: BTreeSet<_> = keys
-        .iter()
-        .map(|k| k.1[2])
-        .max()
-        .into_iter()
-        .chain([32, 64, 128, 256, 512, 1024, 2048])
-        .collect();
-    let mut best = None;
-    for limit in widths {
-        if let Some((w, h, positions)) = place(&keys, limit) {
-            let score = (w * h, w.max(h), w);
-            if best.as_ref().is_none_or(|b: &Best| score < b.score) {
-                best = Some(Best {
-                    width: w,
-                    height: h,
-                    positions,
-                    score,
-                });
-            }
-        }
-    }
+    // An atlas that fits the WebGL2 side is packed within it, so every backend can draw it;
+    // only frames that cannot fit there use the larger WebGPU and desktop side.
     let Best {
         width,
         height,
         positions,
         ..
-    } = best.ok_or("sprites do not fit within the 2048x2048 atlas")?;
-    let mut rgba = vec![0; (width * height * 4) as usize];
+    } = pack(&keys, MAX_SIDE_WEBGL2)
+        .or_else(|| pack(&keys, MAX_SIDE))
+        .ok_or_else(|| format!("sprites do not fit within the {MAX_SIDE}x{MAX_SIDE} atlas"))?;
+    let mut rgba = vec![0; rgba_byte_len(width, height)?];
     let mut mapped = BTreeMap::new();
     for (key, [dx, dy]) in keys.into_iter().zip(positions) {
         let im = unique[&key];
         let [x, y, w, h] = key.1;
+        let span = rgba_byte_len(w, 1)?;
         for row in 0..h {
-            let from = ((y + row) * im.width + x) as usize * 4;
-            let to = ((dy + row) * width + dx) as usize * 4;
-            rgba[to..to + w as usize * 4].copy_from_slice(&im.rgba8[from..from + w as usize * 4]);
+            let from = rgba_byte_offset(x, y.saturating_add(row), im.width)?;
+            let to = rgba_byte_offset(dx, dy.saturating_add(row), width)?;
+            let (Some(dst), Some(src)) = (
+                rgba.get_mut(to..to.saturating_add(span)),
+                im.rgba8.get(from..from.saturating_add(span)),
+            ) else {
+                return Err(format!("frame {} lies outside its source image", key.0));
+            };
+            dst.copy_from_slice(src);
         }
         mapped.insert(key, [dx, dy, w, h]);
     }
@@ -404,33 +397,102 @@ struct Best {
     width: u32,
     height: u32,
     positions: Vec<[u32; 2]>,
-    score: (u32, u32, u32),
+    score: (u64, u32, u32),
 }
 
-/// First-fit shelves, ordered by decreasing height. All candidate widths stay within WebGL2.
-fn place(keys: &[(&str, [u32; 4])], limit: u32) -> Option<(u32, u32, Vec<[u32; 2]>)> {
+/// The smallest shelf packing of `keys` within `max_side` on both axes, over candidate widths.
+fn pack(keys: &[(&str, [u32; 4])], max_side: u32) -> Option<Best> {
+    let widths: BTreeSet<_> = keys
+        .iter()
+        .map(|k| k.1[2])
+        .max()
+        .into_iter()
+        .chain([32, 64, 128, 256, 512, 1024, 2048, 4096])
+        .filter(|&w| w <= max_side)
+        .collect();
+    let mut best: Option<Best> = None;
+    for limit in widths {
+        if let Some((w, h, positions)) = place(keys, limit, max_side) {
+            let score = (u64::from(w) * u64::from(h), w.max(h), w);
+            if best.as_ref().is_none_or(|b| score < b.score) {
+                best = Some(Best {
+                    width: w,
+                    height: h,
+                    positions,
+                    score,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// First-fit shelves, ordered by decreasing height, `limit` wide and at most `max_height` tall.
+fn place(
+    keys: &[(&str, [u32; 4])],
+    limit: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<[u32; 2]>)> {
     let mut shelves: Vec<(u32, u32)> = Vec::new();
     let mut width = 0;
-    let mut height = 0;
+    let mut height: u32 = 0;
     let mut positions = Vec::with_capacity(keys.len());
     for (_, r) in keys {
         let [_, _, w, h] = *r;
         if w > limit {
             return None;
         }
-        let row = if let Some(row) = shelves.iter_mut().find(|(used, _)| *used + w <= limit) {
+        let fits = |used: u32| used.checked_add(w).is_some_and(|end| end <= limit);
+        let row = if let Some(row) = shelves.iter_mut().find(|(used, _)| fits(*used)) {
             row
         } else {
-            if height + h > MAX_SIDE {
-                return None;
-            }
+            let next = height.checked_add(h).filter(|&end| end <= max_height)?;
             shelves.push((0, height));
-            height += h;
+            height = next;
             shelves.last_mut()?
         };
         positions.push([row.0, row.1]);
-        row.0 += w;
+        row.0 = row.0.checked_add(w)?;
         width = width.max(row.0);
     }
     Some((width, height, positions))
+}
+
+/// Bytes in a `width`×`height` RGBA8 image, checked in `u64` before narrowing to `usize`.
+pub(crate) fn rgba_byte_len(width: u32, height: u32) -> Result<usize, String> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| format!("a {width}x{height} RGBA image does not fit in memory"))
+}
+
+/// Byte offset of pixel (`x`, `y`) in an RGBA8 image `stride` pixels wide, checked in `u64`.
+pub(crate) fn rgba_byte_offset(x: u32, y: u32, stride: u32) -> Result<usize, String> {
+    u64::from(y)
+        .checked_mul(u64::from(stride))
+        .and_then(|row| row.checked_add(u64::from(x)))
+        .and_then(|px| px.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| format!("pixel ({x}, {y}) at stride {stride} is out of range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rgba_byte_len, rgba_byte_offset};
+
+    #[test]
+    fn rgba_sizes_and_offsets_are_checked_without_allocating() {
+        assert_eq!(rgba_byte_len(4096, 4096), Ok(64 * 1024 * 1024));
+        assert_eq!(rgba_byte_offset(3, 2, 10), Ok((2 * 10 + 3) * 4));
+        // Past u64: refused on every target.
+        assert!(rgba_byte_len(u32::MAX, u32::MAX).is_err());
+        assert!(rgba_byte_offset(u32::MAX, u32::MAX, u32::MAX).is_err());
+        // Exactly 4 GiB: representable only with a 64-bit usize.
+        let four_gib = rgba_byte_len(65_536, 16_384);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(four_gib, Ok(1 << 32));
+        #[cfg(target_pointer_width = "32")]
+        assert!(four_gib.is_err());
+    }
 }

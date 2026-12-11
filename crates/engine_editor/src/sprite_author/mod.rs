@@ -331,6 +331,9 @@ impl Panel {
             && let Some(d) = self.docs.get_mut(key)
         {
             ui.label(d.doc.source());
+            for warning in d.preview.iter().flat_map(Preview::webgl2_warnings) {
+                ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
+            }
             if native(d.doc.source()) {
                 layout::native(ui, &mut d.definition, d.preview.as_ref());
             } else {

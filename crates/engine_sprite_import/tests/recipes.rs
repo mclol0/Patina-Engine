@@ -135,7 +135,9 @@ fn provenance_paths_versions_duplicates_and_source_budgets_are_validated() {
     assert!(r.validate().is_err());
     r.sources.pop();
     assert!(catalog(&r, |_| Ok(vec![0; 25])).is_err());
-    assert!(catalog(&r, |_| Ok(png(2049, 1, 4))).is_err());
+    // Sources may exceed the WebGL2 side, up to the WebGPU and desktop side.
+    assert!(catalog(&r, |_| Ok(png(2049, 1, 4))).is_ok());
+    assert!(catalog(&r, |_| Ok(png(4097, 1, 4))).is_err());
     let mut value = serde_json::to_value(&r).unwrap();
     value["version"] = json!(2);
     assert!(Recipe::from_json(value.to_string().as_bytes()).is_err());
@@ -282,4 +284,32 @@ fn layered_psd_recipes_support_merged_combos_per_layer_frames_hitboxes_and_sheet
     }))
     .unwrap();
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn atlases_that_fit_webgl2_stay_within_it_and_larger_frames_use_the_webgpu_side() {
+    use engine_sprite_import::{MAX_SIDE_WEBGL2, exceeds_webgl2_texture_side};
+    // Three 1024x1024 frames pack smallest as 3072x1024, but 2048x2048 fits every backend.
+    let r: Recipe = serde_json::from_value(json!({"version":1,"id":"tiles","name":"Tiles","sources":[
+        {"id":"a","path":"a.png"},{"id":"b","path":"b.png"},{"id":"c","path":"c.png"}],"layout":{"kind":"images"}}))
+    .unwrap();
+    let tile = png(1024, 1024, 5);
+    let cooked = cook(&r, |_| Ok(tile.clone())).unwrap();
+    assert!(
+        cooked.width <= MAX_SIDE_WEBGL2 && cooked.height <= MAX_SIDE_WEBGL2,
+        "{}x{}",
+        cooked.width,
+        cooked.height
+    );
+    assert!(!exceeds_webgl2_texture_side(cooked.width, cooked.height));
+
+    // A frame wider than the WebGL2 side cooks on the WebGPU and desktop side, pixel for pixel.
+    let r: Recipe =
+        serde_json::from_value(json!({"version":1,"id":"banner","name":"Banner","sources":[
+        {"id":"wide","path":"wide.png"}],"layout":{"kind":"images"}}))
+        .unwrap();
+    let cooked = cook(&r, |_| Ok(png(2560, 8, 9))).unwrap();
+    assert_eq!((cooked.width, cooked.height), (2560, 8));
+    assert!(exceeds_webgl2_texture_side(cooked.width, cooked.height));
+    assert_eq!(packed_pixel(&cooked, 0, 2559, 3), [255, 3, 9, 255]);
 }

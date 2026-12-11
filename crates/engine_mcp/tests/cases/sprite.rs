@@ -1146,3 +1146,60 @@ fn audio_emitters_discover_validate_edit_undo_and_export_over_stdio() {
     assert_eq!(audio["near_px"], 24.0);
     assert_eq!(audio["far_px"], 180.0);
 }
+
+#[test]
+fn an_atlas_past_the_webgl2_side_is_reported_to_agents_and_studio() {
+    let root = project();
+    let mut wide = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut wide, 2304, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![200; 2304 * 4 * 4]).unwrap();
+    }
+    fs::write(root.path().join("banner.png"), wide).unwrap();
+    let mut client = Client::new(root.path(), true);
+    let stage = client.call(
+        "sprite_import_stage",
+        json!({"name":"banner","paths":["banner.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap();
+    let preview = client.call(
+        "sprite_import_edit",
+        json!({"source":source,"expected_revision":"0","dry_run":true,
+            "edit":{"op":"replace","definition":stage["definition"]}}),
+        true,
+    )["preview"]
+        .clone();
+    assert_eq!(preview["pages"][0]["size"], json!([2304, 4]));
+    assert_eq!(preview["pages"][0]["webgl2_fallback_exceeded"], true);
+    let warning = preview["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("2304x4") && warning.contains("WebGL2"),
+        "{warning}"
+    );
+
+    // Studio shows the same notes from the same preview.
+    let studio =
+        SpriteDocument::stage_project_files(root.path(), "banner", &["banner.png".into()]).unwrap();
+    assert_eq!(studio.preview().unwrap().webgl2_warnings(), [warning]);
+
+    // A page within the WebGL2 side carries no note.
+    let small = client.call(
+        "sprite_import_stage",
+        json!({"name":"sailor","paths":["idle.png"]}),
+        true,
+    );
+    let small_source = small["source"].as_str().unwrap();
+    let small_preview = client.call(
+        "sprite_import_edit",
+        json!({"source":small_source,"expected_revision":"0","dry_run":true,
+            "edit":{"op":"replace","definition":small["definition"]}}),
+        true,
+    )["preview"]
+        .clone();
+    assert_eq!(small_preview["pages"][0]["webgl2_fallback_exceeded"], false);
+    assert_eq!(small_preview["warnings"], json!([]));
+}

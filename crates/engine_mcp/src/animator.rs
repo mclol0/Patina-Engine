@@ -80,10 +80,24 @@ pub(crate) fn read(
                 "choose an in-frame image region containing 1..65536 pixels".into(),
             ));
         }
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        // Checked in u64 before narrowing: the region is at most 256x256, but the image's
+        // stride is not bounded here.
+        let bytes = |px: u64| px.checked_mul(4).and_then(|b| usize::try_from(b).ok());
+        let span = bytes(u64::from(w)).ok_or_else(|| issue("region too wide".into()))?;
+        let mut rgba = Vec::with_capacity(
+            bytes(u64::from(w) * u64::from(h)).ok_or_else(|| issue("region too large".into()))?,
+        );
         for row in y..y + h {
-            let i = ((row * im.width + x) * 4) as usize;
-            rgba.extend_from_slice(&im.rgba8[i..i + (w * 4) as usize]);
+            let pixels = u64::from(row)
+                .checked_mul(u64::from(im.width))
+                .and_then(|p| p.checked_add(u64::from(x)));
+            let Some(row_bytes) = pixels
+                .and_then(bytes)
+                .and_then(|i| im.rgba8.get(i..i.checked_add(span)?))
+            else {
+                return Err(issue("image region lies outside the decoded image".into()));
+            };
+            rgba.extend_from_slice(row_bytes);
         }
         let mut png = Vec::new();
         {

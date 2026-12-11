@@ -20,7 +20,18 @@ const MAX_FRAMES: usize = 4096;
 const MAX_PICKS: usize = 16_384;
 pub const MAX_SOURCE_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_RECIPE_BYTES: usize = 1024 * 1024;
-pub const MAX_SIDE: u32 = 2048;
+/// Largest sprite source side and packed atlas side: the WebGPU and desktop budget.
+pub const MAX_SIDE: u32 = 4096;
+/// The texture side every WebGL2 device supports. Atlases that fit are packed within it; larger
+/// ones are reported (see [`exceeds_webgl2_texture_side`]) because a WebGL2 fallback device may
+/// not be able to draw them.
+pub const MAX_SIDE_WEBGL2: u32 = 2048;
+
+/// Whether a `width`×`height` texture is larger than every WebGL2 device is required to accept.
+#[must_use]
+pub const fn exceeds_webgl2_texture_side(width: u32, height: u32) -> bool {
+    width > MAX_SIDE_WEBGL2 || height > MAX_SIDE_WEBGL2
+}
 
 fn duration() -> u32 {
     100
