@@ -14,6 +14,8 @@
 //! - [`SpriteAnimationPlugin`] advances players in `FixedUpdate` and writes the current frame
 //!   into each entity's `engine_render::Sprite` (image, source rect, pivot, flips).
 
+mod actor;
+pub use actor::{drive_actor, stop_actor};
 #[cfg(feature = "animator")]
 pub mod animator;
 mod aseprite;

@@ -9,7 +9,7 @@ use engine::{
         Camera2d, RenderPlugin, Rig2dPlugin, SplineTerrain2dPlugin, particles::ParticlePlugin,
     },
     scene_sdk::{ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT},
-    sprite::SpriteAnimationPlugin,
+    sprite::{SpriteAnimationPlugin, drive_actor, stop_actor},
     tilemap::TilemapPlugin,
 };
 #[cfg(not(target_family = "wasm"))]
@@ -127,7 +127,7 @@ fn interact(world: &mut World, res: &mut Resources) {
         axis(KeyCode::ArrowDown, KeyCode::ArrowUp) + axis(KeyCode::KeyS, KeyCode::KeyW),
     )
     .normalize_or_zero();
-    let speed = 96. * res.get::<Time>().unwrap().fixed_delta_secs();
+    let dt = res.get::<Time>().unwrap().fixed_delta_secs();
     let Some(cast) = res.get_mut::<Cast>() else {
         return;
     };
@@ -139,11 +139,17 @@ fn interact(world: &mut World, res: &mut Resources) {
         return;
     }
     let active_actor = cast.actors[cast.active];
-    let mut listener_pos = None;
-    if let Ok(mut t) = world.get::<&mut Transform>(active_actor) {
-        t.position += (movement * speed).extend(0.);
-        listener_pos = Some((t.position.x, t.position.y));
+    // Actors with solid hitboxes or colliders move through physics, so walls stop them.
+    for (i, &actor) in cast.actors.iter().enumerate() {
+        if i != cast.active {
+            stop_actor(world, actor);
+        }
     }
+    drive_actor(world, active_actor, movement * 96., dt);
+    let listener_pos = world
+        .get::<&Transform>(active_actor)
+        .ok()
+        .map(|t| (t.position.x, t.position.y));
     if let Some((lx, ly)) = listener_pos {
         res.insert(AudioListener2d::from_xy(lx, ly));
     }

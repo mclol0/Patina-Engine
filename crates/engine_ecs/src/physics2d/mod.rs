@@ -84,6 +84,19 @@ pub struct Collider2d {
 #[derive(Debug, Clone, Default)]
 pub struct ColliderParts2d(pub Vec<(u16, Collider2d)>);
 
+impl ColliderParts2d {
+    /// The smallest box around every solid part, relative to the entity pivot; `None` when no
+    /// part is solid.
+    #[must_use]
+    pub fn solid_bounds(&self) -> Option<Aabb2d> {
+        self.0
+            .iter()
+            .filter(|(_, c)| c.kind == CollisionKind::Solid)
+            .map(|(_, c)| c.bounds)
+            .reduce(Aabb2d::union)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColliderId {
     Entity(Entity),
