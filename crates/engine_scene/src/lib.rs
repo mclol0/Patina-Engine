@@ -36,6 +36,7 @@ pub mod project;
 mod project_prefabs;
 mod proxy;
 pub mod registry;
+pub mod rig2d;
 #[cfg(feature = "save")]
 pub mod save_edit;
 pub mod sorting_mask;

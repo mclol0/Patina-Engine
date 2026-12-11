@@ -167,3 +167,7 @@ required-features = ["materials", "tilemap", "input"]
 [[example]]
 name = "sprite_masks"
 required-features = ["render", "input"]
+
+[[example]]
+name = "puppet_workshop"
+required-features = ["render", "input"]

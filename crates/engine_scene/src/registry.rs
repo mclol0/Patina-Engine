@@ -346,6 +346,7 @@ impl ComponentRegistry {
         reg.register(crate::lights2d::spot_descriptor());
         reg.register(crate::particles::descriptor());
         reg.register(crate::audio_emitter::descriptor());
+        reg.register(crate::rig2d::descriptor());
         reg
     }
 

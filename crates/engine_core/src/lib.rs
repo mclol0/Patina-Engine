@@ -26,6 +26,7 @@ pub mod particles;
 pub mod profiling;
 pub mod render_types;
 pub mod resources;
+pub mod rig2d;
 pub mod scene;
 pub mod sprite_hitboxes;
 pub mod storage;
@@ -66,6 +67,11 @@ pub use render_types::{
     Visibility, YSort,
 };
 pub use resources::Resources;
+pub use rig2d::{
+    Affine2d, Bone2d, BoneKey2d, BonePose2d, IkConstraint2d, IkKey2d, ResolvedAttachment2d,
+    ResolvedIk2d, ResolvedSkinMesh2d, Rig2dConfig, RigClip2d, RigPose2d, RigSlot2d, SkinMesh2d,
+    SkinVertex2d, SkinnedVertex2d, SlotKey2d, SpriteAttachment2d,
+};
 pub use scene::{Scene, SceneCommand, SceneStack};
 pub use storage::{LocalStorage, StorageError};
 pub use time::Time;

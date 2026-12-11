@@ -122,6 +122,7 @@ pub use transitions::{ScreenTransition, TransitionDirection, TransitionKind};
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 mod renderer;
+pub mod rig2d;
 mod scene_cache;
 mod scene_target;
 mod shadow;
@@ -201,6 +202,7 @@ pub use renderer::{
     ExternalTarget, RenderFrameStats, RenderTarget, Renderer, SceneCacheStats,
     encode_world_2d_pass, encode_world_2d_pass_split, render_system,
 };
+pub use rig2d::{Rig2dPlugin, step_rigs_2d, sync_rigs_2d};
 pub use scene_target::SceneTarget;
 pub use shadow::{
     CasterShadow, OpaqueBounds, SHADOW_MASK_FORMAT, ShadowResolveUniform, caster_shadow,

@@ -560,6 +560,8 @@ pub struct LivePieRuntime {
     pub dynamics_accum: f32,
     /// Monotonic `60 Hz` step counter for optional dynamic physics in Play mode.
     pub dynamics_tick: u64,
+    /// Accumulated seconds toward the next `60 Hz` 2D skeletal rig tick.
+    pub rig_accum: f32,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
     pub next_intent_seq: u64,
     /// Latest dialogue cue `(speaker, text)` emitted by a `.pscript` handler during Play.
@@ -3682,6 +3684,7 @@ impl StudioState {
             fixed_tick_accum: 0.0,
             dynamics_accum: 0.0,
             dynamics_tick: 0,
+            rig_accum: 0.0,
             next_intent_seq: 1,
             scripted_dialogue: None,
             discarded_edit_notice: None,
@@ -3892,6 +3895,23 @@ impl StudioState {
                     &mut pie.session.app.resources,
                 );
                 pie.dynamics_tick = pie.dynamics_tick.saturating_add(1);
+            }
+        }
+
+        // Advance any 2D skeletal rigs at 60 Hz inside the isolated PIE fork.
+        {
+            const RIG_STEP: f32 = 1.0 / 60.0;
+            pie.rig_accum += dt;
+            while pie.rig_accum + 1e-6 >= RIG_STEP {
+                pie.rig_accum = (pie.rig_accum - RIG_STEP).max(0.0);
+                for rig in pie
+                    .session
+                    .world_mut()
+                    .query_mut::<&mut engine_core::Rig2dConfig>()
+                    .into_iter()
+                {
+                    rig.advance_tick();
+                }
             }
         }
 

@@ -102,10 +102,10 @@ pub mod prelude {
         EventSeqGenerator, Events, GlobalTransform, InheritedVisibility, JobCancelToken, JobError,
         JobHandle, JobPool, LocalStorage, MAX_MASK_CHANNEL, MainThreadQueue, MaskInteraction,
         ParticleBlendMode, ParticleEmitterConfig2d, Plugin, PreviousTransform, RenderLayer,
-        Resources, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent, SimTick,
-        SortingGroup, SpriteMask, SpriteMaskInteraction, Stage, Time, Transform, ViewportConfig,
-        Visibility, WasmThreadingCapability, WorkerBackendKind, World, WorldClock, WorldTime,
-        YSort,
+        Resources, Rig2dConfig, ScalingMode, Scene, SceneStack, SeqDeduper, SequencedEvent,
+        SimTick, SortingGroup, SpriteMask, SpriteMaskInteraction, Stage, Time, Transform,
+        ViewportConfig, Visibility, WasmThreadingCapability, WorkerBackendKind, World, WorldClock,
+        WorldTime, YSort,
     };
     pub use crate::ecs::{HierarchyPlugin, Name, NetEntityId, NetEntityMap, Parent};
 

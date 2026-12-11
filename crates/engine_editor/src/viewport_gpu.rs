@@ -2565,6 +2565,8 @@ impl WgpuViewportRenderer {
                         [78, 214, 198, 240]
                     } else if resolved.contains_key(crate::physics_gizmos::RIGID_BODY_COMPONENT) {
                         [128, 176, 248, 220]
+                    } else if resolved.contains_key(engine_scene::rig2d::COMPONENT) {
+                        [244, 114, 182, 230]
                     } else {
                         [218, 138, 82, 235]
                     };

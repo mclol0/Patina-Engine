@@ -30,6 +30,8 @@ mod media_editor;
 mod physics_gizmos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod replay;
+#[cfg(not(target_family = "wasm"))]
+mod rig_gizmos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 #[cfg(not(target_arch = "wasm32"))]

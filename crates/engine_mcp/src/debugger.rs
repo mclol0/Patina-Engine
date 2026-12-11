@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_core::{EventReader, Time, Transform, ViewportConfig, World};
+use engine_core::{EventReader, Rig2dConfig, Time, Transform, ViewportConfig, World};
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
     debug_pins::{
@@ -306,6 +306,9 @@ impl IsolatedSim {
                 }));
             }
         }
+        for rig in self.preview.world_mut().query_mut::<&mut Rig2dConfig>() {
+            rig.advance_tick();
+        }
         engine_ecs::propagate_transforms_and_visibility(
             &mut self.preview.app.world,
             &mut self.preview.app.resources,
@@ -315,6 +318,7 @@ impl IsolatedSim {
 
     fn canonical_state_value(&self) -> Value {
         let mut entities = BTreeMap::new();
+        let mut rigs = BTreeMap::new();
         for (id, &e) in &self.preview.map.scene_to_ecs {
             if let Ok(t) = self.preview.world().get::<&Transform>(e) {
                 entities.insert(
@@ -325,13 +329,29 @@ impl IsolatedSim {
                         t.scale.to_array().map(f32::to_bits),
                     ]),
                 );
+                if let Ok(rig) = self.preview.world().get::<&Rig2dConfig>(e)
+                    && rig.enabled
+                    && rig.validate().is_ok()
+                {
+                    let pose = rig.evaluate(t.xy(), t.rotation_2d(), rig.playback_tick);
+                    rigs.insert(id.0, pose.canonical_digest());
+                }
             }
         }
-        json!({
-            "tick": self.tick,
-            "hz": self.hz,
-            "entities": entities,
-        })
+        if rigs.is_empty() {
+            json!({
+                "tick": self.tick,
+                "hz": self.hz,
+                "entities": entities,
+            })
+        } else {
+            json!({
+                "tick": self.tick,
+                "hz": self.hz,
+                "entities": entities,
+                "rigs": rigs,
+            })
+        }
     }
 
     fn state_digest(&self) -> Result<String, String> {
@@ -535,6 +555,78 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                         t.xy() - focus + half,
                         Vec2::splat(ts.max(8.0)),
                         [240, 200, 72, 255],
+                    );
+                }
+            }
+        }
+        for &e in sim.preview.map.scene_to_ecs.values() {
+            if let Ok(t) = sim.preview.world().get::<&Transform>(e)
+                && let Ok(rig) = sim.preview.world().get::<&Rig2dConfig>(e)
+                && rig.enabled
+                && rig.validate().is_ok()
+            {
+                let pose = rig.evaluate(t.xy(), t.rotation_2d(), rig.playback_tick);
+                for mesh in &pose.meshes {
+                    let color = [
+                        (mesh.tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (mesh.tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (mesh.tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ];
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        if let (Some(a), Some(b), Some(c)) = (
+                            mesh.vertices.get(tri[0] as usize),
+                            mesh.vertices.get(tri[1] as usize),
+                            mesh.vertices.get(tri[2] as usize),
+                        ) {
+                            let pa = a.position - focus + half;
+                            let pb = b.position - focus + half;
+                            let pc = c.position - focus + half;
+                            draw_line(&mut img, pa, pb, color);
+                            draw_line(&mut img, pb, pc, color);
+                            draw_line(&mut img, pc, pa, color);
+                        }
+                    }
+                }
+                for att in &pose.attachments {
+                    let color = [
+                        (att.tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (att.tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (att.tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ];
+                    let pts = att.corners.map(|c| c - focus + half);
+                    for i in 0..4 {
+                        draw_line(&mut img, pts[i], pts[(i + 1) % 4], color);
+                    }
+                }
+                for bone in &pose.bones {
+                    let p0 = bone.world_pos - focus + half;
+                    let p1 = bone.tip_pos - focus + half;
+                    draw_line(&mut img, p0, p1, [180, 230, 255, 255]);
+                    draw_rect(
+                        &mut img,
+                        p0 - Vec2::splat(1.0),
+                        Vec2::splat(3.0),
+                        [180, 230, 255, 255],
+                    );
+                }
+                for ik in &pose.ik_targets {
+                    if !ik.enabled {
+                        continue;
+                    }
+                    let pt = ik.world_target - focus + half;
+                    draw_line(
+                        &mut img,
+                        pt - Vec2::new(4.0, 0.0),
+                        pt + Vec2::new(4.0, 0.0),
+                        [244, 114, 182, 255],
+                    );
+                    draw_line(
+                        &mut img,
+                        pt - Vec2::new(0.0, 4.0),
+                        pt + Vec2::new(0.0, 4.0),
+                        [244, 114, 182, 255],
                     );
                 }
             }
