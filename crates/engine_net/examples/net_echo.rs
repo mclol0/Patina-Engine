@@ -34,8 +34,8 @@ mod native {
     use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::webtransport_server::WebTransportServerConfig;
     use engine_net::{
-        Lane, MAX_DATAGRAM_BYTES, PeerId, QuicServerAdapter, QuicServerConfig, TransportAdapter,
-        TransportEvent, WsServerAdapter, WsServerConfig,
+        Lane, MAX_DATAGRAM_BYTES, NetError, PeerId, QuicServerAdapter, QuicServerConfig,
+        TransportAdapter, TransportEvent, WsServerAdapter, WsServerConfig,
     };
     use serde_json::json;
     use std::io::{BufRead, Write};
@@ -146,6 +146,8 @@ mod native {
                         stall.push(peer);
                     } else if lane.is_reliable() && payload == b"flood-in" {
                         flood(transport, peer, name);
+                    } else if lane.is_reliable() && payload == b"flood-big" {
+                        flood_big(transport, peer, name);
                     } else if let Err(e) = transport.send(peer, lane, &payload) {
                         emit(
                             &json!({ "event": "send_failed", "transport": name, "error": e.to_string() }),
@@ -185,6 +187,45 @@ mod native {
         emit(&json!({
             "event": "flood_sent", "transport": name, "datagrams_sent": datagrams_sent,
             "datagrams_failed": datagrams_failed, "reliable_failed": reliable_failed,
+        }));
+    }
+
+    /// Send `peer` eighty 60 KiB reliable messages (4.7 MiB, past a client's 4 MiB inbound
+    /// queue), waiting out the bounded write buffer, until it is sent or the peer is gone.
+    fn flood_big(transport: &mut dyn TransportAdapter, peer: PeerId, name: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut sent = 0u32;
+        let mut stopped = None;
+        'messages: for i in 0..80u8 {
+            loop {
+                match transport.send(peer, Lane::GameplayReliable, &vec![i; 60 * 1024]) {
+                    Ok(()) => {
+                        sent += 1;
+                        break;
+                    }
+                    Err(NetError::QueueFull { .. }) if std::time::Instant::now() < deadline => {
+                        // Polling flushes the write buffer; report lifecycle events as usual.
+                        let mut events = Vec::new();
+                        transport.poll(0, &mut events);
+                        for event in events {
+                            if let TransportEvent::Disconnected { peer, reason } = event {
+                                emit(&json!({
+                                    "event": "disconnected", "transport": name,
+                                    "peer": peer.0, "reason": reason,
+                                }));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => {
+                        stopped = Some(e.to_string());
+                        break 'messages;
+                    }
+                }
+            }
+        }
+        emit(&json!({
+            "event": "flood_big_sent", "transport": name, "sent": sent, "stopped": stopped,
         }));
     }
 

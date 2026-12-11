@@ -62,6 +62,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        `MultiTransportAdapter<P, F>` (`multi_transport.rs`) so ONE `DedicatedServerHost` or
        `patina-net-server --ws-fallback-bind <addr>` can serve encrypted Native QUIC TLS 1.3 and
        degraded WebSocket fallback peers simultaneously in one authoritative world.
+       - **Inbound limits:** a client holds at most 4096 received messages or 4 MiB for
+         `poll`. It refuses a message over 64 KiB + 1, natively and in the browser, where the
+         size is checked before the message is copied into Wasm memory. When the queue is full,
+         `WsFallbackAdapter` drops messages on unreliable lanes and counts them in
+         `packets_dropped_stale`. A reliable message it cannot keep ends the connection with
+         "inbound queue overflow" rather than vanishing. A plain `WsClient`, whose messages need
+         not carry a lane byte, ends the connection on any overflow.
        - **Reconnect:** with `WsConfig::auto_reconnect`, `WsClient` replaces a closed socket
          after `compute_backoff_ms` (doubling from `initial_backoff_ms` up to
          `max_backoff_ms`), natively and in the browser alike, reporting

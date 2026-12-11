@@ -24,7 +24,10 @@
 //     and eight 48 KiB reliable messages. No poll returns more datagrams than the queue holds,
 //     every reliable message arrives whole and in order, readers waiting for queue room set
 //     almost no timers, and the session goes on working.
-// 11. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
+// 11. A WebSocket page that stops polling while the server sends 4.7 MiB of reliable messages:
+//     past its 4 MiB inbound queue the client closes with "inbound queue overflow" instead of
+//     losing a message, with no page error and no open handle.
+// 12. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
 //     again; disconnecting while a reconnect is pending cancels its timer and frees everything.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
@@ -335,6 +338,30 @@ async function floodInPage({port, pin}) {
     return out;
 }
 
+// See item 11 above.
+async function wsOverflowInPage({wsPort}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const probe = new wasm.WsProbe(`ws://127.0.0.1:${wsPort}/`);
+    const out = {events: []};
+    const take = () => {
+        for (const e of probe.poll()) {
+            if (e.kind === 'message') out.messages = (out.messages ?? 0) + 1;
+            else out.events.push(e.kind === 'disconnected' ? `disconnected: ${e.detail}` : e.kind);
+        }
+    };
+    for (let i = 0; i < 500 && !out.events.includes('connected'); i++) { take(); await sleep(10); }
+    probe.send(0, new TextEncoder().encode('flood-big'));
+    // Not polling, as a game whose tab is in the background.
+    await sleep(3000);
+    for (let i = 0; i < 100 && !out.events.some(e => e.startsWith('disconnected')); i++) { take(); await sleep(10); }
+    await sleep(200);
+    out.handles = wasm.open_handles();
+    probe.free();
+    return out;
+}
+
 // WebSocket reconnect: a client the server drops reconnects after its backoff and echoes on the
 // new session; a disconnect while a reconnect is pending cancels it and releases everything.
 async function reconnectInPage({wsPort}) {
@@ -557,6 +584,27 @@ try {
                 flood.error = String(error?.stack || error);
                 flood.serverLines = server.lines.slice(floodFrom).filter(e => e.event !== 'message').slice(0, 10);
             }
+            const overflow = {};
+            results[name].websocketOverflow = overflow;
+            try {
+                const before = server.lines.length;
+                const page = await openPage(browser, ALLOWED);
+                Object.assign(overflow, await page.page.evaluate(wsOverflowInPage, {wsPort}));
+                await new Promise(r => setTimeout(r, 300));
+                overflow.server = server.lines.slice(before).find(e => e.event === 'flood_big_sent');
+                overflow.pageErrors = page.errors;
+                await page.context.close();
+                assert.equal(overflow.events[0], 'connected', JSON.stringify(overflow.events));
+                assert.match(overflow.events[1] ?? '', /disconnected: inbound queue overflow/, JSON.stringify(overflow.events));
+                assert.equal(overflow.events.length, 2, JSON.stringify(overflow.events));
+                assert.ok(overflow.messages < 80, `${overflow.messages} messages kept`);
+                assert.equal(overflow.handles, 0, 'the closed socket kept its handles');
+                assert.deepEqual(overflow.pageErrors, []);
+                overflow.pass = true;
+            } catch (error) {
+                overflow.pass = false;
+                overflow.error = String(error?.stack || error);
+            }
             const reconnect = {};
             results[name].websocketReconnect = reconnect;
             try {
@@ -624,5 +672,5 @@ try {
     refusedPages.server.close();
 }
 console.log(JSON.stringify(results, null, 2));
-const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'earlyClose', 'inboundFlood', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'earlyClose', 'inboundFlood', 'websocketOverflow', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
 process.exit(passed ? 0 : 1);

@@ -23,6 +23,8 @@ pub struct WsFallbackAdapter {
     unreliable_soft_cap: usize,
     stats: TransportStats,
     reconnecting_attempt: Option<u32>,
+    /// `client.dropped_inbound()` already counted in `stats`.
+    dropped_inbound_seen: u64,
 }
 
 impl WsFallbackAdapter {
@@ -32,6 +34,8 @@ impl WsFallbackAdapter {
         let unreliable_soft_cap = (max_queue / 2).max(2);
         let url = config.url.clone();
         let mut client = WsClient::new();
+        // Frames carry a lane byte, so a full inbound queue sheds stale unreliable ones.
+        client.shed_unreliable_lanes();
         client.connect(config);
         Self {
             peer,
@@ -44,6 +48,7 @@ impl WsFallbackAdapter {
                 ..TransportStats::default()
             },
             reconnecting_attempt: None,
+            dropped_inbound_seen: 0,
         }
     }
 
@@ -115,6 +120,12 @@ impl TransportAdapter for WsFallbackAdapter {
                 NetEvent::Error(_) => {}
             }
         }
+        let dropped = self.client.dropped_inbound();
+        self.stats.packets_dropped_stale = self
+            .stats
+            .packets_dropped_stale
+            .saturating_add(dropped.saturating_sub(self.dropped_inbound_seen));
+        self.dropped_inbound_seen = dropped;
     }
 
     fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
@@ -1164,6 +1175,117 @@ mod tests {
             client.send(PeerId(1), Lane::GameplayReliable, b"x"),
             Err(NetError::Disconnected { .. })
         ));
+    }
+
+    /// A fallback client that is not polled sheds the server's unreliable messages and stays
+    /// connected; when reliable messages overflow its queue it disconnects with the reason
+    /// rather than lose them.
+    #[test]
+    fn an_unpolled_fallback_client_sheds_datagrams_and_disconnects_on_reliable_overflow() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut server_events = Vec::new();
+        let mut client_events = Vec::new();
+        let peer = loop {
+            assert!(std::time::Instant::now() < deadline, "no connection");
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut client_events);
+            if let Some(TransportEvent::Connected { peer, .. }) = server_events.first() {
+                break *peer;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        // Send `count` messages, waiting out the server's bounded write buffer, without
+        // polling the client.
+        let mut send_all = |server: &mut WsServerAdapter, lane: Lane, len: usize, count: u32| {
+            for i in 0..count {
+                let payload = vec![u8::try_from(i % 251).unwrap(); len];
+                loop {
+                    assert!(std::time::Instant::now() < deadline, "send {i} never fit");
+                    match server.send(peer, lane, &payload) {
+                        Ok(()) => break,
+                        Err(NetError::QueueFull { .. }) => {
+                            server.poll(0, &mut server_events);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Paced, so the server's own backlog shedding leaves well over the client's 4096 to
+        // arrive.
+        for _ in 0..60 {
+            if let Err(e) = send_all(&mut server, Lane::StateUnreliable, 8, 100) {
+                let mut seen = Vec::new();
+                client.poll(0, &mut seen);
+                let kinds: Vec<String> = seen
+                    .iter()
+                    .filter(|e| !matches!(e, TransportEvent::Message { .. }))
+                    .map(|e| format!("{e:?}"))
+                    .collect();
+                panic!("{e}: client saw {kinds:?}, {} messages", seen.len());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let arrived = 6_000 - server.stats().packets_dropped_stale;
+        assert!(arrived > 4_200, "only {arrived} datagrams left the server");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        client_events.clear();
+        client.poll(0, &mut client_events);
+        let datagrams = client_events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Message { .. }))
+            .count();
+        assert!(
+            datagrams <= crate::MAX_WS_INBOUND_EVENTS && datagrams > 0,
+            "{datagrams}"
+        );
+        assert!(client.stats().packets_dropped_stale > 0);
+        assert!(client.is_connected());
+
+        // 80 messages of 60 KiB are more than the 4 MiB the client holds.
+        let _ = send_all(&mut server, Lane::GameplayReliable, 60 * 1024, 80);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        client_events.clear();
+        while !client_events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline, "no disconnect");
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let reason = client_events
+            .iter()
+            .find_map(|e| match e {
+                TransportEvent::Disconnected { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(reason.contains("inbound queue overflow"), "{reason}");
+        let delivered = client_events
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Message { .. }))
+            .count();
+        assert!(delivered < 80, "{delivered}");
     }
 
     /// With `auto_reconnect`, a client the server drops reports the disconnect, reports its

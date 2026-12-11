@@ -201,27 +201,88 @@ pub fn compute_backoff_ms(attempt: u32, initial_ms: u64, max_ms: u64) -> u64 {
         .min(max_ms.max(initial_ms))
 }
 
-/// Received events held before `drain_events`; further messages are dropped and counted.
+/// Received events held before `drain_events`; see [`MAX_WS_INBOUND_BYTES`] for what happens
+/// past it.
 pub const MAX_WS_INBOUND_EVENTS: usize = 4096;
+/// Bytes of received messages held before `drain_events`. Past this or
+/// [`MAX_WS_INBOUND_EVENTS`], a message on a Patina unreliable lane is dropped and counted (for a
+/// [`ws_adapter::WsFallbackAdapter`]); any other message ends the connection, since a WebSocket
+/// promises delivery and silently losing it would break that.
+pub const MAX_WS_INBOUND_BYTES: usize = 64 * MAX_RELIABLE_MESSAGE_BYTES;
+/// Largest message a client accepts: a reliable lane message plus its lane byte. A larger one
+/// ends the connection, as the native client's protocol limit does.
+pub const MAX_WS_MESSAGE_BYTES: usize = MAX_RELIABLE_MESSAGE_BYTES + 1;
 
 #[derive(Default)]
 struct SharedQueues {
     outbound: VecDeque<Vec<u8>>,
     inbound: VecDeque<NetEvent>,
+    /// Bytes of `NetEvent::Binary` messages in `inbound`.
+    inbound_bytes: usize,
     connected: bool,
     closing: bool,
     dropped_inbound: u64,
+    /// Messages start with a Patina lane byte, so unreliable ones may be shed when full.
+    shed_unreliable_lanes: bool,
+    /// Why the current connection must end; set when a message could not be kept.
+    fatal: Option<String>,
+}
+
+/// What [`SharedQueues::push_binary`] did with a message.
+#[derive(Debug, PartialEq, Eq)]
+enum Admitted {
+    Queued,
+    /// Dropped and counted: an unreliable-lane message with the queue full, or anything after
+    /// the connection was doomed.
+    Shed,
+    /// The connection must end, for the reason now in `fatal`.
+    Fatal,
 }
 
 impl SharedQueues {
-    /// Queue an event; past [`MAX_WS_INBOUND_EVENTS`] new messages are dropped, never lifecycle
-    /// events.
+    /// Queue a lifecycle event. These are never refused.
     fn push_inbound(&mut self, event: NetEvent) {
-        if matches!(event, NetEvent::Binary(_)) && self.inbound.len() >= MAX_WS_INBOUND_EVENTS {
-            self.dropped_inbound = self.dropped_inbound.saturating_add(1);
-            return;
-        }
         self.inbound.push_back(event);
+    }
+
+    /// Queue a received message within [`MAX_WS_INBOUND_EVENTS`] and [`MAX_WS_INBOUND_BYTES`].
+    fn push_binary(&mut self, message: Vec<u8>) -> Admitted {
+        if self.fatal.is_some() {
+            return Admitted::Shed;
+        }
+        if message.len() > MAX_WS_MESSAGE_BYTES {
+            self.fatal = Some(format!(
+                "websocket message of {} bytes exceeds the {MAX_WS_MESSAGE_BYTES}-byte limit",
+                message.len()
+            ));
+            return Admitted::Fatal;
+        }
+        let full = self.inbound.len() >= MAX_WS_INBOUND_EVENTS
+            || self.inbound_bytes.saturating_add(message.len()) > MAX_WS_INBOUND_BYTES;
+        if !full {
+            self.inbound_bytes += message.len();
+            self.inbound.push_back(NetEvent::Binary(message));
+            return Admitted::Queued;
+        }
+        let unreliable = self.shed_unreliable_lanes
+            && message
+                .first()
+                .and_then(|&code| Lane::from_wire(code))
+                .is_some_and(|lane| !lane.is_reliable());
+        if unreliable {
+            self.dropped_inbound = self.dropped_inbound.saturating_add(1);
+            return Admitted::Shed;
+        }
+        self.fatal = Some(format!(
+            "inbound queue overflow: more than {MAX_WS_INBOUND_EVENTS} messages or \
+             {MAX_WS_INBOUND_BYTES} bytes waiting for poll"
+        ));
+        Admitted::Fatal
+    }
+
+    /// A new connection starts with nothing doomed.
+    fn on_open(&mut self) {
+        self.fatal = None;
     }
 }
 
@@ -229,6 +290,8 @@ impl SharedQueues {
 pub struct WsClient {
     config: Option<WsConfig>,
     shared: Arc<Mutex<SharedQueues>>,
+    /// Applied to every connection; see [`Self::shed_unreliable_lanes`].
+    shed_unreliable_lanes: bool,
     /// The browser socket of the current connection (browser Wasm only).
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     web_socket: Option<u64>,
@@ -253,6 +316,7 @@ impl WsClient {
         Self {
             config: None,
             shared: Arc::new(Mutex::new(SharedQueues::default())),
+            shed_unreliable_lanes: false,
             #[cfg(all(target_family = "wasm", target_os = "unknown"))]
             web_socket: None,
         }
@@ -261,7 +325,10 @@ impl WsClient {
     /// Initiates a non-blocking WebSocket connection using `config`.
     pub fn connect(&mut self, config: WsConfig) {
         self.disconnect();
-        let shared = Arc::new(Mutex::new(SharedQueues::default()));
+        let shared = Arc::new(Mutex::new(SharedQueues {
+            shed_unreliable_lanes: self.shed_unreliable_lanes,
+            ..SharedQueues::default()
+        }));
         self.shared = Arc::clone(&shared);
         self.config = Some(config.clone());
 
@@ -304,7 +371,8 @@ impl WsClient {
         Ok(())
     }
 
-    /// Received messages dropped because [`MAX_WS_INBOUND_EVENTS`] were already waiting.
+    /// Unreliable-lane messages dropped because the inbound queue was full (only with
+    /// [`Self::shed_unreliable_lanes`]).
     pub fn dropped_inbound(&self) -> u64 {
         lock_or_recover(&self.shared).dropped_inbound
     }
@@ -341,7 +409,16 @@ impl WsClient {
     /// Drains newly received `NetEvent`s into the caller or `Events<NetEvent>`.
     pub fn drain_events(&self) -> Vec<NetEvent> {
         let mut guard = lock_or_recover(&self.shared);
+        guard.inbound_bytes = 0;
         guard.inbound.drain(..).collect()
+    }
+
+    /// Messages start with a Patina lane byte: when the inbound queue is full, drop those on
+    /// unreliable lanes (counted in [`Self::dropped_inbound`]) instead of ending the connection.
+    /// Applies to this connection and later ones.
+    pub fn shed_unreliable_lanes(&mut self) {
+        self.shed_unreliable_lanes = true;
+        lock_or_recover(&self.shared).shed_unreliable_lanes = true;
     }
 }
 
@@ -376,6 +453,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                             return;
                         }
                         g.connected = true;
+                        g.on_open();
                         g.push_inbound(NetEvent::Connected {
                             url: config.url.clone(),
                         });
@@ -421,7 +499,14 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
 
                         match socket.read() {
                             Ok(Message::Binary(b)) => {
-                                lock_or_recover(&shared).push_inbound(NetEvent::Binary(b.to_vec()));
+                                let mut g = lock_or_recover(&shared);
+                                if g.push_binary(b.to_vec()) == Admitted::Fatal {
+                                    let reason = g.fatal.clone().unwrap_or_default();
+                                    drop(g);
+                                    let _ = socket.close(None);
+                                    let _ = socket.flush();
+                                    break reason;
+                                }
                             }
                             Ok(Message::Close(frame)) => {
                                 break frame
@@ -493,7 +578,10 @@ pub fn open_browser_websockets() -> usize {
 /// `auto_reconnect`, a closed socket is replaced after `compute_backoff_ms`, as on native.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web_ws {
-    use super::{NetEvent, SharedQueues, WsConfig, compute_backoff_ms, lock_or_recover};
+    use super::{
+        Admitted, MAX_WS_MESSAGE_BYTES, NetEvent, SharedQueues, WsConfig, compute_backoff_ms,
+        lock_or_recover,
+    };
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -603,17 +691,40 @@ mod web_ws {
             }
             attempt_open.set(0);
             g.connected = true;
+            g.on_open();
             g.push_inbound(NetEvent::Connected { url: url.clone() });
             flush(id, &mut g);
         });
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
         let shared_msg = Arc::clone(&shared);
+        let ws_msg = ws.clone();
         let on_msg =
             Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
-                if let Ok(buffer) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                    lock_or_recover(&shared_msg).push_inbound(NetEvent::Binary(bytes));
+                let Ok(buffer) = e.data().dyn_into::<js_sys::ArrayBuffer>() else {
+                    return;
+                };
+                let mut g = lock_or_recover(&shared_msg);
+                // Check the size before copying into Wasm memory: the browser sets no limit.
+                let len = usize::try_from(buffer.byte_length()).unwrap_or(usize::MAX);
+                let admitted = if len > MAX_WS_MESSAGE_BYTES {
+                    if g.fatal.is_none() {
+                        g.fatal = Some(format!(
+                            "websocket message of {len} bytes exceeds the \
+                             {MAX_WS_MESSAGE_BYTES}-byte limit"
+                        ));
+                    }
+                    Admitted::Fatal
+                } else if g.fatal.is_some() {
+                    Admitted::Shed
+                } else {
+                    g.push_binary(js_sys::Uint8Array::new(&buffer).to_vec())
+                };
+                drop(g);
+                if admitted == Admitted::Fatal {
+                    // `onclose` reports the reason in `fatal`. Close reasons are capped at
+                    // 123 bytes, so the socket gets a short one.
+                    let _ = ws_msg.close_with_code_and_reason(4000, "patina: message refused");
                 }
             });
         ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
@@ -643,6 +754,7 @@ mod web_ws {
                 // Browsers hide why an upgrade failed (a refused origin's 403 included), and
                 // most closes carry no reason; say at least whether the socket ever opened.
                 let reason = match (e.reason(), was_connected) {
+                    _ if g.fatal.is_some() => g.fatal.clone().unwrap_or_default(),
                     (reason, _) if !reason.is_empty() => reason,
                     (_, true) => format!("websocket closed (code {})", e.code()),
                     (_, false) => format!(
@@ -898,6 +1010,67 @@ impl Plugin for NetPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(lane: u8, len: usize) -> Vec<u8> {
+        let mut frame = vec![0; len];
+        frame[0] = lane;
+        frame
+    }
+
+    /// Past the byte cap, a fallback client sheds unreliable-lane messages and keeps the
+    /// connection; a reliable one it cannot keep dooms the connection instead of vanishing.
+    #[test]
+    fn a_full_inbound_queue_sheds_unreliable_lanes_and_never_drops_reliable_ones() {
+        let mut q = SharedQueues {
+            shed_unreliable_lanes: true,
+            ..SharedQueues::default()
+        };
+        let big = MAX_RELIABLE_MESSAGE_BYTES + 1;
+        for _ in 0..MAX_WS_INBOUND_BYTES / big {
+            assert_eq!(q.push_binary(frame(1, big)), Admitted::Queued);
+        }
+        assert_eq!(q.push_binary(frame(2, big)), Admitted::Shed);
+        assert_eq!(q.dropped_inbound, 1);
+        assert!(q.fatal.is_none());
+        assert_eq!(q.push_binary(frame(1, big)), Admitted::Fatal);
+        assert!(
+            q.fatal
+                .as_deref()
+                .unwrap()
+                .contains("inbound queue overflow")
+        );
+        // Nothing more is queued for a doomed connection, and a new one starts clean.
+        assert_eq!(q.push_binary(frame(2, 8)), Admitted::Shed);
+        let queued = q.inbound.len();
+        q.on_open();
+        q.inbound.clear();
+        q.inbound_bytes = 0;
+        assert_eq!(q.push_binary(frame(1, big)), Admitted::Queued);
+        assert_eq!(queued, MAX_WS_INBOUND_BYTES / big);
+    }
+
+    /// The message count is capped too, and a plain `WsClient`, whose messages need not carry a
+    /// lane byte, never sheds: a full queue ends its connection.
+    #[test]
+    fn a_plain_client_never_sheds_and_the_message_count_is_capped() {
+        let mut q = SharedQueues::default();
+        for _ in 0..MAX_WS_INBOUND_EVENTS {
+            assert_eq!(q.push_binary(frame(2, 4)), Admitted::Queued);
+        }
+        assert_eq!(q.push_binary(frame(2, 4)), Admitted::Fatal);
+        assert_eq!(q.dropped_inbound, 0);
+    }
+
+    #[test]
+    fn an_oversized_message_dooms_the_connection() {
+        let mut q = SharedQueues::default();
+        assert_eq!(
+            q.push_binary(frame(1, MAX_WS_MESSAGE_BYTES + 1)),
+            Admitted::Fatal
+        );
+        assert!(q.fatal.as_deref().unwrap().contains("exceeds"));
+        assert!(q.inbound.is_empty());
+    }
 
     #[test]
     fn exponential_backoff_clamps_to_ceiling() {
