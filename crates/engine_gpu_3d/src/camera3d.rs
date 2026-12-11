@@ -188,7 +188,7 @@ pub fn normal_matrix_from_model(model: Mat4) -> [[f32; 3]; 3] {
     ]
 }
 
-/// Primary directional light (sun/moon) with orthographic shadow frustum parameters.
+/// Primary directional light (sun/moon) with 2-cascade texel-snapped orthographic CSM settings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DirectionalLight3d {
     /// Vector pointing *toward* the light source (normalized automatically).
@@ -197,12 +197,21 @@ pub struct DirectionalLight3d {
     pub color: [f32; 3],
     /// Linear radiant intensity multiplier.
     pub intensity: f32,
-    /// Half-width/height of the orthographic shadow map frustum in world units.
+    /// Half-width/height of Cascade 0 (near high-resolution shadow frustum) in world units.
     pub shadow_extent: f32,
+    /// Half-width/height of Cascade 1 (far wide shadow frustum) in world units.
+    pub shadow_far_extent: f32,
+    /// View-space depth where Cascade 0 blends into Cascade 1.
+    pub csm_split_distance: f32,
+    /// View-space depth where Cascade 1 fades out smoothly.
+    pub csm_max_distance: f32,
     /// Distance behind the shadow focus along `direction_to_light`.
     pub shadow_distance: f32,
     /// World-space shadow focus center (`f64`, shifted identically with camera-relative scenes).
     pub shadow_focus_world: [f64; 3],
+    /// Snap each cascade's orthographic origin to exact shadow-texel increments to prevent
+    /// edge swimming during smooth camera movement (default `true`).
+    pub stabilize_texels: bool,
 }
 
 impl Default for DirectionalLight3d {
@@ -211,9 +220,13 @@ impl Default for DirectionalLight3d {
             direction_to_light: [0.52, 0.86, 0.42],
             color: [1.0, 0.96, 0.88],
             intensity: 2.35,
-            shadow_extent: 6.5,
-            shadow_distance: 12.0,
+            shadow_extent: 4.5,
+            shadow_far_extent: 13.5,
+            csm_split_distance: 7.4,
+            csm_max_distance: 26.0,
+            shadow_distance: 14.0,
             shadow_focus_world: [0.0, 0.6, 0.0],
+            stabilize_texels: true,
         }
     }
 }
@@ -225,18 +238,63 @@ impl DirectionalLight3d {
         Vec3::from_array(self.direction_to_light).normalize_or(Vec3::Y)
     }
 
-    /// Orthographic light-space `proj * view` matrix in camera-relative coordinates (`[0, 1]` Z).
+    /// Computes a single camera-relative orthographic cascade `proj * view` matrix (`[0, 1]` Z)
+    /// with optional world-space texel-grid stabilization.
     #[must_use]
-    pub fn light_view_proj_camera_relative(&self, camera: &Camera3d) -> Mat4 {
+    pub fn cascade_view_proj_camera_relative(
+        &self,
+        camera: &Camera3d,
+        extent: f32,
+        shadow_tile_res: u32,
+    ) -> Mat4 {
         let dir = self.normalized_direction();
-        let focus = camera.relative_position(self.shadow_focus_world);
         let dist = self.shadow_distance.max(2.0);
-        let extent = self.shadow_extent.max(1.0);
-        let eye = focus + dir * dist;
-        let up = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
-        let view = look_at_rh(eye, focus, up);
+        let extent = extent.max(1.0);
+        let up_hint = if dir.y.abs() > 0.97 { Vec3::Z } else { Vec3::Y };
+        // Light basis (f = -dir looks FROM eye TOWARD focus; right = f x up; true_up = right x f).
+        let f = -dir;
+        let right = f.cross(up_hint).normalize_or(Vec3::X);
+        let true_up = right.cross(f).normalize_or(Vec3::Y);
+
+        let mut focus_rel = camera.relative_position(self.shadow_focus_world);
+        if self.stabilize_texels && shadow_tile_res > 0 {
+            let texel_world = (2.0 * f64::from(extent)) / f64::from(shadow_tile_res);
+            // Project world-space focus onto light right/up in f64 and snap to integer texels!
+            let lx = self.shadow_focus_world[0] * f64::from(right.x)
+                + self.shadow_focus_world[1] * f64::from(right.y)
+                + self.shadow_focus_world[2] * f64::from(right.z);
+            let ly = self.shadow_focus_world[0] * f64::from(true_up.x)
+                + self.shadow_focus_world[1] * f64::from(true_up.y)
+                + self.shadow_focus_world[2] * f64::from(true_up.z);
+            let dx = (lx / texel_world).floor() * texel_world - lx;
+            let dy = (ly / texel_world).floor() * texel_world - ly;
+            focus_rel += right * f64_to_f32_camera_rel(dx) + true_up * f64_to_f32_camera_rel(dy);
+        }
+
+        let eye = focus_rel + dir * dist;
+        let view = look_at_rh(eye, focus_rel, up_hint);
         let proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.1, dist * 2.5);
         proj * view
+    }
+
+    /// Computes both camera-relative CSM cascade matrices `(near_cascade, far_cascade)`.
+    #[must_use]
+    pub fn csm_view_projs_camera_relative(
+        &self,
+        camera: &Camera3d,
+        shadow_tile_res: u32,
+    ) -> (Mat4, Mat4) {
+        let near_vp =
+            self.cascade_view_proj_camera_relative(camera, self.shadow_extent, shadow_tile_res);
+        let far_extent = self.shadow_far_extent.max(self.shadow_extent * 1.5);
+        let far_vp = self.cascade_view_proj_camera_relative(camera, far_extent, shadow_tile_res);
+        (near_vp, far_vp)
+    }
+
+    /// Convenience alias returning Cascade 0's orthographic `proj * view` matrix.
+    #[must_use]
+    pub fn light_view_proj_camera_relative(&self, camera: &Camera3d) -> Mat4 {
+        self.cascade_view_proj_camera_relative(camera, self.shadow_extent, 512)
     }
 }
 
@@ -309,7 +367,10 @@ mod tests {
                 .to_cols_array()
         );
 
-        let sun_origin = DirectionalLight3d::default();
+        let sun_origin = DirectionalLight3d {
+            stabilize_texels: false,
+            ..DirectionalLight3d::default()
+        };
         let sun_shifted = DirectionalLight3d {
             shadow_focus_world: [
                 sun_origin.shadow_focus_world[0] + offset[0],
@@ -325,6 +386,51 @@ mod tests {
             sun_shifted
                 .light_view_proj_camera_relative(&shifted_cam)
                 .to_cols_array()
+        );
+    }
+
+    #[test]
+    fn texel_stabilized_csm_locks_shadow_texels_under_subtexel_camera_motion() {
+        let tile = 512u32;
+        let cam_a = Camera3d::default();
+        let cam_b = Camera3d {
+            position_world: [
+                cam_a.position_world[0] + 0.004,
+                cam_a.position_world[1],
+                cam_a.position_world[2] - 0.003,
+            ],
+            target_world: [
+                cam_a.target_world[0] + 0.004,
+                cam_a.target_world[1],
+                cam_a.target_world[2] - 0.003,
+            ],
+            ..cam_a
+        };
+        let sun_a = DirectionalLight3d {
+            shadow_focus_world: [0.0, 0.5, 0.0],
+            stabilize_texels: true,
+            ..DirectionalLight3d::default()
+        };
+        let sun_b = DirectionalLight3d {
+            shadow_focus_world: [0.004, 0.5, -0.003],
+            ..sun_a
+        };
+        let vp_a = sun_a.cascade_view_proj_camera_relative(&cam_a, sun_a.shadow_extent, tile);
+        let vp_b = sun_b.cascade_view_proj_camera_relative(&cam_b, sun_b.shadow_extent, tile);
+
+        // Fixed world point P = (1.2, 0.8, -0.4): projected shadow texel shift MUST be an exact integer!
+        let p_world = [1.2, 0.8, -0.4];
+        let clip_a = vp_a * cam_a.relative_position(p_world).extend(1.0);
+        let clip_b = vp_b * cam_b.relative_position(p_world).extend(1.0);
+        let du_texels = ((clip_b.x * 0.5 + 0.5) - (clip_a.x * 0.5 + 0.5)) * 512.0;
+        let dv_texels = ((0.5 - clip_b.y * 0.5) - (0.5 - clip_a.y * 0.5)) * 512.0;
+        assert!(
+            (du_texels - du_texels.round()).abs() < 1e-3,
+            "expected integer U texel shift, got {du_texels}"
+        );
+        assert!(
+            (dv_texels - dv_texels.round()).abs() < 1e-3,
+            "expected integer V texel shift, got {dv_texels}"
         );
     }
 }

@@ -3,22 +3,23 @@
 //! Proves across BOTH Mesa Vulkan (`Tier3NativeModern`, GPU `@compute` clusters + `NativeBindingArray`
 //! + `Rgba16Float` HDR) and Mesa GL (`Tier0WebGl2Compat`, CPU/uniform cluster fallback + `CompatBatched`):
 //! 1. GPU `@compute` froxel light masks match CPU `assign_clusters_cpu` bit-for-bit across all 256 clusters.
-//! 2. Textured normal-mapped PBR + ORM + Cel renders identically across `NativeBindingArray`
+//! 2. Texel-snapped 2-cascade CSM (`1024×512` atlas, 14 shadow draws) renders BOTH near Cascade 0
+//!    and far Cascade 1 in `DebugView3d::ShadowCascades`, while Order-2 SH diffuse IBL (`ShIrradianceL2`)
+//!    visibly drives multi-directional ambient lighting on PBR surfaces.
+//! 3. Textured normal-mapped PBR + ORM + Cel renders identically across `NativeBindingArray`
 //!    (`material_bind_group_switches == 1`) and forced `WebGpuBounded` (`material_bind_group_switches > 1`).
-//! 3. Hardened glTF 2.0 `.glb` round-tripped articulated 3-bone mesh + skeleton + animation
-//!    deforms visibly in Forward+ PBR+Cel + CelOutline AND moves its directional 2×2 PCF cast shadow!
-//! 4. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
-//! 5. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
-//! 6. Tier1+ compute Forward+ matches forced Tier0 CPU-cluster Forward+ within ±1 channel.
-//! 7. Removing `DirectionalShadow3dFeature`, `CelOutline3dFeature`, or `HdrBloom3dFeature` cleanly
-//!    removes only that feature's visual effect without breaking siblings or leaking handles.
+//! 4. Hardened glTF 2.0 `.glb` round-tripped articulated 3-bone mesh + skeleton + animation
+//!    deforms visibly in Forward+ PBR+Cel + CelOutline AND moves its CSM 2×2 PCF cast shadow!
+//! 5. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
+//! 6. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
+//! 7. Tier1+ compute Forward+ matches forced Tier0 CPU-cluster Forward+ within ±1 channel.
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
     AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, DebugView3d, DirectionalLight3d,
     DrawItem3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, PointLightGpu3d,
-    Renderer3d, Renderer3dConfig, Scene3d, Skeleton3d, SkinPalette3d, TonemapMode,
+    Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode,
     assign_clusters_cpu, encode_glb, generate_articulated_pillar, generate_box,
     generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
     generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
@@ -127,9 +128,13 @@ fn build_showcase_scene(
         direction_to_light: [0.55, 0.92, 0.36],
         color: [1.0, 0.96, 0.88],
         intensity: 2.5,
-        shadow_extent: 6.0,
-        shadow_distance: 12.0,
+        shadow_extent: 4.5,
+        shadow_far_extent: 13.0,
+        csm_split_distance: 7.2,
+        csm_max_distance: 28.0,
+        shadow_distance: 14.0,
         shadow_focus_world: shift([0.0, 0.6, 0.0]),
+        stabilize_texels: true,
     };
 
     let mut floor_mat = Material3d::pbr([0.36, 0.39, 0.44], 0.05, 0.72);
@@ -179,6 +184,7 @@ fn build_showcase_scene(
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
         debug_view: DebugView3d::Lit,
+        custom_sh_irradiance: None,
         skin_palette,
         point_lights: vec![
             PointLight3d {
@@ -341,7 +347,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(stats.cel_outlines_enabled);
     assert!(stats.bloom_enabled);
     assert_eq!(stats.msaa_samples, 1);
-    assert_eq!(stats.shadow_draws, 7);
+    assert_eq!(stats.shadow_draws, 14); // 7 shadow casters x 2 CSM cascades
     assert_eq!(stats.forward_draws, 8);
     assert_eq!(stats.outline_draws, 3);
     assert_eq!(
@@ -398,12 +404,69 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
-    let scene_shifted = build_showcase_scene(&assets, [100_000.0, -5_000.0, 100_000.0], 0.5);
+    //    (Texel snapping locks shadows to world-space grid modulo texel_world, so disable snapping
+    //     for arbitrary non-grid-aligned +100 km coordinate invariance check.)
+    let mut origin_unsnapped = scene_origin.clone();
+    origin_unsnapped.sun.stabilize_texels = false;
+    let _ = renderer
+        .render_frame(&mut gpu, &origin_unsnapped, None)
+        .unwrap();
+    let origin_unsnapped_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut scene_shifted = build_showcase_scene(&assets, [100_000.0, -5_000.0, 100_000.0], 0.5);
+    scene_shifted.sun.stabilize_texels = false;
     let _ = renderer
         .render_frame(&mut gpu, &scene_shifted, None)
         .unwrap();
     let shifted_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
-    assert_eq!(origin_rgba, shifted_rgba);
+    assert_eq!(origin_unsnapped_rgba, shifted_rgba);
+
+    // 3b. Live 2-cascade CSM visualization (DebugView3d::ShadowCascades) + Order-2 SH IBL proof!
+    let mut csm_debug = scene_origin.clone();
+    csm_debug.debug_view = DebugView3d::ShadowCascades;
+    let _ = renderer.render_frame(&mut gpu, &csm_debug, None).unwrap();
+    let csm_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let near_emerald_px = csm_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > px[0].saturating_add(40) && px[1] > px[2].saturating_add(25))
+        .count();
+    let far_azure_px = csm_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[2] > px[0].saturating_add(40) && px[2] > px[1].saturating_add(15))
+        .count();
+
+    let mut sh_tinted = scene_origin.clone();
+    sh_tinted.custom_sh_irradiance = Some(ShIrradianceL2::project(|_| {
+        glam::Vec3::new(0.05, 1.35, 0.25)
+    }));
+    let _ = renderer.render_frame(&mut gpu, &sh_tinted, None).unwrap();
+    let sh_tinted_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let sh_shifted_px = origin_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(sh_tinted_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| b[1] > a[1].saturating_add(25))
+        .count();
+    eprintln!(
+        "[gpu_3d_proof] csm_near_px={near_emerald_px} csm_far_px={far_azure_px} sh_ibl_shifted_px={sh_shifted_px}"
+    );
+    assert!(
+        near_emerald_px > 2000,
+        "expected > 2000 Cascade 0 (near emerald) pixels in ShadowCascades view, got {near_emerald_px}"
+    );
+    assert!(
+        far_azure_px > 1000,
+        "expected > 1000 Cascade 1 (far azure) pixels in ShadowCascades view, got {far_azure_px}"
+    );
+    assert!(
+        sh_shifted_px > 3000,
+        "expected custom Order-2 SH IBL probe to shift > 3000 PBR pixels, got {sh_shifted_px}"
+    );
 
     // 4. Live GPU skeletal skinning proof (rest t=0.0 vs bent t=0.5) in BOTH Forward+CelOutline
     //    AND ShadowFactor (proving cast directional shadows deform with the skeleton!).

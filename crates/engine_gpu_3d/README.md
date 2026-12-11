@@ -1,6 +1,6 @@
-# `engine_gpu_3d` — Standalone Lean Clustered Forward+ 3D Proof (Textured PBR + Cel + Skeletal Skinning + `.glb`)
+# `engine_gpu_3d` — Standalone Lean Clustered Forward+ 3D Proof (Textured PBR + SH IBL + 2-Cascade CSM + Cel + Skinning + `.glb`)
 
-`engine_gpu_3d` proves Patina's lean `engine_gpu` graphics boundary can drive a real **Clustered Forward+ 3D renderer** with **zero direct `wgpu` dependency** and **zero extra third-party crates**, supporting **Textured Normal-Mapped GGX PBR**, **Stylized Cel-Banded**, **Inverted-Hull Cel Ink Outlines**, **Half-Res HDR Bloom**, **Negotiated MSAA 4× HDR Resolve**, **2×2 Hardware PCF Shadows**, **GPU Linear-Blend Skeletal Skinning (`MAX_JOINTS = 64`)**, **Hardened glTF 2.0 `.glb` Parsing/Encoding**, and **Live Debug Views** across native Vulkan, native GL, Chromium WebGPU, and Chromium WebGL2.
+`engine_gpu_3d` proves Patina's lean `engine_gpu` graphics boundary can drive a real **Clustered Forward+ 3D renderer** with **zero direct `wgpu` dependency** and **zero extra third-party crates**, supporting **Textured Normal-Mapped GGX PBR**, **Order-2 Spherical Harmonics (`ShIrradianceL2`) Diffuse IBL**, **Texel-Snapped 2-Cascade Directional Shadows (CSM `1024×512` Atlas + 2×2 Hardware PCF)**, **Stylized Cel-Banded**, **Inverted-Hull Cel Ink Outlines**, **Half-Res HDR Bloom**, **Negotiated MSAA 4× HDR Resolve**, **GPU Linear-Blend Skeletal Skinning (`MAX_JOINTS = 64`)**, **Hardened glTF 2.0 `.glb` Parsing/Encoding**, and **Live Debug Views** across native Vulkan, native GL, Chromium WebGPU, and Chromium WebGL2.
 
 ## What Works Today
 
@@ -17,14 +17,19 @@
   - `Tier3NativeModern` (`NativeBindingArray`): `binding_array<texture_2d<f32>, 32>` renders all distinct material texture sets in **1 bind-group switch per frame**, verified bit-identical (`max_diff=0`) to `WebGpuBounded`.
 - **Negotiated MSAA 4× HDR Forward Resolve:** 4× MSAA on `Rgba16Float` HDR (or `Rgba8Unorm` fallback) gated on `capabilities.max_msaa_samples_hdr` / `max_msaa_samples_rgba8`, resolving cleanly into single-sample HDR for Bloom + Tonemap.
 - **Dual-tier 3D froxel light clustering (`8 × 4 × 8 = 256` clusters, up to 32 local point lights):** `@compute @workgroup_size(64)` on `Tier1+` vs bit-exact CPU fallback on `Tier0WebGl2Compat`.
+- **Texel-snapped 2-cascade directional shadow maps (CSM `1024×512` atlas, `camera3d.rs`, `renderer3d.rs`):**
+  - Renders Cascade 0 (near high-res tile `0..512`) and Cascade 1 (far wide tile `512..1024`) inside one `Depth24Plus` shadow pass via `set_viewport` + `set_scissor_rect`, snapping each cascade's orthographic origin to exact world-space texel increments in `f64` to eliminate shadow-edge swimming under smooth camera motion.
+  - Samples both cascades unconditionally in uniform control flow (WebGPU + GLSL ES 3.00 compliant) with smooth cross-cascade blending and automatic far-cascade fallback outside Cascade 0's bounds.
+- **Order-2 Spherical Harmonics (`ShIrradianceL2`) diffuse environment IBL (`ibl.rs`, `renderer3d.rs`):**
+  - Pre-convolves sky/horizon/ground/sun radiance (or any custom `ShIrradianceL2::project` probe) via deterministic 256-point Fibonacci-sphere quadrature into 9 RGB coefficients (`144` bytes `Pod`) evaluated per-fragment for smooth multi-directional diffuse irradiance and energy-conserving Fresnel metallic environment fill.
 - **Coarse Removable `RenderFeature` Plugins (`RenderFeatureRegistry`):** `DirectionalShadow3dFeature`, `CelOutline3dFeature`, `HdrBloom3dFeature` — all 8 optional subsets validated on both Tier0 and Tier3.
-- **Live `DebugView3d` Modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, and `ShadowFactor`.
-- **Naga shader-contract + live 32-bit Wasm pointer-width verification:** all 10 3D WGSL shaders + 9 GPU structs validated via `naga-validate` (including GLSL ES 3.00 for Tier0 and `enable wgpu_binding_array;` for Tier3); cross-width golden digest (`0x7d8947ecc6fcf2d5`) + `> 4 GiB` `u64` `RingAllocator` arithmetic verified at runtime on both 64-bit native and 32-bit Chromium Wasm.
+- **Live `DebugView3d` Modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, `ShadowFactor`, and `ShadowCascades`.
+- **Naga shader-contract + live 32-bit Wasm pointer-width verification:** all 10 3D WGSL shaders + 10 GPU structs validated via `naga-validate` (including GLSL ES 3.00 for Tier0 and `enable wgpu_binding_array;` for Tier3); cross-width golden digest (`0x7d8947ecc6fcf2d5`) + `> 4 GiB` `u64` `RingAllocator` arithmetic verified at runtime on both 64-bit native and 32-bit Chromium Wasm.
 
 ## Explicitly NOT Done Yet
 
 - `.glb` embedded image texture decoding (`images`/`textures` PNG/JPEG chunks inside `.glb`) is not wired yet (geometry, materials, skeletons, and animations parse/encode today; procedural textures cover Albedo+Normal+ORM).
 - No morph targets / blend shapes, IK solvers, or animation state-machine crossfading yet.
-- No IBL irradiance/specular probes or multi-cascade CSM shadows yet (single directional shadow map + hemisphere ambient only).
+- Specular IBL currently samples the directional `ShIrradianceL2` reflection lobe (no prefiltered roughness cubemap mip-chain / split-sum BRDF LUT yet), and CSM uses 2 cascades (not 4).
 - No SSAO or screen-space reflections yet.
 - No Studio/MCP command integration or replacement of legacy `engine_render` yet (intentionally isolated until the lean graphics layer is proven and approved).

@@ -28,6 +28,7 @@ use crate::cluster::{
     assign_clusters_cpu,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
+use crate::ibl::ShIrradianceL2;
 use crate::skinning::SkinPalette3d;
 use crate::textures::PbrTextureSet;
 
@@ -252,6 +253,8 @@ pub enum DebugView3d {
     ClusterHeatmap,
     /// Live 2x2 PCF directional shadow visibility (`0.0` shadowed -> `1.0` lit).
     ShadowFactor,
+    /// Live 2-cascade CSM split visualization (emerald = near cascade 0, gold = blend, azure = far cascade 1).
+    ShadowCascades,
 }
 
 impl DebugView3d {
@@ -262,6 +265,7 @@ impl DebugView3d {
             Self::WorldNormal => 2.0,
             Self::ClusterHeatmap => 3.0,
             Self::ShadowFactor => 4.0,
+            Self::ShadowCascades => 5.0,
         }
     }
 
@@ -467,6 +471,8 @@ pub struct Scene3d {
     pub bloom_intensity: f32,
     /// Live diagnostic/visualization mode (default [`DebugView3d::Lit`]).
     pub debug_view: DebugView3d,
+    /// Optional custom Order-2 SH environment irradiance probe (`None` auto-projects from sky/sun/ground).
+    pub custom_sh_irradiance: Option<ShIrradianceL2>,
     /// GPU skeletal skinning matrix palette shared by shadow, Forward+, and cel outline passes.
     pub skin_palette: SkinPalette3d,
     /// Local point lights culled by the 3D froxel cluster grid (up to 32).
@@ -488,6 +494,7 @@ impl Default for Scene3d {
             bloom_threshold: 0.95,
             bloom_intensity: 0.35,
             debug_view: DebugView3d::Lit,
+            custom_sh_irradiance: None,
             skin_palette: SkinPalette3d::default(),
             point_lights: Vec::new(),
             items: Vec::new(),
@@ -573,7 +580,21 @@ pub struct Frame3dStats {
     pub active_features: Vec<String>,
 }
 
-/// Per-frame camera, sun, cluster grid, shadow, and debug uniform (`320` bytes).
+/// Per-cascade selector uniform for the 2-cascade shadow depth pass (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct ShadowCascadeUniform3d {
+    /// `0.0` = near cascade (left tile), `1.0` = far cascade (right tile).
+    pub cascade_index: f32,
+    /// Explicit alignment padding.
+    pub _pad0: f32,
+    /// Explicit alignment padding.
+    pub _pad1: f32,
+    /// Explicit alignment padding.
+    pub _pad2: f32,
+}
+
+/// Per-frame camera, sun, 2-cascade CSM, cluster grid, L2 SH irradiance, and debug uniform (`544` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct FrameUniform3d {
@@ -581,8 +602,10 @@ pub struct FrameUniform3d {
     pub view_proj: [[f32; 4]; 4],
     /// Camera-relative `view`.
     pub view: [[f32; 4]; 4],
-    /// Camera-relative orthographic `light_proj * light_view`.
-    pub light_view_proj: [[f32; 4]; 4],
+    /// Camera-relative orthographic `light_proj * light_view` for Cascade 0 (near).
+    pub light_view_proj_near: [[f32; 4]; 4],
+    /// Camera-relative orthographic `light_proj * light_view` for Cascade 1 (far).
+    pub light_view_proj_far: [[f32; 4]; 4],
     /// `xyz` = normalized direction toward sun, `w` = intensity.
     pub sun_dir_intensity: [f32; 4],
     /// `xyz` = linear sun RGB, `w` = `1.0` when shadows enabled else `0.0`.
@@ -593,12 +616,16 @@ pub struct FrameUniform3d {
     pub sky_zenith_far: [f32; 4],
     /// `xyz` = linear hemisphere ground ambient, `w` = `hdr_encode_scale`.
     pub ground_ambient_hdr_scale: [f32; 4],
-    /// `x = width`, `y = height`, `z = ln(far / near)`, `w = shadow_texel_size`.
+    /// `x = width`, `y = height`, `z = ln(far / near)`, `w = shadow_tile_texel_size`.
     pub viewport_cluster: [f32; 4],
     /// `x = point_light_count`, `y = CLUSTER_X`, `z = CLUSTER_Y`, `w = CLUSTER_Z`.
     pub counts: [u32; 4],
     /// `x = debug_view_mode`, `y = 0`, `z = 0`, `w = 0`.
     pub debug_params: [f32; 4],
+    /// `x = csm_split_distance`, `y = csm_blend_width`, `z = csm_max_distance`, `w = 0`.
+    pub csm_params: [f32; 4],
+    /// Order-2 Spherical Harmonics diffuse environment irradiance coefficients (`9 x vec4<f32>`).
+    pub sh_irradiance: [[f32; 4]; 9],
 }
 
 /// Per-draw object transform & PBR/Cel material entry (`208` bytes).
@@ -700,7 +727,8 @@ pub struct TonemapUniform3d {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FrameUniform3d>() == 320);
+    assert!(std::mem::size_of::<ShadowCascadeUniform3d>() == 16);
+    assert!(std::mem::size_of::<FrameUniform3d>() == 544);
     assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
     assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
     assert!(std::mem::size_of::<SkyUniform3d>() == 112);
@@ -713,7 +741,8 @@ pub const SHADOW_DEPTH_WGSL: &str = r#"
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
+    light_view_proj_far: mat4x4<f32>,
     sun_dir_intensity: vec4<f32>,
     sun_color_shadow: vec4<f32>,
     sky_horizon_near: vec4<f32>,
@@ -722,6 +751,15 @@ struct FrameUniform3d {
     viewport_cluster: vec4<f32>,
     counts: vec4<u32>,
     debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+};
+
+struct ShadowCascadeUniform3d {
+    cascade_index: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 struct ObjectUniform3d {
@@ -746,6 +784,7 @@ struct SkinPalette3d {
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniform3d;
+@group(0) @binding(1) var<uniform> shadow_cascade: ShadowCascadeUniform3d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 
@@ -782,7 +821,10 @@ fn vs_shadow(
     let obj = objects.items[idx];
     let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
     let rel_world = obj.model * (skin_mat * vec4<f32>(position, 1.0));
-    return frame.light_view_proj * rel_world;
+    if (shadow_cascade.cascade_index > 0.5) {
+        return frame.light_view_proj_far * rel_world;
+    }
+    return frame.light_view_proj_near * rel_world;
 }
 
 @fragment
@@ -850,7 +892,8 @@ macro_rules! forward_plus_wgsl {
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
+    light_view_proj_far: mat4x4<f32>,
     sun_dir_intensity: vec4<f32>,
     sun_color_shadow: vec4<f32>,
     sky_horizon_near: vec4<f32>,
@@ -859,6 +902,8 @@ struct FrameUniform3d {
     viewport_cluster: vec4<f32>,
     counts: vec4<u32>,
     debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
 };
 
 struct PointLightGpu3d {
@@ -924,9 +969,10 @@ struct VsOut3d {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) view_pos: vec3<f32>,
-    @location(4) light_clip: vec4<f32>,
+    @location(4) light_clip_near: vec4<f32>,
     @location(5) @interpolate(flat) object_index: u32,
     @location(6) world_tangent: vec4<f32>,
+    @location(7) light_clip_far: vec4<f32>,
 };
 
 fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
@@ -973,7 +1019,8 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     out.world_normal = normalize(nmat * skinned_norm);
     out.uv = in.uv;
     out.view_pos = (frame.view * rel_world).xyz;
-    out.light_clip = frame.light_view_proj * rel_world;
+    out.light_clip_near = frame.light_view_proj_near * rel_world;
+    out.light_clip_far = frame.light_view_proj_far * rel_world;
     out.object_index = idx;
     out.world_tangent = vec4<f32>(normalize(nmat * skinned_tan), in.tangent.w);
     return out;
@@ -1041,23 +1088,76 @@ fn cel_band(x: f32, floor_band: f32) -> f32 {
     return mix(floor_band, mix(0.58, 1.0, b2), b1);
 }
 
-fn sample_shadow_pcf(light_clip: vec4<f32>) -> f32 {
+fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let res = frame.sh_irradiance[0].xyz
+        + frame.sh_irradiance[1].xyz * n.y
+        + frame.sh_irradiance[2].xyz * n.z
+        + frame.sh_irradiance[3].xyz * n.x
+        + frame.sh_irradiance[4].xyz * (n.x * n.y)
+        + frame.sh_irradiance[5].xyz * (n.y * n.z)
+        + frame.sh_irradiance[6].xyz * (3.0 * n.z * n.z - 1.0)
+        + frame.sh_irradiance[7].xyz * (n.x * n.z)
+        + frame.sh_irradiance[8].xyz * (n.x * n.x - n.y * n.y);
+    return max(res, vec3<f32>(0.0));
+}
+
+fn sample_shadow_tile(
+    light_clip: vec4<f32>,
+    u_offset: f32,
+    depth_bias: f32,
+    texel_u: f32,
+    texel_v: f32,
+) -> vec2<f32> {
     let proj = light_clip.xyz / max(light_clip.w, 1e-5);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
     let depth = proj.z;
-    let in_bounds = uv.x >= 0.002 && uv.x <= 0.998 && uv.y >= 0.002 && uv.y <= 0.998 && depth >= 0.0 && depth <= 1.0;
-    let clamped_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
-    let ref_depth = clamp(depth - 0.0025, 0.0, 1.0);
-    let t = frame.viewport_cluster.w;
+    let in_bounds = uv.x >= 0.004 && uv.x <= 0.996 && uv.y >= 0.004 && uv.y <= 0.996 && depth >= 0.0 && depth <= 1.0;
+    let atlas_u = clamp(u_offset + uv.x * 0.5, u_offset + 2.0 * texel_u, u_offset + 0.5 - 2.0 * texel_u);
+    let atlas_v = clamp(uv.y, 2.0 * texel_v, 1.0 - 2.0 * texel_v);
+    let base_uv = vec2<f32>(atlas_u, atlas_v);
+    let ref_depth = clamp(depth - depth_bias, 0.0, 1.0);
 
     // Executed unconditionally in uniform control flow for WebGPU + GLSL ES 3.00 compliance.
-    let s0 = textureSampleCompare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(-t, -t), ref_depth);
-    let s1 = textureSampleCompare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>( t, -t), ref_depth);
-    let s2 = textureSampleCompare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(-t,  t), ref_depth);
-    let s3 = textureSampleCompare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>( t,  t), ref_depth);
+    let s0 = textureSampleCompare(shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_u, -texel_v), ref_depth);
+    let s1 = textureSampleCompare(shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_u, -texel_v), ref_depth);
+    let s2 = textureSampleCompare(shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_u,  texel_v), ref_depth);
+    let s3 = textureSampleCompare(shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_u,  texel_v), ref_depth);
     let pcf = (s0 + s1 + s2 + s3) * 0.25;
-    let raw_shadow = select(1.0, pcf, in_bounds);
-    return mix(1.0, raw_shadow, frame.sun_color_shadow.w);
+    return vec2<f32>(select(1.0, pcf, in_bounds), select(0.0, 1.0, in_bounds));
+}
+
+fn sample_csm_shadow_pcf(
+    light_clip_near: vec4<f32>,
+    light_clip_far: vec4<f32>,
+    view_pos: vec3<f32>,
+) -> vec2<f32> {
+    let texel_v = frame.viewport_cluster.w;
+    let texel_u = texel_v * 0.5;
+    let c0 = sample_shadow_tile(light_clip_near, 0.0, 0.0022, texel_u, texel_v);
+    let c1 = sample_shadow_tile(light_clip_far, 0.5, 0.0036, texel_u, texel_v);
+
+    let view_d = max(-view_pos.z, 0.0);
+    let split = max(frame.csm_params.x, 0.5);
+    let blend_w = clamp(frame.csm_params.y, 0.1, split * 0.5);
+    let max_d = max(frame.csm_params.z, split + 1.0);
+    let c_blend = smoothstep(split - blend_w, split, view_d);
+
+    let has_c0 = c0.y > 0.5;
+    let has_c1 = c1.y > 0.5;
+    let combined = select(
+        c1.x,
+        select(c0.x, mix(c0.x, c1.x, c_blend), has_c1),
+        has_c0,
+    );
+    let fade_out = smoothstep(max_d * 0.85, max_d, view_d);
+    let raw_shadow = mix(combined, 1.0, fade_out);
+    let shadow = mix(1.0, raw_shadow, frame.sun_color_shadow.w);
+    let cascade_t = select(
+        select(2.0, 1.0, has_c1 && view_d < max_d),
+        select(c_blend, 0.0, !has_c1),
+        has_c0 && view_d < max_d,
+    );
+    return vec2<f32>(shadow, cascade_t);
 }
 
 fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
@@ -1134,7 +1234,9 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
         1.0,
     );
     let is_cel = obj.emissive_style.w > 0.5;
-    let shadow = sample_shadow_pcf(in.light_clip);
+    let csm_eval = sample_csm_shadow_pcf(in.light_clip_near, in.light_clip_far, in.view_pos);
+    let shadow = csm_eval.x;
+    let cascade_t = csm_eval.y;
     let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos);
 
     let sun_l = normalize(frame.sun_dir_intensity.xyz);
@@ -1142,9 +1244,14 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
 
     var color = vec3<f32>(0.0);
     if (!is_cel) {
-        // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX) ---
-        let hemi = mix(frame.ground_ambient_hdr_scale.xyz, frame.sky_horizon_near.xyz * 0.35, n.y * 0.5 + 0.5);
-        let ambient = hemi * albedo * ao * (1.0 - metallic * 0.65);
+        // --- Clean Metallic-Roughness PBR (Cook-Torrance GGX + Order-2 SH Diffuse IBL) ---
+        let irradiance = eval_sh_irradiance(n);
+        let f0_amb = mix(vec3<f32>(0.04), albedo, metallic);
+        let k_s_amb = fresnel_schlick(n_dot_v, f0_amb) * (1.0 - roughness * 0.72);
+        let k_d_amb = (vec3<f32>(1.0) - k_s_amb) * (1.0 - metallic);
+        let refl_dir = reflect(-v, n);
+        let env_spec = eval_sh_irradiance(refl_dir) * k_s_amb * (0.45 + 0.55 * (1.0 - roughness));
+        let ambient = (irradiance * k_d_amb * albedo + env_spec) * ao;
         color = ambient + obj.emissive_style.xyz;
         color = color + eval_pbr_light(n, v, sun_l, sun_rad * shadow, albedo, metallic, roughness);
 
@@ -1211,7 +1318,20 @@ fn fs_forward(in: VsOut3d) -> @location(0) vec4<f32> {
     let debug_mode = frame.debug_params.x;
     if (debug_mode > 0.5) {
         var dbg = albedo;
-        if (debug_mode > 3.5) {
+        if (debug_mode > 4.5) {
+            // ShadowCascades: emerald = Cascade 0 (near), gold = blend zone, azure = Cascade 1 (far).
+            let c0_col = vec3<f32>(0.10, 0.86, 0.44);
+            let blend_col = vec3<f32>(0.96, 0.78, 0.14);
+            let c1_col = vec3<f32>(0.14, 0.54, 0.96);
+            if (cascade_t > 1.5) {
+                dbg = vec3<f32>(0.24, 0.26, 0.32);
+            } else {
+                let first_half = mix(c0_col, blend_col, clamp(cascade_t * 2.0, 0.0, 1.0));
+                let second_half = mix(blend_col, c1_col, clamp((cascade_t - 0.5) * 2.0, 0.0, 1.0));
+                let tint = select(first_half, second_half, cascade_t > 0.5);
+                dbg = tint * (0.35 + 0.65 * shadow);
+            }
+        } else if (debug_mode > 3.5) {
             // ShadowFactor
             dbg = vec3<f32>(shadow, shadow, shadow);
         } else if (debug_mode > 2.5) {
@@ -1308,7 +1428,8 @@ pub const CEL_OUTLINE_WGSL: &str = r#"
 struct FrameUniform3d {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    light_view_proj_near: mat4x4<f32>,
+    light_view_proj_far: mat4x4<f32>,
     sun_dir_intensity: vec4<f32>,
     sun_color_shadow: vec4<f32>,
     sky_horizon_near: vec4<f32>,
@@ -1317,6 +1438,8 @@ struct FrameUniform3d {
     viewport_cluster: vec4<f32>,
     counts: vec4<u32>,
     debug_params: vec4<f32>,
+    csm_params: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
 };
 
 struct ObjectUniform3d {
@@ -1705,6 +1828,7 @@ pub struct Renderer3d {
     hdr_decode_scale: f32,
 
     // Targets
+    shadow_tile_dim: u32,
     shadow_depth_tex: TextureHandle,
     hdr_msaa_tex: Option<TextureHandle>,
     hdr_color_tex: TextureHandle,
@@ -1722,6 +1846,8 @@ pub struct Renderer3d {
 
     // Buffers + DynamicBufferRing for per-draw instance object indices
     frame_uniform_buf: BufferHandle,
+    shadow_cascade_c0_buf: BufferHandle,
+    shadow_cascade_c1_buf: BufferHandle,
     light_table_buf: BufferHandle,
     cluster_masks_buf: BufferHandle,
     object_table_buf: BufferHandle,
@@ -1732,7 +1858,8 @@ pub struct Renderer3d {
 
     // Pipelines & Bind Groups
     shadow_bgl_frame: engine_gpu::BindGroupLayoutHandle,
-    shadow_bg_frame: BindGroupHandle,
+    shadow_bg_c0: BindGroupHandle,
+    shadow_bg_c1: BindGroupHandle,
     object_bgl: engine_gpu::BindGroupLayoutHandle,
     object_bg: BindGroupHandle,
     shadow_shader: ShaderHandle,
@@ -1767,7 +1894,7 @@ impl Renderer3d {
         let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
         config.width = config.width.clamp(16, max_dim);
         config.height = config.height.clamp(16, max_dim);
-        config.shadow_map_size = config.shadow_map_size.clamp(64, max_dim.min(2048));
+        config.shadow_map_size = config.shadow_map_size.clamp(64, (max_dim / 2).min(2048));
 
         let mut registry = RenderFeatureRegistry::new();
         if config.enable_shadows {
@@ -1819,16 +1946,16 @@ impl Renderer3d {
             (0.25_f32, 4.0_f32)
         };
 
-        // 1. Render target textures
-        let shadow_dim = if config.enable_shadows {
+        // 1. Render target textures (2x1 side-by-side CSM atlas: left=Cascade 0, right=Cascade 1)
+        let shadow_tile_dim = if config.enable_shadows {
             config.shadow_map_size
         } else {
             4
         };
         let shadow_depth_tex = gpu.create_texture(&TextureDesc {
             label: "shadow_map_3d".to_owned(),
-            width: shadow_dim,
-            height: shadow_dim,
+            width: shadow_tile_dim.saturating_mul(2),
+            height: shadow_tile_dim,
             format: TextureFormat::Depth24Plus,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
             ..TextureDesc::default()
@@ -2039,6 +2166,22 @@ impl Renderer3d {
             BufferUsage::UNIFORM,
             bytemuck::bytes_of(&FrameUniform3d::default()),
         )?;
+        let shadow_cascade_c0_buf = gpu.create_buffer_init(
+            "shadow_cascade_c0_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&ShadowCascadeUniform3d {
+                cascade_index: 0.0,
+                ..ShadowCascadeUniform3d::default()
+            }),
+        )?;
+        let shadow_cascade_c1_buf = gpu.create_buffer_init(
+            "shadow_cascade_c1_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&ShadowCascadeUniform3d {
+                cascade_index: 1.0,
+                ..ShadowCascadeUniform3d::default()
+            }),
+        )?;
         let light_table_buf = gpu.create_buffer_init(
             "light_table_3d",
             BufferUsage::UNIFORM,
@@ -2125,27 +2268,67 @@ impl Renderer3d {
             ],
         })?;
 
-        // 5. Shadow depth pass pipeline
+        // 5. Shadow depth pass pipeline (2-cascade CSM atlas)
         let shadow_bgl_frame = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow_frame_bgl_3d".to_owned(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX,
-                kind: BindingKind::UniformBuffer,
-                array_count: None,
-            }],
-        })?;
-        let shadow_bg_frame = gpu.create_bind_group(&BindGroupDesc {
-            label: "shadow_frame_bg_3d".to_owned(),
-            layout: shadow_bgl_frame,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: frame_uniform_buf,
-                    offset: 0,
-                    size: None,
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
                 },
-            }],
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let shadow_bg_c0 = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow_frame_c0_bg_3d".to_owned(),
+            layout: shadow_bgl_frame,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: shadow_cascade_c0_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })?;
+        let shadow_bg_c1 = gpu.create_bind_group(&BindGroupDesc {
+            label: "shadow_frame_c1_bg_3d".to_owned(),
+            layout: shadow_bgl_frame,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: shadow_cascade_c1_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
         })?;
         let shadow_shader = gpu.create_shader(&ShaderDesc {
             label: "shadow_depth_3d".to_owned(),
@@ -2840,6 +3023,7 @@ impl Renderer3d {
             used_hdr_float,
             hdr_encode_scale,
             hdr_decode_scale,
+            shadow_tile_dim,
             shadow_depth_tex,
             hdr_msaa_tex,
             hdr_color_tex,
@@ -2853,6 +3037,8 @@ impl Renderer3d {
             material_sets,
             owned_textures,
             frame_uniform_buf,
+            shadow_cascade_c0_buf,
+            shadow_cascade_c1_buf,
             light_table_buf,
             cluster_masks_buf,
             object_table_buf,
@@ -2861,7 +3047,8 @@ impl Renderer3d {
             tonemap_uniform_buf,
             instance_ring,
             shadow_bgl_frame,
-            shadow_bg_frame,
+            shadow_bg_c0,
+            shadow_bg_c1,
             object_bgl,
             object_bg,
             shadow_shader,
@@ -3062,7 +3249,9 @@ impl Renderer3d {
         let (tan_x, tan_y) = scene.camera.frustum_tangents(aspect);
         let view = scene.camera.view_matrix_camera_relative();
         let view_proj = scene.camera.view_proj_camera_relative(aspect);
-        let light_view_proj = scene.sun.light_view_proj_camera_relative(&scene.camera);
+        let (light_view_proj_near, light_view_proj_far) = scene
+            .sun
+            .csm_view_projs_camera_relative(&scene.camera, self.shadow_tile_dim);
 
         // 1. Pack local point lights in camera-relative world coordinates.
         let mut light_table = PointLightTable3d::default();
@@ -3185,12 +3374,25 @@ impl Renderer3d {
                 Some(FeatureStatus::Active)
             );
         let sun_dir: Vec3 = scene.sun.normalized_direction();
-        let shadow_texel =
-            1.0 / f32::from(u16::try_from(self.config.shadow_map_size).unwrap_or(512));
+        let shadow_texel = 1.0 / f32::from(u16::try_from(self.shadow_tile_dim).unwrap_or(512));
+        let sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
+            ShIrradianceL2::from_sky(
+                scene.sky_zenith,
+                scene.sky_horizon,
+                scene.ground_ambient,
+                scene.sun.direction_to_light,
+                scene.sun.color,
+                0.35,
+            )
+        });
+        let csm_split = scene.sun.csm_split_distance.max(1.0);
+        let csm_blend = (csm_split * 0.22).clamp(0.4, 2.5);
+        let csm_max = scene.sun.csm_max_distance.max(csm_split + 2.0);
         let frame_u = FrameUniform3d {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
-            light_view_proj: light_view_proj.to_cols_array_2d(),
+            light_view_proj_near: light_view_proj_near.to_cols_array_2d(),
+            light_view_proj_far: light_view_proj_far.to_cols_array_2d(),
             sun_dir_intensity: [
                 sun_dir.x,
                 sun_dir.y,
@@ -3224,6 +3426,8 @@ impl Renderer3d {
             viewport_cluster: [width_f, height_f, (far / near).ln(), shadow_texel],
             counts: [active_point_lights, CLUSTER_X, CLUSTER_Y, CLUSTER_Z],
             debug_params: [scene.debug_view.as_f32(), 0.0, 0.0, 0.0],
+            csm_params: [csm_split, csm_blend, csm_max, 0.0],
+            sh_irradiance: sh_probe.coeffs,
         };
         gpu.write_buffer(self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_u))?;
 
@@ -3317,8 +3521,10 @@ impl Renderer3d {
         let mut outline_draws = 0u32;
         let mut material_bind_group_switches = 0u32;
 
-        // Pass A: Removable directional shadow-map pass
+        // Pass A: Removable 2-cascade CSM directional shadow-map pass (left=C0 near, right=C1 far)
         if shadows_enabled {
+            let tile_u = self.shadow_tile_dim;
+            let tile_f = f32::from(u16::try_from(tile_u).unwrap_or(512));
             let shadow_desc = RenderPassDesc {
                 label: "shadow_depth_3d".to_owned(),
                 color_attachments: Vec::new(),
@@ -3326,31 +3532,39 @@ impl Renderer3d {
             };
             enc.render_pass(gpu, None, &shadow_desc, |pass| {
                 pass.set_pipeline(self.shadow_pipeline)?;
-                pass.set_bind_group(0, self.shadow_bg_frame)?;
                 pass.set_bind_group(1, self.object_bg)?;
                 if let Some(ring_slice) = instance_slice {
-                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
-                        if !item.casts_shadow {
-                            continue;
+                    for (cascade_idx, cascade_bg) in
+                        [(0u32, self.shadow_bg_c0), (1u32, self.shadow_bg_c1)]
+                    {
+                        let x_u = cascade_idx.saturating_mul(tile_u);
+                        let x_f = if cascade_idx == 0 { 0.0 } else { tile_f };
+                        pass.set_viewport(x_f, 0.0, tile_f, tile_f, 0.0, 1.0);
+                        pass.set_scissor_rect(x_u, 0, tile_u, tile_u);
+                        pass.set_bind_group(0, cascade_bg)?;
+                        for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                            if !item.casts_shadow {
+                                continue;
+                            }
+                            let mesh = self
+                                .meshes
+                                .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                                .ok_or_else(|| GpuError::InvalidDescriptor {
+                                    field: "DrawItem3d.mesh",
+                                    detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                                })?;
+                            let inst_off = ring_slice
+                                .offset
+                                .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
+                                .ok_or(GpuError::ArithmeticOverflow {
+                                    context: "shadow_pass::instance_offset",
+                                })?;
+                            pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                            pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
+                            pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                            shadow_draws += 1;
                         }
-                        let mesh = self
-                            .meshes
-                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
-                            .ok_or_else(|| GpuError::InvalidDescriptor {
-                                field: "DrawItem3d.mesh",
-                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
-                            })?;
-                        let inst_off = ring_slice
-                            .offset
-                            .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
-                            .ok_or(GpuError::ArithmeticOverflow {
-                                context: "shadow_pass::instance_offset",
-                            })?;
-                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
-                        pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
-                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                        shadow_draws += 1;
                     }
                 }
                 Ok(())
@@ -3642,7 +3856,8 @@ impl Renderer3d {
 
         gpu.destroy_render_pipeline(self.shadow_pipeline)?;
         gpu.destroy_shader(self.shadow_shader)?;
-        gpu.destroy_bind_group(self.shadow_bg_frame)?;
+        gpu.destroy_bind_group(self.shadow_bg_c1)?;
+        gpu.destroy_bind_group(self.shadow_bg_c0)?;
         gpu.destroy_bind_group_layout(self.shadow_bgl_frame)?;
 
         gpu.destroy_bind_group(self.object_bg)?;
@@ -3655,6 +3870,8 @@ impl Renderer3d {
         gpu.destroy_buffer(self.object_table_buf)?;
         gpu.destroy_buffer(self.cluster_masks_buf)?;
         gpu.destroy_buffer(self.light_table_buf)?;
+        gpu.destroy_buffer(self.shadow_cascade_c1_buf)?;
+        gpu.destroy_buffer(self.shadow_cascade_c0_buf)?;
         gpu.destroy_buffer(self.frame_uniform_buf)?;
 
         for entry in self.material_sets.drain(..) {
@@ -3699,8 +3916,12 @@ mod shader_contract_tests {
             ("view_proj", offset_of!(FrameUniform3d, view_proj)),
             ("view", offset_of!(FrameUniform3d, view)),
             (
-                "light_view_proj",
-                offset_of!(FrameUniform3d, light_view_proj),
+                "light_view_proj_near",
+                offset_of!(FrameUniform3d, light_view_proj_near),
+            ),
+            (
+                "light_view_proj_far",
+                offset_of!(FrameUniform3d, light_view_proj_far),
             ),
             (
                 "sun_dir_intensity",
@@ -3725,6 +3946,17 @@ mod shader_contract_tests {
             ),
             ("counts", offset_of!(FrameUniform3d, counts)),
             ("debug_params", offset_of!(FrameUniform3d, debug_params)),
+            ("csm_params", offset_of!(FrameUniform3d, csm_params)),
+            ("sh_irradiance", offset_of!(FrameUniform3d, sh_irradiance)),
+        ];
+        let shadow_cascade_fields: &[(&str, usize)] = &[
+            (
+                "cascade_index",
+                offset_of!(ShadowCascadeUniform3d, cascade_index),
+            ),
+            ("_pad0", offset_of!(ShadowCascadeUniform3d, _pad0)),
+            ("_pad1", offset_of!(ShadowCascadeUniform3d, _pad1)),
+            ("_pad2", offset_of!(ShadowCascadeUniform3d, _pad2)),
         ];
         let obj_fields: &[(&str, usize)] = &[
             ("model", offset_of!(ObjectUniform3d, model)),
@@ -3788,6 +4020,12 @@ mod shader_contract_tests {
         .expect("shadow_depth_3d must validate for GLSL ES 3.00");
         shadow_val
             .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        shadow_val
+            .assert_struct_layout::<ShadowCascadeUniform3d>(
+                "ShadowCascadeUniform3d",
+                shadow_cascade_fields,
+            )
             .unwrap();
         shadow_val
             .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
@@ -4178,7 +4416,8 @@ mod cross_width_and_feature_tests {
             "cross-width golden digest mismatch on {}-bit target",
             usize::BITS
         );
-        assert_eq!(std::mem::size_of::<FrameUniform3d>(), 320);
+        assert_eq!(std::mem::size_of::<FrameUniform3d>(), 544);
+        assert_eq!(std::mem::size_of::<ShadowCascadeUniform3d>(), 16);
         assert_eq!(std::mem::size_of::<ObjectUniform3d>(), 208);
         assert_eq!(std::mem::size_of::<ClusterMasks3d>(), 1024);
     }

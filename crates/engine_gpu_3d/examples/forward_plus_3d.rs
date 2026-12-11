@@ -123,9 +123,13 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
             direction_to_light: [0.55, 0.92, 0.36],
             color: [1.0, 0.96, 0.88],
             intensity: 2.5,
-            shadow_extent: 6.0,
-            shadow_distance: 12.0,
+            shadow_extent: 4.5,
+            shadow_far_extent: 13.0,
+            csm_split_distance: 7.2,
+            csm_max_distance: 28.0,
+            shadow_distance: 14.0,
             shadow_focus_world: [0.0, 0.6, 0.0],
+            stabilize_texels: true,
         },
         sky_horizon: [0.46, 0.68, 0.95],
         sky_zenith: [0.08, 0.22, 0.60],
@@ -135,6 +139,7 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         bloom_threshold: 0.95,
         bloom_intensity: 0.42,
         debug_view: DebugView3d::Lit,
+        custom_sh_irradiance: None,
         skin_palette,
         point_lights: vec![
             PointLight3d {
