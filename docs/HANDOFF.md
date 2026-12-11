@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
-- **Disk (`df -h /`), S7 + review-fix push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.0 GiB: 368 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.6 GiB of stale `target/debug/deps` artifacts. `target/net-probe` was deleted too. `target/release` was not touched.
+- **Disk (`df -h /`), Slice D + P1-A/P1-D push:** 68% used (292G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.9 GiB: 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.5 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
 - **Disk, Slice C push:** 68% before, 67% after; 4.0 GiB removed.
 
 ### Done in this batch
@@ -91,13 +91,26 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Gate:** fmt; clippy `-D warnings` on engine_net (quic, default, wasm32 lib and examples, wasip1), engine_mcp and engine_editor; engine_net tests (quic lib 62, plus the integration tests), wasip1 lib 39 under wasmtime; MCP `stdio net` 2/2; editor `net_panel`; cargo-deny.
     - **Hosted CI on `84be6c9`:** the `Format, Clippy, Tests & License Audit` job, macOS and both Mesa GPU jobs passed. Windows failed on dead code in `dedicated_subprocess.rs`, fixed in `28baffd`. Browser 2D failed at the runner's apt step (exit 100, infrastructure). Frame budgets is the known hosted SwiftShader GPU p95 issue.
 
+13. **P0-D (`a8f5e63`).** `WsClient` and `WebTransportAdapter` disconnect on drop. A WebTransport session releases its handle when it fails to open or closes. Browser WebSockets keep their handlers with the socket and free them on close. `browser_transports.mjs` now asserts that no browser object is held after a server close, a page close, a dropped adapter or a refused origin; removing the fixes fails it in Chromium.
+14. **Slice D, browser players on a dedicated server (`2b13409` to `2846a68`).**
+    - **Chromium bug found and fixed (`2b13409`).** Every Chromium WebTransport session that sent a reliable message died 5 s later. Chromium opens its QPACK streams lazily, QUIC opens them implicitly and empty, and the server stopped any stream that had not said its type within 5 s. Chromium treats that as a connection error. Classification now has no deadline; QUIC's stream limit bounds it. The earlier browser checks all ended within 5 s.
+    - `FallbackClient<P, F>` tries WebTransport (or QUIC) and switches to the WebSocket fallback on failure or after 3 s. `run_fallback_session_check` proves it natively with a UDP port that never answers: Studio **Run fallback check**, MCP `net_preset` `op: "fallback_check"`.
+    - `tools/net_verify/browser_session.mjs`: one WebTransport player and one UDP-dropped player join `patina-net-server` at once, through `net_probe`'s `SessionProbe`. Both are welcomed with their own avatars, move, see each other, and `/metrics` counts 2. Chromium 159 and Firefox 159 passed 3/3: about 50 ms to `Welcome` over WebTransport, about 3.06 s through the fallback.
+    - Smaller fixes: a session that never opened no longer leaves an unhandled `closed` rejection (Firefox page error), and `NetError::Rejected` prints its detail.
+    - **Gate:** fmt; clippy `-D warnings` on engine_net (quic, default, wasm32 lib and examples, wasip1), engine_mcp, engine_editor; 191 tests, including wasip1 under wasmtime, MCP `stdio net` and editor `net_panel`; cargo-deny; `browser_transports.mjs` 2/2 after the change.
+
+15. **Review P1-A and P1-D.**
+    - **P1-A (`6195ff6`):** a second HTTP/3 control or QPACK stream now closes the connection with `H3_STREAM_CREATION_ERROR` instead of being drained without limit. Both browser checks pass after the change.
+    - **P1-D (`eafbce7`):** the replication server keeps its 256 most recent anomalies as a ring and counts all of them in `anomalies_total`. Before, after its 256th anomaly the server stopped calling the integrity hook and stopped refusing players.
+    - Both changes have tests that fail without the fix.
+
 ### Open, in order
 
-1. **D. A networked browser client** using `SessionClient` on wasm, with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-2. **Remaining review findings.** P0-D (browser `WebTransportAdapter`/`WsClient` have no `Drop` and keep handles after a remote close), then P1-A to P1-G and the P2s. Antigravity is writing exact specs for the Slice C gaps and `DedicatedSimHook` (`~/WorkDIR/codex-patina/patina-networking-gaps-and-simhook-spec-2026-12-11.md`).
-3. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+1. **Remaining review findings and gap specs.** P1-B, P1-C and P1-E to P1-G, then the P2s from `patina-landed-slices-review-2026-12-11.md`; WebSocket Origin checking, browser WebSocket reconnect and browser stream read deadlines from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (2B's socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
+2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
 
-**Gaps found in Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
+**Gaps still open from Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
