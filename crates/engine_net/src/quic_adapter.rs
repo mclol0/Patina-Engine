@@ -2726,6 +2726,20 @@ mod tests {
             // Acknowledge the refusal so the server closes the connection and frees its slot.
             rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
         }
+        // Two `Origin` headers are refused, even when both are allowed.
+        let duplicated = rt
+            .block_on(
+                crate::webtransport_server::open_client_session_with_origins(
+                    addr,
+                    pin,
+                    "/patina",
+                    &["https://game.example", "https://game.example"],
+                ),
+            )
+            .unwrap();
+        assert_eq!(duplicated.status, 403);
+        drop(duplicated);
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
         let mut events = Vec::new();
         server.poll(0, &mut events);
         assert!(

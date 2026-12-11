@@ -259,8 +259,10 @@ impl tungstenite::handshake::server::Callback for OriginCheck {
         tungstenite::handshake::server::Response,
         tungstenite::handshake::server::ErrorResponse,
     > {
-        let origin = request.headers().get("origin").map(|v| v.as_bytes());
-        if self.allows(origin) {
+        // A request with two `Origin` headers is refused: which one counts is ambiguous.
+        let mut origins = request.headers().get_all("origin").iter();
+        let origin = origins.next().map(|v| v.as_bytes());
+        if origins.next().is_none() && self.allows(origin) {
             return Ok(response);
         }
         let mut refusal =
@@ -902,6 +904,19 @@ mod tests {
         let (status, connected) = upgrade(&mut server, Some("https://game.example"));
         assert!(status.starts_with("HTTP/1.1 101"), "{status}");
         assert!(connected);
+        assert_eq!(server.refused_origins(), 1);
+    }
+
+    /// A request carrying two `Origin` headers is refused, even when both are allowed.
+    #[test]
+    fn rejects_a_duplicated_origin_header() {
+        let mut server = origin_server(&["https://game.example"], false);
+        let (status, connected) = upgrade(
+            &mut server,
+            Some("https://game.example\r\nOrigin: https://game.example"),
+        );
+        assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+        assert!(!connected);
         assert_eq!(server.refused_origins(), 1);
     }
 

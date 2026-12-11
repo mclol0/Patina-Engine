@@ -117,15 +117,17 @@ pub(crate) async fn accept_session(
         .map_err(|e| NetError::Malformed {
             reason: format!("invalid WebTransport CONNECT: {e}"),
         })?;
-    let origin = request
-        .headers
-        .get("origin")
+    // A request with two `Origin` headers is refused: which one counts is ambiguous.
+    let mut origins = request.headers.get_all("origin").iter();
+    let origin = origins
+        .next()
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let duplicated_origin = origins.next().is_some();
     let path = request.url.path().to_owned();
     let refusal = if path != config.path {
         Some((StatusCode::NOT_FOUND, "webtransport_unknown_path"))
-    } else if !config.allows_origin(origin.as_deref()) {
+    } else if duplicated_origin || !config.allows_origin(origin.as_deref()) {
         Some((StatusCode::FORBIDDEN, "webtransport_origin_refused"))
     } else {
         None
@@ -431,6 +433,16 @@ pub(crate) async fn open_client_session(
     path: &str,
     origin: &str,
 ) -> Result<ClientSession, NetError> {
+    open_client_session_with_origins(addr, pin, path, &[origin]).await
+}
+
+/// Like [`open_client_session`], sending one `Origin` header per entry of `origins`.
+pub(crate) async fn open_client_session_with_origins(
+    addr: SocketAddr,
+    pin: CertSha256Pin,
+    path: &str,
+    origins: &[&str],
+) -> Result<ClientSession, NetError> {
     let mut endpoint =
         quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
             .map_err(|e| client_error("webtransport_client_bind")(e.to_string()))?;
@@ -459,10 +471,14 @@ pub(crate) async fn open_client_session(
         .map_err(|e| client_error("webtransport_client_connect_stream")(e.to_string()))?;
     let url = url::Url::parse(&format!("https://localhost:{}{path}", addr.port()))
         .map_err(|e| client_error("webtransport_client_url")(e.to_string()))?;
-    let origin = web_transport_proto::http::HeaderValue::from_str(origin)
-        .map_err(|e| client_error("webtransport_client_origin")(e.to_string()))?;
-    let request =
-        ConnectRequest::new(url).with_header(web_transport_proto::http::header::ORIGIN, origin);
+    let mut request = ConnectRequest::new(url);
+    for origin in origins {
+        let origin = web_transport_proto::http::HeaderValue::from_str(origin)
+            .map_err(|e| client_error("webtransport_client_origin")(e.to_string()))?;
+        request
+            .headers
+            .append(web_transport_proto::http::header::ORIGIN, origin);
+    }
     let mut buf = BytesMut::new();
     request
         .encode(&mut buf)
