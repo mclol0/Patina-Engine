@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), export slice 3 push:** 68% used (287G free) before cleanup, 68% (289G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB and the scratch proof projects were deleted.
 - **Disk (`df -h /`), export slices 1-2 push:** 68% used (286G free) before cleanup, 68% after; `tools/cleanup_build_junk.py` removed stale debug artifacts and the scratch export projects were deleted.
 - **Disk (`df -h /`), P1-4 push:** 68% used (291G free); nothing to clean beyond the previous push an hour earlier.
 - **Disk (`df -h /`), P1-1/P1-5/P1-6a push:** 68% used (288G free) before cleanup, 68% (291G free) after. `tools/cleanup_build_junk.py` removed 2.6 GiB of `target/debug/examples`, wasm intermediates (the browser checks had passed) and stale `target/debug/deps` artifacts; the `authored_smoke.py` scratch project was deleted. The running soak's `target/netem-soak` and its copied binaries were kept.
@@ -307,6 +308,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - `engine_tilemap::starter` builds painted layers as a tilemap with Studio's rules (plain tiles, plus dirt paths and tall grass blended on a half-tile dual grid). Export writes `assets/patina/starter_atlas.png`; the player draws the layers and makes the Collision layer solid (`starter::collision_kind`, Play mode's rule). Layers painted from their own tileset image are refused.
     - Proof: builder tests (dirt patch, 16 px grid, Meadowbrook); MCP paints and exports with the exact Studio atlas; a painted Linux export copied out of the project boots with `tilemaps=1 tile_colliders=1`; `tools/export_verify/painted.mjs` found the meadow tile pixel-exact and the tall grass blended in Chromium WebGPU and WebGL2.
     - Next: starter props, NPCs and the player spawn (visuals, solidity, `Character2d`, camera follow), then scripts and dialogue, then lights/materials, then the Meadowbrook proof.
+
+34. **Real-game export, slice 3: starter actors (`7f7e729`).**
+    - `engine_sprite::starter_play`: starter player spawn, characters and props get sprites from the starter art (feet on the tile's bottom centre, y-sorted). The first spawn in scene order is a physics player at `move_speed`; solid props block with a box matching Play mode's 0.62-tile radius; characters walk Play mode's patrols. Export accepts `sample.npc`, `sample.player_spawn` and `sample.prop`.
+    - Camera follows the player inside the painted map with the clamp Studio's Play mode now shares (`starter::clamp_camera`, `starter::painted_bounds_px`). The game view is 320 x 180; Studio's Play frame is 640 x 360, so the game shows a smaller window of the same map (Camera2d zoom is whole-number only).
+    - `sample.npc` gained `look` (villager/guide), because export flattens away the prefab name Studio used to choose the art. That changed the starter prefab fingerprint, so the bundled Meadowbrook replay was re-pinned: with the old fingerprint ignored it still reaches the recorded checkpoint digest.
+    - Proof: `engine_sprite/tests/starter_play.rs` (wall, oak, first spawn, patrol span; mutation-checked); MCP export keeps flattened starter components; a Linux export with `--smoke-move 1,0` stops at the wall (`player=232,96`); `tools/export_verify/starter.mjs` passes on Chromium WebGPU and WebGL2; `tools/export_verify/build_scenes.py` rebuilds the proof scenes through MCP. The original authored-scene export (`authored.mjs`) still passes on both backends.
+    - Next: scripts (`patina.behavior` packaged and compiled, E/Space interact, dialogue banner), then lights/materials, then the full Meadowbrook proof.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
