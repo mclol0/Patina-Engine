@@ -36,8 +36,9 @@ try{
     await line(s=>s.includes('state=Explore'));await canvas.click();await page.keyboard.press('Space');
     await page.keyboard.press('2');await line(s=>s.includes('state=Danger'));
     await walk('ArrowUp',s=>y(s)<=63);await walk('ArrowRight',s=>x(s)>=194);
-    const wall=await walk('ArrowDown',s=>s.includes('blocked=true'));
+    const wall=await walk('ArrowDown',s=>s.includes('blocked=true')&&y(s)>=72);
     await page.keyboard.press('Space');await page.keyboard.press('3');await page.keyboard.press('r');
+    await line(s=>s.includes('state=Combat')&&s.includes('rain=true'));
     const cave=await walk('ArrowRight',s=>s.includes('room=0.95')&&s.includes('rain=true'));
     await read([0,145,360,20],p=>count(p,[238,224,196])>40,'cave');
     await page.waitForFunction(()=>window.quarrySound.buffers>=12,{},{timeout:10000});

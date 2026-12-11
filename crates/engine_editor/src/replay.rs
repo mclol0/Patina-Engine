@@ -330,4 +330,22 @@ mod tests {
         );
         fs::remove_dir_all(folder).unwrap();
     }
+
+    #[test]
+    fn bundled_starter_replay_verifies_against_meadowbrook_template() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let report = verify_studio_pin(
+            &root.join("tools/distribution/replay"),
+            Some(&root.join("tools/distribution/templates/Meadowbrook")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            report,
+            ReplayReport {
+                simulated_ticks: 60,
+                verified_checkpoints: 1,
+            }
+        );
+    }
 }

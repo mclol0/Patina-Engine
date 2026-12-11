@@ -142,6 +142,7 @@ impl CpuBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
     use crate::{App, AppConfig, profiling::FrameProfiler};
     #[test]
     #[cfg(not(target_family = "wasm"))]

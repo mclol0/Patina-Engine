@@ -4,30 +4,26 @@
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Read and acknowledge the handoff on the default collaboration project as Antigravity, task T-192. Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub.
 
-## Transfer to Antigravity
+## Active handoff state
 
-Matthew transferred the active 2D work to Antigravity at 5% Codex weekly usage. Hub order #2292 stopped new feature work on December 11.
+- **Status:** Antigravity accepted T-192 at `08ede47` and fixed the hosted CI/package failures on `main`:
+  - `crates/engine_debug/src/crash/mod.rs`: removed Windows `unused_mut` warning in `private_dir` under `RUSTFLAGS="-D warnings"`.
+  - `crates/engine_core/src/profiling/budget.rs`: gated native-only test imports under `#[cfg(not(target_family = "wasm"))]` so the `wasm32-wasip1` job builds cleanly under `-D warnings`.
+  - `tools/distribution/replay/{session_journal.jsonl,comment.json}` & `crates/engine_editor/src/replay.rs`: refreshed the Meadowbrook starter replay tick-60 digest after `3716929` added `patina.haptic` to `BehaviorRegistry::with_patina_defaults()` (which updates `CompiledBehavior.artifact_hash`) and added a unit test verifying the bundled starter replay.
+  - `tools/audio_verify/quarry.mjs` & `tools/input_verify/ferry.mjs`: eliminated slow-runner timing races (`ArrowDown` now reaches `y >= 72` inside the cave's full-wet band before walking right; virtual gamepad presses wait for animation frames so slow SwiftShader frames cannot skip a button tap).
+- **In progress next:** Restoring the Homebase sprite hitbox draft (`f2c257097122c928b55f7002d9aa3a75b6998062`) to finish per-frame and per-clip sprite collision rectangles across PNG and native Aseprite sources, Studio rectangle editing, placed-actor physics queries across animation/flips/reimport, and real stdio MCP tests.
+- **Homebase recovery stash (keep until hitbox slice is committed):**
+  - `f2c257097122c928b55f7002d9aa3a75b6998062`: 22-file unfinished per-frame/per-clip sprite hitbox draft (`target/transfer-stashes.json`).
+  - `1e7046cc7ea0e7c688e3aa25e33695ce5a99f337`: transfer archive of prior staging layout/formatter diffs.
 
-**Completed at transfer.** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. A Linux desktop interaction staged, undid, redid and persisted the project. The project starts with three empty tile layers, an empty Files pane and an empty prefab catalog. The exported scene reproduced 43 actor pixels and 1,024 tile pixels in Studio and both browsers. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
+**Next steps**
 
-**Exact stopping point.** The first-hour workflow still needs authored per-frame and per-clip sprite collision rectangles. The Homebase draft has PNG/Aseprite settings and cooking, compound part IDs, animation mirroring and partial MCP editing. The Studio rectangle editor, actual placed-actor query across animation and reimport, and real stdio mutation tests are outstanding. The draft’s last known lint issue is an unused `AnimationSet` import in `crates/engine_sprite/src/hitboxes.rs`. Sorting groups and sprite masks are unstarted.
+1. Restore `f2c257097122c928b55f7002d9aa3a75b6998062`, fix draft gaps (including untagged native Aseprite `"default"` clip hitbox tracks, `Tracks::is_empty`, unused `AnimationSet` import, pivot/trim/flip verification), and exercise solid + sensor physics queries across animation changes and hot reload for both PNG and native Aseprite.
+2. Finish shared undoable hitbox commands, Studio Sprite Editor rectangle drawing/editing overlay, and real stdio MCP discovery, preview, invalid-edit, commit, undo/redo, and reimport tests. Run strict Clippy, fmt, native/WASI tests, both Mesa suites, and full workspace with `mesh3d`, then commit and push.
+3. Build the unified Studio + MCP Export menu (Windows, Linux, Mac, Web — native desktop builds on host OS with honest host-OS gating for other desktop targets, Web from any OS) and complete the empty-project first-hour proof through import, hitboxes, animation, and standalone export.
+4. Build sprite sorting groups and sprite masks through a playable scene on native Vulkan/GL, Chromium WebGPU, and WebGL2, then continue the remaining 2D parity roadmap from [TODO](../TODO.md).
 
-**Homebase recovery.** The final tested feature commit is `92f802f92d5e3b60045d60a81ad1eca5b8da2203`. This handoff document follows it on main. Apply the sprite hitbox draft only when ready to continue.
-
-```sh
-git stash show --include-untracked --stat f2c257097122c928b55f7002d9aa3a75b6998062
-git stash apply f2c257097122c928b55f7002d9aa3a75b6998062
-```
-
-A test checkout restored all 22 draft files and matched their saved Git blob IDs, including both new Rust modules. It is held in the Homebase checkout. Keep it until a tested replacement is committed. The second local stash `1e7046cc7ea0e7c688e3aa25e33695ce5a99f337` preserves incidental staging-layout and formatter differences from the integration checkout for audit. The draft can be restored independently. The full path inventory is in `target/transfer-stashes.json`.
-
-**Next steps for Antigravity**
-
-1. Verify public main against the checkout, inspect `git status -sb`, acknowledge T-192 and take the engine lock. Read the dated brief and this checklist before editing. Keep `CARGO_TARGET_DIR="$PWD/target"`.
-2. Inspect the hosted results for the pushed main. On pre-transfer `b10aedb`, the Windows build, Signal Ferry WebGPU and authored-scene export failed. The new export job installs its native window, input and audio dependencies. The hosted Vulkan M6 sky test took 4.144 ms against its existing 4 ms limit. Local Vulkan and GL regression suites passed. Preserve the 3D gate. [CI run](https://github.com/mclol0/Patina-Engine/actions/runs/48677410032) · [Browser run](https://github.com/mclol0/Patina-Engine/actions/runs/48677409882)
-3. Restore the Homebase sprite hitbox draft from the named stash below. Validate source frame IDs, clip fallback, flips, pivot/trim and reimport stability with both PNG and native Aseprite. Exercise solids and sensors against physics queries before and after changing frames and hot reloading.
-4. Finish the shared undoable hitbox commands, Studio rectangle editor and MCP discovery, preview, invalid edit, commit and undo tests. Run strict Clippy and formatter, native/WASI tests, the two Mesa suites, and the full workspace with mesh3d. Publish this slice with the handoff updated.
-5. Finish the complete empty-project first-hour proof through collision, animation and playable export using Studio, MCP and code. Then take sprite sorting groups and masks through a playable scene on native, WebGPU and WebGL2. Continue the remaining Studio and engine parity roadmap from TODO. Schedule physical acceptance and owner decisions separately.
+**Completed at transfer (`08ede47`).** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
 
 ## In progress
 

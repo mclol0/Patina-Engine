@@ -23,9 +23,15 @@ const {page,browser,canvas,read,adapter,errors}=await openGame('signal_ferry',[3
     });
 });
 const hulls=[[241,165,88],[114,209,171],[241,120,143]];
+const frames=n=>page.evaluate(count=>new Promise(resolve=>{
+    const step=left=>left<=0?resolve():requestAnimationFrame(()=>step(left-1));
+    step(count);
+}),n);
 async function press(id,b){
-    await page.evaluate(([i,k])=>window.ferryTest.button(i,k,true),[id,b]);await page.waitForTimeout(180);
-    await page.evaluate(([i,k])=>window.ferryTest.button(i,k,false),[id,b]);await page.waitForTimeout(150);
+    await page.evaluate(([i,k])=>window.ferryTest.button(i,k,true),[id,b]);
+    await frames(4);await page.waitForTimeout(180);
+    await page.evaluate(([i,k])=>window.ferryTest.button(i,k,false),[id,b]);
+    await frames(3);await page.waitForTimeout(150);
 }
 const boat=(i,x,y,width,label)=>read([x,y,width,13],pixels=>count(pixels,hulls[i])>=40,label);
 try{
@@ -38,7 +44,7 @@ try{
     await boat(2,105,95,36,'idle-partner');
     await press(1,0);await page.waitForFunction(()=>ferryTest.motors.some(x=>x.index===1&&x.type==='dual-rumble'&&x.weakMagnitude>.45));
     assert.ok(await page.evaluate(()=>!ferryTest.motors.some(e=>e.index===0&&e.type==='dual-rumble')));
-    await page.keyboard.press('3');await page.waitForTimeout(350);
+    await page.keyboard.press('3');await frames(4);await page.waitForTimeout(350);
     const old=await page.evaluate(()=>ferryTest.motors.length);await press(1,0);
     assert.deepEqual(await page.evaluate(n=>ferryTest.motors.slice(n).filter(e=>e.index===1&&e.type==='dual-rumble'),old),[]);
     await page.evaluate(()=>ferryTest.remove(0));await read([132,77,89,17],p=>count(p,hulls[1])===0,'unplugged');

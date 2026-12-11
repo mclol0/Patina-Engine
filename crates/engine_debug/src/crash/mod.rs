@@ -87,13 +87,15 @@ fn journal_name(slot: u8) -> &'static str {
     }
 }
 fn private_dir(path: &Path) -> io::Result<()> {
-    let mut options = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    options.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(path)
+    }
 }
 fn file(path: &Path, new: bool) -> io::Result<File> {
     if !new && fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
