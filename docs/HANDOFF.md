@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
-- **Disk (`df -h /`):** 68% used (285G free) before cleanup and 67% (294G free) after. Deleted: about 68 MiB of WebTransport spike binaries and their crates from `target/release` (nothing else there), then `tools/cleanup_build_junk.py` removed 9.0 GiB: the `target/authored-project` export, the `wasm32-unknown-unknown` intermediates, `target/debug/examples` and stale `target/debug/deps` artifacts.
+- **Disk (`df -h /`), Slice C push:** 68% used (290G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 4.0 GiB: 648 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser checks had passed), 29 MiB of `target/debug/examples` and 3.4 GiB of stale `target/debug/deps` artifacts. `target/net-probe` was deleted too. `target/release` was not touched.
 
 ### Done in this batch
 
@@ -61,14 +61,24 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
    - The judge recommends a hand-rolled session layer on our `quinn::Endpoint` with `web-transport-proto =0.7.0`. The fallback is `web-transport-quinn =0.13.6` (never 0.14, which depends on `rind`). Reject `wtransport`: 68 extra crates, mandatory `rustls-native-certs`, and draft-02 only.
    - Spike to start from: `/tmp/claude-1000/s/417354763952/scratchpad/wt-vet-handrolled`, plus the ring-only certificate generator in `wt-vet-wtq/spike/src/cert.rs`.
    - Gotchas: Chromium still negotiates WebTransport draft-02. A `page.route` origin needs `grantPermissions(['local-network-access'])`. The browser's `maxDatagramSize` is 1211.
-   - Firefox WebTransport is unverified: it timed out with no CONNECT reaching the server.
+   - Firefox's timeout was Playwright's fault: `page.route` interception aborts Firefox's WebTransport CONNECT. Serve test pages from a real HTTP server instead.
+10. **Slice C, browsers reach Patina servers (`5586da6` and the four commits after it).**
+    - **Server.** `QuicServerAdapter::bind_with_webtransport` serves HTTP/3 WebTransport (ALPN `h3`) and native `patina-1` on one UDP port. CONNECT is accepted only on the configured path (else 404) from an allowed Origin (else 403). A server disconnect sends `CLOSE_WEBTRANSPORT_SESSION` with the reason.
+    - **Certificates.** `dev_cert.rs` makes ring-only ECDSA P-256 certificates valid for 14 days or less. `patina-net-server --dev-browser-cert --webtransport-path /patina --webtransport-origin <origin>` serves browsers and adds `webtransport_url`, `cert_sha256` and `cert_not_after_unix` to its ready line.
+    - **Browser client.** `WebTransportAdapter` now receives datagrams and streams and reports a server close with its reason. It holds at most 8 incoming streams and 4096 events.
+    - **Reliable lanes are one ordered stream each,** natively and in the browser, instead of one stream per message. With one stream per message, a 64-message burst stalled at 8 messages: Chromium rejects `createUnidirectionalStream` once stream credit runs out, and Firefox never settles it. No published build carried the old framing (Preview 1 predates `engine_net`), so ALPN stays `patina-1`.
+    - **WebSocket fixes.** The native client sends a whole burst at once, where it used to send one message per 2 ms poll. Local disconnects are reported once. The server sends a close frame with the reason. The inbound queue is bounded at 4096 events. The browser WebSocket client was missing and is now written.
+    - **Studio/MCP parity.** `run_webtransport_loopback_check` is exposed as Studio **Run WebTransport check** and MCP `net_preset` `op: "webtransport_check"` (needs `--execute`).
+    - **Browser check.** `tools/net_verify/browser_transports.mjs` drives the real Wasm adapters (`net_probe`) against `net_echo` in Chromium 159 and Firefox 159. It covers WebTransport, the WebSocket fallback and a refused origin. It passed 6/6 checks on 7 consecutive runs; the last 4 also asserted burst ordering. Steps are in `docs/networking.md`.
+    - **Gate.** `fmt`; clippy `-D warnings` on engine_net (quic, default, wasm32 examples, wasip1), engine_mcp, engine_editor and `coop_relay` wasm; engine_net tests (quic 64, default 38); MCP `stdio net` 2/2; editor `net_panel`; cargo-deny.
 
 ### Open, in order
 
 1. **S4 remainder.** Make the conformance and replication-check harnesses fallible.
-2. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
-3. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-4. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+2. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+3. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+
+**Gaps found in Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 

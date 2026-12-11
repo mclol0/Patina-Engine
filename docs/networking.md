@@ -16,9 +16,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
 - **Current status:** Foundation Slices 1–11 provide the protocol core, native QUIC, the
-  WebSocket fallback, replication, modes and a dedicated host. **A browser cannot yet connect to a
-  Patina server.** See [Known gaps](#known-gaps) for what is still missing before browser play
-  over a real network:
+  WebSocket fallback, replication, modes and a dedicated host. **Browsers connect to Patina servers
+  over WebTransport and the WebSocket fallback** (Chromium 159 and Firefox 159, verified on
+  loopback). Browser play over a real network still needs the steps in
+  [Known gaps](#known-gaps):
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
@@ -26,14 +27,28 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   - **Transports behind `TransportAdapter`:**
     1. **Native QUIC (`quic_adapter.rs`, feature `quic`, desktop-only):** `quinn` + `rustls` TLS 1.3
        only (`0-RTT` disabled, ALPN `patina-1`, constant-time SHA-256 leaf certificate pinning,
-       RFC 9221 datagrams for unreliable lanes, bounded length-prefixed QUIC streams for reliable
-       lanes, `tokio` strictly quarantined on a dedicated OS thread — zero async types in public
+       RFC 9221 datagrams for unreliable lanes, one long-lived ordered QUIC stream per reliable lane
+       carrying bounded length-prefixed messages, `tokio` strictly quarantined on a dedicated OS thread — zero async types in public
        API, zero Wasm/default-game linkage).
-    2. **Browser WebTransport client (`webtransport_adapter.rs`), incomplete:** opens a browser
-       `WebTransport` session (`js_sys::Reflect`, no crypto in Wasm, `https://` only, optional
-       SHA-256 `serverCertificateHashes` pins). It does not yet read incoming datagrams or streams,
-       and it sends reliable lanes as datagrams. No Patina server speaks HTTP/3 WebTransport yet,
-       so this client has never completed a session with a Patina server.
+    2. **WebTransport over HTTP/3, server and browser client:**
+       - **Server (`webtransport_server.rs`, feature `quic`):** `QuicServerAdapter::bind_with_webtransport`
+         serves ALPN `h3` browsers and `patina-1` native clients on the same UDP port and peer
+         slots. It accepts an extended CONNECT only on the configured path (else `404`) from an
+         allowed `Origin` (else `403`), and closes a session with
+         `CLOSE_WEBTRANSPORT_SESSION` and its reason. Lanes use the native framing behind the
+         WebTransport session prefix.
+       - **Browser client (`webtransport_adapter.rs`):** opens a `WebTransport` session
+         (`js_sys::Reflect`, no crypto in Wasm, `https://` only, optional SHA-256
+         `serverCertificateHashes` pins). It reads datagrams and incoming streams and sends each
+         reliable lane on one ordered stream. It never holds more than 8 incoming streams or
+         4096 events, and it queues at most 1024 reliable messages per lane before `send`
+         returns `QueueFull`.
+       - **Browser certificates (`dev_cert.rs`):** browsers accept `serverCertificateHashes` only
+         for ECDSA certificates valid for 14 days or less. `generate_browser_dev_certificate`
+         makes one. `patina-net-server --dev-browser-cert --webtransport-path /patina
+         --webtransport-origin https://game.example` serves browsers with a 13-day certificate
+         and reports `webtransport_url`, `cert_sha256` and `cert_not_after_unix` in its ready
+         line.
     3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` /
        `WsFallbackAdapter` and native non-blocking `WsServerAdapter` (loopback-guarded by default
        unless explicitly opted in behind a TLS reverse proxy) with 1-byte lane framing,
@@ -74,7 +89,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -159,6 +174,25 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
     `patina_net_anomalies_total`) with zero phone-home.
   - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or SIGTERM stops the server and still writes the replay. Journal format 2 records peers that join or leave mid-match per frame, and when the frame cap evicts old frames it folds them into the starting roster and entities, so long and late-join matches still verify. Format 1 bundles still load.
+- **WebTransport loopback check (`run_webtransport_loopback_check`, Studio **Run WebTransport
+  check**, MCP `net_preset` `op: "webtransport_check"` with `--execute`):** opens a real HTTP/3
+  WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
+  message, closes from the server with a reason, and checks that an unknown path gets `404`, a
+  refused origin gets `403`, and a native `patina-1` client still connects on the same port.
+- **Browser transport check (`tools/net_verify/browser_transports.mjs`), 2026-12-11:**
+  - Drives Patina's own Wasm `WebTransportAdapter` and `WsFallbackAdapter` (the `net_probe`
+    example) in Chromium 159 and Firefox 159 against the `net_echo` example server. Pages are
+    served from a real HTTP server; Playwright request interception aborts Firefox's
+    WebTransport CONNECT.
+  - Per browser and transport: 64 reliable messages sent at once all come back in order; all
+    four lanes echo, including a 48 KiB reliable message; an oversized datagram is refused;
+    a server close reaches the page with its reason; a page close reaches the server exactly
+    once. A WebTransport session from a refused origin is rejected. All six checks passed on
+    seven consecutive runs; the last four also asserted burst order.
+  - Run it with `cargo build -p engine_net --features quic --example net_echo`,
+    `cargo build -p engine_net --example net_probe --target wasm32-unknown-unknown`,
+    `wasm-bindgen --target web --out-dir target/net-probe target/wasm32-unknown-unknown/debug/examples/net_probe.wasm`,
+    then `node tools/net_verify/browser_transports.mjs target/debug/examples/net_echo target/net-probe`.
 - **Chromium WebTransport failure probe (`tools/net_verify/webtransport_fallback.mjs`):**
   - Page JavaScript, not Patina Wasm. Chromium exposes `WebTransport`; a session to a just-closed
     loopback UDP port fails at once (the port answers with ICMP unreachable), and the page then
@@ -184,9 +218,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
 
 Recorded 2026-12-11. These are the remaining parts of the browser and real-network gate, in the order they are being worked. Progress is tracked in [the handoff](HANDOFF.md).
 
-- No HTTP/3 WebTransport endpoint exists on the server side. `patina-net-server` negotiates ALPN `patina-1` only.
-- The browser WebTransport client has no receive path and no reliable streams.
-- The built-in loopback certificate is valid for ten years. Browsers accept `serverCertificateHashes` only for certificates valid for 14 days or less, so local browser tests need a short-lived ECDSA P-256 certificate.
+- `WsServerAdapter` does not check the WebSocket `Origin` header; the WebTransport server does.
+- The browser WebSocket client does not reconnect on its own.
+- A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.
+- Messages on different reliable lanes are not ordered relative to each other; each lane is.
+- `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - `DedicatedServerHost` admits any connected peer without a handshake and never tells a client which player it controls.
 - No example plays against a separate server process in a browser.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.
