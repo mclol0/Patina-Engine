@@ -454,7 +454,17 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                 Err(e) => {
                     let mut g = lock_or_recover(&shared);
                     g.connected = false;
-                    g.push_inbound(NetEvent::Error(e.to_string()));
+                    if config.auto_reconnect {
+                        g.push_inbound(NetEvent::Error(e.to_string()));
+                    } else if !g.closing {
+                        // As in the browser: without a reconnect this client is finished, so
+                        // say so and refuse further sends instead of queueing them forever.
+                        g.closing = true;
+                        g.outbound.clear();
+                        g.push_inbound(NetEvent::Disconnected {
+                            reason: format!("websocket failed to open: {e}"),
+                        });
+                    }
                 }
             }
 

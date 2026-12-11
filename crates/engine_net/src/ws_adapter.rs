@@ -1115,6 +1115,57 @@ mod tests {
         }
     }
 
+    /// Without `auto_reconnect`, a client whose upgrade is refused reports a disconnect and
+    /// refuses sends, as the browser client does.
+    #[test]
+    fn a_refused_fallback_client_reports_the_disconnect_and_refuses_sends() {
+        use crate::WsConfig;
+        let server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+            require_origin: true,
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let mut server = server;
+        let mut events = Vec::new();
+        let mut server_events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no disconnect: {events:?}"
+            );
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Some(TransportEvent::Disconnected { reason, .. }) = events
+            .iter()
+            .find(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(reason.contains("failed to open"), "{reason}");
+        assert!(matches!(
+            client.send(PeerId(1), Lane::GameplayReliable, b"x"),
+            Err(NetError::Disconnected { .. })
+        ));
+    }
+
     /// With `auto_reconnect`, a client the server drops reports the disconnect, reports its
     /// reconnect attempt, connects again as a new server peer, and still stops on drop.
     #[test]
