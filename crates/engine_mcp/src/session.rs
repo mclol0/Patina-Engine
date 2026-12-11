@@ -548,7 +548,7 @@ impl Session {
                 let label = match &result {
                     Ok(report) => format!(
                         "{} run {}",
-                        engine_playtest::corridor::NAME,
+                        report["scenario"].as_str().unwrap_or_default(),
                         report["run_id"].as_str().unwrap_or_default()
                     ),
                     Err(error) => format!(

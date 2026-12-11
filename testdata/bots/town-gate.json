@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "ticks": 360,
+  "inputs": [
+    {"tick": 1, "value": {"destination": [14, 3]}},
+    {"tick": 251, "value": {"gate_closed": false}},
+    {"tick": 251, "value": {"destination": [21, 3]}}
+  ],
+  "assertions": [
+    {"tick": 250, "value": {"climbed": true}},
+    {"tick": 250, "value": {"at": [14, 3]}},
+    {"tick": 250, "value": {"crossed_gate": false}},
+    {"tick": 278, "value": {"crossed_gate": true}},
+    {"tick": 360, "value": {"at": [21, 3]}}
+  ]
+}

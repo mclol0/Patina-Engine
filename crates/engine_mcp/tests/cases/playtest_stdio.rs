@@ -84,3 +84,50 @@ fn bounded_playtest_and_profile_use_separate_grant_and_preserve_the_saved_scene(
     );
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
+
+#[test]
+fn town_gate_is_discoverable_and_reports_the_failed_door_without_replacing_a_good_capture() {
+    let project = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut host = Client::with_permissions(project.path(), false, true);
+    let listed = host.rpc("tools/list", json!({}));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "playtest_bot_run")
+        .unwrap();
+    let scenarios = tool["inputSchema"]["properties"]["scenario"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(
+        scenarios.contains(&json!("town-gate")) && scenarios.contains(&json!("town-gate-closed"))
+    );
+    let good = host.call(
+        "playtest_bot_run",
+        json!({"scenario":"town-gate","profile":true}),
+        true,
+    );
+    assert_eq!(good["report"]["ticks"], 360);
+    assert_eq!(good["report"]["state"]["cell"], json!([21, 3]));
+    let fault = host.call(
+        "playtest_bot_run",
+        json!({"scenario":"town-gate-closed"}),
+        false,
+    );
+    assert_eq!(fault["tick"], 278);
+    assert!(
+        fault["message"]
+            .as_str()
+            .unwrap()
+            .contains("\"gate_solid\":true")
+    );
+    let capture = host.call(
+        "profile_get",
+        json!({"run_id":good["run_id"],"first_frame":360}),
+        true,
+    );
+    assert_eq!(capture["frames"][0]["frame"], 360);
+}

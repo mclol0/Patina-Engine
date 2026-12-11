@@ -2,77 +2,25 @@
 //! The orange walker's A* route is drawn in amber. Other walkers use the shared goal field.
 //! D toggles the gate, F toggles flow arrows, P toggles the route, R restarts the walkers.
 use engine::{
-    ecs::{
-        Entity,
-        physics2d::{
-            Aabb2d, Character2d, Collider2d, CollisionKind, CollisionTiles, TileCollider2d,
-        },
-    },
-    glam::{IVec2, UVec2, Vec2},
+    ecs::{Entity, physics2d::Character2d},
+    glam::{UVec2, Vec2},
     nav::{
         Cell, FlowField, FlowStatus, NavGrid, NavQuery, Path, Search, SearchStatus, Traversal,
-        agent::{NavAgent, NavAgentPlugin, NavSeparation, NavSpace, NavStatus},
+        agent::{NavAgent, NavAgentPlugin, NavSeparation, NavStatus},
     },
     prelude::*,
     render::{Camera2d, RenderPlugin, Sprite},
-    scene_sdk::{SceneDocument, navigation::SceneNav},
+    scene_sdk::navigation::SceneNav,
 };
-use std::sync::Arc;
 #[path = "common/pixel_glyphs.rs"]
 mod pixel_glyphs;
 #[path = "navigation_town/view.rs"]
 mod view;
 
-const TILE: i32 = 16;
-const HEADER: i32 = 28;
-const CELLS: [i32; 2] = [24, 13];
+#[path = "navigation_town/simulation.rs"]
+mod simulation;
+use simulation::*;
 const UI_SIZE: UVec2 = UVec2::new(384, 268);
-const GATE: Cell = Cell::new(15, 3);
-const START: Cell = Cell::new(2, 10);
-const GOAL: Cell = Cell::new(21, 3);
-const MAP: &str = include_str!("../../../testdata/navigation/town.txt");
-const BUDGET: u32 = 32;
-
-struct Layout {
-    rows: Vec<&'static [u8]>,
-}
-impl Layout {
-    fn new() -> Self {
-        let rows: Vec<_> = MAP.lines().map(str::as_bytes).collect();
-        assert_eq!(rows.len(), 13);
-        assert!(rows.iter().all(|r| r.len() == 24));
-        Self { rows }
-    }
-    fn tile(&self, c: Cell) -> u8 {
-        self.rows[usize::try_from(c.0[1]).unwrap()][usize::try_from(c.0[0]).unwrap()]
-    }
-    fn scene(&self) -> SceneDocument {
-        let mut doc = SceneDocument::new_template("Towpath crossing", 16);
-        for y in 0..CELLS[1] {
-            for x in 0..CELLS[0] {
-                let tile = self.tile(Cell::new(x, y));
-                let cell = IVec2::new(x, y);
-                let terrain = match tile {
-                    b'=' | b'L' | b'S' | b'E' | b'D' => 1,
-                    b'm' => 3,
-                    _ => 2,
-                };
-                doc.layer_mut("Ground").unwrap().set_tile(cell, terrain);
-                if matches!(tile, b'#' | b'H') {
-                    doc.layer_mut("Collision").unwrap().set_tile(cell, 1);
-                }
-            }
-        }
-        doc.properties.insert("navigation".into(),serde_json::json!({
-            "min":[0,0],"max":[23,12],
-            "layers":[{"name":"Collision","solid":[1]},{"name":"Ground","terrain":{"1":1,"2":2,"3":3}}],
-            "links":[{"id":"ladder.up","from":[6,9],"to":[6,3],"cost":50},
-                     {"id":"ladder.down","from":[6,3],"to":[6,9],"cost":50}],
-            "traversal":{"costs":{"1":1,"2":3,"3":8}}
-        }));
-        doc
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Options {
@@ -99,20 +47,6 @@ struct Town {
     flow_ready: bool,
 }
 
-fn space() -> NavSpace {
-    NavSpace::new(Vec2::new(0., 28.), 16).unwrap()
-}
-fn solid(min: Vec2, max: Vec2) -> Collider2d {
-    Collider2d {
-        bounds: Aabb2d::new(min, max).unwrap(),
-        kind: CollisionKind::Solid,
-    }
-}
-fn at(cell: Cell) -> Transform {
-    let p = space().center(cell);
-    Transform::from_xy(p.x, p.y)
-}
-
 fn setup(world: &mut World, res: &mut Resources) {
     let layout = Layout::new();
     let source =
@@ -133,16 +67,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         RenderLayer::GROUND,
     ));
     world.spawn((Camera2d::new(UI_SIZE.as_vec2() * 0.5),));
-    let mut field = CollisionTiles::new(Vec2::new(0., 28.), 16).unwrap();
-    for y in 0..CELLS[1] {
-        for x in 0..CELLS[0] {
-            // H is the climbable shaft. It blocks ordinary search and permits the authored link.
-            if layout.tile(Cell::new(x, y)) == b'#' {
-                field.set(IVec2::new(x, y), Some(CollisionKind::Solid));
-            }
-        }
-    }
-    world.spawn((TileCollider2d(Arc::new(field)),));
+    spawn_walls(world, &layout);
     let door = world.spawn((at(GATE),));
     let spawn = |world: &mut World, assets: &mut AssetServer, cell, shirt, speed| {
         let image = assets.insert(view::walker(shirt));
@@ -236,14 +161,7 @@ fn drive(world: &mut World, res: &mut Resources) {
             .any(|(_, t)| (t.xy() - center).abs().max_element() < 10.);
         if !town.requested_closed || !occupied {
             town.options.closed = town.requested_closed;
-            if town.options.closed {
-                world
-                    .insert_one(town.door, solid(Vec2::splat(-8.), Vec2::splat(8.)))
-                    .unwrap();
-            } else {
-                world.remove_one::<Collider2d>(town.door).unwrap();
-            }
-            grid.set_blocked(GATE, town.options.closed);
+            set_gate(world, grid, town.door, town.options.closed);
             town.flow_ready = false;
             town.path = None;
             town.search = None;
@@ -270,12 +188,7 @@ fn drive(world: &mut World, res: &mut Resources) {
             }
             continue;
         }
-        if let Some((link, _)) = agent.pending_link()
-            && matches!(link, "ladder.up" | "ladder.down")
-        {
-            let id = link.to_owned();
-            agent.authorize_link(&id);
-        }
+        authorize_ladder(agent);
         if !matches!(
             agent.status(),
             NavStatus::Arrived | NavStatus::Idle | NavStatus::NeedsPath

@@ -1458,6 +1458,8 @@ version = "0.1.0"
 dependencies = [
  "engine_core",
  "engine_ecs",
+ "engine_nav",
+ "engine_scene",
  "glam 0.34.3",
  "serde",
  "serde_json",

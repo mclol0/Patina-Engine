@@ -52,6 +52,7 @@ The initial lighting, collision, streaming and editor work predates this expansi
 - [x] 2D-E player slots, saved per-device mappings, stick curves, buffered actions, shared camera and script-routed haptics. Both Chromium backends verified independent input, join/leave/rejoin and muted motor requests with two simulated pads plus keyboard. Physical devices remain an acceptance gate. [Signal Ferry](crates/engine/examples/signal_ferry/README.md)
 - [x] 2D-E adaptive music and environment mix. Echo Quarry exercises bar transitions, independent stem buses, filtered wall occlusion, room echo, surfaced footsteps and weather. Sample-clock and offline mixer tests plus live browser audio passed. Physical listening acceptance remains open.
 
+- [x] 2D-F Navigation Town playtest. The same fixed-step gate and ladder route reaches the goal on native and WASI. A jammed gate reports the first failed checkpoint over MCP. [Playtest bot](crates/engine_playtest/README.md)
 - [x] 2D-F gate CPU frame and system p95 for four playable scenes on native Vulkan and Chromium WebGPU/WebGL2, plus GPU p95 where timestamps are available. A deliberately slowed system trips its budget. [Measurements](docs/frame-budgets.md)
 - [x] 2D-F native local panic replay. A deliberately panicking game produced a bounded, inspectable capture and replayed to the last completed tick. [Crash replay](docs/crash-replay.md)
 

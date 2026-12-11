@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- A headless Navigation Town route shares the playable town’s ladder and gate. MCP can run the successful route or the jammed-gate regression and inspect frame timings.
+
 - Four diagnostic game builds record frame and system CPU percentiles, GPU timestamps where supported, draw counts and scoped memory totals. CI runs the desktop game and both browser renderers.
 
 - Games can capture a local Rust panic with a bounded journal, approved save/settings and hashed panic frames. Studio and MCP inspect the recovered session.

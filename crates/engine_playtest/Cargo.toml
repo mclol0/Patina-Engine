@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 engine_core = { workspace = true, features = ["profiling"] }
 engine_ecs.workspace = true
+engine_nav = { workspace = true, features = ["agents"] }
+engine_scene = { workspace = true, features = ["nav"] }
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

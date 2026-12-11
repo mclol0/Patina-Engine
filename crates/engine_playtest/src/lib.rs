@@ -6,7 +6,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod corridor;
+pub mod town;
 pub use engine_core::profiling::FrameReport;
+
+pub const SCENARIOS: &[&str] = &[corridor::NAME, town::NAME, town::CLOSED];
+
+/// Run one built-in fixture without accessing a game project or a display.
+pub fn play(scenario: &str, profile: bool) -> Result<(BotReport, Vec<FrameReport>), BotError> {
+    match scenario {
+        corridor::NAME => corridor::play(profile),
+        town::NAME => town::play(profile, false),
+        town::CLOSED => town::play(profile, true),
+        _ => Err(failure(
+            "unknown_scenario",
+            0,
+            format!("unknown scenario {scenario}"),
+        )),
+    }
+}
 
 pub const MAX_TICKS: u32 = 600;
 const MAX_ENTRIES: usize = 1200;

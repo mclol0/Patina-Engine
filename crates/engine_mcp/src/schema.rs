@@ -208,10 +208,10 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "playtest_bot_run",
-            description: "Execute the registered 22-tick 2D trigger corridor in a fresh world, with optional per-system CPU timings. The project document is never touched.",
+            description: "Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
             access: Access::Execute,
             input: object(
-                json!({"scenario":{"type":"string","enum":[engine_playtest::corridor::NAME]},"profile":{"type":"boolean"}}),
+                json!({"scenario":{"type":"string","enum":engine_playtest::SCENARIOS},"profile":{"type":"boolean"}}),
                 &["scenario"],
             ),
         },

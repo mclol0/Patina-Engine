@@ -1,6 +1,5 @@
 //! Only built-in scenarios can execute. The last completed capture is scoped to one server session.
 use crate::session::{arguments, failure};
-use engine_playtest::corridor;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,7 +27,7 @@ pub struct Captures {
 impl Captures {
     pub fn run(&mut self, args: Value) -> Result<Value, Value> {
         let request: Run = arguments(args)?;
-        if request.scenario != corridor::NAME {
+        if !engine_playtest::SCENARIOS.contains(&request.scenario.as_str()) {
             return Err(failure(
                 "unknown_scenario",
                 &request.scenario,
@@ -44,12 +43,12 @@ impl Captures {
                 "Open a fresh session.",
             )
         })?;
-        let (report,frames)=corridor::play(request.profile)
+        let (report,frames)=engine_playtest::play(&request.scenario,request.profile)
             .map_err(|e| json!({"code":e.code,"path":"scenario","tick":e.tick,"message":e.message,"hint":"Inspect the first failed tick in the registered fixture."}))?;
         self.id = id;
         self.frames = frames;
         Ok(
-            json!({"run_id":id.to_string(), "scenario":corridor::NAME, "captured":request.profile, "report":report}),
+            json!({"run_id":id.to_string(), "scenario":request.scenario, "captured":request.profile, "report":report}),
         )
     }
 
