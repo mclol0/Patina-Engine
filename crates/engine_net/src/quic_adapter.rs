@@ -2151,7 +2151,9 @@ mod tests {
             reason: bytes::Bytes::from_static(b"bye"),
         });
         assert!(session_may_say_why(Some(&app)));
-        assert!(session_may_say_why(Some(&quinn::ConnectionError::LocallyClosed)));
+        assert!(session_may_say_why(Some(
+            &quinn::ConnectionError::LocallyClosed
+        )));
         assert!(!session_may_say_why(Some(
             &quinn::ConnectionError::TimedOut
         )));
