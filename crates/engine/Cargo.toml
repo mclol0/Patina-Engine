@@ -151,7 +151,7 @@ required-features = ["dynamic-physics", "scene", "render", "input"]
 
 [[example]]
 name = "authored_scene"
-required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator"]
+required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator", "script", "text"]
 
 [[example]]
 name = "signal_ferry"

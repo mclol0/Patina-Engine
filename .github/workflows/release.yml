@@ -81,7 +81,7 @@ jobs:
         run: |
           cargo build --locked --release --workspace --bins
           cargo build --locked --release -p engine --example overworld
-          cargo build --locked --release -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator"
+          cargo build --locked --release -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text"
           cargo run --locked --release -p xtask -- web-build --example authored_scene --release
       - name: Assemble the SDK and compute its checksum
         run: python tools/distribution/bundle.py pack --tag "$RELEASE_TAG" --binary-dir target/release --out dist

@@ -8,6 +8,7 @@ pub mod cards;
 pub mod compiler;
 pub mod parser;
 pub mod runtime;
+pub mod scene_play;
 pub mod tween;
 pub mod types;
 

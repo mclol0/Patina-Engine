@@ -284,4 +284,60 @@ mod tests {
             assert!(assets.join("sprites/pilot/actor.png").is_file());
         }
     }
+
+    /// Studio's Export game window exports the bundled Meadowbrook starter with the same
+    /// shared `export_scene` MCP uses, carrying its starter art and the guide's script.
+    #[test]
+    fn studio_exports_the_meadowbrook_starter_with_its_script() {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let project = tempfile::tempdir().unwrap();
+        copy(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tools/distribution/templates/Meadowbrook"),
+            project.path(),
+        );
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        assert_eq!(studio.doc.name, "Meadowbrook Sample");
+        let web = tempfile::tempdir().unwrap();
+        for name in [
+            "index.html",
+            "authored_scene.js",
+            "icon-192.png",
+            "icon-512.png",
+            "manifest.webmanifest",
+        ] {
+            std::fs::write(web.path().join(name), name).unwrap();
+        }
+        std::fs::write(
+            web.path().join("authored_scene_bg.wasm"),
+            b"\0asm\x01\0\0\0test",
+        )
+        .unwrap();
+        let receipt = export_scene(
+            project.path(),
+            &studio.doc,
+            &studio.registry,
+            &studio.prefabs,
+            ExportTarget::Web,
+            web.path(),
+        )
+        .unwrap();
+        let dir = project.path().join(receipt["directory"].as_str().unwrap());
+        let scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+        assert!(scene["scripts"]["behaviors/guide.pscript"].is_string());
+        assert!(dir.join("assets/patina/starter_atlas.png").is_file());
+    }
 }

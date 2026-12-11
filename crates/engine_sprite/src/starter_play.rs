@@ -195,3 +195,15 @@ pub fn step_starter_npcs(world: &mut World, tile_size: u32, dt: f32) {
         }
     }
 }
+
+/// Who is speaking in dialogue: a character's display name, else the entity's name, else
+/// `Entity #id` (`id` is the stable scene ID).
+pub fn speaker_name(world: &World, entity: Entity, id: u64) -> String {
+    if let Ok(npc) = world.get::<&SampleNpc>(entity) {
+        return npc.display_name.clone();
+    }
+    if let Ok(name) = world.get::<&engine_ecs::Name>(entity) {
+        return name.0.clone();
+    }
+    format!("Entity #{id}")
+}

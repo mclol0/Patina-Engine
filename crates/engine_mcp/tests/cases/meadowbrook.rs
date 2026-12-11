@@ -185,3 +185,51 @@ fn painted_starter_tiles_export_with_the_starter_art() {
         "{refused}"
     );
 }
+
+#[test]
+fn meadowbrook_exports_with_its_guide_script_and_a_broken_script_is_refused() {
+    let project = meadowbrook_copy();
+    let templates = tempfile::tempdir().unwrap();
+    stub_web_player(templates.path());
+    let mut cmd = command(project.path(), "scenes/meadowbrook.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let out = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        true,
+    );
+    let dir = project.path().join(out["directory"].as_str().unwrap());
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    let guide = fs::read_to_string(project.path().join("behaviors/guide.pscript")).unwrap();
+    assert_eq!(scene["scripts"]["behaviors/guide.pscript"], guide);
+    let entities = scene["scene"]["entities"].as_object().unwrap();
+    assert_eq!(
+        entities["2"]["components"]["patina.behavior"]["asset"],
+        "behaviors/guide.pscript"
+    );
+    assert!(dir.join("assets/patina/starter_atlas.png").is_file());
+    drop(c);
+
+    // A script that does not compile stops the export and says where.
+    fs::write(
+        project.path().join("behaviors/guide.pscript"),
+        guide.replace("say \"Welcome", "sayy \"Welcome"),
+    )
+    .unwrap();
+    let mut cmd = command(project.path(), "scenes/meadowbrook.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        false,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("behaviors/guide.pscript line 7"),
+        "{refused}"
+    );
+}

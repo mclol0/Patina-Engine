@@ -172,7 +172,7 @@ pub fn native_player_template() -> Result<PathBuf, String> {
         }
     }
     Err(
-        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator\" --release"
+        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator script text\" --release"
             .into(),
     )
 }
@@ -351,6 +351,7 @@ pub fn export_scene(
     let mut source_paths = BTreeSet::new();
     let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
+    let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -377,11 +378,28 @@ pub fn export_scene(
                     | "sample.npc"
                     | "sample.player_spawn"
                     | "sample.prop"
+                    | "patina.behavior"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0
                 ));
+            }
+            if name == "patina.behavior" {
+                let asset = value
+                    .get("asset")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !scripts.contains_key(asset) {
+                    let max = usize::try_from(engine_script::scene_play::MAX_SCRIPT_BYTES)
+                        .map_err(|_| "script size cap exceeds platform address space".to_owned())?;
+                    let bytes = files::read(&root, asset, max)
+                        .map_err(|e| format!("Scene entity {} script {asset}: {e}", record.id.0))?;
+                    let source = String::from_utf8(bytes)
+                        .map_err(|_| format!("{asset} is not UTF-8 text"))?;
+                    scripts.insert(asset.to_owned(), source);
+                }
+                continue;
             }
             if name.starts_with("sample.") {
                 // Drawn from the starter art, which the export carries.
@@ -655,9 +673,17 @@ pub fn export_scene(
         write(&format!("{assets_prefix}/{atlas}"), &png, false)?;
         manifest.insert(atlas, atlas);
     }
-    let payload =
-        serde_json::to_vec(&json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}}}))
-            .map_err(|e| e.to_string())?;
+    // Scripts ship as source and compile when the game loads; check now that they will.
+    if !scripts.is_empty() {
+        let attached = engine_script::scene_play::attachments(&flattened, registry, prefabs)?;
+        engine_script::scene_play::ScenePlay::start(&scripts, &attached, 0).map_err(|e| {
+            format!("Script {e}. Fix it in the Script Workspace, then export again.")
+        })?;
+    }
+    let payload = serde_json::to_vec(
+        &json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}},"scripts":scripts}),
+    )
+    .map_err(|e| e.to_string())?;
     if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
         return Err("exported scene exceeds the player's 8 MiB scene limit".into());
     }

@@ -17,8 +17,13 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   and tall grass is blended on the half-tile grid.
 - `starter` / `starter.mjs`: the player is drawn from the starter art at its spawn, walks with
   the arrow keys, stops at the Collision layer's wall, and the camera follows it.
+- `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
+  to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
+  in the dialogue banner.
 
 For a native check, export with `linux` and `PATINA_NATIVE_PLAYER` set to the built
 `authored_scene` example, then run the exported binary with
 `--smoke-ticks 120 --smoke-move 1,0`: it prints the player's position (`player=232,96`, stopped
-by the wall) in `PATINA_AUTHORED_SCENE_READY`.
+by the wall) in `PATINA_AUTHORED_SCENE_READY`. For Meadowbrook,
+`--smoke-ticks 200 --smoke-move -1,-0.25 --smoke-interact` walks toward Rowan, talks once in
+reach and prints `PATINA_DIALOGUE Rowan: Welcome to Meadowbrook! ...`.

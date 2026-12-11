@@ -3961,7 +3961,9 @@ impl StudioState {
         {
             if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
                 let d = tf.position.truncate().distance(player_pos);
-                if d <= ts * 1.85 && nearest_scripted.as_ref().is_none_or(|(b, _, _)| d < *b) {
+                if d <= ts * engine_script::scene_play::INTERACT_RADIUS_TILES
+                    && nearest_scripted.as_ref().is_none_or(|(b, _, _)| d < *b)
+                {
                     let who = speaker_name_for_scene_id(&pie.session, sid);
                     nearest_scripted = Some((d, sid, who));
                 }
@@ -5980,25 +5982,14 @@ pub fn extract_xy(resolved: &BTreeMap<String, Value>) -> Vec2 {
 }
 
 fn json_to_script_value(val: &Value) -> Option<ScriptValue> {
-    match val {
-        Value::Bool(b) => Some(ScriptValue::Bool(*b)),
-        Value::Number(n) => n.as_i64().map(ScriptValue::Int),
-        Value::String(s) => Some(ScriptValue::Text(s.clone())),
-        _ => None,
-    }
+    engine_script::scene_play::json_to_script_value(val).ok()
 }
 
 fn speaker_name_for_scene_id(session: &PreviewSession, sid: SceneEntityId) -> String {
     let Some(&ecs_e) = session.map.scene_to_ecs.get(&sid) else {
         return format!("Entity #{}", sid.0);
     };
-    if let Ok(npc) = session.world().get::<&SampleNpc>(ecs_e) {
-        return npc.display_name.clone();
-    }
-    if let Ok(name) = session.world().get::<&Name>(ecs_e) {
-        return name.0.clone();
-    }
-    format!("Entity #{}", sid.0)
+    engine_sprite::starter_play::speaker_name(session.world(), ecs_e, sid.0)
 }
 
 #[cfg(test)]

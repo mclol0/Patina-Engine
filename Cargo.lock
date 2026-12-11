@@ -1571,6 +1571,7 @@ dependencies = [
  "engine_ecs",
  "engine_render",
  "engine_scene",
+ "engine_script",
  "engine_sprite_import",
  "engine_tilemap",
  "glam 0.34.3",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -9,14 +9,27 @@ painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) 
 starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wall down column 8,
          a player spawn at (64, 96), an oak at (64, 224), a villager and the guide
          (tools/export_verify/starter.mjs).
+meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 mcp, work, kind, target = sys.argv[1:5]
 root = os.path.join(work, kind)
+if kind == "meadowbrook":
+    template = os.path.join(os.path.dirname(__file__), "../distribution/templates/Meadowbrook")
+    shutil.copytree(template, root)
+    calls = [{"name": "scene_export", "arguments": {"target": target, "expected_revision": "0"}}]
+    run = subprocess.run([mcp, "--batch", "--project", root, "--scene",
+                          "scenes/meadowbrook.scene.json", "--write"],
+                         input=json.dumps(calls), text=True, capture_output=True, check=False)
+    if run.returncode != 0:
+        sys.exit(run.stderr)
+    print(os.path.join(root, json.loads(run.stdout)[-1]["directory"]))
+    sys.exit(0)
 os.makedirs(root, exist_ok=True)
 layers = [
     {"name": "Ground", "elevation": 0.0, "chunks": {}},
