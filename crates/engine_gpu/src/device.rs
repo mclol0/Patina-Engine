@@ -20,6 +20,10 @@ use crate::handle::{
     BindGroupHandle, BindGroupLayoutHandle, BufferHandle, ComputePipelineHandle,
     RenderPipelineHandle, SamplerHandle, ShaderHandle, SlotMap, TextureHandle,
 };
+#[cfg(feature = "hot-reload")]
+use crate::shader_contract::ShaderStage;
+#[cfg(feature = "naga-validate")]
+use crate::shader_contract::{ShaderContract, ValidatedShader, validate_contract};
 #[cfg(not(target_family = "wasm"))]
 use crate::types::checked_readback_layout;
 use crate::types::{
@@ -74,14 +78,28 @@ struct BindGroupEntryGpu {
 struct RenderPipelineEntry {
     raw: wgpu::RenderPipeline,
     #[allow(dead_code)]
-    label: String,
+    desc: RenderPipelineDesc,
 }
 
 #[derive(Debug)]
 struct ComputePipelineEntry {
     raw: wgpu::ComputePipeline,
     #[allow(dead_code)]
-    label: String,
+    desc: ComputePipelineDesc,
+}
+
+/// Summary returned after a successful atomic [`GpuDevice::reload_shader`] swap.
+#[cfg(feature = "hot-reload")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Stable shader handle whose underlying GPU module was replaced in-place.
+    pub shader: ShaderHandle,
+    /// Deterministic SHA-256 hex digest of the validated shader contract.
+    pub content_hash_hex: String,
+    /// Number of dependent render pipelines rebuilt behind their unchanged handles.
+    pub rebuilt_render_pipelines: u32,
+    /// Number of dependent compute pipelines rebuilt behind their unchanged handles.
+    pub rebuilt_compute_pipelines: u32,
 }
 
 /// Live counts of GPU objects currently owned by a [`GpuDevice`].
@@ -589,6 +607,162 @@ impl GpuDevice {
         Ok(ShaderHandle::from_raw_parts(idx, generation))
     }
 
+    /// Validates a [`ShaderContract`] with `wgpu::naga` (including GLSL ES 3.00 checks for
+    /// `WebGl2Compat` and fallback enforcement for modern shaders) before compiling it.
+    #[cfg(feature = "naga-validate")]
+    pub fn create_shader_validated(
+        &mut self,
+        contract: &ShaderContract,
+    ) -> Result<(ShaderHandle, ValidatedShader), GpuError> {
+        let validated = validate_contract(contract)?;
+        let handle = self.create_shader(&ShaderDesc {
+            label: contract.name.clone(),
+            wgsl: contract.wgsl.clone(),
+        })?;
+        Ok((handle, validated))
+    }
+
+    /// Atomically hot-reloads a live [`ShaderHandle`] and every dependent pipeline behind
+    /// their existing stable handles.
+    ///
+    /// Validates the incoming [`ShaderContract`], verifies every dependent pipeline's entry
+    /// points still exist with matching stages, and compiles every staged GPU object *before*
+    /// mutating any live slot. On failure, returns [`GpuError::HotReloadRejected`] and leaves
+    /// the last-good shader and pipelines rendering untouched.
+    #[cfg(feature = "hot-reload")]
+    pub fn reload_shader(
+        &mut self,
+        handle: ShaderHandle,
+        contract: &ShaderContract,
+    ) -> Result<ReloadReport, GpuError> {
+        // 1. Ensure the target shader handle is currently live.
+        let _ = self.shaders.get(handle.index(), handle.generation())?;
+
+        // 2. Validate WGSL + tier contract before touching any GPU object.
+        let validated = validate_contract(contract).map_err(|err| match err {
+            GpuError::ShaderValidation { name, detail } => {
+                GpuError::HotReloadRejected { name, detail }
+            }
+            other => GpuError::HotReloadRejected {
+                name: contract.name.clone(),
+                detail: other.to_string(),
+            },
+        })?;
+
+        // 3. Collect dependent pipelines and verify all required entry points still exist.
+        let dep_render: Vec<(u32, u32, RenderPipelineDesc)> = self
+            .render_pipelines
+            .iter_live()
+            .filter(|(_, _, entry)| entry.desc.shader == handle)
+            .map(|(idx, generation, entry)| (idx, generation, entry.desc.clone()))
+            .collect();
+        for (_, _, desc) in &dep_render {
+            match validated.entry_points.get(&desc.vertex_entry) {
+                Some(&ShaderStage::Vertex) => {}
+                other => {
+                    return Err(GpuError::HotReloadRejected {
+                        name: contract.name.clone(),
+                        detail: format!(
+                            "dependent render pipeline `{}` requires @vertex entry point `{}` (found {:?})",
+                            desc.label, desc.vertex_entry, other
+                        ),
+                    });
+                }
+            }
+            if let Some(frag) = &desc.fragment_entry {
+                match validated.entry_points.get(frag) {
+                    Some(&ShaderStage::Fragment) => {}
+                    other => {
+                        return Err(GpuError::HotReloadRejected {
+                            name: contract.name.clone(),
+                            detail: format!(
+                                "dependent render pipeline `{}` requires @fragment entry point `{frag}` (found {other:?})",
+                                desc.label
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let dep_compute: Vec<(u32, u32, ComputePipelineDesc)> = self
+            .compute_pipelines
+            .iter_live()
+            .filter(|(_, _, entry)| entry.desc.shader == handle)
+            .map(|(idx, generation, entry)| (idx, generation, entry.desc.clone()))
+            .collect();
+        for (_, _, desc) in &dep_compute {
+            match validated.entry_points.get(&desc.entry_point) {
+                Some(&ShaderStage::Compute) => {}
+                other => {
+                    return Err(GpuError::HotReloadRejected {
+                        name: contract.name.clone(),
+                        detail: format!(
+                            "dependent compute pipeline `{}` requires @compute entry point `{}` (found {:?})",
+                            desc.label, desc.entry_point, other
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 4. Stage new shader module + all dependent pipelines BEFORE swapping any live handle.
+        let staged_shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&contract.name),
+                source: wgpu::ShaderSource::Wgsl(contract.wgsl.as_str().into()),
+            });
+
+        let mut staged_render = Vec::with_capacity(dep_render.len());
+        for (idx, generation, desc) in dep_render {
+            let raw = self.compile_render_pipeline_raw(&desc, Some(&staged_shader))?;
+            staged_render.push((idx, generation, RenderPipelineEntry { raw, desc }));
+        }
+
+        let mut staged_compute = Vec::with_capacity(dep_compute.len());
+        for (idx, generation, desc) in dep_compute {
+            let raw = self.compile_compute_pipeline_raw(&desc, Some(&staged_shader))?;
+            staged_compute.push((idx, generation, ComputePipelineEntry { raw, desc }));
+        }
+
+        // 5. Commit all replacements atomically behind existing stable handles.
+        let _ = self.shaders.replace(
+            handle.index(),
+            handle.generation(),
+            ShaderEntry {
+                raw: staged_shader,
+                desc: ShaderDesc {
+                    label: contract.name.clone(),
+                    wgsl: contract.wgsl.clone(),
+                },
+            },
+        )?;
+
+        let rebuilt_render_pipelines =
+            u32::try_from(staged_render.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "reload_shader::rebuilt_render_pipelines",
+            })?;
+        for (idx, generation, entry) in staged_render {
+            let _ = self.render_pipelines.replace(idx, generation, entry)?;
+        }
+
+        let rebuilt_compute_pipelines =
+            u32::try_from(staged_compute.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "reload_shader::rebuilt_compute_pipelines",
+            })?;
+        for (idx, generation, entry) in staged_compute {
+            let _ = self.compute_pipelines.replace(idx, generation, entry)?;
+        }
+
+        Ok(ReloadReport {
+            shader: handle,
+            content_hash_hex: validated.content_hash_hex,
+            rebuilt_render_pipelines,
+            rebuilt_compute_pipelines,
+        })
+    }
+
     /// Destroys a shader handle.
     pub fn destroy_shader(&mut self, handle: ShaderHandle) -> Result<(), GpuError> {
         let _ = self.shaders.remove(handle.index(), handle.generation())?;
@@ -776,9 +950,28 @@ impl GpuDevice {
         &mut self,
         desc: &RenderPipelineDesc,
     ) -> Result<RenderPipelineHandle, GpuError> {
-        let shader = self
-            .shaders
-            .get(desc.shader.index(), desc.shader.generation())?;
+        let raw = self.compile_render_pipeline_raw(desc, None)?;
+        let (idx, generation) = self.render_pipelines.insert(RenderPipelineEntry {
+            raw,
+            desc: desc.clone(),
+        })?;
+        Ok(RenderPipelineHandle::from_raw_parts(idx, generation))
+    }
+
+    fn compile_render_pipeline_raw(
+        &self,
+        desc: &RenderPipelineDesc,
+        shader_override: Option<&wgpu::ShaderModule>,
+    ) -> Result<wgpu::RenderPipeline, GpuError> {
+        let shader_module = match shader_override {
+            Some(m) => m,
+            None => {
+                &self
+                    .shaders
+                    .get(desc.shader.index(), desc.shader.generation())?
+                    .raw
+            }
+        };
 
         if desc.bind_group_layouts.len()
             > usize::try_from(self.capabilities.max_bind_groups).unwrap_or(usize::MAX)
@@ -849,7 +1042,7 @@ impl GpuDevice {
             .fragment_entry
             .as_deref()
             .map(|entry_point| wgpu::FragmentState {
-                module: &shader.raw,
+                module: shader_module,
                 entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_targets,
@@ -863,13 +1056,13 @@ impl GpuDevice {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let raw = self
+        Ok(self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&desc.label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader.raw,
+                    module: shader_module,
                     entry_point: Some(&desc.vertex_entry),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &vertex_buffers,
@@ -892,13 +1085,7 @@ impl GpuDevice {
                 fragment,
                 multiview_mask: None,
                 cache: None,
-            });
-
-        let (idx, generation) = self.render_pipelines.insert(RenderPipelineEntry {
-            raw,
-            label: desc.label.clone(),
-        })?;
-        Ok(RenderPipelineHandle::from_raw_parts(idx, generation))
+            }))
     }
 
     /// Destroys a render pipeline handle.
@@ -917,6 +1104,19 @@ impl GpuDevice {
         &mut self,
         desc: &ComputePipelineDesc,
     ) -> Result<ComputePipelineHandle, GpuError> {
+        let raw = self.compile_compute_pipeline_raw(desc, None)?;
+        let (idx, generation) = self.compute_pipelines.insert(ComputePipelineEntry {
+            raw,
+            desc: desc.clone(),
+        })?;
+        Ok(ComputePipelineHandle::from_raw_parts(idx, generation))
+    }
+
+    fn compile_compute_pipeline_raw(
+        &self,
+        desc: &ComputePipelineDesc,
+        shader_override: Option<&wgpu::ShaderModule>,
+    ) -> Result<wgpu::ComputePipeline, GpuError> {
         if !self.capabilities.has_compute {
             return Err(GpuError::UnsupportedCapability {
                 capability: "compute_shaders",
@@ -924,9 +1124,15 @@ impl GpuDevice {
                 fix_hint: "run the CPU/raster fallback pass when capabilities.has_compute is false",
             });
         }
-        let shader = self
-            .shaders
-            .get(desc.shader.index(), desc.shader.generation())?;
+        let shader_module = match shader_override {
+            Some(m) => m,
+            None => {
+                &self
+                    .shaders
+                    .get(desc.shader.index(), desc.shader.generation())?
+                    .raw
+            }
+        };
 
         let mut layouts: Vec<Option<&wgpu::BindGroupLayout>> =
             Vec::with_capacity(desc.bind_group_layouts.len());
@@ -943,22 +1149,16 @@ impl GpuDevice {
                 immediate_size: 0,
             });
 
-        let raw = self
+        Ok(self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&desc.label),
                 layout: Some(&pipeline_layout),
-                module: &shader.raw,
+                module: shader_module,
                 entry_point: Some(&desc.entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
-
-        let (idx, generation) = self.compute_pipelines.insert(ComputePipelineEntry {
-            raw,
-            label: desc.label.clone(),
-        })?;
-        Ok(ComputePipelineHandle::from_raw_parts(idx, generation))
+            }))
     }
 
     /// Destroys a compute pipeline handle.
