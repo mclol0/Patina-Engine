@@ -480,22 +480,24 @@ fn spawn_connection_readers(
             let recv = match wire {
                 Wire::Native => recv,
                 Wire::WebTransport { session } => {
-                    // Typing a stream needs a few bytes; do it off the accept loop.
+                    // Typing a stream needs a few bytes; do it off the accept loop. There is no
+                    // deadline: opening a stream implicitly opens every lower-numbered one, so
+                    // Chromium's lazily used QPACK streams arrive here empty and may stay empty
+                    // for the whole session. Stopping them is a connection error to the browser.
+                    // QUIC's stream limit bounds how many unclassified streams a peer can hold.
                     let in_stream = Arc::clone(&in_uni);
                     let in_progress = Arc::clone(&in_progress);
                     tokio::spawn(async move {
                         use crate::webtransport_server::{IncomingUni, classify_uni, drain};
-                        match tokio::time::timeout(STREAM_READ_TIMEOUT, classify_uni(recv, session))
-                            .await
-                        {
-                            Ok(IncomingUni::Message(recv)) => {
+                        match classify_uni(recv, session).await {
+                            IncomingUni::Message(recv) => {
                                 let Ok(_permit) = in_progress.acquire_owned().await else {
                                     return;
                                 };
                                 read_into(recv, peer, &in_stream).await;
                             }
-                            Ok(IncomingUni::Drain(recv)) => drain(recv).await,
-                            Ok(IncomingUni::Refused) | Err(_) => {}
+                            IncomingUni::Drain(recv) => drain(recv).await,
+                            IncomingUni::Refused => {}
                         }
                     });
                     continue;
@@ -1790,6 +1792,77 @@ mod tests {
             server.poll(0, events);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Chromium opens its QPACK streams lazily, so a WebTransport stream it opens later makes
+    /// QUIC open them implicitly, empty. The server must leave them be: stopping one is a
+    /// connection error to Chromium, which dropped every session 5 s after its first reliable
+    /// message.
+    #[test]
+    fn empty_implicitly_opened_streams_do_not_end_a_webtransport_session() {
+        let (mut server, pin) = webtransport_server(4);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_endpoint, conn, _control, _connect_send, status) = rt.block_on(open_browser_session(
+            addr,
+            pin,
+            "/patina",
+            "https://game.example",
+        ));
+        assert_eq!(status, 200);
+        let session = 0u64;
+        let message = |text: &[u8]| {
+            let mut frame = vec![Lane::ControlReliable.to_wire()];
+            frame.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+            frame.extend_from_slice(text);
+            frame
+        };
+        let (mut qpack, mut lane) = rt.block_on(async {
+            // Opened, never written: like Chromium's QPACK encoder stream.
+            let qpack = conn.open_uni().await.unwrap();
+            let mut lane = conn.open_uni().await.unwrap();
+            let mut first = crate::webtransport_server::uni_stream_header(session).unwrap();
+            first.extend_from_slice(&message(b"first"));
+            lane.write_all(&first).await.unwrap();
+            // This runtime only sends while it runs.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (qpack, lane)
+        });
+        let got = |text: &'static [u8]| {
+            move |e: &[TransportEvent]| {
+                e.iter().any(
+                    |e| matches!(e, TransportEvent::Message { payload, .. } if payload == text),
+                )
+            }
+        };
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, got(b"first"));
+        assert!(got(b"first")(&events), "{events:?}");
+
+        // Past the old 5 s classification deadline, the empty stream and the session both live.
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(5_500)).await;
+            // The QPACK encoder stream type, sent late.
+            qpack.write_all(&[0x02]).await.unwrap();
+            lane.write_all(&message(b"second")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            qpack
+                .write_all(&[0x00])
+                .await
+                .expect("the server stopped the empty stream");
+            assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+        });
+        poll_until(&mut server, &mut events, got(b"second"));
+        assert!(got(b"second")(&events), "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
+            "{events:?}"
+        );
     }
 
     /// A browser-style client opens a WebTransport session on the shared endpoint, both lane
