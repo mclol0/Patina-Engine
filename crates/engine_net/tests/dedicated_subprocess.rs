@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use engine_net::{
-    CertSha256Pin, Lane, MAX_DATAGRAM_BYTES, MoveInput2d, NetReplayJournal, PeerId,
-    PinnedInviteCode, QuicClientAdapter, QuicClientConfig, SnapshotDelta, TransportAdapter,
-    TransportEvent, verify_and_bisect_replay,
+    CertSha256Pin, MAX_DATAGRAM_BYTES, MoveInput2d, NET_API_VERSION, NetReplayJournal,
+    PinnedInviteCode, QuicClientAdapter, QuicClientConfig, SessionClient, SessionEvent,
+    SessionTarget, SnapshotDelta, TransportAdapter, TransportEvent, verify_and_bisect_replay,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -19,6 +19,41 @@ fn http_get(addr: &str, path: &str) -> String {
     let mut buf = String::new();
     stream.read_to_string(&mut buf).unwrap();
     buf
+}
+
+/// The session target the server's ready line advertises.
+fn session_target(ready: &serde_json::Value) -> SessionTarget {
+    let session = &ready["session"];
+    assert_eq!(session["protocol_version"], NET_API_VERSION);
+    let hash = |key: &str| u64::from_str_radix(session[key].as_str().unwrap(), 16).unwrap();
+    SessionTarget {
+        schema_hash: hash("schema_hash"),
+        content_hash: hash("content_hash"),
+        mode_id: u8::try_from(session["mode_id"].as_u64().unwrap()).unwrap(),
+    }
+}
+
+/// Complete the session handshake with the subprocess within 5 s.
+fn join(ready: &serde_json::Value, client: &mut QuicClientAdapter) -> SessionClient {
+    let mut session = SessionClient::new(session_target(ready), b"player".to_vec(), [3; 16]);
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !session.is_active() {
+        session.poll(client, 0, &mut events);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(session.is_active(), "not welcomed: {events:?}");
+    let welcomed = events
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::Welcomed {
+                controlled_entity, ..
+            } => Some(*controlled_entity),
+            _ => None,
+        })
+        .expect("Welcome event");
+    assert!(welcomed.is_some(), "the server names the player's avatar");
+    session
 }
 
 #[test]
@@ -61,6 +96,8 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
         serde_json::from_str(ready_line.trim()).expect("parse ready JSON");
     assert_eq!(ready["event"], "patina_dedicated_ready");
     assert_eq!(ready["alpn"], "patina-1");
+    assert_eq!(ready["authenticator"], "allow_all_local_dev");
+    assert_eq!(ready["allow_unencrypted"], false);
 
     let invite = PinnedInviteCode::parse_uri(ready["invite_uri"].as_str().unwrap())
         .expect("parse server invite URI");
@@ -74,6 +111,7 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
         max_datagram_bytes: MAX_DATAGRAM_BYTES,
     })
     .expect("connect QUIC client to dedicated_server subprocess");
+    let mut session = join(&ready, &mut client);
 
     // Send 8 encrypted inputs and receive live SnapshotDeltas from the separate OS process.
     let mut snaps_rx = 0u32;
@@ -85,15 +123,11 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
             axis_y: 0,
             actions: 0,
         };
-        let _ = client.send(PeerId(1), Lane::InputUnreliable, &inp.encode().unwrap());
+        let _ = session.send_input(&mut client, tick, inp.encode().unwrap());
         std::thread::sleep(Duration::from_millis(12));
-        client.poll(tick * 16, &mut evs);
+        session.poll(&mut client, tick * 16, &mut evs);
         for ev in evs.drain(..) {
-            if let TransportEvent::Message {
-                lane: Lane::StateUnreliable,
-                payload,
-                ..
-            } = ev
+            if let SessionEvent::State { payload, .. } = ev
                 && SnapshotDelta::decode(&payload).is_ok()
             {
                 snaps_rx = snaps_rx.saturating_add(1);
@@ -201,6 +235,7 @@ fn patina_net_server_exports_verified_replay_on_sigterm() {
         max_datagram_bytes: MAX_DATAGRAM_BYTES,
     })
     .expect("connect QUIC client");
+    let mut session = join(&ready, &mut client);
     let mut events = Vec::new();
     for tick in 1..=10u64 {
         let input = MoveInput2d {
@@ -209,9 +244,9 @@ fn patina_net_server_exports_verified_replay_on_sigterm() {
             axis_y: 0,
             actions: 0,
         };
-        let _ = client.send(PeerId(1), Lane::InputUnreliable, &input.encode().unwrap());
+        let _ = session.send_input(&mut client, tick, input.encode().unwrap());
         std::thread::sleep(Duration::from_millis(17));
-        client.poll(tick * 17, &mut events);
+        session.poll(&mut client, tick * 17, &mut events);
         events.clear();
     }
     // `kill` keeps this test free of unsafe FFI.

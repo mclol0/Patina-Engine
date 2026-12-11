@@ -7,11 +7,11 @@
 #![cfg(all(feature = "quic", not(target_family = "wasm")))]
 
 use engine_net::{
-    DedicatedServerHost, InterestScope, Lane, MAX_DATAGRAM_BYTES, MoveInput2d,
-    MultiTransportAdapter, Net, NetError, PeerId, PinnedInviteCode, PlayerId, QuicClientAdapter,
-    QuicClientConfig, QuicServerAdapter, QuicServerConfig, ReplicatedId, ReplicatedState2d,
-    ReplicationClient, SnapshotDelta, TransportAdapter, TransportEvent, TransportSlot, WsConfig,
-    WsFallbackAdapter, WsServerAdapter, WsServerConfig, loopback_test_credentials,
+    DedicatedServerHost, InterestScope, MAX_DATAGRAM_BYTES, MoveInput2d, MultiTransportAdapter,
+    Net, NetError, PeerId, PinnedInviteCode, PlayerId, QuicClientAdapter, QuicClientConfig,
+    QuicServerAdapter, QuicServerConfig, RejectCode, ReplicatedId, ReplicatedState2d,
+    ReplicationClient, SessionClient, SessionEvent, SnapshotDelta, TransportAdapter, TransportSlot,
+    WsConfig, WsFallbackAdapter, WsServerAdapter, WsServerConfig, loopback_test_credentials,
     verify_and_bisect_replay,
 };
 use std::time::{Duration, Instant};
@@ -33,8 +33,14 @@ fn ws_server_adapter_refuses_non_loopback_plaintext_bind_by_default() {
     );
 }
 
-#[test]
-fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocket_peers() {
+/// QUIC and loopback WebSocket listeners behind one multiplexer, and clients for each.
+struct Rig {
+    transport: MultiTransportAdapter<QuicServerAdapter, WsServerAdapter>,
+    quic_client: QuicClientAdapter,
+    ws_addr: std::net::SocketAddr,
+}
+
+fn rig() -> Rig {
     let (cert_der, key_der, pin) = loopback_test_credentials();
     let quic_server = QuicServerAdapter::bind(QuicServerConfig {
         bind_addr: "127.0.0.1:0".into(),
@@ -45,7 +51,6 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
     })
     .expect("bind QUIC TLS 1.3 listener");
     let quic_addr = quic_server.local_addr();
-
     let ws_server = WsServerAdapter::bind(WsServerConfig {
         bind_addr: "127.0.0.1:0".into(),
         max_peers: 8,
@@ -55,59 +60,127 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
     .expect("bind loopback WebSocket fallback listener");
     let ws_addr = ws_server.local_addr();
 
-    let mut transport = MultiTransportAdapter::new(quic_server, Some(ws_server));
-    let mut host = DedicatedServerHost::new("cross-transport-coop", Net::coop().dedicated());
-
-    // 1. Connect Player 1 via encrypted Native QUIC TLS 1.3 with SHA-256 certificate pin.
+    // Player 1 connects via encrypted native QUIC TLS 1.3 with a SHA-256 certificate pin.
     let invite = PinnedInviteCode {
         addr: quic_addr.to_string(),
         server_name: "localhost".into(),
         cert_pin: pin,
     };
     let parsed = PinnedInviteCode::parse_uri(&invite.format_uri()).expect("parse invite URI");
-    let mut quic_client = QuicClientAdapter::connect(QuicClientConfig {
+    let quic_client = QuicClientAdapter::connect(QuicClientConfig {
         server_addr: parsed.addr,
         server_name: parsed.server_name,
         pinned_cert_sha256: parsed.cert_pin,
         max_datagram_bytes: MAX_DATAGRAM_BYTES,
     })
     .expect("connect QUIC client");
-
-    // Wait until Player 1 (QUIC) is accepted first so PlayerId(1) / ReplicatedId(1) is deterministic.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && transport.primary_peer_count() < 1 {
-        host.accept_pending_connections(&mut transport, 0);
-        std::thread::sleep(Duration::from_millis(5));
+    Rig {
+        transport: MultiTransportAdapter::new(quic_server, Some(ws_server)),
+        quic_client,
+        ws_addr,
     }
-    assert_eq!(transport.primary_peer_count(), 1);
-    assert_eq!(transport.peer_slot(PeerId(1)), Some(TransportSlot::Primary));
+}
 
-    // 2. Connect Player 2 via degraded WebSocket fallback.
-    let mut ws_client = WsFallbackAdapter::connect(
+fn ws_client(addr: std::net::SocketAddr) -> WsFallbackAdapter {
+    WsFallbackAdapter::connect(
         PeerId(1),
         WsConfig {
-            url: format!("ws://{ws_addr}"),
+            url: format!("ws://{addr}"),
             max_send_queue: 32,
             auto_reconnect: false,
             ..WsConfig::default()
         },
-    );
-    assert!(ws_client.stats().degraded);
+    )
+}
 
+/// Run handshakes before tick 1 until `done` holds or 3 s pass.
+fn handshake(
+    host: &mut DedicatedServerHost,
+    transport: &mut MultiTransportAdapter<QuicServerAdapter, WsServerAdapter>,
+    client: &mut SessionClient,
+    client_transport: &mut dyn TransportAdapter,
+    events: &mut Vec<SessionEvent>,
+) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && transport.fallback_peer_count() < 1 {
-        host.accept_pending_connections(&mut transport, 0);
-        let mut ws_ev = Vec::new();
-        ws_client.poll(0, &mut ws_ev);
+    while Instant::now() < deadline
+        && !events.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::Welcomed { .. } | SessionEvent::Rejected { .. }
+            )
+        })
+    {
+        host.accept_pending_connections(transport, 0);
+        client.poll(client_transport, 0, events);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(transport.fallback_peer_count(), 1);
+}
+
+/// Apply every snapshot among `events` to `replica`.
+fn apply_snapshots(events: &mut Vec<SessionEvent>, replica: &mut ReplicationClient) {
+    for event in events.drain(..) {
+        if let SessionEvent::State { payload, .. } = event
+            && let Ok(delta) = SnapshotDelta::decode(&payload)
+        {
+            replica.apply_snapshot(&delta);
+        }
+    }
+}
+
+#[test]
+fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocket_peers() {
+    let Rig {
+        mut transport,
+        mut quic_client,
+        ws_addr,
+    } = rig();
+    // The fallback listens on loopback ws://, so this host accepts plaintext peers; QUIC peers
+    // are still encrypted.
+    let mut preset = Net::coop().dedicated();
+    preset.allow_unencrypted_transport = true;
+    preset.unencrypted_reason = "loopback WebSocket fallback test".into();
+    let mut host = DedicatedServerHost::new("cross-transport-coop", preset);
+    let target = host.session_target();
+
+    // Player 1 completes the session handshake over QUIC first, so its IDs are deterministic.
+    let mut s1 = SessionClient::new(target, b"player-1".to_vec(), [1; 16]);
+    let mut ev1 = Vec::new();
+    handshake(
+        &mut host,
+        &mut transport,
+        &mut s1,
+        &mut quic_client,
+        &mut ev1,
+    );
+    assert!(s1.is_active(), "QUIC player not welcomed: {ev1:?}");
+    assert_eq!(transport.peer_slot(PeerId(1)), Some(TransportSlot::Primary));
+
+    // Player 2 joins over the degraded WebSocket fallback.
+    let mut ws_client = ws_client(ws_addr);
+    assert!(ws_client.stats().degraded);
+    let mut s2 = SessionClient::new(target, b"player-2".to_vec(), [2; 16]);
+    let mut ev2 = Vec::new();
+    handshake(&mut host, &mut transport, &mut s2, &mut ws_client, &mut ev2);
+    assert!(s2.is_active(), "WebSocket player not welcomed: {ev2:?}");
     assert_eq!(
         transport.peer_slot(PeerId(2)),
         Some(TransportSlot::Fallback)
     );
+    assert_eq!(host.peer_count(), 2);
 
-    // 3. Spawn an OwnerOnly(PlayerId(1)) secret into the shared world before tick 1.
+    // Welcome told each client its player and avatar.
+    let (p1, hero1) = (
+        s1.session().player_id.unwrap(),
+        s1.session().controlled_entity,
+    );
+    let (p2, hero2) = (
+        s2.session().player_id.unwrap(),
+        s2.session().controlled_entity,
+    );
+    assert_eq!((p1, hero1), (PlayerId(1), Some(ReplicatedId(1))));
+    assert_eq!((p2, hero2), (PlayerId(2), Some(ReplicatedId(2))));
+
+    // Spawn an OwnerOnly(PlayerId(1)) secret into the shared world before tick 1.
     let secret_id = ReplicatedId(99);
     let secret = ReplicatedState2d::from_pixels(
         secret_id,
@@ -121,57 +194,37 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
     host.replication.upsert_entity(secret);
     host.journal.initial_entities.push(secret);
 
-    let mut rep_p1 = ReplicationClient::new(PlayerId(1), Some(ReplicatedId(1)));
-    let mut rep_p2 = ReplicationClient::new(PlayerId(2), Some(ReplicatedId(2)));
-    let mut ev_buf = Vec::new();
+    let mut rep_p1 = ReplicationClient::new(p1, hero1);
+    let mut rep_p2 = ReplicationClient::new(p2, hero2);
+    ev1.clear();
+    ev2.clear();
 
-    // 4. Drive 12 authoritative ticks:
-    //    - Player 1 (QUIC) moves right (+127)
-    //    - Player 2 (WebSocket) moves left (-127)
+    // Drive 12 authoritative ticks: Player 1 (QUIC) moves right, Player 2 (WebSocket) left.
     for tick in 1..=12u64 {
         let now_ms = tick * 16;
-        let inp1 = MoveInput2d {
-            tick,
-            axis_x: 127,
-            axis_y: 0,
-            actions: 0,
+        let input = |axis_x| {
+            MoveInput2d {
+                tick,
+                axis_x,
+                axis_y: 0,
+                actions: 0,
+            }
+            .encode()
+            .unwrap()
         };
-        let inp2 = MoveInput2d {
-            tick,
-            axis_x: -127,
-            axis_y: 0,
-            actions: 0,
-        };
-        quic_client
-            .send(PeerId(1), Lane::InputUnreliable, &inp1.encode().unwrap())
+        s1.send_input(&mut quic_client, tick, input(127))
             .expect("send QUIC input");
-        ws_client
-            .send(PeerId(1), Lane::InputUnreliable, &inp2.encode().unwrap())
+        s2.send_input(&mut ws_client, tick, input(-127))
             .expect("send WS fallback input");
 
         std::thread::sleep(Duration::from_millis(12));
         host.step(&mut transport, now_ms);
         std::thread::sleep(Duration::from_millis(12));
 
-        ev_buf.clear();
-        quic_client.poll(now_ms, &mut ev_buf);
-        for ev in &ev_buf {
-            if let TransportEvent::Message { payload, .. } = ev
-                && let Ok(delta) = SnapshotDelta::decode(payload)
-            {
-                rep_p1.apply_snapshot(&delta);
-            }
-        }
-
-        ev_buf.clear();
-        ws_client.poll(now_ms, &mut ev_buf);
-        for ev in &ev_buf {
-            if let TransportEvent::Message { payload, .. } = ev
-                && let Ok(delta) = SnapshotDelta::decode(payload)
-            {
-                rep_p2.apply_snapshot(&delta);
-            }
-        }
+        s1.poll(&mut quic_client, now_ms, &mut ev1);
+        apply_snapshots(&mut ev1, &mut rep_p1);
+        s2.poll(&mut ws_client, now_ms, &mut ev2);
+        apply_snapshots(&mut ev2, &mut rep_p2);
     }
 
     // Drain any final in-flight snapshots.
@@ -179,27 +232,13 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
         let now_ms = (12 + extra) * 16;
         host.step(&mut transport, now_ms);
         std::thread::sleep(Duration::from_millis(10));
-        ev_buf.clear();
-        quic_client.poll(now_ms, &mut ev_buf);
-        for ev in &ev_buf {
-            if let TransportEvent::Message { payload, .. } = ev
-                && let Ok(delta) = SnapshotDelta::decode(payload)
-            {
-                rep_p1.apply_snapshot(&delta);
-            }
-        }
-        ev_buf.clear();
-        ws_client.poll(now_ms, &mut ev_buf);
-        for ev in &ev_buf {
-            if let TransportEvent::Message { payload, .. } = ev
-                && let Ok(delta) = SnapshotDelta::decode(payload)
-            {
-                rep_p2.apply_snapshot(&delta);
-            }
-        }
+        s1.poll(&mut quic_client, now_ms, &mut ev1);
+        apply_snapshots(&mut ev1, &mut rep_p1);
+        s2.poll(&mut ws_client, now_ms, &mut ev2);
+        apply_snapshots(&mut ev2, &mut rep_p2);
     }
 
-    // 5. Verify cross-transport replication parity & off-wire OwnerOnly security boundary!
+    // Verify cross-transport replication parity & off-wire OwnerOnly security boundary!
     let p1_hero1 = rep_p1
         .entities
         .get(&ReplicatedId(1))
@@ -240,7 +279,7 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
         "OwnerOnly(1) secret MUST NEVER cross the wire to Player 2 over WebSocket"
     );
 
-    // 6. Combined OpenMetrics snapshot and deterministic replay evidence verification!
+    // Combined OpenMetrics snapshot and deterministic replay evidence verification!
     let metrics = host.metrics_snapshot(&transport);
     assert_eq!(metrics.active_peers, 2);
     assert!(
@@ -258,4 +297,61 @@ fn single_dedicated_host_replicates_between_encrypted_quic_and_degraded_websocke
 
     quic_client.disconnect(PeerId(1), "done");
     ws_client.disconnect(PeerId(1), "done");
+}
+
+/// With the default preset, the session layer sees each peer's own transport: the encrypted
+/// QUIC player is admitted and the plaintext WebSocket player on the same host is refused.
+#[test]
+fn default_preset_refuses_the_plaintext_fallback_peer_but_admits_quic() {
+    let Rig {
+        mut transport,
+        mut quic_client,
+        ws_addr,
+    } = rig();
+    let mut host = DedicatedServerHost::new("cross-transport-default", Net::coop().dedicated());
+    let target = host.session_target();
+
+    let mut s1 = SessionClient::new(target, b"player-1".to_vec(), [1; 16]);
+    let mut ev1 = Vec::new();
+    handshake(
+        &mut host,
+        &mut transport,
+        &mut s1,
+        &mut quic_client,
+        &mut ev1,
+    );
+    assert!(s1.is_active(), "QUIC player not welcomed: {ev1:?}");
+
+    let mut ws_client = ws_client(ws_addr);
+    let mut s2 = SessionClient::new(target, b"player-2".to_vec(), [2; 16]);
+    let mut ev2 = Vec::new();
+    handshake(&mut host, &mut transport, &mut s2, &mut ws_client, &mut ev2);
+    assert!(!s2.is_active());
+    // The close reason carries the refusal even if the Reject itself is lost in the close.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline
+        && !ev2
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Disconnected { .. }))
+    {
+        host.accept_pending_connections(&mut transport, 0);
+        s2.poll(&mut ws_client, 0, &mut ev2);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            SessionEvent::Rejected {
+                code: Some(RejectCode::UnencryptedRefused),
+                ..
+            }
+        ) || matches!(
+            e,
+            SessionEvent::Disconnected { reason } if reason.contains("unencrypted_refused")
+        )),
+        "{ev2:?}"
+    );
+    assert_eq!(host.peer_count(), 1);
+    assert_eq!(transport.fallback_peer_count(), 0);
+    quic_client.disconnect(PeerId(1), "done");
 }

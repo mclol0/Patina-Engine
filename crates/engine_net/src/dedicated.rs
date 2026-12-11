@@ -1,8 +1,8 @@
 //! Transport-agnostic headless dedicated authoritative server host and open Prometheus / JSON
 //! metrics export (`#![forbid(unsafe_code)]`, pointer-width clean).
 //!
-//! Composes Patina's `ReplicationServer`, `PeerRateLimiter`, `IntegrityHook`, and
-//! `NetReplayJournal` behind any [`TransportAdapter`] (native QUIC TLS 1.3, WebSocket fallback,
+//! Composes Patina's `ServerSessionManager`, `ReplicationServer`, `PeerRateLimiter`,
+//! `IntegrityHook`, and `NetReplayJournal` behind any [`TransportAdapter`] (native QUIC TLS 1.3, WebSocket fallback,
 //! in-process simulator, or third-party transport) and exports scrapeable read-only metrics with
 //! zero Patina-run telemetry or phone-home.
 #![forbid(unsafe_code)]
@@ -18,8 +18,15 @@ use crate::replay_evidence::{
 use crate::replication::{
     InterestScope, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationServer, SnapshotDelta,
 };
+use crate::session::{
+    AssignRefusal, RejectCode, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
+};
+use crate::session_client::{SessionClient, SessionEvent, SessionTarget};
 use crate::sim_transport::NetProfile;
-use crate::traits::{Lane, NetError, PeerId, PlayerId, TransportAdapter, TransportEvent};
+use crate::traits::{
+    AllowAllLocalAuth, Authenticator, Lane, NetError, PeerId, PlayerId, TransportAdapter,
+    TransportEvent,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -138,6 +145,8 @@ impl ServerMetricsSnapshot {
 struct ConnectedPeerSlot {
     player: PlayerId,
     entity: ReplicatedId,
+    /// Sequence number of the next state delta sent to this peer.
+    next_state_seq: u32,
     packets_in: u64,
     bytes_in: u64,
     packets_out: u64,
@@ -145,10 +154,31 @@ struct ConnectedPeerSlot {
     anomalies: u32,
 }
 
+/// The session policy a [`DedicatedServerHost`] enforces for `preset`. Clients need its
+/// [`SessionTarget`] to connect.
+#[must_use]
+pub fn dedicated_session_policy(preset: &NetPresetConfig) -> ServerPolicy {
+    ServerPolicy {
+        schema_hash: preset.schema_hash,
+        tick_rate_hz: preset.sim_tick_hz,
+        snapshot_rate_hz: preset.snapshot_hz,
+        max_players: preset.max_players.max(1),
+        allow_unencrypted: preset.allow_unencrypted_transport,
+        ..ServerPolicy::default()
+    }
+}
+
 /// Reusable headless authoritative server host driving any [`TransportAdapter`].
+///
+/// A connected peer becomes a player only after the session handshake: exact version, schema,
+/// content and mode match, encrypted transport unless the preset allows plaintext, and the
+/// game's [`Authenticator`]. The player's avatar spawns then, `Welcome` names it, and inputs are
+/// accepted only in sequence after that. Snapshots go out as `StateDelta` messages stamped with
+/// the session's replication epoch.
 pub struct DedicatedServerHost {
     pub name: String,
     pub preset: NetPresetConfig,
+    pub sessions: ServerSessionManager,
     pub replication: ReplicationServer,
     pub limiter: PeerRateLimiter,
     pub integrity: ReplayReviewIntegrityHook,
@@ -156,11 +186,13 @@ pub struct DedicatedServerHost {
     pub tick: u64,
     pub rate_limited_packets: u64,
     peers: BTreeMap<PeerId, ConnectedPeerSlot>,
-    next_player_id: u64,
+    policy: ServerPolicy,
+    authenticator: Box<dyn Authenticator>,
+    next_entity_id: u64,
+    /// Inputs accepted while admitting peers before tick 1, applied on the next `step`.
+    deferred_inputs: Vec<(PeerId, MoveInput2d)>,
     tick_us_ring: VecDeque<u64>,
     inbound_scratch: Vec<TransportEvent>,
-    /// Events polled while admitting peers before tick 1, handled by the next `step`.
-    deferred_events: Vec<TransportEvent>,
     /// Roster changes since the last recorded frame, written with it.
     pending_joins: Vec<ReplayJoin>,
     pending_leaves: Vec<ReplayLeave>,
@@ -185,8 +217,12 @@ impl DedicatedServerHost {
             Vec::new(),
             Vec::new(),
         );
+        let policy = dedicated_session_policy(&preset);
         Self {
             name: name.into(),
+            sessions: ServerSessionManager::new(policy.clone()),
+            policy,
+            authenticator: Box::new(AllowAllLocalAuth::default()),
             preset,
             replication,
             limiter,
@@ -195,49 +231,74 @@ impl DedicatedServerHost {
             tick: 0,
             rate_limited_packets: 0,
             peers: BTreeMap::new(),
-            next_player_id: 1,
+            next_entity_id: 1,
+            deferred_inputs: Vec::new(),
             tick_us_ring: VecDeque::with_capacity(MAX_TICK_SAMPLES),
             inbound_scratch: Vec::new(),
-            deferred_events: Vec::new(),
             pending_joins: Vec::new(),
             pending_leaves: Vec::new(),
         }
     }
 
-    /// Registers a connected peer, spawning its owned replicated avatar and recording it in the
-    /// replay journal: in the starting roster before the first frame, as a join afterwards.
-    pub fn register_connected_peer(
-        &mut self,
-        peer: PeerId,
-    ) -> Result<(PlayerId, ReplicatedId), NetError> {
-        if let Some(slot) = self.peers.get(&peer) {
-            return Ok((slot.player, slot.entity));
+    /// Use `authenticator` to admit players. The default, [`AllowAllLocalAuth`], admits every
+    /// ticket and is for local development only.
+    #[must_use]
+    pub fn with_authenticator(mut self, authenticator: Box<dyn Authenticator>) -> Self {
+        self.authenticator = authenticator;
+        self
+    }
+
+    /// What clients must present in `ClientHello` to join this host.
+    #[must_use]
+    pub fn session_target(&self) -> SessionTarget {
+        SessionTarget::from(&self.policy)
+    }
+
+    /// Decide where an authenticated player goes, without changing anything yet.
+    fn place(
+        peers: &BTreeMap<PeerId, ConnectedPeerSlot>,
+        cap: usize,
+        next_entity_id: u64,
+        player: PlayerId,
+    ) -> Result<ReplicatedId, AssignRefusal> {
+        if peers.len() >= cap {
+            return Err(AssignRefusal {
+                code: RejectCode::ServerFull,
+                detail: format!("the server holds at most {cap} players"),
+            });
         }
-        // Avatar IDs share the player counter; refuse rather than reuse an ID after u32::MAX.
-        let eid = u32::try_from(self.next_player_id)
+        if peers.values().any(|slot| slot.player == player) {
+            return Err(AssignRefusal {
+                code: RejectCode::AuthRefused,
+                detail: format!("player {} is already connected", player.0),
+            });
+        }
+        // Refuse rather than reuse an entity ID after u32::MAX.
+        u32::try_from(next_entity_id)
             .map(ReplicatedId)
-            .map_err(|_| NetError::Rejected {
-                code: "entity_id_exhausted",
-                detail: format!(
-                    "player {} has no free replicated avatar ID",
-                    self.next_player_id
-                ),
-            })?;
-        let pid = PlayerId(self.next_player_id);
-        self.next_player_id = self.next_player_id.saturating_add(1);
-        let start_x = ((pid.0.saturating_sub(1)) as f32) * 24.0;
+            .map_err(|_| AssignRefusal {
+                code: RejectCode::ServerFull,
+                detail: "no free replicated entity ID".into(),
+            })
+    }
+
+    /// Spawn an admitted player's avatar and record it in the replay journal: in the starting
+    /// roster before the first frame, as a join afterwards.
+    fn spawn_player(&mut self, peer: PeerId, player: PlayerId, entity: ReplicatedId) {
+        self.next_entity_id = u64::from(entity.0).saturating_add(1);
+        let start_x = (entity.0.saturating_sub(1) as f32) * 24.0;
         let avatar = ReplicatedState2d::from_pixels(
-            eid,
+            entity,
             [start_x, 0.0],
             [0.0, 0.0],
             100,
             0,
-            Some(pid),
+            Some(player),
             InterestScope::SpatialPublic,
         );
-        self.replication.add_peer(peer, pid, 1, [start_x, 0.0]);
+        self.replication.add_peer(peer, player, 1, [start_x, 0.0]);
         self.replication.upsert_entity(avatar);
-        let binding = ReplayPeerBinding::new(peer, pid, 1, eid);
+        let binding = ReplayPeerBinding::new(peer, player, 1, entity);
         if self.journal.frames.is_empty() {
             self.journal.peers.push(binding);
             self.journal.initial_entities.push(avatar);
@@ -246,12 +307,13 @@ impl DedicatedServerHost {
         }
         let _ = self
             .integrity
-            .on_event(&IntegritySessionEvent::SessionStarted { player: pid, peer });
+            .on_event(&IntegritySessionEvent::SessionStarted { player, peer });
         self.peers.insert(
             peer,
             ConnectedPeerSlot {
-                player: pid,
-                entity: eid,
+                player,
+                entity,
+                next_state_seq: 1,
                 packets_in: 0,
                 bytes_in: 0,
                 packets_out: 0,
@@ -259,16 +321,6 @@ impl DedicatedServerHost {
                 anomalies: 0,
             },
         );
-        Ok((pid, eid))
-    }
-
-    fn admit(&mut self, transport: &mut dyn TransportAdapter, peer: PeerId) {
-        let cap = usize::try_from(self.preset.max_players.max(1)).unwrap_or(16);
-        if self.peers.len() >= cap {
-            transport.disconnect(peer, "server_full");
-        } else if let Err(NetError::Rejected { code, .. }) = self.register_connected_peer(peer) {
-            transport.disconnect(peer, code);
-        }
     }
 
     /// Remove every trace of a peer. Idempotent: a refused peer's later `Disconnected` is a no-op.
@@ -288,16 +340,18 @@ impl DedicatedServerHost {
         }
         self.replication.remove_peer(peer);
         self.limiter.remove_peer(peer);
+        self.sessions.on_disconnected(peer);
     }
 
-    /// Number of admitted peers.
+    /// Number of players that completed the handshake.
     #[must_use]
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
 
-    /// Polls `transport` for initial peer connections prior to tick 1 without advancing the
-    /// simulation or recording empty pre-match frames into `self.journal`.
+    /// Polls `transport` and runs handshakes before tick 1, without advancing the simulation or
+    /// recording empty pre-match frames into `self.journal`. Inputs accepted meanwhile are
+    /// applied on the first tick.
     pub fn accept_pending_connections(
         &mut self,
         transport: &mut dyn TransportAdapter,
@@ -306,35 +360,26 @@ impl DedicatedServerHost {
         self.inbound_scratch.clear();
         transport.poll(now_ms, &mut self.inbound_scratch);
         let events = std::mem::take(&mut self.inbound_scratch);
-        for ev in events {
-            if let TransportEvent::Connected { peer, .. } = ev {
-                self.admit(transport, peer);
-            } else {
-                // Keep early input and disconnects for the first tick instead of dropping them.
-                self.deferred_events.push(ev);
-            }
-        }
+        let mut inputs = std::mem::take(&mut self.deferred_inputs);
+        let _ = self.handle_events(transport, events, now_ms, &mut inputs);
+        self.deferred_inputs = inputs;
     }
 
-    /// Advances one authoritative server tick over `transport` at millisecond clock `now_ms`.
-    pub fn step(&mut self, transport: &mut dyn TransportAdapter, now_ms: u64) {
-        let t0 = web_time::Instant::now();
-        self.tick = self.tick.saturating_add(1);
-        self.replication.tick = self.tick;
-
-        self.inbound_scratch.clear();
-        transport.poll(now_ms, &mut self.inbound_scratch);
-        let mut events = std::mem::take(&mut self.deferred_events);
-        events.append(&mut self.inbound_scratch);
-
-        let mut tick_inputs = Vec::new();
-        let mut tick_bytes_in = 0u32;
-        let mut tick_bytes_out = 0u32;
-        let anomalies_before = self.replication.anomalies.len();
-
-        for ev in events {
-            match ev {
-                TransportEvent::Connected { peer, .. } => self.admit(transport, peer),
+    /// Run transport events through rate limits and the session layer. Accepted inputs are
+    /// appended to `inputs`; returns the bytes received.
+    fn handle_events(
+        &mut self,
+        transport: &mut dyn TransportAdapter,
+        events: Vec<TransportEvent>,
+        now_ms: u64,
+        inputs: &mut Vec<(PeerId, MoveInput2d)>,
+    ) -> u32 {
+        let mut bytes_in = 0u32;
+        for event in events {
+            match event {
+                TransportEvent::Connected { peer, remote_label } => {
+                    self.sessions.on_connected(peer, remote_label);
+                }
                 TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer),
                 TransportEvent::Message {
                     peer,
@@ -349,21 +394,107 @@ impl DedicatedServerHost {
                         self.rate_limited_packets = self.rate_limited_packets.saturating_add(1);
                         continue;
                     }
-                    let plen = u64::try_from(payload.len()).unwrap_or(0);
-                    tick_bytes_in =
-                        tick_bytes_in.saturating_add(u32::try_from(payload.len()).unwrap_or(0));
+                    bytes_in =
+                        bytes_in.saturating_add(u32::try_from(payload.len()).unwrap_or(u32::MAX));
                     if let Some(slot) = self.peers.get_mut(&peer) {
                         slot.packets_in = slot.packets_in.saturating_add(1);
-                        slot.bytes_in = slot.bytes_in.saturating_add(plen);
-                        if lane == Lane::InputUnreliable
-                            && let Ok(inp) = MoveInput2d::decode(&payload)
-                        {
-                            let ent = slot.entity;
-                            let _ = self.replication.apply_client_input(peer, ent, inp);
-                            tick_inputs.push((peer, ent, inp));
-                        }
+                        slot.bytes_in = slot
+                            .bytes_in
+                            .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                    }
+                    if let Some(input) =
+                        self.on_session_message(transport, peer, lane, &payload, now_ms)
+                    {
+                        inputs.push((peer, input));
                     }
                 }
+            }
+        }
+        bytes_in
+    }
+
+    /// One message through the session layer: answer the handshake, admit the player when it
+    /// completes, refuse it when it fails, and return an accepted movement input.
+    fn on_session_message(
+        &mut self,
+        transport: &mut dyn TransportAdapter,
+        peer: PeerId,
+        lane: Lane,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Option<MoveInput2d> {
+        let security = transport.peer_security(peer);
+        let cap = usize::try_from(self.policy.max_players).unwrap_or(usize::MAX);
+        let mut placed = None;
+        let outcome = {
+            let Self {
+                sessions,
+                authenticator,
+                peers,
+                next_entity_id,
+                ..
+            } = self;
+            sessions.on_message_assigning(
+                peer,
+                lane,
+                payload,
+                now_ms,
+                &security,
+                authenticator.as_mut(),
+                &mut |peer, player| {
+                    let entity = Self::place(peers, cap, *next_entity_id, player)?;
+                    placed = Some((peer, player, entity));
+                    Ok(Some(entity))
+                },
+            )
+        };
+        // The session layer counts and drops bad packets instead of failing.
+        let (replies, accepted) = outcome.ok()?;
+        if let Some((peer, player, entity)) = placed {
+            self.spawn_player(peer, player, entity);
+        }
+        let mut refusal = None;
+        for (reply_lane, reply) in &replies {
+            if let SessionMessage::Reject { code, detail } = reply {
+                refusal = Some(format!("rejected: {}: {detail}", code.as_str()));
+            }
+            if let Ok(bytes) = reply.encode() {
+                let _ = transport.send(peer, *reply_lane, &bytes);
+            }
+        }
+        if self.sessions.peer_state(peer) == SessionState::Failed {
+            // Some transports drop unsent data on close, so the reason repeats the Reject.
+            let reason = refusal.unwrap_or_else(|| "rejected".into());
+            transport.disconnect(peer, &reason);
+            self.cleanup_peer(peer);
+            return None;
+        }
+        let (_player, _tick, input) = accepted?;
+        MoveInput2d::decode(&input).ok()
+    }
+
+    /// Advances one authoritative server tick over `transport` at millisecond clock `now_ms`.
+    pub fn step(&mut self, transport: &mut dyn TransportAdapter, now_ms: u64) {
+        let t0 = web_time::Instant::now();
+        self.tick = self.tick.saturating_add(1);
+        self.replication.tick = self.tick;
+
+        self.sessions.server_tick = self.tick;
+
+        self.inbound_scratch.clear();
+        transport.poll(now_ms, &mut self.inbound_scratch);
+        let events = std::mem::take(&mut self.inbound_scratch);
+
+        let mut tick_inputs = Vec::new();
+        let mut tick_bytes_out = 0u32;
+        let anomalies_before = self.replication.anomalies.len();
+        let mut inputs = std::mem::take(&mut self.deferred_inputs);
+        let tick_bytes_in = self.handle_events(transport, events, now_ms, &mut inputs);
+        for (peer, input) in inputs {
+            if let Some(slot) = self.peers.get(&peer) {
+                let entity = slot.entity;
+                let _ = self.replication.apply_client_input(peer, entity, input);
+                tick_inputs.push((peer, entity, input));
             }
         }
 
@@ -394,8 +525,22 @@ impl DedicatedServerHost {
         // Broadcast interest-filtered bitpacked snapshots to every connected peer.
         let peer_ids: Vec<PeerId> = self.peers.keys().copied().collect();
         for peer in peer_ids {
+            let (Some(epoch), Some(slot)) =
+                (self.sessions.peer_epoch(peer), self.peers.get_mut(&peer))
+            else {
+                continue;
+            };
+            let seq = slot.next_state_seq;
+            slot.next_state_seq = seq.wrapping_add(1);
             if let Ok(delta) = self.replication.build_snapshot_for_peer(peer)
-                && let Ok(wire) = delta.encode()
+                && let Ok(snapshot) = delta.encode()
+                && let Ok(wire) = (SessionMessage::StateDelta {
+                    seq,
+                    epoch,
+                    tick: self.tick,
+                    payload: snapshot,
+                })
+                .encode()
                 && transport.send(peer, Lane::StateUnreliable, &wire).is_ok()
             {
                 let wlen = u64::try_from(wire.len()).unwrap_or(0);
@@ -523,6 +668,15 @@ impl DedicatedServerHost {
     }
 }
 
+/// Count and drain the snapshots among a session client's events.
+fn count_snapshots(events: &mut Vec<SessionEvent>) -> u32 {
+    let count = events
+        .drain(..)
+        .filter(|e| matches!(e, SessionEvent::State { payload, .. } if SnapshotDelta::decode(payload).is_ok()))
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// Summary report from [`run_dedicated_server_smoke`] for Studio, MCP, and CI verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedicatedServerReport {
@@ -574,17 +728,20 @@ fn run_dedicated_quic_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerR
     })?;
 
     let mut host = DedicatedServerHost::new("patina-dedicated-local", preset.clone());
-    // Wait briefly for QUIC Connected event before tick 1 so initial_entities matches tick 1.
-    for _ in 0..80 {
+    let mut session = SessionClient::new(host.session_target(), b"local-dev".to_vec(), [0x5A; 16]);
+    let mut client_evs = Vec::new();
+    // Finish the handshake before tick 1, so the player is in the replay's starting roster.
+    for _ in 0..500 {
         host.accept_pending_connections(&mut transport, 0);
-        if !host.peers.is_empty() {
+        session.poll(&mut client, 0, &mut client_evs);
+        if host.peer_count() >= 1 && session.is_active() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    client_evs.clear();
 
     let mut client_snaps = 0u32;
-    let mut client_evs = Vec::new();
     for step_idx in 1..=12u64 {
         let inp = MoveInput2d {
             tick: step_idx,
@@ -592,21 +749,11 @@ fn run_dedicated_quic_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerR
             axis_y: 0,
             actions: 0,
         };
-        let _ = client.send(PeerId(1), Lane::InputUnreliable, &inp.encode()?);
+        let _ = session.send_input(&mut client, step_idx, inp.encode()?);
         std::thread::sleep(Duration::from_millis(2));
         host.step(&mut transport, step_idx * 16);
-        client.poll(step_idx * 16, &mut client_evs);
-        for ev in client_evs.drain(..) {
-            if let TransportEvent::Message {
-                lane: Lane::StateUnreliable,
-                payload,
-                ..
-            } = ev
-                && SnapshotDelta::decode(&payload).is_ok()
-            {
-                client_snaps = client_snaps.saturating_add(1);
-            }
-        }
+        session.poll(&mut client, step_idx * 16, &mut client_evs);
+        client_snaps = client_snaps.saturating_add(count_snapshots(&mut client_evs));
     }
 
     let metrics = host.metrics_snapshot(&transport);
@@ -631,37 +778,37 @@ fn run_dedicated_sim_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerRe
 
     let mut link = SimulatedLink::pair(NetProfile::Lan, 0xDED1);
     let mut host = DedicatedServerHost::new("patina-dedicated-sim", preset.clone());
-    // Pump initial connect event.
-    host.step(&mut link.server, 0);
+    let mut session = SessionClient::new(host.session_target(), b"local-dev".to_vec(), [0x5A; 16]);
+    let mut client_evs = Vec::new();
+    // Finish the handshake before tick 1, so the player is in the replay's starting roster.
+    let mut now = 0u64;
+    for _ in 0..64 {
+        link.pump(now);
+        session.poll(&mut link.client, now, &mut client_evs);
+        link.pump(now);
+        host.accept_pending_connections(&mut link.server, now);
+        if host.peer_count() >= 1 && session.is_active() {
+            break;
+        }
+        now += 4;
+    }
+    client_evs.clear();
 
     let mut client_snaps = 0u32;
-    let mut client_evs = Vec::new();
     for step_idx in 1..=12u64 {
-        let now = step_idx * 16;
+        let now = now + step_idx * 16;
         let inp = MoveInput2d {
             tick: step_idx,
             axis_x: 127,
             axis_y: 0,
             actions: 0,
         };
-        let _ = link
-            .client
-            .send(PeerId(1), Lane::InputUnreliable, &inp.encode()?);
+        let _ = session.send_input(&mut link.client, step_idx, inp.encode()?);
         link.pump(now);
         host.step(&mut link.server, now);
         link.pump(now + 8);
-        link.client.poll(now + 8, &mut client_evs);
-        for ev in client_evs.drain(..) {
-            if let TransportEvent::Message {
-                lane: Lane::StateUnreliable,
-                payload,
-                ..
-            } = ev
-                && SnapshotDelta::decode(&payload).is_ok()
-            {
-                client_snaps = client_snaps.saturating_add(1);
-            }
-        }
+        session.poll(&mut link.client, now + 8, &mut client_evs);
+        client_snaps = client_snaps.saturating_add(count_snapshots(&mut client_evs));
     }
 
     let metrics = host.metrics_snapshot(&link.server);
@@ -703,12 +850,16 @@ mod tests {
         assert!(rep.prometheus_text.contains("patina_net_active_peers 1"));
     }
 
+    use crate::session::ClientSession;
+    use crate::traits::{AuthRefusal, ConnectionFacts, TransportSecurity, TransportStats};
+
     /// Hands out scripted events and records what the host sends and disconnects.
     #[derive(Default)]
     struct Scripted {
         inbound: Vec<TransportEvent>,
         sent: Vec<(PeerId, Lane, Vec<u8>)>,
         disconnected: Vec<(PeerId, String)>,
+        plaintext: bool,
     }
     impl TransportAdapter for Scripted {
         fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
@@ -721,11 +872,17 @@ mod tests {
         fn disconnect(&mut self, peer: PeerId, reason: &str) {
             self.disconnected.push((peer, reason.to_owned()));
         }
-        fn security(&self) -> crate::traits::TransportSecurity {
-            crate::traits::TransportSecurity::InProcess
+        fn security(&self) -> TransportSecurity {
+            if self.plaintext {
+                TransportSecurity::Unencrypted {
+                    reason: "test".into(),
+                }
+            } else {
+                TransportSecurity::InProcess
+            }
         }
-        fn stats(&self) -> crate::traits::TransportStats {
-            crate::traits::TransportStats::default()
+        fn stats(&self) -> TransportStats {
+            TransportStats::default()
         }
     }
 
@@ -736,43 +893,139 @@ mod tests {
         }
     }
 
-    fn input(peer: u64, tick: u64, axis_x: i8) -> TransportEvent {
+    fn message(peer: PeerId, lane: Lane, msg: &SessionMessage) -> TransportEvent {
         TransportEvent::Message {
-            peer: PeerId(peer),
-            lane: Lane::InputUnreliable,
-            payload: MoveInput2d {
-                tick,
-                axis_x,
-                axis_y: 0,
-                actions: 0,
-            }
-            .encode()
-            .unwrap(),
+            peer,
+            lane,
+            payload: msg.encode().unwrap(),
         }
     }
 
-    fn last_snapshot_for(t: &Scripted, peer: u64) -> SnapshotDelta {
+    fn move_input(tick: u64, axis_x: i8) -> Vec<u8> {
+        MoveInput2d {
+            tick,
+            axis_x,
+            axis_y: 0,
+            actions: 0,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// A scripted client running a real `ClientSession` against the host.
+    struct Player {
+        peer: PeerId,
+        session: ClientSession,
+        /// How far into `Scripted::sent` this player has read.
+        read_to: usize,
+        states: u32,
+    }
+
+    impl Player {
+        fn new(host: &DedicatedServerHost, peer: u64) -> Self {
+            let target = host.session_target();
+            Self::with_schema(peer, target.schema_hash, target)
+        }
+
+        fn with_schema(peer: u64, schema_hash: u64, target: SessionTarget) -> Self {
+            Self {
+                peer: PeerId(peer),
+                session: ClientSession::new(
+                    schema_hash,
+                    target.content_hash,
+                    target.mode_id,
+                    b"ticket".to_vec(),
+                ),
+                read_to: 0,
+                states: 0,
+            }
+        }
+
+        fn hello(&mut self) -> Vec<TransportEvent> {
+            let hello = self.session.begin_handshake([1; 16]);
+            vec![
+                connected(self.peer.0),
+                message(self.peer, Lane::ControlReliable, &hello),
+            ]
+        }
+
+        /// Read what the host sent this player since the last call; return its replies.
+        fn read(&mut self, t: &Scripted) -> Vec<TransportEvent> {
+            let mut replies = Vec::new();
+            for (peer, _, bytes) in &t.sent[self.read_to..] {
+                if *peer != self.peer {
+                    continue;
+                }
+                if let Ok((reply, state)) = self.session.on_message(bytes, 0) {
+                    if let Some((lane, msg)) = reply {
+                        replies.push(message(self.peer, lane, &msg));
+                    }
+                    if state.is_some() {
+                        self.states += 1;
+                    }
+                }
+            }
+            self.read_to = t.sent.len();
+            replies
+        }
+
+        fn active(&self) -> bool {
+            self.session.state == SessionState::Active
+        }
+
+        fn input(&mut self, tick: u64, axis_x: i8) -> TransportEvent {
+            let frame = self
+                .session
+                .make_input_frame(tick, move_input(tick, axis_x))
+                .expect("player is active");
+            message(self.peer, Lane::InputUnreliable, &frame)
+        }
+    }
+
+    /// Run handshakes before tick 1 until every player is welcomed or refused.
+    fn join_before_start(
+        host: &mut DedicatedServerHost,
+        t: &mut Scripted,
+        players: &mut [&mut Player],
+    ) {
+        let mut events: Vec<_> = players.iter_mut().flat_map(|p| p.hello()).collect();
+        for _ in 0..4 {
+            t.inbound = events;
+            host.accept_pending_connections(t, 0);
+            events = players.iter_mut().flat_map(|p| p.read(t)).collect();
+        }
+    }
+
+    fn last_snapshot_for(t: &Scripted, peer: PeerId) -> SnapshotDelta {
         let (_, _, wire) = t
             .sent
             .iter()
             .rev()
-            .find(|(p, lane, _)| *p == PeerId(peer) && *lane == Lane::StateUnreliable)
+            .find(|(p, lane, _)| *p == peer && *lane == Lane::StateUnreliable)
             .expect("snapshot sent");
-        SnapshotDelta::decode(wire).unwrap()
+        let SessionMessage::StateDelta { payload, .. } = SessionMessage::decode(wire).unwrap()
+        else {
+            panic!("state lane carried a non-state message");
+        };
+        SnapshotDelta::decode(&payload).unwrap()
+    }
+
+    fn entity_count(host: &DedicatedServerHost) -> usize {
+        host.replication.entity_ids().count()
     }
 
     #[test]
     fn refused_and_disconnected_peers_despawn_avatars_and_free_replication_state() {
         let mut host = DedicatedServerHost::new("cleanup", Net::coop().dedicated());
-        let mut t = Scripted {
-            inbound: vec![connected(1), connected(2)],
-            ..Default::default()
-        };
+        let mut t = Scripted::default();
+        let (mut p1, mut p2) = (Player::new(&host, 1), Player::new(&host, 2));
+        join_before_start(&mut host, &mut t, &mut [&mut p1, &mut p2]);
+        assert!(p1.active() && p2.active());
         host.step(&mut t, 0);
         let hostile = host.peers[&PeerId(2)].entity;
         assert_eq!(host.replication.peer_count(), 2);
         assert!(
-            last_snapshot_for(&t, 1)
+            last_snapshot_for(&t, PeerId(1))
                 .upserts
                 .iter()
                 .any(|e| e.id == hostile)
@@ -783,14 +1036,14 @@ mod tests {
         while host.peers.contains_key(&PeerId(2)) {
             tick += 1;
             assert!(tick < 40, "hostile peer never refused");
-            t.inbound = vec![input(2, tick, i8::MIN)];
+            t.inbound = vec![p2.input(tick, i8::MIN)];
             host.step(&mut t, tick * 16);
         }
         assert!(t.disconnected.iter().any(|(p, _)| *p == PeerId(2)));
         assert_eq!(host.replication.peer_count(), 1);
         assert!(host.replication.entity(hostile).is_none());
         // Without client acks every snapshot is full, so a despawn shows as absence.
-        let snap = last_snapshot_for(&t, 1);
+        let snap = last_snapshot_for(&t, PeerId(1));
         assert!(
             snap.removes.contains(&hostile)
                 || (snap.baseline_tick == 0 && snap.upserts.iter().all(|e| e.id != hostile)),
@@ -812,16 +1065,17 @@ mod tests {
         host.step(&mut t, 1016);
         assert_eq!(host.replication.peer_count(), 0);
         assert_eq!(host.peer_count(), 0);
+        assert_eq!(host.sessions.peer_state(PeerId(1)), SessionState::Closed);
         assert!(verify_and_bisect_replay(&host.journal).verified);
     }
 
     #[test]
-    fn accept_pending_connections_keeps_early_messages_for_tick_one() {
+    fn accept_pending_connections_keeps_early_inputs_for_tick_one() {
         let mut host = DedicatedServerHost::new("early", Net::coop().dedicated());
-        let mut t = Scripted {
-            inbound: vec![connected(1), input(1, 1, 127)],
-            ..Default::default()
-        };
+        let mut t = Scripted::default();
+        let mut p1 = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
+        t.inbound = vec![p1.input(1, 127)];
         host.accept_pending_connections(&mut t, 0);
         let entity = host.peers[&PeerId(1)].entity;
         let before = host.replication.entity(entity).unwrap().pos_x_q64;
@@ -836,29 +1090,39 @@ mod tests {
         preset.max_players = 4;
         let mut host = DedicatedServerHost::new("late", preset);
         host.journal.max_frames = 8;
-        let mut t = Scripted {
-            inbound: vec![connected(1)],
-            ..Default::default()
-        };
+        let mut t = Scripted::default();
+        let mut p1 = Player::new(&host, 1);
+        let mut p2 = Player::new(&host, 2);
+        let mut p3 = Player::new(&host, 3);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
         host.step(&mut t, 0);
         for tick in 2..=30u64 {
-            let mut events = vec![input(1, tick, 90)];
+            let mut events = vec![p1.input(tick, 90)];
+            events.extend(p1.read(&t));
             match tick {
-                5 => events.push(connected(2)),
-                6..=20 => events.push(input(2, tick, -60)),
+                5 => events.extend(p2.hello()),
+                24 => events.extend(p3.hello()),
                 21 => events.push(TransportEvent::Disconnected {
                     peer: PeerId(2),
                     reason: "left".into(),
                 }),
-                24 => events.push(connected(3)),
-                25..=30 => events.push(input(3, tick, 40)),
                 _ => {}
+            }
+            for (player, axis) in [(&mut p2, -60), (&mut p3, 40)] {
+                let replies = player.read(&t);
+                if tick < 21 || player.peer == PeerId(3) {
+                    events.extend(replies);
+                    if player.active() {
+                        events.push(player.input(tick, axis));
+                    }
+                }
             }
             t.inbound = events;
             host.step(&mut t, tick * 16);
             let result = verify_and_bisect_replay(&host.journal);
             assert!(result.verified, "tick {tick}: {result:?}");
         }
+        assert!(p3.active());
         // Eviction folded the early frames, including peer 2's join and leave, into the base.
         assert_eq!(host.journal.frames.len(), 8);
         assert!(host.journal.peers.iter().all(|p| p.peer != PeerId(2)));
@@ -875,18 +1139,144 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_avatar_ids_refuse_the_peer_instead_of_reusing_one() {
+    fn exhausted_entity_ids_refuse_the_player_instead_of_reusing_one() {
         let mut host = DedicatedServerHost::new("ids", Net::coop().dedicated());
-        host.next_player_id = u64::from(u32::MAX) + 1;
-        let mut t = Scripted {
-            inbound: vec![connected(9)],
-            ..Default::default()
-        };
-        host.step(&mut t, 0);
+        host.next_entity_id = u64::from(u32::MAX) + 1;
+        let mut t = Scripted::default();
+        let mut p9 = Player::new(&host, 9);
+        join_before_start(&mut host, &mut t, &mut [&mut p9]);
         assert_eq!(host.peer_count(), 0);
+        assert_eq!(entity_count(&host), 0);
+        assert_eq!(
+            p9.session.last_reject.as_ref().map(|r| r.0),
+            Some(RejectCode::ServerFull)
+        );
         assert_eq!(
             t.disconnected,
-            vec![(PeerId(9), "entity_id_exhausted".to_owned())]
+            vec![(
+                PeerId(9),
+                "rejected: server_full: no free replicated entity ID".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn inputs_before_the_handshake_are_dropped_and_spawn_nothing() {
+        let mut host = DedicatedServerHost::new("early-input", Net::coop().dedicated());
+        let frame = SessionMessage::InputFrame {
+            seq: 1,
+            tick: 1,
+            payload: move_input(1, 127),
+        };
+        let mut t = Scripted {
+            inbound: vec![
+                connected(1),
+                message(PeerId(1), Lane::InputUnreliable, &frame),
+                // A bare movement packet, as hosts accepted before sessions were wired in.
+                TransportEvent::Message {
+                    peer: PeerId(1),
+                    lane: Lane::InputUnreliable,
+                    payload: move_input(2, 127),
+                },
+            ],
+            ..Default::default()
+        };
+        host.step(&mut t, 16);
+        assert_eq!(host.peer_count(), 0);
+        assert_eq!(entity_count(&host), 0);
+        assert!(host.sessions.dropped_pre_active >= 1);
+        assert!(t.sent.is_empty(), "{:?}", t.sent);
+        assert!(host.journal.frames[0].inputs.is_empty());
+    }
+
+    struct RefuseAll;
+    impl Authenticator for RefuseAll {
+        fn verify(
+            &mut self,
+            _ticket: &[u8],
+            _facts: &ConnectionFacts,
+        ) -> Result<PlayerId, AuthRefusal> {
+            Err(AuthRefusal {
+                code: "banned",
+                message: "ticket refused by the game".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn wrong_schema_refused_tickets_and_plaintext_are_rejected_and_disconnected() {
+        let preset = Net::coop().dedicated();
+        let cases = [
+            ("schema", "rejected: schema_mismatch: "),
+            (
+                "ticket",
+                "rejected: auth_refused: ticket refused by the game",
+            ),
+            ("plaintext", "rejected: unencrypted_refused: "),
+        ];
+        for (name, reason) in cases {
+            let mut host = DedicatedServerHost::new(name, preset.clone());
+            if name == "ticket" {
+                host = host.with_authenticator(Box::new(RefuseAll));
+            }
+            let mut t = Scripted {
+                plaintext: name == "plaintext",
+                ..Default::default()
+            };
+            let mut player = if name == "schema" {
+                Player::with_schema(1, 0xBAD, host.session_target())
+            } else {
+                Player::new(&host, 1)
+            };
+            join_before_start(&mut host, &mut t, &mut [&mut player]);
+            assert_eq!(player.session.state, SessionState::Failed, "{name}");
+            assert_eq!(host.peer_count(), 0, "{name}");
+            assert_eq!(entity_count(&host), 0, "{name}");
+            assert_eq!(t.disconnected.len(), 1, "{name}");
+            assert!(
+                t.disconnected[0].1.starts_with(reason),
+                "{name}: {:?}",
+                t.disconnected
+            );
+        }
+
+        // A preset that allows plaintext admits the same peer.
+        let mut open = preset;
+        open.allow_unencrypted_transport = true;
+        let mut host = DedicatedServerHost::new("plaintext-allowed", open);
+        let mut t = Scripted {
+            plaintext: true,
+            ..Default::default()
+        };
+        let mut player = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut player]);
+        assert!(player.active());
+    }
+
+    #[test]
+    fn welcome_names_the_avatar_and_replayed_inputs_are_dropped() {
+        let mut host = DedicatedServerHost::new("welcome", Net::coop().dedicated());
+        let mut t = Scripted::default();
+        let mut p1 = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
+        let avatar = host.peers[&PeerId(1)].entity;
+        assert_eq!(p1.session.controlled_entity, Some(avatar));
+
+        // The same input frame twice: the session's replay window drops the copy.
+        let input = p1.input(1, 127);
+        t.inbound = vec![input.clone(), input];
+        host.step(&mut t, 16);
+        assert_eq!(host.sessions.dropped_replays, 1);
+        assert_eq!(host.journal.frames[0].inputs.len(), 1);
+
+        // Snapshots arrive as StateDelta messages the client's session accepts.
+        let _ = p1.read(&t);
+        assert_eq!(p1.states, 1);
+        assert!(
+            last_snapshot_for(&t, PeerId(1))
+                .upserts
+                .iter()
+                .any(|e| e.id == avatar)
         );
     }
 }

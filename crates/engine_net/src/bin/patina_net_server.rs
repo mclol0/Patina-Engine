@@ -40,10 +40,10 @@ fn main() -> std::process::ExitCode {
 mod native {
     use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::{
-        CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, MultiTransportAdapter, Net,
-        PATINA_QUIC_ALPN, PinnedInviteCode, QuicServerAdapter, QuicServerConfig,
-        ServerMetricsSnapshot, WebTransportServerConfig, WsServerAdapter, WsServerConfig,
-        loopback_test_credentials,
+        CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, MultiTransportAdapter,
+        NET_API_VERSION, Net, PATINA_QUIC_ALPN, PinnedInviteCode, QuicServerAdapter,
+        QuicServerConfig, ServerMetricsSnapshot, WebTransportServerConfig, WsServerAdapter,
+        WsServerConfig, loopback_test_credentials,
     };
     use serde_json::json;
     use std::io::{Read, Write};
@@ -457,6 +457,13 @@ mod native {
             (None, None)
         };
         let mut transport = MultiTransportAdapter::new(quic, ws_fallback_opt);
+        let mut preset = preset;
+        if args.ws_fallback_bind.is_some() && !args.allow_non_loopback_ws_fallback {
+            // WsServerAdapter refuses a non-loopback plaintext bind, so plaintext peers can only
+            // come from this machine. QUIC and WebTransport peers are always encrypted.
+            preset.allow_unencrypted_transport = true;
+            preset.unencrypted_reason = "loopback ws:// fallback for local development".into();
+        }
 
         let invite = PinnedInviteCode {
             addr: quic_addr.clone(),
@@ -464,6 +471,7 @@ mod native {
             cert_pin: pin,
         };
         let mut host = DedicatedServerHost::new("patina-dedicated-server", preset);
+        let target = host.session_target();
         let shared_metrics = Arc::new(Mutex::new(host.metrics_snapshot(&transport)));
         let stop_flag = Arc::new(AtomicBool::new(false));
         spawn_signal_watcher(Arc::clone(&stop_flag))?;
@@ -494,12 +502,23 @@ mod native {
             "webtransport_origins": args.webtransport_origins,
             "cert_sha256": cert_sha256,
             "cert_not_after_unix": cert_not_after_unix,
+            // What clients present in ClientHello. 64-bit hashes are hex strings, since JSON
+            // numbers lose precision past 2^53.
+            "session": {
+                "protocol_version": NET_API_VERSION,
+                "schema_hash": format!("{:016x}", target.schema_hash),
+                "content_hash": format!("{:016x}", target.content_hash),
+                "mode_id": target.mode_id,
+            },
+            // This binary has no game authenticator: every ticket is admitted.
+            "authenticator": "allow_all_local_dev",
+            "allow_unencrypted": host.preset.allow_unencrypted_transport,
         });
         println!("{ready}");
         let _ = std::io::stdout().flush();
 
-        // Wait up to 3 seconds for an initial peer in bounded `--max-ticks` runs so the exported
-        // replay journal starts cleanly with connected players in `initial_entities`.
+        // Wait up to 3 seconds for an initial player to finish the handshake in bounded
+        // `--max-ticks` runs, so the exported replay starts with it in `initial_entities`.
         if args.max_ticks > 0 {
             let wait_deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < wait_deadline {

@@ -2,12 +2,33 @@
 #![forbid(unsafe_code)]
 
 use engine_net::{
-    DedicatedServerHost, InterestScope, Lane, MAX_DATAGRAM_BYTES, MoveInput2d, Net, PeerId,
+    DedicatedServerHost, InterestScope, MAX_DATAGRAM_BYTES, MoveInput2d, Net, PeerId,
     PinnedInviteCode, PlayerId, QuicClientAdapter, QuicClientConfig, QuicServerAdapter,
-    QuicServerConfig, ReplicatedId, ReplicatedState2d, ShardId, ShardOwnership, ShardRouter,
-    SnapshotDelta, TransportAdapter, TransportEvent, loopback_test_credentials,
+    QuicServerConfig, ReplicatedId, ReplicatedState2d, SessionClient, SessionEvent, ShardId,
+    ShardOwnership, ShardRouter, SnapshotDelta, TransportAdapter, loopback_test_credentials,
 };
 use std::time::Duration;
+
+/// Complete the session handshake with `host` before its first tick.
+fn join(
+    host: &mut DedicatedServerHost,
+    server: &mut QuicServerAdapter,
+    client: &mut QuicClientAdapter,
+    now_ms: u64,
+) -> SessionClient {
+    let mut session = SessionClient::new(host.session_target(), b"player-1".to_vec(), [1; 16]);
+    let mut events = Vec::new();
+    for _ in 0..500 {
+        host.accept_pending_connections(server, now_ms);
+        session.poll(client, now_ms, &mut events);
+        if session.is_active() && host.peer_count() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(session.is_active(), "not welcomed: {events:?}");
+    session
+}
 
 #[test]
 fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
@@ -45,13 +66,7 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
     })
     .expect("connect to shard 0");
 
-    for _ in 0..80 {
-        host0.accept_pending_connections(&mut quic_s0, 0);
-        if host0.metrics_snapshot(&quic_s0).active_peers == 1 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let mut session = join(&mut host0, &mut quic_s0, &mut client, 0);
     assert_eq!(host0.metrics_snapshot(&quic_s0).active_peers, 1);
 
     // Place Player 1's avatar at x = 60.0 px on Shard 0.
@@ -76,8 +91,8 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
             axis_y: 0,
             actions: 0,
         };
-        client
-            .send(PeerId(1), Lane::InputUnreliable, &inp.encode().unwrap())
+        session
+            .send_input(&mut client, tick, inp.encode().unwrap())
             .unwrap();
         std::thread::sleep(Duration::from_millis(3));
         host0.step(&mut quic_s0, tick * 16);
@@ -128,13 +143,7 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
     })
     .expect("connect to shard 1");
 
-    for _ in 0..80 {
-        host1.accept_pending_connections(&mut quic_s1, 1_100);
-        if host1.metrics_snapshot(&quic_s1).active_peers == 1 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let mut session_s1 = join(&mut host1, &mut quic_s1, &mut client_s1, 1_100);
     let redeemed_player = router
         .redeem_handoff(ShardId(1), &token, 1_150)
         .expect("shard 1 redeems valid handoff token");
@@ -149,13 +158,9 @@ fn two_live_quic_shards_route_not_owner_border_handoff_without_position_pop() {
     let mut evs = Vec::new();
     let mut received_on_s1 = None;
     for _ in 0..80 {
-        client_s1.poll(1_216, &mut evs);
+        session_s1.poll(&mut client_s1, 1_216, &mut evs);
         for ev in evs.drain(..) {
-            if let TransportEvent::Message {
-                lane: Lane::StateUnreliable,
-                payload,
-                ..
-            } = ev
+            if let SessionEvent::State { payload, .. } = ev
                 && let Ok(delta) = SnapshotDelta::decode(&payload)
             {
                 received_on_s1 = delta.upserts.into_iter().find(|s| s.id == hero_id);

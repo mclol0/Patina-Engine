@@ -70,9 +70,39 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     per-game diversified `SchemaManifest` + fail-closed authorized packet inspector
     (`schema_manifest.rs`), zero-config local `Play ×2` QUIC loopback smoke check via `PinnedInviteCode` (3 synthetic entities; it does not launch two playable Studio windows)
     (`play_x2.rs`), transport-agnostic `DedicatedServerHost` + scrapeable OpenMetrics/Prometheus
-    text & JSON metrics snapshot (`dedicated.rs`, zero phone-home; a built-in 2D movement harness that admits connected peers without a session handshake or authentication, see [Known gaps](#known-gaps)), plus the playable `coop_relay`
+    text & JSON metrics snapshot (`dedicated.rs`, zero phone-home; see
+    [Dedicated host sessions](#dedicated-host-sessions); its simulation is still a built-in 2D
+    movement harness, see [Known gaps](#known-gaps)), plus the playable `coop_relay`
     browser demo, which runs its server and both clients in one page over `SimulatedLink`, verified
     on real Chromium WebGPU and WebGL2.
+
+## Dedicated host sessions
+
+`DedicatedServerHost` admits players only through the session handshake in `session.rs`:
+
+1. A transport connection registers a session. Nothing spawns, and input before the handshake is
+   dropped (`sessions.dropped_pre_active`).
+2. `ClientHello` must match the protocol version, schema hash, content hash and mode exactly. A
+   plaintext connection is refused unless the preset sets `allow_unencrypted_transport`. Each
+   peer is judged by its own path (`TransportAdapter::peer_security`), so a plaintext WebSocket
+   fallback peer is refused even when QUIC on the same host is encrypted.
+3. The ticket goes to the game's `Authenticator` (`with_authenticator`). The default,
+   `AllowAllLocalAuth`, admits everyone and is for local development only.
+4. The host places the player and spawns its avatar. `Welcome` carries the player ID,
+   `controlled_entity`, the replication epoch and a single-use resume secret. A full server, an
+   already-connected player or exhausted entity IDs refuse the player instead.
+5. Inputs then arrive as sequenced `InputFrame`s through a replay window. Snapshots go out as
+   `StateDelta` messages stamped with the epoch and a sequence number, which the client checks.
+
+A refused peer gets a `Reject` and is disconnected with the reason
+`rejected: <code>: <detail>`, because some transports drop unsent data when they close.
+
+Clients use `SessionClient` over any transport: it sends `ClientHello` when the transport
+connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` and
+`Disconnected` events. `patina-net-server` prints what clients need in its ready line: `session`
+(protocol version, schema and content hashes as 16-digit hex strings, mode ID). It also prints
+`"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
+`allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -223,6 +253,7 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
-- `DedicatedServerHost` admits any connected peer without a handshake and never tells a client which player it controls.
+- `DedicatedServerHost` simulates only its built-in 2D movement harness (`MoveInput2d`). A game simulation hook needs a replay journal that records game-defined inputs; that is its own slice (`DedicatedSimHook`).
+- `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
 - No example plays against a separate server process in a browser.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.
