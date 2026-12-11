@@ -197,7 +197,7 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
 pub fn tool() -> Tool {
     Tool {
         name: "net_preset",
-        description: "List game-type networking presets and warnings, apply a preset undoably to scene.properties.network_session, or run the deterministic adverse-network conformance kit.",
+        description: "List/apply game-type networking presets undoably to scene.properties.network_session, or run conformance, replication, rollback/shard modes, QUIC TLS 1.3, fuzz/soak hardening, deployment preflight, replay bisection, Play x2, schema manifest, and dedicated server metrics checks.",
         access: Access::Read,
         input: json!({
             "type": "object",

@@ -24,6 +24,17 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
             .iter()
             .any(|m| m["field"] == "network_session")
     );
+    for kw in ["quic", "preflight", "dedicated"] {
+        let hit = c.call("docs_search", json!({"query": kw}), true);
+        assert!(
+            hit["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == "net_preset"),
+            "docs_search({kw}) should surface net_preset"
+        );
+    }
 
     // 2. List all 7 preset cards.
     let listed = c.call("net_preset", json!({"op": "list"}), true);

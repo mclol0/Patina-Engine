@@ -4,9 +4,10 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, DedicatedServerReport, HardeningReport, ModesReport, Net, NetPresetConfig,
-    NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport, ReplayEvidenceReport,
-    ReplicationReport, WarningSeverity, run_conformance_profile, run_dedicated_server_smoke,
+    ConformanceReport, DedicatedServerReport, DeploymentPreflightReport, HardeningReport,
+    ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, PlayX2Report, QuicBenchReport,
+    ReplayEvidenceReport, ReplicationReport, SchemaManifest, WarningSeverity,
+    check_deployment_preflight, run_conformance_profile, run_dedicated_server_smoke,
     run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
     run_replay_evidence_check, run_replication_check,
 };
@@ -20,8 +21,10 @@ pub(crate) struct Panel {
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
     last_hardening: Option<HardeningReport>,
+    last_preflight: Option<DeploymentPreflightReport>,
     last_replay: Option<ReplayEvidenceReport>,
     last_play_x2: Option<Result<PlayX2Report, String>>,
+    last_schema: Option<SchemaManifest>,
     last_dedicated: Option<Result<DedicatedServerReport, String>>,
 }
 
@@ -120,6 +123,10 @@ impl Panel {
                 if ui.button("Run fuzz & bot soak").clicked() {
                     self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
                 }
+                if ui.button("Deployment preflight").clicked() {
+                    let cfg = active_cfg.clone().unwrap_or_else(Net::coop);
+                    self.last_preflight = Some(check_deployment_preflight(&cfg, None, None));
+                }
                 if ui.button("Run replay & bisect check").clicked() {
                     self.last_replay = Some(run_replay_evidence_check());
                 }
@@ -128,6 +135,10 @@ impl Panel {
                     self.last_play_x2 = Some(
                         run_play_x2_session(&cfg, &studio.doc.name).map_err(|e| e.to_string()),
                     );
+                }
+                if ui.button("Schema manifest").clicked() {
+                    self.last_schema =
+                        Some(SchemaManifest::default_2d_for_game(&studio.doc.name, 0));
                 }
                 if ui.button("Dedicated server metrics").clicked() {
                     let cfg = active_cfg.clone().unwrap_or_else(Net::coop).dedicated();
@@ -252,6 +263,40 @@ impl Panel {
                     .color(col),
                 );
             }
+            if let Some(pf) = &self.last_preflight {
+                let col = if pf.ready_for_public_deploy {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Deployment Preflight: {} · {} checks ({} blockers)",
+                        if pf.ready_for_public_deploy {
+                            "READY"
+                        } else {
+                            "BLOCKED"
+                        },
+                        pf.checks.len(),
+                        pf.checks
+                            .iter()
+                            .filter(|c| c.severity == WarningSeverity::Error)
+                            .count()
+                    ))
+                    .color(col),
+                );
+            }
+            if let Some(sm) = &self.last_schema {
+                ui.label(
+                    RichText::new(format!(
+                        "Schema Manifest: {} · hash 0x{:016x} · {} components",
+                        sm.game_id,
+                        sm.schema_hash,
+                        sm.components.len()
+                    ))
+                    .color(Color32::from_rgb(147, 197, 253)),
+                );
+            }
             if let Some(rp) = &self.last_replay {
                 let col = if rp.passed {
                     Color32::from_rgb(108, 224, 152)
@@ -358,8 +403,12 @@ mod tests {
                 .any(|w| w.code == "fps_listen_host_untrusted")
         );
 
-        // Render headless UI cleanly.
-        let mut panel = Panel::default();
+        // Render headless UI cleanly including preflight and schema manifest readouts.
+        let mut panel = Panel {
+            last_preflight: Some(check_deployment_preflight(&stored, None, None)),
+            last_schema: Some(SchemaManifest::default_2d_for_game(&studio.doc.name, 0)),
+            ..Panel::default()
+        };
         let current = studio.doc.properties[engine_scene::net::FIELD].clone();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
