@@ -44,7 +44,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          4096 events, and it queues at most 1024 reliable messages per lane before `send`
          returns `QueueFull`. Like the server, it gives an incoming reliable message 5 s from
          its first byte (`stream_read_timeout_ms`) before cancelling the stream; a stream idle
-         between messages is never timed out.
+         between messages is never timed out. It copies one message at a time into Wasm memory,
+         after its header checks out, however large the browser's read. Past 256 KiB of reliable
+         messages waiting for `poll`, stream readers wait for the next `poll` (with a 250 ms
+         backstop timer), so the browser's flow control holds the server back.
        - **Browser certificates (`dev_cert.rs`):** browsers accept `serverCertificateHashes` only
          for ECDSA certificates valid for 14 days or less. `generate_browser_dev_certificate`
          makes one, naming `localhost`, `127.0.0.1` and `::1`; it starts a minute early for

@@ -20,7 +20,11 @@
 //    on working.
 // 9. Sessions the page closes while their handshake is finishing leave no unhandled rejection
 //    and no open handle.
-// 10. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
+// 10. An inbound flood while the page stops polling for 300 ms: the server sends 3000 datagrams
+//     and eight 48 KiB reliable messages. No poll returns more datagrams than the queue holds,
+//     every reliable message arrives whole and in order, readers waiting for queue room set
+//     almost no timers, and the session goes on working.
+// 11. WebSocket reconnect: a client the server drops reconnects after its backoff and echoes
 //     again; disconnecting while a reconnect is pending cancels its timer and frees everything.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
@@ -285,6 +289,52 @@ async function earlyCloseInPage({port, pin}) {
     return out;
 }
 
+// An inbound flood the page does not poll for 300 ms; see item 10 above.
+async function floodInPage({port, pin}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+    const sleep = ms => new Promise(r => realSetTimeout(r, ms));
+    let timers = 0;
+    globalThis.setTimeout = (...args) => { timers += 1; return realSetTimeout(...args); };
+    const probe = new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin);
+    const text = e => new TextDecoder().decode(e.payload);
+    const out = {datagrams: 0, maxDatagramsPerPoll: 0, reliable: [], done: false, echoed: false};
+    const take = () => {
+        let datagrams = 0;
+        for (const e of probe.poll()) {
+            if (e.kind === 'connected') out.connected = true;
+            else if (e.kind === 'disconnected') out.disconnected = e.detail;
+            else if (e.kind === 'message' && e.lane === 2) datagrams += 1;
+            else if (e.kind === 'message' && e.lane === 1) {
+                out.reliable.push({len: e.payload.length, byte: e.payload[0], whole: e.payload.every(b => b === e.payload[0])});
+            } else if (e.kind === 'message' && e.lane === 0 && text(e) === 'flood-done') out.done = true;
+            else if (e.kind === 'message' && e.lane === 0 && text(e) === 'after-flood') out.echoed = true;
+        }
+        out.datagrams += datagrams;
+        out.maxDatagramsPerPoll = Math.max(out.maxDatagramsPerPoll, datagrams);
+    };
+    const until = async (predicate, label) => {
+        for (let i = 0; i < 2000 && !predicate(); i++) { take(); await sleep(5); }
+        if (!predicate()) throw Error('page timed out waiting for ' + label + ': ' + JSON.stringify(out));
+    };
+    try {
+        await until(() => out.connected, 'connected');
+        probe.send(0, new TextEncoder().encode('flood-in'));
+        const before = timers;
+        await sleep(300);
+        out.timersWhilePaused = timers - before;
+        await until(() => out.done && out.reliable.length === 8, 'the flood');
+        probe.send(0, new TextEncoder().encode('after-flood'));
+        await until(() => out.echoed, 'an echo after the flood');
+        out.droppedStale = JSON.parse(probe.stats()).packets_dropped_stale;
+    } finally {
+        globalThis.setTimeout = realSetTimeout;
+        probe.disconnect();
+    }
+    return out;
+}
+
 // WebSocket reconnect: a client the server drops reconnects after its backoff and echoes on the
 // new session; a disconnect while a reconnect is pending cancels it and releases everything.
 async function reconnectInPage({wsPort}) {
@@ -481,6 +531,32 @@ try {
                 early.pass = false;
                 early.error = String(error?.stack || error);
             }
+            const flood = {};
+            results[name].inboundFlood = flood;
+            const floodFrom = server.lines.length;
+            try {
+                const before = floodFrom;
+                const page = await openPage(browser, ALLOWED);
+                Object.assign(flood, await page.page.evaluate(floodInPage, {port, pin}));
+                flood.server = server.lines.slice(before).find(e => e.event === 'flood_sent');
+                flood.pageErrors = page.errors;
+                await page.context.close();
+                assert.equal(flood.disconnected, undefined, flood.disconnected);
+                assert.equal(flood.server?.reliable_failed, 0, JSON.stringify(flood.server));
+                assert.deepEqual(flood.reliable.map(m => m.byte), [0, 1, 2, 3, 4, 5, 6, 7]);
+                assert.ok(flood.reliable.every(m => m.len === 48 * 1024 && m.whole), JSON.stringify(flood.reliable));
+                assert.ok(flood.datagrams > 0, 'no datagram arrived');
+                assert.ok(flood.maxDatagramsPerPoll <= 2048, `one poll returned ${flood.maxDatagramsPerPoll} datagrams`);
+                // A reader waiting for room used to check every 4 ms (about 75 timers here).
+                assert.ok(flood.timersWhilePaused <= 10, `${flood.timersWhilePaused} timers while the page was not polling`);
+                assert.ok(flood.echoed);
+                assert.deepEqual(flood.pageErrors, []);
+                flood.pass = true;
+            } catch (error) {
+                flood.pass = false;
+                flood.error = String(error?.stack || error);
+                flood.serverLines = server.lines.slice(floodFrom).filter(e => e.event !== 'message').slice(0, 10);
+            }
             const reconnect = {};
             results[name].websocketReconnect = reconnect;
             try {
@@ -548,5 +624,5 @@ try {
     refusedPages.server.close();
 }
 console.log(JSON.stringify(results, null, 2));
-const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'earlyClose', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'earlyClose', 'inboundFlood', 'websocketReconnect', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
 process.exit(passed ? 0 : 1);

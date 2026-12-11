@@ -34,7 +34,7 @@ mod native {
     use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::webtransport_server::WebTransportServerConfig;
     use engine_net::{
-        MAX_DATAGRAM_BYTES, PeerId, QuicServerAdapter, QuicServerConfig, TransportAdapter,
+        Lane, MAX_DATAGRAM_BYTES, PeerId, QuicServerAdapter, QuicServerConfig, TransportAdapter,
         TransportEvent, WsServerAdapter, WsServerConfig,
     };
     use serde_json::json;
@@ -144,6 +144,8 @@ mod native {
                         transport.disconnect(peer, "closed by the echo server");
                     } else if lane.is_reliable() && payload == b"stall" {
                         stall.push(peer);
+                    } else if lane.is_reliable() && payload == b"flood-in" {
+                        flood(transport, peer, name);
                     } else if let Err(e) = transport.send(peer, lane, &payload) {
                         emit(
                             &json!({ "event": "send_failed", "transport": name, "error": e.to_string() }),
@@ -153,6 +155,37 @@ mod native {
             }
         }
         stall
+    }
+
+    /// Send `peer` 3000 datagrams and eight 48 KiB reliable messages at once, then
+    /// "flood-done" on the control lane. Message `i` is 48 KiB of byte `i`.
+    fn flood(transport: &mut dyn TransportAdapter, peer: PeerId, name: &str) {
+        let (mut datagrams_sent, mut datagrams_failed) = (0u32, 0u32);
+        for i in 0..3000u32 {
+            match transport.send(peer, Lane::StateUnreliable, &i.to_le_bytes()) {
+                Ok(()) => datagrams_sent += 1,
+                Err(_) => datagrams_failed += 1,
+            }
+        }
+        let mut reliable_failed = 0u32;
+        for i in 0..8u8 {
+            if transport
+                .send(peer, Lane::GameplayReliable, &vec![i; 48 * 1024])
+                .is_err()
+            {
+                reliable_failed += 1;
+            }
+        }
+        if transport
+            .send(peer, Lane::ControlReliable, b"flood-done")
+            .is_err()
+        {
+            reliable_failed += 1;
+        }
+        emit(&json!({
+            "event": "flood_sent", "transport": name, "datagrams_sent": datagrams_sent,
+            "datagrams_failed": datagrams_failed, "reliable_failed": reliable_failed,
+        }));
     }
 
     fn emit(value: &serde_json::Value) {

@@ -161,6 +161,8 @@ mod browser_handles {
         pub(super) reliable: std::rc::Rc<super::browser::ReliableSender>,
         /// Datagram writes the browser has not yet settled.
         pub(super) datagrams_in_flight: std::rc::Rc<std::cell::Cell<usize>>,
+        /// Wakes stream readers waiting for room in the inbound queue.
+        pub(super) room: std::rc::Rc<super::browser::RoomSignal>,
     }
 
     thread_local! {
@@ -191,8 +193,9 @@ mod browser {
     /// Reliable bytes held before `poll`. Past this, stream readers stop reading, so the
     /// browser's QUIC flow control holds the server back (a background tab polls rarely).
     const MAX_PENDING_RELIABLE_BYTES: usize = 4 * MAX_RELIABLE_MESSAGE_BYTES;
-    /// How often a stream reader waiting for room checks again.
-    const RELIABLE_ROOM_RETRY_MS: i32 = 4;
+    /// How long a stream reader waiting for room sleeps before checking again if nothing wakes
+    /// it. `poll` and closing the session wake it at once; this only bounds a missed wakeup.
+    const RELIABLE_ROOM_BACKSTOP_MS: i32 = 250;
     /// Server-opened streams read at once. Later streams wait unaccepted in the browser, whose
     /// QUIC stream credit then holds the server back.
     const MAX_INCOMING_STREAMS: u32 = 8;
@@ -238,9 +241,82 @@ mod browser {
         });
     }
 
+    /// A promise that `poll` or the session's close resolves, shared by every stream reader
+    /// waiting for room in the inbound queue. At most one is pending.
+    #[derive(Default)]
+    pub(crate) struct RoomSignal {
+        pending: RefCell<Option<(Promise, Function)>>,
+    }
+
+    impl RoomSignal {
+        /// Resolves on the next `wake`, or after `RELIABLE_ROOM_BACKSTOP_MS`.
+        async fn wait(&self) {
+            let promise = {
+                let mut pending = self.pending.borrow_mut();
+                if pending.is_none() {
+                    let mut resolve_fn = None;
+                    let promise = Promise::new(&mut |resolve, _reject| resolve_fn = Some(resolve));
+                    // The executor runs synchronously, so `resolve_fn` is set.
+                    *pending = resolve_fn.map(|resolve| (promise, resolve));
+                }
+                pending.as_ref().map(|(promise, _)| promise.clone())
+            };
+            match promise {
+                Some(promise) => {
+                    let _ = race_timeout(promise, RELIABLE_ROOM_BACKSTOP_MS).await;
+                }
+                None => sleep_ms(RELIABLE_ROOM_BACKSTOP_MS).await,
+            }
+        }
+
+        pub(crate) fn wake(&self) {
+            if let Some((_, resolve)) = self.pending.borrow_mut().take() {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        }
+    }
+
+    /// Wake the stream readers of session `handle_id` waiting for room.
+    pub(super) fn wake_room(handle_id: u64) {
+        let room = HANDLES.with(|map| map.borrow().get(&handle_id).map(|h| Rc::clone(&h.room)));
+        if let Some(room) = room {
+            room.wake();
+        }
+    }
+
+    /// Await `promise`, giving up after `ms`: `None` on timeout. The timer is cleared once
+    /// either settles, and `race` subscribes to `promise`, so a later rejection is handled.
+    async fn race_timeout(promise: Promise, ms: i32) -> Option<Result<JsValue, JsValue>> {
+        let timed_out = JsValue::from_str("patina-timeout");
+        let global = js_sys::global();
+        let mut timer_id = None::<JsValue>;
+        let timer = Promise::new(&mut |resolve, _reject| {
+            // setTimeout(resolve, ms, marker): no Rust closure, so nothing to outlive.
+            if let Ok(set_timeout) =
+                get(&global, "setTimeout").and_then(|f| f.dyn_into::<Function>())
+            {
+                let args = js_sys::Array::of3(&resolve, &JsValue::from(ms.max(1)), &timed_out);
+                timer_id = Reflect::apply(&set_timeout, &global, &args).ok();
+            }
+        });
+        let outcome = JsFuture::from(Promise::race(&js_sys::Array::of2(&promise, &timer))).await;
+        if let Some(id) = timer_id {
+            let _ = call(&global, "clearTimeout", Some(&id));
+        }
+        match outcome {
+            Ok(value) if value == timed_out => None,
+            other => Some(other),
+        }
+    }
+
     /// Queue a reliable message, waiting while `MAX_PENDING_RELIABLE_BYTES` are already held.
     /// Returns `false` once the session has closed.
-    async fn push_reliable(shared: &Mutex<SharedWtQueues>, lane: Lane, payload: Vec<u8>) -> bool {
+    async fn push_reliable(
+        shared: &Mutex<SharedWtQueues>,
+        room: &RoomSignal,
+        lane: Lane,
+        payload: Vec<u8>,
+    ) -> bool {
         loop {
             {
                 let mut g = lock_or_recover(shared);
@@ -259,7 +335,7 @@ mod browser {
                     return true;
                 }
             }
-            sleep_ms(RELIABLE_ROOM_RETRY_MS).await;
+            room.wait().await;
         }
     }
 
@@ -286,6 +362,9 @@ mod browser {
         stream_read_timeout: web_time::Duration,
     ) {
         let wt: JsValue = wt.into();
+        let room = HANDLES
+            .with(|map| map.borrow().get(&handle_id).map(|h| Rc::clone(&h.room)))
+            .unwrap_or_default();
         // `closed` rejects when the session fails or is closed early (Firefox: "close() called
         // on WebTransport while connecting"). Handle it before anything can return early, so
         // no path leaves the page an unhandled rejection.
@@ -348,6 +427,7 @@ mod browser {
             spawn_local(read_incoming_streams(
                 wt.clone(),
                 Arc::clone(&shared),
+                Rc::clone(&room),
                 stream_read_timeout,
             ));
             let reason = match get(&wt, "closed") {
@@ -363,9 +443,11 @@ mod browser {
                 },
                 Err(err) => format!("WebTransport session failed: {err:?}"),
             };
-            // The session is over; release its JavaScript objects.
+            // The session is over; release its JavaScript objects. Readers waiting for room
+            // wake, see the close and stop.
             HANDLES.with(|map| map.borrow_mut().remove(&handle_id));
             report_closed(&shared, reason);
+            room.wake();
         });
     }
 
@@ -430,6 +512,7 @@ mod browser {
     async fn read_incoming_streams(
         wt: JsValue,
         shared: Arc<Mutex<SharedWtQueues>>,
+        room: Rc<RoomSignal>,
         stream_read_timeout: web_time::Duration,
     ) {
         let Ok(reader) =
@@ -446,8 +529,9 @@ mod browser {
             };
             let slots = Rc::clone(&slots);
             let shared = Arc::clone(&shared);
+            let room = Rc::clone(&room);
             spawn_local(async move {
-                read_messages(&stream, &shared, stream_read_timeout).await;
+                read_messages(&stream, &shared, &room, stream_read_timeout).await;
                 slots.release();
             });
         }
@@ -460,7 +544,7 @@ mod browser {
         TimedOut,
     }
 
-    /// One `reader.read()`, given up at `deadline`. The timer is cleared once either settles.
+    /// One `reader.read()`, given up at `deadline`.
     async fn read_before(reader: &JsValue, deadline: web_time::Instant) -> StreamRead {
         let remaining = deadline.saturating_duration_since(web_time::Instant::now());
         if remaining.is_zero() {
@@ -469,35 +553,14 @@ mod browser {
         let Ok(read) = call(reader, "read", None).and_then(|p| p.dyn_into::<Promise>()) else {
             return StreamRead::End;
         };
-        let ms = i32::try_from(remaining.as_millis())
-            .unwrap_or(i32::MAX)
-            .max(1);
-        let timed_out = JsValue::from_str("patina-stream-read-deadline");
-        let global = js_sys::global();
-        let timer_id = Rc::new(RefCell::new(None::<JsValue>));
-        let timer = Promise::new(&mut |resolve, _reject| {
-            // setTimeout(resolve, ms, marker): no Rust closure, so nothing to outlive.
-            if let Ok(set_timeout) =
-                get(&global, "setTimeout").and_then(|f| f.dyn_into::<Function>())
-            {
-                let args = js_sys::Array::of3(&resolve, &JsValue::from(ms), &timed_out);
-                if let Ok(id) = Reflect::apply(&set_timeout, &global, &args) {
-                    *timer_id.borrow_mut() = Some(id);
-                }
-            }
-        });
-        // `race` subscribes to the read too, so a read that rejects after losing is handled.
-        let outcome = JsFuture::from(Promise::race(&js_sys::Array::of2(&read, &timer))).await;
-        if let Some(id) = timer_id.borrow_mut().take() {
-            let _ = call(&global, "clearTimeout", Some(&id));
-        }
-        match outcome {
-            Ok(value) if value == timed_out => StreamRead::TimedOut,
-            Ok(result) => match get(&result, "done").map(|d| d.as_bool()) {
+        let ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        match race_timeout(read, ms).await {
+            None => StreamRead::TimedOut,
+            Some(Ok(result)) => match get(&result, "done").map(|d| d.as_bool()) {
                 Ok(Some(false)) => get(&result, "value").map_or(StreamRead::End, StreamRead::Chunk),
                 _ => StreamRead::End,
             },
-            Err(_) => StreamRead::End,
+            Some(Err(_)) => StreamRead::End,
         }
     }
 
@@ -507,6 +570,7 @@ mod browser {
     async fn read_messages(
         stream: &JsValue,
         shared: &Mutex<SharedWtQueues>,
+        room: &RoomSignal,
         timeout: web_time::Duration,
     ) {
         let Ok(reader) = call(stream, "getReader", None) else {
@@ -536,28 +600,55 @@ mod browser {
                 let _ = call(&reader, "cancel", None);
                 return;
             };
-            bytes.extend_from_slice(&chunk.to_vec());
-            while bytes.len() >= RELIABLE_HEADER_BYTES {
+            // Copy from the chunk only what the message being read still needs, after its header
+            // checks out: a chunk may be large, and only one message at a time is held in Wasm
+            // memory.
+            let chunk_len = chunk.length();
+            let mut offset = 0u32;
+            while offset < chunk_len {
+                let wanted = if bytes.len() < RELIABLE_HEADER_BYTES {
+                    RELIABLE_HEADER_BYTES - bytes.len()
+                } else {
+                    let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                    // Checked when the header completed, so this cannot exceed the cap.
+                    let len = usize::try_from(len).unwrap_or(usize::MAX);
+                    (RELIABLE_HEADER_BYTES + len).saturating_sub(bytes.len())
+                };
+                let take = u32::try_from(wanted)
+                    .unwrap_or(u32::MAX)
+                    .min(chunk_len - offset);
+                bytes.extend_from_slice(&chunk.subarray(offset, offset + take).to_vec());
+                offset += take;
+                if bytes.len() == RELIABLE_HEADER_BYTES {
+                    let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                    // Unreliable lanes travel only as datagrams; a stream claiming one is
+                    // cancelled.
+                    let lane = Lane::from_wire(bytes[0]).filter(|lane| lane.is_reliable());
+                    let len = usize::try_from(len)
+                        .ok()
+                        .filter(|len| *len <= MAX_RELIABLE_MESSAGE_BYTES);
+                    let (Some(_), Some(len)) = (lane, len) else {
+                        let _ = call(&reader, "cancel", None);
+                        return;
+                    };
+                    bytes.reserve_exact(len);
+                }
+                if bytes.len() < RELIABLE_HEADER_BYTES {
+                    continue;
+                }
                 let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-                // Unreliable lanes travel only as datagrams; a stream claiming one is cancelled.
-                let lane = Lane::from_wire(bytes[0]).filter(|lane| lane.is_reliable());
-                let (Some(lane), Ok(len)) = (lane, usize::try_from(len)) else {
-                    let _ = call(&reader, "cancel", None);
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                if bytes.len() < RELIABLE_HEADER_BYTES + len {
+                    continue;
+                }
+                let Some(lane) = Lane::from_wire(bytes[0]) else {
                     return;
                 };
-                if len > MAX_RELIABLE_MESSAGE_BYTES {
-                    let _ = call(&reader, "cancel", None);
-                    return;
-                }
-                if bytes.len() < RELIABLE_HEADER_BYTES + len {
-                    break;
-                }
-                let rest = bytes.split_off(RELIABLE_HEADER_BYTES + len);
                 let payload = bytes.split_off(RELIABLE_HEADER_BYTES);
-                bytes = rest;
+                bytes.clear();
                 // The next message, if it has started, gets its own full time.
                 deadline = None;
-                if !push_reliable(shared, lane, payload).await {
+                if !push_reliable(shared, room, lane, payload).await {
                     let _ = call(&reader, "cancel", None);
                     return;
                 }
@@ -623,6 +714,8 @@ mod browser {
     pub(super) const MAX_QUEUED_RELIABLE: usize = 1024;
     /// Wait before retrying after the browser refused a new stream.
     const STREAM_RETRY_MS: i32 = 5;
+    /// Refused stream opens in a row after which the lane, and so the session, has failed.
+    const MAX_FAILED_STREAM_OPENS: u32 = 20;
     /// Why a session ends when one of its reliable lane streams fails while it is open.
     const RELIABLE_LANE_FAILED_REASON: &str = "reliable lane stream failed";
 
@@ -660,6 +753,7 @@ mod browser {
         shared: Arc<Mutex<SharedWtQueues>>,
     ) {
         let lane = &sender.lanes[index];
+        let mut failed_opens = 0u32;
         loop {
             if lock_or_recover(&shared).closed {
                 lane.queue.borrow_mut().clear();
@@ -671,10 +765,21 @@ mod browser {
                 Some(writer) => writer,
                 None => match open_writer(&wt).await {
                     Some(writer) => {
+                        failed_opens = 0;
                         *lane.writer.borrow_mut() = Some(writer.clone());
                         writer
                     }
                     None => {
+                        failed_opens += 1;
+                        if failed_opens >= MAX_FAILED_STREAM_OPENS {
+                            // The browser keeps refusing streams on a session it has not closed;
+                            // end it rather than retry forever.
+                            lane.queue.borrow_mut().clear();
+                            lane.running.set(false);
+                            report_closed(&shared, RELIABLE_LANE_FAILED_REASON.to_owned());
+                            close_with_reason(&wt, RELIABLE_LANE_FAILED_REASON);
+                            return;
+                        }
                         sleep_ms(STREAM_RETRY_MS).await;
                         continue;
                     }
@@ -860,6 +965,7 @@ impl WebTransportAdapter {
                     datagram_writer: None,
                     reliable: std::rc::Rc::default(),
                     datagrams_in_flight: std::rc::Rc::default(),
+                    room: std::rc::Rc::default(),
                 },
             );
         });
@@ -906,11 +1012,19 @@ impl TransportAdapter for WebTransportAdapter {
             out.push(ev);
         }
         g.datagrams = 0;
-        g.reliable_bytes = 0;
+        let had_reliable = std::mem::take(&mut g.reliable_bytes) > 0;
         self.stats.packets_dropped_stale = self
             .stats
             .packets_dropped_stale
             .saturating_add(std::mem::take(&mut g.dropped_inbound));
+        drop(g);
+        // Stream readers waiting for room can go on at once.
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if had_reliable {
+            browser::wake_room(self.handle_id);
+        }
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let _ = had_reliable;
     }
 
     fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
@@ -1044,18 +1158,13 @@ impl TransportAdapter for WebTransportAdapter {
             let handle = HANDLES.with(|map| map.borrow_mut().remove(&self.handle_id));
             if let Some(handle) = handle {
                 browser::close_with_reason(&handle.wt, reason);
+                self.mark_closed(peer, reason);
+                // Readers waiting for room wake, see the close and stop.
+                handle.room.wake();
+                return;
             }
         }
-        let mut g = lock_or_recover(&self.shared);
-        let was_closed = g.closed;
-        g.closed = true;
-        g.ready = false;
-        if !was_closed {
-            g.events.push_back(TransportEvent::Disconnected {
-                peer,
-                reason: reason.to_owned(),
-            });
-        }
+        self.mark_closed(peer, reason);
     }
 
     fn security(&self) -> TransportSecurity {
@@ -1067,6 +1176,21 @@ impl TransportAdapter for WebTransportAdapter {
 
     fn stats(&self) -> TransportStats {
         self.stats.clone()
+    }
+}
+
+impl WebTransportAdapter {
+    fn mark_closed(&self, peer: PeerId, reason: &str) {
+        let mut g = lock_or_recover(&self.shared);
+        let was_closed = g.closed;
+        g.closed = true;
+        g.ready = false;
+        if !was_closed {
+            g.events.push_back(TransportEvent::Disconnected {
+                peer,
+                reason: reason.to_owned(),
+            });
+        }
     }
 }
 
