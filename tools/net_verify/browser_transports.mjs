@@ -13,7 +13,8 @@
 //    server, and each side reports it exactly once.
 // 6. Sessions release their browser objects: none stay open after a server close, a page close,
 //    dropping the adapter without closing it, or a refused origin.
-// 7. WebTransport only: a page from an origin the server does not allow cannot open a session.
+// 7. A page from an origin the server does not allow cannot connect over either transport: the
+//    WebTransport CONNECT and the WebSocket upgrade both get 403.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
 import assert from 'node:assert/strict';
@@ -212,21 +213,24 @@ async function sessionInPage({transport, port, wsPort, pin}) {
     return out;
 }
 
-async function refusedInPage({port, pin}) {
+// Both transports from a page whose origin the server does not allow.
+async function refusedInPage({port, wsPort, pin}) {
     const wasm = await import('/net_probe.js');
     await wasm.default();
-    const probe = new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin);
-    for (let i = 0; i < 500; i++) {
-        const events = probe.poll();
-        if (events.length) {
-            return {
-                events: events.map(e => ({kind: e.kind, detail: e.detail})),
-                handles: wasm.open_handles(),
-            };
+    const attempt = async probe => {
+        for (let i = 0; i < 500; i++) {
+            const events = probe.poll();
+            if (events.length) {
+                await new Promise(r => setTimeout(r, 100));
+                return {events: [...events, ...probe.poll()].map(e => ({kind: e.kind, detail: e.detail}))};
+            }
+            await new Promise(r => setTimeout(r, 20));
         }
-        await new Promise(r => setTimeout(r, 20));
-    }
-    return {events: [], handles: wasm.open_handles()};
+        return {events: []};
+    };
+    const webtransport = await attempt(new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin));
+    const websocket = await attempt(new wasm.WsProbe(`ws://127.0.0.1:${wsPort}/`));
+    return {webtransport, websocket, handles: wasm.open_handles()};
 }
 
 function check(result, transport) {
@@ -312,14 +316,22 @@ try {
             try {
                 const before = server.lines.length;
                 const refused = await openPage(browser, REFUSED);
-                const refusedResult = await refused.page.evaluate(refusedInPage, {port, pin});
-                refusal.events = refusedResult.events;
+                const refusedResult = await refused.page.evaluate(refusedInPage, {port, wsPort, pin});
+                refusal.events = refusedResult.webtransport.events;
+                refusal.websocketEvents = refusedResult.websocket.events;
                 refusal.handles = refusedResult.handles;
+                await new Promise(r => setTimeout(r, 200));
                 refusal.serverConnects = server.lines.slice(before).filter(e => e.event === 'connected').length;
                 await refused.context.close();
                 assert.equal(refusal.events.length, 1);
                 assert.equal(refusal.events[0].kind, 'disconnected');
+                // The WebSocket upgrade gets 403: the page sees the socket fail, never open.
+                assert.ok(refusal.websocketEvents.some(e => e.kind === 'disconnected'), JSON.stringify(refusal.websocketEvents));
+                assert.ok(!refusal.websocketEvents.some(e => e.kind === 'connected'), JSON.stringify(refusal.websocketEvents));
                 assert.equal(refusal.serverConnects, 0);
+                refusal.websocketOriginRefusals = server.lines.slice(before).filter(e => e.event === 'origin_refused').length;
+                assert.equal(refusal.websocketOriginRefusals, 1, 'the WebSocket server never refused the origin');
+                assert.match(refusal.websocketEvents.find(e => e.kind === 'disconnected').detail, /failed to open/);
                 assert.equal(refusal.handles, 0, 'a refused session kept its handles');
                 refusal.pass = true;
             } catch (error) {

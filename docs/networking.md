@@ -56,6 +56,16 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        `MultiTransportAdapter<P, F>` (`multi_transport.rs`) so ONE `DedicatedServerHost` or
        `patina-net-server --ws-fallback-bind <addr>` can serve encrypted Native QUIC TLS 1.3 and
        degraded WebSocket fallback peers simultaneously in one authoritative world.
+       - **Origin guard:** `WsServerConfig::allowed_origins` lists the page origins whose
+         browsers may connect (exact match; `*` for local development only). Any other
+         `Origin`, including `null`, gets `403`, so a page on another site cannot reach the
+         server with a player's browser. Browsers always send `Origin`, so an empty list refuses
+         every browser. Native clients send none and are admitted unless `require_origin` is set.
+         `patina-net-server` takes `--ws-origin` (repeatable; defaults to its
+         `--webtransport-origin` list) and `--ws-require-origin`, and reports `ws_origins` and
+         `ws_require_origin` in its ready line. Refusals are counted
+         (`WsServerAdapter::refused_origins`). A browser sees only that the socket failed to
+         open: browsers hide the upgrade's status from pages.
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
   - **ECS integration, replication, modes, hardening, replay review, Play ×2, & dedicated host:**
@@ -234,6 +244,8 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
   message, closes from the server with a reason, and checks that an unknown path gets `404`, a
   refused origin gets `403`, and a native `patina-1` client still connects on the same port.
+  The same report checks the WebSocket fallback's origin guard: `ws_refused_origin_status`
+  (`403`) and `ws_allowed_origin_status` (`101`).
 - **UDP-dropped fallback check (`run_fallback_session_check`, Studio **Run fallback check**,
   MCP `net_preset` `op: "fallback_check"` with `--execute`):** a dedicated host serves QUIC and
   the loopback WebSocket fallback. The client's QUIC goes to a UDP port that never answers, so
@@ -263,7 +275,8 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   - Per browser and transport: 64 reliable messages sent at once all come back in order; all
     four lanes echo, including a 48 KiB reliable message; an oversized datagram is refused;
     a server close reaches the page with its reason; a page close reaches the server exactly
-    once. A WebTransport session from a refused origin is rejected. All six checks passed on
+    once. A page from a refused origin is rejected on both transports: the WebTransport CONNECT
+    and the WebSocket upgrade both get `403`, and the echo server logs the WebSocket refusal. All six checks passed on
     seven consecutive runs; the last four also asserted burst order.
   - No session keeps browser objects after a server close, a page close, a dropped adapter or a
     refused origin (`open_browser_sessions()`, `open_browser_websockets()`).
@@ -296,7 +309,6 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
 
 Recorded 2026-12-11. These are the remaining parts of the browser and real-network gate, in the order they are being worked. Progress is tracked in [the handoff](HANDOFF.md).
 
-- `WsServerAdapter` does not check the WebSocket `Origin` header; the WebTransport server does.
 - The browser WebSocket client does not reconnect on its own.
 - The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
 - A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.

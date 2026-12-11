@@ -306,7 +306,7 @@ impl Panel {
                         };
                         ui.label(
                             RichText::new(format!(
-                                "WebTransport: {} · ALPN {} · CONNECT {} in {} ms · datagram {} · stream {} · close reason {} · unknown path {} · other origin {} · native client on same port {}",
+                                "WebTransport: {} · ALPN {} · CONNECT {} in {} ms · datagram {} · stream {} · close reason {} · unknown path {} · other origin {} · WebSocket fallback other origin {} / allowed origin {} · native client on same port {}",
                                 if w.passed { "PASS" } else { "FAIL" },
                                 w.alpn,
                                 w.connect_status,
@@ -316,6 +316,8 @@ impl Panel {
                                 w.server_close_reason.as_deref().unwrap_or("none"),
                                 w.unknown_path_status,
                                 w.refused_origin_status,
+                                w.ws_refused_origin_status,
+                                w.ws_allowed_origin_status,
                                 w.native_client_on_same_port
                             ))
                             .color(col),

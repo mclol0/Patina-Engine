@@ -8,6 +8,11 @@
 //! and `/metrics.json` endpoint (zero phone-home, zero write/admin endpoints), and optionally
 //! exports a privacy-redacted `NetReplayJournal` evidence bundle on clean shutdown.
 //!
+//! `--ws-fallback-bind` adds the degraded WebSocket fallback. It admits browsers only from
+//! `--ws-origin` pages (repeatable; defaults to the `--webtransport-origin` list) and refuses
+//! others with `403`. Native clients send no `Origin` and are admitted unless
+//! `--ws-require-origin` is given.
+//!
 //! Example:
 //! ```bash
 //! cargo run --locked -p engine_net --features quic --bin patina-net-server -- \
@@ -193,6 +198,8 @@ mod native {
         key_der: Option<PathBuf>,
         webtransport_path: Option<String>,
         webtransport_origins: Vec<String>,
+        ws_origins: Vec<String>,
+        ws_require_origin: bool,
         max_ticks: u64,
         export_replay: Option<PathBuf>,
     }
@@ -211,6 +218,8 @@ mod native {
             key_der: None,
             webtransport_path: None,
             webtransport_origins: Vec::new(),
+            ws_origins: Vec::new(),
+            ws_require_origin: false,
             max_ticks: 0,
             export_replay: None,
         };
@@ -272,6 +281,17 @@ mod native {
                             .clone(),
                     );
                 }
+                "--ws-origin" => {
+                    i += 1;
+                    out.ws_origins.push(
+                        args.get(i)
+                            .ok_or("missing value after --ws-origin")?
+                            .clone(),
+                    );
+                }
+                "--ws-require-origin" => {
+                    out.ws_require_origin = true;
+                }
                 "--cert-der" => {
                     i += 1;
                     out.cert_der = Some(PathBuf::from(
@@ -309,6 +329,13 @@ mod native {
         }
         if out.webtransport_path.is_none() && !out.webtransport_origins.is_empty() {
             return Err("--webtransport-origin needs --webtransport-path".into());
+        }
+        if (!out.ws_origins.is_empty() || out.ws_require_origin) && out.ws_fallback_bind.is_none() {
+            return Err("--ws-origin and --ws-require-origin need --ws-fallback-bind".into());
+        }
+        // Browsers reaching the fallback come from the same pages as WebTransport ones.
+        if out.ws_origins.is_empty() {
+            out.ws_origins = out.webtransport_origins.clone();
         }
         let sources = [
             out.dev_loopback_cert,
@@ -449,6 +476,8 @@ mod native {
                 max_peers: preset.max_players.max(2),
                 allow_non_loopback: args.allow_non_loopback_ws_fallback,
                 behind_tls_proxy: args.allow_non_loopback_ws_fallback,
+                allowed_origins: args.ws_origins.clone(),
+                require_origin: args.ws_require_origin,
             })
             .map_err(|e| format!("WebSocket fallback bind failed: {e}"))?;
             let addr = ws.local_addr().to_string();
@@ -500,6 +529,10 @@ mod native {
             "alpn": String::from_utf8_lossy(PATINA_QUIC_ALPN),
             "webtransport_url": webtransport_url,
             "webtransport_origins": args.webtransport_origins,
+            // Browser origins the WebSocket fallback admits; a browser from any other page gets
+            // 403. Native clients send no Origin and are admitted unless ws_require_origin.
+            "ws_origins": args.ws_origins,
+            "ws_require_origin": args.ws_require_origin,
             "cert_sha256": cert_sha256,
             "cert_not_after_unix": cert_not_after_unix,
             // What clients present in ClientHello. 64-bit hashes are hex strings, since JSON

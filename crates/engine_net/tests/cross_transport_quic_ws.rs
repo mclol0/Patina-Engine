@@ -23,6 +23,7 @@ fn ws_server_adapter_refuses_non_loopback_plaintext_bind_by_default() {
         max_peers: 8,
         allow_non_loopback: false,
         behind_tls_proxy: false,
+        ..WsServerConfig::default()
     }) {
         Ok(_) => panic!("non-loopback plaintext ws:// bind must fail closed by default"),
         Err(err) => err,
@@ -56,6 +57,7 @@ fn rig() -> Rig {
         max_peers: 8,
         allow_non_loopback: false,
         behind_tls_proxy: false,
+        ..WsServerConfig::default()
     })
     .expect("bind loopback WebSocket fallback listener");
     let ws_addr = ws_server.local_addr();

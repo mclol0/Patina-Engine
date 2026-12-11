@@ -475,6 +475,12 @@ pub struct WebTransportCheckReport {
     pub server_close_reason: Option<String>,
     pub unknown_path_status: u16,
     pub refused_origin_status: u16,
+    /// The WebSocket fallback's upgrade status for a page from another origin (`403`), and for
+    /// the allowed origin (`101`): the fallback guards origins as WebTransport does.
+    #[serde(default)]
+    pub ws_refused_origin_status: u16,
+    #[serde(default)]
+    pub ws_allowed_origin_status: u16,
     /// A native `patina-1` client connected to the same UDP port.
     pub native_client_on_same_port: bool,
     pub passed: bool,
@@ -652,6 +658,17 @@ pub fn run_webtransport_loopback_check() -> Result<WebTransportCheckReport, NetE
     let unknown_path_status = refusal("/elsewhere", CHECK_ORIGIN)?;
     let refused_origin_status = refusal(CHECK_PATH, "https://not-allowed.patina.invalid")?;
 
+    // The WebSocket fallback, configured with the same origins, refuses the same page.
+    let mut ws = crate::ws_adapter::WsServerAdapter::bind(crate::ws_adapter::WsServerConfig {
+        allowed_origins: vec![CHECK_ORIGIN.into()],
+        ..crate::ws_adapter::WsServerConfig::default()
+    })?;
+    let (ws_refused_origin_status, _) =
+        crate::ws_adapter::probe_upgrade(&mut ws, Some("https://not-allowed.patina.invalid"))?;
+    let (ws_allowed_origin_status, _) =
+        crate::ws_adapter::probe_upgrade(&mut ws, Some(CHECK_ORIGIN))?;
+    drop(ws);
+
     let native_client = QuicClientAdapter::connect(QuicClientConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".into(),
@@ -681,6 +698,8 @@ pub fn run_webtransport_loopback_check() -> Result<WebTransportCheckReport, NetE
         && server_close_reason.as_deref() == Some(CHECK_CLOSE_REASON)
         && unknown_path_status == 404
         && refused_origin_status == 403
+        && ws_refused_origin_status == 403
+        && ws_allowed_origin_status == 101
         && native_client_on_same_port
         && dev_cert_validity_secs <= crate::dev_cert::MAX_BROWSER_PIN_VALIDITY_SECS;
     Ok(WebTransportCheckReport {
@@ -693,6 +712,8 @@ pub fn run_webtransport_loopback_check() -> Result<WebTransportCheckReport, NetE
         server_close_reason,
         unknown_path_status,
         refused_origin_status,
+        ws_refused_origin_status,
+        ws_allowed_origin_status,
         native_client_on_same_port,
         passed,
     })
@@ -787,6 +808,8 @@ mod tests {
         let report = run_webtransport_loopback_check().unwrap();
         assert!(report.passed, "{report:?}");
         assert_eq!(report.alpn, "h3");
+        assert_eq!(report.ws_refused_origin_status, 403);
+        assert_eq!(report.ws_allowed_origin_status, 101);
         assert_eq!(report.dev_cert_validity_secs, 3600);
     }
 

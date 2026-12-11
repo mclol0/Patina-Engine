@@ -80,6 +80,7 @@ pub fn run_fallback_session_check() -> Result<FallbackSessionCheckReport, NetErr
         max_peers: 4,
         allow_non_loopback: false,
         behind_tls_proxy: false,
+        ..WsServerConfig::default()
     })
     .map_err(|e| check_error("fallback_check_bind", e.to_string()))?;
     let ws_url = format!("ws://{}/", ws.local_addr());

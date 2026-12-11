@@ -374,3 +374,87 @@ fn patina_net_server_advertises_webtransport_with_a_browser_certificate() {
         assert!(output.stdout.is_empty(), "{bad:?} must not report ready");
     }
 }
+
+/// HTTP status of a raw WebSocket upgrade to `addr`, with `Origin: origin` if given.
+fn ws_upgrade_status(addr: &str, origin: Option<&str>) -> u16 {
+    use std::io::{Read, Write};
+    let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+    let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+    write!(
+        tcp,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{origin}\r\n"
+    )
+    .unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 512];
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tcp.read(&mut buf).expect("upgrade response");
+        assert!(n > 0, "closed before responding");
+        response.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&response)
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// The WebSocket fallback admits browsers only from the WebTransport page origins unless
+/// `--ws-origin` says otherwise, admits native clients (no `Origin`) unless
+/// `--ws-require-origin`, and origin flags without a fallback are refused.
+#[test]
+fn patina_net_server_websocket_fallback_checks_browser_origins() {
+    let page = "http://127.0.0.1:8080";
+    let (mut child, ready) = spawn_with_cert(
+        "--dev-browser-cert",
+        &[
+            "--webtransport-path",
+            "/patina",
+            "--webtransport-origin",
+            page,
+            "--ws-fallback-bind",
+            "127.0.0.1:0",
+        ],
+    );
+    assert_eq!(ready["ws_origins"], serde_json::json!([page]));
+    assert_eq!(ready["ws_require_origin"], false);
+    let ws = ready["ws_fallback_addr"].as_str().unwrap().to_owned();
+    assert_eq!(ws_upgrade_status(&ws, Some("https://evil.example")), 403);
+    assert_eq!(ws_upgrade_status(&ws, Some(page)), 101);
+    assert_eq!(ws_upgrade_status(&ws, None), 101);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (mut child, ready) = spawn_unbounded(&[
+        "--ws-fallback-bind",
+        "127.0.0.1:0",
+        "--ws-origin",
+        "https://game.example",
+        "--ws-require-origin",
+    ]);
+    assert_eq!(
+        ready["ws_origins"],
+        serde_json::json!(["https://game.example"])
+    );
+    let ws = ready["ws_fallback_addr"].as_str().unwrap().to_owned();
+    assert_eq!(ws_upgrade_status(&ws, None), 403);
+    assert_eq!(ws_upgrade_status(&ws, Some("https://game.example")), 101);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    for bad in [
+        &["--ws-origin", "https://game.example"][..],
+        &["--ws-require-origin"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
+            .args(["--bind", "127.0.0.1:0", "--dev-loopback-cert"])
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bad:?} should be refused");
+        assert!(output.stdout.is_empty(), "{bad:?} must not report ready");
+    }
+}

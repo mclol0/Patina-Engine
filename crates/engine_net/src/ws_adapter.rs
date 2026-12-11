@@ -179,6 +179,13 @@ pub struct WsServerConfig {
     pub allow_non_loopback: bool,
     /// Declares whether a reverse proxy terminates TLS 1.3 (`wss://`) in front of this socket.
     pub behind_tls_proxy: bool,
+    /// Page origins whose browsers may connect (exact `Origin` header match, e.g.
+    /// `https://game.example`); `*` allows any origin and is for local development only. Browsers
+    /// always send `Origin`, so with an empty list every browser is refused with `403`.
+    pub allowed_origins: Vec<String>,
+    /// Refuse upgrades without an `Origin` header too. Native clients send none, so leave this
+    /// off unless only browsers connect.
+    pub require_origin: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -189,9 +196,107 @@ impl Default for WsServerConfig {
             max_peers: 32,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            allowed_origins: Vec::new(),
+            require_origin: false,
         }
     }
 }
+
+/// The upgrade's `Origin` check, against cross-site WebSocket hijacking: a page on another site
+/// must not reach the game server with the player's browser.
+#[cfg(not(target_family = "wasm"))]
+struct OriginCheck {
+    allowed_origins: std::sync::Arc<[String]>,
+    require_origin: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl OriginCheck {
+    fn allows(&self, origin: Option<&[u8]>) -> bool {
+        match origin {
+            None => !self.require_origin,
+            Some(origin) => self
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == "*" || allowed.as_bytes() == origin),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl tungstenite::handshake::server::Callback for OriginCheck {
+    fn on_request(
+        self,
+        request: &tungstenite::handshake::server::Request,
+        response: tungstenite::handshake::server::Response,
+    ) -> Result<
+        tungstenite::handshake::server::Response,
+        tungstenite::handshake::server::ErrorResponse,
+    > {
+        let origin = request.headers().get("origin").map(|v| v.as_bytes());
+        if self.allows(origin) {
+            return Ok(response);
+        }
+        let mut refusal =
+            tungstenite::handshake::server::ErrorResponse::new(Some(WS_ORIGIN_REFUSED.into()));
+        *refusal.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+        Err(refusal)
+    }
+}
+
+/// Send a raw WebSocket upgrade to `server`, with `Origin: origin` if given, while polling it.
+/// Returns the response's HTTP status and whether the server reported a new peer. Used by the
+/// loopback checks to prove the origin guard from outside.
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "quic")))]
+pub(crate) fn probe_upgrade(
+    server: &mut WsServerAdapter,
+    origin: Option<&str>,
+) -> Result<(u16, bool), NetError> {
+    use std::io::{Read, Write};
+    let fail = |detail: String| NetError::Rejected {
+        code: "ws_upgrade_probe_failed",
+        detail,
+    };
+    let addr = server.local_addr();
+    let mut tcp = std::net::TcpStream::connect(addr).map_err(|e| fail(e.to_string()))?;
+    let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+    write!(
+        tcp,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{origin}\r\n"
+    )
+    .map_err(|e| fail(e.to_string()))?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_millis(5)))
+        .map_err(|e| fail(e.to_string()))?;
+    let mut response = Vec::new();
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        if std::time::Instant::now() > deadline || response.len() > 4096 {
+            return Err(fail("no HTTP response to the upgrade within 5 s".into()));
+        }
+        server.poll(0, &mut events);
+        let mut buf = [0u8; 512];
+        if let Ok(n) = tcp.read(&mut buf) {
+            response.extend_from_slice(&buf[..n]);
+        }
+    }
+    server.poll(0, &mut events);
+    // "HTTP/1.1 403 Forbidden"
+    let status = String::from_utf8_lossy(&response)
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| fail("malformed HTTP status line".into()))?;
+    let connected = events
+        .iter()
+        .any(|e| matches!(e, TransportEvent::Connected { .. }));
+    Ok((status, connected))
+}
+
+/// Body of the `403` a refused origin gets.
+#[cfg(not(target_family = "wasm"))]
+const WS_ORIGIN_REFUSED: &str = "websocket origin not allowed";
 
 /// Native non-blocking degraded WebSocket fallback server implementing [`TransportAdapter`].
 ///
@@ -201,7 +306,7 @@ impl Default for WsServerConfig {
 /// on TCP backpressure (`stats.degraded == true`).
 #[cfg(not(target_family = "wasm"))]
 type PendingWsHandshake = tungstenite::handshake::MidHandshake<
-    tungstenite::ServerHandshake<std::net::TcpStream, tungstenite::handshake::server::NoCallback>,
+    tungstenite::ServerHandshake<std::net::TcpStream, OriginCheck>,
 >;
 
 /// A TCP client that has not completed its WebSocket upgrade by then is dropped, so silent
@@ -215,6 +320,10 @@ pub struct WsServerAdapter {
     local_addr: std::net::SocketAddr,
     max_peers: usize,
     behind_tls_proxy: bool,
+    allowed_origins: std::sync::Arc<[String]>,
+    require_origin: bool,
+    /// Upgrades refused because of their `Origin` header.
+    refused_origins: u64,
     next_peer_id: u64,
     /// In-flight upgrades with their accept time; see `WS_HANDSHAKE_TIMEOUT`.
     pending_handshakes: Vec<(std::time::Instant, PendingWsHandshake)>,
@@ -307,6 +416,9 @@ impl WsServerAdapter {
             local_addr,
             max_peers: usize::try_from(config.max_peers.max(1)).unwrap_or(32),
             behind_tls_proxy: config.behind_tls_proxy,
+            allowed_origins: config.allowed_origins.into(),
+            require_origin: config.require_origin,
+            refused_origins: 0,
             next_peer_id: 1,
             pending_handshakes: Vec::new(),
             handshake_timeout: WS_HANDSHAKE_TIMEOUT,
@@ -324,6 +436,20 @@ impl WsServerAdapter {
     #[must_use]
     pub fn local_addr(&self) -> std::net::SocketAddr {
         self.local_addr
+    }
+
+    /// WebSocket upgrades refused because of their `Origin` header (each got `403`).
+    #[must_use]
+    pub fn refused_origins(&self) -> u64 {
+        self.refused_origins
+    }
+
+    fn count_refusal(&mut self, error: &tungstenite::Error) {
+        if let tungstenite::Error::Http(response) = error
+            && response.status() == tungstenite::http::StatusCode::FORBIDDEN
+        {
+            self.refused_origins = self.refused_origins.saturating_add(1);
+        }
     }
 
     fn register_peer(
@@ -370,13 +496,19 @@ impl TransportAdapter for WsServerAdapter {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_nonblocking(true);
-                    match tungstenite::accept_with_config(stream, Some(ws_cfg)) {
+                    let check = OriginCheck {
+                        allowed_origins: std::sync::Arc::clone(&self.allowed_origins),
+                        require_origin: self.require_origin,
+                    };
+                    match tungstenite::accept_hdr_with_config(stream, check, Some(ws_cfg)) {
                         Ok(ws) => self.register_peer(ws, out),
                         Err(tungstenite::HandshakeError::Interrupted(mid)) => {
                             self.pending_handshakes
                                 .push((std::time::Instant::now(), mid));
                         }
-                        Err(tungstenite::HandshakeError::Failure(_)) => {}
+                        Err(tungstenite::HandshakeError::Failure(error)) => {
+                            self.count_refusal(&error);
+                        }
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -395,8 +527,9 @@ impl TransportAdapter for WsServerAdapter {
                 {
                     remaining.push((started, next));
                 }
-                // Timed out or failed: dropping the handshake closes its socket.
-                Err(_) => {}
+                Err(tungstenite::HandshakeError::Failure(error)) => self.count_refusal(&error),
+                // Timed out: dropping the handshake closes its socket.
+                Err(tungstenite::HandshakeError::Interrupted(_)) => {}
             }
         }
         self.pending_handshakes = remaining;
@@ -583,6 +716,7 @@ mod tests {
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            ..WsServerConfig::default()
         })
         .unwrap();
         server.handshake_timeout = std::time::Duration::from_millis(100);
@@ -625,6 +759,7 @@ mod tests {
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            ..WsServerConfig::default()
         })
         .unwrap();
         let url = format!("ws://{}/", server.local_addr());
@@ -717,6 +852,60 @@ mod tests {
     /// When the server stops reading, the native client's socket buffer fills and its send
     /// queue pushes back on the caller; the connection stays up, and every accepted message
     /// arrives once, in order, when the server reads again.
+    fn upgrade(server: &mut WsServerAdapter, origin: Option<&str>) -> (String, bool) {
+        let (status, connected) = probe_upgrade(server, origin).unwrap();
+        (format!("HTTP/1.1 {status}"), connected)
+    }
+
+    fn origin_server(allowed_origins: &[&str], require_origin: bool) -> WsServerAdapter {
+        WsServerAdapter::bind(WsServerConfig {
+            allowed_origins: allowed_origins.iter().map(|o| (*o).to_owned()).collect(),
+            require_origin,
+            ..WsServerConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// A page from another site cannot reach the server with a player's browser.
+    #[test]
+    fn rejects_disallowed_origin_with_403() {
+        let mut server = origin_server(&["https://game.example"], false);
+        let (status, connected) = upgrade(&mut server, Some("https://evil.example"));
+        assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+        assert!(!connected);
+        let (status, connected) = upgrade(&mut server, Some("https://game.example"));
+        assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+        assert!(connected);
+        assert_eq!(server.refused_origins(), 1);
+    }
+
+    /// With no allowed origins every browser is refused; native clients, which send no
+    /// `Origin`, still connect.
+    #[test]
+    fn rejects_any_origin_when_allowlist_is_empty() {
+        let mut server = origin_server(&[], false);
+        for origin in ["https://anything.example", "null"] {
+            let (status, connected) = upgrade(&mut server, Some(origin));
+            assert!(status.starts_with("HTTP/1.1 403"), "{origin}: {status}");
+            assert!(!connected);
+        }
+        let (status, connected) = upgrade(&mut server, None);
+        assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+        assert!(connected);
+        assert_eq!(server.refused_origins(), 2);
+    }
+
+    #[test]
+    fn rejects_missing_origin_when_require_origin_is_true() {
+        let mut server = origin_server(&["https://game.example"], true);
+        let (status, connected) = upgrade(&mut server, None);
+        assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+        assert!(!connected);
+        let (status, connected) = upgrade(&mut server, Some("https://game.example"));
+        assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+        assert!(connected);
+    }
+
     /// The client refuses what the server's own poll refuses: an unreliable frame over the
     /// datagram cap and an unknown lane. Both are counted; the valid frame after them arrives.
     #[test]
@@ -782,6 +971,7 @@ mod tests {
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            ..WsServerConfig::default()
         })
         .unwrap();
         let mut client = WsFallbackAdapter::connect(
@@ -875,6 +1065,7 @@ mod tests {
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            ..WsServerConfig::default()
         })
         .unwrap();
         let mut client = WsFallbackAdapter::connect(
@@ -919,6 +1110,7 @@ mod tests {
             max_peers: 2,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            ..WsServerConfig::default()
         })
         .unwrap();
         let mut client = WsFallbackAdapter::connect(

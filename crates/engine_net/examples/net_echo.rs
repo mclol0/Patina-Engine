@@ -59,7 +59,7 @@ mod native {
             },
             Some(WebTransportServerConfig {
                 path: "/patina".into(),
-                allowed_origins: origins,
+                allowed_origins: origins.clone(),
             }),
         )
         .map_err(|e| e.to_string())?;
@@ -68,6 +68,9 @@ mod native {
             max_peers: 4,
             allow_non_loopback: false,
             behind_tls_proxy: false,
+            // Only browser probes connect, from the same pages as WebTransport.
+            allowed_origins: origins,
+            require_origin: true,
         })
         .map_err(|e| e.to_string())?;
         emit(&json!({
@@ -85,9 +88,16 @@ mod native {
             watcher.store(false, Ordering::Release);
         });
 
+        let mut refused_origins = 0;
         while stdin_open.load(Ordering::Acquire) {
             pump(&mut server, "webtransport");
             pump(&mut fallback, "websocket");
+            if fallback.refused_origins() > refused_origins {
+                refused_origins = fallback.refused_origins();
+                emit(&json!({
+                    "event": "origin_refused", "transport": "websocket", "total": refused_origins,
+                }));
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())

@@ -173,6 +173,9 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(wt["server_close_reason"], "webtransport check complete");
     assert_eq!(wt["unknown_path_status"], 404);
     assert_eq!(wt["refused_origin_status"], 403);
+    // The WebSocket fallback refuses the same foreign page and admits the allowed one.
+    assert_eq!(wt["ws_refused_origin_status"], 403);
+    assert_eq!(wt["ws_allowed_origin_status"], 101);
     assert_eq!(wt["native_client_on_same_port"], true);
     assert!(wt["dev_cert_validity_secs"].as_u64().unwrap() <= 14 * 24 * 60 * 60);
 

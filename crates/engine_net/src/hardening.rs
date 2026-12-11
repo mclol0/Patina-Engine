@@ -533,6 +533,15 @@ pub fn check_deployment_preflight(
         }
     }
 
+    if config.allow_ws_fallback && config.hosting != HostingKind::Offline {
+        checks.push(PreflightCheck {
+            code: "websocket_origin_allowlist".into(),
+            severity: WarningSeverity::Info,
+            message: "The WebSocket fallback admits browsers only from allowed page origins; with none configured, every browser is refused with 403.".into(),
+            fix_hint: "Start the server with --ws-origin https://your.game (or rely on --webtransport-origin); never use * outside local development.".into(),
+        });
+    }
+
     let cert_sha256 = cert_der.map(|der| {
         // Basic ASN.1 SEQUENCE (0x30) structural sanity check on DER X.509 certificate.
         if der.len() < 64 || der[0] != 0x30 {
@@ -629,5 +638,22 @@ mod tests {
                 .any(|c| c.code == "insecure_endpoint_scheme")
         );
         assert!(rep.checks.iter().any(|c| c.code == "invalid_x509_der"));
+    }
+
+    #[test]
+    fn deployment_preflight_reminds_about_websocket_origins_only_with_the_fallback() {
+        let origin_check = |config: &NetPresetConfig| {
+            check_deployment_preflight(config, Some("https://game.example"), None)
+                .checks
+                .into_iter()
+                .find(|c| c.code == "websocket_origin_allowlist")
+        };
+        let mut coop = Net::coop().dedicated();
+        coop.allow_ws_fallback = true;
+        let check = origin_check(&coop).expect("fallback enabled");
+        assert_eq!(check.severity, WarningSeverity::Info);
+        assert!(check.fix_hint.contains("--ws-origin"));
+        coop.allow_ws_fallback = false;
+        assert!(origin_check(&coop).is_none());
     }
 }
