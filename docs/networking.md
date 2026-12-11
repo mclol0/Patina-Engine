@@ -104,6 +104,31 @@ connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` an
 `"authenticator": "allow_all_local_dev"`, because the binary has no game authenticator, and
 `allow_unencrypted`, which is true only when its WebSocket fallback is bound to loopback.
 
+### Falling back when UDP is blocked
+
+`FallbackClient<P, F>` is a client transport that tries a primary transport first (WebTransport
+in a browser, QUIC natively). It switches to a fallback (the WebSocket adapter) when the primary
+fails before connecting, or has not connected within a deadline
+(`DEFAULT_PRIMARY_CONNECT_DEADLINE_MS`, 3 s). The deadline covers networks that drop UDP
+silently, where the handshake would otherwise hang. `SessionClient` runs over it unchanged:
+the primary's failure is never reported, only the connection that worked. `using_fallback()`,
+`fallback_reason()` and `fallback_after_ms()` say what happened. Once a transport has connected,
+its disconnects are reported normally, and reconnecting is the game's decision.
+
+```rust
+use engine_net::{FallbackClient, SessionClient, DEFAULT_PRIMARY_CONNECT_DEADLINE_MS};
+
+let client = FallbackClient::new(
+    WebTransportAdapter::connect(wt_config),
+    move || WsFallbackAdapter::connect(PeerId(1), ws_config),
+    DEFAULT_PRIMARY_CONNECT_DEADLINE_MS,
+);
+```
+
+The server must allow the fallback's security: a plaintext `ws://` fallback needs
+`allow_unencrypted_transport`, which `patina-net-server` sets only for a loopback fallback.
+In production, put the fallback behind a TLS 1.3 proxy (`wss://`).
+
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
 Choose a preset by game type, then tweak named settings or swap any trait:
@@ -119,7 +144,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "fallback_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -209,6 +234,27 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
   message, closes from the server with a reason, and checks that an unknown path gets `404`, a
   refused origin gets `403`, and a native `patina-1` client still connects on the same port.
+- **UDP-dropped fallback check (`run_fallback_session_check`, Studio **Run fallback check**,
+  MCP `net_preset` `op: "fallback_check"` with `--execute`):** a dedicated host serves QUIC and
+  the loopback WebSocket fallback. The client's QUIC goes to a UDP port that never answers, so
+  `FallbackClient` switches to the WebSocket path; the player then completes the session
+  handshake and its avatar moves. The report gives the fallback reason, the time to `Welcome`,
+  the player, its avatar, the peer's transport security and the avatar's first and last x. It
+  takes about 6 s, most of it the native QUIC client's 5 s handshake timeout.
+- **Browser players on a dedicated server (`tools/net_verify/browser_session.mjs`), 2026-12-11:**
+  - Starts `patina-net-server` with a browser certificate, a WebTransport path and the loopback
+    WebSocket fallback, then opens two pages at once in each browser. Each runs Patina's Wasm
+    `SessionProbe` (`FallbackClient` + `SessionClient`, in the `net_probe` example).
+  - One player reaches the server over WebTransport. The other player's WebTransport URL points
+    at a UDP port that swallows every packet, as a network that drops UDP would; it falls back
+    to the WebSocket path after the 3 s deadline.
+  - Each player must be welcomed with its own avatar and see it move under its inputs. Each must
+    also see the other player's avatar, and `/metrics` must count both players at once.
+  - Chromium 159 and Firefox 159 passed 3 of 3 runs: the WebTransport player was welcomed in
+    about 50 ms, the fallback player in about 3.06 s.
+  - Run it with `cargo build -p engine_net --features quic --bin patina-net-server`, the
+    `net_probe` build and `wasm-bindgen` steps below, then
+    `node tools/net_verify/browser_session.mjs target/debug/patina-net-server target/net-probe`.
 - **Browser transport check (`tools/net_verify/browser_transports.mjs`), 2026-12-11:**
   - Drives Patina's own Wasm `WebTransportAdapter` and `WsFallbackAdapter` (the `net_probe`
     example) in Chromium 159 and Firefox 159 against the `net_echo` example server. Pages are
@@ -219,6 +265,8 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     a server close reaches the page with its reason; a page close reaches the server exactly
     once. A WebTransport session from a refused origin is rejected. All six checks passed on
     seven consecutive runs; the last four also asserted burst order.
+  - No session keeps browser objects after a server close, a page close, a dropped adapter or a
+    refused origin (`open_browser_sessions()`, `open_browser_websockets()`).
   - Run it with `cargo build -p engine_net --features quic --example net_echo`,
     `cargo build -p engine_net --example net_probe --target wasm32-unknown-unknown`,
     `wasm-bindgen --target web --out-dir target/net-probe target/wasm32-unknown-unknown/debug/examples/net_probe.wasm`,
@@ -255,5 +303,5 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - `DedicatedServerHost` simulates only its built-in 2D movement harness (`MoveInput2d`). A game simulation hook needs a replay journal that records game-defined inputs; that is its own slice (`DedicatedSimHook`).
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
-- No example plays against a separate server process in a browser.
+- The browser players in `browser_session.mjs` are the `net_probe` test client, not a game example.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.
