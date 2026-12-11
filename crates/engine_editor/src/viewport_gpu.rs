@@ -39,6 +39,10 @@ pub struct AtlasUv {
 }
 
 impl AtlasUv {
+    const fn from_rect(r: engine_scene::starter::AtlasRect) -> Self {
+        Self::from_px(r[0], r[1], r[2], r[3])
+    }
+
     const fn from_px(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self {
             min: [x as f32 / ATLAS_W as f32, y as f32 / ATLAS_H as f32],
@@ -60,39 +64,30 @@ impl AtlasUv {
 }
 
 /// UV lookup helpers shared by `WgpuViewportRenderer` and `egui` UI palette/inspector thumbnails.
+/// The rectangles come from [`engine_scene::starter`], which exported games draw from too.
 pub mod atlas_uvs {
     use super::AtlasUv;
+    use engine_scene::starter::{self, sprite_rects};
 
+    // `idx % 16` is below 16, so the casts below are lossless.
     /// Dirt-path Wang tile variant `0..16` (`6` = solid dirt path, `12` = pure grass).
     pub const fn path_variant(idx: usize) -> AtlasUv {
-        let col = (idx % 16) as u32;
-        AtlasUv::from_px(col * 32, 0, 32, 32)
+        AtlasUv::from_rect(starter::path_variant_rect((idx % 16) as u32))
     }
 
     /// Tall-grass Wang tile variant `0..16` (`6` = plain meadow grass, `12` = solid tall grass).
     pub const fn tall_variant(idx: usize) -> AtlasUv {
-        let col = (idx % 16) as u32;
-        AtlasUv::from_px(col * 32, 32, 32, 32)
+        AtlasUv::from_rect(starter::tall_variant_rect((idx % 16) as u32))
     }
 
     /// Keyed-out tall-grass Wang variant `0..16` (meadow background transparent for Decor layering).
     pub const fn tall_keyed_variant(idx: usize) -> AtlasUv {
-        let col = (idx % 16) as u32;
-        AtlasUv::from_px(col * 32, 224, 32, 32)
+        AtlasUv::from_rect(starter::tall_keyed_variant_rect((idx % 16) as u32))
     }
 
     /// Representative `32×32` thumbnail UV for `STUDIO_TILE_PALETTE` `tile_id` (`1..=8`).
     pub const fn palette_tile(tile_id: i32) -> AtlasUv {
-        match tile_id {
-            1 => tall_variant(6),  // Meadow Grass
-            2 => tall_variant(12), // Tall Grass
-            3 => path_variant(6),  // Dirt Path
-            4 => AtlasUv::from_px(0, 64, 32, 32),
-            5 => AtlasUv::from_px(32, 64, 32, 32),
-            6 => AtlasUv::from_px(64, 64, 32, 32),
-            7 => AtlasUv::from_px(96, 64, 32, 32),
-            _ => AtlasUv::from_px(128, 64, 32, 32),
-        }
+        AtlasUv::from_rect(starter::palette_tile_rect(tile_id))
     }
 
     /// Edge-rich `32×32` terrain card preview UV (`Dirt Path` shows grass-to-dirt edge `tile_path_03`).
@@ -106,28 +101,27 @@ pub mod atlas_uvs {
     }
 
     /// Neutral Explorer / Player Spawn sprite (`31×66`, PixelLab `S_player64_south.png`).
-    pub const PLAYER_SOUTH: AtlasUv = AtlasUv::from_px(0, 96, 31, 66);
+    pub const PLAYER_SOUTH: AtlasUv = AtlasUv::from_rect(sprite_rects::PLAYER_SOUTH);
     /// Neutral Village Guide sprite (`27×72`, PixelLab `elder64_south.png` / `nana_wren.png`).
-    pub const NPC_GUIDE: AtlasUv = AtlasUv::from_px(64, 96, 27, 72);
+    pub const NPC_GUIDE: AtlasUv = AtlasUv::from_rect(sprite_rects::NPC_GUIDE);
     /// Meadow Oak Tree sprite (`54×76`, PixelLab `S_tree64x96.png`).
-    pub const OAK_TREE: AtlasUv = AtlasUv::from_px(128, 96, 54, 76);
+    pub const OAK_TREE: AtlasUv = AtlasUv::from_rect(sprite_rects::OAK_TREE);
     /// Village Cottage sprite (`97×91`, PixelLab `S_cottage128.png`).
-    pub const COTTAGE: AtlasUv = AtlasUv::from_px(208, 96, 97, 91);
+    pub const COTTAGE: AtlasUv = AtlasUv::from_rect(sprite_rects::COTTAGE);
     /// Wooden Signpost (`32×32`, PixelLab `signpost.png`).
-    pub const SIGNPOST: AtlasUv = AtlasUv::from_px(160, 64, 32, 32);
+    pub const SIGNPOST: AtlasUv = AtlasUv::from_rect(sprite_rects::SIGNPOST);
     /// Smooth Pebbles / Boulder (`32×32`, PixelLab `pebbles_a.png`).
-    pub const BOULDER: AtlasUv = AtlasUv::from_px(192, 64, 32, 32);
+    pub const BOULDER: AtlasUv = AtlasUv::from_rect(sprite_rects::BOULDER);
     /// Mossy Standing Stone (`32×32`, PixelLab `standstone_a.png`).
-    pub const WAYSTONE: AtlasUv = AtlasUv::from_px(224, 64, 32, 32);
+    pub const WAYSTONE: AtlasUv = AtlasUv::from_rect(sprite_rects::WAYSTONE);
     /// Trail Post (`32×32`, PixelLab `mailbox.png`).
-    pub const PORTAL_PAD: AtlasUv = AtlasUv::from_px(256, 64, 32, 32);
+    pub const PORTAL_PAD: AtlasUv = AtlasUv::from_rect(sprite_rects::PORTAL_PAD);
     /// Solid white texel for untextured editor wireframes, grid lines & non-character pins.
     pub const SOLID_WHITE: AtlasUv = AtlasUv::from_px(492, 76, 8, 8);
 }
 
-// 4-corner Wang lookup tables (`bit3 = TL, bit2 = TR, bit1 = BL, bit0 = BR`).
-const PATH_WANG_BY_CORNERS: [usize; 16] = [12, 13, 0, 3, 8, 1, 14, 5, 15, 4, 11, 2, 9, 10, 7, 6];
-const TALL_WANG_BY_CORNERS: [usize; 16] = [6, 7, 10, 9, 2, 11, 4, 15, 5, 14, 1, 8, 3, 0, 13, 12];
+// 4-corner Wang lookup tables (`bit3 = TL, bit2 = TR, bit1 = BL, bit0 = BR`), shared with games.
+use engine_scene::starter::{PATH_WANG_BY_CORNERS, TALL_WANG_BY_CORNERS};
 
 /// Decoded RGBA8 pixel-art atlas (`512×256`) shared between `wgpu` and `egui`.
 pub struct StudioAtlasData {
@@ -138,141 +132,7 @@ pub struct StudioAtlasData {
 impl StudioAtlasData {
     /// Decodes the PixelLab-provenanced Studio starter PNGs (`assets/starter/provenance.json`) into one `512×256` RGBA buffer.
     pub fn build() -> Self {
-        let mut rgba = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
-
-        let path_pngs: [&[u8]; 16] = [
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_00.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_01.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_02.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_03.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_04.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_05.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_06.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_07.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_08.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_09.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_10.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_11.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_12.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_13.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_14.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_path_15.png"),
-        ];
-        for (i, bytes) in path_pngs.iter().enumerate() {
-            blit_png(&mut rgba, bytes, (i as u32) * 32, 0, false);
-        }
-
-        let tall_pngs: [&[u8]; 16] = [
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_00.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_01.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_02.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_03.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_04.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_05.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_06.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_07.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_08.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_09.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_10.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_11.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_12.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_13.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_14.png"),
-            include_bytes!("../../../docs/studio-design/mockups/assets/tile_tall_15.png"),
-        ];
-        for (i, bytes) in tall_pngs.iter().enumerate() {
-            blit_png(&mut rgba, bytes, (i as u32) * 32, 32, false);
-            blit_png(&mut rgba, bytes, (i as u32) * 32, 224, true);
-        }
-
-        // Row y = 64: PixelLab-provenanced 32×32 starter terrain & props (`assets/starter/provenance.json`).
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/creek_shore.png"),
-            0,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/creek_water.png"),
-            32,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/wildflowers.png"),
-            64,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/timber_planks.png"),
-            96,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/signpost.png"),
-            160,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/boulder.png"),
-            192,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/waystone.png"),
-            224,
-            64,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../assets/starter/milepost.png"),
-            256,
-            64,
-            false,
-        );
-
-        // Sprites (`y = 96..220`): 100% PixelLab-provenanced neutral adventurer, village guide, tree, and cottage!
-        blit_png(
-            &mut rgba,
-            include_bytes!("../../../docs/studio-design/mockups/assets/player64_south.png"),
-            0,
-            96,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../../../docs/studio-design/mockups/assets/nana_wren.png"),
-            64,
-            96,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../../../docs/studio-design/mockups/assets/tree64x96.png"),
-            128,
-            96,
-            false,
-        );
-        blit_png(
-            &mut rgba,
-            include_bytes!("../../../docs/studio-design/mockups/assets/cottage128.png"),
-            208,
-            96,
-            false,
-        );
-
+        let mut rgba = engine_scene::starter_art::compose_atlas();
         paint_editor_overlay_patches(&mut rgba);
 
         Self { rgba }
@@ -281,50 +141,6 @@ impl StudioAtlasData {
     /// Converts the RGBA buffer into an `egui::ColorImage` for nearest-neighbour UI thumbnails.
     pub fn to_egui_color_image(&self) -> egui::ColorImage {
         egui::ColorImage::from_rgba_unmultiplied([ATLAS_W as usize, ATLAS_H as usize], &self.rgba)
-    }
-}
-
-fn blit_png(dst: &mut [u8], png_bytes: &[u8], dst_x: u32, dst_y: u32, key_meadow_bg: bool) {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let Ok(mut reader) = decoder.read_info() else {
-        return;
-    };
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-    let Ok(info) = reader.next_frame(&mut buf) else {
-        return;
-    };
-    let src = &buf[..info.buffer_size()];
-    let w = info.width;
-    let h = info.height;
-
-    for y in 0..h {
-        if dst_y + y >= ATLAS_H {
-            break;
-        }
-        for x in 0..w {
-            if dst_x + x >= ATLAS_W {
-                break;
-            }
-            let px = match info.color_type {
-                png::ColorType::Rgba => {
-                    let o = ((y * w + x) * 4) as usize;
-                    [src[o], src[o + 1], src[o + 2], src[o + 3]]
-                }
-                png::ColorType::Rgb => {
-                    let o = ((y * w + x) * 3) as usize;
-                    [src[o], src[o + 1], src[o + 2], 255]
-                }
-                _ => [255, 255, 255, 255],
-            };
-            let out_px = if key_meadow_bg && px[1] >= 182 && px[0] >= 130 && px[2] <= 135 {
-                [0, 0, 0, 0]
-            } else {
-                px
-            };
-            let di = (((dst_y + y) * ATLAS_W + (dst_x + x)) * 4) as usize;
-            dst[di..di + 4].copy_from_slice(&out_px);
-        }
     }
 }
 
@@ -1659,7 +1475,9 @@ impl WgpuViewportRenderer {
                             self.push_uv_shaped(
                                 bmin,
                                 bsize,
-                                atlas_uvs::path_variant(variant),
+                                AtlasUv::from_rect(engine_scene::starter::path_variant_rect(
+                                    variant,
+                                )),
                                 [1.0, 1.0, 1.0, 1.0],
                                 mode,
                             );
@@ -1729,7 +1547,9 @@ impl WgpuViewportRenderer {
                         self.push_uv_shaped(
                             bmin,
                             bsize,
-                            atlas_uvs::tall_keyed_variant(variant),
+                            AtlasUv::from_rect(engine_scene::starter::tall_keyed_variant_rect(
+                                variant,
+                            )),
                             [1.0, 1.0, 1.0, 1.0],
                             mode,
                         );

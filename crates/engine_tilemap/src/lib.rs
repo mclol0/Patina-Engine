@@ -31,6 +31,8 @@ pub use aseprite_scene::{TileImportLimits, TileImportState};
 mod navigation;
 mod project;
 mod render;
+#[cfg(feature = "scene")]
+pub mod starter;
 
 pub use anim::{TileAnimation, TileAnimationSchema, tile_phase_hash, whole_ticks_per_frame};
 pub use project::{

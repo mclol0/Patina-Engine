@@ -561,3 +561,122 @@ pub fn register_starter_pack(registry: &mut ComponentRegistry, prefabs: &mut Pre
             ),
     );
 }
+
+// ---------------- Starter art atlas layout ----------------
+
+/// Where an exported game finds the starter art atlas, relative to its assets.
+pub const STARTER_ATLAS_ASSET: &str = "patina/starter_atlas.png";
+
+/// Size of the composed starter art atlas (`starter_art`) in pixels.
+pub const STARTER_ATLAS_SIZE: [u32; 2] = [512, 256];
+/// Side of one starter terrain tile in the atlas.
+pub const STARTER_TILE_PX: u32 = 32;
+
+/// A pixel rectangle `[x, y, width, height]` in the starter atlas.
+pub type AtlasRect = [u32; 4];
+
+/// Dirt-path Wang tile variant `0..16` (`6` = solid dirt path, `12` = pure grass).
+#[must_use]
+pub const fn path_variant_rect(variant: u32) -> AtlasRect {
+    [(variant % 16) * 32, 0, 32, 32]
+}
+
+/// Tall-grass Wang tile variant `0..16` (`6` = plain meadow grass, `12` = solid tall grass).
+#[must_use]
+pub const fn tall_variant_rect(variant: u32) -> AtlasRect {
+    [(variant % 16) * 32, 32, 32, 32]
+}
+
+/// Tall-grass Wang variant with the meadow background keyed out, for layering over Ground.
+#[must_use]
+pub const fn tall_keyed_variant_rect(variant: u32) -> AtlasRect {
+    [(variant % 16) * 32, 224, 32, 32]
+}
+
+/// Representative tile for palette `tile_id` (`1..=8`).
+#[must_use]
+pub const fn palette_tile_rect(tile_id: i32) -> AtlasRect {
+    match tile_id {
+        1 => tall_variant_rect(6),
+        2 => tall_variant_rect(12),
+        3 => path_variant_rect(6),
+        4 => [0, 64, 32, 32],
+        5 => [32, 64, 32, 32],
+        6 => [64, 64, 32, 32],
+        7 => [96, 64, 32, 32],
+        _ => [128, 64, 32, 32],
+    }
+}
+
+/// Palette ids past 7 wrap onto `1..=7`, as Studio draws them.
+#[must_use]
+pub const fn wrap_palette_id(tile_id: i32) -> i32 {
+    if tile_id > 7 {
+        (tile_id - 1).rem_euclid(7) + 1
+    } else {
+        tile_id
+    }
+}
+
+/// Starter character and prop sprites in the atlas.
+pub mod sprite_rects {
+    use super::AtlasRect;
+    /// Explorer / player spawn.
+    pub const PLAYER_SOUTH: AtlasRect = [0, 96, 31, 66];
+    /// Village guide.
+    pub const NPC_GUIDE: AtlasRect = [64, 96, 27, 72];
+    /// Meadow oak tree.
+    pub const OAK_TREE: AtlasRect = [128, 96, 54, 76];
+    /// Village cottage.
+    pub const COTTAGE: AtlasRect = [208, 96, 97, 91];
+    /// Wooden signpost.
+    pub const SIGNPOST: AtlasRect = [160, 64, 32, 32];
+    /// Pebbles / boulder.
+    pub const BOULDER: AtlasRect = [192, 64, 32, 32];
+    /// Mossy standing stone.
+    pub const WAYSTONE: AtlasRect = [224, 64, 32, 32];
+    /// Trail post marking a portal.
+    pub const PORTAL_PAD: AtlasRect = [256, 64, 32, 32];
+}
+
+/// Atlas sprite for a [`SampleProp::sprite_kind`].
+#[must_use]
+pub fn prop_sprite_rect(sprite_kind: &str) -> Option<AtlasRect> {
+    Some(match sprite_kind {
+        "oak_tree" => sprite_rects::OAK_TREE,
+        "cottage" => sprite_rects::COTTAGE,
+        "signpost" => sprite_rects::SIGNPOST,
+        "boulder" => sprite_rects::BOULDER,
+        "waystone" => sprite_rects::WAYSTONE,
+        "portal_pad" => sprite_rects::PORTAL_PAD,
+        _ => return None,
+    })
+}
+
+/// 4-corner Wang lookup for the dirt path (`bit3 = TL, bit2 = TR, bit1 = BL, bit0 = BR`).
+pub const PATH_WANG_BY_CORNERS: [u32; 16] = [12, 13, 0, 3, 8, 1, 14, 5, 15, 4, 11, 2, 9, 10, 7, 6];
+/// 4-corner Wang lookup for tall grass (`bit3 = TL, bit2 = TR, bit1 = BL, bit0 = BR`).
+pub const TALL_WANG_BY_CORNERS: [u32; 16] = [6, 7, 10, 9, 2, 11, 4, 15, 5, 14, 1, 8, 3, 0, 13, 12];
+
+/// How a starter scene's Collision layer blocks movement, as Studio's Play mode decides it:
+/// on an IntGrid layer, values labelled grass or floor (or `2` without a legend) are walkable and
+/// every other value is solid; on a painted tile layer every painted cell is solid.
+#[must_use]
+pub fn collision_kind(
+    layer: &crate::TileLayerDoc,
+    value: i32,
+) -> Option<engine_ecs::physics2d::CollisionKind> {
+    if value == 0 {
+        return None;
+    }
+    if layer.kind == crate::SceneLayerKind::IntGrid {
+        let walkable = layer.int_grid_legend.get(&value).is_some_and(|label| {
+            let label = label.to_ascii_lowercase();
+            label.contains("grass") || label.contains("floor")
+        }) || (layer.int_grid_legend.is_empty() && value == 2);
+        if walkable {
+            return None;
+        }
+    }
+    Some(engine_ecs::physics2d::CollisionKind::Solid)
+}

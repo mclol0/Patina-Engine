@@ -46,6 +46,8 @@ pub mod spline_terrain;
 #[cfg(feature = "sprite-source")]
 pub mod sprite_source;
 pub mod starter;
+#[cfg(feature = "starter-art")]
+pub mod starter_art;
 #[cfg(feature = "terrain")]
 pub mod terrain;
 #[cfg(feature = "timeline")]

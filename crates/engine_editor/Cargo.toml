@@ -22,7 +22,7 @@ path = "src/main.rs"
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_net.workspace = true
-engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "nav", "net", "terrain", "ai"] }
+engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "nav", "net", "terrain", "ai", "starter-art"] }
 engine_script.workspace = true
 glam.workspace = true
 serde.workspace = true

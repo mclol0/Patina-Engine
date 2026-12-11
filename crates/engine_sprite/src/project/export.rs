@@ -330,21 +330,27 @@ pub fn export_scene(
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let template = template.canonicalize().map_err(|e| e.to_string())?;
     let _lock = files::lock(&root)?;
+    let mut artwork: u64 = 0;
+    // Painted tile layers draw with Studio's starter art, which the export carries.
     if let Some(layer) = doc
         .tile_layers
         .iter()
-        .find(|l| l.chunks.values().flatten().any(|v| *v != 0))
+        .find(|l| l.tileset_rel_path.is_some() && l.chunks.values().flatten().any(|v| *v != 0))
     {
         return Err(format!(
-            "Layer {} contains painted map data. This sprite player supports imported tilemaps; export a game-specific engine entry point for this scene.",
+            "Layer {} paints tiles from its own tileset image, which export does not carry yet. Paint it with the starter palette, or import the tileset as an Aseprite tilemap.",
             layer.name
         ));
+    }
+    let starter_tiles = engine_tilemap::starter::starter_project(doc)?;
+    let uses_starter_art = starter_tiles.is_some();
+    if starter_tiles.is_some() {
+        artwork += 1;
     }
     let mut flattened = doc.clone();
     let mut source_paths = BTreeSet::new();
     let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
-    let mut artwork: u64 = 0;
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -627,7 +633,19 @@ pub fn export_scene(
         }
     };
 
-    let manifest: BTreeMap<_, _> = source_paths.iter().map(|p| (p, p)).collect();
+    let mut manifest: BTreeMap<&str, &str> = source_paths
+        .iter()
+        .map(|p| (p.as_str(), p.as_str()))
+        .collect();
+    if uses_starter_art {
+        let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
+        if source_paths.contains(atlas) {
+            return Err(format!("{atlas} is reserved for the starter art"));
+        }
+        let png = engine_scene::starter_art::atlas_png()?;
+        write(&format!("{assets_prefix}/{atlas}"), &png, false)?;
+        manifest.insert(atlas, atlas);
+    }
     let payload =
         serde_json::to_vec(&json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}}}))
             .map_err(|e| e.to_string())?;

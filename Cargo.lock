@@ -1542,6 +1542,7 @@ dependencies = [
  "engine_terrain",
  "engine_timeline",
  "glam 0.34.3",
+ "png",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

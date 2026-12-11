@@ -3,14 +3,16 @@ use engine::{
     assets::{Asset, AssetManifest},
     audio::{AudioPlugin, AudioSettings},
     glam::{UVec2, Vec2},
-    physics2d::Physics2dPlugin,
+    physics2d::{Physics2dPlugin, TileCollider2d},
     prelude::*,
     render::{
         Camera2d, RenderPlugin, Rig2dPlugin, SplineTerrain2dPlugin, particles::ParticlePlugin,
     },
-    scene_sdk::{ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT},
+    scene_sdk::{
+        ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT, starter,
+    },
     sprite::{SpriteAnimationPlugin, drive_actor, stop_actor},
-    tilemap::TilemapPlugin,
+    tilemap::{self, TilemapPlugin},
 };
 #[cfg(not(target_family = "wasm"))]
 use engine::{physics2d::ColliderParts2d, tilemap::Tilemap};
@@ -103,9 +105,11 @@ fn load(world: &mut World, res: &mut Resources) {
                 })
                 .unwrap_or_default();
             world.spawn((Camera2d::new(center),));
+            let painted = PaintedTiles::from_doc(doc);
             let manifest = manifest.clone();
             res.insert(AudioListener2d::from_xy(center.x, center.y));
             res.get_mut::<AssetServer>().unwrap().set_manifest(manifest);
+            painted.spawn(world, res);
             res.insert(Cast {
                 actors: actor_ids,
                 active: 0,
@@ -117,6 +121,44 @@ fn load(world: &mut World, res: &mut Resources) {
     }
     res.remove::<Loading>();
 }
+/// Painted tile layers drawn with the starter art, and the Collision layer's solid cells.
+struct PaintedTiles {
+    project: Option<tilemap::LdtkProject>,
+    tile_size: u32,
+    collision: Option<engine::physics2d::CollisionTiles>,
+}
+
+impl PaintedTiles {
+    fn from_doc(doc: &SceneDocument) -> Self {
+        let project = tilemap::starter::starter_project(doc).unwrap_or_else(|e| {
+            eprintln!("Could not draw the painted tiles: {e}");
+            None
+        });
+        let collision = doc.layer("Collision").and_then(|layer| {
+            doc.collision_tiles("Collision", |v| starter::collision_kind(layer, v))
+                .filter(|tiles| tiles.occupied_cells().next().is_some())
+        });
+        Self {
+            project,
+            tile_size: doc.tile_size,
+            collision,
+        }
+    }
+
+    fn spawn(self, world: &mut World, res: &mut Resources) {
+        if let Some(project) = self.project
+            && let Some(assets) = res.get_mut::<AssetServer>()
+        {
+            let atlas = assets.load_image(starter::STARTER_ATLAS_ASSET);
+            let map = tilemap::starter::starter_tilemap(project, atlas, self.tile_size);
+            world.spawn((map, Transform::default()));
+        }
+        if let Some(tiles) = self.collision {
+            world.spawn((TileCollider2d(std::sync::Arc::new(tiles)),));
+        }
+    }
+}
+
 fn interact(world: &mut World, res: &mut Resources) {
     let input = res.get::<InputState>().unwrap();
     let axis = |positive, negative| {
@@ -243,6 +285,7 @@ fn main() {
                     .map(|p| p.0.len())
                     .sum();
                 let tilemaps = app.world.query::<&Tilemap>().iter().count();
+                let tile_colliders = app.world.query::<&TileCollider2d>().iter().count();
                 let actors = app.resources.get::<Cast>().map_or(0, |c| c.actors.len());
                 let particles = app
                     .resources
@@ -255,7 +298,7 @@ fn main() {
                         .is_some_and(|c| c.ticks >= limit + 120)
                 {
                     println!(
-                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} particles={particles}"
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles}"
                     );
                     return;
                 }

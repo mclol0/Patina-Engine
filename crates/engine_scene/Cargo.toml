@@ -22,6 +22,8 @@ terrain = ["dep:engine_terrain", "nav"]
 nav = ["dep:engine_nav"]
 net = ["dep:engine_net"]
 save = ["dep:engine_save"]
+# The composed starter art atlas (PNG decode and encode); Studio and export, not games.
+starter-art = ["dep:png"]
 
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }
@@ -33,6 +35,7 @@ engine_nav = { workspace = true, optional = true }
 engine_net = { workspace = true, optional = true }
 engine_save = { workspace = true, optional = true }
 engine_core.workspace = true
+png = { workspace = true, optional = true }
 engine_ecs.workspace = true
 glam.workspace = true
 serde.workspace = true

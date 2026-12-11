@@ -121,7 +121,7 @@ fn prefetches_on_the_rig_and_evicts_region_entities_chunks_and_orphan_assets() {
     );
     dir.write(
         "terrain.hash.png",
-        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+        include_bytes!("../../engine_scene/assets/starter/signpost.png"),
     );
     let mut manifest = AssetManifest::default();
     manifest
@@ -291,7 +291,7 @@ fn shared_ldtk_header_streams_only_the_selected_external_level() {
     dir.write("world.ldtk", header.to_string());
     dir.write(
         "terrain.png",
-        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+        include_bytes!("../../engine_scene/assets/starter/signpost.png"),
     );
     let mut manifest = AssetManifest::default();
     manifest
@@ -343,7 +343,7 @@ fn streamed_ldtk_and_studio_terrain_participate_in_fixed_collision_and_leave_wit
     );
     dir.write(
         "terrain.png",
-        include_bytes!("../../engine_editor/assets/starter/signpost.png"),
+        include_bytes!("../../engine_scene/assets/starter/signpost.png"),
     );
     let mut east = SceneDocument::new_template("east", 8);
     east.layer_mut("Collision")

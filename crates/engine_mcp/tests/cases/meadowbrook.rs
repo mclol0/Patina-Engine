@@ -72,3 +72,90 @@ fn agents_can_inspect_and_edit_meadowbrooks_starter_components() {
     let got: Value = c.call("entity_get", json!({ "entity": "2" }), true);
     assert!(got["components"].get("sample.npc").is_none(), "{got}");
 }
+
+/// Synthetic web player files, enough for export to package.
+pub(crate) fn stub_web_player(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(dir.join(name), name).unwrap();
+    }
+    fs::write(dir.join("authored_scene_bg.wasm"), b"\0asm\x01\0\0\0demo").unwrap();
+}
+
+#[test]
+fn painted_starter_tiles_export_with_the_starter_art() {
+    let project = tempfile::tempdir().unwrap();
+    let templates = tempfile::tempdir().unwrap();
+    stub_web_player(templates.path());
+    engine_scene::SceneDocument::new_template("Paint", 32)
+        .save_to_path(&project.path().join("paint.scene.json"))
+        .unwrap();
+    let mut cmd = command(project.path(), "paint.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let mut edits = Vec::new();
+    for y in 0..4 {
+        for x in 0..6 {
+            let tile = if y == 2 { 3 } else { 1 };
+            edits.push(json!({"op":"tile.paint","layer":"Ground","cell":[x,y],"tile":tile}));
+        }
+        edits.push(json!({"op":"tile.paint","layer":"Collision","cell":[5,y],"tile":8}));
+    }
+    let painted = c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Paint a field","dry_run":false,"edits":edits}),
+        true,
+    );
+    assert_eq!(painted["revision"], "1");
+    let out = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"1"}),
+        true,
+    );
+    let dir = project.path().join(out["directory"].as_str().unwrap());
+    let atlas = fs::read(dir.join("assets/patina/starter_atlas.png")).unwrap();
+    assert_eq!(
+        atlas,
+        engine_scene::starter_art::atlas_png().unwrap(),
+        "the starter art Studio draws"
+    );
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    assert_eq!(
+        scene["manifest"]["files"]["patina/starter_atlas.png"],
+        "patina/starter_atlas.png"
+    );
+    let layers = scene["scene"]["tile_layers"].as_array().unwrap();
+    assert!(
+        layers
+            .iter()
+            .any(|l| l["name"] == "Collision" && !l["chunks"].as_object().unwrap().is_empty())
+    );
+
+    // A layer painted from its own tileset image is refused with a way forward.
+    drop(c);
+    let mut doc = engine_scene::SceneDocument::new_template("Own tiles", 32);
+    let ground = doc.layer_mut("Ground").unwrap();
+    ground.tileset_rel_path = Some("tiles/own.png".into());
+    ground.set_tile(glam::IVec2::ZERO, 1);
+    doc.save_to_path(&project.path().join("own.scene.json"))
+        .unwrap();
+    let mut cmd = command(project.path(), "own.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        false,
+    );
+    assert!(
+        refused.to_string().contains("own tileset image"),
+        "{refused}"
+    );
+}

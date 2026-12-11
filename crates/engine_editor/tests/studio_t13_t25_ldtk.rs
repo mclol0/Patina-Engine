@@ -911,7 +911,7 @@ end
 #[test]
 fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
     // 1. Verify Studio starter provenance manifest parses cleanly and zero source files reference retired sprites!
-    let prov_raw = include_str!("../assets/starter/provenance.json");
+    let prov_raw = include_str!("../../engine_scene/assets/starter/provenance.json");
     let prov: serde_json::Value = serde_json::from_str(prov_raw).expect("valid provenance.json");
     assert_eq!(prov["provider"], "PixelLab");
     assert_eq!(
