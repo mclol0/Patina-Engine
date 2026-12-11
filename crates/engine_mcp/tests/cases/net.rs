@@ -226,6 +226,13 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(replay["tampered_first_divergent_tick"], 18);
     assert_eq!(replay["integrity_flagged_ok"], true);
     assert_eq!(replay["integrity_refused_ok"], true);
+    // The version 3 journal a dedicated host records: built-in simulation, events, checkpoints.
+    assert_eq!(replay["sim_id"], "patina.builtin_move2d.v1");
+    assert_eq!(replay["sim_replay_verified"], true);
+    assert_eq!(replay["sim_recorded_ticks"], 30);
+    assert_eq!(replay["sim_tampered_first_divergent_tick"], 18);
+    assert_eq!(replay["sim_bundle_digest"].as_str().unwrap().len(), 64);
+    assert!(replay.get("sim_error").is_none(), "{replay}");
 
     // 11. Run zero-config local Play x2 (Host + 2 real encrypted QUIC clients via pinned invite) + schema manifest check.
     let px2 = c.call("net_preset", json!({"op": "play_x2"}), true);

@@ -83,10 +83,12 @@ pub use quic_adapter::{
 };
 pub use replay_evidence::{
     IntegrityHook, IntegritySessionEvent, IntegrityVerdict, MAX_INTEGRITY_PAYLOAD_BYTES,
-    MAX_REPLAY_TICKS, NetReplayFrame, NetReplayJournal, NoOpIntegrityHook,
-    REPLAY_JOURNAL_FORMAT_VERSION, ReplayBisectResult, ReplayEvidenceReport, ReplayJoin,
-    ReplayJournalHeader, ReplayLeave, ReplayPeerBinding, ReplayReviewIntegrityHook,
-    TickNetTelemetry, run_replay_evidence_check, verify_and_bisect_replay,
+    MAX_REPLAY_BUNDLE_BYTES, MAX_REPLAY_EVENT_BYTES, MAX_REPLAY_FRAME_EVENT_BYTES,
+    MAX_REPLAY_INPUT_BYTES, MAX_REPLAY_TICKS, MOVE2D_REPLAY_FORMAT_VERSION, NetReplayFrame,
+    NetReplayJournal, NoOpIntegrityHook, REPLAY_JOURNAL_FORMAT_VERSION, ReplayBisectResult,
+    ReplayEvent, ReplayEvidenceReport, ReplayJoin, ReplayJournalHeader, ReplayLeave,
+    ReplayPeerBinding, ReplayReviewIntegrityHook, TickNetTelemetry, run_replay_evidence_check,
+    verify_and_bisect_replay, verify_and_bisect_replay_with,
 };
 pub use replication::{
     AnomalyEvent, InterestScope, InterpolatedPose2d, MAX_BASELINE_HISTORY,

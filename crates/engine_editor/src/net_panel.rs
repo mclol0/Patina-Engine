@@ -557,6 +557,21 @@ impl Panel {
                     ))
                     .color(col),
                 );
+                ui.label(
+                    RichText::new(match &rp.sim_error {
+                        Some(e) => format!("Simulation journal ({}): FAIL · {e}", rp.sim_id),
+                        None => format!(
+                            "Simulation journal ({}): {} · {} ticks with joins, a world edit and a leave · tampered bisected to tick {:?} · bundle {} B · digest {}",
+                            rp.sim_id,
+                            if rp.sim_replay_verified { "verified" } else { "FAIL" },
+                            rp.sim_recorded_ticks,
+                            rp.sim_tampered_first_divergent_tick,
+                            rp.sim_bundle_json_bytes,
+                            &rp.sim_bundle_digest[..rp.sim_bundle_digest.len().min(16)]
+                        ),
+                    })
+                    .color(col),
+                );
             }
             if let Some(px2) = &self.last_play_x2 {
                 match px2 {
