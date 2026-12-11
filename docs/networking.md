@@ -124,10 +124,12 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
 4. The host places the player and spawns its avatar. `Welcome` carries the player ID,
    `controlled_entity`, the replication epoch and a single-use resume secret. A full server, an
    already-connected player or exhausted entity IDs refuse the player instead. Resume secrets
-   and server nonces are keyed with 32 bytes of OS randomness per host
+   and server nonces are HMAC-SHA256 values keyed with 32 bytes of OS randomness per host
    (`ServerSessionManager::with_secret_key`), so a client cannot derive another player's secret
-   from the session IDs and clock it sees. `ServerSessionManager::new` keeps a fixed key for
-   deterministic simulations only.
+   from the session IDs and clock it sees. A native host that gets no OS randomness fails
+   closed: it refuses every connection, `refusal_reason()` says why, and `patina-net-server`
+   exits at startup. `ServerSessionManager::new` keeps a fixed key for deterministic
+   simulations only.
 5. Inputs then arrive as sequenced `InputFrame`s through a replay window. Snapshots go out as
    `StateDelta` messages stamped with the epoch and a sequence number, which the client checks.
 

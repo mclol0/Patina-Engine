@@ -694,16 +694,13 @@ impl ServerSessionManager {
 
     fn next_secret(&mut self, seed_a: u64, seed_b: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        let mut raw = [0u8; 56];
-        raw[0..32].copy_from_slice(&self.secret_key);
-        raw[32..40].copy_from_slice(&self.nonce_counter.to_le_bytes());
-        raw[40..48].copy_from_slice(&seed_a.to_le_bytes());
-        raw[48..56].copy_from_slice(&seed_b.to_le_bytes());
-        let hex = sha256_hex(&raw);
+        let mut message = [0u8; 24];
+        message[0..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        message[8..16].copy_from_slice(&seed_a.to_le_bytes());
+        message[16..24].copy_from_slice(&seed_b.to_le_bytes());
+        let mac = engine_core::digest::hmac_sha256(&self.secret_key, &message);
         let mut out = [0u8; 16];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
+        out.copy_from_slice(&mac[..16]);
         out
     }
 

@@ -522,6 +522,9 @@ mod native {
             cert_pin: pin,
         };
         let mut host = DedicatedServerHost::new("patina-dedicated-server", preset);
+        if let Some(why) = host.refusal_reason() {
+            return Err(why.to_owned());
+        }
         let target = host.session_target();
         let shared_metrics = Arc::new(Mutex::new(host.metrics_snapshot(&transport)));
         let stop_flag = Arc::new(AtomicBool::new(false));

@@ -196,42 +196,50 @@ pub struct DedicatedServerHost {
     /// Roster changes since the last recorded frame, written with it.
     pending_joins: Vec<ReplayJoin>,
     pending_leaves: Vec<ReplayLeave>,
+    /// Set when the host has no safe session key: every connection is then refused with this.
+    refusing: Option<String>,
 }
 
 /// Wasm hosts cannot accept remote connections, so they keep the deterministic session key.
 #[cfg(target_family = "wasm")]
-fn session_secret_key() -> [u8; 32] {
-    [0; 32]
+#[allow(clippy::unnecessary_wraps)] // matches the native signature
+fn session_secret_key() -> Result<[u8; 32], String> {
+    Ok([0; 32])
 }
 
 /// 32 bytes of OS randomness for the session manager's secret key.
 #[cfg(not(target_family = "wasm"))]
-fn session_secret_key() -> [u8; 32] {
+fn session_secret_key() -> Result<[u8; 32], String> {
     let mut key = [0u8; 32];
-    if let Err(e) = getrandom::getrandom(&mut key) {
-        // Every supported native OS provides randomness; if it fails anyway, std's per-process
-        // random hash keys and the clock still make the key unguessable from outside.
-        log::error!("no OS randomness for the session key ({e}); using std's hash keys instead");
-        use std::hash::{BuildHasher, Hasher};
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        for (i, chunk) in key.chunks_mut(8).enumerate() {
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u128(nanos);
-            hasher.write_u64(u64::from(std::process::id()));
-            hasher.write_u64(u64::try_from(i).unwrap_or(u64::MAX));
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-        }
-    }
-    key
+    getrandom::getrandom(&mut key).map_err(|e| {
+        format!("server refuses players: no OS randomness for session secrets ({e})")
+    })?;
+    Ok(key)
 }
 
 impl DedicatedServerHost {
     #[must_use]
     /// A host for `preset`. On native targets its session secrets are keyed with 32 bytes of OS
     /// randomness, so resume secrets cannot be guessed.
+    ///
+    /// If the OS has no randomness to give, the host fails closed: it refuses every connection,
+    /// and [`Self::refusal_reason`] says why. A server binary should check that before it binds.
     pub fn new(name: impl Into<String>, preset: NetPresetConfig) -> Self {
+        Self::with_key_source(name, preset, session_secret_key())
+    }
+
+    fn with_key_source(
+        name: impl Into<String>,
+        preset: NetPresetConfig,
+        key: Result<[u8; 32], String>,
+    ) -> Self {
+        let (key, refusing) = match key {
+            Ok(key) => (key, None),
+            Err(why) => {
+                log::error!("{why}");
+                ([0; 32], Some(why))
+            }
+        };
         let max_peers = usize::try_from(preset.max_players.max(1)).unwrap_or(16);
         let replication =
             ReplicationServer::new(preset.view_radius, preset.max_visible_entities as usize);
@@ -252,7 +260,7 @@ impl DedicatedServerHost {
         );
         Self {
             name: name.into(),
-            sessions: ServerSessionManager::with_secret_key(policy.clone(), session_secret_key()),
+            sessions: ServerSessionManager::with_secret_key(policy.clone(), key),
             policy,
             authenticator: Box::new(AllowAllLocalAuth::default()),
             preset,
@@ -269,7 +277,15 @@ impl DedicatedServerHost {
             inbound_scratch: Vec::new(),
             pending_joins: Vec::new(),
             pending_leaves: Vec::new(),
+            refusing,
         }
+    }
+
+    /// Why the host refuses every connection, if it does: it had no OS randomness to key its
+    /// session secrets with.
+    #[must_use]
+    pub fn refusal_reason(&self) -> Option<&str> {
+        self.refusing.as_deref()
     }
 
     /// Use `authenticator` to admit players. The default, [`AllowAllLocalAuth`], admits every
@@ -416,6 +432,10 @@ impl DedicatedServerHost {
         for event in events {
             match event {
                 TransportEvent::Connected { peer, remote_label } => {
+                    if let Some(why) = &self.refusing {
+                        transport.disconnect(peer, why);
+                        continue;
+                    }
                     self.sessions.on_connected_at(peer, remote_label, now_ms);
                 }
                 TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer),
@@ -1196,6 +1216,32 @@ mod tests {
         host.step(&mut t, 60_000);
         assert_eq!(host.peer_count(), 1);
         assert_eq!(t.disconnected.len(), 2);
+    }
+
+    /// Without OS randomness the host refuses every player instead of keying resume secrets
+    /// with something guessable.
+    #[test]
+    fn a_host_without_randomness_refuses_every_player() {
+        let mut host = DedicatedServerHost::with_key_source(
+            "no-entropy",
+            Net::coop().dedicated(),
+            Err("no randomness".into()),
+        );
+        assert_eq!(host.refusal_reason(), Some("no randomness"));
+        let mut t = Scripted {
+            inbound: vec![connected(1)],
+            ..Scripted::default()
+        };
+        host.accept_pending_connections(&mut t, 0);
+        assert_eq!(
+            t.disconnected,
+            vec![(PeerId(1), "no randomness".to_owned())]
+        );
+        assert_eq!(host.sessions.peer_state(PeerId(1)), SessionState::Closed);
+        assert_eq!(
+            DedicatedServerHost::new("ok", Net::coop().dedicated()).refusal_reason(),
+            None
+        );
     }
 
     /// The replay journal records the session clients join, not placeholder hashes.
