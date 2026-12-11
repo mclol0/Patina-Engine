@@ -199,7 +199,7 @@ pub struct WsServerAdapter {
     /// In-flight upgrades with their accept time; see `WS_HANDSHAKE_TIMEOUT`.
     pending_handshakes: Vec<(std::time::Instant, PendingWsHandshake)>,
     handshake_timeout: std::time::Duration,
-    peers: std::collections::BTreeMap<PeerId, tungstenite::WebSocket<std::net::TcpStream>>,
+    peers: std::collections::BTreeMap<PeerId, WsPeer>,
     /// Sockets this server closed, kept until their close frame is flushed or `WS_CLOSE_LINGER`
     /// passes.
     closing: Vec<(
@@ -209,6 +209,40 @@ pub struct WsServerAdapter {
     /// Disconnects this server initiated, reported on the next `poll`.
     local_events: Vec<TransportEvent>,
     stats: TransportStats,
+}
+
+/// One connected fallback peer.
+#[cfg(not(target_family = "wasm"))]
+struct WsPeer {
+    ws: tungstenite::WebSocket<std::net::TcpStream>,
+    /// The last flush could not finish: the peer is not reading fast enough. Unreliable frames
+    /// are shed instead of queued behind the backlog, as a lost datagram would be.
+    backlogged: bool,
+}
+
+/// Bytes a WebSocket may hold unsent, per connection: four maximum-size reliable messages with
+/// their frame headers. A reliable send past it returns `QueueFull` without queuing anything.
+pub const MAX_WS_WRITE_BUFFER_BYTES: usize = 4 * (MAX_RELIABLE_MESSAGE_BYTES + 16);
+
+/// The protocol limits every Patina WebSocket uses, server and native client: messages no larger
+/// than a reliable lane message plus its lane byte, and a bounded write buffer that is written
+/// to the socket at once rather than batched.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub(crate) fn bounded_ws_config() -> tungstenite::protocol::WebSocketConfig {
+    let max_bytes = MAX_RELIABLE_MESSAGE_BYTES + 1;
+    let mut cfg = tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(max_bytes);
+    cfg.max_frame_size = Some(max_bytes);
+    cfg.write_buffer_size = 0;
+    cfg.max_write_buffer_size = MAX_WS_WRITE_BUFFER_BYTES;
+    cfg
+}
+
+/// Whether a WebSocket error only means the socket would block.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn ws_would_block(error: &tungstenite::Error) -> bool {
+    matches!(error, tungstenite::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// How long a closed socket may take to flush its close frame.
@@ -272,14 +306,6 @@ impl WsServerAdapter {
         self.local_addr
     }
 
-    fn ws_protocol_config() -> tungstenite::protocol::WebSocketConfig {
-        let max_bytes = MAX_RELIABLE_MESSAGE_BYTES + 1;
-        let mut cfg = tungstenite::protocol::WebSocketConfig::default();
-        cfg.max_message_size = Some(max_bytes);
-        cfg.max_frame_size = Some(max_bytes);
-        cfg
-    }
-
     fn register_peer(
         &mut self,
         ws: tungstenite::WebSocket<std::net::TcpStream>,
@@ -294,7 +320,13 @@ impl WsServerAdapter {
             .map_or_else(|_| "ws-peer".into(), |a| a.to_string());
         let peer = PeerId(self.next_peer_id);
         self.next_peer_id = self.next_peer_id.saturating_add(1);
-        self.peers.insert(peer, ws);
+        self.peers.insert(
+            peer,
+            WsPeer {
+                ws,
+                backlogged: false,
+            },
+        );
         out.push(TransportEvent::Connected { peer, remote_label });
     }
 }
@@ -312,7 +344,7 @@ impl TransportAdapter for WsServerAdapter {
         });
         // 1. Accept new TCP connections up to a bounded in-flight handshake cap.
         let max_pending = self.max_peers.saturating_mul(2).max(4);
-        let ws_cfg = Self::ws_protocol_config();
+        let ws_cfg = bounded_ws_config();
         while self.peers.len() + self.pending_handshakes.len() < max_pending {
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -351,7 +383,19 @@ impl TransportAdapter for WsServerAdapter {
 
         // 3. Drain non-blocking binary frames from all connected peers in deterministic PeerId order.
         let mut disconnected = Vec::new();
-        for (&peer, ws) in &mut self.peers {
+        for (&peer, slot) in &mut self.peers {
+            // Keep writing a backlog the socket refused earlier, even on ticks with no sends.
+            if slot.backlogged {
+                match slot.ws.flush() {
+                    Ok(()) => slot.backlogged = false,
+                    Err(ref e) if ws_would_block(e) => {}
+                    Err(e) => {
+                        disconnected.push((peer, format!("websocket io error: {e}")));
+                        continue;
+                    }
+                }
+            }
+            let ws = &mut slot.ws;
             for _ in 0..64 {
                 match ws.read() {
                     Ok(tungstenite::Message::Binary(bytes)) => {
@@ -414,38 +458,69 @@ impl TransportAdapter for WsServerAdapter {
                 cap,
             });
         }
-        let Some(ws) = self.peers.get_mut(&peer) else {
+        let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(NetError::Disconnected { peer });
         };
+        if !lane.is_reliable() && slot.backlogged {
+            self.stats.packets_dropped_stale = self.stats.packets_dropped_stale.saturating_add(1);
+            return Ok(());
+        }
         let mut framed = Vec::with_capacity(1 + payload.len());
         framed.push(lane.to_wire());
         framed.extend_from_slice(payload);
-        match ws.send(tungstenite::Message::Binary(framed.into())) {
+        // `write` queues the frame unless the buffer is full; a would-block error after that
+        // still means queued. Only `WriteBufferFull` leaves the frame unsent, so a caller may
+        // retry a `QueueFull` without sending it twice.
+        let written = match slot.ws.write(tungstenite::Message::Binary(framed.into())) {
+            Ok(()) => Ok(()),
+            Err(ref e) if ws_would_block(e) => Ok(()),
+            Err(tungstenite::Error::WriteBufferFull(_)) => {
+                slot.backlogged = true;
+                if lane.is_reliable() {
+                    return Err(NetError::QueueFull {
+                        lane,
+                        capacity: MAX_WS_WRITE_BUFFER_BYTES,
+                    });
+                }
+                self.stats.packets_dropped_stale =
+                    self.stats.packets_dropped_stale.saturating_add(1);
+                return Ok(());
+            }
+            Err(e) => Err(e),
+        };
+        let result = written.and_then(|()| match slot.ws.flush() {
             Ok(()) => {
-                self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
-                self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(payload.len() as u64);
+                slot.backlogged = false;
                 Ok(())
             }
-            Err(tungstenite::Error::Io(ref err))
-                if err.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                if !lane.is_reliable() {
-                    self.stats.packets_dropped_stale =
-                        self.stats.packets_dropped_stale.saturating_add(1);
-                    Ok(())
-                } else {
-                    Err(NetError::QueueFull { lane, capacity: 1 })
-                }
+            Err(ref e) if ws_would_block(e) => {
+                slot.backlogged = true;
+                Ok(())
             }
-            Err(_) => {
+            Err(e) => Err(e),
+        });
+        match result {
+            Ok(()) => {
+                self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+                self.stats.bytes_sent = self
+                    .stats
+                    .bytes_sent
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                Ok(())
+            }
+            Err(e) => {
                 self.peers.remove(&peer);
+                self.local_events.push(TransportEvent::Disconnected {
+                    peer,
+                    reason: format!("websocket io error: {e}"),
+                });
                 Err(NetError::Disconnected { peer })
             }
         }
     }
 
     fn disconnect(&mut self, peer: PeerId, reason: &str) {
-        if let Some(mut ws) = self.peers.remove(&peer) {
+        if let Some(WsPeer { mut ws, .. }) = self.peers.remove(&peer) {
             let mut end = reason.len().min(MAX_WS_CLOSE_REASON_BYTES);
             while !reason.is_char_boundary(end) {
                 end -= 1;
@@ -530,6 +605,200 @@ mod tests {
         }
         assert!(client.join().unwrap().is_ok());
         drop(silent);
+    }
+
+    /// A peer that stops reading must not grow the server's memory without bound. Reliable sends
+    /// past the bounded buffer are refused without being queued, so a retry arrives exactly
+    /// once; unreliable sends behind the backlog are shed; and once the peer reads again, `poll`
+    /// drains the backlog in order.
+    #[test]
+    fn slow_reader_bounds_the_write_buffer_and_never_duplicates_a_retry() {
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .unwrap();
+        let url = format!("ws://{}/", server.local_addr());
+        let connecting = std::thread::spawn(move || tungstenite::connect(url).unwrap().0);
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            server.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut client = connecting.join().unwrap();
+        let peer = PeerId(1);
+
+        // The client is not reading. Send numbered 60 KiB reliable messages until refused.
+        let message = |n: u32| {
+            let mut m = vec![0u8; 60 * 1024];
+            m[..4].copy_from_slice(&n.to_le_bytes());
+            m
+        };
+        let mut accepted = 0u32;
+        let refused = loop {
+            assert!(accepted < 4096, "never pushed back");
+            match server.send(peer, Lane::ControlReliable, &message(accepted)) {
+                Ok(()) => accepted += 1,
+                Err(NetError::QueueFull { .. }) => break accepted,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let dropped_before = server.stats().packets_dropped_stale;
+        server
+            .send(peer, Lane::StateUnreliable, b"stale snapshot")
+            .unwrap();
+        assert_eq!(server.stats().packets_dropped_stale, dropped_before + 1);
+
+        // The client reads again; `poll` drains the backlog, then the refused message is retried.
+        if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = client.get_mut() {
+            tcp.set_nonblocking(true).unwrap();
+        }
+        let mut received = Vec::new();
+        let mut retried = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while received.len() < usize::try_from(refused + 1).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "got {}",
+                received.len()
+            );
+            server.poll(0, &mut events);
+            if !retried && !server.peers[&peer].backlogged {
+                server
+                    .send(peer, Lane::ControlReliable, &message(refused))
+                    .unwrap();
+                retried = true;
+            }
+            match client.read() {
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    assert_eq!(
+                        bytes[0],
+                        Lane::ControlReliable.to_wire(),
+                        "stale frame sent"
+                    );
+                    received.push(u32::from_le_bytes(bytes[1..5].try_into().unwrap()));
+                }
+                Ok(_) => {}
+                Err(ref e) if ws_would_block(e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        // Nothing more is on the wire: no duplicate of the retried message.
+        for _ in 0..50 {
+            server.poll(0, &mut events);
+            match client.read() {
+                Ok(tungstenite::Message::Binary(bytes)) => panic!("extra frame {:?}", &bytes[..5]),
+                Ok(_) => {}
+                Err(ref e) if ws_would_block(e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(received, (0..=refused).collect::<Vec<u32>>());
+    }
+
+    /// When the server stops reading, the native client's socket buffer fills and its send
+    /// queue pushes back on the caller; the connection stays up, and every accepted message
+    /// arrives once, in order, when the server reads again.
+    #[test]
+    fn fallback_client_pushes_back_on_a_slow_server_without_disconnecting() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let mut server_events = Vec::new();
+        let mut client_events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !client.is_connected() {
+            assert!(std::time::Instant::now() < deadline);
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // The server stops polling, so nothing reads its socket.
+        let message = |n: u32| {
+            let mut m = vec![0u8; 60 * 1024];
+            m[..4].copy_from_slice(&n.to_le_bytes());
+            m
+        };
+        let mut accepted = 0u32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // 1024 x 60 KiB is far past the socket, write buffer and 256-message queue.
+            assert!(
+                accepted < 1024 && std::time::Instant::now() < deadline,
+                "never pushed back"
+            );
+            match client.send(PeerId(1), Lane::ControlReliable, &message(accepted)) {
+                Ok(()) => accepted += 1,
+                Err(NetError::QueueFull { .. }) => {
+                    // Give the worker time to fill the socket, then confirm it is still full.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if client
+                        .send(PeerId(1), Lane::ControlReliable, &message(accepted))
+                        .is_ok()
+                    {
+                        accepted += 1;
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while received.len() < usize::try_from(accepted).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "got {} of {accepted}",
+                received.len()
+            );
+            server.poll(0, &mut server_events);
+            for event in server_events.drain(..) {
+                match event {
+                    TransportEvent::Message { payload, .. } => {
+                        received.push(u32::from_le_bytes(payload[..4].try_into().unwrap()));
+                    }
+                    TransportEvent::Disconnected { reason, .. } => panic!("{reason}"),
+                    TransportEvent::Connected { .. } => {}
+                }
+            }
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(received, (0..accepted).collect::<Vec<u32>>());
+        assert!(client.is_connected());
+        assert!(
+            !client_events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
+            "{client_events:?}"
+        );
     }
 
     /// The fallback client sends a burst to a server that never speaks first, reports its own

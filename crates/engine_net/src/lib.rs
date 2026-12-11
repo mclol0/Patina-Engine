@@ -345,7 +345,11 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                 return;
             }
 
-            match tungstenite::connect(&config.url) {
+            match tungstenite::client::connect_with_config(
+                config.url.as_str(),
+                Some(ws_adapter::bounded_ws_config()),
+                3,
+            ) {
                 Ok((mut socket, _response)) => {
                     attempt = 0;
                     if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
@@ -364,22 +368,33 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     }
 
                     let closed_reason = 'session: loop {
-                        // Send everything queued, then read whatever has arrived.
-                        let pending: Vec<Vec<u8>> = {
-                            let mut g = lock_or_recover(&shared);
-                            if g.closing {
-                                let _ = socket.close(None);
-                                let _ = socket.flush();
-                                return;
-                            }
-                            g.outbound.drain(..).collect()
-                        };
-                        for bytes in pending {
+                        // Hand queued frames to the socket while its bounded write buffer has
+                        // room, then read whatever has arrived. Frames it cannot take yet stay in
+                        // `outbound`, whose cap pushes back on the caller as `SendQueueFull`.
+                        loop {
+                            let next = {
+                                let mut g = lock_or_recover(&shared);
+                                if g.closing {
+                                    let _ = socket.close(None);
+                                    let _ = socket.flush();
+                                    return;
+                                }
+                                g.outbound.pop_front()
+                            };
+                            let Some(bytes) = next else { break };
                             match socket.write(Message::Binary(bytes.into())) {
-                                // A would-block write keeps the frame queued for the next flush.
+                                // A would-block write still queued the frame for the next flush.
                                 Ok(()) => {}
-                                Err(tungstenite::Error::Io(ref io_err))
-                                    if io_err.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(ref e) if ws_adapter::ws_would_block(e) => {}
+                                Err(tungstenite::Error::WriteBufferFull(frame)) => {
+                                    // Not queued: put it back at the front, in order.
+                                    if let Message::Frame(frame) = *frame {
+                                        lock_or_recover(&shared)
+                                            .outbound
+                                            .push_front(frame.into_payload().to_vec());
+                                    }
+                                    break;
+                                }
                                 Err(e) => break 'session e.to_string(),
                             }
                         }
