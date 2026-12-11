@@ -128,4 +128,16 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
             < rep["full_snapshot_bytes"].as_u64().unwrap()
     );
     assert!(rep["hostile_anomalies_recorded"].as_u64().unwrap() >= 3);
+
+    // 7. Run deterministic Rollback + Lockstep + Rewind + MMO Shard Handoff check over MCP.
+    let modes = c.call("net_preset", json!({"op": "modes_check"}), true);
+    assert_eq!(modes["passed"], true);
+    assert_eq!(modes["rollback_checksums_matched"], true);
+    assert_eq!(modes["rollback_desync_detected"], true);
+    assert_eq!(modes["lockstep_checksums_matched"], true);
+    assert_eq!(modes["rewind_abuse_clamped"], true);
+    assert_eq!(modes["shard_handoff_ok"], true);
+    assert_eq!(modes["shard_replay_rejected"], true);
+    assert_eq!(modes["shard_wrong_audience_rejected"], true);
+    assert_eq!(modes["shard_overload_shed"], true);
 }

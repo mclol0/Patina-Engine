@@ -356,6 +356,10 @@ impl ReplicationServer {
         self.entities.get(&id)
     }
 
+    pub fn entity_mut(&mut self, id: ReplicatedId) -> Option<&mut ReplicatedState2d> {
+        self.entities.get_mut(&id)
+    }
+
     pub fn ack_snapshot(&mut self, peer: PeerId, acked_tick: u64) {
         if let Some(p) = self.peers.get_mut(&peer)
             && acked_tick > p.last_acked_tick

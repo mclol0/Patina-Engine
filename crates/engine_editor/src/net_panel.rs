@@ -4,8 +4,9 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS, ReplicationReport,
-    WarningSeverity, run_conformance_profile, run_replication_check,
+    ConformanceReport, ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS,
+    ReplicationReport, WarningSeverity, run_conformance_profile, run_modes_check,
+    run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ pub(crate) struct Panel {
     profile: Option<NetProfile>,
     last_report: Option<ConformanceReport>,
     last_replication: Option<ReplicationReport>,
+    last_modes: Option<ModesReport>,
 }
 
 impl Panel {
@@ -79,7 +81,7 @@ impl Panel {
 
             ui.separator();
             let mut chosen = self.profile.unwrap_or(NetProfile::WifiJitter);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_label("Adverse profile")
                     .selected_text(format!("{chosen:?}"))
                     .show_ui(ui, |ui| {
@@ -101,6 +103,9 @@ impl Panel {
                 }
                 if ui.button("Run replication check").clicked() {
                     self.last_replication = Some(run_replication_check());
+                }
+                if ui.button("Run mode & shard check").clicked() {
+                    self.last_modes = Some(run_modes_check());
                 }
             });
 
@@ -139,6 +144,27 @@ impl Panel {
                         rep.snapshot_ns_per_client,
                         rep.interest_hidden_absent_from_wire,
                         rep.hostile_anomalies_recorded
+                    ))
+                    .color(col),
+                );
+            }
+            if let Some(modes) = &self.last_modes {
+                let col = if modes.passed {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Modes & Shards: {} · rollback {}f ({} ns) · lockstep {} turns · rewind clamp: {} · shard handoff/replay/shed: {}/{}/{}",
+                        if modes.passed { "PASS" } else { "FAIL" },
+                        modes.rollback_resim_frames,
+                        modes.rollback_resim_ns,
+                        modes.lockstep_turns_committed,
+                        modes.rewind_abuse_clamped,
+                        modes.shard_handoff_ok,
+                        modes.shard_replay_rejected,
+                        modes.shard_overload_shed
                     ))
                     .color(col),
                 );

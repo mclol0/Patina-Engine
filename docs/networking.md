@@ -15,17 +15,21 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–2 ship the sans-I/O protocol core, versioned public
+- **Current status:** Foundation Slices 1–3 ship the sans-I/O protocol core, versioned public
   traits (`TransportAdapter`, `SimulationMode`, `NetCodec`, `Authenticator`), bounded bitstream
   codec, deterministic token-bucket rate limiters & sliding replay window, exact-match versioned
   handshake with single-use rotated resume tokens, seeded adverse-network simulator, one-line
   presets with Studio + MCP parity, conformance test kit, `WsFallbackAdapter` (bridging live
-  WebSocket onto `TransportAdapter` with honest degraded stale-snapshot shedding), and the
+  WebSocket onto `TransportAdapter` with honest degraded stale-snapshot shedding), browser
+  `WebTransportAdapter` (`webtransport_adapter.rs` — zero `--cfg=web_sys_unstable_apis` build trap,
+  fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` leaf pinning),
   authoritative replication + spatial/ownership/team interest-security boundary + acknowledged-
   baseline delta snapshots + server input sanity anomaly detection + deterministic client
-  prediction reconciliation (`replication.rs`). Native QUIC (`quinn`/`rustls`) and browser
-  `WebTransport` wire adapters follow next; full ECS auto-replication, rollback/lockstep, and
-  multi-shard handoff follow in Phases C–F.
+  prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
+  `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, and
+  MMO-lite spatial `ShardRouter` + single-use audience-bound `ShardHandoffToken` (`modes.rs`),
+  plus the playable `coop_relay` browser demo verified on real Chromium WebGPU and WebGL2.
+  Native QUIC (`quinn`/`rustls` TLS 1.3) wire adapter follows next.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -42,7 +46,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -76,3 +80,13 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   (verifying plaintext transport refusal, auth hook refusal, schema mismatch rejection, pre-active
   datagram drops, malformed packet shedding, duplicate replay dropping, flood rate-limiting, and
   single-use resume-token rotation), plus live native TCP `WsFallbackAdapter` roundtrip.
+- **Deterministic modes & MMO shard seams (`run_modes_check`):**
+  - 16-tick two-peer Rollback with 4-frame network delay (max 5-frame resimulation, SHA-256 checksum
+    verified + lying-peer `DesyncReport`): `~125 µs` native x86_64 / `~165 µs` `wasm32-wasip1`,
+    bit-identical SHA-256 canonical digest `d67c46d15956066b…` across native and WASI.
+  - Lockstep command-turn canonical sort + checksum parity, `RewindBuffer` 200 ms abuse clamp,
+    and `ShardRouter` audience-bound single-use `ShardHandoffToken` + overload join-refusal shedding.
+- **Playable browser proof (`coop_relay`):** `905.6 KB (0.884 MB)` release Brotli Wasm, PASS on
+  both real Chromium **WebGPU** (`swiftshader`) and **WebGL2** (`ANGLE`), proving live replicated
+  movement over `SimulatedLink(WifiJitter)`, server-enforced `OwnerOnly` off-wire interest
+  isolation, and live in-browser Wasm execution of `run_modes_check()`.

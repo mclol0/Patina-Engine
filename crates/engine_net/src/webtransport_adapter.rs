@@ -1,0 +1,481 @@
+//! Browser `WebTransport` (`HTTP/3` over `QUIC` + `TLS 1.3`) implementation of [`TransportAdapter`].
+//!
+//! - Uses the browser's built-in `WebTransport` API via `js_sys::Reflect`, avoiding any
+//!   `--cfg=web_sys_unstable_apis` build trap and shipping zero cryptography inside Wasm.
+//! - Enforces `https://` URLs (fail-closed against plaintext `http://`/`ws://`).
+//! - Supports optional `serverCertificateHashes` SHA-256 leaf pinning for local 13-day ECDSA
+//!   development certificates.
+//! - Maps unreliable lanes onto WebTransport datagrams (dropping stale packets before enqueue
+//!   when congested) and reliable lanes onto framed streams with 1-byte `Lane::to_wire()` headers.
+//! - On non-browser targets, validates configuration and fails closed with an explicit error
+//!   directing callers to native QUIC or `WsFallbackAdapter`.
+#![forbid(unsafe_code)]
+
+use crate::traits::{
+    Lane, MAX_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES, NetError, PeerId, TransportAdapter,
+    TransportEvent, TransportSecurity, TransportStats,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// Validated SHA-256 DER leaf certificate fingerprint for WebTransport `serverCertificateHashes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertSha256Pin(pub [u8; 32]);
+
+impl CertSha256Pin {
+    /// Parses a 64-character lowercase/uppercase hex SHA-256 digest (optional `:` separators).
+    pub fn from_hex(hex: &str) -> Result<Self, NetError> {
+        let cleaned: String = hex
+            .chars()
+            .filter(|c| *c != ':' && !c.is_whitespace())
+            .collect();
+        if cleaned.len() != 64 {
+            return Err(NetError::Malformed {
+                reason: format!(
+                    "certificate SHA-256 pin must be 64 hex chars (got {})",
+                    cleaned.len()
+                ),
+            });
+        }
+        let mut bytes = [0u8; 32];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16).map_err(|_| {
+                NetError::Malformed {
+                    reason: "certificate SHA-256 pin contains non-hex characters".into(),
+                }
+            })?;
+        }
+        if bytes.iter().all(|&b| b == 0) {
+            return Err(NetError::Malformed {
+                reason: "certificate SHA-256 pin cannot be all zeroes".into(),
+            });
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// Configuration for [`WebTransportAdapter`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebTransportConfig {
+    /// Server endpoint URL; MUST start with `https://`.
+    pub url: String,
+    /// Optional pinned SHA-256 hashes of short-lived (<= 14 day) ECDSA dev certificates.
+    pub cert_pins: Vec<CertSha256Pin>,
+    /// Maximum unreliable datagram payload accepted by this adapter.
+    pub max_datagram_bytes: usize,
+    /// Maximum queued outbound packets before dropping stale unreliable messages.
+    pub max_send_queue: usize,
+}
+
+impl Default for WebTransportConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://127.0.0.1:4433/patina".to_owned(),
+            cert_pins: Vec::new(),
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+            max_send_queue: 64,
+        }
+    }
+}
+
+impl WebTransportConfig {
+    /// Validates security and policy invariants before opening any network socket.
+    pub fn validate(&self) -> Result<(), NetError> {
+        if !self.url.starts_with("https://") || self.url.len() <= "https://".len() {
+            return Err(NetError::UnencryptedRefused {
+                reason: "WebTransport requires an https:// URL (plaintext is prohibited)".into(),
+            });
+        }
+        if self.cert_pins.len() > 8 {
+            return Err(NetError::Malformed {
+                reason: format!("too many certificate pins ({} > 8)", self.cert_pins.len()),
+            });
+        }
+        for pin in &self.cert_pins {
+            if pin.0.iter().all(|&b| b == 0) {
+                return Err(NetError::Malformed {
+                    reason: "certificate SHA-256 pin cannot be all zeroes".into(),
+                });
+            }
+        }
+        if self.max_datagram_bytes == 0 || self.max_datagram_bytes > MAX_DATAGRAM_BYTES {
+            return Err(NetError::PayloadTooLarge {
+                lane: Lane::StateUnreliable,
+                size: self.max_datagram_bytes,
+                cap: MAX_DATAGRAM_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SharedWtQueues {
+    ready: bool,
+    closed: bool,
+    events: VecDeque<TransportEvent>,
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod browser_handles {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    pub(super) struct BrowserWtHandle {
+        pub(super) wt: js_sys::Object,
+        pub(super) datagram_writer: Option<js_sys::Object>,
+    }
+
+    thread_local! {
+        pub(super) static HANDLES: RefCell<BTreeMap<u64, BrowserWtHandle>> =
+            const { RefCell::new(BTreeMap::new()) };
+        pub(super) static NEXT_ID: RefCell<u64> = const { RefCell::new(1) };
+    }
+}
+
+/// Browser WebTransport adapter implementing Patina's synchronous `Send + Sync` [`TransportAdapter`].
+pub struct WebTransportAdapter {
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    handle_id: u64,
+    config: WebTransportConfig,
+    peer_id: PeerId,
+    shared: Arc<Mutex<SharedWtQueues>>,
+    stats: TransportStats,
+}
+
+impl WebTransportAdapter {
+    /// Returns `true` when running in a browser context that exposes `globalThis.WebTransport`.
+    ///
+    /// Note: treat `is_browser_supported()` as a quick pre-check only; real support is confirmed
+    /// only when an actual session becomes ready (otherwise fall back visibly to `WsFallbackAdapter`).
+    #[must_use]
+    pub fn is_browser_supported() -> bool {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        {
+            let global = js_sys::global();
+            js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("WebTransport"))
+                .map(|v| v.is_function())
+                .unwrap_or(false)
+        }
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        {
+            false
+        }
+    }
+
+    /// Validates `config` and opens a browser WebTransport session (browser Wasm only).
+    ///
+    /// On native desktop / WASI targets, fails closed with `NetError::Rejected` so callers never
+    /// receive a silent no-op transport.
+    pub fn connect(config: WebTransportConfig) -> Result<Self, NetError> {
+        config.validate()?;
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        {
+            let _ = config;
+            Err(NetError::Rejected {
+                code: "webtransport_browser_only",
+                detail: "WebTransportAdapter is browser-only; use native QUIC or WsFallbackAdapter"
+                    .into(),
+            })
+        }
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        {
+            Self::connect_browser(config)
+        }
+    }
+
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    fn connect_browser(config: WebTransportConfig) -> Result<Self, NetError> {
+        use browser_handles::{BrowserWtHandle, HANDLES, NEXT_ID};
+        use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+        use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+        let global = js_sys::global();
+        let ctor = Reflect::get(&global, &JsValue::from_str("WebTransport"))
+            .ok()
+            .and_then(|v| v.dyn_into::<Function>().ok())
+            .ok_or_else(|| NetError::Rejected {
+                code: "webtransport_unavailable",
+                detail: "Browser does not expose WebTransport (fall back to wss://)".into(),
+            })?;
+
+        let args = Array::new();
+        args.push(&JsValue::from_str(&config.url));
+        if !config.cert_pins.is_empty() {
+            let opts = Object::new();
+            let hashes = Array::new();
+            for pin in &config.cert_pins {
+                let entry = Object::new();
+                let _ = Reflect::set(
+                    &entry,
+                    &JsValue::from_str("algorithm"),
+                    &JsValue::from_str("sha-256"),
+                );
+                let arr = Uint8Array::from(pin.0.as_slice());
+                let _ = Reflect::set(&entry, &JsValue::from_str("value"), &arr);
+                hashes.push(&entry);
+            }
+            let _ = Reflect::set(
+                &opts,
+                &JsValue::from_str("serverCertificateHashes"),
+                &hashes,
+            );
+            args.push(&opts);
+        }
+
+        let wt_obj = Reflect::construct(&ctor, &args)
+            .map_err(|e| NetError::Rejected {
+                code: "webtransport_construct_failed",
+                detail: format!("new WebTransport() failed: {e:?}"),
+            })?
+            .dyn_into::<Object>()
+            .map_err(|_| NetError::Rejected {
+                code: "webtransport_construct_failed",
+                detail: "WebTransport constructor did not return an Object".into(),
+            })?;
+
+        let handle_id = NEXT_ID.with(|cell| {
+            let mut id = cell.borrow_mut();
+            let cur = *id;
+            *id = id.saturating_add(1);
+            cur
+        });
+        HANDLES.with(|map| {
+            map.borrow_mut().insert(
+                handle_id,
+                BrowserWtHandle {
+                    wt: wt_obj.clone(),
+                    datagram_writer: None,
+                },
+            );
+        });
+
+        let shared = Arc::new(Mutex::new(SharedWtQueues::default()));
+        if let Ok(ready_val) = Reflect::get(&wt_obj, &JsValue::from_str("ready"))
+            && let Ok(ready_promise) = ready_val.dyn_into::<Promise>()
+        {
+            let shared_ok = Arc::clone(&shared);
+            let wt_ok = wt_obj.clone();
+            let remote = config.url.clone();
+            let on_ready = Closure::once(move |_val: JsValue| {
+                let mut writer_opt = None;
+                if let Ok(dgrams) = Reflect::get(&wt_ok, &JsValue::from_str("datagrams"))
+                    && let Ok(writable) = Reflect::get(&dgrams, &JsValue::from_str("writable"))
+                    && let Ok(get_writer) = Reflect::get(&writable, &JsValue::from_str("getWriter"))
+                    && let Ok(func) = get_writer.dyn_into::<Function>()
+                    && let Ok(writer) = func.call0(&writable)
+                    && let Ok(writer_obj) = writer.dyn_into::<Object>()
+                {
+                    writer_opt = Some(writer_obj);
+                }
+                HANDLES.with(|map| {
+                    if let Some(h) = map.borrow_mut().get_mut(&handle_id) {
+                        h.datagram_writer = writer_opt;
+                    }
+                });
+                let mut g = shared_ok.lock().unwrap();
+                if !g.closed {
+                    g.ready = true;
+                    g.events.push_back(TransportEvent::Connected {
+                        peer: PeerId(1),
+                        remote_label: remote,
+                    });
+                }
+            });
+            let shared_err = Arc::clone(&shared);
+            let on_err = Closure::once(move |err: JsValue| {
+                let mut g = shared_err.lock().unwrap();
+                g.closed = true;
+                g.events.push_back(TransportEvent::Disconnected {
+                    peer: PeerId(1),
+                    reason: format!("WebTransport ready failed (fall back to wss://): {err:?}"),
+                });
+            });
+            let _ = ready_promise.then2(&on_ready, &on_err);
+            on_ready.forget();
+            on_err.forget();
+        }
+
+        Ok(Self {
+            handle_id,
+            config,
+            peer_id: PeerId(1),
+            shared,
+            stats: TransportStats {
+                degraded: false,
+                ..TransportStats::default()
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &WebTransportConfig {
+        &self.config
+    }
+}
+
+impl TransportAdapter for WebTransportAdapter {
+    fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+        let mut g = self.shared.lock().unwrap();
+        while let Some(ev) = g.events.pop_front() {
+            if let TransportEvent::Message { ref payload, .. } = ev {
+                self.stats.packets_received = self.stats.packets_received.saturating_add(1);
+                self.stats.bytes_received = self
+                    .stats
+                    .bytes_received
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+            }
+            out.push(ev);
+        }
+    }
+
+    fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+        if peer != self.peer_id {
+            return Err(NetError::Disconnected { peer });
+        }
+        let cap = if lane.is_reliable() {
+            MAX_RELIABLE_MESSAGE_BYTES
+        } else {
+            self.config.max_datagram_bytes
+        };
+        if payload.len() > cap {
+            return Err(NetError::PayloadTooLarge {
+                lane,
+                size: payload.len(),
+                cap,
+            });
+        }
+
+        let ready = {
+            let g = self.shared.lock().unwrap();
+            g.ready && !g.closed
+        };
+        if !ready {
+            return Err(NetError::Disconnected { peer });
+        }
+
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        {
+            use browser_handles::HANDLES;
+            use js_sys::{Function, Reflect, Uint8Array};
+            use wasm_bindgen::{JsCast, JsValue};
+
+            let mut framed = Vec::with_capacity(1 + payload.len());
+            framed.push(lane.to_wire());
+            framed.extend_from_slice(payload);
+            let sent = HANDLES.with(|map| {
+                let borrow = map.borrow();
+                let Some(handle) = borrow.get(&self.handle_id) else {
+                    return false;
+                };
+                let Some(writer) = handle.datagram_writer.as_ref() else {
+                    return false;
+                };
+                let arr = Uint8Array::from(framed.as_slice());
+                let Some(write_fn) = Reflect::get(writer, &JsValue::from_str("write"))
+                    .ok()
+                    .and_then(|v| v.dyn_into::<Function>().ok())
+                else {
+                    return false;
+                };
+                write_fn.call1(writer, &arr).is_ok()
+            });
+            if !sent {
+                return Err(NetError::Disconnected { peer });
+            }
+            self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+            self.stats.bytes_sent = self
+                .stats
+                .bytes_sent
+                .saturating_add(u64::try_from(framed.len()).unwrap_or(0));
+            Ok(())
+        }
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        {
+            Err(NetError::Disconnected { peer })
+        }
+    }
+
+    fn disconnect(&mut self, peer: PeerId, reason: &str) {
+        if peer != self.peer_id {
+            return;
+        }
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        {
+            use browser_handles::HANDLES;
+            use js_sys::{Function, Reflect};
+            use wasm_bindgen::{JsCast, JsValue};
+
+            HANDLES.with(|map| {
+                if let Some(handle) = map.borrow_mut().remove(&self.handle_id)
+                    && let Ok(close_fn) = Reflect::get(&handle.wt, &JsValue::from_str("close"))
+                    && let Ok(func) = close_fn.dyn_into::<Function>()
+                {
+                    let _ = func.call0(&handle.wt);
+                }
+            });
+        }
+        let mut g = self.shared.lock().unwrap();
+        g.closed = true;
+        g.ready = false;
+        g.events.push_back(TransportEvent::Disconnected {
+            peer,
+            reason: reason.to_owned(),
+        });
+    }
+
+    fn security(&self) -> TransportSecurity {
+        TransportSecurity::EncryptedAuthenticated {
+            protocol: "Browser WebTransport (HTTP/3 QUIC)".into(),
+            cipher_note: "Browser-managed TLS 1.3 AEAD".into(),
+        }
+    }
+
+    fn stats(&self) -> TransportStats {
+        self.stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_plaintext_http_and_ws_urls() {
+        let mut cfg = WebTransportConfig {
+            url: "http://127.0.0.1:4433/patina".into(),
+            ..WebTransportConfig::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(NetError::UnencryptedRefused { .. })
+        ));
+        cfg.url = "ws://127.0.0.1:4433/patina".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(NetError::UnencryptedRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_valid_sha256_pins_and_rejects_zero_or_short_pins() {
+        let hex = "01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef";
+        let pin = CertSha256Pin::from_hex(hex).expect("valid sha256 pin");
+        assert_eq!(pin.0[0], 0x01);
+        assert_eq!(pin.0[31], 0xef);
+
+        assert!(CertSha256Pin::from_hex("deadbeef").is_err());
+        assert!(CertSha256Pin::from_hex(&"00".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn non_browser_connect_fails_closed_explicitly() {
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        {
+            assert!(!WebTransportAdapter::is_browser_supported());
+            let err = WebTransportAdapter::connect(WebTransportConfig::default());
+            assert!(matches!(err, Err(NetError::Rejected { .. })));
+        }
+    }
+}

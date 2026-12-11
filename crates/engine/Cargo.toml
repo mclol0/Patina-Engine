@@ -179,3 +179,7 @@ required-features = ["render", "input"]
 [[example]]
 name = "psd_atelier"
 required-features = ["sprite-import", "render", "input"]
+
+[[example]]
+name = "coop_relay"
+required-features = ["net", "render", "input"]

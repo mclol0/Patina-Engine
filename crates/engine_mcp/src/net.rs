@@ -5,7 +5,8 @@ use crate::{
     session::{arguments, failure},
 };
 use engine_net::{
-    Net, NetPresetConfig, NetProfile, PRESET_CARDS, run_conformance_profile, run_replication_check,
+    Net, NetPresetConfig, NetProfile, PRESET_CARDS, run_conformance_profile, run_modes_check,
+    run_replication_check,
 };
 use engine_scene::SceneDocument;
 use serde::Deserialize;
@@ -114,11 +115,15 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
             let report = run_replication_check();
             Ok(Action::Respond(json!(report)))
         }
+        "modes_check" => {
+            let report = run_modes_check();
+            Ok(Action::Respond(json!(report)))
+        }
         other => Err(failure(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", or \"replication_check\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", or \"modes_check\".",
         )),
     }
 }
@@ -133,7 +138,7 @@ pub fn tool() -> Tool {
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },

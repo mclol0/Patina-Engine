@@ -11,16 +11,24 @@
 pub mod bitstream;
 pub mod conformance;
 pub mod limits;
+pub mod modes;
 pub mod presets;
 pub mod replication;
 pub mod session;
 pub mod sim_transport;
 pub mod traits;
+pub mod webtransport_adapter;
 pub mod ws_adapter;
 
 pub use bitstream::{BitReader, BitWriter, bits_required};
 pub use conformance::{ConformanceReport, run_conformance_profile};
 pub use limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow, TokenBucket};
+pub use modes::{
+    DEFAULT_MAX_REWIND_MS, DesyncReport, LockstepCommand, LockstepSession, MAX_COMMANDS_PER_TURN,
+    MAX_PENDING_HANDOFFS, MAX_REWIND_SNAPSHOTS, MAX_ROLLBACK_FRAMES, MAX_ROLLBACK_HISTORY,
+    ModesReport, RewindBuffer, RewindHitResult, RollbackSession, ShardHandoffToken, ShardId,
+    ShardLoadState, ShardRouter, run_modes_check, state_checksum,
+};
 pub use presets::{
     HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
     TransportKind, WarningSeverity,
@@ -41,6 +49,7 @@ pub use traits::{
     NetCodec, NetError, PeerId, PlayerId, SimulationMode, TransportAdapter, TransportEvent,
     TransportSecurity, TransportStats,
 };
+pub use webtransport_adapter::{CertSha256Pin, WebTransportAdapter, WebTransportConfig};
 pub use ws_adapter::WsFallbackAdapter;
 
 use std::collections::VecDeque;
