@@ -33,3 +33,8 @@ tokio = { workspace = true, optional = true }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
+
+[[bin]]
+name = "patina-net-server"
+path = "src/bin/patina_net_server.rs"
+required-features = ["quic"]

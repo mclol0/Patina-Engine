@@ -140,11 +140,13 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     Hero 1 (`x = 768 q64` = `+12.0 px`) identically to both clients while isolating `OwnerOnly`
     secrets off Client 2's wire, inspects the live `98 B` snapshot packet via matching
     `SchemaManifest`, and proves mismatched `schema_hash` fails closed.
-- **Dedicated server host & OpenMetrics/Prometheus export (`run_dedicated_server_smoke`):**
-  - Live encrypted **Native QUIC (TLS 1.3)** dedicated server: `p50/p95/p99 = 7/10/10 µs` per
-    authoritative tick (`1/3/3 µs` on WASI LAN sim), `replay_verified = true`, clean scrapeable
-    Prometheus text (`patina_net_active_peers`, `patina_net_tick_us`, `patina_net_bytes_*`,
-    `patina_net_rate_limited_packets_total`, `patina_net_anomalies_total`) with zero phone-home.
+- **Dedicated server host, CLI binary (`patina-net-server`), & OpenMetrics/Prometheus export:**
+  - Live encrypted **Native QUIC (TLS 1.3)** dedicated server (`run_dedicated_server_smoke`):
+    `p50/p95/p99 = 7/10/10 µs` per authoritative tick (`1/3/3 µs` on WASI LAN sim),
+    `replay_verified = true`, clean scrapeable Prometheus text (`patina_net_active_peers`,
+    `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
+    `patina_net_anomalies_total`) with zero phone-home.
+  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`.
 - **Real Chromium WebTransport UDP-blocked fallback (`tools/net_verify/webtransport_fallback.mjs`):**
   - Verifies Chromium exposes `WebTransport` (`apiPresent = true`), detects closed-UDP failure by
     actual session attempt (`WebTransportError: Opening handshake failed.`) in **`1 ms`**, and
