@@ -40,9 +40,9 @@ pub struct ExecutionLimits {
     /// Maximum nested `proc` call depth (`32`).
     pub max_call_depth: u32,
     /// Maximum staged effects/cues per invocation (`64`).
-    pub max_effects_per_invocation: usize,
+    pub max_effects_per_invocation: u32,
     /// Maximum pending timers per behavior instance (`256`).
-    pub max_timers_per_instance: usize,
+    pub max_timers_per_instance: u32,
 }
 
 impl Default for ExecutionLimits {
@@ -1126,7 +1126,9 @@ impl ScriptRuntime {
                 let camera = eval_ok.camera;
                 let timers = eval_ok.timers;
                 let cur_timers = self.timers.iter().filter(|t| t.target == target).count();
-                if cur_timers + timers.len() > self.limits.max_timers_per_instance {
+                if count_u64(cur_timers).saturating_add(count_u64(timers.len()))
+                    > u64::from(self.limits.max_timers_per_instance)
+                {
                     // Atomic rollback of staged state writes on timer cap overflow!
                     if let Some((old_state, old_rng)) = prev_state
                         && let Some(inst) = self.instances.get_mut(&target)
@@ -1245,6 +1247,12 @@ impl ScriptRuntime {
 }
 
 type VmResult<T> = Result<T, Box<ScriptDiagnostic>>;
+
+/// An in-memory count as a fixed-width number for comparing with a limit. Counts of things in
+/// memory fit in `u64` on every target; saturate rather than wrap just in case.
+fn count_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
 
 // Implement evaluation isolated from `&mut ScriptRuntime` so worker threads can run it safely in parallel!
 fn evaluate_work_item<W>(
@@ -1525,8 +1533,8 @@ impl<'a> InvocationVm<'a> {
                 span,
                 ..
             } => {
-                if self.cues.len() + self.commands.len() + self.camera.len()
-                    >= self.limits.max_effects_per_invocation
+                if count_u64(self.cues.len() + self.commands.len() + self.camera.len())
+                    >= u64::from(self.limits.max_effects_per_invocation)
                 {
                     return Err(self.rt_err(
                         *span,
@@ -1956,6 +1964,28 @@ mod tests {
             }],
             None,
         )
+    }
+
+    #[test]
+    fn execution_limits_are_fixed_width_and_round_trip() {
+        // Pointer-width hard rule 3: the same bytes on wasm32 and 64-bit native.
+        let limits = ExecutionLimits {
+            max_effects_per_invocation: u32::MAX,
+            max_timers_per_instance: u32::MAX,
+            ..ExecutionLimits::default()
+        };
+        let json = serde_json::to_string(&limits).unwrap();
+        assert_eq!(
+            json,
+            r#"{"max_instructions":10000,"max_call_depth":32,"max_effects_per_invocation":4294967295,"max_timers_per_instance":4294967295}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ExecutionLimits>(&json).unwrap(),
+            limits
+        );
+        // A value past u32 is refused rather than truncated.
+        let too_big = json.replace("4294967295", "4294967296");
+        assert!(serde_json::from_str::<ExecutionLimits>(&too_big).is_err());
     }
 
     // A checkpoint cannot carry counters this high (restore caps them), so set them directly:
