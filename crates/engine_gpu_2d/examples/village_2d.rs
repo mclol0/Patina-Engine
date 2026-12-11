@@ -5,10 +5,13 @@
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy};
 use engine_gpu_2d::{
-    Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings, LoopMode2d, NineSlice2d, Palette2d,
-    ParticleEmitterConfig2d, ParticlePool2d, PixelFont2d, PointLight2d, Renderer2d,
-    Renderer2dConfig, Sprite2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d, TILE_FLIP_X,
-    TextAlign2d, TextStyle2d, TilemapChunk2d, generate_ui_frame_rgba8,
+    Bone2d, BoneTransform2d, Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings, LoopMode2d,
+    NineSlice2d, Palette2d, ParticleEmitterConfig2d, ParticlePool2d, PixelFont2d, PointLight2d,
+    PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d, Renderer2d, Renderer2dConfig, Rig2d,
+    Spline2d, SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteClip2d,
+    SpriteSheet2d, SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d,
+    TilemapChunk2d, TwoBoneIk2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_psd,
+    generate_ui_frame_rgba8, parse_psd, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -166,6 +169,38 @@ fn build_village(
 
     let tex_spark =
         renderer.register_rgba8_texture(gpu, "ember_spark", 4, 4, &generate_spark_rgba8())?;
+    let tex_dirt =
+        renderer.register_rgba8_texture(gpu, "spline_dirt", 4, 4, &[86, 58, 42, 255].repeat(16))?;
+    let tex_grass = renderer.register_rgba8_texture(
+        gpu,
+        "spline_grass",
+        4,
+        4,
+        &[68, 186, 86, 255].repeat(16),
+    )?;
+    let tex_knight_body = renderer.register_rgba8_texture(
+        gpu,
+        "knight_body",
+        4,
+        4,
+        &[82, 118, 206, 255].repeat(16),
+    )?;
+    let tex_knight_arm = renderer.register_rgba8_texture(
+        gpu,
+        "knight_arm",
+        4,
+        4,
+        &[214, 184, 146, 255].repeat(16),
+    )?;
+    let tex_steel_blade = renderer.register_rgba8_texture(
+        gpu,
+        "steel_blade",
+        4,
+        4,
+        &[192, 214, 232, 255].repeat(16),
+    )?;
+    let tex_ruby_blade =
+        renderer.register_rgba8_texture(gpu, "ruby_blade", 4, 4, &[248, 72, 92, 255].repeat(16))?;
     let tex_panel = renderer.register_rgba8_texture(
         gpu,
         "hud_panel",
@@ -245,6 +280,219 @@ fn build_village(
     brazier_core.tint = [1.0, 0.85, 0.35, 1.0];
     brazier_core.stable_id = 2500;
     sprites.push(brazier_core);
+
+    // Curved 2D Catmull-Rom foreground grassy spline hill across bottom edge (y = 76..88)
+    let foreground_hill = Spline2d::open(vec![
+        [0.0, 82.0],
+        [42.0, 77.0],
+        [84.0, 83.0],
+        [126.0, 76.0],
+        [160.0, 81.0],
+    ]);
+    let hill_samples = foreground_hill.sample_polyline(8);
+    let _ = emit_spline_terrain_sprites(
+        &hill_samples,
+        &SplineTerrainStyle2d {
+            fill_texture: tex_dirt,
+            cap_texture: tex_grass,
+            fill_column_width_px: 3.0,
+            fill_bottom_y_px: 90.0,
+            cap_thickness_px: 3.5,
+            fill_tint: [1.0, 1.0, 1.0, 1.0],
+            cap_tint: [1.0, 1.0, 1.0, 1.0],
+            layer: Layer2d::ACTORS,
+            sort_y: 86.0,
+        },
+        5000,
+        &mut sprites,
+    );
+
+    // 2D cutout skeletal knight standing on the left hill slope with 2-bone IK aiming his
+    // runtime sprite-swapped ruby blade toward the brazier!
+    let knight_rig = Rig2d {
+        bones: vec![
+            Bone2d {
+                name: "torso".to_owned(),
+                parent: None,
+                length_px: 10.0,
+                rest_local: BoneTransform2d::default(),
+            },
+            Bone2d {
+                name: "upper_arm".to_owned(),
+                parent: Some(0),
+                length_px: 8.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [3.0, -2.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "forearm".to_owned(),
+                parent: Some(1),
+                length_px: 8.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [8.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+            Bone2d {
+                name: "hand".to_owned(),
+                parent: Some(2),
+                length_px: 3.0,
+                rest_local: BoneTransform2d {
+                    pos_px: [8.0, 0.0],
+                    ..BoneTransform2d::default()
+                },
+            },
+        ],
+        attachments: vec![
+            SpriteAttachment2d {
+                slot_name: "torso".to_owned(),
+                bone_index: 0,
+                texture: tex_knight_body,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [8.0, 12.0],
+                pivot_uv: [0.5, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 0,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "upper_arm".to_owned(),
+                bone_index: 1,
+                texture: tex_knight_arm,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [8.0, 3.0],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 1,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "forearm".to_owned(),
+                bone_index: 2,
+                texture: tex_knight_arm,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [8.0, 3.0],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [0.95, 0.90, 0.85, 1.0],
+                z_order: 2,
+                flip_x: false,
+                flip_y: false,
+            },
+            SpriteAttachment2d {
+                slot_name: "weapon".to_owned(),
+                bone_index: 3,
+                texture: tex_steel_blade,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                size_px: [11.0, 3.5],
+                pivot_uv: [0.0, 0.5],
+                local_offset_px: [0.0, 0.0],
+                rotation_offset_rad: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                z_order: 3,
+                flip_x: false,
+                flip_y: false,
+            },
+        ],
+    };
+    let knight_x = 18.0f32;
+    let knight_y = Spline2d::height_at_x(&hill_samples, knight_x).map_or(72.0, |(gy, _)| gy - 8.0);
+    let mut knight_pose = knight_rig.rest_pose();
+    let _ = solve_two_bone_ik_2d(
+        &knight_rig,
+        [knight_x, knight_y],
+        false,
+        &mut knight_pose,
+        TwoBoneIk2d {
+            root_bone: 1,
+            mid_bone: 2,
+            end_bone: 3,
+            target_world_px: [34.0, knight_y - 5.0],
+            bend_clockwise: false,
+            weight: 1.0,
+        },
+    );
+    let mut knight_swaps = SpriteSwapTable2d::default();
+    knight_swaps.set_slot(
+        "weapon",
+        SpriteSwapOverride2d {
+            texture: tex_ruby_blade,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: None,
+            size_px: None,
+        },
+    );
+    knight_rig.emit_sprites(
+        [knight_x, knight_y],
+        false,
+        &knight_pose,
+        Some(&knight_swaps),
+        Layer2d::ACTORS,
+        knight_y + 6.0,
+        6000,
+        &mut sprites,
+    );
+
+    // PackBits-RLE layered PSD crest emblem parsed & uploaded live (hidden guide layer skipped!)
+    let psd_doc = PsdDocument2d {
+        width: 12,
+        height: 12,
+        layers: vec![
+            PsdLayer2d {
+                name: "shield_base".to_owned(),
+                left: 0,
+                top: 0,
+                width: 12,
+                height: 12,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [48, 72, 132, 255].repeat(12 * 12),
+            },
+            PsdLayer2d {
+                name: "shield_sigil".to_owned(),
+                left: 3,
+                top: 3,
+                width: 6,
+                height: 6,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [244, 206, 88, 255].repeat(6 * 6),
+            },
+            PsdLayer2d {
+                name: "hidden_guide".to_owned(),
+                left: 0,
+                top: 0,
+                width: 12,
+                height: 12,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [255, 0, 255, 255].repeat(12 * 12),
+            },
+        ],
+    };
+    let psd_bytes = encode_psd(&psd_doc, PsdCompression::PackBitsRle);
+    let psd_parsed = parse_psd(&psd_bytes).expect("RLE village crest PSD must parse");
+    let psd_uploaded = psd_parsed.upload_visible_layers(&mut renderer, gpu, "village_crest")?;
+    emit_psd_layer_sprites(
+        &psd_uploaded,
+        [142.0, 28.0],
+        Layer2d::ACTORS,
+        35.0,
+        7000,
+        &mut sprites,
+    );
 
     // Crisp 9-slice HUD banner + centered built-in 5x7 PixelFont2d title
     let panel = NineSlice2d::new(tex_panel, [16, 16], [3, 3, 3, 3]);
