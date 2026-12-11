@@ -29,7 +29,7 @@ try {
     const lowerCleared = await read([176, 94, 20, 14], p => count(p, LANTERN) === 0, 'ik-lower-cleared');
 
     // 3. Press Space to live-swap tool slot from amber lantern -> emerald banner.
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Space', {delay: 80});
     const bannerSwapped = await read([174, 60, 28, 26], p => count(p, BANNER) >= 40, 'sprite-swap-banner');
     const lanternGone = await read([174, 60, 28, 26], p => count(p, LANTERN) === 0, 'sprite-swap-cleared');
 

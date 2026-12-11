@@ -52,6 +52,8 @@ struct NetDemoState {
     modes_badge_lit: bool,
     webtransport_api_present: bool,
     green_tex: ImageHandle,
+    pending_burst: bool,
+    pending_modes_check: bool,
 }
 
 struct ViewEntity {
@@ -183,6 +185,8 @@ fn setup(world: &mut World, res: &mut Resources) {
         modes_badge_lit: false,
         webtransport_api_present: WebTransportAdapter::is_browser_supported(),
         green_tex: badge_green_tex,
+        pending_burst: false,
+        pending_modes_check: false,
     };
 
     // Prime initial baseline snapshot delivery across both links so frame 1 is populated cleanly.
@@ -284,20 +288,35 @@ fn step_network(demo: &mut NetDemoState, p1_axis_x: i8, p1_axis_y: i8) {
     );
 }
 
-fn update_coop(world: &mut World, res: &mut Resources) {
-    let (trigger_burst, move_right, move_left, run_modes) = {
+/// Latch per-frame edge presses once in `PreUpdate` (after `InputPlugin`) so fast 0-tick frames
+/// never drop Space/KeyM and slow multi-tick software WebGPU frames only consume each press once.
+fn latch_input(_: &mut World, res: &mut Resources) {
+    let (burst, modes) = {
         let input = res.get::<InputState>().unwrap();
         (
             input.key_just_pressed(KeyCode::Space),
+            input.key_just_pressed(KeyCode::KeyM),
+        )
+    };
+    let demo = res.get_mut::<NetDemoState>().unwrap();
+    demo.pending_burst |= burst;
+    demo.pending_modes_check |= modes;
+}
+
+fn update_coop(world: &mut World, res: &mut Resources) {
+    let (move_right, move_left) = {
+        let input = res.get::<InputState>().unwrap();
+        (
             input.key_pressed(KeyCode::ArrowRight) || input.key_pressed(KeyCode::KeyD),
             input.key_pressed(KeyCode::ArrowLeft) || input.key_pressed(KeyCode::KeyA),
-            input.key_just_pressed(KeyCode::KeyM),
         )
     };
 
     let mut light_badge = None;
     let (c1_entities, c2_entities) = {
         let demo = res.get_mut::<NetDemoState>().unwrap();
+        let trigger_burst = std::mem::take(&mut demo.pending_burst);
+        let run_modes = std::mem::take(&mut demo.pending_modes_check);
         if trigger_burst {
             demo.burst_ticks_remaining = 10;
         }
@@ -369,6 +388,7 @@ fn main() {
     .add_plugin(InputPlugin)
     .add_plugin(RenderPlugin::default())
     .add_system(Stage::Startup, setup)
+    .add_system(Stage::PreUpdate, latch_input)
     .add_system(Stage::FixedUpdate, update_coop);
     app.run();
 }

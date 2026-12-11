@@ -29,16 +29,16 @@ try {
 
     // 1. Press Space: hides Armor/Helmet on the left composited sprite -> reveals BODY_RED underneath!
     await canvas.click();
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Space', {delay: 80});
     const helmetOff = await read([82, 70, 28, 12], p => count(p, BODY_RED) >= 280 && count(p, HELMET_CYAN) === 0, 'psd-helmet-toggled-off');
 
     // 2. Press ArrowRight: switches right Layout::PsdLayers AnimationPlayer to extracted "Helmet" layer!
-    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight', {delay: 80});
     const rightHelmet = await read([210, 70, 28, 12], p => count(p, HELMET_CYAN) >= 280, 'psd-layers-helmet-clip');
     const rightBodyCleared = await read([204, 92, 40, 18], p => count(p, BODY_RED) === 0, 'psd-layers-body-cleared');
 
     // 3. Press G: toggles include_hidden on the left composited sprite -> magenta GuideGrid appears!
-    await page.keyboard.press('KeyG');
+    await page.keyboard.press('KeyG', {delay: 80});
     const guideShown = await read([76, 70, 40, 40], p => count(p, GUIDE_MAGENTA) >= 1200, 'psd-hidden-guide-shown');
 
     assert.deepEqual(errors, []);

@@ -34,14 +34,14 @@ try {
     // 3. Press Space: Player 1 sends a 10-tick movement burst over WifiJitter -> Hero 1 moves
     //    right on Client 1 AND replicates authoritatively across the jittery link to Client 2!
     await canvas.click();
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Space', {delay: 80});
     const c1Hero1Moved = await read([68, 80, 32, 20], p => count(p, HERO1_CYAN) >= 180, 'coop-c1-hero1-moved');
     const c2Hero1Moved = await read([228, 80, 32, 20], p => count(p, HERO1_CYAN) >= 180, 'coop-c2-hero1-replicated');
     const c2StartCleared = await read([208, 82, 14, 16], p => count(p, HERO1_CYAN) === 0, 'coop-c2-start-cleared');
 
     // 4. Press KeyM: executes deterministic Rollback + Lockstep + Rewind + Shard check inside
     //    browser Wasm and lights the top-center status badge bright green.
-    await page.keyboard.press('KeyM');
+    await page.keyboard.press('KeyM', {delay: 80});
     const modesPassed = await read([148, 12, 24, 12], p => count(p, BADGE_GREEN) >= 200, 'coop-wasm-modes-check-green');
 
     assert.deepEqual(errors, []);

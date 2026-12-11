@@ -67,7 +67,25 @@ fn layered_psd_stages_inspects_edits_places_and_exports_over_stdio() {
         .unwrap();
     fs::write(root.path().join("knight.psd"), &psd).unwrap();
 
-    let mut c = Client::new(root.path(), true);
+    // Deterministic synthetic web player template so scene_export passes on clean CI machines
+    // without requiring a prebuilt target/web-dist/authored_scene bundle.
+    let templates = tempfile::tempdir().unwrap();
+    let web_dir = templates.path().join("web");
+    fs::create_dir(&web_dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(web_dir.join(name), name).unwrap();
+    }
+    fs::write(web_dir.join("authored_scene_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", &web_dir);
+    let mut c = Client::launch(cmd);
 
     // 1. tools/list stays compact (< 32 KiB) with zero hand-wired PSD tools.
     let tools_list = c.rpc("tools/list", json!({}));

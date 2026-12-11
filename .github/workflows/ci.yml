@@ -81,6 +81,11 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked --workspace
 
+      - name: Clippy & tests (native encrypted QUIC TLS 1.3, dedicated server, shard handoff)
+        run: |
+          cargo clippy --locked -p engine_net --features quic --all-targets -- -D warnings
+          cargo test --locked -p engine_net --features quic
+
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
         run: |
           cargo check -p engine --no-default-features --features "sprites,audio"
@@ -261,3 +266,7 @@ jobs:
           cargo test --locked -p engine_ai --features town-example --target wasm32-wasip1 --lib --test decisions
           cargo test --locked -p engine_terrain --target wasm32-wasip1 --test painting
           cargo test --locked -p engine_scene --features terrain --target wasm32-wasip1 --test terrain_live
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib rig2d
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib spline_terrain
+          cargo test --locked -p engine_sprite_import --target wasm32-wasip1 --lib
+          cargo test --locked -p engine_net --target wasm32-wasip1 --lib

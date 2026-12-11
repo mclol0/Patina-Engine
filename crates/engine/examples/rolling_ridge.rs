@@ -30,6 +30,11 @@ struct RidgeRover {
     x: f32,
 }
 
+#[derive(Default)]
+struct PendingInput {
+    toggle_crest: bool,
+}
+
 fn setup(world: &mut World, res: &mut Resources) {
     let assets = res.get_mut::<AssetServer>().unwrap();
     let rover_tex = assets.insert(ImageAsset::solid(12, 10, [248, 178, 56, 255]));
@@ -58,13 +63,26 @@ fn setup(world: &mut World, res: &mut Resources) {
         Transform::from_xy(ROVER_START_X, start_y - ROVER_CLEARANCE),
         RenderLayer::OVERHEAD,
     ));
+    res.insert(PendingInput::default());
+}
+
+/// Latch per-frame edge presses once in `PreUpdate` (after `InputPlugin`) so fast 0-tick frames
+/// never drop Space and slow multi-tick software WebGPU frames never double-toggle the crest.
+fn latch_input(_: &mut World, res: &mut Resources) {
+    let pressed = res
+        .get::<InputState>()
+        .unwrap()
+        .key_just_pressed(KeyCode::Space);
+    res.get_mut::<PendingInput>().unwrap().toggle_crest |= pressed;
 }
 
 fn control(world: &mut World, res: &mut Resources) {
-    let input = res.get::<InputState>().unwrap();
-    let dx = f32::from(input.key_pressed(KeyCode::ArrowRight) || input.key_pressed(KeyCode::KeyD))
-        - f32::from(input.key_pressed(KeyCode::ArrowLeft) || input.key_pressed(KeyCode::KeyA));
-    let toggle_crest = input.key_just_pressed(KeyCode::Space);
+    let dx = {
+        let input = res.get::<InputState>().unwrap();
+        f32::from(input.key_pressed(KeyCode::ArrowRight) || input.key_pressed(KeyCode::KeyD))
+            - f32::from(input.key_pressed(KeyCode::ArrowLeft) || input.key_pressed(KeyCode::KeyA))
+    };
+    let toggle_crest = std::mem::take(&mut res.get_mut::<PendingInput>().unwrap().toggle_crest);
 
     let mut evaluated = None;
     for (ridge, terrain) in world
@@ -111,6 +129,7 @@ fn main() {
     .add_plugin(RenderPlugin::default())
     .add_plugin(SplineTerrain2dPlugin)
     .add_system(Stage::Startup, setup)
+    .add_system(Stage::PreUpdate, latch_input)
     .add_system(Stage::FixedUpdate, control);
     app.run();
 }

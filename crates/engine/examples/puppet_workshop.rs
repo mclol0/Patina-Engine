@@ -21,6 +21,11 @@ const PUPPET_ROOT: Vec2 = Vec2::new(150.0, 124.0);
 struct PuppetActor;
 struct IkMarker;
 
+#[derive(Default)]
+struct PendingInput {
+    swap_tool: bool,
+}
+
 fn setup(world: &mut World, res: &mut Resources) {
     let assets = res.get_mut::<AssetServer>().unwrap();
     let floor = assets.insert(ImageAsset::solid(220, 12, [44, 58, 72, 255]));
@@ -49,15 +54,34 @@ fn setup(world: &mut World, res: &mut Resources) {
         ),
         RenderLayer::OVERHEAD,
     ));
+    res.insert(PendingInput::default());
+}
+
+/// Latch per-frame edge presses once in `PreUpdate` (after `InputPlugin`) so fast 0-tick frames
+/// never drop Space and slow multi-tick software WebGPU frames never double-toggle the swap.
+fn latch_input(_: &mut World, res: &mut Resources) {
+    let pressed = res
+        .get::<InputState>()
+        .unwrap()
+        .key_just_pressed(KeyCode::Space);
+    res.get_mut::<PendingInput>().unwrap().swap_tool |= pressed;
 }
 
 fn control(world: &mut World, res: &mut Resources) {
-    let input = res.get::<InputState>().unwrap();
-    let dx = f32::from(input.key_pressed(KeyCode::ArrowRight) || input.key_pressed(KeyCode::KeyD))
-        - f32::from(input.key_pressed(KeyCode::ArrowLeft) || input.key_pressed(KeyCode::KeyA));
-    let dy = f32::from(input.key_pressed(KeyCode::ArrowDown) || input.key_pressed(KeyCode::KeyS))
-        - f32::from(input.key_pressed(KeyCode::ArrowUp) || input.key_pressed(KeyCode::KeyW));
-    let swap = input.key_just_pressed(KeyCode::Space);
+    let (dx, dy) = {
+        let input = res.get::<InputState>().unwrap();
+        (
+            f32::from(input.key_pressed(KeyCode::ArrowRight) || input.key_pressed(KeyCode::KeyD))
+                - f32::from(
+                    input.key_pressed(KeyCode::ArrowLeft) || input.key_pressed(KeyCode::KeyA),
+                ),
+            f32::from(input.key_pressed(KeyCode::ArrowDown) || input.key_pressed(KeyCode::KeyS))
+                - f32::from(
+                    input.key_pressed(KeyCode::ArrowUp) || input.key_pressed(KeyCode::KeyW),
+                ),
+        )
+    };
+    let swap = std::mem::take(&mut res.get_mut::<PendingInput>().unwrap().swap_tool);
 
     let mut target_world = None;
     for (_, rig) in world.query::<(&PuppetActor, &mut Rig2dConfig)>().iter() {
@@ -104,6 +128,7 @@ fn main() {
     .add_plugin(RenderPlugin::default())
     .add_plugin(Rig2dPlugin)
     .add_system(Stage::Startup, setup)
+    .add_system(Stage::PreUpdate, latch_input)
     .add_system(Stage::FixedUpdate, control);
     app.run();
 }

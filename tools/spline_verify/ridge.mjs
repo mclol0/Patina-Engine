@@ -31,7 +31,7 @@ try {
 
     // 3. Press Space to sculpt the central spline crest upward (-18 -> -46):
     //    both the green grass cap (y~64..74) and the rover riding on it (y~54..64) rise live!
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Space', {delay: 80});
     const capRaised = await read([144, 62, 32, 16], p => count(p, CAP_GREEN) >= 160, 'spline-cap-raised');
     const roverRaised = await read([148, 48, 24, 22], p => count(p, ROVER_AMBER) >= 80, 'rover-lifted-with-crest');
 

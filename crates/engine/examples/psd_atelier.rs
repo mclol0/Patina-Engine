@@ -29,6 +29,10 @@ struct AtelierState {
     show_helmet: bool,
     include_hidden: bool,
     right_helmet_clip: bool,
+    pending_toggle_helmet: bool,
+    pending_toggle_hidden: bool,
+    pending_to_helmet: bool,
+    pending_to_body: bool,
 }
 
 struct CompositePreview;
@@ -174,10 +178,16 @@ fn setup(world: &mut World, res: &mut Resources) {
         show_helmet: true,
         include_hidden: false,
         right_helmet_clip: false,
+        pending_toggle_helmet: false,
+        pending_toggle_hidden: false,
+        pending_to_helmet: false,
+        pending_to_body: false,
     });
 }
 
-fn control(world: &mut World, res: &mut Resources) {
+/// Latch per-frame edge inputs once in `PreUpdate` (after `InputPlugin`) so fast 0-tick frames
+/// never drop presses and slow multi-tick software WebGPU frames never double-toggle them.
+fn latch_input(_: &mut World, res: &mut Resources) {
     let (toggle_helmet, toggle_hidden, to_helmet, to_body) = {
         let input = res.get::<InputState>().unwrap();
         (
@@ -187,11 +197,22 @@ fn control(world: &mut World, res: &mut Resources) {
             input.key_just_pressed(KeyCode::ArrowLeft) || input.key_just_pressed(KeyCode::KeyA),
         )
     };
+    let state = res.get_mut::<AtelierState>().unwrap();
+    state.pending_toggle_helmet |= toggle_helmet;
+    state.pending_toggle_hidden |= toggle_hidden;
+    state.pending_to_helmet |= to_helmet;
+    state.pending_to_body |= to_body;
+}
 
+fn control(world: &mut World, res: &mut Resources) {
     let mut recomposite = None;
     let mut switch_clip: Option<&'static str> = None;
     {
         let state = res.get_mut::<AtelierState>().unwrap();
+        let toggle_helmet = std::mem::take(&mut state.pending_toggle_helmet);
+        let toggle_hidden = std::mem::take(&mut state.pending_toggle_hidden);
+        let to_helmet = std::mem::take(&mut state.pending_to_helmet);
+        let to_body = std::mem::take(&mut state.pending_to_body);
         if toggle_helmet {
             state.show_helmet = !state.show_helmet;
             recomposite = Some(
@@ -256,6 +277,7 @@ fn main() {
     .add_plugin(RenderPlugin::default())
     .add_plugin(SpriteAnimationPlugin)
     .add_system(Stage::Startup, setup)
+    .add_system(Stage::PreUpdate, latch_input)
     .add_system(Stage::FixedUpdate, control);
     app.run();
 }
