@@ -4,13 +4,47 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 const BYTES: u64 = 16;
+const WINDOW: usize = 60;
+
+/// The last 60 completed GPU durations. A reset also drops the readback that is still in flight,
+/// so a capture that skips warm-up frames never sees a sample encoded before the reset.
+#[derive(Default)]
+struct SampleWindow {
+    samples: std::collections::VecDeque<u64>,
+    discard_in_flight: bool,
+}
+impl SampleWindow {
+    fn push(&mut self, ns: u64) {
+        if std::mem::take(&mut self.discard_in_flight) {
+            return;
+        }
+        if self.samples.len() == WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ns);
+    }
+    fn reset(&mut self, in_flight: bool) {
+        self.samples.clear();
+        self.discard_in_flight = in_flight;
+    }
+    fn latest(&self) -> Option<u64> {
+        self.samples.back().copied()
+    }
+    fn p95(&self) -> Option<(usize, u64)> {
+        let mut samples: Vec<u64> = self.samples.iter().copied().collect();
+        samples.sort_unstable();
+        let rank = (samples.len() * 95).div_ceil(100).checked_sub(1)?;
+        Some((samples.len(), samples[rank]))
+    }
+}
+
 pub(crate) struct FrameTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
     completion: Arc<AtomicU8>,
     pending: bool,
-    samples: std::collections::VecDeque<u64>,
+    samples: SampleWindow,
 }
 impl FrameTimer {
     pub(crate) fn new(device: &wgpu::Device) -> Option<Self> {
@@ -46,13 +80,14 @@ impl FrameTimer {
         })
     }
     pub(crate) fn latest_ns(&self) -> Option<u64> {
-        self.samples.back().copied()
+        self.samples.latest()
     }
     pub(crate) fn p95_ns(&self) -> Option<(usize, u64)> {
-        let mut samples: Vec<u64> = self.samples.iter().copied().collect();
-        samples.sort_unstable();
-        let rank = (samples.len() * 95).div_ceil(100).checked_sub(1)?;
-        Some((samples.len(), samples[rank]))
+        self.samples.p95()
+    }
+    /// Start a new measurement window with the next submission.
+    pub(crate) fn reset_window(&mut self) {
+        self.samples.reset(self.pending);
     }
     pub(crate) fn begin(
         &mut self,
@@ -74,16 +109,13 @@ impl FrameTimer {
                         if let Some(delta) = end.checked_sub(start) {
                             let ns = (delta as f64 * f64::from(queue.get_timestamp_period()))
                                 .round() as u64;
-                            if self.samples.len() == 60 {
-                                self.samples.pop_front();
-                            }
-                            self.samples.push_back(ns);
+                            self.samples.push(ns);
                         }
                     }
                     self.read.unmap();
                 }
                 _ => {
-                    self.samples.clear();
+                    self.samples.reset(false);
                 }
             }
             self.pending = false;
@@ -114,5 +146,40 @@ impl FrameTimer {
         self.read.map_async(wgpu::MapMode::Read, .., move |r| {
             flag.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SampleWindow;
+
+    #[test]
+    fn window_keeps_the_last_sixty_samples() {
+        let mut window = SampleWindow::default();
+        for ns in 1..=70 {
+            window.push(ns);
+        }
+        assert_eq!(window.latest(), Some(70));
+        assert_eq!(window.p95(), Some((60, 67)));
+    }
+
+    #[test]
+    fn reset_drops_warm_up_and_the_in_flight_sample() {
+        let mut window = SampleWindow::default();
+        window.push(90_000_000);
+        window.reset(true);
+        window.push(80_000_000); // encoded before the reset, completed after it
+        assert_eq!(window.p95(), None);
+        window.push(10_000_000);
+        assert_eq!(window.p95(), Some((1, 10_000_000)));
+    }
+
+    #[test]
+    fn reset_without_a_pending_readback_keeps_the_next_sample() {
+        let mut window = SampleWindow::default();
+        window.push(5);
+        window.reset(false);
+        window.push(7);
+        assert_eq!(window.latest(), Some(7));
     }
 }

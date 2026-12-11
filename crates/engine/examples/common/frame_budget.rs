@@ -7,6 +7,8 @@ use engine::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+const WARM_UP_FRAMES: u32 = 65;
+
 pub fn install(app: &mut App, scene: &'static str, required: &'static [&'static str]) {
     app.insert_resource(FrameProfiler::default());
     let mut presented = 0u32;
@@ -14,12 +16,20 @@ pub fn install(app: &mut App, scene: &'static str, required: &'static [&'static 
         let Some(stats) = render
             .get::<RenderFrameStats>()
             .filter(|stats| stats.rendered)
+            .cloned()
         else {
             return;
         };
         presented = presented.saturating_add(1);
+        // The CPU capture covers the last 60 of 125 presented frames. Restart the GPU window at
+        // the same point so shader compilation and first uploads stay out of both measurements.
+        if presented == WARM_UP_FRAMES
+            && let Some(renderer) = render.get_mut::<Renderer>()
+        {
+            renderer.reset_gpu_window();
+        }
         if presented == 125 {
-            let record = receipt(scene, required, world, resources, render, stats);
+            let record = receipt(scene, required, world, resources, render, &stats);
             engine::log::info!("PATINA_FRAME_BUDGET {record}");
         }
     });

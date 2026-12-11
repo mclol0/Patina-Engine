@@ -302,6 +302,14 @@ impl Renderer {
         self.timer.as_ref()?.p95_ns()
     }
 
+    /// Start a new GPU timing window so a capture that skips warm-up frames measures only later frames.
+    #[cfg(feature = "profiling")]
+    pub fn reset_gpu_window(&mut self) {
+        if let Some(timer) = self.timer.as_mut() {
+            timer.reset_window();
+        }
+    }
+
     /// Device context (create external targets on `gpu().device`).
     pub fn gpu(&self) -> &GpuContext {
         &self.gpu

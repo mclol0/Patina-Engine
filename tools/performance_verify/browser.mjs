@@ -31,6 +31,8 @@ try{
     await mkdir(dir,{recursive:true});await writeFile(resolve(dir,name+'-'+backend+'.json'),JSON.stringify(r,null,2)+'\n');
     assert.equal(r.scene,name);assert.equal(r.cpu.profile,'browser-'+backend);assert.ok(r.frame.draw_calls>0);
     if (r.gpu_timestamp_available) assert.ok(r.gpu_frame_ns>0, "GPU timestamp never completed");
+    // A sparse window would turn the p95 into the maximum of a few samples, or let two fast samples pass.
+    if (r.gpu_window) assert.ok(r.gpu_window.samples>=10,'too few completed GPU samples: '+JSON.stringify(r.gpu_window));
     if (r.gpu_window) assert.ok(r.gpu_window.p95_us<=r.gpu_window.limit_us,JSON.stringify(r.gpu_window));
     if (backend==="webgl2") assert.equal(r.gpu_frame_ns,null);
     assert.deepEqual(r.cpu.breaches,[]);console.log(JSON.stringify({scene:name,backend,frame:r.cpu.frame,adapter:r.browser.adapter}));
