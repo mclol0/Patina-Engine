@@ -36,6 +36,7 @@
 
 pub mod camera3d;
 pub mod cluster;
+pub mod culling;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
@@ -49,10 +50,16 @@ pub use cluster::{
     CLUSTER_Z, ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d,
     PointLightTable3d, assign_clusters_cpu, cluster_index,
 };
+pub use culling::{
+    CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
+    FrustumPlanes3d, IndirectBatch3d, MAX_CULL_OBJECTS_3D, cull_objects_cpu,
+    world_bounding_sphere_from_model,
+};
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{
-    GlbAsset3d, GlbError, GlbPrimitive3d, MAX_GLB_BYTES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES,
-    MAX_GLB_VERTICES, encode_glb, parse_glb,
+    GlbAsset3d, GlbError, GlbImageRgba8, GlbMaterialTextures3d, GlbPrimitive3d, MAX_GLB_BYTES,
+    MAX_GLB_IMAGE_BYTES, MAX_GLB_IMAGE_DIM, MAX_GLB_IMAGES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES,
+    MAX_GLB_VERTICES, encode_glb, encode_glb_with_textures, parse_glb,
 };
 pub use ibl::ShIrradianceL2;
 pub use renderer3d::{

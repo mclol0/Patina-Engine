@@ -27,6 +27,10 @@ use crate::cluster::{
     ClusterCullUniform3d, ClusterMasks3d, MAX_POINT_LIGHTS_3D, PointLightGpu3d, PointLightTable3d,
     assign_clusters_cpu,
 };
+use crate::culling::{
+    CullObjectGpu3d, CullObjectTable3d, FRUSTUM_CULL_COMPUTE_WGSL, FrustumCullUniform3d,
+    FrustumPlanes3d, IndirectBatch3d, cull_objects_cpu, world_bounding_sphere_from_model,
+};
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::ShIrradianceL2;
 use crate::skinning::SkinPalette3d;
@@ -76,6 +80,21 @@ impl RenderFeature for CoreForwardPlus3dFeature {
                 },
                 DeclaredPass {
                     name: "cluster_cull_cpu_3d".to_owned(),
+                    kind: PassKind::Transfer,
+                    required_tier: GpuTier::Tier0WebGl2Compat,
+                    ..DeclaredPass::default()
+                },
+                DeclaredPass {
+                    name: "frustum_cull_compute_3d".to_owned(),
+                    kind: PassKind::Compute,
+                    required_tier: GpuTier::Tier1WebGpuCore,
+                    requires_compute: true,
+                    requires_storage_buffers: true,
+                    fallback_pass: Some("frustum_cull_cpu_3d".to_owned()),
+                    ..DeclaredPass::default()
+                },
+                DeclaredPass {
+                    name: "frustum_cull_cpu_3d".to_owned(),
                     kind: PassKind::Transfer,
                     required_tier: GpuTier::Tier0WebGl2Compat,
                     ..DeclaredPass::default()
@@ -522,6 +541,8 @@ pub struct Renderer3dConfig {
     pub msaa_samples: u32,
     /// Force the CPU/uniform `Tier0` cluster culling path even on `Tier1+` adapters (for parity testing).
     pub force_cpu_clusters: bool,
+    /// Force the CPU frustum-culling fallback even on `Tier1+` indirect-draw adapters (for parity testing).
+    pub force_cpu_culling: bool,
     /// Optional explicit [`ResourceTableMode`] override for material textures (for cross-lowering testing).
     pub force_table_mode: Option<ResourceTableMode>,
     /// Optional swapchain surface format for browser/window presentation.
@@ -539,6 +560,7 @@ impl Default for Renderer3dConfig {
             enable_bloom: true,
             msaa_samples: 1,
             force_cpu_clusters: false,
+            force_cpu_culling: false,
             force_table_mode: None,
             present_format: None,
         }
@@ -556,6 +578,10 @@ pub struct Frame3dStats {
     pub msaa_samples: u32,
     /// Whether GPU `@compute` froxel light culling ran (`true` on Tier1+, `false` on Tier0).
     pub used_compute_clusters: bool,
+    /// Whether GPU `@compute` frustum culling + `draw_indexed_indirect` ran (`true` on Tier1+, `false` on Tier0).
+    pub used_gpu_frustum_culling: bool,
+    /// Items culled on the CPU frustum-cull fallback path (`0` when GPU-driven indirect culling runs).
+    pub cpu_culled_items: u32,
     /// Whether the `DirectionalShadow3dFeature` depth pass ran.
     pub shadows_enabled: bool,
     /// Whether the `CelOutline3dFeature` inverted-hull pass ran.
@@ -1768,6 +1794,8 @@ struct UploadedMesh3d {
     vertex_buf: BufferHandle,
     index_buf: BufferHandle,
     index_count: u32,
+    local_bound_center: [f32; 3],
+    local_bound_radius: f32,
 }
 
 #[derive(Debug)]
@@ -1782,6 +1810,17 @@ struct MaterialTextureSetEntry {
 #[derive(Debug)]
 struct ComputeClusterResources {
     cull_uniform_buf: BufferHandle,
+    cull_bgl: engine_gpu::BindGroupLayoutHandle,
+    cull_bg: BindGroupHandle,
+    cull_shader: ShaderHandle,
+    cull_pipeline: ComputePipelineHandle,
+}
+
+#[derive(Debug)]
+struct ComputeFrustumCullResources {
+    cull_uniform_buf: BufferHandle,
+    cull_objects_buf: BufferHandle,
+    indirect_draws_buf: BufferHandle,
     cull_bgl: engine_gpu::BindGroupLayoutHandle,
     cull_bg: BindGroupHandle,
     cull_shader: ShaderHandle,
@@ -1885,6 +1924,7 @@ pub struct Renderer3d {
     tonemap_present_pipeline: Option<RenderPipelineHandle>,
 
     compute_clusters: Option<ComputeClusterResources>,
+    compute_frustum_cull: Option<ComputeFrustumCullResources>,
     meshes: Vec<UploadedMesh3d>,
 }
 
@@ -1920,6 +1960,10 @@ impl Renderer3d {
         let use_compute_clusters = !config.force_cpu_clusters
             && gpu.capabilities().has_compute
             && gpu.capabilities().has_storage_buffers;
+        let use_gpu_frustum_culling = !config.force_cpu_culling
+            && gpu.capabilities().has_compute
+            && gpu.capabilities().has_storage_buffers
+            && gpu.capabilities().has_indirect_draw;
 
         let used_hdr_float = gpu.capabilities().has_hdr_render_targets;
         let hdr_format = if used_hdr_float {
@@ -2915,6 +2959,102 @@ impl Renderer3d {
             None
         };
 
+        // 8b. Compute frustum culling + draw_indexed_indirect resources (Tier1+ only)
+        let compute_frustum_cull = if use_gpu_frustum_culling {
+            let cull_uniform_buf = gpu.create_buffer_init(
+                "frustum_cull_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&FrustumCullUniform3d::default()),
+            )?;
+            let cull_objects_buf = gpu.create_buffer_init(
+                "frustum_cull_objects_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&CullObjectTable3d::default()),
+            )?;
+            let indirect_draws_buf = gpu.create_buffer_init(
+                "indirect_draws_3d",
+                BufferUsage::STORAGE
+                    | BufferUsage::INDIRECT
+                    | BufferUsage::COPY_SRC
+                    | BufferUsage::COPY_DST,
+                bytemuck::bytes_of(&IndirectBatch3d::default()),
+            )?;
+            let cull_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "frustum_cull_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::COMPUTE,
+                        kind: BindingKind::StorageBufferReadWrite,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let cull_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "frustum_cull_bg_3d".to_owned(),
+                layout: cull_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: cull_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: cull_objects_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: indirect_draws_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let cull_shader = gpu.create_shader(&ShaderDesc {
+                label: "frustum_cull_compute_3d".to_owned(),
+                wgsl: FRUSTUM_CULL_COMPUTE_WGSL.to_owned(),
+            })?;
+            let cull_pipeline = gpu.create_compute_pipeline(&ComputePipelineDesc {
+                label: "frustum_cull_pipeline_3d".to_owned(),
+                shader: cull_shader,
+                entry_point: "cs_frustum_cull".to_owned(),
+                bind_group_layouts: vec![cull_bgl],
+            })?;
+            Some(ComputeFrustumCullResources {
+                cull_uniform_buf,
+                cull_objects_buf,
+                indirect_draws_buf,
+                cull_bgl,
+                cull_bg,
+                cull_shader,
+                cull_pipeline,
+            })
+        } else {
+            None
+        };
+
         // 9. Declared TonemapPass pipelines (HDR + optional bloom -> LDR offscreen + swapchain)
         let tonemap_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "tonemap_bgl_3d".to_owned(),
@@ -3069,6 +3209,7 @@ impl Renderer3d {
             tonemap_ldr_pipeline,
             tonemap_present_pipeline,
             compute_clusters,
+            compute_frustum_cull,
             meshes: Vec::new(),
         })
     }
@@ -3103,10 +3244,13 @@ impl Renderer3d {
         let slot = u32::try_from(self.meshes.len()).map_err(|_| GpuError::ArithmeticOverflow {
             context: "upload_mesh::mesh_slot",
         })?;
+        let (local_bound_center, local_bound_radius) = mesh.bounding_sphere();
         self.meshes.push(UploadedMesh3d {
             vertex_buf,
             index_buf,
             index_count,
+            local_bound_center,
+            local_bound_radius,
         });
         Ok(MeshHandle3d(slot))
     }
@@ -3232,6 +3376,15 @@ impl Renderer3d {
         self.cluster_masks_buf
     }
 
+    /// Returns the GPU indirect draw buffer written by `@compute` frustum culling (`Some` on `Tier1+`,
+    /// `None` on `Tier0` or when `force_cpu_culling` is enabled).
+    #[must_use]
+    pub fn indirect_draws_buffer(&self) -> Option<BufferHandle> {
+        self.compute_frustum_cull
+            .as_ref()
+            .map(|c| c.indirect_draws_buf)
+    }
+
     /// Renders `scene` into the offscreen LDR texture and optionally presents to `surface`.
     ///
     /// Returns frame statistics plus optional [`FrameTimings`] (native GPU timestamps when
@@ -3267,17 +3420,38 @@ impl Renderer3d {
         }
         gpu.write_buffer(self.light_table_buf, 0, bytemuck::bytes_of(&light_table))?;
 
-        // 2. Pack camera-relative ObjectTable3d + DynamicBufferRing instance indices.
+        // 2. Pack camera-relative ObjectTable3d + CullObjectTable3d + DynamicBufferRing instance indices.
         let max_objs = usize::try_from(MAX_OBJECTS_3D).unwrap_or(64);
         let active_item_count = scene.items.len().min(max_objs);
+        let active_items_u32 = u32::try_from(active_item_count).unwrap_or(0);
         let mut object_table = ObjectTable3d::default();
+        let mut cull_objects = CullObjectTable3d::default();
         let mut instance_indices = Vec::with_capacity(active_item_count);
         for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+            let mesh = self
+                .meshes
+                .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    field: "DrawItem3d.mesh",
+                    detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                })?;
             let model: Mat4 = scene.camera.model_matrix_camera_relative(
                 item.position_world,
                 item.rotation_y_radians,
                 item.scale,
             );
+            cull_objects.items[i] = CullObjectGpu3d {
+                sphere_center_radius: world_bounding_sphere_from_model(
+                    mesh.local_bound_center,
+                    mesh.local_bound_radius,
+                    model,
+                    item.skin_joint_base.is_some(),
+                ),
+                index_count: mesh.index_count,
+                has_outline: u32::from(item.material.outline_width > 0.0),
+                _pad0: 0,
+                _pad1: 0,
+            };
             let nmat = normal_matrix_from_model(model);
             let mat = item.material;
             let style_f = match mat.style {
@@ -3514,6 +3688,30 @@ impl Renderer3d {
             gpu.write_buffer(self.cluster_masks_buf, 0, bytemuck::bytes_of(&masks))?;
         }
 
+        // 4b. Frustum culling inputs (Tier1+ GPU @compute -> indirect buffer; Tier0 CPU fallback).
+        let frustum_planes = FrustumPlanes3d::from_view_proj(view_proj);
+        let cpu_cull_batch = if let Some(fcull) = &self.compute_frustum_cull {
+            let fcull_u = FrustumCullUniform3d {
+                planes: frustum_planes.planes,
+                item_count: active_items_u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            gpu.write_buffer(fcull.cull_uniform_buf, 0, bytemuck::bytes_of(&fcull_u))?;
+            gpu.write_buffer(fcull.cull_objects_buf, 0, bytemuck::bytes_of(&cull_objects))?;
+            None
+        } else {
+            Some(cull_objects_cpu(
+                &frustum_planes,
+                &cull_objects,
+                active_items_u32,
+            ))
+        };
+        let cpu_culled_items = cpu_cull_batch.as_ref().map_or(0, |batch| {
+            active_items_u32.saturating_sub(batch.visible_forward_count(active_item_count))
+        });
+
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
@@ -3581,6 +3779,16 @@ impl Renderer3d {
             })?;
         }
 
+        // Pass B2: Tier1+ @compute frustum culling -> IndirectBatch3d (DrawIndexedIndirectArgs)
+        if let Some(fcull) = &self.compute_frustum_cull {
+            enc.compute_pass(gpu, "frustum_cull_3d", |cpass| {
+                cpass.set_pipeline(fcull.cull_pipeline)?;
+                cpass.set_bind_group(0, fcull.cull_bg)?;
+                cpass.dispatch(1, 1, 1)?;
+                Ok(())
+            })?;
+        }
+
         // Pass C: Forward+ HDR pass (procedural sky + textured PBR & Cel meshes + optional MSAA 4x resolve)
         let forward_color_attachment = if let Some(msaa_tex) = self.hdr_msaa_tex {
             ColorAttachment::clear_texture_msaa(msaa_tex, self.hdr_color_tex, ClearColor::BLACK)
@@ -3611,6 +3819,11 @@ impl Renderer3d {
             }
             if let Some(ring_slice) = instance_slice {
                 for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                    if let Some(cpu_batch) = &cpu_cull_batch
+                        && cpu_batch.forward[i].instance_count == 0
+                    {
+                        continue;
+                    }
                     if !self.use_binding_array_materials {
                         let mat_set = self
                             .material_sets
@@ -3632,16 +3845,24 @@ impl Renderer3d {
                             field: "DrawItem3d.mesh",
                             detail: format!("unknown MeshHandle3d({})", item.mesh.0),
                         })?;
+                    let i_u32 = u32::try_from(i).unwrap_or(0);
                     let inst_off = ring_slice
                         .offset
-                        .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
+                        .checked_add(u64::from(i_u32).saturating_mul(4))
                         .ok_or(GpuError::ArithmeticOverflow {
                             context: "forward_pass::instance_offset",
                         })?;
                     pass.set_vertex_buffer(0, mesh.vertex_buf)?;
                     pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
                     pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    if let Some(fcull) = &self.compute_frustum_cull {
+                        pass.draw_indexed_indirect(
+                            fcull.indirect_draws_buf,
+                            IndirectBatch3d::forward_offset_bytes(i_u32),
+                        )?;
+                    } else {
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
                     forward_draws += 1;
                 }
             }
@@ -3658,6 +3879,11 @@ impl Renderer3d {
                     if item.material.outline_width <= 0.0 {
                         continue;
                     }
+                    if let Some(cpu_batch) = &cpu_cull_batch
+                        && cpu_batch.outline[i].instance_count == 0
+                    {
+                        continue;
+                    }
                     let mesh = self
                         .meshes
                         .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
@@ -3665,16 +3891,24 @@ impl Renderer3d {
                             field: "DrawItem3d.mesh",
                             detail: format!("unknown MeshHandle3d({})", item.mesh.0),
                         })?;
+                    let i_u32 = u32::try_from(i).unwrap_or(0);
                     let inst_off = ring_slice
                         .offset
-                        .checked_add(u64::try_from(i).unwrap_or(0).saturating_mul(4))
+                        .checked_add(u64::from(i_u32).saturating_mul(4))
                         .ok_or(GpuError::ArithmeticOverflow {
                             context: "outline_pass::instance_offset",
                         })?;
                     pass.set_vertex_buffer(0, mesh.vertex_buf)?;
                     pass.set_vertex_buffer_slice(1, ring_slice.buffer, inst_off, Some(4))?;
                     pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    if let Some(fcull) = &self.compute_frustum_cull {
+                        pass.draw_indexed_indirect(
+                            fcull.indirect_draws_buf,
+                            IndirectBatch3d::outline_offset_bytes(i_u32),
+                        )?;
+                    } else {
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
                     outline_draws += 1;
                 }
             }
@@ -3786,6 +4020,8 @@ impl Renderer3d {
                 resource_table_mode: self.texture_table.mode(),
                 msaa_samples: self.active_msaa_samples,
                 used_compute_clusters: self.use_compute_clusters,
+                used_gpu_frustum_culling: self.compute_frustum_cull.is_some(),
+                cpu_culled_items,
                 shadows_enabled,
                 cel_outlines_enabled,
                 bloom_enabled,
@@ -3807,6 +4043,15 @@ impl Renderer3d {
         for m in self.meshes.drain(..) {
             gpu.destroy_buffer(m.vertex_buf)?;
             gpu.destroy_buffer(m.index_buf)?;
+        }
+        if let Some(fc) = self.compute_frustum_cull.take() {
+            gpu.destroy_compute_pipeline(fc.cull_pipeline)?;
+            gpu.destroy_shader(fc.cull_shader)?;
+            gpu.destroy_bind_group(fc.cull_bg)?;
+            gpu.destroy_bind_group_layout(fc.cull_bgl)?;
+            gpu.destroy_buffer(fc.indirect_draws_buf)?;
+            gpu.destroy_buffer(fc.cull_objects_buf)?;
+            gpu.destroy_buffer(fc.cull_uniform_buf)?;
         }
         if let Some(c) = self.compute_clusters.take() {
             gpu.destroy_compute_pipeline(c.cull_pipeline)?;
@@ -4216,6 +4461,85 @@ mod shader_contract_tests {
             .assert_struct_layout::<ClusterMasks3d>("ClusterMasks3d", cluster_fields)
             .unwrap();
 
+        let frustum_cull_val = validate_contract(&ShaderContract {
+            name: "frustum_cull_compute_3d".to_owned(),
+            tier: ShaderTier::WebGpuCore,
+            wgsl: FRUSTUM_CULL_COMPUTE_WGSL.to_owned(),
+            entry_points: vec![EntryPointSpec::new(ShaderStage::Compute, "cs_frustum_cull")],
+            fallback_shader: Some("cull_objects_cpu".to_owned()),
+            ..ShaderContract::default()
+        })
+        .expect("frustum_cull_compute_3d must validate for Tier1+");
+        frustum_cull_val
+            .assert_struct_layout::<FrustumCullUniform3d>(
+                "FrustumCullUniform3d",
+                &[
+                    ("planes", offset_of!(FrustumCullUniform3d, planes)),
+                    ("item_count", offset_of!(FrustumCullUniform3d, item_count)),
+                    ("_pad0", offset_of!(FrustumCullUniform3d, _pad0)),
+                    ("_pad1", offset_of!(FrustumCullUniform3d, _pad1)),
+                    ("_pad2", offset_of!(FrustumCullUniform3d, _pad2)),
+                ],
+            )
+            .unwrap();
+        frustum_cull_val
+            .assert_struct_layout::<CullObjectGpu3d>(
+                "CullObjectGpu3d",
+                &[
+                    (
+                        "sphere_center_radius",
+                        offset_of!(CullObjectGpu3d, sphere_center_radius),
+                    ),
+                    ("index_count", offset_of!(CullObjectGpu3d, index_count)),
+                    ("has_outline", offset_of!(CullObjectGpu3d, has_outline)),
+                    ("_pad0", offset_of!(CullObjectGpu3d, _pad0)),
+                    ("_pad1", offset_of!(CullObjectGpu3d, _pad1)),
+                ],
+            )
+            .unwrap();
+        frustum_cull_val
+            .assert_struct_layout::<CullObjectTable3d>(
+                "CullObjectTable3d",
+                &[("items", offset_of!(CullObjectTable3d, items))],
+            )
+            .unwrap();
+        frustum_cull_val
+            .assert_struct_layout::<engine_gpu::DrawIndexedIndirectArgs>(
+                "DrawIndexedIndirectArgsGpu",
+                &[
+                    (
+                        "index_count",
+                        offset_of!(engine_gpu::DrawIndexedIndirectArgs, index_count),
+                    ),
+                    (
+                        "instance_count",
+                        offset_of!(engine_gpu::DrawIndexedIndirectArgs, instance_count),
+                    ),
+                    (
+                        "first_index",
+                        offset_of!(engine_gpu::DrawIndexedIndirectArgs, first_index),
+                    ),
+                    (
+                        "base_vertex",
+                        offset_of!(engine_gpu::DrawIndexedIndirectArgs, base_vertex),
+                    ),
+                    (
+                        "first_instance",
+                        offset_of!(engine_gpu::DrawIndexedIndirectArgs, first_instance),
+                    ),
+                ],
+            )
+            .unwrap();
+        frustum_cull_val
+            .assert_struct_layout::<IndirectBatch3d>(
+                "IndirectBatch3d",
+                &[
+                    ("forward", offset_of!(IndirectBatch3d, forward)),
+                    ("outline", offset_of!(IndirectBatch3d, outline)),
+                ],
+            )
+            .unwrap();
+
         let fwd_storage_val = validate_contract(&ShaderContract {
             name: "forward_plus_storage_3d".to_owned(),
             tier: ShaderTier::WebGpuCore,
@@ -4252,7 +4576,7 @@ mod shader_contract_tests {
 
 /// Pinned 64-bit FNV-1a digest of the serialized 3D feature plan and CPU cluster masks,
 /// proven identical on both 64-bit native (`usize::BITS == 64`) and 32-bit Wasm (`usize::BITS == 32`).
-pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0x7d89_47ec_c6fc_f2d5;
+pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0x448f_940e_c9ef_8365;
 
 /// Computes the deterministic cross-width golden digest over the compiled 5-feature 3D plan
 /// JSON bytes and little-endian `ClusterMasks3d` words (pointer-width clean).
@@ -4395,9 +4719,19 @@ mod cross_width_and_feature_tests {
                     .contains(&"cluster_cull_cpu_3d".to_owned())
             );
             assert!(
+                p0.pass_plan
+                    .active_passes
+                    .contains(&"frustum_cull_cpu_3d".to_owned())
+            );
+            assert!(
                 p3.pass_plan
                     .active_passes
                     .contains(&"cluster_cull_compute_3d".to_owned())
+            );
+            assert!(
+                p3.pass_plan
+                    .active_passes
+                    .contains(&"frustum_cull_compute_3d".to_owned())
             );
             assert_eq!(
                 p0.pass_plan.active_passes.last().map(String::as_str),

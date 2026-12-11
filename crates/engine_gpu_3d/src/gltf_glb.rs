@@ -16,6 +16,7 @@ use crate::skinning::{
     AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
     pack_joint_indices, pack_joint_weights,
 };
+use crate::textures::PbrTextureSet;
 
 /// Explicit policy cap on total `.glb` input byte length (`64 MiB`).
 pub const MAX_GLB_BYTES: u64 = 64 * 1024 * 1024;
@@ -25,6 +26,12 @@ pub const MAX_GLB_JSON_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_GLB_VERTICES: u32 = 250_000;
 /// Explicit policy cap on indices per imported primitive.
 pub const MAX_GLB_INDICES: u32 = 1_000_000;
+/// Explicit policy cap on embedded images per `.glb` file.
+pub const MAX_GLB_IMAGES: u32 = 64;
+/// Explicit policy cap on decoded embedded image width/height (`2048` px).
+pub const MAX_GLB_IMAGE_DIM: u32 = 2048;
+/// Explicit policy cap on decoded RGBA8 bytes per embedded image (`16 MiB`).
+pub const MAX_GLB_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -106,7 +113,33 @@ impl fmt::Display for GlbError {
 
 impl std::error::Error for GlbError {}
 
-/// One imported primitive mesh paired with its parsed PBR material.
+/// Decoded RGBA8 image extracted from an embedded `.glb` `bufferView` PNG chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlbImageRgba8 {
+    /// Optional image debug name.
+    pub name: String,
+    /// Decoded pixel width (`1..=MAX_GLB_IMAGE_DIM`).
+    pub width: u32,
+    /// Decoded pixel height (`1..=MAX_GLB_IMAGE_DIM`).
+    pub height: u32,
+    /// Tightly packed row-major RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba8: Vec<u8>,
+}
+
+/// Indices into [`GlbAsset3d::images`] referenced by one glTF 2.0 material.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GlbMaterialTextures3d {
+    /// `pbrMetallicRoughness.baseColorTexture` image index.
+    pub base_color_image: Option<u32>,
+    /// `normalTexture` image index.
+    pub normal_image: Option<u32>,
+    /// `pbrMetallicRoughness.metallicRoughnessTexture` image index (`G = roughness`, `B = metallic`).
+    pub metallic_roughness_image: Option<u32>,
+    /// `occlusionTexture` image index (`R = ambient occlusion`).
+    pub occlusion_image: Option<u32>,
+}
+
+/// One imported primitive mesh paired with its parsed PBR material and embedded texture indices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlbPrimitive3d {
     /// Mesh/primitive debug name.
@@ -115,6 +148,8 @@ pub struct GlbPrimitive3d {
     pub mesh: MeshData3d,
     /// Parsed PBR material factors.
     pub material: Material3d,
+    /// Image indices into [`GlbAsset3d::images`] referenced by this primitive's material.
+    pub textures: GlbMaterialTextures3d,
 }
 
 /// Result of importing a glTF 2.0 `.glb` binary asset via [`parse_glb`].
@@ -122,10 +157,97 @@ pub struct GlbPrimitive3d {
 pub struct GlbAsset3d {
     /// Imported mesh primitives.
     pub primitives: Vec<GlbPrimitive3d>,
+    /// Decoded embedded RGBA8 images (PNG chunks from the `.glb` BIN payload).
+    pub images: Vec<GlbImageRgba8>,
     /// Optional parsed skeleton (first `skins[0]` entry when present).
     pub skeleton: Option<Skeleton3d>,
     /// Parsed keyframe animation clips referencing `skeleton`.
     pub animations: Vec<AnimationClip3d>,
+}
+
+impl GlbAsset3d {
+    /// Builds a ready-to-upload [`PbrTextureSet`] (Albedo + Normal + ORM) from the decoded
+    /// embedded PNG images referenced by `primitives[prim_index]`, returning `None` if that
+    /// primitive references no embedded images.
+    #[must_use]
+    pub fn build_pbr_texture_set(&self, prim_index: usize) -> Option<PbrTextureSet> {
+        let prim = self.primitives.get(prim_index)?;
+        let tex = prim.textures;
+        let get_img = |idx: Option<u32>| -> Option<&GlbImageRgba8> {
+            let i = usize::try_from(idx?).ok()?;
+            self.images.get(i)
+        };
+        let alb_img = get_img(tex.base_color_image);
+        let nrm_img = get_img(tex.normal_image);
+        let mr_img = get_img(tex.metallic_roughness_image);
+        let occ_img = get_img(tex.occlusion_image);
+
+        let anchor = alb_img.or(nrm_img).or(mr_img).or(occ_img)?;
+        let width = anchor.width;
+        let height = anchor.height;
+        let pixel_count = usize::try_from(u64::from(width).checked_mul(u64::from(height))?).ok()?;
+        let byte_len = pixel_count.checked_mul(4)?;
+
+        let resample = |img: &GlbImageRgba8| -> Vec<u8> {
+            if img.width == width && img.height == height {
+                return img.rgba8.clone();
+            }
+            let mut out = vec![0u8; byte_len];
+            for y in 0..height {
+                let sy = u32::try_from((u64::from(y) * u64::from(img.height)) / u64::from(height))
+                    .unwrap_or(0)
+                    .min(img.height.saturating_sub(1));
+                for x in 0..width {
+                    let sx =
+                        u32::try_from((u64::from(x) * u64::from(img.width)) / u64::from(width))
+                            .unwrap_or(0)
+                            .min(img.width.saturating_sub(1));
+                    let s_idx =
+                        usize::try_from((u64::from(sy) * u64::from(img.width) + u64::from(sx)) * 4)
+                            .unwrap_or(0);
+                    let d_idx =
+                        usize::try_from((u64::from(y) * u64::from(width) + u64::from(x)) * 4)
+                            .unwrap_or(0);
+                    out[d_idx..d_idx + 4].copy_from_slice(&img.rgba8[s_idx..s_idx + 4]);
+                }
+            }
+            out
+        };
+
+        let albedo_rgba8 = alb_img.map_or_else(|| vec![255u8; byte_len], resample);
+        let normal_rgba8 = nrm_img.map_or_else(
+            || {
+                let mut flat = vec![0u8; byte_len];
+                for px in flat.as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&[128, 128, 255, 255]);
+                }
+                flat
+            },
+            resample,
+        );
+
+        let mr_buf = mr_img.map(resample);
+        let occ_buf = occ_img.map(resample);
+        let mut orm_rgba8 = vec![255u8; byte_len];
+        for i in 0..pixel_count {
+            let b = i * 4;
+            let o = occ_buf.as_ref().map_or(255, |buf| buf[b]);
+            let r = mr_buf.as_ref().map_or(255, |buf| buf[b + 1]);
+            let m = mr_buf.as_ref().map_or(255, |buf| buf[b + 2]);
+            orm_rgba8[b] = o;
+            orm_rgba8[b + 1] = r;
+            orm_rgba8[b + 2] = m;
+            orm_rgba8[b + 3] = 255;
+        }
+
+        Some(PbrTextureSet {
+            width,
+            height,
+            albedo_rgba8,
+            normal_rgba8,
+            orm_rgba8,
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -138,6 +260,10 @@ struct GltfRoot {
     #[serde(default)]
     accessors: Vec<GltfAccessor>,
     #[serde(default)]
+    images: Vec<GltfImage>,
+    #[serde(default)]
+    textures: Vec<GltfTexture>,
+    #[serde(default)]
     materials: Vec<GltfMaterial>,
     #[serde(default)]
     meshes: Vec<GltfMesh>,
@@ -147,6 +273,34 @@ struct GltfRoot {
     skins: Vec<GltfSkin>,
     #[serde(default)]
     animations: Vec<GltfAnimation>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfImage {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "bufferView")]
+    buffer_view: Option<u32>,
+    #[serde(default, rename = "mimeType")]
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfTexture {
+    #[serde(default)]
+    source: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfTextureInfo {
+    index: u32,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfNormalTextureInfo {
+    index: u32,
+    #[serde(default)]
+    scale: Option<f32>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -195,6 +349,10 @@ struct GltfMaterial {
     name: Option<String>,
     #[serde(default, rename = "pbrMetallicRoughness")]
     pbr_metallic_roughness: Option<GltfPbrMr>,
+    #[serde(default, rename = "normalTexture")]
+    normal_texture: Option<GltfNormalTextureInfo>,
+    #[serde(default, rename = "occlusionTexture")]
+    occlusion_texture: Option<GltfTextureInfo>,
     #[serde(default, rename = "emissiveFactor")]
     emissive_factor: Option<[f32; 3]>,
 }
@@ -203,10 +361,14 @@ struct GltfMaterial {
 struct GltfPbrMr {
     #[serde(default, rename = "baseColorFactor")]
     base_color_factor: Option<[f32; 4]>,
+    #[serde(default, rename = "baseColorTexture")]
+    base_color_texture: Option<GltfTextureInfo>,
     #[serde(default, rename = "metallicFactor")]
     metallic_factor: Option<f32>,
     #[serde(default, rename = "roughnessFactor")]
     roughness_factor: Option<f32>,
+    #[serde(default, rename = "metallicRoughnessTexture")]
+    metallic_roughness_texture: Option<GltfTextureInfo>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -536,6 +698,166 @@ fn read_indices(slice: &AccessorSlice<'_>) -> Result<Vec<u32>, GlbError> {
     Ok(out)
 }
 
+fn resolve_buffer_view<'a>(
+    root: &GltfRoot,
+    bin: &'a [u8],
+    bv_idx: u32,
+) -> Result<&'a [u8], GlbError> {
+    let bv_usize = usize::try_from(bv_idx).map_err(|_| GlbError::OutOfBounds {
+        context: "buffer_view_index",
+        requested: u64::from(bv_idx),
+        available: u64::try_from(root.buffer_views.len()).unwrap_or(0),
+    })?;
+    let bv = root
+        .buffer_views
+        .get(bv_usize)
+        .ok_or(GlbError::OutOfBounds {
+            context: "buffer_view_index",
+            requested: u64::from(bv_idx),
+            available: u64::try_from(root.buffer_views.len()).unwrap_or(0),
+        })?;
+    if bv.buffer != 0 {
+        return Err(GlbError::UnsupportedFormat {
+            detail: "only embedded GLB BIN chunk (buffer 0) is supported".to_owned(),
+        });
+    }
+    let bin_len = u64::try_from(bin.len()).unwrap_or(0);
+    let bv_end = bv
+        .byte_offset
+        .checked_add(bv.byte_length)
+        .ok_or(GlbError::OutOfBounds {
+            context: "buffer_view_end",
+            requested: u64::MAX,
+            available: bin_len,
+        })?;
+    if bv_end > bin_len {
+        return Err(GlbError::OutOfBounds {
+            context: "buffer_view_end",
+            requested: bv_end,
+            available: bin_len,
+        });
+    }
+    let start = usize::try_from(bv.byte_offset).map_err(|_| GlbError::OutOfBounds {
+        context: "buffer_view_start_usize",
+        requested: bv.byte_offset,
+        available: bin_len,
+    })?;
+    let end = usize::try_from(bv_end).map_err(|_| GlbError::OutOfBounds {
+        context: "buffer_view_end_usize",
+        requested: bv_end,
+        available: bin_len,
+    })?;
+    Ok(&bin[start..end])
+}
+
+fn decode_embedded_png(name: String, raw_png: &[u8]) -> Result<GlbImageRgba8, GlbError> {
+    let limits = png::Limits {
+        bytes: usize::try_from(MAX_GLB_IMAGE_BYTES).unwrap_or(16 * 1024 * 1024),
+    };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(raw_png), limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| GlbError::InvalidChunk {
+        detail: format!("embedded PNG `{name}` header decode failed: {e}"),
+    })?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0 || height == 0 {
+        return Err(GlbError::InvalidChunk {
+            detail: format!("embedded PNG `{name}` has zero dimensions ({width}x{height})"),
+        });
+    }
+    if width > MAX_GLB_IMAGE_DIM || height > MAX_GLB_IMAGE_DIM {
+        return Err(GlbError::TooLarge {
+            context: "glb_image_dim",
+            actual: u64::from(width.max(height)),
+            limit: u64::from(MAX_GLB_IMAGE_DIM),
+        });
+    }
+    let rgba_bytes_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(GlbError::TooLarge {
+            context: "glb_image_bytes",
+            actual: u64::MAX,
+            limit: MAX_GLB_IMAGE_BYTES,
+        })?;
+    if rgba_bytes_u64 > MAX_GLB_IMAGE_BYTES {
+        return Err(GlbError::TooLarge {
+            context: "glb_image_bytes",
+            actual: rgba_bytes_u64,
+            limit: MAX_GLB_IMAGE_BYTES,
+        });
+    }
+
+    let raw_buf_len = reader.output_buffer_size().ok_or(GlbError::TooLarge {
+        context: "glb_png_output_size",
+        actual: u64::MAX,
+        limit: MAX_GLB_IMAGE_BYTES,
+    })?;
+    if u64::try_from(raw_buf_len).unwrap_or(u64::MAX) > MAX_GLB_IMAGE_BYTES {
+        return Err(GlbError::TooLarge {
+            context: "glb_png_output_size",
+            actual: u64::try_from(raw_buf_len).unwrap_or(u64::MAX),
+            limit: MAX_GLB_IMAGE_BYTES,
+        });
+    }
+    let mut raw = vec![0u8; raw_buf_len];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|e| GlbError::InvalidChunk {
+            detail: format!("embedded PNG `{name}` pixel decode failed: {e}"),
+        })?;
+    let src = &raw[..frame.buffer_size()];
+    let pixel_count = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(0);
+    let mut rgba8 = Vec::with_capacity(pixel_count.saturating_mul(4));
+    match frame.color_type {
+        png::ColorType::Rgba => {
+            rgba8.extend_from_slice(src);
+        }
+        png::ColorType::Rgb => {
+            for px in src.as_chunks::<3>().0 {
+                rgba8.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in src {
+                rgba8.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in src.as_chunks::<2>().0 {
+                rgba8.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        other => {
+            return Err(GlbError::UnsupportedFormat {
+                detail: format!("embedded PNG `{name}` unsupported color type {other:?}"),
+            });
+        }
+    }
+    Ok(GlbImageRgba8 {
+        name,
+        width,
+        height,
+        rgba8,
+    })
+}
+
+fn encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("encode GLB PNG header");
+        writer
+            .write_image_data(rgba8)
+            .expect("encode GLB PNG pixel payload");
+    }
+    out
+}
+
 fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
     let n = Vec3::from_array(normal).normalize_or(Vec3::Y);
     let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
@@ -650,6 +972,57 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
             detail: format!("unsupported glTF asset.version `{}`", root.asset.version),
         });
     }
+
+    // Parse embedded PNG images (enforcing explicit count/dimension/byte policy caps)
+    if u32::try_from(root.images.len()).unwrap_or(u32::MAX) > MAX_GLB_IMAGES {
+        return Err(GlbError::TooLarge {
+            context: "glb_images",
+            actual: u64::try_from(root.images.len()).unwrap_or(u64::MAX),
+            limit: u64::from(MAX_GLB_IMAGES),
+        });
+    }
+    let mut images = Vec::with_capacity(root.images.len());
+    for (img_i, img) in root.images.iter().enumerate() {
+        let img_name = img
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("glb_image_{img_i}"));
+        let bv_idx = img.buffer_view.ok_or_else(|| GlbError::UnsupportedFormat {
+            detail: format!(
+                "image `{img_name}` uses external URI; only embedded bufferView PNGs are supported"
+            ),
+        })?;
+        if let Some(mime) = &img.mime_type
+            && mime != "image/png"
+        {
+            return Err(GlbError::UnsupportedFormat {
+                detail: format!(
+                    "image `{img_name}` mimeType `{mime}` unsupported (only image/png)"
+                ),
+            });
+        }
+        let raw_img = resolve_buffer_view(&root, bin_bytes, bv_idx)?;
+        images.push(decode_embedded_png(img_name, raw_img)?);
+    }
+
+    let resolve_tex_image = |tex_idx: u32| -> Result<Option<u32>, GlbError> {
+        let t_usize = usize::try_from(tex_idx).unwrap_or(usize::MAX);
+        let tex = root.textures.get(t_usize).ok_or(GlbError::OutOfBounds {
+            context: "texture_index",
+            requested: u64::from(tex_idx),
+            available: u64::try_from(root.textures.len()).unwrap_or(0),
+        })?;
+        if let Some(src) = tex.source
+            && usize::try_from(src).unwrap_or(usize::MAX) >= images.len()
+        {
+            return Err(GlbError::OutOfBounds {
+                context: "texture_source_image",
+                requested: u64::from(src),
+                available: u64::try_from(images.len()).unwrap_or(0),
+            });
+        }
+        Ok(tex.source)
+    };
 
     // Parse meshes & primitives
     let mut primitives = Vec::new();
@@ -802,31 +1175,69 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
                 (0..u32::try_from(vcount).unwrap_or(0)).collect()
             };
 
-            let material = prim
+            let (material, textures) = if let Some(gm) = prim
                 .material
                 .and_then(|m| usize::try_from(m).ok())
                 .and_then(|m| root.materials.get(m))
-                .map_or_else(
-                    || Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
-                    |gm| {
-                        let pbr = gm.pbr_metallic_roughness.as_ref();
-                        let base = pbr
-                            .and_then(|p| p.base_color_factor)
-                            .map_or([0.8, 0.8, 0.8], |c| [c[0], c[1], c[2]]);
-                        let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0);
-                        let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5);
-                        let mut mat = Material3d::pbr(base, metallic, roughness);
-                        if let Some(em) = gm.emissive_factor {
-                            mat.emissive_or_rim = em;
+            {
+                let pbr = gm.pbr_metallic_roughness.as_ref();
+                let base = pbr
+                    .and_then(|p| p.base_color_factor)
+                    .map_or([0.8, 0.8, 0.8], |c| [c[0], c[1], c[2]]);
+                let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0);
+                let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5);
+                let mut mat = Material3d::pbr(base, metallic, roughness);
+                if let Some(em) = gm.emissive_factor {
+                    mat.emissive_or_rim = em;
+                }
+                let base_color_image = match pbr.and_then(|p| p.base_color_texture.as_ref()) {
+                    Some(info) => resolve_tex_image(info.index)?,
+                    None => None,
+                };
+                let metallic_roughness_image =
+                    match pbr.and_then(|p| p.metallic_roughness_texture.as_ref()) {
+                        Some(info) => resolve_tex_image(info.index)?,
+                        None => None,
+                    };
+                let normal_image = match gm.normal_texture.as_ref() {
+                    Some(info) => {
+                        if let Some(scale) = info.scale {
+                            mat.normal_strength = scale.max(0.0);
+                        } else {
+                            mat.normal_strength = 1.0;
                         }
-                        mat
+                        resolve_tex_image(info.index)?
+                    }
+                    None => None,
+                };
+                let occlusion_image = match gm.occlusion_texture.as_ref() {
+                    Some(info) => resolve_tex_image(info.index)?,
+                    None => None,
+                };
+                if metallic_roughness_image.is_some() || occlusion_image.is_some() {
+                    mat.use_orm_maps = true;
+                }
+                (
+                    mat,
+                    GlbMaterialTextures3d {
+                        base_color_image,
+                        normal_image,
+                        metallic_roughness_image,
+                        occlusion_image,
                     },
-                );
+                )
+            } else {
+                (
+                    Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
+                    GlbMaterialTextures3d::default(),
+                )
+            };
 
             primitives.push(GlbPrimitive3d {
                 name: format!("{base_name}_{prim_i}"),
                 mesh: MeshData3d { vertices, indices },
                 material,
+                textures,
             });
         }
     }
@@ -957,6 +1368,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
 
     Ok(GlbAsset3d {
         primitives,
+        images,
         skeleton,
         animations,
     })
@@ -969,6 +1381,20 @@ pub fn encode_glb(
     name: &str,
     mesh: &MeshData3d,
     material: &Material3d,
+    skeleton: Option<&Skeleton3d>,
+    clip: Option<&AnimationClip3d>,
+) -> Vec<u8> {
+    encode_glb_with_textures(name, mesh, material, None, skeleton, clip)
+}
+
+/// Encodes a single mesh, PBR material, optional embedded PNG [`PbrTextureSet`] (Albedo + Normal
+/// + ORM), optional skeleton, and optional animation clip into a spec-compliant glTF 2.0 `.glb`.
+#[must_use]
+pub fn encode_glb_with_textures(
+    name: &str,
+    mesh: &MeshData3d,
+    material: &Material3d,
+    pbr_textures: Option<&PbrTextureSet>,
     skeleton: Option<&Skeleton3d>,
     clip: Option<&AnimationClip3d>,
 ) -> Vec<u8> {
@@ -1213,6 +1639,54 @@ pub fn encode_glb(
         }
     }
 
+    let mut images = Vec::<GltfImage>::new();
+    let mut textures = Vec::<GltfTexture>::new();
+    let mut base_color_texture = None;
+    let mut normal_texture = None;
+    let mut metallic_roughness_texture = None;
+    let mut occlusion_texture = None;
+
+    if let Some(tex_set) = pbr_textures {
+        let mut push_png_image = |label: String, rgba8: &[u8]| -> u32 {
+            let png_bytes = encode_rgba8_to_png(tex_set.width, tex_set.height, rgba8);
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
+            bin.extend_from_slice(&png_bytes);
+            let byte_length = u64::try_from(png_bytes.len()).unwrap_or(0);
+            let bv_idx = u32::try_from(buffer_views.len()).unwrap_or(0);
+            buffer_views.push(GltfBufferView {
+                buffer: 0,
+                byte_offset,
+                byte_length,
+                byte_stride: None,
+            });
+            let img_idx = u32::try_from(images.len()).unwrap_or(0);
+            images.push(GltfImage {
+                name: Some(label),
+                buffer_view: Some(bv_idx),
+                mime_type: Some("image/png".to_owned()),
+            });
+            let tex_idx = u32::try_from(textures.len()).unwrap_or(0);
+            textures.push(GltfTexture {
+                source: Some(img_idx),
+            });
+            tex_idx
+        };
+
+        let alb_tex = push_png_image(format!("{name}_albedo"), &tex_set.albedo_rgba8);
+        let nrm_tex = push_png_image(format!("{name}_normal"), &tex_set.normal_rgba8);
+        let orm_tex = push_png_image(format!("{name}_orm"), &tex_set.orm_rgba8);
+        base_color_texture = Some(GltfTextureInfo { index: alb_tex });
+        normal_texture = Some(GltfNormalTextureInfo {
+            index: nrm_tex,
+            scale: Some(material.normal_strength.max(0.0)),
+        });
+        metallic_roughness_texture = Some(GltfTextureInfo { index: orm_tex });
+        occlusion_texture = Some(GltfTextureInfo { index: orm_tex });
+    }
+
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
@@ -1226,6 +1700,8 @@ pub fn encode_glb(
         }],
         buffer_views,
         accessors,
+        images,
+        textures,
         materials: vec![GltfMaterial {
             name: Some(format!("{name}_mat")),
             pbr_metallic_roughness: Some(GltfPbrMr {
@@ -1235,9 +1711,13 @@ pub fn encode_glb(
                     material.base_color[2],
                     1.0,
                 ]),
+                base_color_texture,
                 metallic_factor: Some(material.metallic),
                 roughness_factor: Some(material.roughness),
+                metallic_roughness_texture,
             }),
+            normal_texture,
+            occlusion_texture,
             emissive_factor: Some(material.emissive_or_rim),
         }],
         meshes: vec![GltfMesh {
@@ -1312,6 +1792,35 @@ mod tests {
     }
 
     #[test]
+    fn glb_roundtrip_preserves_embedded_png_albedo_normal_and_orm_textures_bit_exactly() {
+        let (mesh, skel, clip) = generate_articulated_pillar(1.8, 0.22, 12, 8);
+        let mut mat = Material3d::pbr([0.85, 0.45, 0.65], 0.2, 0.45);
+        mat.normal_strength = 0.75;
+        let orig_tex = crate::textures::generate_painted_cel_textures(32);
+
+        let glb = encode_glb_with_textures(
+            "textured_totem",
+            &mesh,
+            &mat,
+            Some(&orig_tex),
+            Some(&skel),
+            Some(&clip),
+        );
+        let parsed = parse_glb(&glb).expect("GLB with embedded PNG textures must parse");
+        assert_eq!(parsed.images.len(), 3);
+        let decoded_set = parsed
+            .build_pbr_texture_set(0)
+            .expect("primitive 0 must produce PbrTextureSet");
+        assert_eq!(decoded_set.width, 32);
+        assert_eq!(decoded_set.height, 32);
+        assert_eq!(decoded_set.albedo_rgba8, orig_tex.albedo_rgba8);
+        assert_eq!(decoded_set.normal_rgba8, orig_tex.normal_rgba8);
+        assert_eq!(decoded_set.orm_rgba8, orig_tex.orm_rgba8);
+        assert!((parsed.primitives[0].material.normal_strength - 0.75).abs() < 1e-6);
+        assert!(parsed.primitives[0].material.use_orm_maps);
+    }
+
+    #[test]
     fn malformed_and_overflowing_glb_inputs_fail_safely_without_panicking() {
         // Truncated header
         assert!(matches!(
@@ -1334,6 +1843,25 @@ mod tests {
         assert!(matches!(
             parse_glb(&evil),
             Err(GlbError::OutOfBounds { .. })
+        ));
+
+        // Corrupt embedded PNG bytes inside a valid GLB BIN chunk must return InvalidChunk cleanly
+        let (mesh, _, _) = generate_articulated_pillar(1.0, 0.2, 8, 6);
+        let mat = Material3d::pbr([1.0, 1.0, 1.0], 0.0, 0.5);
+        let tex = crate::textures::generate_painted_cel_textures(8);
+        let mut corrupt_png_glb =
+            encode_glb_with_textures("corrupt", &mesh, &mat, Some(&tex), None, None);
+        // Overwrite PNG signature bytes (`\x89PNG`) in BIN chunk with garbage
+        for win in corrupt_png_glb.windows(4).enumerate() {
+            if win.1 == b"\x89PNG" {
+                let idx = win.0;
+                corrupt_png_glb[idx..idx + 4].copy_from_slice(b"XXXX");
+                break;
+            }
+        }
+        assert!(matches!(
+            parse_glb(&corrupt_png_glb),
+            Err(GlbError::InvalidChunk { .. })
         ));
     }
 }

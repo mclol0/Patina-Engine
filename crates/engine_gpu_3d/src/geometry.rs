@@ -73,10 +73,34 @@ impl Vertex3d {
 /// CPU-side indexed 3D mesh data ready to upload into [`crate::Renderer3d`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshData3d {
-    /// Interleaved 48-byte vertices.
+    /// Interleaved 56-byte vertices.
     pub vertices: Vec<Vertex3d>,
     /// Counter-clockwise outward triangle list indices (`u32`).
     pub indices: Vec<u32>,
+}
+
+impl MeshData3d {
+    /// Computes a tight conservative local-space bounding sphere `(center, radius)` enclosing all vertices.
+    #[must_use]
+    pub fn bounding_sphere(&self) -> ([f32; 3], f32) {
+        if self.vertices.is_empty() {
+            return ([0.0, 0.0, 0.0], 0.0);
+        }
+        let mut min_p = Vec3::splat(f32::INFINITY);
+        let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+        for v in &self.vertices {
+            let p = Vec3::from_array(v.position);
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+        }
+        let center = (min_p + max_p) * 0.5;
+        let mut radius_sq = 0.0_f32;
+        for v in &self.vertices {
+            let d = Vec3::from_array(v.position) - center;
+            radius_sq = radius_sq.max(d.length_squared());
+        }
+        (center.to_array(), radius_sq.sqrt())
+    }
 }
 
 /// Generates a smooth UV sphere centered at the origin with outward CCW triangles and exact tangents.

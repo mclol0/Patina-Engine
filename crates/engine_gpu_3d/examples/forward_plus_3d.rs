@@ -4,9 +4,9 @@
 use engine_gpu_3d::{
     AnimationClip3d, Camera3d, DebugView3d, DirectionalLight3d, DrawItem3d, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, Renderer3d, Scene3d, Skeleton3d,
-    SkinPalette3d, TonemapMode, encode_glb, generate_articulated_pillar, generate_box,
-    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    SkinPalette3d, TonemapMode, encode_glb_with_textures, generate_articulated_pillar,
+    generate_box, generate_brushed_stone_textures, generate_ground_plane,
+    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
 };
 
 const WIDTH: u32 = 320;
@@ -24,6 +24,7 @@ struct ShowcaseAssets {
     stone_tex: MaterialTexturesHandle3d,
     metal_tex: MaterialTexturesHandle3d,
     cel_tex: MaterialTexturesHandle3d,
+    totem_glb_tex: MaterialTexturesHandle3d,
 }
 
 fn upload_showcase_assets(
@@ -36,10 +37,12 @@ fn upload_showcase_assets(
     let accent = renderer.upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))?;
 
     let (raw_totem, raw_skel, raw_clip) = generate_articulated_pillar(1.85, 0.22, 20, 14);
-    let glb_bytes = encode_glb(
+    let totem_png_set = generate_painted_cel_textures(64);
+    let glb_bytes = encode_glb_with_textures(
         "skinned_totem",
         &raw_totem,
         &Material3d::pbr([0.92, 0.34, 0.72], 0.0, 0.4),
+        Some(&totem_png_set),
         Some(&raw_skel),
         Some(&raw_clip),
     );
@@ -48,6 +51,12 @@ fn upload_showcase_assets(
             field: "glb",
             detail: e.to_string(),
         })?;
+    let decoded_totem_tex = parsed_glb.build_pbr_texture_set(0).ok_or_else(|| {
+        engine_gpu::GpuError::InvalidDescriptor {
+            field: "glb.images",
+            detail: "expected embedded PNG textures in GLB".to_owned(),
+        }
+    })?;
     let skinned_totem =
         renderer.upload_mesh(gpu, "glb_skinned_totem", &parsed_glb.primitives[0].mesh)?;
     let skeleton = parsed_glb.skeleton.unwrap_or(raw_skel);
@@ -59,6 +68,8 @@ fn upload_showcase_assets(
         renderer.upload_pbr_texture_set(gpu, "metal", &generate_riveted_metal_textures(64))?;
     let cel_tex =
         renderer.upload_pbr_texture_set(gpu, "cel_paint", &generate_painted_cel_textures(64))?;
+    let totem_glb_tex =
+        renderer.upload_pbr_texture_set(gpu, "glb_totem_png", &decoded_totem_tex)?;
     Ok(ShowcaseAssets {
         floor,
         pedestal,
@@ -70,6 +81,7 @@ fn upload_showcase_assets(
         stone_tex,
         metal_tex,
         cel_tex,
+        totem_glb_tex,
     })
 }
 
@@ -102,7 +114,12 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
     let mut pbr_gold = Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18);
     pbr_gold.emissive_or_rim = [1.8, 1.25, 0.25];
     let cel_emerald = Material3d::cel([0.24, 0.84, 0.48], [0.95, 1.0, 0.75], 0.50);
-    let cel_totem = Material3d::cel([0.92, 0.34, 0.72], [1.0, 0.85, 0.96], 0.55);
+    let cel_totem = Material3d::cel([0.92, 0.34, 0.72], [1.0, 0.85, 0.96], 0.55).with_textures(
+        assets.totem_glb_tex,
+        1.5,
+        0.55,
+        false,
+    );
 
     let mut skin_palette = SkinPalette3d::default();
     let pose = assets.clip.sample_pose(&assets.skeleton, 0.5, true);
@@ -240,6 +257,25 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
                 casts_shadow: true,
                 skin_joint_base: Some(0),
             },
+            // Off-frustum items culled by GPU @compute (WebGPU) or CPU fallback (WebGL2).
+            DrawItem3d {
+                mesh: assets.hero,
+                position_world: [0.0, 1.5, 22.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: pbr_hero,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: assets.accent,
+                position_world: [32.0, 1.0, 0.0],
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: cel_emerald,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
         ],
     }
 }
@@ -263,6 +299,7 @@ fn main() {
             enable_bloom: true,
             msaa_samples: 4,
             force_cpu_clusters: false,
+            force_cpu_culling: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -360,6 +397,7 @@ mod wasm_entry {
                 enable_bloom: true,
                 msaa_samples: 1,
                 force_cpu_clusters: false,
+                force_cpu_culling: false,
                 force_table_mode: None,
                 present_format: Some(surface.format()),
             },

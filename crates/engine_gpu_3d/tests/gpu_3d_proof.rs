@@ -3,26 +3,32 @@
 //! Proves across BOTH Mesa Vulkan (`Tier3NativeModern`, GPU `@compute` clusters + `NativeBindingArray`
 //! + `Rgba16Float` HDR) and Mesa GL (`Tier0WebGl2Compat`, CPU/uniform cluster fallback + `CompatBatched`):
 //! 1. GPU `@compute` froxel light masks match CPU `assign_clusters_cpu` bit-for-bit across all 256 clusters.
-//! 2. Texel-snapped 2-cascade CSM (`1024×512` atlas, 14 shadow draws) renders BOTH near Cascade 0
+//! 2. GPU `@compute` frustum culling (`FRUSTUM_CULL_COMPUTE_WGSL`) writes `IndirectBatch3d`
+//!    (`128 x DrawIndexedIndirectArgs`) matching CPU `cull_objects_cpu` bit-for-bit, skips
+//!    off-screen objects via `draw_indexed_indirect` (`instance_count == 0`), and renders
+//!    identically to forced CPU frustum culling.
+//! 3. Texel-snapped 2-cascade CSM (`1024×512` atlas, 14 shadow draws) renders BOTH near Cascade 0
 //!    and far Cascade 1 in `DebugView3d::ShadowCascades`, while Order-2 SH diffuse IBL (`ShIrradianceL2`)
 //!    visibly drives multi-directional ambient lighting on PBR surfaces.
-//! 3. Textured normal-mapped PBR + ORM + Cel renders identically across `NativeBindingArray`
+//! 4. Textured normal-mapped PBR + ORM + Cel renders identically across `NativeBindingArray`
 //!    (`material_bind_group_switches == 1`) and forced `WebGpuBounded` (`material_bind_group_switches > 1`).
-//! 4. Hardened glTF 2.0 `.glb` round-tripped articulated 3-bone mesh + skeleton + animation
-//!    deforms visibly in Forward+ PBR+Cel + CelOutline AND moves its CSM 2×2 PCF cast shadow!
-//! 5. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
-//! 6. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
-//! 7. Tier1+ compute Forward+ matches forced Tier0 CPU-cluster Forward+ within ±1 channel.
+//! 5. Hardened glTF 2.0 `.glb` round-tripped articulated 3-bone mesh + embedded PNG Albedo/Normal/ORM
+//!    textures + skeleton + animation deforms visibly in Forward+ PBR+Cel + CelOutline AND moves its
+//!    CSM 2×2 PCF cast shadow!
+//! 6. Tangent-space normal maps visibly perturb `DebugView3d::WorldNormal` on the PBR sphere & pedestal.
+//! 7. Negotiated MSAA 4× HDR Forward+ resolve renders cleanly and smooths geometry silhouettes vs 1×.
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
-    AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, DebugView3d, DirectionalLight3d,
-    DrawItem3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, PointLightGpu3d,
-    Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode,
-    assign_clusters_cpu, encode_glb, generate_articulated_pillar, generate_box,
-    generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, CullObjectGpu3d, CullObjectTable3d,
+    DebugView3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d, IndirectBatch3d, Material3d,
+    MaterialTexturesHandle3d, MeshHandle3d, PointLight3d, PointLightGpu3d, Renderer3d,
+    Renderer3dConfig, Scene3d, ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode,
+    assign_clusters_cpu, cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar,
+    generate_box, generate_brushed_stone_textures, generate_ground_plane,
+    generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    world_bounding_sphere_from_model,
 };
 
 fn gpu_tests_enabled() -> bool {
@@ -43,34 +49,50 @@ struct ShowcaseAssets {
     stone_tex: MaterialTexturesHandle3d,
     metal_tex: MaterialTexturesHandle3d,
     cel_tex: MaterialTexturesHandle3d,
+    totem_glb_tex: MaterialTexturesHandle3d,
+    mesh_bounds: Vec<([f32; 3], f32, u32)>,
 }
 
 fn upload_assets(renderer: &mut Renderer3d, gpu: &mut GpuDevice) -> ShowcaseAssets {
-    let floor = renderer
-        .upload_mesh(gpu, "floor", &generate_ground_plane(8.5, 8.5))
-        .unwrap();
+    let floor_mesh = generate_ground_plane(8.5, 8.5);
+    let pedestal_mesh = generate_box([1.05, 0.15, 1.05]);
+    let hero_mesh = generate_uv_sphere(0.88, 32, 20);
+    let accent_mesh = generate_uv_sphere(0.42, 24, 16);
+
+    let floor = renderer.upload_mesh(gpu, "floor", &floor_mesh).unwrap();
     let pedestal = renderer
-        .upload_mesh(gpu, "pedestal", &generate_box([1.05, 0.15, 1.05]))
+        .upload_mesh(gpu, "pedestal", &pedestal_mesh)
         .unwrap();
     let hero = renderer
-        .upload_mesh(gpu, "hero_sphere", &generate_uv_sphere(0.88, 32, 20))
+        .upload_mesh(gpu, "hero_sphere", &hero_mesh)
         .unwrap();
     let accent = renderer
-        .upload_mesh(gpu, "accent_sphere", &generate_uv_sphere(0.42, 24, 16))
+        .upload_mesh(gpu, "accent_sphere", &accent_mesh)
         .unwrap();
 
-    // Round-trip our 3-bone articulated totem through real glTF 2.0 .glb v2 binary format!
+    // Round-trip our 3-bone articulated totem + embedded PNG textures through real glTF 2.0 .glb!
     let (raw_totem, raw_skel, raw_clip) = generate_articulated_pillar(1.85, 0.22, 20, 14);
-    let glb_bytes = encode_glb(
+    let totem_png_set = generate_painted_cel_textures(64);
+    let glb_bytes = encode_glb_with_textures(
         "skinned_totem",
         &raw_totem,
         &Material3d::pbr([0.92, 0.34, 0.72], 0.0, 0.4),
+        Some(&totem_png_set),
         Some(&raw_skel),
         Some(&raw_clip),
     );
     let parsed_glb = parse_glb(&glb_bytes).expect("GLB round-trip parse failed");
+    assert_eq!(
+        parsed_glb.images.len(),
+        3,
+        "expected 3 decoded PNG images in GLB"
+    );
+    let decoded_totem_tex = parsed_glb
+        .build_pbr_texture_set(0)
+        .expect("decoded GLB PBR texture set");
+    let totem_mesh = parsed_glb.primitives[0].mesh.clone();
     let skinned_totem = renderer
-        .upload_mesh(gpu, "glb_skinned_totem", &parsed_glb.primitives[0].mesh)
+        .upload_mesh(gpu, "glb_skinned_totem", &totem_mesh)
         .unwrap();
     let skeleton = parsed_glb.skeleton.expect("parsed GLB skeleton");
     let clip = parsed_glb
@@ -88,6 +110,24 @@ fn upload_assets(renderer: &mut Renderer3d, gpu: &mut GpuDevice) -> ShowcaseAsse
     let cel_tex = renderer
         .upload_pbr_texture_set(gpu, "cel_paint", &generate_painted_cel_textures(64))
         .unwrap();
+    let totem_glb_tex = renderer
+        .upload_pbr_texture_set(gpu, "glb_totem_png", &decoded_totem_tex)
+        .unwrap();
+
+    let mesh_bounds = [
+        &floor_mesh,
+        &pedestal_mesh,
+        &hero_mesh,
+        &accent_mesh,
+        &totem_mesh,
+    ]
+    .iter()
+    .map(|m| {
+        let (c, r) = m.bounding_sphere();
+        (c, r, u32::try_from(m.indices.len()).unwrap_or(0))
+    })
+    .collect();
+
     ShowcaseAssets {
         floor,
         pedestal,
@@ -99,6 +139,8 @@ fn upload_assets(renderer: &mut Renderer3d, gpu: &mut GpuDevice) -> ShowcaseAsse
         stone_tex,
         metal_tex,
         cel_tex,
+        totem_glb_tex,
+        mesh_bounds,
     }
 }
 
@@ -165,7 +207,12 @@ fn build_showcase_scene(
     let mut pbr_gold = Material3d::pbr([0.96, 0.76, 0.26], 0.92, 0.18);
     pbr_gold.emissive_or_rim = [1.8, 1.25, 0.25];
     let cel_emerald = Material3d::cel([0.24, 0.84, 0.48], [0.95, 1.0, 0.75], 0.50);
-    let cel_totem = Material3d::cel([0.92, 0.34, 0.72], [1.0, 0.85, 0.96], 0.55);
+    let cel_totem = Material3d::cel([0.92, 0.34, 0.72], [1.0, 0.85, 0.96], 0.55).with_textures(
+        assets.totem_glb_tex,
+        1.5,
+        0.55,
+        false,
+    );
 
     let mut skin_palette = SkinPalette3d::default();
     let pose = assets.clip.sample_pose(&assets.skeleton, anim_time, true);
@@ -285,6 +332,25 @@ fn build_showcase_scene(
                 casts_shadow: true,
                 skin_joint_base: Some(0),
             },
+            // Two off-frustum items (behind camera & far right) proving GPU @compute + CPU frustum culling!
+            DrawItem3d {
+                mesh: assets.hero,
+                position_world: shift([0.0, 1.5, 22.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: pbr_hero,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
+            DrawItem3d {
+                mesh: assets.accent,
+                position_world: shift([32.0, 1.0, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: cel_emerald,
+                casts_shadow: false,
+                skin_joint_base: None,
+            },
         ],
     }
 }
@@ -328,6 +394,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             enable_bloom: true,
             msaa_samples: 1,
             force_cpu_clusters: false,
+            force_cpu_culling: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -348,8 +415,17 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(stats.bloom_enabled);
     assert_eq!(stats.msaa_samples, 1);
     assert_eq!(stats.shadow_draws, 14); // 7 shadow casters x 2 CSM cascades
-    assert_eq!(stats.forward_draws, 8);
-    assert_eq!(stats.outline_draws, 3);
+    let expected_gpu_cull = caps.has_compute && caps.has_storage_buffers && caps.has_indirect_draw;
+    assert_eq!(stats.used_gpu_frustum_culling, expected_gpu_cull);
+    if expected_gpu_cull {
+        assert_eq!(stats.forward_draws, 10); // 10 indirect draws submitted (2 culled on GPU!)
+        assert_eq!(stats.outline_draws, 4); // 4 indirect outline draws (1 culled on GPU!)
+        assert_eq!(stats.cpu_culled_items, 0);
+    } else {
+        assert_eq!(stats.forward_draws, 8); // 2 off-frustum items skipped on CPU!
+        assert_eq!(stats.outline_draws, 3);
+        assert_eq!(stats.cpu_culled_items, 2);
+    }
     assert_eq!(
         stats.used_compute_clusters,
         caps.has_compute && caps.has_storage_buffers
@@ -401,6 +477,63 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         let cpu_masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &gpu_lights);
         assert!(gpu_masks.non_empty_clusters() > 20);
         assert_eq!(gpu_masks, cpu_masks);
+    }
+
+    // 2b. GPU @compute frustum culling vs CPU IndirectBatch3d bit-exact parity!
+    if let Some(ind_buf) = renderer.indirect_draws_buffer() {
+        let gpu_ind_bytes = gpu
+            .readback_buffer(ind_buf)
+            .expect("indirect draw buffer readback failed");
+        let gpu_batch: IndirectBatch3d = *bytemuck::from_bytes(&gpu_ind_bytes);
+
+        let aspect = 320.0_f32 / 180.0_f32;
+        let vp = scene_origin.camera.view_proj_camera_relative(aspect);
+        let frustum = FrustumPlanes3d::from_view_proj(vp);
+        let mut table = CullObjectTable3d::default();
+        for (i, item) in scene_origin.items.iter().enumerate() {
+            let (bc, br, idx_count) =
+                assets.mesh_bounds[usize::try_from(item.mesh.index()).unwrap()];
+            let model = scene_origin.camera.model_matrix_camera_relative(
+                item.position_world,
+                item.rotation_y_radians,
+                item.scale,
+            );
+            table.items[i] = CullObjectGpu3d {
+                sphere_center_radius: world_bounding_sphere_from_model(
+                    bc,
+                    br,
+                    model,
+                    item.skin_joint_base.is_some(),
+                ),
+                index_count: idx_count,
+                has_outline: u32::from(item.material.outline_width > 0.0),
+                _pad0: 0,
+                _pad1: 0,
+            };
+        }
+        let cpu_batch = cull_objects_cpu(
+            &frustum,
+            &table,
+            u32::try_from(scene_origin.items.len()).unwrap(),
+        );
+        assert_eq!(
+            gpu_batch, cpu_batch,
+            "GPU @compute IndirectBatch3d must match CPU cull_objects_cpu bit-for-bit!"
+        );
+        assert_eq!(gpu_batch.visible_forward_count(scene_origin.items.len()), 8);
+        assert_eq!(
+            gpu_batch.forward[8].instance_count, 0,
+            "item 8 behind camera must be GPU-culled"
+        );
+        assert_eq!(
+            gpu_batch.forward[9].instance_count, 0,
+            "item 9 far right must be GPU-culled"
+        );
+        assert_eq!(
+            gpu_batch.outline[9].instance_count, 0,
+            "item 9 outline must be GPU-culled"
+        );
+        eprintln!("[gpu_3d_proof] gpu_frustum_cull_exact=true visible=8/10 gpu_culled=2");
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
@@ -552,6 +685,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 enable_bloom: true,
                 msaa_samples: 1,
                 force_cpu_clusters: false,
+                force_cpu_culling: false,
                 force_table_mode: Some(ResourceTableMode::WebGpuBounded),
                 present_format: None,
             },
@@ -592,6 +726,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             enable_bloom: true,
             msaa_samples: 4,
             force_cpu_clusters: false,
+            force_cpu_culling: false,
             force_table_mode: None,
             present_format: None,
         },
@@ -641,6 +776,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 enable_bloom: true,
                 msaa_samples: 1,
                 force_cpu_clusters: true,
+                force_cpu_culling: true,
                 force_table_mode: None,
                 present_format: None,
             },
@@ -650,6 +786,9 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         let c_scene = build_showcase_scene(&c_assets, [0.0, 0.0, 0.0], 0.5);
         let (cpu_stats, _) = cpu_renderer.render_frame(&mut gpu, &c_scene, None).unwrap();
         assert!(!cpu_stats.used_compute_clusters);
+        assert!(!cpu_stats.used_gpu_frustum_culling);
+        assert_eq!(cpu_stats.cpu_culled_items, 2);
+        assert_eq!(cpu_stats.forward_draws, 8);
         let cpu_rgba = gpu
             .readback_rgba8(cpu_renderer.ldr_output_texture())
             .unwrap();
