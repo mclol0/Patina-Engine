@@ -31,6 +31,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
   - 1.6 GiB of stale `target/debug/deps` artifacts.
 
   `target/net-probe` and `target/release` were kept.
+- **Disk (`df -h /`), audit item 4 push 1 (`a67ba41`, `eff7f64`):** 68% used (285G free) before and after; no cleanup, because the netem soak is still running and its replay check reads from `target/`. Cleanup runs after the soak is collected.
 - **Disk (`df -h /`), S7 review push:** 68% used (292G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.3 GiB:
   - 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
   - 18 MiB of `target/debug/examples`;
@@ -348,11 +349,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Proof: `tests/ecs_listen_server.rs` (host + remote in memory and over the WebSocket fallback, both moving, both worlds settle on the server's positions; mutation-checked; the in-memory test passes under wasmtime on wasm32-wasip1); MCP read-only `listen_check` test; memory pair unit tests.
     - Not covered: a native-vs-Wasm state-digest comparison of the listen check (the test passes on both but does not compare digests); a listen host over QUIC/WebTransport is not separately tested (same `MultiTransportAdapter` path as the WebSocket test).
 
+40. **Item 4 started: audit claims reproduced against `bad7866` (hub #2472).** An 18-agent pass reproduced each claim in `patina-studio-robustness-audit-2026-12-11.md` and `patina-scripting-audit-2026-12-11.md` with a test, and a second agent checked each verdict. Counts in the audits were not trusted; only claims with a failing test at HEAD are fixed. Of 100 claims, 73 reproduce, 21 are not bugs, 5 are already fixed and 1 is unclear (scripting P0-2d, a 10^4-file `extends` chain) (e.g. Studio P1-6a/b/d, P1-2b/c, P0-2a symlink-loop crash, scripting P2-1/P2-3 overflow claims).
+    - **Fixed `a67ba41`, scripts nested too deeply overflowed the stack (scripting P0-2a/b/c).** 100,000 parentheses, a 100,000-term `+1` chain, 200,000 `-` or 20,000 nested ifs (all under the 256 KiB scene cap) aborted Studio, export preflight or a game; so did endless proc recursion with raised limits. Parser cap `MAX_NESTING_DEPTH` 128 (counts operator-chain steps too, which the audit's proposed fix missed), VM cap `MAX_VM_NESTING` 256. `tests/script_nesting.rs` runs on a 1 MiB stack, aborts with the caps removed, and passes under wasmtime.
+    - **Fixed `eff7f64`, corrupt checkpoints (scripting P0-5a/b).** Missing declared state/params restored as Void; `u64::MAX` counters panicked on the next line spoken. Restore validates fields, counters (1..=2^62) and timer orders; allocation is checked; `schedule_trigger` returns `Result`. `tests/checkpoint_restore.rs` fails with the checks removed.
+    - Next, in order: Studio path traversal (P0-1a/b/c/e/f/g: script create/move/rename and scene-referenced `../` paths read, overwrite or trash files outside the project), Studio data loss (P1-1a RAM-only Trash, P1-1c/d undo overwrites, P0-4a/b/c drafts lost on close), GPU crashes (P0-5a oversized PNG, P0-5c/c-headless unchecked surface size, P0-5d `expect` on adapter), flood-fill overflow (P2-4a), then the scripting hard-rule items (P0-1a/b job-pool divergence, P0-3a/b `usize` in serialized `Span`/`ExecutionLimits`).
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (item 40).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
