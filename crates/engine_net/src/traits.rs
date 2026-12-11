@@ -156,6 +156,10 @@ pub struct TransportStats {
     pub packets_dropped_simulated: u64,
     pub packets_dropped_stale: u64,
     pub packets_dropped_rate_limit: u64,
+    /// Received frames refused because their lane byte is unknown or they exceed the lane's
+    /// size cap.
+    #[serde(default)]
+    pub packets_dropped_invalid: u64,
     pub packets_duplicated_simulated: u64,
     pub packets_reordered_simulated: u64,
     pub degraded: bool,

@@ -602,10 +602,13 @@ mod web_ws {
             let Some(OpenSocket { ws, .. }) = map.get(&id) else {
                 return;
             };
-            while let Some(frame) = queues.outbound.pop_front() {
-                if ws.send_with_u8_array(&frame).is_err() {
+            // `send` throws only while the socket is still connecting; the frame then stays
+            // queued for the next flush.
+            while let Some(frame) = queues.outbound.front() {
+                if ws.send_with_u8_array(frame).is_err() {
                     break;
                 }
+                queues.outbound.pop_front();
             }
         });
     }

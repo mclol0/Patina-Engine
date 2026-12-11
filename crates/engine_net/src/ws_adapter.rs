@@ -51,6 +51,31 @@ impl WsFallbackAdapter {
     }
 }
 
+/// Split a received `[lane byte][body]` frame and count it. Frames with an unknown lane or a
+/// body over the lane's cap are refused and counted in `packets_dropped_invalid`, on the client
+/// as on the server: a browser WebSocket has no message size limit of its own.
+fn accept_frame<'a>(frame: &'a [u8], stats: &mut TransportStats) -> Option<(Lane, &'a [u8])> {
+    let accepted = frame.split_first().and_then(|(&lane_byte, body)| {
+        let lane = Lane::from_wire(lane_byte)?;
+        let cap = if lane.is_reliable() {
+            MAX_RELIABLE_MESSAGE_BYTES
+        } else {
+            MAX_DATAGRAM_BYTES
+        };
+        (body.len() <= cap).then_some((lane, body))
+    });
+    match accepted {
+        Some((_, body)) => {
+            stats.packets_received = stats.packets_received.saturating_add(1);
+            stats.bytes_received = stats
+                .bytes_received
+                .saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        }
+        None => stats.packets_dropped_invalid = stats.packets_dropped_invalid.saturating_add(1),
+    }
+    accepted
+}
+
 impl TransportAdapter for WsFallbackAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
         for ev in self.client.drain_events() {
@@ -60,12 +85,7 @@ impl TransportAdapter for WsFallbackAdapter {
                     remote_label: url,
                 }),
                 NetEvent::Binary(bytes) => {
-                    if let Some((&lane_byte, body)) = bytes.split_first()
-                        && let Some(lane) = Lane::from_wire(lane_byte)
-                    {
-                        self.stats.packets_received = self.stats.packets_received.saturating_add(1);
-                        self.stats.bytes_received =
-                            self.stats.bytes_received.saturating_add(body.len() as u64);
+                    if let Some((lane, body)) = accept_frame(&bytes, &mut self.stats) {
                         out.push(TransportEvent::Message {
                             peer: self.peer,
                             lane,
@@ -399,25 +419,12 @@ impl TransportAdapter for WsServerAdapter {
             for _ in 0..64 {
                 match ws.read() {
                     Ok(tungstenite::Message::Binary(bytes)) => {
-                        if let Some((&lane_byte, body)) = bytes.split_first()
-                            && let Some(lane) = Lane::from_wire(lane_byte)
-                        {
-                            let cap = if lane.is_reliable() {
-                                MAX_RELIABLE_MESSAGE_BYTES
-                            } else {
-                                MAX_DATAGRAM_BYTES
-                            };
-                            if body.len() <= cap {
-                                self.stats.packets_received =
-                                    self.stats.packets_received.saturating_add(1);
-                                self.stats.bytes_received =
-                                    self.stats.bytes_received.saturating_add(body.len() as u64);
-                                out.push(TransportEvent::Message {
-                                    peer,
-                                    lane,
-                                    payload: body.to_vec(),
-                                });
-                            }
+                        if let Some((lane, body)) = accept_frame(&bytes, &mut self.stats) {
+                            out.push(TransportEvent::Message {
+                                peer,
+                                lane,
+                                payload: body.to_vec(),
+                            });
                         }
                     }
                     Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_)) => {}
@@ -710,6 +717,63 @@ mod tests {
     /// When the server stops reading, the native client's socket buffer fills and its send
     /// queue pushes back on the caller; the connection stays up, and every accepted message
     /// arrives once, in order, when the server reads again.
+    /// The client refuses what the server's own poll refuses: an unreliable frame over the
+    /// datagram cap and an unknown lane. Both are counted; the valid frame after them arrives.
+    #[test]
+    fn fallback_client_refuses_and_counts_invalid_frames() {
+        use crate::WsConfig;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let oversized = [
+                &[Lane::StateUnreliable.to_wire()][..],
+                &vec![7u8; MAX_DATAGRAM_BYTES + 1],
+            ]
+            .concat();
+            for frame in [
+                oversized,
+                vec![0xEE, 1, 2, 3],
+                vec![Lane::StateUnreliable.to_wire(), 9],
+            ] {
+                ws.send(tungstenite::Message::Binary(frame.into())).unwrap();
+            }
+            // Hold the socket open until the client has read everything.
+            let _ = ws.read();
+        });
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{addr}/"),
+                auto_reconnect: false,
+                ..WsConfig::default()
+            },
+        );
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Message { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline, "{events:?}");
+            client.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let messages: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                TransportEvent::Message { lane, payload, .. } => Some((*lane, payload.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, vec![(Lane::StateUnreliable, vec![9])]);
+        assert_eq!(client.stats().packets_dropped_invalid, 2);
+        assert_eq!(client.stats().packets_received, 1);
+        client.disconnect(PeerId(1), "done");
+        server.join().unwrap();
+    }
+
     #[test]
     fn fallback_client_pushes_back_on_a_slow_server_without_disconnecting() {
         use crate::WsConfig;
