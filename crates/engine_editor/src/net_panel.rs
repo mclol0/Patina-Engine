@@ -4,9 +4,9 @@
 use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
-    ConformanceReport, ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS,
-    QuicBenchReport, ReplicationReport, WarningSeverity, run_conformance_profile, run_modes_check,
-    run_quic_loopback_check, run_replication_check,
+    ConformanceReport, HardeningReport, ModesReport, Net, NetPresetConfig, NetProfile,
+    PRESET_CARDS, QuicBenchReport, ReplicationReport, WarningSeverity, run_conformance_profile,
+    run_hardening_check, run_modes_check, run_quic_loopback_check, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -17,6 +17,7 @@ pub(crate) struct Panel {
     last_replication: Option<ReplicationReport>,
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
+    last_hardening: Option<HardeningReport>,
 }
 
 impl Panel {
@@ -111,6 +112,9 @@ impl Panel {
                 if ui.button("Run QUIC TLS 1.3 check").clicked() {
                     self.last_quic = Some(run_quic_loopback_check().map_err(|e| e.to_string()));
                 }
+                if ui.button("Run fuzz & bot soak").clicked() {
+                    self.last_hardening = Some(run_hardening_check(0xCAFE_2026));
+                }
             });
 
             if let Some(r) = &self.last_report {
@@ -204,6 +208,30 @@ impl Panel {
                         );
                     }
                 }
+            }
+            if let Some(h) = &self.last_hardening {
+                let col = if h.passed {
+                    Color32::from_rgb(108, 224, 152)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Hardening: {} · fuzz {}/{} ({} ns/case) · soak {} bots p95/p99 {}/{} us · {} B/bot/tick · honest {}/{} · rate-limited {}",
+                        if h.passed { "PASS" } else { "FAIL" },
+                        h.fuzz.rejected_cleanly,
+                        h.fuzz.total_hostile_cases,
+                        h.fuzz.ns_per_case,
+                        h.bot_soak.bot_count,
+                        h.bot_soak.server_tick_p95_us,
+                        h.bot_soak.server_tick_p99_us,
+                        h.bot_soak.avg_bytes_per_bot_per_tick,
+                        h.bot_soak.honest_bots_converged,
+                        h.bot_soak.bot_count.saturating_sub(1),
+                        h.bot_soak.rate_limited_packets
+                    ))
+                    .color(col),
+                );
             }
         });
     }

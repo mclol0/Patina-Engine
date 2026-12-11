@@ -360,6 +360,21 @@ impl ReplicationServer {
         self.entities.get_mut(&id)
     }
 
+    /// Iterates over all replicated entity IDs currently tracked by this server.
+    pub fn entity_ids(&self) -> impl Iterator<Item = ReplicatedId> + '_ {
+        self.entities.keys().copied()
+    }
+
+    /// Returns the largest acknowledged-baseline history queue length across all peers.
+    #[must_use]
+    pub fn max_baseline_history_observed(&self) -> usize {
+        self.peers
+            .values()
+            .map(|p| p.sent_baselines.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn ack_snapshot(&mut self, peer: PeerId, acked_tick: u64) {
         if let Some(p) = self.peers.get_mut(&peer)
             && acked_tick > p.last_acked_tick

@@ -15,7 +15,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–4 ship the complete networking foundation:
+- **Current status:** Foundation Slices 1–5 ship the complete networking foundation:
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
@@ -33,11 +33,14 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        1-byte lane framing, `degraded = true`, and drop-stale-unreliable backpressure shedding.
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
-  - **Authoritative replication & multiplayer modes:** spatial/owner/team interest security
-    boundary, acknowledged-baseline delta snapshots, server input sanity anomaly detection, client
-    prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
-    `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, and
-    MMO-lite spatial `ShardRouter` + single-use audience-bound `ShardHandoffToken` (`modes.rs`),
+  - **ECS integration, authoritative replication, multiplayer modes, & hardening:**
+    `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`, proving offline `Net::single()`
+    and online `Net::coop()` share one ECS loop), spatial/owner/team interest security boundary,
+    acknowledged-baseline delta snapshots, server input sanity anomaly detection, client prediction
+    reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` + `DesyncReport`),
+    Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, MMO-lite `ShardRouter` +
+    single-use audience-bound `ShardHandoffToken` (`modes.rs`), deterministic hostile-input parser
+    fuzz harness + multi-bot adverse-network soak + deployment preflight checker (`hardening.rs`),
     plus the playable `coop_relay` browser demo verified on real Chromium WebGPU and WebGL2.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
@@ -55,7 +58,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "hardening_check" | "preflight"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -107,3 +110,15 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     including OS UDP loopback, TLS 1.3 AEAD, and quarantined I/O thread boundary.
   - Verified live authoritative `ReplicationServer` <-> `ReplicationClient` (`MoveInput2d` +
     interest-filtered `SnapshotDelta`) over real encrypted UDP QUIC TLS 1.3.
+- **Hostile-input parser fuzzing & 12-bot adverse-network soak (`run_hardening_check`):**
+  - Deterministic parser fuzzer (empty, all-0xFF, 68 KiB bombs, truncations, trailing bytes,
+    bit-flips across `SessionMessage`, `SnapshotDelta`, `MoveInput2d`, `BitReader`, pins, URLs):
+    `1,324/1,564` hostile cases rejected cleanly with **0 panics** at **`92 ns/case` native x86_64**
+    / **`103 ns/case` `wasm32-wasip1`**.
+  - 12-bot × 120-tick `WifiJitter` soak (11 honest bots + 1 flooding/spoofing hostile bot):
+    - Server tick time (with rate limits, validation, interest filtering, & delta encoding ON):
+      **`p50 = 11 µs`, `p95 = 22 µs`, `p99 = 28 µs`** native x86_64 (`20/35/35 µs` `wasm32-wasip1`)
+    - Average egress: **`69 B/bot/tick`** (`~33.1 kbit/s` @ 60 Hz)
+    - Security & isolation (bit-identical native & WASI): **`11/11` honest bots converged** (zero
+      starvation), **`239` hostile anomalies caught**, **`1,238` flood packets rate-limited**,
+      baseline & anomaly caps strictly held.

@@ -5,8 +5,9 @@ use crate::{
     session::{arguments, failure},
 };
 use engine_net::{
-    Net, NetPresetConfig, NetProfile, PRESET_CARDS, run_conformance_profile, run_modes_check,
-    run_quic_loopback_check, run_replication_check,
+    Net, NetPresetConfig, NetProfile, PRESET_CARDS, check_deployment_preflight,
+    run_conformance_profile, run_hardening_check, run_modes_check, run_quic_loopback_check,
+    run_replication_check,
 };
 use engine_scene::SceneDocument;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ struct Request {
     dry_run: bool,
     profile: Option<NetProfile>,
     seed: Option<u64>,
+    endpoint_url: Option<String>,
 }
 
 pub enum Action {
@@ -128,11 +130,25 @@ pub fn prepare(doc: &SceneDocument, args: Value, writable: bool) -> Result<Actio
                 "Verify local UDP loopback sockets are permitted on this host.",
             )),
         },
+        "hardening_check" => {
+            let seed = a.seed.unwrap_or(0xCAFE_2026);
+            let report = run_hardening_check(seed);
+            Ok(Action::Respond(json!(report)))
+        }
+        "preflight" => {
+            let cfg = doc
+                .properties
+                .get(engine_scene::net::FIELD)
+                .and_then(|v| serde_json::from_value::<NetPresetConfig>(v.clone()).ok())
+                .unwrap_or_else(Net::coop);
+            let report = check_deployment_preflight(&cfg, a.endpoint_url.as_deref(), None);
+            Ok(Action::Respond(json!(report)))
+        }
         other => Err(failure(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", or \"quic_check\".",
+            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"hardening_check\", or \"preflight\".",
         )),
     }
 }
@@ -147,12 +163,13 @@ pub fn tool() -> Tool {
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check"] },
+                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "hardening_check", "preflight"] },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },
                 "profile": { "enum": ["in_process", "lan", "good_broadband", "wifi_jitter", "bad_mobile", "satellite", "degraded_web_socket"] },
-                "seed": { "type": "integer", "minimum": 0 }
+                "seed": { "type": "integer", "minimum": 0 },
+                "endpoint_url": { "type": "string" }
             }
         }),
     }

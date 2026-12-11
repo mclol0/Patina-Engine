@@ -10,6 +10,8 @@
 
 pub mod bitstream;
 pub mod conformance;
+pub mod ecs_bridge;
+pub mod hardening;
 pub mod limits;
 pub mod modes;
 pub mod presets;
@@ -24,6 +26,14 @@ pub mod ws_adapter;
 
 pub use bitstream::{BitReader, BitWriter, bits_required};
 pub use conformance::{ConformanceReport, run_conformance_profile};
+pub use ecs_bridge::{
+    NetReplicationPlugin, NetReplicationResource, Replicated, apply_client_replication_to_ecs,
+    step_ecs_replication_system, sync_ecs_to_server_replication,
+};
+pub use hardening::{
+    BotSoakReport, DeploymentPreflightReport, FuzzCheckReport, HardeningReport, PreflightCheck,
+    check_deployment_preflight, run_bot_soak_check, run_hardening_check, run_parser_fuzz_check,
+};
 pub use limits::{PeerRateLimiter, PeerRatePolicy, ReplayWindow, TokenBucket};
 pub use modes::{
     DEFAULT_MAX_REWIND_MS, DesyncReport, LockstepCommand, LockstepSession, MAX_COMMANDS_PER_TURN,

@@ -150,4 +150,29 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(quic["wrong_pin_rejected"], true);
     assert!(quic["datagrams_received"].as_u64().unwrap() >= 95);
     assert_eq!(quic["reliable_messages_received"], 4);
+
+    // 9. Run hostile-input parser fuzzing + 12-bot adverse-network soak + deployment preflight over MCP.
+    let harden = c.call(
+        "net_preset",
+        json!({"op": "hardening_check", "seed": 20261211}),
+        true,
+    );
+    assert_eq!(harden["passed"], true);
+    assert_eq!(harden["fuzz"]["passed"], true);
+    assert_eq!(harden["bot_soak"]["passed"], true);
+    assert_eq!(harden["bot_soak"]["honest_bots_converged"], 11);
+    assert!(harden["bot_soak"]["rate_limited_packets"].as_u64().unwrap() >= 1);
+
+    let bad_pf = c.call(
+        "net_preset",
+        json!({"op": "preflight", "endpoint_url": "http://127.0.0.1:4433"}),
+        true,
+    );
+    assert_eq!(bad_pf["ready_for_public_deploy"], false);
+    let ok_pf = c.call(
+        "net_preset",
+        json!({"op": "preflight", "endpoint_url": "https://play.example.com:4433/patina"}),
+        true,
+    );
+    assert_eq!(ok_pf["ready_for_public_deploy"], true);
 }
