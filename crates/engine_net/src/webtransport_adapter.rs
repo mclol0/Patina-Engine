@@ -504,6 +504,8 @@ mod browser {
     pub(super) const MAX_QUEUED_RELIABLE: usize = 1024;
     /// Wait before retrying after the browser refused a new stream.
     const STREAM_RETRY_MS: i32 = 5;
+    /// Why a session ends when one of its reliable lane streams fails while it is open.
+    const RELIABLE_LANE_FAILED_REASON: &str = "reliable lane stream failed";
 
     /// Queue one framed reliable message on `lane`; `false` when that lane's queue is full.
     pub(super) fn send_reliable(
@@ -569,13 +571,33 @@ mod browser {
                 Err(_) => false,
             };
             if !written {
-                // The stream broke, so the session is going away; `closed` reports it.
+                // The lane can deliver nothing more, so the session ends here: queued and later
+                // messages fail visibly instead of vanishing. A stream that broke because the
+                // session was already closing reports nothing new.
                 lane.queue.borrow_mut().clear();
                 *lane.writer.borrow_mut() = None;
                 lane.running.set(false);
+                report_closed(&shared, RELIABLE_LANE_FAILED_REASON.to_owned());
+                close_with_reason(&wt, RELIABLE_LANE_FAILED_REASON);
                 return;
             }
         }
+    }
+
+    /// `wt.close({closeCode: 0, reason})`, so the server hears why.
+    fn close_with_reason(wt: &JsValue, reason: &str) {
+        let info = Object::new();
+        let _ = Reflect::set(
+            &info,
+            &JsValue::from_str("closeCode"),
+            &JsValue::from_f64(0.0),
+        );
+        let _ = Reflect::set(
+            &info,
+            &JsValue::from_str("reason"),
+            &JsValue::from_str(reason),
+        );
+        let _ = call(wt, "close", Some(&info));
     }
 
     async fn open_writer(wt: &JsValue) -> Option<JsValue> {

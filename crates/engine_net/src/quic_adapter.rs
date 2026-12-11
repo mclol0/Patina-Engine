@@ -70,6 +70,27 @@ struct PeerEntry {
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+/// Closes one peer's connection with a reason. A WebTransport peer hears the reason in a session
+/// close first, as on a deliberate disconnect.
+#[derive(Clone)]
+struct PeerCloser {
+    conn: quinn::Connection,
+    session_close: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+impl PeerCloser {
+    fn close(&self, reason: &str) {
+        if let Some(session_close) = &self.session_close {
+            match session_close.try_send(reason.to_owned()) {
+                // Sent, or a session close is already under way: let it drain.
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        self.conn.close(0u32.into(), reason.as_bytes());
+    }
+}
+
 /// The sending side of a connection's reliable lanes: one long-lived unidirectional stream per
 /// lane, opened on first use and written in order by its own task.
 #[derive(Default)]
@@ -78,47 +99,54 @@ struct ReliableLanes {
 }
 
 impl ReliableLanes {
-    /// Queue one framed message on `lane`'s stream. Must run inside the I/O runtime. Returns
-    /// `false` when the lane's queue is full, meaning the peer has stopped reading.
-    fn send(&mut self, conn: &quinn::Connection, wire: Wire, lane: Lane, frame: Vec<u8>) -> bool {
+    /// Queue one framed message on `lane`'s stream. Must run inside the I/O runtime. Fails with
+    /// the reason to close the peer when the lane's queue is full (the peer stopped reading) or
+    /// its stream has failed; either way, later messages on the lane could never arrive.
+    fn send(
+        &mut self,
+        closer: &PeerCloser,
+        wire: Wire,
+        lane: Lane,
+        frame: Vec<u8>,
+    ) -> Result<(), &'static str> {
         let index = usize::from(lane == Lane::GameplayReliable);
         let writer = self.writers[index].get_or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED_RELIABLE_FRAMES);
-            tokio::spawn(run_lane_writer(conn.clone(), wire, rx));
+            tokio::spawn(run_lane_writer(closer.clone(), wire, rx));
             tx
         });
         match writer.try_send(frame) {
-            Ok(()) => true,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => false,
-            // The writer ended with its stream; the connection is going away.
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(RELIABLE_BACKLOG_REASON),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(RELIABLE_LANE_FAILED_REASON)
+            }
         }
     }
 }
 
 /// Write one lane's frames, in order, onto a single unidirectional stream.
+/// If the stream fails, the lane can deliver nothing more, so the peer is closed.
 async fn run_lane_writer(
-    conn: quinn::Connection,
+    closer: PeerCloser,
     wire: Wire,
     mut frames: tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) {
-    let Ok(mut stream) = conn.open_uni().await else {
-        return;
+    let written = async {
+        let mut stream = closer.conn.open_uni().await.ok()?;
+        if let Wire::WebTransport { session } = wire {
+            let header = crate::webtransport_server::uni_stream_header(session).ok()?;
+            stream.write_all(&header).await.ok()?;
+        }
+        while let Some(frame) = frames.recv().await {
+            stream.write_all(&frame).await.ok()?;
+        }
+        stream.finish().ok()
     };
-    if let Wire::WebTransport { session } = wire {
-        let Ok(header) = crate::webtransport_server::uni_stream_header(session) else {
-            return;
-        };
-        if stream.write_all(&header).await.is_err() {
-            return;
-        }
+    if written.await.is_none() {
+        frames.close();
+        closer.close(RELIABLE_LANE_FAILED_REASON);
     }
-    while let Some(frame) = frames.recv().await {
-        if stream.write_all(&frame).await.is_err() {
-            return;
-        }
-    }
-    let _ = stream.finish();
 }
 
 /// `[lane u8][len u32 LE][payload]`
@@ -133,6 +161,9 @@ fn reliable_frame(lane: Lane, payload: &[u8]) -> Option<Vec<u8>> {
 
 /// Reason given when a peer's reliable queue overflows.
 const RELIABLE_BACKLOG_REASON: &str = "reliable send queue full: the peer stopped reading";
+/// Reason given when a reliable lane's stream fails while the connection is up, for instance
+/// because the peer stopped it.
+const RELIABLE_LANE_FAILED_REASON: &str = "reliable lane stream failed";
 
 /// How a peer's lanes map onto its connection.
 #[derive(Clone, Copy)]
@@ -575,17 +606,19 @@ async fn read_reliable_message(recv: &mut quinn::RecvStream) -> Option<(Lane, Ve
 
 /// Send one message: reliable lanes go to their stream's writer, unreliable lanes as datagrams.
 /// Returns `false` when the peer's reliable backlog is full.
+/// Send on the connection. Fails with the reason to close the peer, see [`ReliableLanes::send`].
 fn dispatch_send(
-    conn: &quinn::Connection,
+    closer: &PeerCloser,
     wire: Wire,
     reliable: &mut ReliableLanes,
     lane: Lane,
     payload: &[u8],
-) -> bool {
+) -> Result<(), &'static str> {
+    let conn = &closer.conn;
     if lane.is_reliable() {
         return match reliable_frame(lane, payload) {
-            Some(frame) => reliable.send(conn, wire, lane, frame),
-            None => true,
+            Some(frame) => reliable.send(closer, wire, lane, frame),
+            None => Ok(()),
         };
     }
     let mut buf = Vec::with_capacity(1 + payload.len());
@@ -596,12 +629,12 @@ fn dispatch_send(
         Wire::WebTransport { session } => {
             match crate::webtransport_server::datagram_frame(session, &buf) {
                 Ok(frame) => frame,
-                Err(_) => return true,
+                Err(_) => return Ok(()),
             }
         }
     };
     let _ = conn.send_datagram(datagram);
-    true
+    Ok(())
 }
 
 /// Finish the QUIC handshake and, for an `h3` connection, open its WebTransport session.
@@ -839,16 +872,19 @@ impl QuicServerAdapter {
                             } => {
                                 let mut map = lock_or_recover(&peers);
                                 if let Some(entry) = map.get_mut(&peer) {
-                                    let conn = entry.conn.clone();
-                                    if !dispatch_send(
-                                        &conn,
+                                    let closer = PeerCloser {
+                                        conn: entry.conn.clone(),
+                                        session_close: entry.session_close.clone(),
+                                    };
+                                    if let Err(reason) = dispatch_send(
+                                        &closer,
                                         entry.wire,
                                         &mut entry.reliable,
                                         lane,
                                         &payload,
                                     ) {
                                         // The readers report the close as a disconnect.
-                                        conn.close(0u32.into(), RELIABLE_BACKLOG_REASON.as_bytes());
+                                        closer.close(reason);
                                     }
                                 }
                             }
@@ -1134,14 +1170,18 @@ impl QuicClientAdapter {
                         }
                         match cmd {
                             IoCmd::Send { lane, payload, .. } => {
-                                if !dispatch_send(
-                                    &conn,
+                                let closer = PeerCloser {
+                                    conn: conn.clone(),
+                                    session_close: None,
+                                };
+                                if let Err(reason) = dispatch_send(
+                                    &closer,
                                     Wire::Native,
                                     &mut reliable,
                                     lane,
                                     &payload,
                                 ) {
-                                    conn.close(0u32.into(), RELIABLE_BACKLOG_REASON.as_bytes());
+                                    closer.close(reason);
                                 }
                             }
                             IoCmd::Disconnect { reason, .. } => {
@@ -1884,6 +1924,73 @@ mod tests {
             !events
                 .iter()
                 .any(|e| matches!(e, TransportEvent::Disconnected { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// A peer that stops a reliable lane's stream can never receive that lane again, so the
+    /// server closes it, through the WebTransport session close, instead of reporting every
+    /// later send as sent.
+    #[test]
+    fn a_stopped_reliable_lane_stream_closes_the_peer() {
+        let (mut server, pin) = webtransport_server(4);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_endpoint, conn, _control, _connect_send, status) = rt.block_on(open_browser_session(
+            addr,
+            pin,
+            "/patina",
+            "https://game.example",
+        ));
+        assert_eq!(status, 200);
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, .. }) = events.first().cloned() else {
+            panic!("{events:?}");
+        };
+        server.send(peer, Lane::ControlReliable, b"first").unwrap();
+        let close = rt.block_on(async {
+            loop {
+                let mut recv = tokio::time::timeout(Duration::from_secs(5), conn.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if VarInt::read(&mut recv).await.unwrap().into_inner()
+                    == crate::webtransport_server::STREAM_WEBTRANSPORT_UNI
+                {
+                    recv.stop(quinn::VarInt::from_u32(0)).unwrap();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.send(peer, Lane::ControlReliable, b"second").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("the server kept a peer whose lane stream it cannot write")
+        });
+        match close {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                // The session watcher's close: the browser heard the reason in a capsule first.
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(0x100));
+                assert_eq!(&close.reason[..], RELIABLE_LANE_FAILED_REASON.as_bytes());
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { peer: p, .. } if *p == peer)),
             "{events:?}"
         );
     }
