@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_core::{EventReader, Rig2dConfig, Time, Transform, ViewportConfig, World};
+use engine_core::{
+    EventReader, Rig2dConfig, SplineTerrain2dConfig, Time, Transform, ViewportConfig, World,
+};
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
     debug_pins::{
@@ -319,6 +321,7 @@ impl IsolatedSim {
     fn canonical_state_value(&self) -> Value {
         let mut entities = BTreeMap::new();
         let mut rigs = BTreeMap::new();
+        let mut spline_terrains = BTreeMap::new();
         for (id, &e) in &self.preview.map.scene_to_ecs {
             if let Ok(t) = self.preview.world().get::<&Transform>(e) {
                 entities.insert(
@@ -336,22 +339,26 @@ impl IsolatedSim {
                     let pose = rig.evaluate(t.xy(), t.rotation_2d(), rig.playback_tick);
                     rigs.insert(id.0, pose.canonical_digest());
                 }
+                if let Ok(terrain) = self.preview.world().get::<&SplineTerrain2dConfig>(e)
+                    && terrain.enabled
+                    && terrain.validate().is_ok()
+                {
+                    let eval = terrain.evaluate(t.xy());
+                    spline_terrains.insert(id.0, eval.canonical_digest());
+                }
             }
         }
-        if rigs.is_empty() {
-            json!({
-                "tick": self.tick,
-                "hz": self.hz,
-                "entities": entities,
-            })
-        } else {
-            json!({
-                "tick": self.tick,
-                "hz": self.hz,
-                "entities": entities,
-                "rigs": rigs,
-            })
+        let mut out = serde_json::Map::new();
+        out.insert("tick".to_owned(), json!(self.tick));
+        out.insert("hz".to_owned(), json!(self.hz));
+        out.insert("entities".to_owned(), json!(entities));
+        if !rigs.is_empty() {
+            out.insert("rigs".to_owned(), json!(rigs));
         }
+        if !spline_terrains.is_empty() {
+            out.insert("spline_terrains".to_owned(), json!(spline_terrains));
+        }
+        Value::Object(out)
     }
 
     fn state_digest(&self) -> Result<String, String> {
@@ -555,6 +562,64 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                         t.xy() - focus + half,
                         Vec2::splat(ts.max(8.0)),
                         [240, 200, 72, 255],
+                    );
+                }
+            }
+        }
+        for &e in sim.preview.map.scene_to_ecs.values() {
+            if let Ok(t) = sim.preview.world().get::<&Transform>(e)
+                && let Ok(terrain) = sim.preview.world().get::<&SplineTerrain2dConfig>(e)
+                && terrain.enabled
+                && terrain.validate().is_ok()
+            {
+                let eval = terrain.evaluate(t.xy());
+                let fill_col = [
+                    (terrain.fill_tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (terrain.fill_tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (terrain.fill_tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ];
+                let cap_col = [
+                    (terrain.cap_tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (terrain.cap_tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (terrain.cap_tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ];
+                for tri in eval.fill_indices.as_chunks::<3>().0 {
+                    if let (Some(a), Some(b), Some(c)) = (
+                        eval.fill_vertices.get(tri[0] as usize),
+                        eval.fill_vertices.get(tri[1] as usize),
+                        eval.fill_vertices.get(tri[2] as usize),
+                    ) {
+                        let pa = a.position - focus + half;
+                        let pb = b.position - focus + half;
+                        let pc = c.position - focus + half;
+                        draw_line(&mut img, pa, pb, fill_col);
+                        draw_line(&mut img, pb, pc, fill_col);
+                        draw_line(&mut img, pc, pa, fill_col);
+                    }
+                }
+                for tri in eval.cap_indices.as_chunks::<3>().0 {
+                    if let (Some(a), Some(b), Some(c)) = (
+                        eval.cap_vertices.get(tri[0] as usize),
+                        eval.cap_vertices.get(tri[1] as usize),
+                        eval.cap_vertices.get(tri[2] as usize),
+                    ) {
+                        let pa = a.position - focus + half;
+                        let pb = b.position - focus + half;
+                        let pc = c.position - focus + half;
+                        draw_line(&mut img, pa, pb, cap_col);
+                        draw_line(&mut img, pb, pc, cap_col);
+                        draw_line(&mut img, pc, pa, cap_col);
+                    }
+                }
+                for pt in &terrain.points {
+                    let sp = t.xy() + Vec2::from_array(pt.position) - focus + half;
+                    draw_rect(
+                        &mut img,
+                        sp - Vec2::splat(1.0),
+                        Vec2::splat(3.0),
+                        [245, 255, 168, 255],
                     );
                 }
             }

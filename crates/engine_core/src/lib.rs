@@ -28,6 +28,7 @@ pub mod render_types;
 pub mod resources;
 pub mod rig2d;
 pub mod scene;
+pub mod spline_terrain;
 pub mod sprite_hitboxes;
 pub mod storage;
 pub mod time;
@@ -73,6 +74,10 @@ pub use rig2d::{
     SkinVertex2d, SkinnedVertex2d, SlotKey2d, SpriteAttachment2d,
 };
 pub use scene::{Scene, SceneCommand, SceneStack};
+pub use spline_terrain::{
+    EvaluatedSplineTerrain2d, SplineMeshVertex2d, SplinePoint2d, SplineSample2d, SplineTangentMode,
+    SplineTerrain2dConfig,
+};
 pub use storage::{LocalStorage, StorageError};
 pub use time::Time;
 pub use transform::{GlobalTransform, PreviousTransform, Transform};

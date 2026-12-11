@@ -367,6 +367,7 @@ pub fn export_scene(
                     | "engine.particle_emitter_2d"
                     | "engine.audio_emitter_2d"
                     | "engine.rig_2d"
+                    | "engine.spline_terrain_2d"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
@@ -447,6 +448,31 @@ pub fn export_scene(
                         return Err(format!("{img_path} changed during export; retry"));
                     }
                     source_paths.insert(img_path);
+                }
+                continue;
+            }
+            if name == "engine.spline_terrain_2d" {
+                let raw_settings = value
+                    .get("settings")
+                    .ok_or_else(|| "engine.spline_terrain_2d missing settings field".to_owned())?;
+                let cfg: engine_core::SplineTerrain2dConfig =
+                    serde_json::from_value(raw_settings.clone()).map_err(|e| e.to_string())?;
+                cfg.validate()?;
+                let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
+                    .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+                for img_path in [&cfg.fill_image, &cfg.cap_image] {
+                    if img_path.is_empty() {
+                        continue;
+                    }
+                    let bytes = files::read(&root, img_path, max_bytes)?;
+                    let digest = sha256_hex(&bytes);
+                    if verified
+                        .insert(img_path.clone(), digest.clone())
+                        .is_some_and(|old| old != digest)
+                    {
+                        return Err(format!("{img_path} changed during export; retry"));
+                    }
+                    source_paths.insert(img_path.clone());
                 }
                 continue;
             }

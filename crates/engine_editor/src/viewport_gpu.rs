@@ -2567,6 +2567,8 @@ impl WgpuViewportRenderer {
                         [128, 176, 248, 220]
                     } else if resolved.contains_key(engine_scene::rig2d::COMPONENT) {
                         [244, 114, 182, 230]
+                    } else if resolved.contains_key(engine_scene::spline_terrain::COMPONENT) {
+                        [108, 206, 134, 230]
                     } else {
                         [218, 138, 82, 235]
                     };

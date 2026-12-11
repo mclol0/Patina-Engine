@@ -126,6 +126,7 @@ pub mod rig2d;
 mod scene_cache;
 mod scene_target;
 mod shadow;
+pub mod spline_terrain;
 // `wgpu` only enables naga's GLSL writer where its GL backend is built (Windows/Linux).
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod shader_validation;
@@ -208,6 +209,7 @@ pub use shadow::{
     CasterShadow, OpaqueBounds, SHADOW_MASK_FORMAT, ShadowResolveUniform, caster_shadow,
     opaque_bounds, pillow_ellipse_rows, shadow_mask_cpu, shadow_resolve_cpu,
 };
+pub use spline_terrain::{SplineTerrain2dPlugin, sync_spline_terrains_2d};
 pub use sprite_batch::{SpriteBatch, SpriteBatcher, SpritePrepareStats};
 pub use sway::{SwayClock, apply_sway_shear, strip_sway_shear, sway_offset, sway_row_shift_texels};
 pub use ui_pass::{ExtractedUi, UiCompositeUniform, UiQuad, ui_source_pixel};

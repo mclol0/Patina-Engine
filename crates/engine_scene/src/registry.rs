@@ -347,6 +347,7 @@ impl ComponentRegistry {
         reg.register(crate::particles::descriptor());
         reg.register(crate::audio_emitter::descriptor());
         reg.register(crate::rig2d::descriptor());
+        reg.register(crate::spline_terrain::descriptor());
         reg
     }
 

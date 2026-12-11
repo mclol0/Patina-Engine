@@ -5,7 +5,9 @@ use engine::{
     glam::{UVec2, Vec2},
     physics2d::Physics2dPlugin,
     prelude::*,
-    render::{Camera2d, RenderPlugin, Rig2dPlugin, particles::ParticlePlugin},
+    render::{
+        Camera2d, RenderPlugin, Rig2dPlugin, SplineTerrain2dPlugin, particles::ParticlePlugin,
+    },
     scene_sdk::{ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT},
     sprite::SpriteAnimationPlugin,
     tilemap::TilemapPlugin,
@@ -203,6 +205,7 @@ fn main() {
     }
     app.add_plugin(ParticlePlugin)
         .add_plugin(Rig2dPlugin)
+        .add_plugin(SplineTerrain2dPlugin)
         .add_plugin(AudioPlugin {
             settings: AudioSettings {
                 enabled: smoke_ticks.is_none(),

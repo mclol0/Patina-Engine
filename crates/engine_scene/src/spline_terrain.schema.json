@@ -1,0 +1,53 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": { "type": "boolean" },
+    "closed": { "type": "boolean" },
+    "subdivisions": { "type": "integer", "minimum": 1, "maximum": 16 },
+    "base_y": { "type": "number", "minimum": -1000000, "maximum": 1000000 },
+    "tension": { "type": "number", "minimum": 0, "maximum": 1 },
+    "solid_collision": { "type": "boolean" },
+    "draw_order": { "type": "integer", "minimum": -32768, "maximum": 32767 },
+    "fill_image": { "type": "string", "maxLength": 256 },
+    "cap_image": { "type": "string", "maxLength": 256 },
+    "fill_tint": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number", "minimum": 0, "maximum": 4 }
+    },
+    "cap_tint": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number", "minimum": 0, "maximum": 4 }
+    },
+    "uv_scale": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "number", "exclusiveMinimum": 0, "maximum": 8192 }
+    },
+    "points": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "position": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number", "minimum": -1000000, "maximum": 1000000 }
+          },
+          "tangent_mode": { "type": "string", "enum": ["smooth", "corner"] },
+          "cap_height": { "type": "number", "minimum": 0, "maximum": 256 }
+        },
+        "required": ["position"]
+      }
+    }
+  }
+}

@@ -36,6 +36,8 @@ mod rig_gizmos;
 pub mod runner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod script_ui;
+#[cfg(not(target_family = "wasm"))]
+mod spline_gizmos;
 #[cfg(not(target_arch = "wasm32"))]
 mod sprite_author;
 #[cfg(not(target_arch = "wasm32"))]
