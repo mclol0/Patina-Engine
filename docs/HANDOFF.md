@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), export slice 5 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 4 push:** 68% used (287G free) before cleanup, 68% (290G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB; scratch Meadowbrook exports deleted.
 - **Disk (`df -h /`), export slice 3 push:** 68% used (287G free) before cleanup, 68% (289G free) after; `tools/cleanup_build_junk.py` reclaimed 3.0 GiB and the scratch proof projects were deleted.
 - **Disk (`df -h /`), export slices 1-2 push:** 68% used (286G free) before cleanup, 68% after; `tools/cleanup_build_junk.py` removed stale debug artifacts and the scratch export projects were deleted.
@@ -322,6 +323,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The `authored_scene` player now needs `script text` features (release workflow, docs and export hint updated; xtask reads required features).
     - Proof: scene_play unit tests; MCP exports the unchanged Meadowbrook template with its script and refuses a broken one at `guide.pscript line 7`; Studio's export path exports Meadowbrook; a Linux export walks to Rowan and prints his greeting (`--smoke-interact`); `tools/export_verify/meadowbrook.mjs` passes in Chromium WebGPU and WebGL2 (hint, E, greeting text in the console and on screen). Original `authored.mjs` still passes.
     - Not yet played by exports: script tweens, camera cues and other domain commands; Studio's export is still synchronous on the UI thread; export reads saved scripts, not unsaved drafts. Next: lights/materials and colliders, then non-blocking Studio export and the remaining parity items (slice 6).
+
+36. **Real-game export, slice 5: colliders, point lights, materials (`5be02c6`).**
+    - Export accepts `engine.collider2d`, `engine.point_light2d`, `engine.material2d` and `engine.tile_surface_filter`. Material definitions are validated and shipped with their shader and textures (the player's `MaterialPlugin` binds them by path). Point lights turn on the additive PostLights pass at the Medium look, GL capped at Medium so WebGL2 shows them. Spot lights are refused (they need the calibrated ADR-0007 lit look). Authored colliders replace starter boxes. The player needs `materials` too.
+    - Proof: starter_play test (authored cottage collider wins); MCP tests (collider + point light export, spot refused, material ships with shader, invalid definition refused); Linux export stops at a collider-only fence (`player=168,96`); `lit.mjs` (luma 246 near the lamp vs 199 away) and `material.mjs` (426/426 texels dyed, plain sign exact) on Chromium WebGPU and WebGL2; painted/starter/meadowbrook/authored checks re-run green.
+    - Gaps: Studio's map viewport does not draw lights or materials (the game shows more than Studio); native material and light rendering is not image-checked (headless smoke does not render); spot lights and dynamics are not exported. Next: slice 6, parity cleanup (non-blocking Studio export, dry-run preflight).
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
