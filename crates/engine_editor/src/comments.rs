@@ -10,7 +10,7 @@ use engine_debug::{
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, write_studio_pin_bundle},
-        resolve_default_data_root,
+        store::{edit_project_pin, list_project_pins, resolve_data_root, studio_project_prefix},
     },
     replay::{JournalWriter, SessionHeader},
 };
@@ -18,7 +18,7 @@ use engine_render::ViewportLayout;
 use engine_scene::{LdtkEntityMeta, SceneEntityId};
 use glam::{UVec2, Vec2};
 use std::{
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -48,6 +48,9 @@ pub(crate) struct StudioComments {
     request: bool,
     note: String,
     category: PinCategory,
+    editing_id: Option<String>,
+    edit_note: String,
+    edit_category: PinCategory,
 }
 pub(crate) fn open_dock(studio: &mut StudioState) {
     studio.ui_mode = UiMode::Advanced;
@@ -56,63 +59,30 @@ pub(crate) fn open_dock(studio: &mut StudioState) {
     studio.bottom_tab = BottomTab::Comments;
 }
 impl StudioComments {
+    fn data_root(&self) -> PathBuf {
+        self.data.clone().unwrap_or_else(resolve_data_root)
+    }
     fn root(&self) -> PathBuf {
-        self.data
-            .clone()
-            .unwrap_or_else(resolve_default_data_root)
-            .join("debug-sessions")
+        self.data_root().join("debug-sessions")
+    }
+    fn project_root(studio: &StudioState) -> PathBuf {
+        studio.files.project_root.clone().unwrap_or_else(|| {
+            crate::ScriptWorkspaceState::project_root_for_scene(&studio.scene_path)
+        })
     }
     fn project_prefix(studio: &StudioState) -> String {
-        let root = studio.files.project_root.clone().unwrap_or_else(|| {
-            crate::ScriptWorkspaceState::project_root_for_scene(&studio.scene_path)
-        });
-        let normalized = root.canonicalize().unwrap_or(root);
-        format!(
-            "studio-{}-",
-            &engine_debug::sha256_hex(normalized.to_string_lossy().as_bytes())[..20]
-        )
+        studio_project_prefix(&Self::project_root(studio))
     }
     fn load_entries(&mut self, studio: &StudioState) -> Result<(), String> {
-        self.prefix = Self::project_prefix(studio);
-        self.entries.clear();
-        let sessions = match fs::read_dir(self.root()) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
-        };
-        for ses in sessions
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&self.prefix))
-        {
-            if !ses.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let Ok(children) = fs::read_dir(ses.path().join("comments")) else {
-                continue;
-            };
-            for entry in children.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir())
-                    || !engine_debug::is_valid_comment_id(&entry.file_name().to_string_lossy())
-                {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(f) = File::open(path.join("comment.json"))
-                    && let Ok(comment) = serde_json::from_reader::<_, CommentJsonV1>(f)
-                    && comment.comment_id == entry.file_name().to_string_lossy()
-                    && comment.session_id == ses.file_name().to_string_lossy()
-                    && comment.studio_scene.is_some()
-                {
-                    self.entries.push(Entry { path, comment });
-                }
-            }
-        }
-        self.entries.sort_by(|a, b| {
-            b.comment
-                .created_at_utc
-                .cmp(&a.comment.created_at_utc)
-                .then_with(|| b.comment.comment_id.cmp(&a.comment.comment_id))
-        });
+        let project = Self::project_root(studio);
+        self.prefix = studio_project_prefix(&project);
+        self.entries = list_project_pins(&self.data_root(), &project)?
+            .into_iter()
+            .map(|p| Entry {
+                path: p.comment_dir,
+                comment: p.comment,
+            })
+            .collect();
         Ok(())
     }
     fn start(&mut self, studio: &mut StudioState) {
@@ -428,6 +398,9 @@ impl StudioComments {
                 }
             });
         }
+        let mut pending_edit: Option<(String, String, PinCategory)> = None;
+        let mut cancel_edit = false;
+        let mut begin_edit: Option<(String, String, PinCategory)> = None;
         for entry in &self.entries {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(&entry.comment.comment_id).clicked() {
@@ -441,8 +414,69 @@ impl StudioComments {
                 if ui.small_button("Export ZIP").clicked() {
                     studio.last_error_banner = export(entry).err();
                 }
-                ui.label(&entry.comment.note);
+                let is_editing = self
+                    .editing_id
+                    .as_deref()
+                    .is_some_and(|id| id == entry.comment.comment_id);
+                if is_editing {
+                    egui::ComboBox::from_id_salt(("edit_cat", &entry.comment.comment_id))
+                        .selected_text(self.edit_category.label())
+                        .show_ui(ui, |ui| {
+                            for c in PinCategory::ALL {
+                                ui.selectable_value(&mut self.edit_category, c, c.label());
+                            }
+                        });
+                    ui.text_edit_singleline(&mut self.edit_note);
+                    if ui
+                        .add_enabled(!self.edit_note.trim().is_empty(), egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        pending_edit = Some((
+                            entry.comment.comment_id.clone(),
+                            self.edit_note.clone(),
+                            self.edit_category,
+                        ));
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        cancel_edit = true;
+                    }
+                } else {
+                    if ui.small_button("Edit").clicked() {
+                        begin_edit = Some((
+                            entry.comment.comment_id.clone(),
+                            entry.comment.note.clone(),
+                            entry.comment.category,
+                        ));
+                    }
+                    ui.label(&entry.comment.note);
+                }
             });
+        }
+        if let Some((id, note, cat)) = begin_edit {
+            self.editing_id = Some(id);
+            self.edit_note = note;
+            self.edit_category = cat;
+        }
+        if cancel_edit {
+            self.editing_id = None;
+            self.edit_note.clear();
+        }
+        if let Some((id, note, cat)) = pending_edit {
+            let project = Self::project_root(studio);
+            match edit_project_pin(&self.data_root(), &project, &id, Some(&note), Some(cat)) {
+                Ok(updated) => {
+                    if let Some(slot) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.comment.comment_id == updated.comment.comment_id)
+                    {
+                        slot.comment = updated.comment;
+                    }
+                    self.editing_id = None;
+                    self.edit_note.clear();
+                }
+                Err(e) => studio.last_error_banner = Some(e),
+            }
         }
     }
 }
@@ -512,6 +546,16 @@ mod tests {
         };
         reopened.load_entries(&studio).unwrap();
         assert_eq!(reopened.entries.len(), 1);
+        let edited_pin = edit_project_pin(
+            &root,
+            &StudioComments::project_root(&studio),
+            &reopened.entries[0].comment.comment_id,
+            Some("Updated note from shared store"),
+            Some(PinCategory::Gameplay),
+        )
+        .unwrap();
+        assert_eq!(edited_pin.comment.note, "Updated note from shared store");
+        assert_eq!(edited_pin.comment.category, PinCategory::Gameplay);
         StudioComments::jump(&mut studio, &reopened.entries[0].comment).unwrap();
         assert_eq!(studio.selected_entity, Some(id));
         studio.start_play().unwrap();
@@ -555,6 +599,6 @@ mod tests {
         )
         .unwrap();
         assert!(!zip.included_files.iter().any(|a| a.ends_with("jsonl")));
-        fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

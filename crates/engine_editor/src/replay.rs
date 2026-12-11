@@ -142,10 +142,11 @@ fn restore(
     mut studio: StudioState,
     header: &SessionHeader,
     save: Value,
+    ignore_project_digest: bool,
 ) -> Result<StudioState, String> {
     if header.fixed_hz != 20
         || header.starting_area != studio.doc.name
-        || starting_save(&studio)? != save
+        || (!ignore_project_digest && starting_save(&studio)? != save)
     {
         return Err("Studio project, scene or fixed rate differs from the recorded session".into());
     }
@@ -159,11 +160,23 @@ pub fn verify_studio_pin(
     project: Option<&Path>,
     scene: Option<&Path>,
 ) -> Result<ReplayReport, String> {
+    verify_studio_pin_with_options(pin, project, scene, false).map(|(_, report)| report)
+}
+
+/// Verifies a Studio Play pin and returns `(final_state_digest, report)`.
+/// Set `ignore_project_digest` to `true` after applying a fix to locate the first divergent tick.
+pub fn verify_studio_pin_with_options(
+    pin: &Path,
+    project: Option<&Path>,
+    scene: Option<&Path>,
+    ignore_project_digest: bool,
+) -> Result<(String, ReplayReport), String> {
     let mut studio = StudioState::new_with_sample();
-    if let Some(dir) = project {
-        studio
-            .open_project_directory(dir)
-            .map_err(|e| e.to_string())?;
+    if let Some(dir) = project
+        && let Err(err) = studio.open_project_directory(dir)
+        && scene.is_none()
+    {
+        return Err(err.to_string());
     }
     if let Some(path) = scene {
         studio.open_scene_from(path).map_err(|e| e.to_string())?;
@@ -172,8 +185,11 @@ pub fn verify_studio_pin(
         .parent()
         .filter(|p| p.file_name().is_some_and(|s| s == "comments"))
         .and_then(Path::parent);
-    replay::verify_pin(pin, session, |header, save| restore(studio, header, save))
-        .map(|(_, report)| report)
+    let (restored, report) = replay::verify_pin(pin, session, |header, save| {
+        restore(studio, header, save, ignore_project_digest)
+    })?;
+    let digest = canonical_digest(restored.canonical_state()?)?;
+    Ok((digest, report))
 }
 
 #[cfg(test)]
@@ -244,7 +260,7 @@ mod tests {
                 Cursor::new(&save),
                 BufReader::new(s.as_bytes()),
                 123,
-                |header, save| restore(StudioState::new_with_sample(), header, save),
+                |header, save| restore(StudioState::new_with_sample(), header, save, false),
             )
         };
         let (restored, report) = run(&journal).unwrap();

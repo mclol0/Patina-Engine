@@ -142,6 +142,7 @@ pub struct Session {
     execute: bool,
     playtest: crate::playtest::Captures,
     ai: crate::ai::Captures,
+    debugger: crate::debugger::DebuggerState,
     materials: crate::material::Materials,
     sprites: crate::sprite::Sprites,
     retries: VecDeque<Retry>,
@@ -219,6 +220,7 @@ impl Session {
             execute: permissions.execute,
             playtest: Default::default(),
             ai: Default::default(),
+            debugger: Default::default(),
             materials: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
@@ -271,6 +273,34 @@ impl Session {
         }
         if matches!(access, Access::Write) {
             self.require_writer()?;
+        }
+        if name == "debug_session" {
+            let ctx = crate::debugger::DebugContext {
+                project_root: &self.root,
+                scene_relative: &self.relative,
+                doc: &self.doc,
+                registry: &self.registry,
+                prefabs: &self.prefabs,
+                scene_revision: self.history.revision(),
+                writable: self.writable(),
+            };
+            let result = crate::debugger::call_session(&mut self.debugger, &ctx, args)?;
+            self.record("debug_session", "Isolated debugger control");
+            return Ok(result);
+        }
+        if name == "debug_pins" {
+            let ctx = crate::debugger::DebugContext {
+                project_root: &self.root,
+                scene_relative: &self.relative,
+                doc: &self.doc,
+                registry: &self.registry,
+                prefabs: &self.prefabs,
+                scene_revision: self.history.revision(),
+                writable: self.writable(),
+            };
+            let result = crate::debugger::call_pins(&mut self.debugger, &ctx, args)?;
+            self.record("debug_pins", "Local debugger world-comment pins");
+            return Ok(result);
         }
         if name == "crash_inspect" {
             #[derive(Deserialize)]

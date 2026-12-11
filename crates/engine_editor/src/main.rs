@@ -7,6 +7,8 @@ fn main() -> std::process::ExitCode {
         .try_init();
 
     let mut verify_pin = None;
+    let mut verify_json = false;
+    let mut verify_ignore_project_digest = false;
     let mut opts = engine_editor::runner::StudioLaunchOptions::default();
     let mut args = std::env::args().skip(1);
 
@@ -19,6 +21,8 @@ fn main() -> std::process::ExitCode {
                 };
                 verify_pin = Some(std::path::PathBuf::from(dir));
             }
+            "--json" => verify_json = true,
+            "--ignore-project-digest" => verify_ignore_project_digest = true,
             "--scene" => {
                 if let Some(p) = args.next() {
                     opts.initial_scene = Some(std::path::PathBuf::from(p));
@@ -114,6 +118,8 @@ fn main() -> std::process::ExitCode {
                      Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
                      Options:\n  \
                        --verify-replay <pin-dir>   Verify a recorded 2D play session headlessly\n  \
+                       --ignore-project-digest     Continue replay after project edits (find first divergent tick)\n  \
+                       --json                      Emit structured JSON output for --verify-replay\n  \
                        --scene <path.scene.json>   Open a scene file on startup\n  \
                        --project <dir>             Bootstrap or open a project directory on startup\n  \
                        --start-screen              Open Welcome / Start Screen modal\n  \
@@ -140,20 +146,52 @@ fn main() -> std::process::ExitCode {
     }
 
     if let Some(pin) = verify_pin {
-        match engine_editor::replay::verify_studio_pin(
+        match engine_editor::replay::verify_studio_pin_with_options(
             &pin,
             opts.initial_project.as_deref(),
             opts.initial_scene.as_deref(),
+            verify_ignore_project_digest,
         ) {
-            Ok(report) => {
-                println!(
-                    "Verified {} checkpoints across {} fixed ticks.",
-                    report.verified_checkpoints, report.simulated_ticks
-                );
+            Ok((state_digest, report)) => {
+                if verify_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "verified": true,
+                            "simulated_ticks": report.simulated_ticks,
+                            "verified_checkpoints": report.verified_checkpoints,
+                            "state_digest": state_digest,
+                        })
+                    );
+                } else {
+                    println!(
+                        "Verified {} checkpoints across {} fixed ticks.",
+                        report.verified_checkpoints, report.simulated_ticks
+                    );
+                }
                 return std::process::ExitCode::SUCCESS;
             }
             Err(e) => {
-                eprintln!("Replay failed: {e}");
+                if verify_json {
+                    let first_divergent_tick =
+                        e.split("diverged at tick ").nth(1).and_then(|rest| {
+                            rest.chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<u64>()
+                                .ok()
+                        });
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "verified": false,
+                            "first_divergent_tick": first_divergent_tick,
+                            "reason": e,
+                        })
+                    );
+                } else {
+                    eprintln!("Replay failed: {e}");
+                }
                 return std::process::ExitCode::FAILURE;
             }
         }

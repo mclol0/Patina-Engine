@@ -349,5 +349,8 @@ mod animator;
 #[path = "cases/crash.rs"]
 mod crash;
 
+#[path = "cases/debugger.rs"]
+mod debugger;
+
 #[path = "cases/project.rs"]
 mod project;

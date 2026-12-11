@@ -1367,7 +1367,9 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "engine_ai",
+ "engine_core",
  "engine_debug",
+ "engine_ecs",
  "engine_editor",
  "engine_nav",
  "engine_playtest",
@@ -1375,6 +1377,7 @@ dependencies = [
  "engine_scene",
  "engine_sprite",
  "engine_ui",
+ "glam 0.34.3",
  "png",
  "serde",
  "serde_json",

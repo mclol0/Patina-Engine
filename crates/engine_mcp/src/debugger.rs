@@ -1,0 +1,1565 @@
+//! Isolated headless debugger control (`debug_session`) and local world-comment pin/bundle
+//! management (`debug_pins`) shared with Studio's Comments dock (`ADR-0011` / MCP-5).
+//!
+//! All simulation state runs inside an isolated [`PreviewSession`] fork and never mutates the
+//! authored [`SceneDocument`] or its undo history.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use engine_core::{Time, Transform, ViewportConfig, World};
+use engine_debug::{
+    BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
+    debug_pins::{
+        WritePinBundleArgs,
+        bundle::{StudioSceneRef, sha256_hex, write_studio_pin_bundle},
+        store::{
+            StoredPin, edit_project_pin, export_project_pin_zip, find_project_pin,
+            list_project_pins, resolve_data_root, studio_project_prefix,
+        },
+        unproject::unproject_2d_pin,
+    },
+    replay::{self, DIGEST_INTERVAL, JournalWriter, ReplayGame, SessionHeader, canonical_digest},
+};
+use engine_ecs::physics2d::{
+    Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
+};
+use engine_scene::{
+    ComponentRegistry, PrefabRegistry, PreviewSession, SceneDocument, SceneEntityId,
+    SceneLayerKind, TILE_CHUNK_SIDE,
+};
+use glam::{UVec2, Vec2};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::schema::{Access, Tool};
+use crate::session::{ToolResult, arguments, decimal, failure};
+
+const MAX_RECORDED_TICKS: usize = 18_000;
+const MAX_STEP_TICKS: u64 = 600;
+const MAX_DEBUG_EVENTS: usize = 256;
+const DEFAULT_SPEED: f32 = 96.0;
+const PREVIEW_W: u32 = 320;
+const PREVIEW_H: u32 = 180;
+
+pub fn tools() -> Vec<Tool> {
+    let pin_id = json!({"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"});
+    let decimal = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
+    let vec2 = json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2});
+    let categories =
+        json!({"enum":["visual","camera","collision","animation","ui","gameplay","perf"]});
+    vec![
+        Tool {
+            name: "debug_session",
+            description: "Control an isolated fixed-tick debugger session (start, freeze, resume, step, step_until, scrub rolling replay, inspect ECS/events, capture annotated frame, stop) without mutating the authored scene.",
+            access: Access::Execute,
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "op": {"enum": ["start", "freeze", "resume", "step", "step_until", "scrub", "inspect", "capture", "stop"]},
+                    "hz": {"type": "integer", "minimum": 1, "maximum": 240},
+                    "frozen": {"type": "boolean"},
+                    "ticks": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_TICKS},
+                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_TICKS},
+                    "tick": {"type": "integer", "minimum": 0, "maximum": MAX_RECORDED_TICKS},
+                    "entity": decimal,
+                    "position": vec2,
+                    "movement": vec2,
+                    "speed": {"type": "number", "minimum": 0, "maximum": 4096},
+                    "log_limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "condition": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"enum": ["enter_region", "field_change", "event", "tick"]},
+                            "entity": decimal,
+                            "min": vec2,
+                            "max": vec2,
+                            "component": {"type": "string"},
+                            "field": {"type": "string"},
+                            "event_kind": {"type": "string"},
+                            "tick": {"type": "integer", "minimum": 0}
+                        },
+                        "required": ["kind"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["op"],
+                "additionalProperties": false
+            }),
+        },
+        Tool {
+            name: "debug_pins",
+            description: "List, read, create, edit, export ZIP bundles for, or deterministically verify replays of local DBG-* world-comment pins shared with Studio.",
+            access: Access::PreviewOrWrite,
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "op": {"enum": ["list", "read", "create", "edit", "export_zip", "verify_replay"]},
+                    "id": pin_id,
+                    "note": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "category": categories,
+                    "entity": decimal,
+                    "position": vec2,
+                    "ignore_scene_fingerprint": {"type": "boolean"}
+                },
+                "required": ["op"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebugStepInput {
+    entity: Option<u64>,
+    movement: [f32; 2],
+    speed: f32,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedStep {
+    input: DebugStepInput,
+    digest: String,
+}
+
+struct IsolatedSim {
+    doc: SceneDocument,
+    registry: ComponentRegistry,
+    prefabs: PrefabRegistry,
+    preview: PreviewSession,
+    hz: u32,
+    tick: u64,
+    events: VecDeque<Value>,
+}
+
+impl IsolatedSim {
+    fn new(
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        hz: u32,
+    ) -> Result<Self, String> {
+        let mut preview =
+            PreviewSession::start(doc, registry, prefabs).map_err(|e| e.to_string())?;
+        preview.app.resources.get_or_insert_default::<Time>();
+        preview
+            .app
+            .resources
+            .get_or_insert_default::<CollisionWorld2d>();
+        attach_scene_collision_tiles(doc, preview.world_mut());
+        step_physics2d(&mut preview.app.world, &mut preview.app.resources);
+        engine_ecs::propagate_transforms_and_visibility(
+            &mut preview.app.world,
+            &mut preview.app.resources,
+        );
+        Ok(Self {
+            doc: doc.clone(),
+            registry: registry.clone(),
+            prefabs: prefabs.clone(),
+            preview,
+            hz: hz.max(1),
+            tick: 0,
+            events: VecDeque::new(),
+        })
+    }
+
+    fn push_event(&mut self, event: Value) {
+        if self.events.len() == MAX_DEBUG_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn default_actor(&self) -> Option<SceneEntityId> {
+        self.doc.entities.keys().copied().find(|id| {
+            self.preview
+                .map
+                .scene_to_ecs
+                .get(id)
+                .is_some_and(|e| self.preview.world().get::<&Transform>(*e).is_ok())
+        })
+    }
+
+    fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), String> {
+        let dt = 1.0f32 / self.hz as f32;
+        let movement = Vec2::from_array(input.movement);
+        if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
+            return Err("movement and speed must be finite non-negative numbers".into());
+        }
+        self.tick = self.tick.saturating_add(1);
+        let target_id = input
+            .entity
+            .map(SceneEntityId)
+            .or_else(|| self.default_actor());
+        if let Some(scene_id) = target_id
+            && let Some(&ecs_entity) = self.preview.map.scene_to_ecs.get(&scene_id)
+            && movement.length_squared() > 0.0
+        {
+            let dir = if movement.length_squared() > 1.0 {
+                movement.normalize()
+            } else {
+                movement
+            };
+            let delta = dir * input.speed * dt;
+            let pos = self
+                .preview
+                .world()
+                .get::<&Transform>(ecs_entity)
+                .map(|t| t.xy())
+                .map_err(|e| e.to_string())?;
+            let collider = self
+                .preview
+                .world()
+                .get::<&Collider2d>(ecs_entity)
+                .ok()
+                .map(|c| c.bounds);
+            let ts = self.doc.tile_size.max(1) as f32;
+            let local_box = collider.unwrap_or_else(|| {
+                Aabb2d::new(Vec2::splat(2.0), Vec2::splat((ts - 2.0).max(4.0)))
+                    .expect("valid default collider")
+            });
+            let world_box = Aabb2d::new(
+                local_box.min().as_vec2() + pos,
+                local_box.max().as_vec2() + pos,
+            )
+            .ok_or_else(|| "entity collider is outside simulation coordinate range".to_owned())?;
+            step_physics2d(&mut self.preview.app.world, &mut self.preview.app.resources);
+            let moved = self
+                .preview
+                .app
+                .resources
+                .get::<CollisionWorld2d>()
+                .map(|col| col.move_and_slide(world_box, delta, Some(ecs_entity)))
+                .unwrap_or_default();
+            let new_pos = (pos.as_dvec2() + moved.applied).as_vec2();
+            if let Ok(mut tf) = self.preview.world_mut().get::<&mut Transform>(ecs_entity) {
+                tf.position.x = new_pos.x;
+                tf.position.y = new_pos.y;
+            }
+            let blocked_x = moved.contacts[0].is_some();
+            let blocked_y = moved.contacts[1].is_some();
+            if blocked_x || blocked_y {
+                self.push_event(json!({
+                    "tick": self.tick,
+                    "kind": "collision_blocked",
+                    "entity": scene_id.0.to_string(),
+                    "blocked_x": blocked_x,
+                    "blocked_y": blocked_y,
+                    "position": [new_pos.x, new_pos.y],
+                }));
+            }
+        }
+        engine_ecs::propagate_transforms_and_visibility(
+            &mut self.preview.app.world,
+            &mut self.preview.app.resources,
+        );
+        Ok(())
+    }
+
+    fn canonical_state_value(&self) -> Value {
+        let mut entities = BTreeMap::new();
+        for (id, &e) in &self.preview.map.scene_to_ecs {
+            if let Ok(t) = self.preview.world().get::<&Transform>(e) {
+                entities.insert(
+                    id.0,
+                    json!([
+                        t.position.to_array().map(f32::to_bits),
+                        t.rotation.to_array().map(f32::to_bits),
+                        t.scale.to_array().map(f32::to_bits),
+                    ]),
+                );
+            }
+        }
+        json!({
+            "tick": self.tick,
+            "hz": self.hz,
+            "entities": entities,
+        })
+    }
+
+    fn state_digest(&self) -> Result<String, String> {
+        canonical_digest(self.canonical_state_value())
+    }
+
+    fn entity_position(&self, id: SceneEntityId) -> Option<Vec2> {
+        let e = self.preview.map.scene_to_ecs.get(&id)?;
+        self.preview
+            .world()
+            .get::<&Transform>(*e)
+            .ok()
+            .map(|t| t.xy())
+    }
+
+    fn inspect_entity_components(&self, id: SceneEntityId) -> Option<BTreeMap<String, Value>> {
+        let e = *self.preview.map.scene_to_ecs.get(&id)?;
+        let mut out = BTreeMap::new();
+        for desc in self.registry.iter() {
+            if let Some(v) = (desc.serialize_entity)(self.preview.world(), e) {
+                out.insert(desc.stable_id.to_owned(), v);
+            }
+        }
+        Some(out)
+    }
+
+    fn entity_summary(&self) -> Vec<Value> {
+        self.preview
+            .map
+            .scene_to_ecs
+            .iter()
+            .filter_map(|(id, &e)| {
+                let pos = self.preview.world().get::<&Transform>(e).ok()?.xy();
+                Some(json!({
+                    "entity": id.0.to_string(),
+                    "position": [pos.x, pos.y],
+                }))
+            })
+            .collect()
+    }
+}
+
+impl ReplayGame for IsolatedSim {
+    fn step(&mut self, _tick: u64, input: &Value, _intents: &[Value]) -> Result<(), String> {
+        let parsed: DebugStepInput =
+            serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
+        self.apply_step(&parsed)
+    }
+
+    fn canonical_state(&self) -> Result<Value, String> {
+        Ok(self.canonical_state_value())
+    }
+}
+
+fn attach_scene_collision_tiles(doc: &SceneDocument, world: &mut World) {
+    for layer in &doc.tile_layers {
+        let is_collision = layer.name == "Collision" || layer.kind == SceneLayerKind::IntGrid;
+        if !is_collision {
+            continue;
+        }
+        if let Some(tiles) =
+            doc.collision_tiles(&layer.name, |v| (v != 0).then_some(CollisionKind::Solid))
+        {
+            world.spawn((TileCollider2d(Arc::new(tiles)),));
+        }
+    }
+}
+
+fn scene_fingerprint(doc: &SceneDocument, prefabs: &PrefabRegistry) -> Result<String, String> {
+    canonical_digest(json!({
+        "scene": doc,
+        "prefabs": prefabs.iter().collect::<Vec<_>>(),
+    }))
+}
+
+fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: Vec2) -> RgbaImage {
+    let mut img = RgbaImage::solid(PREVIEW_W, PREVIEW_H, [18, 24, 34, 255]);
+    let ts = doc.tile_size.max(1) as f32;
+    let half = Vec2::new(PREVIEW_W as f32 * 0.5, PREVIEW_H as f32 * 0.5);
+    let draw_rect = |img: &mut RgbaImage, top_left: Vec2, size: Vec2, color: [u8; 4]| {
+        let x0 = (top_left.x.floor() as i32).clamp(0, PREVIEW_W as i32);
+        let y0 = (top_left.y.floor() as i32).clamp(0, PREVIEW_H as i32);
+        let x1 = ((top_left.x + size.x).ceil() as i32).clamp(0, PREVIEW_W as i32);
+        let y1 = ((top_left.y + size.y).ceil() as i32).clamp(0, PREVIEW_H as i32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y as u32 * img.width + x as u32) * 4) as usize;
+                img.rgba8[i..i + 4].copy_from_slice(&color);
+            }
+        }
+    };
+    let side = TILE_CHUNK_SIDE;
+    for layer in &doc.tile_layers {
+        let color = if layer.name == "Collision" || layer.kind == SceneLayerKind::IntGrid {
+            [180, 72, 68, 255]
+        } else {
+            [52, 84, 70, 255]
+        };
+        for (chunk_key, cells) in &layer.chunks {
+            let Some((cx_s, cy_s)) = chunk_key.split_once(',') else {
+                continue;
+            };
+            let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
+                continue;
+            };
+            for (idx, &val) in cells.iter().enumerate() {
+                if val == 0 {
+                    continue;
+                }
+                let Ok(idx_i32) = i32::try_from(idx) else {
+                    continue;
+                };
+                let wx = (cx * side + idx_i32 % side) as f32 * ts;
+                let wy = (cy * side + idx_i32 / side) as f32 * ts;
+                draw_rect(
+                    &mut img,
+                    Vec2::new(wx, wy) - focus + half,
+                    Vec2::splat(ts),
+                    color,
+                );
+            }
+        }
+    }
+    if let Some(sim) = sim {
+        for &e in sim.preview.map.scene_to_ecs.values() {
+            if let Ok(t) = sim.preview.world().get::<&Transform>(e) {
+                draw_rect(
+                    &mut img,
+                    t.xy() - focus + half,
+                    Vec2::splat(ts.max(8.0)),
+                    [240, 200, 72, 255],
+                );
+            }
+        }
+    }
+    img
+}
+
+/// Active isolated debugger session attached to one MCP `Session`.
+#[derive(Default)]
+pub struct DebuggerState {
+    active: Option<ActiveDebugSession>,
+}
+
+struct ActiveDebugSession {
+    session_id: String,
+    session_dir: PathBuf,
+    sim: IsolatedSim,
+    frozen: bool,
+    recorded: Vec<RecordedStep>,
+    writer: Option<JournalWriter<File>>,
+}
+
+impl ActiveDebugSession {
+    fn start(
+        project_root: &Path,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        hz: u32,
+        frozen: bool,
+    ) -> Result<Self, String> {
+        let sim = IsolatedSim::new(doc, registry, prefabs, hz)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let prefix = studio_project_prefix(project_root);
+        let session_id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+        let session_dir = resolve_data_root().join("debug-sessions").join(&session_id);
+        let header = SessionHeader {
+            schema_version: 1,
+            fixed_hz: hz,
+            session_seed: 0,
+            encounter_seed: 0,
+            starting_area: doc.name.clone(),
+            starting_unix_secs: i64::try_from(now.as_secs()).unwrap_or(0),
+            build: BuildProvenanceV1::default(),
+        };
+        let save = json!({
+            "mcp_scene_digest": scene_fingerprint(doc, prefabs)?,
+            "mcp_adapter": "isolated_preview_v1",
+        });
+        let writer = JournalWriter::create(
+            &session_dir,
+            header,
+            &save,
+            &["mcp_scene_digest", "mcp_adapter"],
+        )?;
+        Ok(Self {
+            session_id,
+            session_dir,
+            sim,
+            frozen,
+            recorded: Vec::new(),
+            writer: Some(writer),
+        })
+    }
+
+    fn step_one(&mut self, input: DebugStepInput) -> Result<String, String> {
+        // Stepping forward from a scrubbed earlier tick truncates the future branch cleanly
+        // and starts a fresh rolling branch (journal writer cannot rewind on disk).
+        let current_len = usize::try_from(self.sim.tick).unwrap_or(self.recorded.len());
+        if current_len < self.recorded.len() {
+            self.recorded.truncate(current_len);
+            self.writer = None;
+        }
+        if self.recorded.len() >= MAX_RECORDED_TICKS {
+            return Err(format!(
+                "debug session reached rolling limit of {MAX_RECORDED_TICKS} ticks"
+            ));
+        }
+        self.sim.apply_step(&input)?;
+        let digest = self.sim.state_digest()?;
+        if let Some(writer) = &mut self.writer {
+            let input_val = serde_json::to_value(&input).map_err(|e| e.to_string())?;
+            writer.record(self.sim.tick, &input_val, &[], || {
+                Ok(self.sim.canonical_state_value())
+            })?;
+        }
+        self.recorded.push(RecordedStep {
+            input,
+            digest: digest.clone(),
+        });
+        Ok(digest)
+    }
+
+    fn scrub_to(&mut self, target_tick: u64) -> Result<String, String> {
+        let max_tick = u64::try_from(self.recorded.len()).unwrap_or(u64::MAX);
+        if target_tick > max_tick {
+            return Err(format!(
+                "tick {target_tick} exceeds recorded range 0..={max_tick}"
+            ));
+        }
+        let mut fresh = IsolatedSim::new(
+            &self.sim.doc,
+            &self.sim.registry,
+            &self.sim.prefabs,
+            self.sim.hz,
+        )?;
+        let limit = usize::try_from(target_tick).map_err(|_| "tick out of range".to_owned())?;
+        for step in &self.recorded[..limit] {
+            fresh.apply_step(&step.input)?;
+            let actual = fresh.state_digest()?;
+            if actual != step.digest {
+                return Err(format!(
+                    "rolling replay scrub diverged at tick {}: expected {}, got {}",
+                    fresh.tick, step.digest, actual
+                ));
+            }
+        }
+        let digest = fresh.state_digest()?;
+        self.sim = fresh;
+        self.frozen = true;
+        Ok(digest)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionArgs {
+    op: String,
+    hz: Option<u32>,
+    frozen: Option<bool>,
+    ticks: Option<u64>,
+    max_ticks: Option<u64>,
+    tick: Option<u64>,
+    entity: Option<String>,
+    position: Option<[f32; 2]>,
+    movement: Option<[f32; 2]>,
+    speed: Option<f32>,
+    log_limit: Option<u32>,
+    condition: Option<StepCondition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepCondition {
+    kind: String,
+    entity: Option<String>,
+    min: Option<[f32; 2]>,
+    max: Option<[f32; 2]>,
+    component: Option<String>,
+    field: Option<String>,
+    event_kind: Option<String>,
+    tick: Option<u64>,
+}
+
+fn debug_err(code: &str, msg: impl ToString, path: &str, hint: &str) -> Value {
+    failure(code, msg, path, hint)
+}
+
+pub struct DebugContext<'a> {
+    pub project_root: &'a Path,
+    pub scene_relative: &'a Path,
+    pub doc: &'a SceneDocument,
+    pub registry: &'a ComponentRegistry,
+    pub prefabs: &'a PrefabRegistry,
+    pub scene_revision: u64,
+    pub writable: bool,
+}
+
+pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value) -> ToolResult {
+    let DebugContext {
+        project_root,
+        doc,
+        registry,
+        prefabs,
+        scene_revision,
+        ..
+    } = *ctx;
+    let a: SessionArgs = arguments(args)?;
+    match a.op.as_str() {
+        "start" => {
+            let hz = a.hz.unwrap_or(20);
+            if !(1..=240).contains(&hz) {
+                return Err(debug_err(
+                    "invalid_arguments",
+                    "hz must be in 1..=240",
+                    "hz",
+                    "Use 20 (Studio default) or 60.",
+                ));
+            }
+            let active = ActiveDebugSession::start(
+                project_root,
+                doc,
+                registry,
+                prefabs,
+                hz,
+                a.frozen.unwrap_or(false),
+            )
+            .map_err(|e| {
+                debug_err(
+                    "debug_session_error",
+                    e,
+                    "debug_session",
+                    "Check scene validity.",
+                )
+            })?;
+            let digest = active.sim.state_digest().map_err(|e| {
+                debug_err("debug_session_error", e, "debug_session", "Retry start.")
+            })?;
+            let resp = json!({
+                "session_id": active.session_id,
+                "tick": 0,
+                "hz": active.sim.hz,
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "entity_count": active.sim.preview.map.scene_to_ecs.len(),
+                "scene_revision": scene_revision.to_string(),
+            });
+            state.active = Some(active);
+            Ok(resp)
+        }
+        "stop" => {
+            let stopped = state.active.take().map(|s| s.session_id);
+            Ok(json!({
+                "stopped": stopped.is_some(),
+                "session_id": stopped,
+                "scene_revision": scene_revision.to_string(),
+            }))
+        }
+        "freeze" | "resume" => {
+            let active = state.active.as_mut().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            active.frozen = a.op == "freeze";
+            let digest = active
+                .sim
+                .state_digest()
+                .map_err(|e| debug_err("debug_session_error", e, "debug_session", "Retry."))?;
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "frozen": active.frozen,
+                "state_digest": digest,
+            }))
+        }
+        "step" => {
+            let active = state.active.as_mut().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let ticks = a.ticks.unwrap_or(1);
+            if !(1..=MAX_STEP_TICKS).contains(&ticks) {
+                return Err(debug_err(
+                    "invalid_arguments",
+                    format!("ticks must be in 1..={MAX_STEP_TICKS}"),
+                    "ticks",
+                    "Step in bounded increments.",
+                ));
+            }
+            let entity = a
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "entity"))
+                .transpose()?;
+            let input = DebugStepInput {
+                entity,
+                movement: a.movement.unwrap_or([0.0, 0.0]),
+                speed: a.speed.unwrap_or(DEFAULT_SPEED),
+            };
+            let prev_events = active.sim.events.len();
+            let mut digest = String::new();
+            for _ in 0..ticks {
+                digest = active.step_one(input.clone()).map_err(|e| {
+                    debug_err(
+                        "debug_session_error",
+                        e,
+                        "step",
+                        "Check movement/entity args.",
+                    )
+                })?;
+            }
+            let new_events: Vec<Value> = active
+                .sim
+                .events
+                .iter()
+                .skip(prev_events)
+                .cloned()
+                .collect();
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "max_tick": active.recorded.len(),
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "entities": active.sim.entity_summary(),
+                "events": new_events,
+            }))
+        }
+        "step_until" => {
+            let active = state.active.as_mut().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let cond = a.condition.ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "step_until requires a condition object",
+                    "condition",
+                    "Provide kind: enter_region, field_change, or tick.",
+                )
+            })?;
+            let max_ticks = a.max_ticks.unwrap_or(120);
+            if !(1..=MAX_STEP_TICKS).contains(&max_ticks) {
+                return Err(debug_err(
+                    "invalid_arguments",
+                    format!("max_ticks must be in 1..={MAX_STEP_TICKS}"),
+                    "max_ticks",
+                    "Keep max_ticks bounded.",
+                ));
+            }
+            let entity = a
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "entity"))
+                .transpose()?;
+            let cond_entity = cond
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "condition.entity"))
+                .transpose()?
+                .map(SceneEntityId);
+            let baseline_field = if cond.kind == "field_change" {
+                let id = cond_entity.ok_or_else(|| {
+                    debug_err(
+                        "invalid_arguments",
+                        "field_change requires condition.entity",
+                        "condition.entity",
+                        "Supply a decimal entity ID.",
+                    )
+                })?;
+                let comp = cond.component.as_deref().ok_or_else(|| {
+                    debug_err(
+                        "invalid_arguments",
+                        "field_change requires condition.component",
+                        "condition.component",
+                        "Supply a registered component ID.",
+                    )
+                })?;
+                let field = cond.field.as_deref().ok_or_else(|| {
+                    debug_err(
+                        "invalid_arguments",
+                        "field_change requires condition.field",
+                        "condition.field",
+                        "Supply a component field key.",
+                    )
+                })?;
+                active
+                    .sim
+                    .inspect_entity_components(id)
+                    .and_then(|m| m.get(comp).and_then(|v| v.get(field)).cloned())
+            } else {
+                None
+            };
+            let input = DebugStepInput {
+                entity,
+                movement: a.movement.unwrap_or([0.0, 0.0]),
+                speed: a.speed.unwrap_or(DEFAULT_SPEED),
+            };
+            let mut matched = false;
+            let mut ticks_run = 0u64;
+            let mut digest = active
+                .sim
+                .state_digest()
+                .map_err(|e| debug_err("debug_session_error", e, "step_until", "Retry."))?;
+            for _ in 0..max_ticks {
+                digest = active.step_one(input.clone()).map_err(|e| {
+                    debug_err(
+                        "debug_session_error",
+                        e,
+                        "step_until",
+                        "Check step arguments.",
+                    )
+                })?;
+                ticks_run += 1;
+                matched = match cond.kind.as_str() {
+                    "tick" => cond.tick.is_some_and(|t| active.sim.tick >= t),
+                    "enter_region" => {
+                        let Some(id) = cond_entity else {
+                            return Err(debug_err(
+                                "invalid_arguments",
+                                "enter_region requires condition.entity",
+                                "condition.entity",
+                                "Supply a decimal entity ID.",
+                            ));
+                        };
+                        let (Some(min), Some(max)) = (cond.min, cond.max) else {
+                            return Err(debug_err(
+                                "invalid_arguments",
+                                "enter_region requires condition.min and condition.max",
+                                "condition",
+                                "Provide [x, y] min and max bounds.",
+                            ));
+                        };
+                        active.sim.entity_position(id).is_some_and(|p| {
+                            p.x >= min[0] && p.x <= max[0] && p.y >= min[1] && p.y <= max[1]
+                        })
+                    }
+                    "field_change" => {
+                        let id = cond_entity.unwrap();
+                        let comp = cond.component.as_deref().unwrap();
+                        let field = cond.field.as_deref().unwrap();
+                        let now = active
+                            .sim
+                            .inspect_entity_components(id)
+                            .and_then(|m| m.get(comp).and_then(|v| v.get(field)).cloned());
+                        now != baseline_field
+                    }
+                    "event" => {
+                        let tick_now = active.sim.tick;
+                        active
+                            .sim
+                            .events
+                            .iter()
+                            .rev()
+                            .take_while(|e| e.get("tick").and_then(Value::as_u64) == Some(tick_now))
+                            .any(|e| {
+                                cond.event_kind.as_deref().is_none_or(|want| {
+                                    e.get("kind").and_then(Value::as_str) == Some(want)
+                                })
+                            })
+                    }
+                    other => {
+                        return Err(debug_err(
+                            "invalid_arguments",
+                            format!("unknown condition kind `{other}`"),
+                            "condition.kind",
+                            "Use enter_region, field_change, event, or tick.",
+                        ));
+                    }
+                };
+                if matched {
+                    active.frozen = true;
+                    break;
+                }
+            }
+            Ok(json!({
+                "session_id": active.session_id,
+                "matched": matched,
+                "tick": active.sim.tick,
+                "ticks_run": ticks_run,
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "entities": active.sim.entity_summary(),
+            }))
+        }
+        "scrub" => {
+            let active = state.active.as_mut().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let tick = a.tick.ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "scrub requires tick",
+                    "tick",
+                    "Provide an integer tick within 0..=max_tick.",
+                )
+            })?;
+            let digest = active.scrub_to(tick).map_err(|e| {
+                debug_err("debug_scrub_error", e, "tick", "Check recorded max_tick.")
+            })?;
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "max_tick": active.recorded.len(),
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "entities": active.sim.entity_summary(),
+            }))
+        }
+        "inspect" => {
+            let active = state.active.as_ref().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let digest = active
+                .sim
+                .state_digest()
+                .map_err(|e| debug_err("debug_session_error", e, "inspect", "Retry."))?;
+            let limit = usize::try_from(a.log_limit.unwrap_or(20)).unwrap_or(20);
+            let skip = active.sim.events.len().saturating_sub(limit);
+            let events: Vec<Value> = active.sim.events.iter().skip(skip).cloned().collect();
+            let entity_detail = if let Some(s) = a.entity.as_deref() {
+                let id = SceneEntityId(decimal(s, "entity")?);
+                let components = active.sim.inspect_entity_components(id).ok_or_else(|| {
+                    debug_err(
+                        "unknown_entity",
+                        format!("entity {} is not in the live debug session", id.0),
+                        "entity",
+                        "Inspect entities from debug_session(op=\"inspect\").",
+                    )
+                })?;
+                Some(json!({
+                    "entity": id.0.to_string(),
+                    "components": components,
+                }))
+            } else {
+                None
+            };
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "max_tick": active.recorded.len(),
+                "hz": active.sim.hz,
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "entities": active.sim.entity_summary(),
+                "entity_detail": entity_detail,
+                "events": events,
+                "scene_revision": scene_revision.to_string(),
+            }))
+        }
+        "capture" => {
+            let active = state.active.as_ref().ok_or_else(|| {
+                debug_err(
+                    "no_debug_session",
+                    "No active debug session",
+                    "op",
+                    "Call debug_session with op=\"start\" first.",
+                )
+            })?;
+            let entity_id = a
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "entity"))
+                .transpose()?
+                .map(SceneEntityId);
+            let focus = a
+                .position
+                .map(Vec2::from_array)
+                .or_else(|| entity_id.and_then(|id| active.sim.entity_position(id)))
+                .or_else(|| {
+                    active
+                        .sim
+                        .default_actor()
+                        .and_then(|id| active.sim.entity_position(id))
+                })
+                .unwrap_or(Vec2::ZERO);
+            let mut img = render_debug_preview(doc, Some(&active.sim), focus);
+            annotate_center_crosshair(&mut img, [255, 96, 96, 255]);
+            let png_bytes = encode_rgba_png(&img).map_err(|e| {
+                debug_err("debug_capture_error", e, "capture", "Retry frame capture.")
+            })?;
+            let frame_sha = sha256_hex(&png_bytes);
+            let digest = active
+                .sim
+                .state_digest()
+                .map_err(|e| debug_err("debug_session_error", e, "capture", "Retry."))?;
+            use base64::Engine;
+            Ok(json!({
+                "session_id": active.session_id,
+                "tick": active.sim.tick,
+                "frozen": active.frozen,
+                "state_digest": digest,
+                "focus": [focus.x, focus.y],
+                "width": img.width,
+                "height": img.height,
+                "sha256": frame_sha,
+                "image": {
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": base64::engine::general_purpose::STANDARD.encode(png_bytes),
+                }
+            }))
+        }
+        other => Err(debug_err(
+            "invalid_arguments",
+            format!("unknown debug_session op `{other}`"),
+            "op",
+            "Use start, freeze, resume, step, step_until, scrub, inspect, capture, or stop.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinArgs {
+    op: String,
+    id: Option<String>,
+    note: Option<String>,
+    category: Option<PinCategory>,
+    entity: Option<String>,
+    position: Option<[f32; 2]>,
+    ignore_scene_fingerprint: Option<bool>,
+}
+
+fn pin_summary(stored: &StoredPin) -> Value {
+    json!({
+        "id": stored.comment.comment_id,
+        "session_id": stored.comment.session_id,
+        "created_at_utc": stored.comment.created_at_utc,
+        "category": stored.comment.category.label(),
+        "note": stored.comment.note,
+        "tick": stored.comment.paused_at_fixed_tick,
+        "plane_xy": stored.comment.pin.plane_xy,
+        "tile_coord": stored.comment.pin.tile_coord,
+        "studio_scene": stored.comment.studio_scene,
+        "has_replay": stored.has_replay(),
+    })
+}
+
+pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value) -> ToolResult {
+    let DebugContext {
+        project_root,
+        scene_relative,
+        doc,
+        registry,
+        prefabs,
+        writable,
+        ..
+    } = *ctx;
+    let a: PinArgs = arguments(args)?;
+    let data_root = resolve_data_root();
+    match a.op.as_str() {
+        "list" => {
+            let pins = list_project_pins(&data_root, project_root).map_err(|e| {
+                debug_err("debug_pin_error", e, "debug_pins", "Check local data root.")
+            })?;
+            Ok(json!({
+                "pins": pins.iter().map(pin_summary).collect::<Vec<_>>(),
+            }))
+        }
+        "read" => {
+            let id = a.id.as_deref().ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "read requires id",
+                    "id",
+                    "Supply a DBG-* pin ID.",
+                )
+            })?;
+            let stored = find_project_pin(&data_root, project_root, id).map_err(|e| {
+                debug_err(
+                    "pin_not_found",
+                    e,
+                    "id",
+                    "Call debug_pins(op=\"list\") first.",
+                )
+            })?;
+            Ok(json!({
+                "id": stored.comment.comment_id,
+                "comment_dir": stored.comment_dir.display().to_string(),
+                "has_replay": stored.has_replay(),
+                "comment": stored.comment,
+            }))
+        }
+        "create" => {
+            if !writable {
+                return Err(debug_err(
+                    "permission_denied",
+                    "Creating a world-comment pin requires --write",
+                    "op",
+                    "Start patina-mcp with --write to create or edit pins.",
+                ));
+            }
+            let note = a.note.as_deref().map(str::trim).unwrap_or("");
+            if note.is_empty() {
+                return Err(debug_err(
+                    "invalid_arguments",
+                    "create requires a non-empty note",
+                    "note",
+                    "Describe the observed issue.",
+                ));
+            }
+            let entity_id = a
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "entity"))
+                .transpose()?
+                .map(SceneEntityId);
+            let category = a.category.unwrap_or_default();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let (session_dir, session_id, tick, xy, replay_unavailable) =
+                if let Some(active) = &state.active {
+                    let pos = a
+                        .position
+                        .map(Vec2::from_array)
+                        .or_else(|| entity_id.and_then(|id| active.sim.entity_position(id)))
+                        .or_else(|| {
+                            active
+                                .sim
+                                .default_actor()
+                                .and_then(|id| active.sim.entity_position(id))
+                        })
+                        .unwrap_or(Vec2::ZERO);
+                    let replay_err = active.writer.is_none().then(|| {
+                        "Session scrubbed before stepping; pin contains screenshot only.".to_owned()
+                    });
+                    (
+                        active.session_dir.clone(),
+                        active.session_id.clone(),
+                        active.sim.tick,
+                        pos,
+                        replay_err,
+                    )
+                } else {
+                    let prefix = studio_project_prefix(project_root);
+                    let sid = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+                    let sdir = data_root.join("debug-sessions").join(&sid);
+                    let pos = a
+                        .position
+                        .map(Vec2::from_array)
+                        .or_else(|| {
+                            entity_id.and_then(|id| {
+                                doc.entities.get(&id).and_then(|rec| {
+                                    rec.components.get("engine.transform").and_then(|tf| {
+                                        let arr = tf.get("xy")?.as_array()?;
+                                        Some(Vec2::new(
+                                            arr.first()?.as_f64()? as f32,
+                                            arr.get(1)?.as_f64()? as f32,
+                                        ))
+                                    })
+                                })
+                            })
+                        })
+                        .unwrap_or(Vec2::ZERO);
+                    (
+                        sdir,
+                        sid,
+                        0,
+                        pos,
+                        Some("Pinned without an active recorded debug session.".to_owned()),
+                    )
+                };
+            let clean = render_debug_preview(doc, state.active.as_ref().map(|s| &s.sim), xy);
+            let size = UVec2::new(clean.width, clean.height);
+            let mut res = engine_core::Resources::new();
+            res.insert(ViewportConfig {
+                internal_size: size,
+                ..Default::default()
+            });
+            let mut world = World::new();
+            let _ = &mut world;
+            let mut resolved = unproject_2d_pin(
+                &world,
+                &res,
+                &Default::default(),
+                Vec2::new(PREVIEW_W as f32 * 0.5, PREVIEW_H as f32 * 0.5),
+                None,
+            );
+            let ts = doc.tile_size.max(1) as f32;
+            resolved.plane_xy = Some(xy.to_array());
+            resolved.foot_contact_xy = Some(xy.to_array());
+            resolved.world_xyh = Some(xy.extend(0.0).to_array());
+            resolved.tile_coord = Some((xy / ts).floor().as_ivec2().to_array());
+            let saved = write_studio_pin_bundle(
+                WritePinBundleArgs {
+                    session_dir: &session_dir,
+                    session_id: &session_id,
+                    build: BuildProvenanceV1::default(),
+                    paused_at_frame: tick,
+                    paused_at_fixed_tick: tick,
+                    resolved_pin: &resolved,
+                    camera: CameraSnapshotV1 {
+                        position: xy.to_array(),
+                        zoom: 1,
+                        zoom_steps: 0,
+                        viewport_logical_size: size.to_array(),
+                        viewport_surface_size: size.to_array(),
+                        viewport_scale: 1,
+                        scene_density: 1,
+                        rig_look_at_xyh: None,
+                    },
+                    category,
+                    note,
+                    clean_frame: &clean,
+                    clipboard: &MemoryClipboard::default(),
+                },
+                StudioSceneRef {
+                    map: scene_relative.to_string_lossy().replace('\\', "/"),
+                    scene_entity_id: entity_id.map(|id| id.0),
+                    replay_unavailable,
+                },
+            )
+            .map_err(|e| {
+                debug_err(
+                    "debug_pin_error",
+                    e,
+                    "create",
+                    "Check local data permissions.",
+                )
+            })?;
+            let stored = StoredPin {
+                comment_dir: saved.comment_dir,
+                session_dir: saved.session_dir,
+                comment: saved.comment,
+            };
+            Ok(json!({
+                "id": stored.comment.comment_id,
+                "session_id": stored.comment.session_id,
+                "tick": stored.comment.paused_at_fixed_tick,
+                "category": stored.comment.category.label(),
+                "note": stored.comment.note,
+                "plane_xy": stored.comment.pin.plane_xy,
+                "tile_coord": stored.comment.pin.tile_coord,
+                "has_replay": stored.has_replay(),
+                "artifacts": stored.comment.artifacts,
+            }))
+        }
+        "edit" => {
+            if !writable {
+                return Err(debug_err(
+                    "permission_denied",
+                    "Editing a world-comment pin requires --write",
+                    "op",
+                    "Start patina-mcp with --write to edit pins.",
+                ));
+            }
+            let id = a.id.as_deref().ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "edit requires id",
+                    "id",
+                    "Supply a DBG-* pin ID.",
+                )
+            })?;
+            let updated =
+                edit_project_pin(&data_root, project_root, id, a.note.as_deref(), a.category)
+                    .map_err(|e| {
+                        debug_err(
+                            "debug_pin_error",
+                            e,
+                            "edit",
+                            "Provide a valid ID and non-empty note or category.",
+                        )
+                    })?;
+            Ok(pin_summary(&updated))
+        }
+        "export_zip" => {
+            if !writable {
+                return Err(debug_err(
+                    "permission_denied",
+                    "Exporting a debug ZIP bundle requires --write",
+                    "op",
+                    "Start patina-mcp with --write to export bundles.",
+                ));
+            }
+            let id = a.id.as_deref().ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "export_zip requires id",
+                    "id",
+                    "Supply a DBG-* pin ID.",
+                )
+            })?;
+            let receipt = export_project_pin_zip(&data_root, project_root, id).map_err(|e| {
+                debug_err(
+                    "debug_export_error",
+                    e,
+                    "id",
+                    "Ensure the pin exists and passes privacy allow-list checks.",
+                )
+            })?;
+            Ok(json!({
+                "id": id,
+                "zip_path": receipt.zip_path.display().to_string(),
+                "zip_bytes": receipt.zip_bytes,
+                "zip_sha256": receipt.sha256,
+                "included_files": receipt.included_files,
+            }))
+        }
+        "verify_replay" => {
+            let id = a.id.as_deref().ok_or_else(|| {
+                debug_err(
+                    "invalid_arguments",
+                    "verify_replay requires id",
+                    "id",
+                    "Supply a DBG-* pin ID.",
+                )
+            })?;
+            let stored = find_project_pin(&data_root, project_root, id).map_err(|e| {
+                debug_err(
+                    "pin_not_found",
+                    e,
+                    "id",
+                    "Call debug_pins(op=\"list\") first.",
+                )
+            })?;
+            if !stored.has_replay() {
+                return Err(debug_err(
+                    "replay_unavailable",
+                    "This pin does not include a recorded replay journal",
+                    "id",
+                    "Pin while an active debug_session is recording.",
+                ));
+            }
+            let ignore_fp = a.ignore_scene_fingerprint.unwrap_or(false);
+            let save_path = [
+                stored.session_dir.join("starting_save_redacted.json"),
+                stored.comment_dir.join("starting_save_redacted.json"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+            let is_studio_play = save_path
+                .as_deref()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v.get("studio_project_digest").is_some());
+            if is_studio_play {
+                let studio_bin = resolve_studio_binary().ok_or_else(|| {
+                    debug_err(
+                        "studio_binary_missing",
+                        "Could not locate patina-studio to replay a Studio Play pin",
+                        "verify_replay",
+                        "Build or bundle patina-studio alongside patina-mcp, or set PATINA_STUDIO_BIN.",
+                    )
+                })?;
+                let scene_path = project_root.join(scene_relative);
+                let mut cmd = std::process::Command::new(&studio_bin);
+                cmd.arg("--verify-replay")
+                    .arg(&stored.comment_dir)
+                    .arg("--project")
+                    .arg(project_root)
+                    .arg("--scene")
+                    .arg(&scene_path)
+                    .arg("--json");
+                if ignore_fp {
+                    cmd.arg("--ignore-project-digest");
+                }
+                let out = cmd.output().map_err(|e| {
+                    debug_err(
+                        "debug_replay_error",
+                        format!("Failed launching {}: {e}", studio_bin.display()),
+                        "verify_replay",
+                        "Ensure patina-studio is executable.",
+                    )
+                })?;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut parsed: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+                    debug_err(
+                        "debug_replay_error",
+                        format!(
+                            "Invalid JSON from patina-studio --verify-replay ({e}): {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                        "verify_replay",
+                        "Update patina-studio and patina-mcp to the same build.",
+                    )
+                })?;
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert("id".into(), json!(id));
+                    obj.insert("adapter".into(), json!("studio_play_v1"));
+                    obj.insert("digest_interval".into(), json!(DIGEST_INTERVAL));
+                }
+                return Ok(parsed);
+            }
+            let current_fp = scene_fingerprint(doc, prefabs).map_err(|e| {
+                debug_err("debug_replay_error", e, "scene", "Could not hash scene.")
+            })?;
+            let res = replay::verify_pin(
+                &stored.comment_dir,
+                Some(&stored.session_dir),
+                |header, save| {
+                    let adapter = save.get("mcp_adapter").and_then(Value::as_str);
+                    if adapter != Some("isolated_preview_v1") {
+                        return Err(format!(
+                            "Unsupported replay adapter `{}`",
+                            adapter.unwrap_or("unknown")
+                        ));
+                    }
+                    let recorded_fp = save.get("mcp_scene_digest").and_then(Value::as_str);
+                    if !ignore_fp && recorded_fp != Some(current_fp.as_str()) {
+                        return Err(format!(
+                            "Scene fingerprint changed before tick 1 (expected {}, got {})",
+                            recorded_fp.unwrap_or("missing"),
+                            current_fp
+                        ));
+                    }
+                    IsolatedSim::new(doc, registry, prefabs, header.fixed_hz)
+                },
+            );
+            let focus = stored
+                .comment
+                .pin
+                .plane_xy
+                .map(Vec2::from_array)
+                .unwrap_or(Vec2::ZERO);
+            match res {
+                Ok((sim, report)) => {
+                    let digest = sim.state_digest().map_err(|e| {
+                        debug_err("debug_replay_error", e, "verify_replay", "Retry.")
+                    })?;
+                    let current_frame = render_debug_preview(doc, Some(&sim), focus);
+                    let screenshot_diff = diff_against_saved_png(
+                        &stored.comment_dir.join("frame_clean.png"),
+                        &current_frame,
+                    );
+                    Ok(json!({
+                        "id": id,
+                        "adapter": "isolated_preview_v1",
+                        "verified": true,
+                        "simulated_ticks": report.simulated_ticks,
+                        "verified_checkpoints": report.verified_checkpoints,
+                        "digest_interval": DIGEST_INTERVAL,
+                        "state_digest": digest,
+                        "screenshot_diff": screenshot_diff,
+                        "entities": sim.entity_summary(),
+                    }))
+                }
+                Err(msg) => {
+                    let first_divergent_tick = parse_divergent_tick(&msg);
+                    let current_frame = render_debug_preview(doc, None, focus);
+                    let screenshot_diff = diff_against_saved_png(
+                        &stored.comment_dir.join("frame_clean.png"),
+                        &current_frame,
+                    );
+                    Ok(json!({
+                        "id": id,
+                        "adapter": "isolated_preview_v1",
+                        "verified": false,
+                        "first_divergent_tick": first_divergent_tick,
+                        "screenshot_diff": screenshot_diff,
+                        "reason": msg,
+                    }))
+                }
+            }
+        }
+        other => Err(debug_err(
+            "invalid_arguments",
+            format!("unknown debug_pins op `{other}`"),
+            "op",
+            "Use list, read, create, edit, export_zip, or verify_replay.",
+        )),
+    }
+}
+
+fn annotate_center_crosshair(img: &mut RgbaImage, color: [u8; 4]) {
+    let cx = img.width / 2;
+    let cy = img.height / 2;
+    let arm = 6u32;
+    for dx in cx.saturating_sub(arm)..=(cx + arm).min(img.width.saturating_sub(1)) {
+        let i = ((cy * img.width + dx) * 4) as usize;
+        if i + 4 <= img.rgba8.len() {
+            img.rgba8[i..i + 4].copy_from_slice(&color);
+        }
+    }
+    for dy in cy.saturating_sub(arm)..=(cy + arm).min(img.height.saturating_sub(1)) {
+        let i = ((dy * img.width + cx) * 4) as usize;
+        if i + 4 <= img.rgba8.len() {
+            img.rgba8[i..i + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+fn encode_rgba_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer
+        .write_image_data(&img.rgba8)
+        .map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(out)
+}
+
+fn diff_against_saved_png(saved_path: &Path, current: &RgbaImage) -> Option<Value> {
+    let file = File::open(saved_path).ok()?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.width != current.width || info.height != current.height {
+        return Some(json!({
+            "identical": false,
+            "size_mismatch": true,
+            "saved_size": [info.width, info.height],
+            "current_size": [current.width, current.height],
+        }));
+    }
+    let bytes = &buf[..info.buffer_size()];
+    if bytes.len() != current.rgba8.len() {
+        return None;
+    }
+    let mut changed = 0u64;
+    let total = u64::from(current.width) * u64::from(current.height);
+    for (a, b) in bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(current.rgba8.as_chunks::<4>().0)
+    {
+        if a != b {
+            changed += 1;
+        }
+    }
+    Some(json!({
+        "identical": changed == 0,
+        "changed_pixels": changed,
+        "total_pixels": total,
+    }))
+}
+
+fn resolve_studio_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("PATINA_STUDIO_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let name = format!("patina-studio{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate in [dir.join(&name), dir.join("..").join(&name)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn parse_divergent_tick(msg: &str) -> Option<u64> {
+    let rest = msg.split("diverged at tick ").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}

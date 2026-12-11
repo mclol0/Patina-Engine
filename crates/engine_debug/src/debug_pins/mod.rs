@@ -17,6 +17,8 @@ pub mod bundle;
 pub mod overlay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rolling;
+#[cfg(not(target_family = "wasm"))]
+pub mod store;
 pub mod unproject;
 pub mod zip_export;
 
@@ -43,6 +45,11 @@ pub use bundle::{
     MemoryClipboard, PinCategory, PinCoordinatesV1, SavedPinReceipt, SystemClipboard,
     WritePinBundleArgs, format_utc_iso8601, generate_comment_id, is_valid_comment_id,
     redact_save_json, resolve_default_data_root, sha256_bytes, sha256_hex, write_local_pin_bundle,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use store::{
+    StoredPin, edit_project_pin, export_project_pin_zip, find_project_pin, list_project_pins,
+    resolve_data_root, studio_project_prefix,
 };
 pub use unproject::{
     HAssumptionSource, PinDescriber, PinDescriberResource, PinDescription, PinKind, PinQuery,

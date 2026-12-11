@@ -16,7 +16,9 @@ path = "src/main.rs"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 base64 = "0.22"
 png.workspace = true
+engine_core.workspace = true
 engine_debug.workspace = true
+engine_ecs.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import"] }
 engine_ui = { workspace = true, features=["accessibility"] }
 engine_ai = { workspace = true, features = ["town-example"] }
@@ -24,6 +26,7 @@ engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
 engine_nav.workspace = true
 engine_scene = { workspace = true, features = ["animator", "dynamic-physics", "timeline", "save", "nav", "terrain", "ai", "material-authoring", "accessibility"] }
 engine_save.workspace = true
+glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
