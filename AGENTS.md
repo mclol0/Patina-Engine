@@ -196,6 +196,17 @@ Treat speed as a release requirement. Publish measured per-mode budgets on named
 
 The long-term goal is feature coverage and quality beyond Unity and Unreal, starting with 2D. Count a feature when a creator can use it in Studio, through the shared MCP interface and in a game, with regression tests and measured performance. Prioritize the first playable hour, from importing and editing a sprite to animating it, adding physics and publishing a game. Later milestones cover skeletal animation, IK, sprite swaps, layered PSD import and spline terrain. Console distribution, XR support and storefronts require separate platform programmes and acceptance.
 
+## HARD RULE — CLEAN UP BUILD JUNK (Matthew, 2026-12-10)
+
+Cargo does not garbage-collect old hashed test executables, debug examples, or per-slice scratch directories. Every agent working on Homebase must keep disk usage healthy:
+
+1. **Clean at every slice boundary before pushing.** At the end of each slice, at a clean break before you push, clean up build junk you created and no longer need. Never clean while a build or test is running.
+2. **Delete stale scratch and verification outputs.** Remove per-slice scratch copies (`target/source-*`, `target/check-src`), stale proof/receipt directories (keeping only the latest per gate), old `target/preview-downloads`, and Wasm intermediates (`target/wasm32-*`, `target/wasm-release`) after the web verification they belonged to has passed (keep `target/web-dist` and the latest proof).
+3. **Prune stale debug binaries and duplicate deps, not the whole cache.** Prune `target/debug/examples`, stale unlinked test/bin executables and superseded older hashed artifacts in `target/debug/deps` (or use `python3 tools/cleanup_build_junk.py` / targeted `cargo clean -p <crate>`). Prefer targeted pruning over wiping all of `target/` so third-party crates stay warm.
+4. **Keep `CARGO_INCREMENTAL=0` and reuse one `target/` dir.** Do not create extra target directories or worktrees just to test something.
+5. **Never delete protected files.** Never delete source code, `.git`, active current-slice build outputs, `target/release` you still need, `target/proxy-browser`, `target/wasmtime`, `target/web-dist`, or anything outside this repository (`WorkDIR/engine`).
+6. **Report disk state on every push; clean first if over 90%.** Record `df -h /` before/after and what was deleted in [the living handoff](docs/HANDOFF.md) on every push. If `/` is over 90% full, clean FIRST before starting new builds.
+
 ## Handoff and changes
 
 Keep [the living handoff](docs/HANDOFF.md) current when starting work, discovering a blocker, and before every push. Use short, focused commits. Preserve authorship and licenses. Finish the standalone 2D engine first.
