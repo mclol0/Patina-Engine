@@ -143,6 +143,8 @@ mod native {
                     Ok(0) => return false,
                     Ok(n) => *written += n,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                    // A signal interrupted the write; nothing was written, so try again.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return false,
                 }
             }
@@ -170,6 +172,7 @@ mod native {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             }
