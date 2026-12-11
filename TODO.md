@@ -19,6 +19,8 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 - [ ] Complete the Sprite Editor, remaining dynamic physics authoring, sprite masks and sorting groups. Extend UI, audio, particle and material authoring against playable samples after terrain painting.
 - [ ] Follow with 2D bones, skinning, IK and sprite swapping, layered PSD import and spline terrain. Track console/XR/store programmes separately. The [contributor rules](AGENTS.md) define acceptance.
 
+The unfinished source hitbox editor has a recoverable Homebase draft. The handoff lists the exact stash, working components, missing tests, and the pending Windows, browser and Vulkan hosted checks. [Resume the first-hour workflow](docs/HANDOFF.md#transfer-to-antigravity)
+
 ## Browser renderer
 
 WebGPU is the primary web target. WebGL2 is the compatibility fallback. Keep the 2D quality and device-limit selection backend-aware, prove the actual WebGPU and GL adapter identities in Chromium, and retain the physical-device performance gates for both paths. [Contributor rules](AGENTS.md)

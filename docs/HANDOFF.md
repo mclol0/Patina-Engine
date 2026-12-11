@@ -8,9 +8,18 @@
 
 Matthew transferred the active 2D work to Antigravity at 5% Codex weekly usage. Hub order #2292 stopped new feature work on December 11.
 
-**Completed at transfer.** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. The empty-project command is implemented in Studio, MCP and Rust. A Linux desktop interaction staged, undid, redid and persisted the project. The project starts with three empty tile layers, an empty Files pane and an empty prefab catalog. The exported scene reproduced 43 actor pixels and 1,024 tile pixels in Studio and both browsers. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
+**Completed at transfer.** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. A Linux desktop interaction staged, undid, redid and persisted the project. The project starts with three empty tile layers, an empty Files pane and an empty prefab catalog. The exported scene reproduced 43 actor pixels and 1,024 tile pixels in Studio and both browsers. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
 
 **Exact stopping point.** The first-hour workflow still needs authored per-frame and per-clip sprite collision rectangles. The Homebase draft has PNG/Aseprite settings and cooking, compound part IDs, animation mirroring and partial MCP editing. The Studio rectangle editor, actual placed-actor query across animation and reimport, and real stdio mutation tests are outstanding. The draft’s last known lint issue is an unused `AnimationSet` import in `crates/engine_sprite/src/hitboxes.rs`. Sorting groups and sprite masks are unstarted.
+
+**Homebase recovery.** The final tested feature commit is `92f802f92d5e3b60045d60a81ad1eca5b8da2203`. This handoff document follows it on main. Apply the sprite hitbox draft only when ready to continue.
+
+```sh
+git stash show --include-untracked --stat f2c257097122c928b55f7002d9aa3a75b6998062
+git stash apply f2c257097122c928b55f7002d9aa3a75b6998062
+```
+
+A test checkout restored all 22 draft files and matched their saved Git blob IDs, including both new Rust modules. It is held in the Homebase checkout. Keep it until a tested replacement is committed. The second local stash `1e7046cc7ea0e7c688e3aa25e33695ce5a99f337` preserves incidental staging-layout and formatter differences from the integration checkout for audit. The draft can be restored independently. The full path inventory is in `target/transfer-stashes.json`.
 
 **Next steps for Antigravity**
 
