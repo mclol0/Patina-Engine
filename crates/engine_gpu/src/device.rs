@@ -8,6 +8,7 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc;
 
@@ -37,6 +38,7 @@ use crate::types::{
 struct BufferEntry {
     raw: wgpu::Buffer,
     desc: BufferDesc,
+    retained_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -44,48 +46,71 @@ struct TextureEntry {
     raw: wgpu::Texture,
     view: wgpu::TextureView,
     desc: TextureDesc,
+    retained_texels: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
 struct SamplerEntry {
     raw: wgpu::Sampler,
-    #[allow(dead_code)]
     desc: SamplerDesc,
 }
 
 #[derive(Debug)]
 struct ShaderEntry {
     raw: wgpu::ShaderModule,
-    #[allow(dead_code)]
     desc: ShaderDesc,
 }
 
 #[derive(Debug)]
 struct BindGroupLayoutEntryGpu {
     raw: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     desc: BindGroupLayoutDesc,
 }
 
 #[derive(Debug)]
 struct BindGroupEntryGpu {
     raw: wgpu::BindGroup,
-    #[allow(dead_code)]
-    label: String,
+    desc: BindGroupDesc,
 }
 
 #[derive(Debug)]
 struct RenderPipelineEntry {
     raw: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     desc: RenderPipelineDesc,
 }
 
 #[derive(Debug)]
 struct ComputePipelineEntry {
     raw: wgpu::ComputePipeline,
-    #[allow(dead_code)]
     desc: ComputePipelineDesc,
+}
+
+/// Summary returned after [`GpuDevice::recreate_device`] rebuilds all live GPU objects
+/// behind their unchanged generational handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Monotonic device generation epoch incremented on every successful recovery.
+    pub recovery_epoch: u32,
+    /// Number of buffers recreated behind their unchanged handles.
+    pub recreated_buffers: u32,
+    /// Number of buffers whose retained CPU bytes were automatically re-uploaded.
+    pub restored_buffer_uploads: u32,
+    /// Number of textures recreated behind their unchanged handles.
+    pub recreated_textures: u32,
+    /// Number of textures whose retained CPU texels were automatically re-uploaded.
+    pub restored_texture_uploads: u32,
+    /// Number of samplers recreated.
+    pub recreated_samplers: u32,
+    /// Number of shader modules recreated.
+    pub recreated_shaders: u32,
+    /// Number of bind group layouts recreated.
+    pub recreated_bind_group_layouts: u32,
+    /// Number of bind groups recreated.
+    pub recreated_bind_groups: u32,
+    /// Number of render pipelines recreated.
+    pub recreated_render_pipelines: u32,
+    /// Number of compute pipelines recreated.
+    pub recreated_compute_pipelines: u32,
 }
 
 /// Summary returned after a successful atomic [`GpuDevice::reload_shader`] swap.
@@ -126,11 +151,14 @@ pub struct ResourceStats {
 /// Concrete lean GPU device owning `wgpu` objects behind fixed-width generational handles.
 #[derive(Debug)]
 pub struct GpuDevice {
-    #[allow(dead_code)]
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    policy: NegotiationPolicy,
+    device_lost: Arc<AtomicBool>,
+    recovery_epoch: u32,
+    retained_cpu_bytes: u64,
     capabilities: GpuCapabilities,
     report: DiagnosticReport,
     buffers: SlotMap<BufferEntry>,
@@ -235,6 +263,13 @@ impl GpuDevice {
             }
         };
 
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |reason, message| {
+            lost_flag.store(true, Ordering::SeqCst);
+            log::error!("engine_gpu device lost ({reason:?}): {message}");
+        });
+
         if !cfg!(debug_assertions) {
             device.on_uncaptured_error(Arc::new(|err: wgpu::Error| {
                 log::error!("engine_gpu uncaptured GPU error: {err}");
@@ -262,6 +297,10 @@ impl GpuDevice {
             adapter,
             device,
             queue,
+            policy: policy.clone(),
+            device_lost,
+            recovery_epoch: 0,
+            retained_cpu_bytes: 0,
             capabilities,
             report,
             buffers: SlotMap::new(BufferHandle::KIND),
@@ -273,6 +312,366 @@ impl GpuDevice {
             render_pipelines: SlotMap::new(RenderPipelineHandle::KIND),
             compute_pipelines: SlotMap::new(ComputePipelineHandle::KIND),
         })
+    }
+
+    /// Returns `true` if the underlying GPU device has reported loss (or simulated loss).
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::SeqCst)
+    }
+
+    /// Current device recovery epoch (`0` initially, incremented on each [`Self::recreate_device`]).
+    #[must_use]
+    pub const fn recovery_epoch(&self) -> u32 {
+        self.recovery_epoch
+    }
+
+    /// Total CPU bytes currently retained for device-loss recovery of uploaded buffers and textures.
+    #[must_use]
+    pub const fn retained_cpu_bytes(&self) -> u64 {
+        self.retained_cpu_bytes
+    }
+
+    /// Marks the device as lost for deterministic recovery testing without crashing the driver.
+    pub fn simulate_device_loss(&self) {
+        self.device_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Drops any retained CPU shadow copy for `texture` to free host/Wasm linear memory.
+    ///
+    /// After calling this, the GPU texture continues working normally, but if device loss
+    /// occurs later the caller must re-upload its texels after [`Self::recreate_device`].
+    pub fn drop_retained_texture_copy(&mut self, handle: TextureHandle) -> Result<u64, GpuError> {
+        let entry = self.textures.get_mut(handle.index(), handle.generation())?;
+        if let Some(bytes) = entry.retained_texels.take() {
+            let freed = u64::try_from(bytes.len()).unwrap_or(0);
+            self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
+            Ok(freed)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Re-negotiates a fresh `wgpu::Device`/`Queue` using the saved [`NegotiationPolicy`] and
+    /// recreates every live GPU resource in dependency order behind its **unchanged**
+    /// generational handle.
+    pub async fn recreate_device(&mut self) -> Result<RecoveryReport, GpuError> {
+        let adapter = request_adapter(&self.instance, None, &self.policy).await?;
+        let probe = AdapterProbe::from_adapter(&adapter);
+        let plan = plan_device_request(&probe, &self.policy);
+
+        let ((device, queue), forced_compat, fallback_reason) = match request_device_attempt(
+            &adapter,
+            &self.policy.device_label,
+            &plan.primary,
+        )
+        .await
+        {
+            Ok(pair) => (
+                pair,
+                plan.primary.forced_compat,
+                plan.primary.fallback_reason.clone(),
+            ),
+            Err(primary_err) => {
+                if let Some(retry) = &plan.reduced_retry {
+                    match request_device_attempt(&adapter, &self.policy.device_label, retry).await {
+                        Ok(pair) => (
+                            pair,
+                            retry.forced_compat,
+                            Some(format!(
+                                "{} (primary error: {primary_err})",
+                                retry
+                                    .fallback_reason
+                                    .as_deref()
+                                    .unwrap_or("reduced profile")
+                            )),
+                        ),
+                        Err(retry_err) => {
+                            return Err(GpuError::DeviceRequest {
+                                primary: primary_err,
+                                fallback: Some(retry_err),
+                            });
+                        }
+                    }
+                } else {
+                    return Err(GpuError::DeviceRequest {
+                        primary: primary_err,
+                        fallback: None,
+                    });
+                }
+            }
+        };
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |reason, message| {
+            lost_flag.store(true, Ordering::SeqCst);
+            log::error!("engine_gpu device lost ({reason:?}): {message}");
+        });
+        if !cfg!(debug_assertions) {
+            device.on_uncaptured_error(Arc::new(|err: wgpu::Error| {
+                log::error!("engine_gpu uncaptured GPU error: {err}");
+            }));
+        }
+
+        let granted_features = device.features();
+        let granted_limits = device.limits();
+        let capabilities = freeze_capabilities(
+            &probe,
+            granted_features,
+            &granted_limits,
+            forced_compat,
+            fallback_reason,
+        );
+        let report = DiagnosticReport::build(
+            capabilities.clone(),
+            probe.driver.clone(),
+            probe.driver_info.clone(),
+        );
+
+        self.adapter = adapter;
+        self.device = device;
+        self.queue = queue;
+        self.device_lost = device_lost;
+        self.capabilities = capabilities;
+        self.report = report;
+
+        // 1. Recreate buffers and restore retained CPU bytes.
+        let live_buffers: Vec<(u32, u32, BufferDesc, Option<Vec<u8>>)> = self
+            .buffers
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone(), e.retained_bytes.clone()))
+            .collect();
+        let mut restored_buffer_uploads = 0u32;
+        for (idx, generation, desc, retained) in &live_buffers {
+            let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&desc.label),
+                size: desc.size_bytes,
+                usage: desc.usage.to_wgpu(),
+                mapped_at_creation: false,
+            });
+            if let Some(bytes) = retained
+                && desc.usage.contains(BufferUsage::COPY_DST)
+            {
+                self.queue.write_buffer(&raw, 0, bytes);
+                restored_buffer_uploads = restored_buffer_uploads.saturating_add(1);
+            }
+            let _ = self.buffers.replace(
+                *idx,
+                *generation,
+                BufferEntry {
+                    raw,
+                    desc: desc.clone(),
+                    retained_bytes: retained.clone(),
+                },
+            )?;
+        }
+
+        // 2. Recreate textures and restore retained CPU mip-0 texels.
+        let live_textures: Vec<(u32, u32, TextureDesc, Option<Vec<u8>>)> = self
+            .textures
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone(), e.retained_texels.clone()))
+            .collect();
+        let mut restored_texture_uploads = 0u32;
+        for (idx, generation, desc, retained) in &live_textures {
+            let raw = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&desc.label),
+                size: wgpu::Extent3d {
+                    width: desc.width,
+                    height: desc.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: desc.mip_levels.max(1),
+                sample_count: desc.sample_count.max(1),
+                dimension: wgpu::TextureDimension::D2,
+                format: desc.format.to_wgpu(),
+                usage: desc.usage.to_wgpu(),
+                view_formats: &[],
+            });
+            if let Some(bytes) = retained
+                && desc.usage.contains(TextureUsage::COPY_DST)
+                && let Some(bpp) = desc.format.bytes_per_texel()
+                && let Ok((bpr, expected)) =
+                    checked_texture_byte_size(&desc.label, desc.width, desc.height, bpp)
+                && u64::try_from(bytes.len()).ok() == Some(expected)
+            {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &raw,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(desc.height),
+                    },
+                    wgpu::Extent3d {
+                        width: desc.width,
+                        height: desc.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                restored_texture_uploads = restored_texture_uploads.saturating_add(1);
+            }
+            let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+            let _ = self.textures.replace(
+                *idx,
+                *generation,
+                TextureEntry {
+                    raw,
+                    view,
+                    desc: desc.clone(),
+                    retained_texels: retained.clone(),
+                },
+            )?;
+        }
+
+        // 3. Recreate samplers.
+        let live_samplers: Vec<(u32, u32, SamplerDesc)> = self
+            .samplers
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_samplers {
+            let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(&desc.label),
+                address_mode_u: desc.address_u.to_wgpu(),
+                address_mode_v: desc.address_v.to_wgpu(),
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: desc.mag_filter.to_wgpu(),
+                min_filter: desc.min_filter.to_wgpu(),
+                mipmap_filter: desc.mipmap_filter.to_wgpu_mipmap(),
+                ..wgpu::SamplerDescriptor::default()
+            });
+            let _ = self.samplers.replace(
+                *idx,
+                *generation,
+                SamplerEntry {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        // 4. Recreate shaders.
+        let live_shaders: Vec<(u32, u32, ShaderDesc)> = self
+            .shaders
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_shaders {
+            let raw = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&desc.label),
+                    source: wgpu::ShaderSource::Wgsl(desc.wgsl.as_str().into()),
+                });
+            let _ = self.shaders.replace(
+                *idx,
+                *generation,
+                ShaderEntry {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        // 5. Recreate bind group layouts.
+        let live_bgls: Vec<(u32, u32, BindGroupLayoutDesc)> = self
+            .bind_group_layouts
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_bgls {
+            let raw = self.build_bind_group_layout_raw(desc)?;
+            let _ = self.bind_group_layouts.replace(
+                *idx,
+                *generation,
+                BindGroupLayoutEntryGpu {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        // 6. Recreate bind groups (referencing newly recreated buffers/textures/samplers/layouts).
+        let live_bgs: Vec<(u32, u32, BindGroupDesc)> = self
+            .bind_groups
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_bgs {
+            let raw = self.build_bind_group_raw(desc)?;
+            let _ = self.bind_groups.replace(
+                *idx,
+                *generation,
+                BindGroupEntryGpu {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        // 7. Recreate render pipelines.
+        let live_rpipes: Vec<(u32, u32, RenderPipelineDesc)> = self
+            .render_pipelines
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_rpipes {
+            let raw = self.compile_render_pipeline_raw(desc, None)?;
+            let _ = self.render_pipelines.replace(
+                *idx,
+                *generation,
+                RenderPipelineEntry {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        // 8. Recreate compute pipelines.
+        let live_cpipes: Vec<(u32, u32, ComputePipelineDesc)> = self
+            .compute_pipelines
+            .iter_live()
+            .map(|(i, g, e)| (i, g, e.desc.clone()))
+            .collect();
+        for (idx, generation, desc) in &live_cpipes {
+            let raw = self.compile_compute_pipeline_raw(desc, None)?;
+            let _ = self.compute_pipelines.replace(
+                *idx,
+                *generation,
+                ComputePipelineEntry {
+                    raw,
+                    desc: desc.clone(),
+                },
+            )?;
+        }
+
+        self.recovery_epoch = self.recovery_epoch.saturating_add(1);
+        Ok(RecoveryReport {
+            recovery_epoch: self.recovery_epoch,
+            recreated_buffers: u32::try_from(live_buffers.len()).unwrap_or(u32::MAX),
+            restored_buffer_uploads,
+            recreated_textures: u32::try_from(live_textures.len()).unwrap_or(u32::MAX),
+            restored_texture_uploads,
+            recreated_samplers: u32::try_from(live_samplers.len()).unwrap_or(u32::MAX),
+            recreated_shaders: u32::try_from(live_shaders.len()).unwrap_or(u32::MAX),
+            recreated_bind_group_layouts: u32::try_from(live_bgls.len()).unwrap_or(u32::MAX),
+            recreated_bind_groups: u32::try_from(live_bgs.len()).unwrap_or(u32::MAX),
+            recreated_render_pipelines: u32::try_from(live_rpipes.len()).unwrap_or(u32::MAX),
+            recreated_compute_pipelines: u32::try_from(live_cpipes.len()).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Blocking convenience wrapper around [`Self::recreate_device`] on non-Wasm platforms.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn recreate_device_blocking(&mut self) -> Result<RecoveryReport, GpuError> {
+        pollster::block_on(self.recreate_device())
     }
 
     /// Frozen startup capability snapshot.
@@ -347,6 +746,7 @@ impl GpuDevice {
         let (idx, generation) = self.buffers.insert(BufferEntry {
             raw,
             desc: desc.clone(),
+            retained_bytes: None,
         })?;
         Ok(BufferHandle::from_raw_parts(idx, generation))
     }
@@ -372,13 +772,16 @@ impl GpuDevice {
     }
 
     /// Uploads `data` to `handle` at fixed-width `u64` byte `offset`.
+    ///
+    /// When `self.policy.max_retained_recovery_bytes` permits, retains a CPU shadow copy
+    /// so [`Self::recreate_device`] can automatically restore the buffer after device loss.
     pub fn write_buffer(
-        &self,
+        &mut self,
         handle: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<(), GpuError> {
-        let entry = self.buffers.get(handle.index(), handle.generation())?;
+        let entry = self.buffers.get_mut(handle.index(), handle.generation())?;
         if !entry.desc.usage.contains(BufferUsage::COPY_DST) {
             return Err(GpuError::InvalidDescriptor {
                 field: "BufferDesc.usage",
@@ -411,12 +814,36 @@ impl GpuDevice {
             });
         }
         self.queue.write_buffer(&entry.raw, offset, data);
+
+        // Maintain optional CPU recovery shadow copy within configured byte budget.
+        let buf_size = entry.desc.size_bytes;
+        if let (Ok(buf_usize), Ok(off_usize)) = (usize::try_from(buf_size), usize::try_from(offset))
+        {
+            if let Some(existing) = entry.retained_bytes.as_mut() {
+                if off_usize + data.len() <= existing.len() {
+                    existing[off_usize..off_usize + data.len()].copy_from_slice(data);
+                }
+            } else if self
+                .retained_cpu_bytes
+                .checked_add(buf_size)
+                .is_some_and(|total| total <= self.policy.max_retained_recovery_bytes)
+            {
+                let mut shadow = vec![0u8; buf_usize];
+                shadow[off_usize..off_usize + data.len()].copy_from_slice(data);
+                entry.retained_bytes = Some(shadow);
+                self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_add(buf_size);
+            }
+        }
         Ok(())
     }
 
     /// Destroys a buffer handle and invalidates all copies of that generation.
     pub fn destroy_buffer(&mut self, handle: BufferHandle) -> Result<(), GpuError> {
         let entry = self.buffers.remove(handle.index(), handle.generation())?;
+        if let Some(retained) = entry.retained_bytes {
+            let freed = u64::try_from(retained.len()).unwrap_or(0);
+            self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
+        }
         entry.raw.destroy();
         Ok(())
     }
@@ -490,13 +917,18 @@ impl GpuDevice {
             raw,
             view,
             desc: desc.clone(),
+            retained_texels: None,
         })?;
         Ok(TextureHandle::from_raw_parts(idx, generation))
     }
 
     /// Uploads tightly packed pixel data into mip 0 of a 2D texture.
-    pub fn write_texture_2d(&self, handle: TextureHandle, data: &[u8]) -> Result<(), GpuError> {
-        let entry = self.textures.get(handle.index(), handle.generation())?;
+    ///
+    /// Retains a droppable CPU shadow copy within `policy.max_retained_recovery_bytes` for
+    /// automatic restoration in [`Self::recreate_device`]. Call [`Self::drop_retained_texture_copy`]
+    /// to release the CPU copy immediately when tight on memory.
+    pub fn write_texture_2d(&mut self, handle: TextureHandle, data: &[u8]) -> Result<(), GpuError> {
+        let entry = self.textures.get_mut(handle.index(), handle.generation())?;
         if !entry.desc.usage.contains(TextureUsage::COPY_DST) {
             return Err(GpuError::InvalidDescriptor {
                 field: "TextureDesc.usage",
@@ -551,12 +983,30 @@ impl GpuDevice {
                 depth_or_array_layers: 1,
             },
         );
+
+        let prev_len = entry
+            .retained_texels
+            .as_ref()
+            .and_then(|v| u64::try_from(v.len()).ok())
+            .unwrap_or(0);
+        let projected = self
+            .retained_cpu_bytes
+            .saturating_sub(prev_len)
+            .checked_add(actual_bytes);
+        if projected.is_some_and(|total| total <= self.policy.max_retained_recovery_bytes) {
+            entry.retained_texels = Some(data.to_vec());
+            self.retained_cpu_bytes = projected.unwrap_or(self.retained_cpu_bytes);
+        }
         Ok(())
     }
 
     /// Destroys a texture handle and invalidates all copies of that generation.
     pub fn destroy_texture(&mut self, handle: TextureHandle) -> Result<(), GpuError> {
         let entry = self.textures.remove(handle.index(), handle.generation())?;
+        if let Some(retained) = entry.retained_texels {
+            let freed = u64::try_from(retained.len()).unwrap_or(0);
+            self.retained_cpu_bytes = self.retained_cpu_bytes.saturating_sub(freed);
+        }
         entry.raw.destroy();
         Ok(())
     }
@@ -774,6 +1224,18 @@ impl GpuDevice {
         &mut self,
         desc: &BindGroupLayoutDesc,
     ) -> Result<BindGroupLayoutHandle, GpuError> {
+        let raw = self.build_bind_group_layout_raw(desc)?;
+        let (idx, generation) = self.bind_group_layouts.insert(BindGroupLayoutEntryGpu {
+            raw,
+            desc: desc.clone(),
+        })?;
+        Ok(BindGroupLayoutHandle::from_raw_parts(idx, generation))
+    }
+
+    fn build_bind_group_layout_raw(
+        &self,
+        desc: &BindGroupLayoutDesc,
+    ) -> Result<wgpu::BindGroupLayout, GpuError> {
         let mut entries = Vec::with_capacity(desc.entries.len());
         for entry in &desc.entries {
             if matches!(
@@ -839,17 +1301,12 @@ impl GpuDevice {
             });
         }
 
-        let raw = self
+        Ok(self
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(&desc.label),
                 entries: &entries,
-            });
-        let (idx, generation) = self.bind_group_layouts.insert(BindGroupLayoutEntryGpu {
-            raw,
-            desc: desc.clone(),
-        })?;
-        Ok(BindGroupLayoutHandle::from_raw_parts(idx, generation))
+            }))
     }
 
     /// Destroys a bind group layout handle.
@@ -865,6 +1322,15 @@ impl GpuDevice {
 
     /// Creates a bind group from generational handles.
     pub fn create_bind_group(&mut self, desc: &BindGroupDesc) -> Result<BindGroupHandle, GpuError> {
+        let raw = self.build_bind_group_raw(desc)?;
+        let (idx, generation) = self.bind_groups.insert(BindGroupEntryGpu {
+            raw,
+            desc: desc.clone(),
+        })?;
+        Ok(BindGroupHandle::from_raw_parts(idx, generation))
+    }
+
+    fn build_bind_group_raw(&self, desc: &BindGroupDesc) -> Result<wgpu::BindGroup, GpuError> {
         let layout_entry = self
             .bind_group_layouts
             .get(desc.layout.index(), desc.layout.generation())?;
@@ -925,16 +1391,11 @@ impl GpuDevice {
             });
         }
 
-        let raw = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(&desc.label),
             layout: &layout_entry.raw,
             entries: &raw_entries,
-        });
-        let (idx, generation) = self.bind_groups.insert(BindGroupEntryGpu {
-            raw,
-            label: desc.label.clone(),
-        })?;
-        Ok(BindGroupHandle::from_raw_parts(idx, generation))
+        }))
     }
 
     /// Destroys a bind group handle.
@@ -1181,9 +1642,24 @@ impl GpuDevice {
         FrameEncoder { encoder }
     }
 
-    /// Submits a finished [`FrameEncoder`] to the GPU queue.
-    pub fn submit(&self, encoder: FrameEncoder) {
+    /// Submits a finished [`FrameEncoder`] to the GPU queue, returning [`GpuError::DeviceLost`]
+    /// without submitting if the device has reported loss.
+    pub fn try_submit(&self, encoder: FrameEncoder) -> Result<(), GpuError> {
+        if self.is_device_lost() {
+            return Err(GpuError::DeviceLost {
+                detail: "cannot submit commands while GPU device is lost; call recreate_device()"
+                    .to_owned(),
+            });
+        }
         self.queue.submit(std::iter::once(encoder.encoder.finish()));
+        Ok(())
+    }
+
+    /// Submits a finished [`FrameEncoder`] to the GPU queue (stops submitting safely if device is lost).
+    pub fn submit(&self, encoder: FrameEncoder) {
+        if let Err(err) = self.try_submit(encoder) {
+            log::warn!("{err}");
+        }
     }
 
     /// Presents an acquired [`SurfaceFrame`] after submitting its rendering commands.

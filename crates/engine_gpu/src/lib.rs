@@ -27,6 +27,7 @@ pub mod device;
 pub mod error;
 pub mod handle;
 pub mod pass_plan;
+pub mod resource_table;
 #[cfg(feature = "naga-validate")]
 pub mod shader_contract;
 pub mod types;
@@ -40,8 +41,8 @@ pub use device::RawWgpuRefs;
 #[cfg(feature = "hot-reload")]
 pub use device::ReloadReport;
 pub use device::{
-    ComputePassEncoder, FrameEncoder, GpuDevice, RenderPassEncoder, ResourceStats, SurfaceContext,
-    SurfaceFrame,
+    ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport, RenderPassEncoder, ResourceStats,
+    SurfaceContext, SurfaceFrame,
 };
 pub use error::GpuError;
 pub use handle::{
@@ -51,6 +52,9 @@ pub use handle::{
 pub use pass_plan::{
     DeclaredPass, DeclaredTarget, PassKind, PassPlan, PassValidationError, ResolvedPassPlan,
     ResolvedPassStatus,
+};
+pub use resource_table::{
+    ERROR_TEXTURE_RGBA8, ResolvedTextureBinding, TextureSlotHandle, TextureTable, TextureTableDesc,
 };
 #[cfg(feature = "naga-validate")]
 pub use shader_contract::{

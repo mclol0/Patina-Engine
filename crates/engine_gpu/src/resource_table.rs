@@ -1,0 +1,596 @@
+//! Logical texture resource table with three physical lowerings, reserved error slot 0,
+//! deferred slot retirement, and hot texture replacement behind stable handles.
+//!
+//! Per the lean graphics plan (§5.6), a caller's [`TextureSlotHandle`] is **never** a raw
+//! shader index. Internally, [`TextureTable`] lowers the exact same logical operations to:
+//! - [`ResourceTableMode::CompatBatched`] (`Tier0WebGl2Compat`): per-slot cached bind groups
+//!   using `@binding(0) texture_2d<f32>` + `@binding(1) sampler`.
+//! - [`ResourceTableMode::WebGpuBounded`] (`Tier1WebGpuCore`/`Tier2WebGpuEnhanced`): bounded
+//!   bind groups with deferred slot retirement.
+//! - [`ResourceTableMode::NativeBindingArray`] (`Tier3NativeModern`): one table-wide
+//!   `binding_array<texture_2d<f32>, N>` bind group with empty/retired slots filled by the
+//!   reserved error texture at slot `0`.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::capabilities::ResourceTableMode;
+use crate::device::GpuDevice;
+use crate::error::GpuError;
+use crate::handle::{BindGroupHandle, BindGroupLayoutHandle, SamplerHandle, TextureHandle};
+use crate::types::{
+    AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
+    BindingKind, BindingResource, FilterMode, SamplerDesc, ShaderStages, TextureDesc,
+    TextureFormat, TextureUsage,
+};
+
+/// Generational 8-byte handle to a logical texture slot inside a [`TextureTable`].
+///
+/// Explicitly **not** a shader binding index; use [`TextureTable::resolve`] to obtain the
+/// active bind group and physical shader index for the current lowering.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TextureSlotHandle {
+    index: u32,
+    generation: u32,
+}
+
+impl TextureSlotHandle {
+    /// Fixed-width logical slot index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Non-zero generation counter preventing stale-slot aliasing.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Sentinel invalid handle (`generation == 0`).
+    #[must_use]
+    pub const fn invalid() -> Self {
+        Self {
+            index: 0,
+            generation: 0,
+        }
+    }
+}
+
+impl fmt::Debug for TextureSlotHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TextureSlotHandle({}:g{})", self.index, self.generation)
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<TextureSlotHandle>() == 8);
+};
+
+/// Descriptor for creating a [`TextureTable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureTableDesc {
+    /// Debug label prefix.
+    pub label: String,
+    /// Total slot capacity including reserved error slot `0` (must be `>= 2`).
+    pub max_slots: u32,
+    /// Number of [`TextureTable::begin_frame`] advances before a removed physical slot is
+    /// eligible for reuse (prevents racing in-flight GPU work).
+    pub retirement_frames: u32,
+    /// Optional explicit lowering override (for testing fallback modes on modern adapters).
+    /// When `None`, uses `gpu.capabilities().resource_table_mode`.
+    pub force_mode: Option<ResourceTableMode>,
+}
+
+impl Default for TextureTableDesc {
+    fn default() -> Self {
+        Self {
+            label: "engine_gpu_texture_table".to_owned(),
+            max_slots: 64,
+            retirement_frames: 2,
+            force_mode: None,
+        }
+    }
+}
+
+/// Physical binding information resolved for a logical slot on the active lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedTextureBinding {
+    /// Bind group to bind at the texture-table `@group` slot.
+    pub bind_group: BindGroupHandle,
+    /// Shader index inside the binding array (`0` for single-texture bind groups, `0..max_slots`
+    /// for [`ResourceTableMode::NativeBindingArray`]).
+    pub shader_index: u32,
+    /// Active lowering mode.
+    pub mode: ResourceTableMode,
+}
+
+#[derive(Debug, Clone)]
+struct SlotRecord {
+    generation: u32,
+    texture: Option<TextureHandle>,
+    /// Per-slot cached bind group used by `CompatBatched` and `WebGpuBounded`.
+    bind_group: Option<BindGroupHandle>,
+    dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetiredSlot {
+    index: u32,
+    reclaim_at_frame: u64,
+}
+
+/// Logical texture table abstracting over `CompatBatched`, `WebGpuBounded`, and
+/// `NativeBindingArray` lowerings.
+#[derive(Debug)]
+pub struct TextureTable {
+    label: String,
+    mode: ResourceTableMode,
+    max_slots: u32,
+    retirement_frames: u64,
+    frame_index: u64,
+    layout: BindGroupLayoutHandle,
+    default_sampler: SamplerHandle,
+    error_texture: TextureHandle,
+    /// Shared binding-array bind group (used only in `NativeBindingArray` mode).
+    array_bind_group: Option<BindGroupHandle>,
+    array_dirty: bool,
+    slots: Vec<SlotRecord>,
+    free_list: Vec<u32>,
+    retired_queue: VecDeque<RetiredSlot>,
+    live_user_slots: u32,
+}
+
+/// Deterministic 2×2 magenta/black error checkerboard texels (`Rgba8Unorm`).
+pub const ERROR_TEXTURE_RGBA8: [u8; 16] = [
+    255, 0, 255, 255, // (0,0) magenta
+    0, 0, 0, 255, // (1,0) black
+    0, 0, 0, 255, // (0,1) black
+    255, 0, 255, 255, // (1,1) magenta
+];
+
+impl TextureTable {
+    /// Creates a new logical texture table on `gpu`, reserving slot `0` for the built-in
+    /// magenta/black error texture.
+    pub fn new(gpu: &mut GpuDevice, desc: &TextureTableDesc) -> Result<Self, GpuError> {
+        if desc.max_slots < 2 {
+            return Err(GpuError::InvalidDescriptor {
+                field: "TextureTableDesc.max_slots",
+                detail: format!(
+                    "texture table `{}` max_slots must be >= 2 (slot 0 is reserved for error texture), got {}",
+                    desc.label, desc.max_slots
+                ),
+            });
+        }
+
+        let mode = desc
+            .force_mode
+            .unwrap_or(gpu.capabilities().resource_table_mode);
+        if mode == ResourceTableMode::NativeBindingArray {
+            if !gpu.capabilities().has_texture_binding_arrays {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "texture_binding_arrays",
+                    active_tier: gpu.capabilities().tier,
+                    fix_hint: "use ResourceTableMode::WebGpuBounded or ResourceTableMode::CompatBatched",
+                });
+            }
+            if desc.max_slots > gpu.capabilities().max_binding_array_elements {
+                return Err(GpuError::SizeOutOfBounds {
+                    label: format!("{}.max_slots", desc.label),
+                    requested: u64::from(desc.max_slots),
+                    limit: u64::from(gpu.capabilities().max_binding_array_elements),
+                });
+            }
+        }
+
+        let error_texture = gpu.create_texture(&TextureDesc {
+            label: format!("{}_error_slot0", desc.label),
+            width: 2,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(error_texture, &ERROR_TEXTURE_RGBA8)?;
+
+        let default_sampler = gpu.create_sampler(&SamplerDesc {
+            label: format!("{}_default_sampler", desc.label),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+        })?;
+
+        let layout = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: format!("{}_bgl", desc.label),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: (mode == ResourceTableMode::NativeBindingArray)
+                        .then_some(desc.max_slots),
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+
+        let capacity_usize =
+            usize::try_from(desc.max_slots).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "TextureTable::new::capacity_usize",
+            })?;
+        let mut slots = Vec::with_capacity(capacity_usize);
+        // Slot 0: permanently reserved for built-in error texture.
+        slots.push(SlotRecord {
+            generation: 1,
+            texture: Some(error_texture),
+            bind_group: None,
+            dirty: true,
+        });
+        for _ in 1..desc.max_slots {
+            slots.push(SlotRecord {
+                generation: 1,
+                texture: None,
+                bind_group: None,
+                dirty: false,
+            });
+        }
+        // Push user slots in reverse so first insert gets deterministic slot index 1, then 2, ...
+        let mut free_list = Vec::with_capacity(capacity_usize.saturating_sub(1));
+        for idx in (1..desc.max_slots).rev() {
+            free_list.push(idx);
+        }
+
+        let mut table = Self {
+            label: desc.label.clone(),
+            mode,
+            max_slots: desc.max_slots,
+            retirement_frames: u64::from(desc.retirement_frames),
+            frame_index: 0,
+            layout,
+            default_sampler,
+            error_texture,
+            array_bind_group: None,
+            array_dirty: true,
+            slots,
+            free_list,
+            retired_queue: VecDeque::new(),
+            live_user_slots: 0,
+        };
+        table.flush(gpu)?;
+        Ok(table)
+    }
+
+    /// Active physical lowering mode for this table.
+    #[must_use]
+    pub const fn mode(&self) -> ResourceTableMode {
+        self.mode
+    }
+
+    /// Bind group layout matching this table's active physical lowering.
+    #[must_use]
+    pub const fn bind_group_layout(&self) -> BindGroupLayoutHandle {
+        self.layout
+    }
+
+    /// Handle to the reserved error texture in slot `0`.
+    #[must_use]
+    pub const fn error_texture(&self) -> TextureHandle {
+        self.error_texture
+    }
+
+    /// Total capacity including reserved slot `0`.
+    #[must_use]
+    pub const fn max_slots(&self) -> u32 {
+        self.max_slots
+    }
+
+    /// Number of currently live caller-inserted textures (excluding reserved slot `0`).
+    #[must_use]
+    pub const fn live_count(&self) -> u32 {
+        self.live_user_slots
+    }
+
+    /// Number of removed slots still waiting in the deferred retirement queue.
+    #[must_use]
+    pub fn pending_retired_count(&self) -> u32 {
+        u32::try_from(self.retired_queue.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Inserts a texture into a free user slot (`1..max_slots`) and returns a stable
+    /// generational [`TextureSlotHandle`].
+    pub fn insert(
+        &mut self,
+        gpu: &mut GpuDevice,
+        texture: TextureHandle,
+    ) -> Result<TextureSlotHandle, GpuError> {
+        let Some(index) = self.free_list.pop() else {
+            return Err(GpuError::PoolExhausted {
+                kind: "texture_table",
+                capacity: self.max_slots.saturating_sub(1),
+            });
+        };
+        let slot_usize = usize::try_from(index).map_err(|_| GpuError::ArithmeticOverflow {
+            context: "TextureTable::insert",
+        })?;
+        let slot = &mut self.slots[slot_usize];
+        slot.texture = Some(texture);
+        slot.dirty = true;
+        let generation = slot.generation;
+        self.live_user_slots = self.live_user_slots.saturating_add(1);
+        self.array_dirty = true;
+        self.flush(gpu)?;
+        Ok(TextureSlotHandle { index, generation })
+    }
+
+    /// Hot-replaces the GPU texture behind an existing live [`TextureSlotHandle`] without
+    /// changing its handle identity.
+    pub fn replace(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: TextureSlotHandle,
+        new_texture: TextureHandle,
+    ) -> Result<(), GpuError> {
+        let slot = self.validate_user_slot_mut(handle)?;
+        slot.texture = Some(new_texture);
+        slot.dirty = true;
+        self.array_dirty = true;
+        self.flush(gpu)
+    }
+
+    /// Removes a texture slot, bumps its generation immediately (invalidating stale handles),
+    /// points the physical slot at the reserved error texture, and schedules the slot for
+    /// deferred reuse after `retirement_frames` calls to [`Self::begin_frame`].
+    pub fn remove(
+        &mut self,
+        gpu: &mut GpuDevice,
+        handle: TextureSlotHandle,
+    ) -> Result<(), GpuError> {
+        let reclaim_at = self.frame_index.saturating_add(self.retirement_frames);
+        let (old_bg, should_retire) = {
+            let slot = self.validate_user_slot_mut(handle)?;
+            slot.texture = None;
+            slot.dirty = false;
+            let should_retire = if let Some(next_gen) = slot.generation.checked_add(1) {
+                slot.generation = next_gen;
+                true
+            } else {
+                false
+            };
+            (slot.bind_group.take(), should_retire)
+        };
+        if should_retire {
+            self.retired_queue.push_back(RetiredSlot {
+                index: handle.index,
+                reclaim_at_frame: reclaim_at,
+            });
+        }
+        if let Some(bg) = old_bg {
+            let _ = gpu.destroy_bind_group(bg);
+        }
+        self.live_user_slots = self.live_user_slots.saturating_sub(1);
+        self.array_dirty = true;
+        self.flush(gpu)
+    }
+
+    /// Advances the frame counter, reclaims retired slots whose frame delay has elapsed,
+    /// and rebuilds any dirty physical bind groups.
+    pub fn begin_frame(&mut self, gpu: &mut GpuDevice) -> Result<u32, GpuError> {
+        self.frame_index = self.frame_index.saturating_add(1);
+        let mut reclaimed = 0u32;
+        while let Some(&front) = self.retired_queue.front() {
+            if front.reclaim_at_frame <= self.frame_index {
+                self.retired_queue.pop_front();
+                self.free_list.push(front.index);
+                reclaimed = reclaimed.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.flush(gpu)?;
+        Ok(reclaimed)
+    }
+
+    /// Resolves a live [`TextureSlotHandle`] into the concrete bind group and shader index
+    /// for the active physical lowering. Returns [`GpuError::InvalidHandle`] if stale.
+    pub fn resolve(&self, handle: TextureSlotHandle) -> Result<ResolvedTextureBinding, GpuError> {
+        let slot = self.validate_user_slot(handle)?;
+        match self.mode {
+            ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
+                let bind_group = slot.bind_group.ok_or(GpuError::InvalidHandle {
+                    kind: "texture_table_slot",
+                    index: handle.index,
+                    generation: handle.generation,
+                })?;
+                Ok(ResolvedTextureBinding {
+                    bind_group,
+                    shader_index: 0,
+                    mode: self.mode,
+                })
+            }
+            ResourceTableMode::NativeBindingArray => {
+                let bind_group = self.array_bind_group.ok_or(GpuError::InvalidHandle {
+                    kind: "texture_table_array",
+                    index: handle.index,
+                    generation: handle.generation,
+                })?;
+                Ok(ResolvedTextureBinding {
+                    bind_group,
+                    shader_index: handle.index,
+                    mode: self.mode,
+                })
+            }
+        }
+    }
+
+    /// Resolves a handle or falls back safely to reserved error slot `0` if stale/missing.
+    #[must_use]
+    pub fn resolve_or_error(&self, handle: TextureSlotHandle) -> ResolvedTextureBinding {
+        self.resolve(handle)
+            .unwrap_or_else(|_| self.error_binding())
+    }
+
+    /// Binding for the built-in magenta/black error texture at reserved slot `0`.
+    #[must_use]
+    pub fn error_binding(&self) -> ResolvedTextureBinding {
+        match self.mode {
+            ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
+                ResolvedTextureBinding {
+                    bind_group: self.slots[0]
+                        .bind_group
+                        .expect("slot 0 error bind group initialized"),
+                    shader_index: 0,
+                    mode: self.mode,
+                }
+            }
+            ResourceTableMode::NativeBindingArray => ResolvedTextureBinding {
+                bind_group: self
+                    .array_bind_group
+                    .expect("binding-array bind group initialized"),
+                shader_index: 0,
+                mode: self.mode,
+            },
+        }
+    }
+
+    fn flush(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        match self.mode {
+            ResourceTableMode::CompatBatched | ResourceTableMode::WebGpuBounded => {
+                for (idx, slot) in self.slots.iter_mut().enumerate() {
+                    if !slot.dirty {
+                        continue;
+                    }
+                    let Some(tex) = slot.texture else {
+                        slot.dirty = false;
+                        continue;
+                    };
+                    let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                        label: format!("{}_slot{idx}", self.label),
+                        layout: self.layout,
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Texture(tex),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Sampler(self.default_sampler),
+                            },
+                        ],
+                    })?;
+                    if let Some(old_bg) = slot.bind_group.replace(new_bg) {
+                        let _ = gpu.destroy_bind_group(old_bg);
+                    }
+                    slot.dirty = false;
+                }
+            }
+            ResourceTableMode::NativeBindingArray => {
+                if !self.array_dirty {
+                    return Ok(());
+                }
+                let handles: Vec<TextureHandle> = self
+                    .slots
+                    .iter()
+                    .map(|s| s.texture.unwrap_or(self.error_texture))
+                    .collect();
+                let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                    label: format!("{}_array_bg", self.label),
+                    layout: self.layout,
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::TextureArray(handles),
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Sampler(self.default_sampler),
+                        },
+                    ],
+                })?;
+                if let Some(old_bg) = self.array_bind_group.replace(new_bg) {
+                    let _ = gpu.destroy_bind_group(old_bg);
+                }
+                for slot in &mut self.slots {
+                    slot.dirty = false;
+                }
+                self.array_dirty = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_user_slot(&self, handle: TextureSlotHandle) -> Result<&SlotRecord, GpuError> {
+        if handle.index == 0 || handle.generation == 0 {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        }
+        let Ok(idx) = usize::try_from(handle.index) else {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        };
+        if slot.generation != handle.generation || slot.texture.is_none() {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        }
+        Ok(slot)
+    }
+
+    fn validate_user_slot_mut(
+        &mut self,
+        handle: TextureSlotHandle,
+    ) -> Result<&mut SlotRecord, GpuError> {
+        if handle.index == 0 || handle.generation == 0 {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        }
+        let Ok(idx) = usize::try_from(handle.index) else {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        };
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        };
+        if slot.generation != handle.generation || slot.texture.is_none() {
+            return Err(GpuError::InvalidHandle {
+                kind: "texture_table_slot",
+                index: handle.index,
+                generation: handle.generation,
+            });
+        }
+        Ok(slot)
+    }
+}

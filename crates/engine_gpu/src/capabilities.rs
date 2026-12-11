@@ -211,6 +211,9 @@ pub struct NegotiationPolicy {
     /// Force the WebGL2-style raster-only `Tier0WebGl2Compat` profile even on a modern adapter.
     /// Useful for testing fallback scenes deterministically on desktop Vulkan/Metal/DX12.
     pub force_tier0_compat: bool,
+    /// Maximum cumulative CPU bytes retained for device-loss recovery of uploaded buffers and
+    /// textures (`0` disables CPU copy retention to minimize linear memory on constrained Wasm).
+    pub max_retained_recovery_bytes: u64,
     /// Optional debug label attached to the `wgpu::Device`.
     pub device_label: String,
 }
@@ -228,6 +231,7 @@ impl Default for NegotiationPolicy {
             max_requested_storage_binding_bytes: 128 * 1024 * 1024,
             max_requested_uniform_binding_bytes: 65_536,
             force_tier0_compat: false,
+            max_retained_recovery_bytes: 16 * 1024 * 1024,
             device_label: "engine_gpu_device".to_owned(),
         }
     }
