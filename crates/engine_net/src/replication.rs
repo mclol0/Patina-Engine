@@ -298,6 +298,17 @@ struct PeerReplicaState {
     sent_baselines: VecDeque<(u64, BTreeMap<ReplicatedId, ReplicatedState2d>)>,
 }
 
+/// One peer's simulation-relevant state in a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerCheckpoint {
+    pub peer: PeerId,
+    pub player: PlayerId,
+    pub team_id: u16,
+    pub observer_pos_q64: [i32; 2],
+    pub last_processed_input_tick: u64,
+    pub action_cooldown_until_tick: u64,
+}
+
 /// Server-authoritative replication & interest-management engine.
 pub struct ReplicationServer {
     pub view_radius_px: f32,
@@ -392,6 +403,46 @@ impl ReplicationServer {
             p.last_processed_input_tick = last;
             p.action_cooldown_until_tick = cooldown;
         }
+    }
+
+    /// Every peer's simulation-relevant state, in peer order, for a checkpoint. Sent snapshot
+    /// baselines are left out: they shape what is sent, never the simulation.
+    pub(crate) fn peer_checkpoints(&self) -> Vec<PeerCheckpoint> {
+        self.peers
+            .iter()
+            .map(|(&peer, p)| PeerCheckpoint {
+                peer,
+                player: p.player,
+                team_id: p.team_id,
+                observer_pos_q64: p.observer_pos_q64,
+                last_processed_input_tick: p.last_processed_input_tick,
+                action_cooldown_until_tick: p.action_cooldown_until_tick,
+            })
+            .collect()
+    }
+
+    /// Replace every peer and entity with a checkpoint's.
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        peers: &[PeerCheckpoint],
+        entities: &[ReplicatedState2d],
+    ) {
+        self.peers.clear();
+        for p in peers {
+            self.peers.insert(
+                p.peer,
+                PeerReplicaState {
+                    player: p.player,
+                    team_id: p.team_id,
+                    observer_pos_q64: p.observer_pos_q64,
+                    last_acked_tick: 0,
+                    last_processed_input_tick: p.last_processed_input_tick,
+                    action_cooldown_until_tick: p.action_cooldown_until_tick,
+                    sent_baselines: VecDeque::new(),
+                },
+            );
+        }
+        self.entities = entities.iter().map(|e| (e.id, *e)).collect();
     }
 
     pub fn upsert_entity(&mut self, state: ReplicatedState2d) {

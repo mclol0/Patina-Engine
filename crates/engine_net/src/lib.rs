@@ -38,6 +38,7 @@ pub mod replication;
 pub mod schema_manifest;
 pub mod session;
 pub mod session_client;
+pub mod sim_hook;
 pub mod sim_transport;
 pub mod traits;
 pub mod webtransport_adapter;
@@ -103,6 +104,10 @@ pub use session::{
     SessionState,
 };
 pub use session_client::{SessionClient, SessionEvent, SessionTarget};
+pub use sim_hook::{
+    BUILTIN_MOVE2D_SIM_ID, BuiltInMoveSim, DedicatedSimHook, MAX_CHECKPOINT_BYTES,
+    MAX_SIM_ID_BYTES, SimInputOutcome, valid_sim_id,
+};
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
 pub use traits::{
     AllowAllLocalAuth, AuthRefusal, Authenticator, AuthorityModel, CodecLimits, ConnectionFacts,
