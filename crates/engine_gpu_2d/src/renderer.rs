@@ -29,7 +29,7 @@ pub const SPRITE_TABLE_SLOTS: u32 = 32;
 /// One sprite draw command submitted to [`Renderer2d::render`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sprite2d {
-    /// Logical texture slot handle registered via [`Renderer2d::register_texture`].
+    /// Logical texture slot handle registered via [`Renderer2d::register_rgba8_texture`].
     pub texture: TextureSlotHandle,
     /// Top-left position in world pixels.
     pub pos_px: [f32; 2],

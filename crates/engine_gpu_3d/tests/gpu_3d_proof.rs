@@ -670,6 +670,86 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     eprintln!("[gpu_3d_proof] perturbed_normal_pixels={perturbed_normal_pixels}");
     assert!(perturbed_normal_pixels > 1500);
 
+    // 5b. Multi-frame animated camera orbit + ring-buffer wraparound (6 frames > 3 frames_in_flight)
+    let mut prev_orbit_rgba: Option<Vec<u8>> = None;
+    let mut orbit_changed_frames = 0u32;
+    for step in 0u32..6u32 {
+        let frac = f32::from(u16::try_from(step).unwrap_or(0)) / 5.0;
+        let angle = (frac - 0.5) * 0.55;
+        let mut orbit_scene = build_showcase_scene(&assets, [0.0, 0.0, 0.0], frac);
+        let r = 6.2_f64;
+        orbit_scene.camera.position_world = [
+            f64::from(angle.sin()) * r,
+            2.05 + f64::from(frac) * 0.35,
+            f64::from(angle.cos()) * r,
+        ];
+        let (_, frame_timings) = renderer.render_frame(&mut gpu, &orbit_scene, None).unwrap();
+        assert!(frame_timings.is_some());
+        let frame_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+        if let Some(prev) = &prev_orbit_rgba
+            && prev != &frame_rgba
+        {
+            orbit_changed_frames += 1;
+        }
+        prev_orbit_rgba = Some(frame_rgba);
+    }
+    assert_eq!(
+        orbit_changed_frames, 5,
+        "all 6 animated orbit frames must render distinct images"
+    );
+
+    // 5c. Live viewport resize (320x180 -> 480x270 -> 320x180) without reloading meshes/textures!
+    renderer.resize(&mut gpu, 480, 270).unwrap();
+    assert_eq!(renderer.dimensions(), (480, 270));
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
+    let resized_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(resized_rgba.len(), 480 * 270 * 4);
+    let sky_480 = rgb_at(&resized_rgba, 480, 240, 12);
+    assert!(
+        sky_480[2] > sky_480[0] + 15,
+        "480x270 sky invalid: {sky_480:?}"
+    );
+
+    renderer.resize(&mut gpu, width, height).unwrap();
+    assert_eq!(renderer.dimensions(), (width, height));
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .unwrap();
+    let resized_back_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, resized_back_rgba,
+        "resizing 320x180 -> 480x270 -> 320x180 must reproduce bit-identical frame"
+    );
+
+    // 5d. Live handle-preserving device-loss recovery (GpuDevice::recreate_device_blocking)!
+    //     Rebuilds EVERY underlying wgpu buffer, texture, sampler, shader, bind group, and pipeline
+    //     on a brand new wgpu::Device WITHOUT rebuilding Renderer3d or re-uploading any mesh/texture!
+    let recovery = gpu
+        .recreate_device_blocking()
+        .expect("recreate_device_blocking failed");
+    assert!(recovery.recovery_epoch >= 1);
+    assert!(recovery.recreated_buffers >= 10);
+    assert!(recovery.recreated_textures >= 10);
+    assert!(recovery.recreated_render_pipelines >= 4);
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_origin, None)
+        .expect("render_frame immediately after device-loss recovery failed");
+    let recovered_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        origin_rgba, recovered_rgba,
+        "frame after live device-loss recovery must match pre-loss frame bit-for-bit"
+    );
+    eprintln!(
+        "[gpu_3d_proof] lifecycle_ok: orbit_frames=6 resize_roundtrip_exact=true device_loss_recovery_exact=true (epoch={} bufs={} texs={} rpipes={} cpipes={})",
+        recovery.recovery_epoch,
+        recovery.recreated_buffers,
+        recovery.recreated_textures,
+        recovery.recreated_render_pipelines,
+        recovery.recreated_compute_pipelines,
+    );
+
     renderer.destroy(&mut gpu).unwrap();
 
     // 6. NativeBindingArray vs forced WebGpuBounded pixel parity proof on Tier3NativeModern!

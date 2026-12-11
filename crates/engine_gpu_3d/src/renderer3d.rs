@@ -3334,6 +3334,242 @@ impl Renderer3d {
         Ok(MaterialTexturesHandle3d(slot))
     }
 
+    /// Returns the active render target dimensions `(width, height)` in physical pixels.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Resizes viewport-dependent render targets (HDR, MSAA, scene depth, bloom, and LDR)
+    /// without reloading meshes, material textures, or pipelines, destroying old target handles cleanly.
+    pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
+        let new_w = width.clamp(16, max_dim);
+        let new_h = height.clamp(16, max_dim);
+        if new_w == self.config.width && new_h == self.config.height {
+            return Ok(());
+        }
+
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+
+        // 1. Allocate new viewport-sized targets first so any error leaves existing state intact.
+        let new_hdr_msaa = if self.active_msaa_samples > 1 {
+            Some(gpu.create_texture(&TextureDesc {
+                label: "hdr_msaa_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                sample_count: self.active_msaa_samples,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?)
+        } else {
+            None
+        };
+        let new_hdr_color = gpu.create_texture(&TextureDesc {
+            label: "hdr_color_3d".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: hdr_format,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_scene_depth = gpu.create_texture(&TextureDesc {
+            label: "scene_depth_3d".to_owned(),
+            width: new_w,
+            height: new_h,
+            sample_count: self.active_msaa_samples,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let new_ldr_color = gpu.create_texture(&TextureDesc {
+            label: "ldr_color_3d".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+
+        // 2. Rebuild half-resolution bloom targets & bind groups if bloom is active.
+        let bloom_bound_tex = if let Some(bloom) = &mut self.bloom {
+            let bw = (new_w / 2).max(16);
+            let bh = (new_h / 2).max(16);
+            let new_ping = gpu.create_texture(&TextureDesc {
+                label: "bloom_ping_3d".to_owned(),
+                width: bw,
+                height: bh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_pong = gpu.create_texture(&TextureDesc {
+                label: "bloom_pong_3d".to_owned(),
+                width: bw,
+                height: bh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_extract_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_extract_bg_3d".to_owned(),
+                layout: bloom.pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_hdr_color),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: bloom.extract_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let new_blur_h_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_blur_h_bg_3d".to_owned(),
+                layout: bloom.pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_ping),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: bloom.blur_h_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let new_blur_v_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "bloom_blur_v_bg_3d".to_owned(),
+                layout: bloom.pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_pong),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: bloom.blur_v_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+
+            let bw_f = f32::from(u16::try_from(bw).unwrap_or(160));
+            let bh_f = f32::from(u16::try_from(bh).unwrap_or(90));
+            gpu.write_buffer(
+                bloom.blur_h_uniform_buf,
+                0,
+                bytemuck::bytes_of(&BloomUniform3d {
+                    param0: 1.0,
+                    param1: 0.0,
+                    param2: 1.0 / bw_f,
+                    param3: 1.0 / bh_f,
+                }),
+            )?;
+            gpu.write_buffer(
+                bloom.blur_v_uniform_buf,
+                0,
+                bytemuck::bytes_of(&BloomUniform3d {
+                    param0: 0.0,
+                    param1: 1.0,
+                    param2: 1.0 / bw_f,
+                    param3: 1.0 / bh_f,
+                }),
+            )?;
+
+            let old_extract_bg = std::mem::replace(&mut bloom.extract_bg, new_extract_bg);
+            let old_blur_h_bg = std::mem::replace(&mut bloom.blur_h_bg, new_blur_h_bg);
+            let old_blur_v_bg = std::mem::replace(&mut bloom.blur_v_bg, new_blur_v_bg);
+            let old_ping = std::mem::replace(&mut bloom.ping_tex, new_ping);
+            let old_pong = std::mem::replace(&mut bloom.pong_tex, new_pong);
+            bloom.width = bw;
+            bloom.height = bh;
+
+            gpu.destroy_bind_group(old_blur_v_bg)?;
+            gpu.destroy_bind_group(old_blur_h_bg)?;
+            gpu.destroy_bind_group(old_extract_bg)?;
+            gpu.destroy_texture(old_pong)?;
+            gpu.destroy_texture(old_ping)?;
+            new_ping
+        } else {
+            self.black_fallback_tex
+        };
+
+        // 3. Rebuild tonemap bind group pointing at new HDR + bloom textures.
+        let new_tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "tonemap_bg_3d".to_owned(),
+            layout: self.tonemap_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(new_hdr_color),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer {
+                        buffer: self.tonemap_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(bloom_bound_tex),
+                },
+            ],
+        })?;
+
+        let old_tonemap_bg = std::mem::replace(&mut self.tonemap_bg, new_tonemap_bg);
+        let old_hdr_msaa = std::mem::replace(&mut self.hdr_msaa_tex, new_hdr_msaa);
+        let old_hdr_color = std::mem::replace(&mut self.hdr_color_tex, new_hdr_color);
+        let old_scene_depth = std::mem::replace(&mut self.scene_depth_tex, new_scene_depth);
+        let old_ldr_color = std::mem::replace(&mut self.ldr_color_tex, new_ldr_color);
+        self.config.width = new_w;
+        self.config.height = new_h;
+
+        gpu.destroy_bind_group(old_tonemap_bg)?;
+        gpu.destroy_texture(old_ldr_color)?;
+        gpu.destroy_texture(old_scene_depth)?;
+        gpu.destroy_texture(old_hdr_color)?;
+        if let Some(msaa) = old_hdr_msaa {
+            gpu.destroy_texture(msaa)?;
+        }
+        Ok(())
+    }
+
     /// Returns the active [`ResourceTableMode`] used for material textures.
     #[must_use]
     pub fn resource_table_mode(&self) -> ResourceTableMode {
