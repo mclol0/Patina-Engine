@@ -198,11 +198,16 @@ pub struct DedicatedServerHost {
     pending_leaves: Vec<ReplayLeave>,
 }
 
-/// 32 bytes of OS randomness for the session manager's secret key. Wasm hosts cannot accept
-/// remote connections, so they keep the deterministic key.
+/// Wasm hosts cannot accept remote connections, so they keep the deterministic session key.
+#[cfg(target_family = "wasm")]
+fn session_secret_key() -> [u8; 32] {
+    [0; 32]
+}
+
+/// 32 bytes of OS randomness for the session manager's secret key.
+#[cfg(not(target_family = "wasm"))]
 fn session_secret_key() -> [u8; 32] {
     let mut key = [0u8; 32];
-    #[cfg(not(target_family = "wasm"))]
     if let Err(e) = getrandom::getrandom(&mut key) {
         // Every supported native OS provides randomness; if it fails anyway, std's per-process
         // random hash keys and the clock still make the key unguessable from outside.
