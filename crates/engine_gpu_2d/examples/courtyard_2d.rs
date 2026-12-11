@@ -89,6 +89,7 @@ fn build_scene(
             intensity: 1.15,
             color_rgb: [1.0, 0.85, 0.60],
         }],
+        occluders: Vec::new(),
     };
     Ok((
         renderer,

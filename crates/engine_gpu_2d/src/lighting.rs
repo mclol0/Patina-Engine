@@ -18,6 +18,59 @@ use serde::{Deserialize, Serialize};
 /// Maximum dynamic 2D point lights evaluated per frame.
 pub const MAX_LIGHTS_2D: usize = 16;
 
+/// Maximum 2D shadow-caster occluder line segments evaluated per frame.
+pub const MAX_SHADOW_SEGMENTS_2D: usize = 32;
+
+/// One 2D opaque shadow-casting line segment in logical scene-pixel coordinates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShadowSegment2d {
+    /// Segment start endpoint `(x, y)` in scene-pixel coordinates.
+    pub a_px: [f32; 2],
+    /// Segment end endpoint `(x, y)` in scene-pixel coordinates.
+    pub b_px: [f32; 2],
+}
+
+impl ShadowSegment2d {
+    /// Creates a shadow segment connecting `a_px` and `b_px`.
+    #[must_use]
+    pub const fn new(a_px: [f32; 2], b_px: [f32; 2]) -> Self {
+        Self { a_px, b_px }
+    }
+
+    /// Creates the four perimeter shadow segments for an axis-aligned rectangle `(x, y, w, h)`.
+    #[must_use]
+    pub fn from_rect(pos_px: [f32; 2], size_px: [f32; 2]) -> [Self; 4] {
+        let x0 = pos_px[0];
+        let y0 = pos_px[1];
+        let x1 = x0 + size_px[0];
+        let y1 = y0 + size_px[1];
+        [
+            Self::new([x0, y0], [x1, y0]),
+            Self::new([x1, y0], [x1, y1]),
+            Self::new([x1, y1], [x0, y1]),
+            Self::new([x0, y1], [x0, y0]),
+        ]
+    }
+}
+
+/// CPU mirror of the GPU 2D ray-segment shadow occlusion test (`true` if `seg` blocks `origin -> target`).
+#[must_use]
+pub fn segment_occludes_ray_2d(origin: [f32; 2], target: [f32; 2], seg: ShadowSegment2d) -> bool {
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let ex = seg.b_px[0] - seg.a_px[0];
+    let ey = seg.b_px[1] - seg.a_px[1];
+    let denom = dx * ey - dy * ex;
+    if denom.abs() <= 1e-4 {
+        return false;
+    }
+    let qx = seg.a_px[0] - origin[0];
+    let qy = seg.a_px[1] - origin[1];
+    let t = (qx * ey - qy * ex) / denom;
+    let u = (qx * dy - qy * dx) / denom;
+    t > 0.002 && t < 0.998 && (0.0..=1.0).contains(&u)
+}
+
 /// One 2D dynamic point light in logical scene-pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointLight2d {
@@ -38,6 +91,9 @@ pub struct Lighting2dSettings {
     pub ambient_rgb: [f32; 3],
     /// Active point lights (at most [`MAX_LIGHTS_2D`]).
     pub lights: Vec<PointLight2d>,
+    /// Optional 2D shadow-casting line segments blocking point lights (at most [`MAX_SHADOW_SEGMENTS_2D`]).
+    #[serde(default)]
+    pub occluders: Vec<ShadowSegment2d>,
 }
 
 impl Default for Lighting2dSettings {
@@ -45,6 +101,7 @@ impl Default for Lighting2dSettings {
         Self {
             ambient_rgb: [0.25, 0.28, 0.36],
             lights: Vec::new(),
+            occluders: Vec::new(),
         }
     }
 }
@@ -59,24 +116,26 @@ pub struct GpuLight2d {
     pub color_enabled: [f32; 4],
 }
 
-/// GPU-packed lighting uniform/storage block (`32 + 16 * 32 = 544` bytes).
+/// GPU-packed lighting + shadow-occluder uniform/storage block (`32 + 512 + 512 = 1,056` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuLighting2dBlock {
     /// `(ambient_r, ambient_g, ambient_b, light_count_f32)`.
     pub ambient_count: [f32; 4],
-    /// `(scene_width, scene_height, 0, 0)`.
+    /// `(scene_width, scene_height, occluder_count_f32, 0)`.
     pub viewport_pad: [f32; 4],
     /// Fixed-size array of [`MAX_LIGHTS_2D`] lights.
     pub lights: [GpuLight2d; MAX_LIGHTS_2D],
+    /// Fixed-size array of [`MAX_SHADOW_SEGMENTS_2D`] shadow segments `[ax, ay, bx, by]`.
+    pub occluders: [[f32; 4]; MAX_SHADOW_SEGMENTS_2D],
 }
 
 const _: () = {
     assert!(std::mem::size_of::<GpuLight2d>() == 32);
-    assert!(std::mem::size_of::<GpuLighting2dBlock>() == 544);
+    assert!(std::mem::size_of::<GpuLighting2dBlock>() == 1056);
 };
 
-/// Packs raw lights into a GPU input block prior to compute or CPU preprocessing.
+/// Packs raw lights and shadow occluders into a GPU input block prior to compute or CPU preprocessing.
 #[must_use]
 pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> GpuLighting2dBlock {
     let count = settings.lights.len().min(MAX_LIGHTS_2D);
@@ -90,13 +149,23 @@ pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> 
         ];
         dst.color_enabled = [src.color_rgb[0], src.color_rgb[1], src.color_rgb[2], 1.0];
     }
+    let occ_count = settings.occluders.len().min(MAX_SHADOW_SEGMENTS_2D);
+    let mut occluders = [[0.0_f32; 4]; MAX_SHADOW_SEGMENTS_2D];
+    for (dst, seg) in occluders
+        .iter_mut()
+        .zip(settings.occluders.iter().take(occ_count))
+    {
+        *dst = [seg.a_px[0], seg.a_px[1], seg.b_px[0], seg.b_px[1]];
+    }
     #[allow(clippy::cast_precision_loss)]
     let count_f32 = count as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let occ_count_f32 = occ_count as f32;
     #[allow(clippy::cast_precision_loss)]
     let vp = [
         viewport_px[0].max(1) as f32,
         viewport_px[1].max(1) as f32,
-        0.0,
+        occ_count_f32,
         0.0,
     ];
     GpuLighting2dBlock {
@@ -108,6 +177,7 @@ pub fn pack_raw_lights(settings: &Lighting2dSettings, viewport_px: [u32; 2]) -> 
         ],
         viewport_pad: vp,
         lights,
+        occluders,
     }
 }
 

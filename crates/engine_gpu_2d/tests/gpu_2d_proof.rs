@@ -11,6 +11,7 @@
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
     Camera2d, Layer2d, Lighting2dSettings, PointLight2d, Renderer2d, Renderer2dConfig, Sprite2d,
+    TILE_FLIP_X, TilemapChunk2d,
 };
 
 const W: u32 = 160;
@@ -110,6 +111,7 @@ fn build_courtyard(
             intensity: 1.15,
             color_rgb: [1.0, 0.85, 0.60],
         }],
+        occluders: Vec::new(),
     };
     (renderer, camera, sprites, lighting)
 }
@@ -228,5 +230,195 @@ fn lit_2d_courtyard_proves_ysort_lighting_draw_batching_and_removable_feature() 
             max_diff <= 1,
             "Tier3 compute lighting diverged from Tier0 uniform fallback by max diff {max_diff}"
         );
+        bounded_r.destroy(&mut gpu).unwrap();
+        t0_r.destroy(&mut tier0_gpu).unwrap();
     }
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D tilemap/shadow/lifecycle proof"
+)]
+fn tilemap_2d_shadows_rotation_resize_and_device_loss_recovery_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Build a 2x1 tileset (4x2 px): tile 1 = bright stone floor [180,180,185], tile 2 = dark pillar [65,70,88]
+    let mut atlas = Vec::with_capacity(4 * 2 * 4);
+    for _y in 0..2 {
+        for _x in 0..2 {
+            atlas.extend_from_slice(&[180, 180, 185, 255]);
+        }
+        for _x in 0..2 {
+            atlas.extend_from_slice(&[65, 70, 88, 255]);
+        }
+    }
+    let tex_atlas = renderer
+        .register_rgba8_texture(&mut gpu, "tileset_2x1", 4, 2, &atlas)
+        .unwrap();
+    let tex_banner = renderer
+        .register_rgba8_texture(&mut gpu, "banner", 2, 2, &make_solid([240, 96, 64, 255]))
+        .unwrap();
+
+    // 14x8 tilemap chunk (16x16 tiles = 224x128 px; columns 10..14 and rows 6..8 are off-screen!)
+    let mut chunk = TilemapChunk2d::new([0.0, 0.0], [16.0, 16.0], 14, 8, 2, 1, tex_atlas);
+    for r in 0..8 {
+        for c in 0..14 {
+            let tile = if (c + r) % 2 == 0 { 1 } else { 1 | TILE_FLIP_X };
+            chunk.set_tile(c, r, tile);
+        }
+    }
+    // Solid vertical 1x2 wall pillar at col=4, row=2..4 -> x=64..80, y=32..64
+    chunk.set_tile(4, 2, 2);
+    chunk.set_tile(4, 3, 2);
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let mut sprites = Vec::new();
+    let visible_tiles = chunk.emit_visible_sprites(&cam, &mut sprites);
+    assert_eq!(
+        visible_tiles, 60,
+        "10x6 visible tiles emitted (52 off-screen tiles frustum-culled)"
+    );
+    let occluders = chunk.extract_wall_occluders(&cam, |id| id == 2);
+    assert_eq!(
+        occluders.len(),
+        6,
+        "1x2 solid wall has 6 exposed perimeter edges"
+    );
+
+    // Add a 45-degree rotated sprite in the bottom-left corner
+    let mut banner = Sprite2d::new(tex_banner, [16.0, 62.0], [18.0, 10.0]);
+    banner.rotation_rad = std::f32::consts::FRAC_PI_4;
+    banner.stable_id = 9999;
+    sprites.push(banner);
+
+    // Point light on the LEFT of the pillar at (40, 48), radius 90px
+    let lighting_shadowed = Lighting2dSettings {
+        ambient_rgb: [0.16, 0.18, 0.24],
+        lights: vec![PointLight2d {
+            pos_px: [40.0, 48.0],
+            radius_px: 90.0,
+            intensity: 1.35,
+            color_rgb: [1.0, 0.94, 0.80],
+        }],
+        occluders,
+    };
+
+    // 1. Render with 2D shadow occlusion enabled vs without occluders
+    let (shadowed_tex, _) = renderer
+        .render(&mut gpu, &cam, &sprites, Some(&lighting_shadowed))
+        .unwrap();
+    let shadowed_rgba = gpu.readback_rgba8(shadowed_tex).unwrap();
+
+    let mut lighting_unoccluded = lighting_shadowed.clone();
+    lighting_unoccluded.occluders.clear();
+    let (unoccluded_tex, _) = renderer
+        .render(&mut gpu, &cam, &sprites, Some(&lighting_unoccluded))
+        .unwrap();
+    let unoccluded_rgba = gpu.readback_rgba8(unoccluded_tex).unwrap();
+
+    // Pixel IN FRONT of wall (54, 48): brightly lit in BOTH!
+    let front_px = pixel(&shadowed_rgba, 54, 48);
+    // Pixel DIRECTLY BEHIND wall (96, 48): cleanly shadowed by the pillar occluders!
+    let behind_shadow = pixel(&shadowed_rgba, 96, 48);
+    let behind_unoccluded = pixel(&unoccluded_rgba, 96, 48);
+    eprintln!(
+        "[gpu_2d_proof] shadow2d: front={front_px:?} behind_shadow={behind_shadow:?} behind_unoccluded={behind_unoccluded:?}"
+    );
+    assert!(
+        front_px[0] > 180,
+        "floor in front of wall must be brightly lit, got {front_px:?}"
+    );
+    assert!(
+        behind_unoccluded[0] > behind_shadow[0] + 60,
+        "wall must cast crisp 2D shadow behind pillar: shadow={behind_shadow:?} vs unoccluded={behind_unoccluded:?}"
+    );
+    assert!(
+        behind_shadow[0] < 50,
+        "umbra behind pillar should drop to ambient moonlight, got {behind_shadow:?}"
+    );
+
+    // 2. Verify sprite rotation visibly rotates pixels compared to rotation_rad = 0.0
+    let mut sprites_unrotated = sprites.clone();
+    sprites_unrotated.last_mut().unwrap().rotation_rad = 0.0;
+    let (unrot_tex, _) = renderer
+        .render(&mut gpu, &cam, &sprites_unrotated, Some(&lighting_shadowed))
+        .unwrap();
+    let unrot_rgba = gpu.readback_rgba8(unrot_tex).unwrap();
+    let rotated_diff_px = shadowed_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(unrot_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 20)
+        .count();
+    assert!(
+        rotated_diff_px > 40,
+        "45-degree sprite rotation must visibly alter > 40 pixels, got {rotated_diff_px}"
+    );
+
+    // 3. Live Renderer2d::resize (160x90 -> 240x135 -> 160x90) reproducing bit-identical frame!
+    renderer.resize(&mut gpu, 240, 135).unwrap();
+    assert_eq!(renderer.dimensions(), (240, 135));
+    let cam_240 = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [240, 135],
+        snap_to_texels: true,
+    };
+    let (tex_240, _) = renderer
+        .render(&mut gpu, &cam_240, &sprites, Some(&lighting_shadowed))
+        .unwrap();
+    let rgba_240 = gpu.readback_rgba8(tex_240).unwrap();
+    assert_eq!(rgba_240.len(), 240 * 135 * 4);
+
+    renderer.resize(&mut gpu, W, H).unwrap();
+    assert_eq!(renderer.dimensions(), (W, H));
+    let (tex_back, _) = renderer
+        .render(&mut gpu, &cam, &sprites, Some(&lighting_shadowed))
+        .unwrap();
+    assert_eq!(gpu.readback_rgba8(tex_back).unwrap(), shadowed_rgba);
+
+    // 4. Live handle-preserving device-loss recovery (GpuDevice::recreate_device_blocking)!
+    let recovery = gpu.recreate_device_blocking().unwrap();
+    assert!(recovery.recovery_epoch >= 1);
+    let (tex_rec, _) = renderer
+        .render(&mut gpu, &cam, &sprites, Some(&lighting_shadowed))
+        .unwrap();
+    assert_eq!(
+        gpu.readback_rgba8(tex_rec).unwrap(),
+        shadowed_rgba,
+        "2D renderer must reproduce bit-identical frame after live device-loss recovery"
+    );
+
+    // 5. Clean teardown: zero leaked GPU handles!
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }

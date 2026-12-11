@@ -45,6 +45,12 @@ pub struct Sprite2d {
     pub blend: BlendMode,
     /// Painter/Y-sort coordinate (larger values draw in front within the same layer/blend).
     pub sort_y: f32,
+    /// Clockwise rotation around the sprite center in radians (`0.0` = axis-aligned).
+    pub rotation_rad: f32,
+    /// Mirror texture UVs horizontally (`u0 <-> u1`).
+    pub flip_x: bool,
+    /// Mirror texture UVs vertically (`v0 <-> v1`).
+    pub flip_y: bool,
     /// Stable deterministic tie-breaker ID.
     pub stable_id: u64,
 }
@@ -62,12 +68,15 @@ impl Sprite2d {
             layer: Layer2d::ACTORS,
             blend: BlendMode::AlphaBlend,
             sort_y: pos_px[1] + size_px[1],
+            rotation_rad: 0.0,
+            flip_x: false,
+            flip_y: false,
             stable_id: 0,
         }
     }
 }
 
-/// GPU per-instance sprite payload (`52` bytes, vertex step mode = `Instance`).
+/// GPU per-instance sprite payload (`64` bytes, vertex step mode = `Instance`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SpriteInstanceGpu {
@@ -75,10 +84,13 @@ struct SpriteInstanceGpu {
     uv_rect: [f32; 4],
     tint: [f32; 4],
     tex_index: u32,
+    rot_cos: f32,
+    rot_sin: f32,
+    _pad: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<SpriteInstanceGpu>() == 52);
+    assert!(std::mem::size_of::<SpriteInstanceGpu>() == 64);
 };
 
 /// Configuration for creating a [`Renderer2d`].
@@ -168,6 +180,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
+    @location(4) rot_cos_sin: vec2<f32>,
 };
 
 struct VsOut {
@@ -185,7 +198,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let corner = corners[vid];
-    let world_px = inst.pos_size.xy + corner * inst.pos_size.zw;
+    let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
+    let c = inst.rot_cos_sin.x;
+    let s = inst.rot_cos_sin.y;
+    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
+    let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
     let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
 
@@ -220,6 +238,7 @@ struct InstIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) tint: vec4<f32>,
     @location(3) tex_index: u32,
+    @location(4) rot_cos_sin: vec2<f32>,
 };
 
 struct VsOut {
@@ -238,7 +257,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let corner = corners[vid];
-    let world_px = inst.pos_size.xy + corner * inst.pos_size.zw;
+    let local = (corner - vec2<f32>(0.5, 0.5)) * inst.pos_size.zw;
+    let c = inst.rot_cos_sin.x;
+    let s = inst.rot_cos_sin.y;
+    let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    let center = inst.pos_size.xy + inst.pos_size.zw * 0.5;
+    let world_px = center + rotated;
     let ndc_x = (world_px.x - camera.origin_inv_size.x) * camera.origin_inv_size.z * 2.0 - 1.0;
     let ndc_y = 1.0 - (world_px.y - camera.origin_inv_size.y) * camera.origin_inv_size.w * 2.0;
 
@@ -257,7 +281,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Tier1+ GPU compute pass preprocessing active 2D point lights into a storage buffer.
+/// Tier1+ GPU compute pass preprocessing active 2D point lights + shadow occluders into storage.
 pub const LIGHTING_COMPUTE_PREP_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
@@ -268,6 +292,7 @@ struct GpuLighting2dBlock {
     ambient_count: vec4<f32>,
     viewport_pad: vec4<f32>,
     lights: array<GpuLight2d, 16>,
+    occluders: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var<storage, read> raw_lights: GpuLighting2dBlock;
@@ -289,11 +314,13 @@ fn cs_prepare_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
             light.color_enabled = vec4<f32>(light.color_enabled.rgb * intensity, 1.0);
         }
         prepared_lights.lights[i] = light;
+        prepared_lights.occluders[i] = raw_lights.occluders[i];
+        prepared_lights.occluders[i + 16u] = raw_lights.occluders[i + 16u];
     }
 }
 "#;
 
-/// Tier1+ lit composite reading prepared lights directly from `var<storage, read>`.
+/// Tier1+ lit composite reading prepared lights + shadow occluders directly from `var<storage, read>`.
 pub const LIGHTING_COMPOSITE_STORAGE_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
@@ -304,6 +331,7 @@ struct GpuLighting2dBlock {
     ambient_count: vec4<f32>,
     viewport_pad: vec4<f32>,
     lights: array<GpuLight2d, 16>,
+    occluders: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -329,12 +357,26 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn segment_occludes(light_pos: vec2<f32>, frag_px: vec2<f32>, seg: vec4<f32>) -> bool {
+    let d = frag_px - light_pos;
+    let e = seg.zw - seg.xy;
+    let denom = d.x * e.y - d.y * e.x;
+    if (abs(denom) <= 1e-4) {
+        return false;
+    }
+    let q = seg.xy - light_pos;
+    let t = (q.x * e.y - q.y * e.x) / denom;
+    let u = (q.x * d.y - q.y * d.x) / denom;
+    return t > 0.002 && t < 0.998 && u >= 0.0 && u <= 1.0;
+}
+
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
     let px = in.uv * lighting.viewport_pad.xy;
     var accum = lighting.ambient_count.rgb;
     let count = u32(lighting.ambient_count.w + 0.5);
+    let occ_count = min(u32(lighting.viewport_pad.z + 0.5), 32u);
     for (var i = 0u; i < 16u; i = i + 1u) {
         if (i >= count) {
             break;
@@ -343,14 +385,28 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
         let d = px - l.pos_inv_r2_intensity.xy;
         let dist2 = dot(d, d);
         let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
-        let falloff = (1.0 - norm2) * (1.0 - norm2);
-        accum = accum + l.color_enabled.rgb * falloff;
+        if (norm2 < 1.0) {
+            var blocked = false;
+            for (var s = 0u; s < 32u; s = s + 1u) {
+                if (s >= occ_count) {
+                    break;
+                }
+                if (segment_occludes(l.pos_inv_r2_intensity.xy, px, lighting.occluders[s])) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                let falloff = (1.0 - norm2) * (1.0 - norm2);
+                accum = accum + l.color_enabled.rgb * falloff;
+            }
+        }
     }
     return vec4<f32>(clamp(albedo.rgb * accum, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
 }
 "#;
 
-/// Tier0WebGl2Compat lit composite reading CPU-prepared lights from `var<uniform>`.
+/// Tier0WebGl2Compat lit composite reading CPU-prepared lights + occluders from `var<uniform>`.
 pub const LIGHTING_COMPOSITE_UNIFORM_WGSL: &str = r#"
 struct GpuLight2d {
     pos_inv_r2_intensity: vec4<f32>,
@@ -361,6 +417,7 @@ struct GpuLighting2dBlock {
     ambient_count: vec4<f32>,
     viewport_pad: vec4<f32>,
     lights: array<GpuLight2d, 16>,
+    occluders: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -386,12 +443,26 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn segment_occludes(light_pos: vec2<f32>, frag_px: vec2<f32>, seg: vec4<f32>) -> bool {
+    let d = frag_px - light_pos;
+    let e = seg.zw - seg.xy;
+    let denom = d.x * e.y - d.y * e.x;
+    if (abs(denom) <= 1e-4) {
+        return false;
+    }
+    let q = seg.xy - light_pos;
+    let t = (q.x * e.y - q.y * e.x) / denom;
+    let u = (q.x * d.y - q.y * d.x) / denom;
+    return t > 0.002 && t < 0.998 && u >= 0.0 && u <= 1.0;
+}
+
 @fragment
 fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(scene_tex, scene_samp, in.uv);
     let px = in.uv * lighting.viewport_pad.xy;
     var accum = lighting.ambient_count.rgb;
     let count = u32(lighting.ambient_count.w + 0.5);
+    let occ_count = min(u32(lighting.viewport_pad.z + 0.5), 32u);
     for (var i = 0u; i < 16u; i = i + 1u) {
         if (i >= count) {
             break;
@@ -400,8 +471,22 @@ fn fs_lit(in: VsOut) -> @location(0) vec4<f32> {
         let d = px - l.pos_inv_r2_intensity.xy;
         let dist2 = dot(d, d);
         let norm2 = clamp(dist2 * l.pos_inv_r2_intensity.z, 0.0, 1.0);
-        let falloff = (1.0 - norm2) * (1.0 - norm2);
-        accum = accum + l.color_enabled.rgb * falloff;
+        if (norm2 < 1.0) {
+            var blocked = false;
+            for (var s = 0u; s < 32u; s = s + 1u) {
+                if (s >= occ_count) {
+                    break;
+                }
+                if (segment_occludes(l.pos_inv_r2_intensity.xy, px, lighting.occluders[s])) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                let falloff = (1.0 - norm2) * (1.0 - norm2);
+                accum = accum + l.color_enabled.rgb * falloff;
+            }
+        }
     }
     return vec4<f32>(clamp(albedo.rgb * accum, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
 }
@@ -440,16 +525,140 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
 enum LightingResources {
     ComputeStorage {
         raw_buf: BufferHandle,
+        prep_buf: BufferHandle,
+        prep_bgl: BindGroupLayoutHandle,
+        prep_shader: engine_gpu::ShaderHandle,
         prep_pipe: ComputePipelineHandle,
         prep_bg: BindGroupHandle,
+        lit_bgl: BindGroupLayoutHandle,
+        lit_shader: engine_gpu::ShaderHandle,
         lit_pipe: RenderPipelineHandle,
         lit_bg: BindGroupHandle,
     },
     UniformFallback {
         ubo_buf: BufferHandle,
+        lit_bgl: BindGroupLayoutHandle,
+        lit_shader: engine_gpu::ShaderHandle,
         lit_pipe: RenderPipelineHandle,
         lit_bg: BindGroupHandle,
     },
+}
+
+impl LightingResources {
+    fn rebind_scene_color(
+        &mut self,
+        gpu: &mut GpuDevice,
+        scene_color: TextureHandle,
+        sampler: SamplerHandle,
+    ) -> Result<(), GpuError> {
+        match self {
+            Self::ComputeStorage {
+                prep_buf,
+                lit_bgl,
+                lit_bg,
+                ..
+            } => {
+                let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                    label: "lighting2d_storage_bg".to_owned(),
+                    layout: *lit_bgl,
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::Texture(scene_color),
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Sampler(sampler),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Buffer {
+                                buffer: *prep_buf,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                    ],
+                })?;
+                let old_bg = std::mem::replace(lit_bg, new_bg);
+                gpu.destroy_bind_group(old_bg)?;
+            }
+            Self::UniformFallback {
+                ubo_buf,
+                lit_bgl,
+                lit_bg,
+                ..
+            } => {
+                let new_bg = gpu.create_bind_group(&BindGroupDesc {
+                    label: "lighting2d_ubo_bg".to_owned(),
+                    layout: *lit_bgl,
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::Texture(scene_color),
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Sampler(sampler),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Buffer {
+                                buffer: *ubo_buf,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                    ],
+                })?;
+                let old_bg = std::mem::replace(lit_bg, new_bg);
+                gpu.destroy_bind_group(old_bg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        match self {
+            Self::ComputeStorage {
+                raw_buf,
+                prep_buf,
+                prep_bgl,
+                prep_shader,
+                prep_pipe,
+                prep_bg,
+                lit_bgl,
+                lit_shader,
+                lit_pipe,
+                lit_bg,
+            } => {
+                gpu.destroy_render_pipeline(lit_pipe)?;
+                gpu.destroy_shader(lit_shader)?;
+                gpu.destroy_bind_group(lit_bg)?;
+                gpu.destroy_bind_group_layout(lit_bgl)?;
+                gpu.destroy_compute_pipeline(prep_pipe)?;
+                gpu.destroy_shader(prep_shader)?;
+                gpu.destroy_bind_group(prep_bg)?;
+                gpu.destroy_bind_group_layout(prep_bgl)?;
+                gpu.destroy_buffer(prep_buf)?;
+                gpu.destroy_buffer(raw_buf)?;
+            }
+            Self::UniformFallback {
+                ubo_buf,
+                lit_bgl,
+                lit_shader,
+                lit_pipe,
+                lit_bg,
+            } => {
+                gpu.destroy_render_pipeline(lit_pipe)?;
+                gpu.destroy_shader(lit_shader)?;
+                gpu.destroy_bind_group(lit_bg)?;
+                gpu.destroy_bind_group_layout(lit_bgl)?;
+                gpu.destroy_buffer(ubo_buf)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
@@ -457,10 +666,13 @@ pub struct Renderer2d {
     config: Renderer2dConfig,
     features: RenderFeatureRegistry,
     table: TextureTable,
+    owned_textures: Vec<TextureHandle>,
     quad_ib: BufferHandle,
     camera_ubo: BufferHandle,
+    camera_bgl: BindGroupLayoutHandle,
     camera_bg: BindGroupHandle,
     instance_ring: DynamicBufferRing,
+    sprite_shader: engine_gpu::ShaderHandle,
     pipe_opaque: RenderPipelineHandle,
     pipe_alpha: RenderPipelineHandle,
     pipe_additive: RenderPipelineHandle,
@@ -468,6 +680,7 @@ pub struct Renderer2d {
     lit_color: TextureHandle,
     nearest_sampler: SamplerHandle,
     lighting: Option<LightingResources>,
+    retired_lighting: Vec<LightingResources>,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -572,6 +785,11 @@ impl Renderer2d {
                     shader_location: 3,
                     format: VertexFormat::Uint32,
                 },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 4,
+                    format: VertexFormat::Float32x2,
+                },
             ],
         };
 
@@ -655,10 +873,13 @@ impl Renderer2d {
             config,
             features,
             table,
+            owned_textures: Vec::new(),
             quad_ib,
             camera_ubo,
+            camera_bgl,
             camera_bg,
             instance_ring,
+            sprite_shader,
             pipe_opaque,
             pipe_alpha,
             pipe_additive,
@@ -666,6 +887,7 @@ impl Renderer2d {
             lit_color,
             nearest_sampler,
             lighting,
+            retired_lighting: Vec::new(),
             present_bgl,
             present_shader,
         })
@@ -805,8 +1027,13 @@ impl Renderer2d {
             })?;
             Ok(LightingResources::ComputeStorage {
                 raw_buf,
+                prep_buf,
+                prep_bgl,
+                prep_shader,
                 prep_pipe,
                 prep_bg,
+                lit_bgl,
+                lit_shader,
                 lit_pipe,
                 lit_bg,
             })
@@ -883,6 +1110,8 @@ impl Renderer2d {
             })?;
             Ok(LightingResources::UniformFallback {
                 ubo_buf,
+                lit_bgl,
+                lit_shader,
                 lit_pipe,
                 lit_bg,
             })
@@ -907,7 +1136,51 @@ impl Renderer2d {
             ..TextureDesc::default()
         })?;
         gpu.write_texture_2d(tex, rgba8)?;
+        self.owned_textures.push(tex);
         self.table.insert(gpu, tex)
+    }
+
+    /// Returns the active logical render target dimensions `(width, height)`.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Resizes viewport-dependent 2D render targets (`scene_color`, `lit_color`) without
+    /// reloading sprite textures or pipelines, destroying old target handles cleanly.
+    pub fn resize(&mut self, gpu: &mut GpuDevice, width: u32, height: u32) -> Result<(), GpuError> {
+        let max_dim = gpu.capabilities().max_texture_dimension_2d.max(64);
+        let new_w = width.clamp(16, max_dim);
+        let new_h = height.clamp(16, max_dim);
+        if new_w == self.config.width && new_h == self.config.height {
+            return Ok(());
+        }
+        let new_scene = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_scene_color".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let new_lit = gpu.create_texture(&TextureDesc {
+            label: "renderer2d_lit_color".to_owned(),
+            width: new_w,
+            height: new_h,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        if let Some(lighting) = self.lighting.as_mut() {
+            lighting.rebind_scene_color(gpu, new_scene, self.nearest_sampler)?;
+        }
+        let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
+        let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
+        self.config.width = new_w;
+        self.config.height = new_h;
+        gpu.destroy_texture(old_lit)?;
+        gpu.destroy_texture(old_scene)?;
+        Ok(())
     }
 
     /// Toggles the removable `lighting_2d` feature on/off without rebuilding pipelines.
@@ -917,7 +1190,9 @@ impl Renderer2d {
 
     /// Unregisters the removable `lighting_2d` feature completely (strongest architectural test).
     pub fn unregister_lighting_feature(&mut self) -> bool {
-        self.lighting = None;
+        if let Some(old) = self.lighting.take() {
+            self.retired_lighting.push(old);
+        }
         self.features.unregister("lighting_2d")
     }
 
@@ -984,6 +1259,10 @@ impl Renderer2d {
             let idx = u32::try_from(instances.len()).map_err(|_| GpuError::ArithmeticOverflow {
                 context: "Renderer2d::instance_index",
             })?;
+            let [u0, v0, u1, v1] = sprite.uv_rect;
+            let (fu0, fu1) = if sprite.flip_x { (u1, u0) } else { (u0, u1) };
+            let (fv0, fv1) = if sprite.flip_y { (v1, v0) } else { (v0, v1) };
+            let (rot_sin, rot_cos) = sprite.rotation_rad.sin_cos();
             instances.push(SpriteInstanceGpu {
                 pos_size: [
                     sprite.pos_px[0],
@@ -991,9 +1270,12 @@ impl Renderer2d {
                     sprite.size_px[0],
                     sprite.size_px[1],
                 ],
-                uv_rect: sprite.uv_rect,
+                uv_rect: [fu0, fv0, fu1, fv1],
                 tint: sprite.tint,
                 tex_index: resolved.shader_index,
+                rot_cos,
+                rot_sin,
+                _pad: 0,
             });
             // In NativeBindingArray mode, all textures share one BindGroupHandle, so consecutive
             // sprites with the same BlendMode merge into ONE instanced draw call automatically!
@@ -1187,6 +1469,38 @@ impl Renderer2d {
         let _ = gpu.destroy_render_pipeline(pipe);
         Ok(())
     }
+
+    /// Destroys all GPU handles owned by this 2D renderer cleanly (zero leaked handles).
+    pub fn destroy(mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if let Some(lighting) = self.lighting.take() {
+            lighting.destroy(gpu)?;
+        }
+        for retired in self.retired_lighting.drain(..) {
+            retired.destroy(gpu)?;
+        }
+        gpu.destroy_shader(self.present_shader)?;
+        gpu.destroy_bind_group_layout(self.present_bgl)?;
+
+        gpu.destroy_render_pipeline(self.pipe_additive)?;
+        gpu.destroy_render_pipeline(self.pipe_alpha)?;
+        gpu.destroy_render_pipeline(self.pipe_opaque)?;
+        gpu.destroy_shader(self.sprite_shader)?;
+
+        self.instance_ring.destroy(gpu)?;
+        gpu.destroy_bind_group(self.camera_bg)?;
+        gpu.destroy_bind_group_layout(self.camera_bgl)?;
+        gpu.destroy_buffer(self.camera_ubo)?;
+        gpu.destroy_buffer(self.quad_ib)?;
+
+        self.table.destroy(gpu)?;
+        for tex in self.owned_textures.drain(..) {
+            gpu.destroy_texture(tex)?;
+        }
+        gpu.destroy_sampler(self.nearest_sampler)?;
+        gpu.destroy_texture(self.lit_color)?;
+        gpu.destroy_texture(self.scene_color)?;
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "naga-validate"))]
@@ -1268,6 +1582,7 @@ mod shader_tests {
                     ),
                     ("viewport_pad", offset_of!(GpuLighting2dBlock, viewport_pad)),
                     ("lights", offset_of!(GpuLighting2dBlock, lights)),
+                    ("occluders", offset_of!(GpuLighting2dBlock, occluders)),
                 ],
             )
             .unwrap();

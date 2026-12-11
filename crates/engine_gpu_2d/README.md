@@ -7,10 +7,12 @@
 - **Clean `wgpu` confinement:** `crates/engine_gpu_2d/Cargo.toml` does not depend on `wgpu`; every buffer, texture, shader, pipeline, resource table, buffer ring, and render feature goes through `engine_gpu`.
 - **Deterministic 64-bit sort keys (`sort_key.rs`):** bgfx-style `(layer, blend, quantized Y, texture bucket, sequence)` ordering for transparent pixel art.
 - **GPU-free pixel-perfect camera (`camera.rs`):** Integer texel snapping and sub-texel remainder extraction tested without a GPU.
-- **Single-draw-call native binding-array batching (`renderer.rs`):** On `Tier3NativeModern`, `NativeBindingArray` merges consecutive sprites using *different* textures into a single instanced draw call while producing bit-identical pixels to `WebGpuBounded` and `CompatBatched`.
-- **Removable dual-tier dynamic 2D lighting (`lighting.rs`):** Implements `engine_gpu::RenderFeature` — runs `@compute` light preprocessing + `var<storage, read>` composite on `Tier1+` (Vulkan/WebGPU) and CPU preprocessing + `var<uniform>` GLSL ES 3.00 fragment fallback on `Tier0WebGl2Compat` (GL/WebGL2), matching within `<= 1` per channel. Disabling or unregistering `lighting_2d` cleanly outputs crisp unlit sprites with zero edits to core code.
+- **Single-draw-call native binding-array batching + sprite rotation & flipping (`renderer.rs`):** On `Tier3NativeModern`, `NativeBindingArray` merges consecutive sprites using *different* textures into a single instanced draw call while producing bit-identical pixels to `WebGpuBounded` and `CompatBatched`. Supports per-sprite center rotation (`rotation_rad`) and UV mirroring (`flip_x`, `flip_y`).
+- **Frustum-culled 2D tilemap chunks + exposed-edge wall occluder extraction (`tilemap.rs`):** `TilemapChunk2d` culls off-screen tiles against `Camera2d`, resolves tileset atlas UVs with `TILE_FLIP_X`/`TILE_FLIP_Y`, and automatically extracts exterior shadow-casting edges from solid wall tiles (skipping interior shared seams).
+- **Removable dual-tier dynamic 2D lighting with raycast 2D shadows (`lighting.rs`):** Implements `engine_gpu::RenderFeature` — runs `@compute` light/occluder preprocessing + `var<storage, read>` composite on `Tier1+` (Vulkan/WebGPU) and CPU preprocessing + `var<uniform>` GLSL ES 3.00 fragment fallback on `Tier0WebGl2Compat` (GL/WebGL2) with up to 16 point lights and 32 shadow-caster segments (`ShadowSegment2d`), matching within `<= 1` per channel. Disabling or unregistering `lighting_2d` cleanly outputs crisp unlit sprites with zero edits to core code.
+- **Live viewport resize, clean handle destruction, and handle-preserving device-loss recovery (`renderer.rs`):** `Renderer2d::resize(gpu, w, h)` reallocates only viewport targets cleanly; `Renderer2d::destroy(gpu)` releases every handle with zero leaks; `GpuDevice::recreate_device_blocking()` recovers the live 2D renderer bit-identically without rebuilding it.
 
 ## What Is NOT Done Yet
 
 - Not integrated into `engine_render`, `engine_ecs`, or Patina Studio.
-- No tilemap chunking, MSDF text glyphs, palette-remap textures, or 2D shadow-caster occlusion yet.
+- No MSDF text glyphs, palette-remap textures, or soft 2D penumbra/SDF shadows yet.
