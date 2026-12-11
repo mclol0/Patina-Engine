@@ -50,6 +50,61 @@ impl JointTransform3d {
             Vec3::from_array(self.translation),
         )
     }
+
+    /// Blends `self` toward `other` by `weight` (`0.0..=1.0`) using linear T/S and shortest-path SLERP.
+    #[must_use]
+    pub fn blend(self, other: Self, weight: f32) -> Self {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 0.0 {
+            return self;
+        }
+        if w >= 1.0 {
+            return other;
+        }
+        let t = Vec3::from_array(self.translation).lerp(Vec3::from_array(other.translation), w);
+        let s = Vec3::from_array(self.scale).lerp(Vec3::from_array(other.scale), w);
+        let qa = norm_quat(Quat::from_array(self.rotation));
+        let qb = norm_quat(Quat::from_array(other.rotation));
+        let qb_aligned = if qa.dot(qb) < 0.0 { -qb } else { qb };
+        let r = norm_quat(qa.slerp(qb_aligned, w));
+        Self {
+            translation: t.to_array(),
+            rotation: r.to_array(),
+            scale: s.to_array(),
+        }
+    }
+
+    /// Applies an additive pose delta (`additive - reference`) scaled by `weight` onto `self`.
+    #[must_use]
+    pub fn add_relative(self, reference: Self, additive: Self, weight: f32) -> Self {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 0.0 {
+            return self;
+        }
+        let dt = Vec3::from_array(additive.translation) - Vec3::from_array(reference.translation);
+        let ds = Vec3::from_array(additive.scale) - Vec3::from_array(reference.scale);
+        let q_ref = norm_quat(Quat::from_array(reference.rotation));
+        let q_add = norm_quat(Quat::from_array(additive.rotation));
+        let mut q_delta = norm_quat(q_ref.conjugate() * q_add);
+        if q_delta.w < 0.0 {
+            q_delta = -q_delta;
+        }
+        let q_scaled = norm_quat(Quat::IDENTITY.slerp(q_delta, w));
+        let q_out = norm_quat(norm_quat(Quat::from_array(self.rotation)) * q_scaled);
+        Self {
+            translation: (Vec3::from_array(self.translation) + dt * w).to_array(),
+            rotation: q_out.to_array(),
+            scale: (Vec3::from_array(self.scale) + ds * w).to_array(),
+        }
+    }
 }
 
 /// One bone/joint in a [`Skeleton3d`].
@@ -457,6 +512,485 @@ pub fn generate_articulated_pillar(
     (MeshData3d { vertices, indices }, skeleton, clip)
 }
 
+/// Blends pose `a` toward pose `b` by `weight` (`0.0..=1.0`), optionally modulated per joint by
+/// `joint_mask` (`0.0..=1.0`; missing entries default to `1.0`).
+#[must_use]
+pub fn blend_poses(
+    a: &[JointTransform3d],
+    b: &[JointTransform3d],
+    weight: f32,
+    joint_mask: Option<&[f32]>,
+) -> Vec<JointTransform3d> {
+    let base_w = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let ta = a.get(i).copied().unwrap_or_default();
+        let tb = b.get(i).copied().unwrap_or(ta);
+        let mask_w = joint_mask.and_then(|m| m.get(i).copied()).map_or(1.0, |v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        out.push(ta.blend(tb, base_w * mask_w));
+    }
+    out
+}
+
+/// Applies an additive pose delta (`additive - reference`) onto `base` in place, modulated by
+/// `weight` and an optional per-joint `joint_mask`.
+pub fn apply_additive_pose(
+    base: &mut [JointTransform3d],
+    reference: &[JointTransform3d],
+    additive: &[JointTransform3d],
+    weight: f32,
+    joint_mask: Option<&[f32]>,
+) {
+    let base_w = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    for (i, dst) in base.iter_mut().enumerate() {
+        let Some(&add) = additive.get(i) else {
+            continue;
+        };
+        let ref_t = reference.get(i).copied().unwrap_or_default();
+        let mask_w = joint_mask.and_then(|m| m.get(i).copied()).map_or(1.0, |v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        *dst = dst.add_relative(ref_t, add, base_w * mask_w);
+    }
+}
+
+/// How a secondary [`AnimationLayer3d`] composites onto the base state-machine pose.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlendLayerMode3d {
+    /// Overrides masked joints toward the layer clip by `weight * mask[j]`.
+    #[default]
+    Override,
+    /// Adds `layer_pose - rest_pose` delta onto masked joints (recoil, breathing, look-at).
+    Additive,
+}
+
+/// Secondary skeletal animation layer evaluated on top of [`AnimationBlender3d`]'s base crossfade.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationLayer3d {
+    /// Clip index into the caller's `&[AnimationClip3d]` slice.
+    pub clip_index: u32,
+    /// Fixed-tick playback cursor in ticks (`tick_rate_hz`).
+    pub tick: u64,
+    /// Whether this layer loops its clip.
+    pub looping: bool,
+    /// Overall layer blend weight (`0.0..=1.0`).
+    pub weight: f32,
+    /// Override or additive composition mode.
+    pub mode: BlendLayerMode3d,
+    /// Optional per-joint mask (`0.0..=1.0`; empty means all joints = `1.0`).
+    pub joint_mask: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct CrossfadeFrom3d {
+    clip_index: u32,
+    tick: u64,
+    looping: bool,
+    elapsed_ticks: u64,
+    duration_ticks: u64,
+}
+
+/// Fixed-tick deterministic 3D skeletal animation crossfader & layered pose blender.
+///
+/// Advances strictly in integer `u64` ticks (`tick_rate_hz`), avoiding floating-point time drift
+/// so pose evaluation and [`Self::state_digest_u64`] are bit-identical across 64-bit native and
+/// 32-bit Wasm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationBlender3d {
+    /// Fixed simulation tick rate in Hz (default `60`).
+    pub tick_rate_hz: u32,
+    /// Currently active primary clip index.
+    pub active_clip: u32,
+    /// Fixed-tick cursor for `active_clip`.
+    pub active_tick: u64,
+    /// Whether `active_clip` loops.
+    pub active_looping: bool,
+    previous: Option<CrossfadeFrom3d>,
+    /// Optional ordered secondary override / additive layers (e.g. upper-body aim or breathing).
+    pub layers: Vec<AnimationLayer3d>,
+}
+
+impl AnimationBlender3d {
+    /// Creates a new deterministic blender starting on `initial_clip` at tick `0`.
+    #[must_use]
+    pub fn new(initial_clip: u32, looping: bool, tick_rate_hz: u32) -> Self {
+        Self {
+            tick_rate_hz: tick_rate_hz.max(1),
+            active_clip: initial_clip,
+            active_tick: 0,
+            active_looping: looping,
+            previous: None,
+            layers: Vec::new(),
+        }
+    }
+
+    /// Initiates a smooth linear crossfade from the current primary clip to `next_clip` over
+    /// `duration_ticks` (`0` snaps immediately).
+    pub fn crossfade_to(&mut self, next_clip: u32, looping: bool, duration_ticks: u64) {
+        if duration_ticks == 0 || next_clip == self.active_clip {
+            self.active_clip = next_clip;
+            self.active_tick = 0;
+            self.active_looping = looping;
+            self.previous = None;
+            return;
+        }
+        self.previous = Some(CrossfadeFrom3d {
+            clip_index: self.active_clip,
+            tick: self.active_tick,
+            looping: self.active_looping,
+            elapsed_ticks: 0,
+            duration_ticks,
+        });
+        self.active_clip = next_clip;
+        self.active_tick = 0;
+        self.active_looping = looping;
+    }
+
+    /// Advances the active clip, active crossfade, and all secondary layers by `delta_ticks`.
+    pub fn advance_ticks(&mut self, delta_ticks: u64) {
+        self.active_tick = self.active_tick.saturating_add(delta_ticks);
+        if let Some(mut prev) = self.previous {
+            prev.tick = prev.tick.saturating_add(delta_ticks);
+            prev.elapsed_ticks = prev.elapsed_ticks.saturating_add(delta_ticks);
+            if prev.elapsed_ticks >= prev.duration_ticks {
+                self.previous = None;
+            } else {
+                self.previous = Some(prev);
+            }
+        }
+        for layer in &mut self.layers {
+            layer.tick = layer.tick.saturating_add(delta_ticks);
+        }
+    }
+
+    /// Returns the current crossfade progress (`0.0..1.0`) when transitioning, or `None` when settled.
+    #[must_use]
+    pub fn crossfade_alpha(&self) -> Option<f32> {
+        let prev = self.previous?;
+        let denom = u128::from(prev.duration_ticks.max(1));
+        let num = u128::from(prev.elapsed_ticks.min(prev.duration_ticks.max(1)));
+        let ppm = u32::try_from(num.saturating_mul(1_000_000) / denom).unwrap_or(1_000_000);
+        Some(crate::camera3d::f64_to_f32_camera_rel(f64::from(ppm) / 1_000_000.0).clamp(0.0, 1.0))
+    }
+
+    fn tick_to_secs(&self, tick: u64) -> f32 {
+        let hz = f64::from(self.tick_rate_hz.max(1));
+        #[allow(clippy::cast_precision_loss)]
+        let secs = (tick as f64) / hz;
+        crate::camera3d::f64_to_f32_camera_rel(secs)
+    }
+
+    /// Evaluates the blended local joint pose for `skeleton` from `clips`.
+    #[must_use]
+    pub fn evaluate_pose(
+        &self,
+        skeleton: &Skeleton3d,
+        clips: &[AnimationClip3d],
+    ) -> Vec<JointTransform3d> {
+        let sample_or_rest = |clip_idx: u32, tick: u64, looping: bool| -> Vec<JointTransform3d> {
+            usize::try_from(clip_idx)
+                .ok()
+                .and_then(|i| clips.get(i))
+                .map_or_else(
+                    || skeleton.rest_pose(),
+                    |clip| clip.sample_pose(skeleton, self.tick_to_secs(tick), looping),
+                )
+        };
+
+        let active_pose = sample_or_rest(self.active_clip, self.active_tick, self.active_looping);
+        let mut pose = if let Some(prev) = self.previous {
+            let prev_pose = sample_or_rest(prev.clip_index, prev.tick, prev.looping);
+            let alpha = self.crossfade_alpha().unwrap_or(1.0);
+            blend_poses(&prev_pose, &active_pose, alpha, None)
+        } else {
+            active_pose
+        };
+
+        if !self.layers.is_empty() {
+            let rest_pose = skeleton.rest_pose();
+            for layer in &self.layers {
+                let mask = (!layer.joint_mask.is_empty()).then_some(layer.joint_mask.as_slice());
+                let layer_pose = sample_or_rest(layer.clip_index, layer.tick, layer.looping);
+                match layer.mode {
+                    BlendLayerMode3d::Override => {
+                        pose = blend_poses(&pose, &layer_pose, layer.weight, mask);
+                    }
+                    BlendLayerMode3d::Additive => {
+                        apply_additive_pose(&mut pose, &rest_pose, &layer_pose, layer.weight, mask);
+                    }
+                }
+            }
+        }
+        pose
+    }
+
+    /// Fixed-width 64-bit FNV-1a digest of the blender's deterministic state.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&self.tick_rate_hz.to_le_bytes());
+        mix(&self.active_clip.to_le_bytes());
+        mix(&self.active_tick.to_le_bytes());
+        mix(&[u8::from(self.active_looping)]);
+        if let Some(prev) = self.previous {
+            mix(&[1]);
+            mix(&prev.clip_index.to_le_bytes());
+            mix(&prev.tick.to_le_bytes());
+            mix(&[u8::from(prev.looping)]);
+            mix(&prev.elapsed_ticks.to_le_bytes());
+            mix(&prev.duration_ticks.to_le_bytes());
+        } else {
+            mix(&[0]);
+        }
+        let layer_count = u32::try_from(self.layers.len()).unwrap_or(u32::MAX);
+        mix(&layer_count.to_le_bytes());
+        for layer in &self.layers {
+            mix(&layer.clip_index.to_le_bytes());
+            mix(&layer.tick.to_le_bytes());
+            mix(&[u8::from(layer.looping)]);
+            mix(&layer.weight.to_bits().to_le_bytes());
+            mix(&[match layer.mode {
+                BlendLayerMode3d::Override => 0,
+                BlendLayerMode3d::Additive => 1,
+            }]);
+            let mask_len = u32::try_from(layer.joint_mask.len()).unwrap_or(u32::MAX);
+            mix(&mask_len.to_le_bytes());
+            for &m in &layer.joint_mask {
+                mix(&m.to_bits().to_le_bytes());
+            }
+        }
+        h
+    }
+}
+
+/// Parameters for analytic 2-bone Inverse Kinematics ([`solve_two_bone_ik`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TwoBoneIk3d {
+    /// Upper-limb root joint index (e.g. hip or shoulder).
+    pub root_joint: u32,
+    /// Middle hinge joint index (e.g. knee or elbow; child of `root_joint`).
+    pub mid_joint: u32,
+    /// End-effector joint index (e.g. ankle, wrist, or tip; child of `mid_joint`).
+    pub end_joint: u32,
+    /// Desired end-effector position in skeleton model space.
+    pub target_model_space: [f32; 3],
+    /// Pole hint position in skeleton model space steering the hinge bend direction.
+    pub pole_model_space: [f32; 3],
+    /// Blend factor (`0.0` = no change, `1.0` = full analytic IK solve).
+    pub weight: f32,
+}
+
+/// Diagnostic outcome returned by [`solve_two_bone_ik`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwoBoneIkResult3d {
+    /// `true` when the 3-joint chain was valid and non-degenerate.
+    pub solved: bool,
+    /// Final model-space position of `end_joint` after applying IK.
+    pub end_position_model: [f32; 3],
+    /// Euclidean distance between `end_position_model` and `target_model_space`.
+    pub residual_error: f32,
+}
+
+fn quat_from_unit_vecs(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+    let f = from.normalize_or(Vec3::Y);
+    let t = to.normalize_or(Vec3::Y);
+    let d = f.dot(t).clamp(-1.0, 1.0);
+    if d > 0.999_999 {
+        return Quat::IDENTITY;
+    }
+    if d < -0.999_999 {
+        let axis = fallback_axis.normalize_or(if f.x.abs() < 0.9 { Vec3::X } else { Vec3::Z });
+        return Quat::from_axis_angle(axis, std::f32::consts::PI);
+    }
+    Quat::from_rotation_arc(f, t)
+}
+
+fn world_parent_rotation(skeleton: &Skeleton3d, worlds: &[Mat4], joint_idx: usize) -> Quat {
+    let Some(parent_u32) = skeleton.joints.get(joint_idx).and_then(|j| j.parent) else {
+        return Quat::IDENTITY;
+    };
+    let Ok(parent_idx) = usize::try_from(parent_u32) else {
+        return Quat::IDENTITY;
+    };
+    let Some(&parent_mat) = worlds.get(parent_idx) else {
+        return Quat::IDENTITY;
+    };
+    let (_, rot, _) = parent_mat.to_scale_rotation_translation();
+    norm_quat(rot)
+}
+
+/// Solves analytic Law-of-Cosines 2-bone Inverse Kinematics in place on `local_poses`.
+///
+/// Updates `root_joint` and `mid_joint` local rotations (accounting for arbitrary rotated parent
+/// chains) so `end_joint` reaches `params.target_model_space` while `mid_joint` bends toward
+/// `params.pole_model_space`. Clamps unreachable distances cleanly without `NaN`s.
+pub fn solve_two_bone_ik(
+    skeleton: &Skeleton3d,
+    local_poses: &mut [JointTransform3d],
+    params: TwoBoneIk3d,
+) -> TwoBoneIkResult3d {
+    let target = Vec3::from_array(params.target_model_space);
+    let pole = Vec3::from_array(params.pole_model_space);
+    let weight = if params.weight.is_finite() {
+        params.weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (Ok(root_i), Ok(mid_i), Ok(end_i)) = (
+        usize::try_from(params.root_joint),
+        usize::try_from(params.mid_joint),
+        usize::try_from(params.end_joint),
+    ) else {
+        return TwoBoneIkResult3d {
+            solved: false,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    };
+
+    let count = skeleton.joints.len().min(local_poses.len());
+    if root_i >= count
+        || mid_i >= count
+        || end_i >= count
+        || root_i == mid_i
+        || mid_i == end_i
+        || root_i == end_i
+        || !target.is_finite()
+        || !pole.is_finite()
+    {
+        return TwoBoneIkResult3d {
+            solved: false,
+            end_position_model: [0.0; 3],
+            residual_error: 0.0,
+        };
+    }
+
+    let worlds_0 = skeleton.evaluate_world_matrices(local_poses);
+    let p_root = worlds_0[root_i].transform_point3(Vec3::ZERO);
+    let p_mid = worlds_0[mid_i].transform_point3(Vec3::ZERO);
+    let p_end = worlds_0[end_i].transform_point3(Vec3::ZERO);
+
+    if weight <= 0.0 {
+        return TwoBoneIkResult3d {
+            solved: true,
+            end_position_model: p_end.to_array(),
+            residual_error: (p_end - target).length(),
+        };
+    }
+
+    let l1 = (p_mid - p_root).length();
+    let l2 = (p_end - p_mid).length();
+    if l1 < 1e-5 || l2 < 1e-5 {
+        return TwoBoneIkResult3d {
+            solved: false,
+            end_position_model: p_end.to_array(),
+            residual_error: (p_end - target).length(),
+        };
+    }
+
+    let to_target = target - p_root;
+    let raw_dist = to_target.length();
+    let min_reach = (l1 - l2).abs() + 1e-4;
+    let max_reach = (l1 + l2 - 1e-4).max(min_reach);
+    let d = raw_dist.clamp(min_reach, max_reach);
+    let t_dir = if raw_dist > 1e-6 {
+        to_target / raw_dist
+    } else {
+        (p_mid - p_root).normalize_or(Vec3::Y)
+    };
+
+    // Orthonormal pole-plane direction perpendicular to `t_dir`.
+    let pole_vec = pole - p_root;
+    let pole_proj = pole_vec - t_dir * pole_vec.dot(t_dir);
+    let bend_dir = if pole_proj.length_squared() > 1e-8 {
+        pole_proj.normalize()
+    } else {
+        let fallback = if t_dir.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        (fallback - t_dir * fallback.dot(t_dir)).normalize_or(Vec3::Z)
+    };
+
+    // Law of Cosines for exact hinge angle at `root_joint`.
+    let cos_alpha = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+    let desired_mid = p_root + t_dir * (l1 * cos_alpha) + bend_dir * (l1 * sin_alpha);
+    let desired_end = p_root + t_dir * d;
+
+    // 1. Rotate `root_joint` to point upper limb at `desired_mid`.
+    let u_cur = (p_mid - p_root).normalize_or(Vec3::Y);
+    let u_des = (desired_mid - p_root).normalize_or(Vec3::Y);
+    let q_root_delta_world = quat_from_unit_vecs(u_cur, u_des, bend_dir);
+    let parent_rot_root = world_parent_rotation(skeleton, &worlds_0, root_i);
+    let q_root_local_old = norm_quat(Quat::from_array(local_poses[root_i].rotation));
+    let q_root_local_new = norm_quat(
+        parent_rot_root.conjugate() * q_root_delta_world * parent_rot_root * q_root_local_old,
+    );
+    let q_root_aligned = if q_root_local_old.dot(q_root_local_new) < 0.0 {
+        -q_root_local_new
+    } else {
+        q_root_local_new
+    };
+    local_poses[root_i].rotation =
+        norm_quat(q_root_local_old.slerp(q_root_aligned, weight)).to_array();
+
+    // 2. Re-evaluate chain after root rotation, then rotate `mid_joint` to reach `desired_end`.
+    let worlds_1 = skeleton.evaluate_world_matrices(local_poses);
+    let p_mid1 = worlds_1[mid_i].transform_point3(Vec3::ZERO);
+    let p_end1 = worlds_1[end_i].transform_point3(Vec3::ZERO);
+    let l_cur = (p_end1 - p_mid1).normalize_or(Vec3::Y);
+    let l_des = (desired_end - p_mid1).normalize_or(Vec3::Y);
+    let q_mid_delta_world = quat_from_unit_vecs(l_cur, l_des, bend_dir);
+    let parent_rot_mid = world_parent_rotation(skeleton, &worlds_1, mid_i);
+    let q_mid_local_old = norm_quat(Quat::from_array(local_poses[mid_i].rotation));
+    let q_mid_local_new = norm_quat(
+        parent_rot_mid.conjugate() * q_mid_delta_world * parent_rot_mid * q_mid_local_old,
+    );
+    let q_mid_aligned = if q_mid_local_old.dot(q_mid_local_new) < 0.0 {
+        -q_mid_local_new
+    } else {
+        q_mid_local_new
+    };
+    local_poses[mid_i].rotation =
+        norm_quat(q_mid_local_old.slerp(q_mid_aligned, weight)).to_array();
+
+    let worlds_final = skeleton.evaluate_world_matrices(local_poses);
+    let final_end = worlds_final[end_i].transform_point3(Vec3::ZERO);
+    TwoBoneIkResult3d {
+        solved: true,
+        end_position_model: final_end.to_array(),
+        residual_error: (final_end - target).length(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +1053,121 @@ mod tests {
         let worlds = skel.evaluate_world_matrices(&skel.rest_pose());
         let child_pos = worlds[0].transform_point3(Vec3::ZERO);
         assert!((child_pos - Vec3::new(3.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn animation_blender_crossfades_and_layers_deterministically() {
+        let (_, skel, bend_clip) = generate_articulated_pillar(2.0, 0.25, 12, 8);
+        let idle_clip = AnimationClip3d {
+            name: "idle".to_owned(),
+            duration_secs: 1.0,
+            channels: Vec::new(),
+        };
+        let additive_tilt = AnimationClip3d {
+            name: "tilt_layer".to_owned(),
+            duration_secs: 1.0,
+            channels: vec![JointChannel3d {
+                joint_index: 2,
+                rotation_times: vec![0.0, 1.0],
+                rotations: vec![
+                    Quat::from_rotation_x(0.45).to_array(),
+                    Quat::from_rotation_x(0.45).to_array(),
+                ],
+                ..JointChannel3d::default()
+            }],
+        };
+        let clips = [idle_clip, bend_clip, additive_tilt];
+
+        let mut blender = AnimationBlender3d::new(0, true, 60);
+        blender.crossfade_to(1, true, 60);
+        blender.advance_ticks(30); // halfway through 1-second crossfade -> t = 0.5s, alpha = 0.5!
+        assert!((blender.crossfade_alpha().unwrap_or(0.0) - 0.5).abs() < 1e-5);
+
+        let blended_pose = blender.evaluate_pose(&skel, &clips);
+        let full_bend_pose = clips[1].sample_pose(&skel, 0.5, true);
+        let w_rest =
+            skel.evaluate_world_matrices(&skel.rest_pose())[2].transform_point3(Vec3::ZERO);
+        let w_blend = skel.evaluate_world_matrices(&blended_pose)[2].transform_point3(Vec3::ZERO);
+        let w_full = skel.evaluate_world_matrices(&full_bend_pose)[2].transform_point3(Vec3::ZERO);
+        assert!(
+            w_blend.x > w_rest.x + 0.15 && w_blend.x < w_full.x - 0.10,
+            "50% crossfade tip X must sit strictly between rest and full bend: rest={w_rest:?} blend={w_blend:?} full={w_full:?}"
+        );
+
+        // Add an additive tip-tilt layer masked strictly to joint 2 (leaving joints 0 & 1 untouched).
+        blender.layers.push(AnimationLayer3d {
+            clip_index: 2,
+            tick: 0,
+            looping: true,
+            weight: 1.0,
+            mode: BlendLayerMode3d::Additive,
+            joint_mask: vec![0.0, 0.0, 1.0],
+        });
+        let layered_pose = blender.evaluate_pose(&skel, &clips);
+        assert_eq!(layered_pose[0], blended_pose[0]);
+        assert_eq!(layered_pose[1], blended_pose[1]);
+        assert_ne!(layered_pose[2], blended_pose[2]);
+
+        // Advance past crossfade completion -> settles cleanly on clip 1.
+        let digest_mid = blender.state_digest_u64();
+        blender.advance_ticks(30);
+        assert!(blender.crossfade_alpha().is_none());
+        assert_ne!(digest_mid, blender.state_digest_u64());
+    }
+
+    #[test]
+    fn two_bone_ik_converges_precisely_and_respects_pole_and_reach_limits() {
+        let (_, skel, _) = generate_articulated_pillar(2.0, 0.25, 12, 8);
+        // Reachable target within l1 + l2 = 1.0 + 1.0 = 2.0 m
+        let target = [0.85, 1.25, 0.35];
+        let pole = [0.0, 1.0, 2.0];
+        let mut pose = skel.rest_pose();
+        let res = solve_two_bone_ik(
+            &skel,
+            &mut pose,
+            TwoBoneIk3d {
+                root_joint: 0,
+                mid_joint: 1,
+                end_joint: 2,
+                target_model_space: target,
+                pole_model_space: pole,
+                weight: 1.0,
+            },
+        );
+        assert!(res.solved);
+        assert!(
+            res.residual_error < 1e-3,
+            "reachable 2-bone IK target must converge within 1mm, got err={} pos={:?}",
+            res.residual_error,
+            res.end_position_model
+        );
+        let worlds = skel.evaluate_world_matrices(&pose);
+        let mid_pos = worlds[1].transform_point3(Vec3::ZERO);
+        assert!(
+            mid_pos.z > 0.2,
+            "mid joint must bend toward +Z pole vector, got mid={mid_pos:?}"
+        );
+
+        // Out-of-reach target (5m away > 2m max limb reach) clamps smoothly with zero NaN.
+        let mut stretch_pose = skel.rest_pose();
+        let far_res = solve_two_bone_ik(
+            &skel,
+            &mut stretch_pose,
+            TwoBoneIk3d {
+                root_joint: 0,
+                mid_joint: 1,
+                end_joint: 2,
+                target_model_space: [5.0, 0.0, 0.0],
+                pole_model_space: [0.0, 1.0, 0.0],
+                weight: 1.0,
+            },
+        );
+        assert!(far_res.solved);
+        assert!(far_res.residual_error.is_finite());
+        assert!(
+            (far_res.end_position_model[0] - 2.0).abs() < 0.01,
+            "out-of-reach IK must extend straight toward target (~2.0m), got {:?}",
+            far_res.end_position_model
+        );
     }
 }

@@ -22,14 +22,14 @@
 
 use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
 use engine_gpu_3d::{
-    AlphaMode3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, CullObjectGpu3d,
-    CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d, FrustumPlanes3d,
-    IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d, PointLight3d,
-    PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d, ShIrradianceL2,
-    Skeleton3d, SkinPalette3d, TonemapMode, assign_clusters_cpu, cull_objects_cpu,
-    encode_glb_with_textures, generate_articulated_pillar, generate_box,
+    AlphaMode3d, AnimationBlender3d, AnimationClip3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
+    CullObjectGpu3d, CullObjectTable3d, DebugView3d, DirectionalLight3d, DrawItem3d,
+    FrustumPlanes3d, IndirectBatch3d, Material3d, MaterialTexturesHandle3d, MeshHandle3d,
+    PointLight3d, PointLightGpu3d, PrefilteredEnvMap3d, Renderer3d, Renderer3dConfig, Scene3d,
+    ShIrradianceL2, Skeleton3d, SkinPalette3d, TonemapMode, TwoBoneIk3d, assign_clusters_cpu,
+    cull_objects_cpu, encode_glb_with_textures, generate_articulated_pillar, generate_box,
     generate_brushed_stone_textures, generate_ground_plane, generate_painted_cel_textures,
-    generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
+    generate_riveted_metal_textures, generate_uv_sphere, parse_glb, solve_two_bone_ik,
     world_bounding_sphere_from_model,
 };
 
@@ -744,6 +744,87 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
     assert!(
         skinned_shadow_diff > 80,
         "GPU skeletal animation must visibly move > 80 shadow-map pixels, got {skinned_shadow_diff}"
+    );
+
+    // 4b. Live GPU AnimationBlender3d crossfade + analytic TwoBoneIk3d proof!
+    let idle_clip = AnimationClip3d {
+        name: "idle".to_owned(),
+        duration_secs: 1.0,
+        channels: Vec::new(),
+    };
+    let clips = [idle_clip, assets.clip.clone()];
+    let mut blender = AnimationBlender3d::new(0, true, 60);
+    blender.crossfade_to(1, true, 60);
+    blender.advance_ticks(30); // 50% crossfade between idle and bend
+    let crossfade_pose = blender.evaluate_pose(&assets.skeleton, &clips);
+    let mut scene_crossfade = scene_origin.clone();
+    assets
+        .skeleton
+        .compute_skin_palette(&crossfade_pose, &mut scene_crossfade.skin_palette, 0);
+    let _ = renderer
+        .render_frame(&mut gpu, &scene_crossfade, None)
+        .unwrap();
+    let crossfade_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let crossfade_vs_rest = crossfade_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rest_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 15 || a[1].abs_diff(b[1]) > 15 || a[2].abs_diff(b[2]) > 15
+        })
+        .count();
+    let crossfade_vs_full = crossfade_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(origin_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 15 || a[1].abs_diff(b[1]) > 15 || a[2].abs_diff(b[2]) > 15
+        })
+        .count();
+    assert!(
+        crossfade_vs_rest > 150 && crossfade_vs_full > 150,
+        "50% AnimationBlender3d crossfade must render visibly distinct from both rest ({crossfade_vs_rest}) and full bend ({crossfade_vs_full})"
+    );
+
+    // Solve 2-bone IK aiming tip joint toward left-side target [-0.85, 1.35, 0.30]
+    let mut ik_pose = assets.skeleton.rest_pose();
+    let ik_res = solve_two_bone_ik(
+        &assets.skeleton,
+        &mut ik_pose,
+        TwoBoneIk3d {
+            root_joint: 0,
+            mid_joint: 1,
+            end_joint: 2,
+            target_model_space: [-0.85, 1.35, 0.30],
+            pole_model_space: [0.0, 1.0, 1.5],
+            weight: 1.0,
+        },
+    );
+    assert!(ik_res.solved && ik_res.residual_error < 1e-3);
+    let mut scene_ik = scene_origin.clone();
+    assets
+        .skeleton
+        .compute_skin_palette(&ik_pose, &mut scene_ik.skin_palette, 0);
+    let _ = renderer.render_frame(&mut gpu, &scene_ik, None).unwrap();
+    let ik_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let ik_lit_diff = ik_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rest_rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 15 || a[1].abs_diff(b[1]) > 15 || a[2].abs_diff(b[2]) > 15
+        })
+        .count();
+    assert!(
+        ik_lit_diff > 300,
+        "2-bone IK pose must visibly deform > 300 lit GPU pixels vs rest, got {ik_lit_diff}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] blend_ik_ok: crossfade_vs_rest={crossfade_vs_rest} crossfade_vs_full={crossfade_vs_full} ik_err={:.5} ik_lit_diff={ik_lit_diff}",
+        ik_res.residual_error
     );
 
     // 5. Tangent-space normal-map perturbation proof in DebugView3d::WorldNormal

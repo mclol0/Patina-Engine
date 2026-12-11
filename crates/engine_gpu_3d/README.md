@@ -14,8 +14,9 @@
   - Extracts normalized Gribb-Hartmann 6-plane camera frustum (`[0, 1]` Z) from camera-relative `view_proj`.
   - On `Tier1WebGpuCore+` (Vulkan / Browser WebGPU): dispatches `FRUSTUM_CULL_COMPUTE_WGSL` (`@compute @workgroup_size(64)`) to write `IndirectBatch3d` (`128 × DrawIndexedIndirectArgs`: 64 Forward+ + 64 CelOutline) consumed directly by `draw_indexed_indirect`, verified bit-identical to CPU `cull_objects_cpu`.
   - On `Tier0WebGl2Compat` (GL / Browser WebGL2): runs the identical CPU frustum cull and skips off-screen draws directly (while keeping off-screen shadow casters active in the CSM shadow pass).
-- **GPU linear-blend skeletal skinning + deterministic TRS/SLERP animation (`skinning.rs`, `renderer3d.rs`):**
-  - Shared `SkinPalette3d` (`64` `mat4x4<f32>` = 4 KiB UBO at `@group(1) @binding(1)`) deforms vertices, normals, and tangents identically across **directional shadow depth**, **Forward+ PBR+Cel**, and **Cel inverted-hull ink outlines** (zero extra bind groups; zero cost for unskinned static meshes).
+- **GPU linear-blend skeletal skinning, deterministic crossfading, layered blending & analytic 2-bone IK (`skinning.rs`, `renderer3d.rs`):**
+  - Shared `SkinPalette3d` (`64` `mat4x4<f32>` = 4 KiB UBO at `@group(1) @binding(1)`) deforms vertices, normals, and tangents identically across **directional shadow depth**, **SSAO depth+normal prepass**, **Forward+ PBR+Cel**, and **Cel inverted-hull ink outlines** (zero extra bind groups; zero cost for unskinned static meshes).
+  - Fixed-tick `u64` `AnimationBlender3d` supports deterministic crossfading, masked `Override`/`Additive` layers (`blend_poses`, `apply_additive_pose`), and `state_digest_u64()`; `solve_two_bone_ik` provides analytic Law-of-Cosines + pole-vector 2-bone IK with arbitrary parent-chain support and graceful reach clamping.
 - **Textured Normal-Mapped PBR + ORM with trilinear mipmaps across all 3 `TextureTable` lowerings (`textures.rs`, `renderer3d.rs`):**
   - Procedural or `.glb`-embedded Albedo (sRGB-correct linear-space mip chain) + Sobel Tangent-Space Normal Map (renormalized normal mip chain + Gram-Schmidt TBN) + Linear ORM (box-filtered mip chain) maps managed through `engine_gpu::TextureTable` (full power-of-two mip chains uploaded via `write_texture_2d_mip` and restored automatically across device loss).
   - `Tier3NativeModern` (`NativeBindingArray`): `binding_array<texture_2d<f32>, 32>` renders all distinct material texture sets in **1 bind-group switch per frame**, verified bit-identical (`max_diff=0`) to `WebGpuBounded`.
@@ -41,7 +42,7 @@
 
 - `.glb` embedded textures currently decode `image/png` (JPEG / WebP / Basis / KTX2 transcoding and external URI fetching are not wired yet).
 - GPU frustum culling uses 1 `draw_indexed_indirect` call per submitted item (multi-draw-indirect / compacted single MDI buffer + Hi-Z occlusion culling are not wired yet).
-- No morph targets / blend shapes, IK solvers, or animation state-machine crossfading yet.
+- No morph targets / blend shapes or multi-chain FABRIK/full-body IK yet (analytic 2-bone IK + crossfade/additive/masked blending are shipped).
 - CSM uses 2 cascades (not 4), and Specular IBL prefiltering currently runs deterministically on CPU for sky/procedural probes rather than baking dynamic runtime cubemaps on GPU.
 - No screen-space reflections (SSR) yet.
 - No Studio/MCP command integration or replacement of legacy `engine_render` yet (intentionally isolated until the lean graphics layer is proven and approved).
