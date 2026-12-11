@@ -54,6 +54,8 @@ jobs:
             verify: tools/rig_verify/puppet.mjs
           - example: rolling_ridge
             verify: tools/spline_verify/ridge.mjs
+          - example: psd_atelier
+            verify: tools/psd_verify/atelier.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

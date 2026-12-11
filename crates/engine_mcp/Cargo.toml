@@ -34,3 +34,4 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tempfile = "3"
 engine_editor.workspace = true
+engine_sprite_import.workspace = true

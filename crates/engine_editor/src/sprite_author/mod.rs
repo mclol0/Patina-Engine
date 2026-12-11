@@ -316,7 +316,7 @@ impl Panel {
             ui.label("Open a project folder to import a sprite.");
             return;
         };
-        ui.label("Drop a native Aseprite file, a PNG sheet, or an ordered set of PNG frames.");
+        ui.label("Drop a native Aseprite file, a layered PSD file, a PNG sheet, or an ordered set of PNG/PSD frames.");
         ui.horizontal(|ui| {
             ui.label("Project asset");
             ui.text_edit_singleline(&mut self.target);
@@ -334,7 +334,7 @@ impl Panel {
             if native(d.doc.source()) {
                 layout::native(ui, &mut d.definition, d.preview.as_ref());
             } else {
-                layout::png(ui, &mut d.definition);
+                layout::png(ui, &mut d.definition, d.preview.as_ref());
                 d.picks.draw(ui, &mut d.definition, d.preview.as_ref());
             }
             ui.collapsing("Import JSON", |ui| {
@@ -728,5 +728,120 @@ mod tests {
         draft.reload().unwrap();
         draft.save().unwrap();
         assert!(!asset.exists());
+    }
+
+    #[test]
+    fn dropped_layered_psd_previews_layers_switches_to_psd_layers_saves_and_places() {
+        use engine_sprite_import::{PsdBlendMode, PsdWriteEntry, encode_psd_rgba8};
+
+        let solid = |rgba: [u8; 4], w: usize, h: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for _ in 0..(w * h) {
+                out.extend_from_slice(&rgba);
+            }
+            out
+        };
+        let body = solid([210, 72, 64, 255], 16, 16);
+        let helm = solid([52, 188, 240, 255], 8, 6);
+        let guide = solid([255, 0, 255, 255], 16, 16);
+        let psd = encode_psd_rgba8(
+            16,
+            16,
+            &[
+                PsdWriteEntry::Pixel {
+                    name: "Body",
+                    left: 0,
+                    top: 0,
+                    width: 16,
+                    height: 16,
+                    opacity: 255,
+                    visible: true,
+                    blend: PsdBlendMode::Normal,
+                    rgba8: &body,
+                },
+                PsdWriteEntry::GroupEnd,
+                PsdWriteEntry::Pixel {
+                    name: "Helmet",
+                    left: 4,
+                    top: 0,
+                    width: 8,
+                    height: 6,
+                    opacity: 255,
+                    visible: true,
+                    blend: PsdBlendMode::Normal,
+                    rgba8: &helm,
+                },
+                PsdWriteEntry::GroupHeader {
+                    name: "Armor",
+                    visible: true,
+                    opacity: 255,
+                },
+                PsdWriteEntry::Pixel {
+                    name: "Guide",
+                    left: 0,
+                    top: 0,
+                    width: 16,
+                    height: 16,
+                    opacity: 255,
+                    visible: false,
+                    blend: PsdBlendMode::Normal,
+                    rgba8: &guide,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let src = inbox.path().join("knight.psd");
+        std::fs::write(&src, &psd).unwrap();
+
+        let mut panel = Panel::default();
+        panel.drop_files(project.path(), &[src]).unwrap();
+        let draft = panel
+            .docs
+            .get_mut(panel.selected.as_ref().unwrap())
+            .unwrap();
+        let p = draft.preview.as_ref().unwrap();
+        assert_eq!(p.layers.len(), 4);
+        assert_eq!(p.layers[0]["key"], "Guide");
+        assert_eq!(p.layers[0]["visible"], false);
+        assert_eq!(p.layers[1]["key"], "Armor");
+        assert_eq!(p.layers[2]["key"], "Armor/Helmet");
+        assert_eq!(p.layers[3]["key"], "Body");
+
+        // Switch to psd_layers layout extracting visible pixel layers as frames.
+        draft.definition["layout"] =
+            json!({"kind": "psd_layers", "source": "image_0", "include_hidden": false});
+        draft.apply(false).unwrap();
+        let p2 = draft.preview.as_ref().unwrap();
+        assert_eq!(p2.catalog.len(), 2);
+        assert_eq!(p2.catalog[0]["id"], "image_0@Body");
+        assert_eq!(p2.catalog[1]["id"], "image_0@Armor/Helmet");
+
+        // Save and place on an empty scene cleanly.
+        draft.save().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.doc = engine_scene::SceneDocument::new_template("PsdStage", 16);
+        studio.undo = engine_scene::UndoStack::new();
+        let selection = SpriteSource {
+            source: draft.doc.source().into(),
+            sheet: "merged".into(),
+            clip: "default".into(),
+        };
+        let id = place(
+            &mut studio,
+            engine_sprite::project::place_sprite(project.path(), [32., 48.], selection).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(studio.selected_entity, Some(id));
+        assert!(project.path().join("sprites/knight/knight.psd").is_file());
+        assert!(
+            project
+                .path()
+                .join("sprites/knight/knight.sprite.json")
+                .is_file()
+        );
     }
 }

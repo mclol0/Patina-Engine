@@ -1,9 +1,18 @@
-//! Project-relative, editable PNG sprite recipes. Source and clip identities survive path
-//! changes and asset reordering. Sheet cells are named by column/row, independent of stride.
+//! Project-relative, editable PNG and layered PSD sprite recipes. Source and clip identities
+//! survive path changes and asset reordering. Sheet cells are named by column/row, independent
+//! of stride, and PSD layers preserve stable hierarchical keys.
 #![forbid(unsafe_code)]
 mod cook;
 mod grid;
-pub use cook::{catalog, catalog_with_images, cook, cook_with_images, decode_png};
+pub mod psd;
+pub use cook::{
+    DecodedSource, catalog, catalog_with_images, catalog_with_sources, cook, cook_with_images,
+    cook_with_sources, decode_png, decode_source,
+};
+pub use psd::{
+    PsdBlendMode, PsdColorMode, PsdDocument, PsdLayer, PsdLayerKind, PsdSourceOptions,
+    PsdWriteEntry, decode_psd, encode_psd_rgba8,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -42,6 +51,9 @@ pub struct Recipe {
 pub struct PngSource {
     pub id: String,
     pub path: String,
+    /// Optional PSD layer selection when `path` ends with `.psd`.
+    #[serde(default, skip_serializing_if = "PsdSourceOptions::is_default")]
+    pub psd: PsdSourceOptions,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -60,6 +72,13 @@ pub enum Layout {
     Rects {
         source: String,
         regions: Vec<Region>,
+    },
+    PsdLayers {
+        source: String,
+        #[serde(default)]
+        include_hidden: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<String>,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +173,13 @@ fn id(s: &str) -> bool {
 fn label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
 }
+/// Returns `true` when `path` has a `.psd` extension (case-insensitive).
+#[must_use]
+pub fn is_psd_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("psd"))
+}
+
 /// A logical path has the same meaning in the filesystem and a browser asset URL.
 pub fn project_path(path: &str, extension: &str) -> bool {
     !path.is_empty()
@@ -164,6 +190,12 @@ pub fn project_path(path: &str, extension: &str) -> bool {
         && path
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+}
+
+/// Returns `true` when `path` is a valid project-relative `.png` or `.psd` source path.
+#[must_use]
+pub fn source_path(path: &str) -> bool {
+    project_path(path, "png") || project_path(path, "psd")
 }
 
 impl Recipe {
@@ -187,15 +219,28 @@ impl Recipe {
             return Err("sprite recipe needs a stable ID and name".into());
         }
         if self.sources.is_empty() || self.sources.len() > 256 {
-            return Err("provide 1..=256 PNG sources".into());
+            return Err("provide 1..=256 PNG or PSD sources".into());
         }
         let mut source_ids = BTreeSet::new();
+        let mut psd_source_ids = BTreeSet::new();
         for src in &self.sources {
             if !id(&src.id) || !source_ids.insert(&src.id) {
-                return Err(format!("invalid or duplicate PNG source ID {:?}", src.id));
+                return Err(format!("invalid or duplicate source ID {:?}", src.id));
             }
-            if !project_path(&src.path, "png") {
-                return Err(format!("invalid project-relative PNG path {:?}", src.path));
+            if !source_path(&src.path) {
+                return Err(format!(
+                    "invalid project-relative PNG or PSD path {:?}",
+                    src.path
+                ));
+            }
+            src.psd.validate()?;
+            if is_psd_path(&src.path) {
+                psd_source_ids.insert(src.id.as_str());
+            } else if !src.psd.is_default() {
+                return Err(format!(
+                    "PSD layer options require a .psd source, got {:?}",
+                    src.path
+                ));
             }
         }
         if self.default_duration_ms == 0 {
@@ -204,7 +249,7 @@ impl Recipe {
         match &self.layout {
             Layout::Sheet { source, grid, .. } => {
                 if !source_ids.contains(source) {
-                    return Err(format!("unknown PNG source {source}"));
+                    return Err(format!("unknown source {source}"));
                 }
                 if match grid {
                     Grid::CellSize { size } => size.contains(&0),
@@ -215,7 +260,7 @@ impl Recipe {
             }
             Layout::Rects { source, regions } => {
                 if !source_ids.contains(source) {
-                    return Err(format!("unknown PNG source {source}"));
+                    return Err(format!("unknown source {source}"));
                 }
                 if regions.is_empty() || regions.len() > MAX_FRAMES {
                     return Err("provide 1..=4096 regions".into());
@@ -233,6 +278,25 @@ impl Recipe {
                         return Err(format!("invalid or duplicate region {}", r.id));
                     }
                 }
+            }
+            Layout::PsdLayers {
+                source,
+                include_hidden,
+                layers,
+            } => {
+                if !source_ids.contains(source) {
+                    return Err(format!("unknown source {source}"));
+                }
+                if !psd_source_ids.contains(source.as_str()) {
+                    return Err(format!(
+                        "psd_layers layout requires a .psd source, got {source}"
+                    ));
+                }
+                PsdSourceOptions {
+                    include_hidden: *include_hidden,
+                    layers: layers.clone(),
+                }
+                .validate()?;
             }
             Layout::Images => (),
         }
@@ -252,7 +316,7 @@ impl Recipe {
             }
             for p in &c.frames {
                 if p.frame.is_empty()
-                    || p.frame.len() > 156
+                    || p.frame.len() > 256
                     || p.duration_ms == Some(0)
                     || p.events.len() > 32
                     || p.events.iter().any(|e| !label(e))

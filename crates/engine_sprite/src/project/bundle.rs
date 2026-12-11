@@ -38,7 +38,7 @@ impl SpriteDocument {
             );
         }
         if inputs.is_empty() || inputs.len() > 256 {
-            return Err("stage one native file or 1..256 PNGs".into());
+            return Err("stage one native Aseprite file or 1..256 PNG/PSD files".into());
         }
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let prefix = format!("sprites/{name}");
@@ -65,10 +65,12 @@ impl SpriteDocument {
             }
             if native(&path) && count == 1 {
                 native_asset = Some(path.clone());
-            } else if input.name.to_ascii_lowercase().ends_with(".png") {
+            } else if input.name.to_ascii_lowercase().ends_with(".png")
+                || input.name.to_ascii_lowercase().ends_with(".psd")
+            {
                 refs.push(json!({"id":format!("image_{i}"),"path":path}));
             } else {
-                return Err("stage one .ase/.aseprite or a list of PNGs".into());
+                return Err("stage one .ase/.aseprite or a list of PNG/PSD files".into());
             }
             if media
                 .keys()

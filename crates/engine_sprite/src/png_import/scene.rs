@@ -7,7 +7,8 @@ use engine_core::{Entity, Resources, World};
 use engine_render::Sprite;
 use engine_scene::sprite_source::SpriteSource;
 use engine_sprite_import::{
-    MAX_RECIPE_BYTES, MAX_SOURCE_BYTES, Recipe, cook_with_images, decode_png, project_path,
+    DecodedSource, MAX_RECIPE_BYTES, MAX_SOURCE_BYTES, Recipe, cook_with_sources, decode_source,
+    project_path,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +20,7 @@ pub(crate) fn install(app: &mut engine_core::App) {
 struct RecipeAsset(Recipe);
 impl Asset for RecipeAsset {}
 struct Png {
-    image: ImageAsset,
+    media: DecodedSource,
     encoded: usize,
 }
 impl Asset for Png {}
@@ -74,13 +75,14 @@ impl Entry {
         for path in &self.paths {
             // One uncached PNG at a time per recipe bounds simultaneous browser decodes.
             let image = self.images.entry(path.clone()).or_insert_with(|| {
+                let path_owned = path.clone();
                 let handle = assets.load_with_bounded_decoder(
                     path,
                     None,
                     [MAX_SOURCE_BYTES, 0],
-                    |data, _, _| {
+                    move |data, _, _| {
                         Ok(Png {
-                            image: decode_png(&data)?,
+                            media: decode_source(&path_owned, &data)?,
                             encoded: data.len(),
                         })
                     },
@@ -99,9 +101,9 @@ impl Entry {
                 return;
             };
             encoded += png.encoded;
-            decoded += png.image.rgba8.len();
-            if encoded > 64 * 1024 * 1024 || decoded > 64 * 1024 * 1024 {
-                self.error = Some("PNG sources exceed the recipe budget".into());
+            decoded = decoded.saturating_add(png.media.decoded_bytes());
+            if encoded > 64 * 1024 * 1024 || decoded > 128 * 1024 * 1024 {
+                self.error = Some("sprite sources exceed the recipe budget".into());
                 return;
             }
             versions.push(v);
@@ -113,11 +115,11 @@ impl Entry {
             return;
         };
         self.attempted = Some(versions);
-        let result = cook_with_images(&recipe.0, |path| {
+        let result = cook_with_sources(&recipe.0, |path| {
             self.images
                 .get(path)
                 .and_then(|h| assets.get(h))
-                .map(|p| &p.image)
+                .map(|p| &p.media)
         });
         match result {
             Ok(cooked) => {
@@ -267,7 +269,7 @@ mod tests {
             .add_plugin(crate::SpriteAnimationPlugin);
         let assets = app.resources.get_mut::<AssetServer>().unwrap();
         let png = assets.insert(Png {
-            image: ImageAsset::solid(1, 1, [12, 34, 56, 255]),
+            media: DecodedSource::Image(ImageAsset::solid(1, 1, [12, 34, 56, 255])),
             encoded: 8,
         });
         let doc=Recipe::from_json(br#"{"version":1,"id":"test","name":"Test","sources":[{"id":"art","path":"art.png"}],"layout":{"kind":"images"}}"#);

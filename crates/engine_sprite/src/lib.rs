@@ -24,6 +24,8 @@ mod fallback;
 pub mod native;
 mod player;
 #[cfg(feature = "sprite-import")]
+pub use engine_sprite_import as import;
+#[cfg(feature = "sprite-import")]
 pub mod png_import;
 mod proxy_binding;
 pub mod proxy_sidecar;

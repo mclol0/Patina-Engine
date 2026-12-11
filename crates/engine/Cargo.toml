@@ -175,3 +175,7 @@ required-features = ["render", "input"]
 [[example]]
 name = "rolling_ridge"
 required-features = ["render", "input"]
+
+[[example]]
+name = "psd_atelier"
+required-features = ["sprite-import", "render", "input"]

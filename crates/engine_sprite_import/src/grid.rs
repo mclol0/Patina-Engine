@@ -5,15 +5,20 @@ pub(super) fn enumerate<'a>(
     recipe: &Recipe,
     image: impl Fn(&str) -> Option<&'a ImageAsset>,
 ) -> Result<Vec<SourceFrame>, String> {
+    enumerate_dims(recipe, |path| image(path).map(|i| [i.width, i.height]))
+}
+
+pub(super) fn enumerate_dims(
+    recipe: &Recipe,
+    dims: impl Fn(&str) -> Option<[u32; 2]>,
+) -> Result<Vec<SourceFrame>, String> {
     let dimensions = |id: &str| {
         let src = recipe
             .sources
             .iter()
             .find(|src| src.id == id)
-            .ok_or_else(|| format!("unknown PNG source {id}"))?;
-        image(&src.path)
-            .map(|i| [i.width, i.height])
-            .ok_or_else(|| format!("missing PNG source {}", src.path))
+            .ok_or_else(|| format!("unknown source {id}"))?;
+        dims(&src.path).ok_or_else(|| format!("missing source {}", src.path))
     };
     match &recipe.layout {
         Layout::Images => recipe
@@ -115,6 +120,9 @@ pub(super) fn enumerate<'a>(
                 }
             }
             Ok(frames)
+        }
+        Layout::PsdLayers { .. } => {
+            Err("psd_layers layout requires decoded PSD source documents".into())
         }
     }
 }

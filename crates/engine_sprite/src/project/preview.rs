@@ -148,31 +148,55 @@ pub(super) fn cook(
         let recipe: Recipe = serde_json::from_value(settings.clone()).map_err(|e| e.to_string())?;
         // Read each source once, so frame catalog, cooked pixels and receipts describe the same revision.
         recipe.validate()?;
+        let mut decoded_sources = BTreeMap::new();
         let mut encoded = 0usize;
         let mut pixels = 0u64;
         for src in &recipe.sources {
-            if preview.inputs.contains_key(&src.path) {
-                continue;
+            if !decoded_sources.contains_key(&src.path) {
+                let bytes = bytes_at(
+                    &src.path,
+                    engine_sprite_import::MAX_SOURCE_BYTES.min(64 * 1024 * 1024 - encoded),
+                )?;
+                encoded += bytes.len();
+                let decoded = engine_sprite_import::decode_source(&src.path, &bytes)?;
+                let [w, h] = decoded.dimensions();
+                pixels += u64::from(w) * u64::from(h);
+                if pixels > 16 * 1024 * 1024 {
+                    return Err("combined sprite sources exceed 16 Mi pixels".into());
+                }
+                preview.sources.insert(src.path.clone(), sha256_hex(&bytes));
+                match &decoded {
+                    engine_sprite_import::DecodedSource::Image(im) => {
+                        preview.inputs.insert(src.path.clone(), im.clone());
+                    }
+                    engine_sprite_import::DecodedSource::Psd(doc) => {
+                        let preview_img = doc.composite(&src.psd)?;
+                        preview.inputs.insert(src.path.clone(), preview_img);
+                        for layer in &doc.layers {
+                            preview.layers.push(json!({
+                                "source": src.id,
+                                "key": layer.key,
+                                "name": layer.name,
+                                "depth": layer.depth,
+                                "kind": format!("{:?}", layer.kind),
+                                "opacity": layer.opacity,
+                                "blend": layer.blend.as_str(),
+                                "visible": layer.visible,
+                                "self_visible": layer.self_visible,
+                                "bounds": layer.bounds,
+                            }));
+                        }
+                    }
+                }
+                decoded_sources.insert(src.path.clone(), decoded);
             }
-            let bytes = bytes_at(
-                &src.path,
-                engine_sprite_import::MAX_SOURCE_BYTES.min(64 * 1024 * 1024 - encoded),
-            )?;
-            encoded += bytes.len();
-            let image = engine_sprite_import::decode_png(&bytes)?;
-            pixels += u64::from(image.width) * u64::from(image.height);
-            if pixels > 16 * 1024 * 1024 {
-                return Err("combined PNG sources exceed 16 Mi pixels".into());
-            }
-            preview.sources.insert(src.path.clone(), sha256_hex(&bytes));
-            preview.inputs.insert(src.path.clone(), image);
         }
-        let images = |path: &str| preview.inputs.get(path);
-        preview.catalog = engine_sprite_import::catalog_with_images(&recipe, images)?
+        let sources_ref = |path: &str| decoded_sources.get(path);
+        preview.catalog = engine_sprite_import::catalog_with_sources(&recipe, sources_ref)?
             .into_iter()
             .map(|f| json!(f))
             .collect();
-        let atlas = engine_sprite_import::cook_with_images(&recipe, images)?;
+        let atlas = engine_sprite_import::cook_with_sources(&recipe, sources_ref)?;
         preview.clips = atlas
             .clips
             .iter()

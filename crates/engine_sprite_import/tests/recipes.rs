@@ -144,3 +144,142 @@ fn provenance_paths_versions_duplicates_and_source_budgets_are_validated() {
     );
     assert!(r.validate().is_err());
 }
+
+#[test]
+fn layered_psd_recipes_support_merged_combos_per_layer_frames_hitboxes_and_sheet_slicing() {
+    use engine_sprite_import::{PsdBlendMode, PsdWriteEntry, encode_psd_rgba8};
+
+    let solid = |rgba: [u8; 4], w: usize, h: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for _ in 0..(w * h) {
+            out.extend_from_slice(&rgba);
+        }
+        out
+    };
+    let body = solid([210, 72, 64, 255], 8, 8);
+    let helm = solid([52, 188, 240, 255], 4, 4);
+    let shade = solid([128, 128, 128, 255], 4, 4);
+    let guide = solid([255, 0, 255, 255], 8, 8);
+
+    let psd_bytes = encode_psd_rgba8(
+        8,
+        8,
+        &[
+            PsdWriteEntry::Pixel {
+                name: "Body",
+                left: 0,
+                top: 0,
+                width: 8,
+                height: 8,
+                opacity: 255,
+                visible: true,
+                blend: PsdBlendMode::Normal,
+                rgba8: &body,
+            },
+            PsdWriteEntry::GroupEnd,
+            PsdWriteEntry::Pixel {
+                name: "Shade",
+                left: 0,
+                top: 4,
+                width: 4,
+                height: 4,
+                opacity: 255,
+                visible: true,
+                blend: PsdBlendMode::Multiply,
+                rgba8: &shade,
+            },
+            PsdWriteEntry::Pixel {
+                name: "Helmet",
+                left: 2,
+                top: 0,
+                width: 4,
+                height: 4,
+                opacity: 255,
+                visible: true,
+                blend: PsdBlendMode::Normal,
+                rgba8: &helm,
+            },
+            PsdWriteEntry::GroupHeader {
+                name: "Armor",
+                visible: true,
+                opacity: 255,
+            },
+            PsdWriteEntry::Pixel {
+                name: "Guide",
+                left: 0,
+                top: 0,
+                width: 8,
+                height: 8,
+                opacity: 255,
+                visible: false,
+                blend: PsdBlendMode::Normal,
+                rgba8: &guide,
+            },
+        ],
+        true,
+    )
+    .unwrap();
+
+    // 1. One PSD file referenced twice with distinct layer subsets in Layout::Images.
+    let combo_recipe: Recipe = serde_json::from_value(json!({
+        "version": 1,
+        "id": "knight",
+        "name": "Knight",
+        "sources": [
+            {"id": "armored", "path": "sprites/knight.psd"},
+            {"id": "unarmored", "path": "sprites/knight.psd", "psd": {"layers": ["Body"]}}
+        ],
+        "layout": {"kind": "images"}
+    }))
+    .unwrap();
+    let combo = cook(&combo_recipe, |_| Ok(psd_bytes.clone())).unwrap();
+    assert_eq!(combo.frames.len(), 2);
+    assert_eq!(packed_pixel(&combo, 0, 3, 1), [52, 188, 240, 255]); // Helmet over Body
+    assert_eq!(packed_pixel(&combo, 0, 1, 5), [105, 36, 32, 255]); // Multiply Shade over Body
+    assert_eq!(packed_pixel(&combo, 1, 3, 1), [210, 72, 64, 255]); // Body only
+    assert_eq!(packed_pixel(&combo, 1, 1, 5), [210, 72, 64, 255]); // No Shade
+
+    // 2. Layout::PsdLayers extracts each visible pixel layer as an individual frame with hitboxes.
+    let layers_recipe: Recipe = serde_json::from_value(json!({
+        "version": 1,
+        "id": "knight_parts",
+        "name": "Knight Parts",
+        "sources": [{"id": "sheet", "path": "sprites/knight.psd"}],
+        "layout": {"kind": "psd_layers", "source": "sheet", "include_hidden": false},
+        "clips": [{
+            "id": "swap",
+            "name": "Swap",
+            "frames": [
+                {"frame": "sheet@Body", "duration_ms": 100},
+                {"frame": "sheet@Armor/Helmet", "duration_ms": 100}
+            ]
+        }],
+        "hitboxes": {
+            "frames": {
+                "sheet@Body": [{"id": 1, "rect": [0, 0, 8, 8], "sensor": false}]
+            }
+        }
+    }))
+    .unwrap();
+    let frames = catalog(&layers_recipe, |_| Ok(psd_bytes.clone())).unwrap();
+    assert_eq!(
+        frames.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+        ["sheet@Body", "sheet@Armor/Shade", "sheet@Armor/Helmet"]
+    );
+    let cooked_parts = cook(&layers_recipe, |_| Ok(psd_bytes.clone())).unwrap();
+    assert_eq!(cooked_parts.frames.len(), 2);
+    assert_eq!(packed_pixel(&cooked_parts, 0, 0, 0), [210, 72, 64, 255]);
+    assert_eq!(packed_pixel(&cooked_parts, 1, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(packed_pixel(&cooked_parts, 1, 3, 1), [52, 188, 240, 255]);
+
+    // 3. Reject PSD options on a PNG source cleanly.
+    let bad: Recipe = serde_json::from_value(json!({
+        "version": 1,
+        "id": "bad",
+        "name": "Bad",
+        "sources": [{"id": "a", "path": "a.png", "psd": {"include_hidden": true}}],
+        "layout": {"kind": "images"}
+    }))
+    .unwrap();
+    assert!(bad.validate().is_err());
+}

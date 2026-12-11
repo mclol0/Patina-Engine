@@ -1,11 +1,40 @@
 use crate::{
-    CookedClip, CookedFrame, CookedSprite, Direction, MAX_SIDE, MAX_SOURCE_BYTES, Recipe,
-    SourceFrame, grid,
+    CookedClip, CookedFrame, CookedSprite, Direction, Layout, MAX_SIDE, MAX_SOURCE_BYTES,
+    PsdDocument, PsdSourceOptions, Recipe, SourceFrame, decode_psd, grid, is_psd_path,
 };
 use engine_assets::{ImageAsset, validate_png_chunk_framing};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// Decoded sprite recipe input: either a decoded PNG image or a decoded layered PSD document.
+#[derive(Clone, Debug)]
+pub enum DecodedSource {
+    Image(ImageAsset),
+    Psd(PsdDocument),
+}
+
+impl DecodedSource {
+    #[must_use]
+    pub const fn dimensions(&self) -> [u32; 2] {
+        match self {
+            Self::Image(im) => [im.width, im.height],
+            Self::Psd(doc) => [doc.width, doc.height],
+        }
+    }
+
+    #[must_use]
+    pub fn decoded_bytes(&self) -> usize {
+        match self {
+            Self::Image(im) => im.rgba8.len(),
+            Self::Psd(doc) => doc
+                .layers
+                .iter()
+                .map(|l| l.rgba8.len())
+                .fold(0usize, usize::saturating_add),
+        }
+    }
+}
 
 /// Decodes one sprite source using the engine's bounded PNG framing and image policy.
 pub fn decode_png(data: &[u8]) -> Result<ImageAsset, String> {
@@ -19,47 +48,56 @@ pub fn decode_png(data: &[u8]) -> Result<ImageAsset, String> {
     ImageAsset::from_png_bytes(data).map_err(|e| e.to_string())
 }
 
+/// Decodes one `.png` or `.psd` sprite source under bounded size and dimension caps.
+pub fn decode_source(path: &str, data: &[u8]) -> Result<DecodedSource, String> {
+    if is_psd_path(path) {
+        decode_psd(data).map(DecodedSource::Psd)
+    } else {
+        decode_png(data).map(DecodedSource::Image)
+    }
+}
+
 fn load(
     recipe: &Recipe,
     mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<BTreeMap<String, ImageAsset>, String> {
+) -> Result<BTreeMap<String, DecodedSource>, String> {
     recipe.validate()?;
-    let mut images = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     let mut bytes = 0usize;
     let mut pixels = 0u64;
     for src in &recipe.sources {
-        if images.contains_key(&src.path) {
+        if sources.contains_key(&src.path) {
             continue;
         }
         let data = read(&src.path).map_err(|e| format!("{}: {e}", src.path))?;
         if data.len() > MAX_SOURCE_BYTES {
-            return Err(format!("PNG exceeds 24 MiB: {}", src.path));
+            return Err(format!("source exceeds 24 MiB: {}", src.path));
         }
         bytes += data.len();
         if bytes > 64 * 1024 * 1024 {
-            return Err("sprite PNG inputs exceed 64 MiB".into());
+            return Err("sprite inputs exceed 64 MiB".into());
         }
-        let header = validate_png_chunk_framing(&data).map_err(|e| format!("{}: {e}", src.path))?;
-        pixels += u64::from(header.width) * u64::from(header.height);
-        if header.width > MAX_SIDE || header.height > MAX_SIDE || pixels > MAX_SOURCE_PIXELS {
+        let decoded = decode_source(&src.path, &data).map_err(|e| format!("{}: {e}", src.path))?;
+        let [w, h] = decoded.dimensions();
+        pixels += u64::from(w) * u64::from(h);
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || pixels > MAX_SOURCE_PIXELS {
             return Err(format!("source {} exceeds image bounds", src.path));
         }
-        let image = ImageAsset::from_png_bytes(&data).map_err(|e| format!("{}: {e}", src.path))?;
-        images.insert(src.path.clone(), image);
+        sources.insert(src.path.clone(), decoded);
     }
-    Ok(images)
+    Ok(sources)
 }
 
-/// Inspects original source rectangles in authored order, before timeline picks. Useful while
-/// repairing a stale pick after resizing a source image.
+/// Inspects original source rectangles or PSD layers in authored order, before timeline picks.
 pub fn catalog(
     recipe: &Recipe,
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<SourceFrame>, String> {
-    let images = load(recipe, read)?;
-    grid::enumerate(recipe, |path| images.get(path))
+    let sources = load(recipe, read)?;
+    catalog_with_sources(recipe, |path| sources.get(path))
 }
-/// Looks up source frames in pixel buffers the caller has already decoded and bounded.
+
+/// Looks up source frames in PNG pixel buffers the caller has already decoded and bounded.
 pub fn catalog_with_images<'a>(
     recipe: &Recipe,
     image: impl Fn(&str) -> Option<&'a ImageAsset>,
@@ -75,45 +113,117 @@ pub fn catalog_with_images<'a>(
     grid::enumerate(recipe, image)
 }
 
+/// Looks up source frames in already-decoded `.png` / `.psd` sources.
+pub fn catalog_with_sources<'a>(
+    recipe: &Recipe,
+    source: impl Fn(&str) -> Option<&'a DecodedSource>,
+) -> Result<Vec<SourceFrame>, String> {
+    recipe.validate()?;
+    for src in &recipe.sources {
+        let item = source(&src.path).ok_or_else(|| format!("missing source {}", src.path))?;
+        let [w, h] = item.dimensions();
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return Err(format!("invalid source dimensions {}", src.path));
+        }
+    }
+    if let Layout::PsdLayers {
+        source: source_id,
+        include_hidden,
+        layers,
+    } = &recipe.layout
+    {
+        let src = recipe
+            .sources
+            .iter()
+            .find(|s| s.id == *source_id)
+            .ok_or_else(|| format!("unknown source {source_id}"))?;
+        let Some(DecodedSource::Psd(doc)) = source(&src.path) else {
+            return Err(format!(
+                "psd_layers layout requires decoded PSD source {}",
+                src.path
+            ));
+        };
+        let opts = PsdSourceOptions {
+            include_hidden: *include_hidden,
+            layers: layers.clone(),
+        };
+        let picked = doc.select_pixel_layers(&opts)?;
+        if picked.is_empty() {
+            return Err(format!(
+                "PSD {} contains no matching pixel layers",
+                src.path
+            ));
+        }
+        return Ok(picked
+            .into_iter()
+            .map(|l| SourceFrame {
+                id: format!("{source_id}@{}", l.key),
+                source: source_id.clone(),
+                rect: [0, 0, doc.width, doc.height],
+            })
+            .collect());
+    }
+    grid::enumerate_dims(recipe, |path| source(path).map(DecodedSource::dimensions))
+}
+
 pub fn cook(
     recipe: &Recipe,
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<CookedSprite, String> {
-    let images = load(recipe, read)?;
-    cook_with_images(recipe, |path| images.get(path))
+    let sources = load(recipe, read)?;
+    cook_with_sources(recipe, |path| sources.get(path))
 }
-/// Uses the asset server's already-decoded PNGs so hot reload and browser loading share the
-/// same layout and atlas compiler as Studio and MCP.
+
+/// Uses already-decoded PNGs so hot reload and browser loading share the same atlas compiler.
 pub fn cook_with_images<'a>(
     recipe: &Recipe,
     image: impl Fn(&str) -> Option<&'a ImageAsset>,
 ) -> Result<CookedSprite, String> {
     recipe.validate()?;
-    let mut pixels = 0u64;
-    let mut sources = BTreeMap::new();
+    let mut owned = BTreeMap::new();
     for src in &recipe.sources {
+        if owned.contains_key(&src.path) {
+            continue;
+        }
         let im = image(&src.path).ok_or_else(|| format!("missing PNG source {}", src.path))?;
-        if im.width == 0
-            || im.height == 0
-            || im.width > MAX_SIDE
-            || im.height > MAX_SIDE
-            || im.rgba8.len() as u64 != u64::from(im.width) * u64::from(im.height) * 4
+        owned.insert(src.path.clone(), DecodedSource::Image(im.clone()));
+    }
+    cook_with_sources(recipe, |path| owned.get(path))
+}
+
+/// Cooks already-decoded `.png` and `.psd` sources into one compact nearest-sampled RGBA8 atlas.
+pub fn cook_with_sources<'a>(
+    recipe: &Recipe,
+    source: impl Fn(&str) -> Option<&'a DecodedSource>,
+) -> Result<CookedSprite, String> {
+    recipe.validate()?;
+    let mut pixels = 0u64;
+    let mut by_path = BTreeMap::new();
+    for src in &recipe.sources {
+        let item = source(&src.path).ok_or_else(|| format!("missing source {}", src.path))?;
+        let [w, h] = item.dimensions();
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return Err(format!("invalid source dimensions {}", src.path));
+        }
+        if let DecodedSource::Image(im) = item
+            && im.rgba8.len() as u64 != u64::from(im.width) * u64::from(im.height) * 4
         {
             return Err(format!("invalid RGBA image {}", src.path));
         }
-        if !sources.contains_key(src.path.as_str()) {
-            pixels += u64::from(im.width) * u64::from(im.height);
+        if !by_path.contains_key(src.path.as_str()) {
+            pixels += u64::from(w) * u64::from(h);
         }
         if pixels > MAX_SOURCE_PIXELS {
-            return Err("decoded PNG inputs exceed 64 MiB".into());
+            return Err("decoded sprite inputs exceed 64 MiB".into());
         }
-        sources.insert(src.path.as_str(), im);
+        by_path.insert(src.path.as_str(), item);
     }
-    let catalog = grid::enumerate(recipe, |path| sources.get(path).copied())?;
+
+    let catalog = catalog_with_sources(recipe, |p| by_path.get(p).copied())?;
     let by_id: BTreeMap<_, _> = catalog.iter().map(|f| (f.id.as_str(), f)).collect();
     let mut frames = Vec::new();
     let mut clips = Vec::new();
-    let frame = |f: &SourceFrame, duration_ms, pivot, events| CookedFrame {
+    let make_frame = |f: &SourceFrame, duration_ms, pivot, events| CookedFrame {
         id: f.id.clone(),
         source: f.source.clone(),
         rect: f.rect,
@@ -125,7 +235,7 @@ pub fn cook_with_images<'a>(
         frames.extend(
             catalog
                 .iter()
-                .map(|f| frame(f, recipe.default_duration_ms, recipe.pivot, Vec::new())),
+                .map(|f| make_frame(f, recipe.default_duration_ms, recipe.pivot, Vec::new())),
         );
         clips.push(CookedClip {
             id: "default".into(),
@@ -145,7 +255,7 @@ pub fn cook_with_images<'a>(
                         clip.id, pick.frame
                     )
                 })?;
-                frames.push(frame(
+                frames.push(make_frame(
                     f,
                     pick.duration_ms.unwrap_or(recipe.default_duration_ms),
                     pick.pivot.unwrap_or(recipe.pivot),
@@ -162,18 +272,67 @@ pub fn cook_with_images<'a>(
             });
         }
     }
-    // Each rectangle is packed once even if many clips use it. Compact cells, rather than
-    // their original sheets, so unused margins and unselected atlas entries cost no GPU memory.
-    let mut unique: BTreeMap<(&str, [u32; 4]), &ImageAsset> = BTreeMap::new();
-    let paths: BTreeMap<_, _> = recipe
-        .sources
-        .iter()
-        .map(|s| (s.id.as_str(), s.path.as_str()))
-        .collect();
-    for f in &frames {
-        let p = paths[f.source.as_str()];
-        unique.insert((p, f.rect), sources[p]);
+
+    // Materialize images keyed per packing source identity:
+    // - For `Layout::PsdLayers`, each selected layer gets its own rendered full-canvas image keyed
+    //   by `frame.id` so distinct layers from one PSD pack cleanly into separate atlas rects.
+    // - For `Images`/`Sheet`/`Rects`, each `PngSource` ID maps to either its PNG image or its
+    //   composited PSD image (`src.psd`), allowing one PSD file to supply multiple layer combos.
+    let mut rendered: BTreeMap<String, ImageAsset> = BTreeMap::new();
+    let mut borrowed: BTreeMap<String, &ImageAsset> = BTreeMap::new();
+    let mut frame_pack_keys: Vec<(String, [u32; 4])> = Vec::with_capacity(frames.len());
+
+    if let Layout::PsdLayers {
+        source: source_id, ..
+    } = &recipe.layout
+    {
+        let src = recipe
+            .sources
+            .iter()
+            .find(|s| s.id == *source_id)
+            .ok_or_else(|| format!("unknown source {source_id}"))?;
+        let Some(DecodedSource::Psd(doc)) = by_path.get(src.path.as_str()).copied() else {
+            return Err(format!("missing decoded PSD {}", src.path));
+        };
+        let prefix = format!("{source_id}@");
+        for f in &frames {
+            if !rendered.contains_key(&f.id) {
+                let layer_key =
+                    f.id.strip_prefix(&prefix)
+                        .ok_or_else(|| format!("invalid PSD layer frame ID {}", f.id))?;
+                rendered.insert(f.id.clone(), doc.render_layer(layer_key)?);
+            }
+            frame_pack_keys.push((f.id.clone(), f.rect));
+        }
+    } else {
+        let src_by_id: BTreeMap<&str, &crate::PngSource> =
+            recipe.sources.iter().map(|s| (s.id.as_str(), s)).collect();
+        for f in &frames {
+            if !borrowed.contains_key(&f.source) && !rendered.contains_key(&f.source) {
+                let src = src_by_id[f.source.as_str()];
+                match by_path[src.path.as_str()] {
+                    DecodedSource::Image(im) => {
+                        borrowed.insert(f.source.clone(), im);
+                    }
+                    DecodedSource::Psd(doc) => {
+                        rendered.insert(f.source.clone(), doc.composite(&src.psd)?);
+                    }
+                }
+            }
+            frame_pack_keys.push((f.source.clone(), f.rect));
+        }
     }
+
+    let mut unique: BTreeMap<(&str, [u32; 4]), &ImageAsset> = BTreeMap::new();
+    for (pack_id, rect) in &frame_pack_keys {
+        let im = borrowed
+            .get(pack_id.as_str())
+            .copied()
+            .or_else(|| rendered.get(pack_id.as_str()))
+            .ok_or_else(|| format!("missing materialized image for {pack_id}"))?;
+        unique.insert((pack_id.as_str(), *rect), im);
+    }
+
     let mut keys: Vec<_> = unique.keys().copied().collect();
     keys.sort_by_key(|&(p, r)| (std::cmp::Reverse(r[3]), std::cmp::Reverse(r[2]), p, r));
     let area: u64 = keys
@@ -222,8 +381,8 @@ pub fn cook_with_images<'a>(
         }
         mapped.insert(key, [dx, dy, w, h]);
     }
-    for f in &mut frames {
-        f.rect = mapped[&(paths[f.source.as_str()], f.rect)];
+    for (f, (pack_id, orig_rect)) in frames.iter_mut().zip(&frame_pack_keys) {
+        f.rect = mapped[&(pack_id.as_str(), *orig_rect)];
     }
     recipe.hitboxes.validate_targets(
         catalog.iter().map(|f| f.id.as_str()),
@@ -240,12 +399,14 @@ pub fn cook_with_images<'a>(
         clips,
     })
 }
+
 struct Best {
     width: u32,
     height: u32,
     positions: Vec<[u32; 2]>,
     score: (u32, u32, u32),
 }
+
 /// First-fit shelves, ordered by decreasing height. All candidate widths stay within WebGL2.
 fn place(keys: &[(&str, [u32; 4])], limit: u32) -> Option<(u32, u32, Vec<[u32; 2]>)> {
     let mut shelves: Vec<(u32, u32)> = Vec::new();

@@ -21,7 +21,26 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1024,
-          "description": "Project-relative PNG path"
+          "description": "Project-relative PNG or PSD path"
+        },
+        "psd": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "include_hidden": {
+              "type": "boolean",
+              "default": false
+            },
+            "layers": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            }
+          }
         }
       },
       "required": [
@@ -191,6 +210,35 @@
             "source",
             "regions"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "psd_layers"
+            },
+            "source": {
+              "$ref": "#/$defs/id"
+            },
+            "include_hidden": {
+              "type": "boolean",
+              "default": false
+            },
+            "layers": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ]
         }
       ]
     },
@@ -201,7 +249,7 @@
         "frame": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 156
+          "maxLength": 256
         },
         "duration_ms": {
           "anyOf": [

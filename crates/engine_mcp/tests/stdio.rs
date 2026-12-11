@@ -363,3 +363,6 @@ mod rig2d;
 
 #[path = "cases/spline_terrain.rs"]
 mod spline_terrain;
+
+#[path = "cases/psd.rs"]
+mod psd;
