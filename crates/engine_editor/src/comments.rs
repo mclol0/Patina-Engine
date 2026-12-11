@@ -86,6 +86,12 @@ impl StudioComments {
         Ok(())
     }
     fn start(&mut self, studio: &mut StudioState) {
+        // Recording follows a running preview; without one there is nothing to record.
+        let Some(pie) = studio.pie.as_ref() else {
+            return;
+        };
+        let script_revisions = pie.running_script_revs.clone();
+        let cancel = pie.session.cancel_token.clone();
         let prefix = Self::project_prefix(studio);
         if self.prefix != prefix
             && let Err(e) = self.load_entries(studio)
@@ -115,8 +121,8 @@ impl StudioComments {
             dir,
             writer,
             recording_error,
-            script_revisions: studio.pie.as_ref().unwrap().running_script_revs.clone(),
-            cancel: studio.pie.as_ref().unwrap().session.cancel_token.clone(),
+            script_revisions,
+            cancel,
             tick: 0,
             accumulator: 0.,
             interactions: 0,
@@ -146,7 +152,9 @@ impl StudioComments {
         if self.play.is_none() {
             self.start(studio);
         }
-        let play = self.play.as_mut().unwrap();
+        let Some(play) = self.play.as_mut() else {
+            return;
+        };
         if let Some(pie) = &studio.pie
             && play.writer.is_some()
             && (pie.temp_tweak_count > 0 || pie.running_script_revs != play.script_revisions)
@@ -496,6 +504,23 @@ fn export(entry: &Entry) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a running preview, advancing the recorder does nothing.
+    #[test]
+    fn advance_without_active_pie_is_noop() {
+        let mut studio = StudioState::new_with_sample();
+        assert!(studio.pie.is_none());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("studio-comments-nopie-{}", std::process::id()));
+        let mut dock = StudioComments {
+            data: Some(root.clone()),
+            ..Default::default()
+        };
+        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+        assert!(dock.play.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn uneven_frames_capture_exact_play_ticks_and_reopen_a_comment_at_its_scene_entity() {
         let mut studio = StudioState::new_with_sample();

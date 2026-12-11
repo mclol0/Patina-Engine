@@ -185,21 +185,27 @@ pub(crate) fn draw_tab(
             if ui
                 .add_enabled(can_undo, egui::Button::new("Undo"))
                 .clicked()
+                && let Some(draft) = studio.prefab_drafts.get_mut(path)
             {
-                studio.prefab_drafts.get_mut(path).unwrap().undo();
+                draft.undo();
             }
             if ui
                 .add_enabled(can_redo, egui::Button::new("Redo"))
                 .clicked()
+                && let Some(draft) = studio.prefab_drafts.get_mut(path)
             {
-                studio.prefab_drafts.get_mut(path).unwrap().redo();
+                draft.redo();
             }
         });
         if let Some(msg) = &studio.last_error_banner {
             ui.colored_label(ui.visuals().error_fg_color, msg);
         }
-        // Re-read after history actions. Unchanged controls never create a history entry.
-        value.clone_from(&studio.prefab_drafts[path].value);
+        // Re-read after history actions. Unchanged controls never create a history entry. A save
+        // or reload can drop the draft in between; the next frame shows that.
+        let Some(draft) = studio.prefab_drafts.get(path) else {
+            return;
+        };
+        value.clone_from(&draft.value);
         let mut group = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -271,11 +277,9 @@ pub(crate) fn draw_tab(
                 }
             });
         });
-        studio
-            .prefab_drafts
-            .get_mut(path)
-            .unwrap()
-            .edit(value, group);
+        if let Some(draft) = studio.prefab_drafts.get_mut(path) {
+            draft.edit(value, group);
+        }
     });
 }
 

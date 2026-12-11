@@ -86,23 +86,30 @@ pub(crate) fn install(session: &mut PreviewSession, player: Entity, tile_size: f
         } else {
             Vec2::new(tile_size * 0.5, tile_size)
         };
-        let bounds = Aabb2d::new(offset - Vec2::ONE, offset + Vec2::ONE).unwrap();
-        session
-            .world_mut()
-            .insert_one(
-                player,
-                Collider2d {
-                    bounds,
-                    kind: CollisionKind::Solid,
-                },
-            )
-            .expect("preview player");
+        // A non-finite tile size gives no bounds; the preview then runs without player physics.
+        let Some(bounds) = Aabb2d::new(offset - Vec2::ONE, offset + Vec2::ONE) else {
+            return;
+        };
+        let inserted = session.world_mut().insert_one(
+            player,
+            Collider2d {
+                bounds,
+                kind: CollisionKind::Solid,
+            },
+        );
+        if inserted.is_err() {
+            // The player entity is gone.
+            return;
+        }
     }
     if collider.is_none_or(|c| c.kind == CollisionKind::Solid) {
-        session
+        if session
             .world_mut()
             .insert_one(player, Character2d::default())
-            .expect("preview player");
+            .is_err()
+        {
+            return;
+        }
         session.app.add_plugin(Physics2dPlugin);
     }
 }
@@ -200,6 +207,33 @@ mod tests {
     use super::*;
     use crate::BehaviorTemplateKind;
     use serde_json::json;
+
+    /// A non-finite tile size or a player that no longer exists leaves the preview without
+    /// player physics instead of crashing Studio.
+    #[test]
+    fn install_ignores_non_finite_tile_size_and_missing_player() {
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_mut().unwrap();
+        let session = &mut pie.session;
+        // install only adds player physics to a preview that has colliders.
+        session.world_mut().spawn((Collider2d {
+            bounds: Aabb2d::new(Vec2::ZERO, Vec2::ONE).unwrap(),
+            kind: CollisionKind::Solid,
+        },));
+        let fresh = session.world_mut().spawn((Transform::from_xy(0.0, 0.0),));
+        install(session, fresh, f32::NAN);
+        assert!(session.world().get::<&Collider2d>(fresh).is_err());
+        assert!(session.world().get::<&Character2d>(fresh).is_err());
+        let gone = session.world_mut().spawn((Transform::from_xy(0.0, 0.0),));
+        session.world_mut().despawn(gone).unwrap();
+        install(session, gone, 16.0);
+        // A live player still gets both.
+        let live = session.world_mut().spawn((Transform::from_xy(0.0, 0.0),));
+        install(session, live, 16.0);
+        assert!(session.world().get::<&Collider2d>(live).is_ok());
+        assert!(session.world().get::<&Character2d>(live).is_ok());
+    }
 
     #[test]
     fn visual_event_and_dialogue_edit_executes_in_a_real_fixed_step_sensor_preview() {
