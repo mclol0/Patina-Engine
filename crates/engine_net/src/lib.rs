@@ -19,6 +19,8 @@ pub(crate) fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
 pub mod bitstream;
 pub mod conformance;
 pub mod dedicated;
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub mod dev_cert;
 pub mod ecs_bridge;
 pub mod hardening;
 pub mod limits;
@@ -35,6 +37,8 @@ pub mod session;
 pub mod sim_transport;
 pub mod traits;
 pub mod webtransport_adapter;
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub mod webtransport_server;
 pub mod ws_adapter;
 
 pub use bitstream::{BitReader, BitWriter, bits_required};

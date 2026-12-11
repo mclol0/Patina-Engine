@@ -51,7 +51,19 @@ const CLIENT_CLOSE_DRAIN: Duration = Duration::from_millis(250);
 /// frees the slot, exactly once whichever side closed first.
 struct PeerEntry {
     conn: quinn::Connection,
+    wire: Wire,
+    /// For a WebTransport peer: closes its session with a reason before the connection closes.
+    session_close: Option<tokio::sync::mpsc::Sender<String>>,
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// How a peer's lanes map onto its connection.
+#[derive(Clone, Copy)]
+enum Wire {
+    /// ALPN `patina-1`: bare datagrams and uni streams.
+    Native,
+    /// ALPN `h3`: one WebTransport session (see `webtransport_server`).
+    WebTransport { session: u64 },
 }
 
 type PeerMap = Arc<Mutex<BTreeMap<PeerId, PeerEntry>>>;
@@ -225,7 +237,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-fn build_transport_config() -> Result<Arc<quinn::TransportConfig>, NetError> {
+fn build_transport_config(webtransport: bool) -> Result<Arc<quinn::TransportConfig>, NetError> {
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(65_536));
     transport.datagram_send_buffer_size(65_536);
@@ -234,9 +246,18 @@ fn build_transport_config() -> Result<Arc<quinn::TransportConfig>, NetError> {
             reason: format!("invalid QUIC idle timeout: {e}"),
         })?;
     transport.max_idle_timeout(Some(idle));
-    transport
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS_PER_PEER));
-    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
+    // An HTTP/3 peer also keeps its control and QPACK streams open, and opens its session with
+    // one bidirectional CONNECT stream. Native peers need neither.
+    let (uni, bidi) = if webtransport {
+        (
+            MAX_CONCURRENT_UNI_STREAMS_PER_PEER + crate::webtransport_server::H3_CONTROL_STREAMS,
+            1,
+        )
+    } else {
+        (MAX_CONCURRENT_UNI_STREAMS_PER_PEER, 0)
+    };
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(uni));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(bidi));
     Ok(Arc::new(transport))
 }
 
@@ -251,6 +272,7 @@ fn push_bounded(queue: &Arc<Mutex<VecDeque<TransportEvent>>>, ev: TransportEvent
 fn spawn_connection_readers(
     peer: PeerId,
     conn: quinn::Connection,
+    wire: Wire,
     peers: PeerMap,
     inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
     max_datagram_bytes: usize,
@@ -260,7 +282,16 @@ fn spawn_connection_readers(
     let in_dg = Arc::clone(&inbound);
     let stable_id = conn.stable_id();
     tokio::spawn(async move {
-        while let Ok(bytes) = conn_dg.read_datagram().await {
+        while let Ok(datagram) = conn_dg.read_datagram().await {
+            let bytes = match wire {
+                Wire::Native => datagram,
+                Wire::WebTransport { session } => {
+                    match crate::webtransport_server::datagram_payload(&datagram, session) {
+                        Some(payload) => payload,
+                        None => continue,
+                    }
+                }
+            };
             if bytes.is_empty() || bytes.len() - 1 > max_datagram_bytes {
                 continue;
             }
@@ -302,27 +333,60 @@ fn spawn_connection_readers(
     ));
     tokio::spawn(async move {
         while let Ok(recv) = conn_uni.accept_uni().await {
+            let recv = match wire {
+                Wire::Native => recv,
+                Wire::WebTransport { session } => {
+                    // Typing a stream needs a few bytes; do it off the accept loop.
+                    let in_stream = Arc::clone(&in_uni);
+                    let in_progress = Arc::clone(&in_progress);
+                    tokio::spawn(async move {
+                        use crate::webtransport_server::{IncomingUni, classify_uni, drain};
+                        match tokio::time::timeout(STREAM_READ_TIMEOUT, classify_uni(recv, session))
+                            .await
+                        {
+                            Ok(IncomingUni::Message(recv)) => {
+                                let Ok(_permit) = in_progress.acquire_owned().await else {
+                                    return;
+                                };
+                                read_into(recv, peer, &in_stream).await;
+                            }
+                            Ok(IncomingUni::Drain(recv)) => drain(recv).await,
+                            Ok(IncomingUni::Refused) | Err(_) => {}
+                        }
+                    });
+                    continue;
+                }
+            };
             let Ok(permit) = Arc::clone(&in_progress).acquire_owned().await else {
                 return;
             };
             let in_stream = Arc::clone(&in_uni);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(Some((lane, payload))) =
-                    tokio::time::timeout(STREAM_READ_TIMEOUT, read_reliable_message(recv)).await
-                {
-                    push_bounded(
-                        &in_stream,
-                        TransportEvent::Message {
-                            peer,
-                            lane,
-                            payload,
-                        },
-                    );
-                }
+                read_into(recv, peer, &in_stream).await;
             });
         }
     });
+}
+
+/// Read one reliable message under the stream deadline and queue it.
+async fn read_into(
+    recv: quinn::RecvStream,
+    peer: PeerId,
+    inbound: &Arc<Mutex<VecDeque<TransportEvent>>>,
+) {
+    if let Ok(Some((lane, payload))) =
+        tokio::time::timeout(STREAM_READ_TIMEOUT, read_reliable_message(recv)).await
+    {
+        push_bounded(
+            inbound,
+            TransportEvent::Message {
+                peer,
+                lane,
+                payload,
+            },
+        );
+    }
 }
 
 /// Read one `[lane u8][len u32 LE][payload]` message. Memory grows with bytes that actually
@@ -347,28 +411,104 @@ async fn read_reliable_message(mut recv: quinn::RecvStream) -> Option<(Lane, Vec
     Some((lane, payload))
 }
 
-fn dispatch_send(conn: &quinn::Connection, lane: Lane, payload: Vec<u8>) {
+fn dispatch_send(conn: &quinn::Connection, wire: Wire, lane: Lane, payload: Vec<u8>) {
     if lane.is_reliable() {
         let conn_clone = conn.clone();
         tokio::spawn(async move {
             let Ok(len_u32) = u32::try_from(payload.len()) else {
                 return;
             };
-            if let Ok(mut send) = conn_clone.open_uni().await {
-                let mut hdr = [0u8; 5];
-                hdr[0] = lane.to_wire();
-                hdr[1..5].copy_from_slice(&len_u32.to_le_bytes());
-                if send.write_all(&hdr).await.is_ok() && send.write_all(&payload).await.is_ok() {
-                    let _ = send.finish();
+            let mut header = match wire {
+                Wire::Native => Vec::with_capacity(5),
+                Wire::WebTransport { session } => {
+                    match crate::webtransport_server::uni_stream_header(session) {
+                        Ok(prefix) => prefix.to_vec(),
+                        Err(_) => return,
+                    }
                 }
+            };
+            header.push(lane.to_wire());
+            header.extend_from_slice(&len_u32.to_le_bytes());
+            if let Ok(mut send) = conn_clone.open_uni().await
+                && send.write_all(&header).await.is_ok()
+                && send.write_all(&payload).await.is_ok()
+            {
+                let _ = send.finish();
             }
         });
     } else {
         let mut buf = Vec::with_capacity(1 + payload.len());
         buf.push(lane.to_wire());
         buf.extend_from_slice(&payload);
-        let _ = conn.send_datagram(buf.into());
+        let datagram = match wire {
+            Wire::Native => buf.into(),
+            Wire::WebTransport { session } => {
+                match crate::webtransport_server::datagram_frame(session, &buf) {
+                    Ok(frame) => frame,
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = conn.send_datagram(datagram);
     }
+}
+
+/// Finish the QUIC handshake and, for an `h3` connection, open its WebTransport session.
+/// Returns `None` when the connection is refused or fails.
+async fn accept_connection(
+    incoming: quinn::Incoming,
+    webtransport: Option<&crate::webtransport_server::WebTransportServerConfig>,
+) -> Option<AcceptedConnection> {
+    let conn = incoming.await.ok()?;
+    let alpn = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+        .unwrap_or_default();
+    let remote = conn.remote_address();
+    if alpn != crate::webtransport_server::ALPN_H3 {
+        return Some(AcceptedConnection {
+            conn,
+            wire: Wire::Native,
+            session_close: None,
+            remote_label: remote.to_string(),
+        });
+    }
+    let config = webtransport?;
+    match crate::webtransport_server::accept_session(&conn, config).await {
+        Ok(session) => {
+            let remote_label = format!(
+                "{remote} webtransport {} origin {}",
+                session.path,
+                session.origin.as_deref().unwrap_or("none")
+            );
+            let wire = Wire::WebTransport {
+                session: session.session_id,
+            };
+            // The session's end closes the connection, which the readers report as a disconnect.
+            let session_close = crate::webtransport_server::watch_session(conn.clone(), session);
+            Some(AcceptedConnection {
+                conn,
+                wire,
+                session_close: Some(session_close),
+                remote_label,
+            })
+        }
+        Err(_) => {
+            conn.close(
+                crate::webtransport_server::H3_REQUEST_REJECTED.into(),
+                b"webtransport session refused",
+            );
+            None
+        }
+    }
+}
+
+struct AcceptedConnection {
+    conn: quinn::Connection,
+    wire: Wire,
+    session_close: Option<tokio::sync::mpsc::Sender<String>>,
+    remote_label: String,
 }
 
 /// Synchronous `Send + Sync` native QUIC TLS 1.3 server implementing [`TransportAdapter`].
@@ -386,6 +526,16 @@ pub struct QuicServerAdapter {
 impl QuicServerAdapter {
     /// Binds a real UDP QUIC TLS 1.3 server endpoint (0-RTT disabled, ALPN `patina-1`).
     pub fn bind(config: QuicServerConfig) -> Result<Self, NetError> {
+        Self::bind_with_webtransport(config, None)
+    }
+
+    /// Like [`Self::bind`], and when `webtransport` is set also accepts browsers: ALPN `h3`
+    /// connections that open a WebTransport session on the configured path from an allowed
+    /// origin become ordinary peers on the same socket (see [`crate::webtransport_server`]).
+    pub fn bind_with_webtransport(
+        config: QuicServerConfig,
+        webtransport: Option<crate::webtransport_server::WebTransportServerConfig>,
+    ) -> Result<Self, NetError> {
         if config.max_datagram_bytes == 0 || config.max_datagram_bytes > MAX_DATAGRAM_BYTES {
             return Err(NetError::PayloadTooLarge {
                 lane: Lane::StateUnreliable,
@@ -415,6 +565,11 @@ impl QuicServerAdapter {
                 reason: format!("invalid TLS certificate/key pair: {e}"),
             })?;
         server_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+        if webtransport.is_some() {
+            server_crypto
+                .alpn_protocols
+                .push(crate::webtransport_server::ALPN_H3.to_vec());
+        }
         server_crypto.max_early_data_size = 0; // 0-RTT strictly disabled
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
@@ -423,7 +578,8 @@ impl QuicServerAdapter {
                 detail: e.to_string(),
             })?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        server_cfg.transport_config(build_transport_config()?);
+        server_cfg.transport_config(build_transport_config(webtransport.is_some())?);
+        let webtransport = webtransport.map(Arc::new);
 
         let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
         let inbound = Arc::new(Mutex::new(VecDeque::new()));
@@ -480,20 +636,31 @@ impl QuicServerAdapter {
                             };
                             let peers_conn = Arc::clone(&peers_accept);
                             let in_conn = Arc::clone(&inbound_accept);
+                            let webtransport = webtransport.clone();
                             let peer = PeerId(next_peer_id);
                             next_peer_id = next_peer_id.saturating_add(1);
                             tokio::spawn(async move {
-                                // A failed or stalled handshake drops `slot`, freeing it.
-                                let Ok(Ok(conn)) =
-                                    tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await
+                                // A failed or stalled handshake drops `slot`, freeing it. For a
+                                // browser the deadline also covers opening its session.
+                                let Ok(Some(AcceptedConnection {
+                                    conn,
+                                    wire,
+                                    session_close,
+                                    remote_label,
+                                })) = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    accept_connection(incoming, webtransport.as_deref()),
+                                )
+                                .await
                                 else {
                                     return;
                                 };
-                                let remote_label = conn.remote_address().to_string();
                                 lock_or_recover(&peers_conn).insert(
                                     peer,
                                     PeerEntry {
                                         conn: conn.clone(),
+                                        wire,
+                                        session_close,
                                         _slot: Some(slot),
                                     },
                                 );
@@ -501,7 +668,9 @@ impl QuicServerAdapter {
                                     &in_conn,
                                     TransportEvent::Connected { peer, remote_label },
                                 );
-                                spawn_connection_readers(peer, conn, peers_conn, in_conn, max_dg);
+                                spawn_connection_readers(
+                                    peer, conn, wire, peers_conn, in_conn, max_dg,
+                                );
                             });
                         }
                     });
@@ -516,16 +685,24 @@ impl QuicServerAdapter {
                                 lane,
                                 payload,
                             } => {
-                                let conn_opt =
-                                    lock_or_recover(&peers).get(&peer).map(|e| e.conn.clone());
-                                if let Some(conn) = conn_opt {
-                                    dispatch_send(&conn, lane, payload);
+                                let conn_opt = lock_or_recover(&peers)
+                                    .get(&peer)
+                                    .map(|e| (e.conn.clone(), e.wire));
+                                if let Some((conn, wire)) = conn_opt {
+                                    dispatch_send(&conn, wire, lane, payload);
                                 }
                             }
                             IoCmd::Disconnect { peer, reason } => {
                                 let removed = lock_or_recover(&peers).remove(&peer);
                                 if let Some(entry) = removed {
-                                    entry.conn.close(0u32.into(), reason.as_bytes());
+                                    // A browser hears the reason in a session close first.
+                                    let closing = entry
+                                        .session_close
+                                        .as_ref()
+                                        .is_some_and(|tx| tx.try_send(reason.clone()).is_ok());
+                                    if !closing {
+                                        entry.conn.close(0u32.into(), reason.as_bytes());
+                                    }
                                     push_bounded(
                                         &inbound_io,
                                         TransportEvent::Disconnected { peer, reason },
@@ -653,6 +830,13 @@ impl TransportAdapter for QuicServerAdapter {
 
 /// Client configuration that accepts only the pinned leaf over TLS 1.3 with ALPN `patina-1`.
 fn pinned_client_config(pin: CertSha256Pin) -> Result<quinn::ClientConfig, NetError> {
+    pinned_client_config_for(pin, PATINA_QUIC_ALPN)
+}
+
+fn pinned_client_config_for(
+    pin: CertSha256Pin,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig, NetError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedCertVerifier::new(pin, Arc::clone(&provider)));
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
@@ -664,7 +848,7 @@ fn pinned_client_config(pin: CertSha256Pin) -> Result<quinn::ClientConfig, NetEr
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    client_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+    client_crypto.alpn_protocols = vec![alpn.to_vec()];
     client_crypto.enable_early_data = false; // 0-RTT strictly disabled
 
     let quic_crypto =
@@ -675,7 +859,7 @@ fn pinned_client_config(pin: CertSha256Pin) -> Result<quinn::ClientConfig, NetEr
             }
         })?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    client_cfg.transport_config(build_transport_config()?);
+    client_cfg.transport_config(build_transport_config(alpn != PATINA_QUIC_ALPN)?);
     Ok(client_cfg)
 }
 
@@ -773,6 +957,8 @@ impl QuicClientAdapter {
                         peer,
                         PeerEntry {
                             conn: conn.clone(),
+                            wire: Wire::Native,
+                            session_close: None,
                             _slot: None,
                         },
                     );
@@ -787,6 +973,7 @@ impl QuicClientAdapter {
                     spawn_connection_readers(
                         peer,
                         conn.clone(),
+                        Wire::Native,
                         Arc::clone(&peers_io),
                         Arc::clone(&inbound_io),
                         max_dg,
@@ -798,7 +985,7 @@ impl QuicClientAdapter {
                         }
                         match cmd {
                             IoCmd::Send { lane, payload, .. } => {
-                                dispatch_send(&conn, lane, payload);
+                                dispatch_send(&conn, Wire::Native, lane, payload);
                             }
                             IoCmd::Disconnect { reason, .. } => {
                                 if lock_or_recover(&peers_io).remove(&peer).is_some() {
@@ -1173,5 +1360,269 @@ mod tests {
             })
             .collect();
         assert_eq!(messages, vec![&b"ok".to_vec()], "{events:?}");
+    }
+
+    use crate::webtransport_server::WebTransportServerConfig;
+    use std::time::Instant;
+    use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, VarInt};
+
+    fn webtransport_server(max_peers: u32) -> (QuicServerAdapter, CertSha256Pin) {
+        let cert = crate::dev_cert::generate_browser_dev_certificate(3600).unwrap();
+        let server = QuicServerAdapter::bind_with_webtransport(
+            QuicServerConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                cert_der: cert.cert_der,
+                key_der: cert.key_pkcs8_der,
+                max_peers,
+                max_datagram_bytes: MAX_DATAGRAM_BYTES,
+            },
+            Some(WebTransportServerConfig {
+                path: "/patina".into(),
+                allowed_origins: vec!["https://game.example".into()],
+            }),
+        )
+        .unwrap();
+        (server, cert.pin)
+    }
+
+    /// What a browser does: HTTP/3 SETTINGS, then an extended CONNECT. Returns the response
+    /// status and the open connection with its CONNECT stream.
+    async fn open_browser_session(
+        addr: SocketAddr,
+        pin: CertSha256Pin,
+        path: &str,
+        origin: &str,
+    ) -> (
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::SendStream,
+        quinn::SendStream,
+        u16,
+    ) {
+        let mut endpoint =
+            quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))).unwrap();
+        endpoint.set_default_client_config(
+            pinned_client_config_for(pin, crate::webtransport_server::ALPN_H3).unwrap(),
+        );
+        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+        let mut control = conn.open_uni().await.unwrap();
+        let mut settings = Settings::default();
+        settings.enable_webtransport(1);
+        let mut buf = bytes::BytesMut::new();
+        settings.encode(&mut buf);
+        control.write_all(&buf).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let url = url::Url::parse(&format!("https://localhost:{}{path}", addr.port())).unwrap();
+        let request = ConnectRequest::new(url).with_header(
+            web_transport_proto::http::header::ORIGIN,
+            web_transport_proto::http::HeaderValue::from_str(origin).unwrap(),
+        );
+        let mut buf = bytes::BytesMut::new();
+        request.encode(&mut buf).unwrap();
+        send.write_all(&buf).await.unwrap();
+        let response = ConnectResponse::read(&mut recv).await.unwrap();
+        (endpoint, conn, control, send, response.status.as_u16())
+    }
+
+    fn poll_until(
+        server: &mut QuicServerAdapter,
+        events: &mut Vec<TransportEvent>,
+        done: impl Fn(&[TransportEvent]) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(events) && Instant::now() < deadline {
+            server.poll(0, events);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A browser-style client opens a WebTransport session on the shared endpoint, both lane
+    /// kinds work in both directions, and closing the session disconnects the peer.
+    #[test]
+    fn webtransport_session_carries_both_lane_kinds_and_ends_with_the_session() {
+        let (mut server, pin) = webtransport_server(4);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (endpoint, conn, control, mut connect_send, status) = rt.block_on(
+            open_browser_session(addr, pin, "/patina", "https://game.example"),
+        );
+        assert_eq!(status, 200);
+        let session = 0u64; // the client's first bidirectional stream
+        rt.block_on(async {
+            conn.send_datagram(
+                [&[0u8][..], &[Lane::InputUnreliable.to_wire()], b"dg-up"]
+                    .concat()
+                    .into(),
+            )
+            .unwrap();
+            let mut uni = conn.open_uni().await.unwrap();
+            let mut header = crate::webtransport_server::uni_stream_header(session).unwrap();
+            header.extend_from_slice(&[Lane::ControlReliable.to_wire(), 9, 0, 0, 0]);
+            uni.write_all(&header).await.unwrap();
+            uni.write_all(b"stream-up").await.unwrap();
+            uni.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .filter(|e| matches!(e, TransportEvent::Message { .. }))
+                .count()
+                == 2
+        });
+        let Some(TransportEvent::Connected { peer, remote_label }) = events.first().cloned() else {
+            panic!("expected Connected first: {events:?}");
+        };
+        assert!(
+            remote_label.contains("webtransport /patina origin https://game.example"),
+            "{remote_label}"
+        );
+        let mut got: Vec<(Lane, Vec<u8>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                TransportEvent::Message { lane, payload, .. } => Some((*lane, payload.clone())),
+                _ => None,
+            })
+            .collect();
+        got.sort_by_key(|(lane, _)| lane.to_wire());
+        assert_eq!(
+            got,
+            vec![
+                (Lane::ControlReliable, b"stream-up".to_vec()),
+                (Lane::InputUnreliable, b"dg-up".to_vec()),
+            ]
+        );
+
+        server
+            .send(peer, Lane::StateUnreliable, b"dg-down")
+            .unwrap();
+        server
+            .send(peer, Lane::GameplayReliable, b"stream-down")
+            .unwrap();
+        let (datagram, stream) = rt.block_on(async {
+            let datagram = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            // Skip the server's HTTP/3 control stream; take its WebTransport stream.
+            loop {
+                let mut recv = tokio::time::timeout(Duration::from_secs(5), conn.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if VarInt::read(&mut recv).await.unwrap().into_inner()
+                    != crate::webtransport_server::STREAM_WEBTRANSPORT_UNI
+                {
+                    continue;
+                }
+                assert_eq!(VarInt::read(&mut recv).await.unwrap().into_inner(), session);
+                break (datagram, recv.read_to_end(1024).await.unwrap());
+            }
+        });
+        assert_eq!(
+            &datagram[..],
+            [&[0u8][..], &[Lane::StateUnreliable.to_wire()], b"dg-down"].concat()
+        );
+        assert_eq!(
+            stream,
+            [
+                &[Lane::GameplayReliable.to_wire(), 11, 0, 0, 0][..],
+                b"stream-down"
+            ]
+            .concat()
+        );
+
+        // Ending the CONNECT stream ends the session and the peer.
+        connect_send.finish().unwrap();
+        // The client's runtime only sends while it is driven.
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { peer: p, .. } if *p == peer)),
+            "{events:?}"
+        );
+        assert!(server.send(peer, Lane::StateUnreliable, b"late").is_err());
+        drop((control, conn, endpoint));
+    }
+
+    /// Wrong paths and origins are refused with HTTP status codes, free their peer slot, and
+    /// never become peers; native `patina-1` clients still connect to the same socket.
+    #[test]
+    fn webtransport_refuses_unknown_paths_and_origins_and_keeps_native_clients() {
+        let (mut server, pin) = webtransport_server(1);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (path, origin, expected) in [
+            ("/elsewhere", "https://game.example", 404),
+            ("/patina", "https://evil.example", 403),
+        ] {
+            let (_endpoint, _conn, _control, _send, status) =
+                rt.block_on(open_browser_session(addr, pin, path, origin));
+            assert_eq!(status, expected, "{path} {origin}");
+            // Acknowledge the refusal so the server closes the connection and frees its slot.
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        }
+        let mut events = Vec::new();
+        server.poll(0, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. })),
+            "{events:?}"
+        );
+
+        // Refusals freed the only slot, so a native client is admitted on the same port.
+        let mut client = QuicClientAdapter::connect(QuicClientConfig {
+            server_addr: addr.to_string(),
+            server_name: "localhost".into(),
+            pinned_cert_sha256: pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, remote_label }) = events
+            .iter()
+            .find(|e| matches!(e, TransportEvent::Connected { .. }))
+            .cloned()
+        else {
+            panic!("native client not admitted: {events:?}");
+        };
+        assert!(!remote_label.contains("webtransport"));
+        server
+            .send(peer, Lane::GameplayReliable, b"native")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client_events = Vec::new();
+        while Instant::now() < deadline
+            && !client_events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Message { .. }))
+        {
+            client.poll(0, &mut client_events);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client_events.iter().any(|e| matches!(
+                e,
+                TransportEvent::Message { payload, .. } if payload == b"native"
+            )),
+            "{client_events:?}"
+        );
     }
 }

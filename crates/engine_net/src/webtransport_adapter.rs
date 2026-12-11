@@ -5,8 +5,13 @@
 //! - Enforces `https://` URLs (fail-closed against plaintext `http://`/`ws://`).
 //! - Supports optional `serverCertificateHashes` SHA-256 leaf pinning for local 13-day ECDSA
 //!   development certificates.
-//! - Maps unreliable lanes onto WebTransport datagrams (dropping stale packets before enqueue
-//!   when congested) and reliable lanes onto framed streams with 1-byte `Lane::to_wire()` headers.
+//! - Maps unreliable lanes onto WebTransport datagrams `[lane][payload]` and reliable lanes onto
+//!   one unidirectional stream per message `[lane][len u32 LE][payload]`, the framing of the
+//!   native `patina-1` QUIC adapter and the server in `webtransport_server`. Like the native
+//!   adapter, separate reliable messages are not ordered relative to each other.
+//! - Bounds what the server can make it hold: datagrams above the cap are dropped, at most
+//!   8 incoming streams are read at once, a stream longer than its declared message is cancelled,
+//!   and the inbound queue holds at most 4096 events.
 //! - On non-browser targets, validates configuration and fails closed with an explicit error
 //!   directing callers to native QUIC or `WsFallbackAdapter`.
 #![forbid(unsafe_code)]
@@ -116,7 +121,18 @@ impl WebTransportConfig {
 struct SharedWtQueues {
     ready: bool,
     closed: bool,
+    /// The browser's datagram size limit minus the lane byte, once the session is ready.
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        allow(dead_code)
+    )]
+    max_datagram_payload: Option<usize>,
     events: VecDeque<TransportEvent>,
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        allow(dead_code)
+    )]
+    dropped_inbound: u64,
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -133,6 +149,277 @@ mod browser_handles {
         pub(super) static HANDLES: RefCell<BTreeMap<u64, BrowserWtHandle>> =
             const { RefCell::new(BTreeMap::new()) };
         pub(super) static NEXT_ID: RefCell<u64> = const { RefCell::new(1) };
+    }
+}
+
+/// Promise-driven session tasks. Each runs on the page's event loop and only touches the shared
+/// queue, so the adapter itself stays synchronous.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod browser {
+    use super::{SharedWtQueues, browser_handles::HANDLES};
+    use crate::lock_or_recover;
+    use crate::traits::{Lane, MAX_RELIABLE_MESSAGE_BYTES, PeerId, TransportEvent};
+    use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+    /// Inbound events held before `poll`; newer messages are dropped past this.
+    const MAX_INBOUND_EVENTS: usize = 4096;
+    /// Server-opened streams read at once; more are cancelled.
+    const MAX_INCOMING_STREAMS: u32 = 8;
+    /// `[lane u8][len u32 LE]`
+    const RELIABLE_HEADER_BYTES: usize = 5;
+
+    fn get(target: &JsValue, key: &str) -> Result<JsValue, JsValue> {
+        Reflect::get(target, &JsValue::from_str(key))
+    }
+
+    fn call(target: &JsValue, method: &str, arg: Option<&JsValue>) -> Result<JsValue, JsValue> {
+        let function: Function = get(target, method)?.dyn_into()?;
+        match arg {
+            Some(arg) => function.call1(target, arg),
+            None => function.call0(target),
+        }
+    }
+
+    async fn settle(promise: JsValue) -> Result<JsValue, JsValue> {
+        JsFuture::from(promise.dyn_into::<Promise>()?).await
+    }
+
+    /// One `reader.read()`: `Ok(None)` at the end of the stream.
+    async fn read(reader: &JsValue) -> Result<Option<JsValue>, JsValue> {
+        let result = settle(call(reader, "read", None)?).await?;
+        if get(&result, "done")?.as_bool() == Some(true) {
+            return Ok(None);
+        }
+        get(&result, "value").map(Some)
+    }
+
+    fn push(shared: &Mutex<SharedWtQueues>, event: TransportEvent) {
+        let mut g = lock_or_recover(shared);
+        if matches!(event, TransportEvent::Message { .. }) && g.events.len() >= MAX_INBOUND_EVENTS {
+            g.dropped_inbound = g.dropped_inbound.saturating_add(1);
+            return;
+        }
+        g.events.push_back(event);
+    }
+
+    fn report_closed(shared: &Mutex<SharedWtQueues>, reason: String) {
+        let mut g = lock_or_recover(shared);
+        if g.closed {
+            return;
+        }
+        g.closed = true;
+        g.ready = false;
+        g.events.push_back(TransportEvent::Disconnected {
+            peer: PeerId(1),
+            reason,
+        });
+    }
+
+    /// Wait for `ready`, start the readers, then report the session's end.
+    pub(super) fn spawn_session(
+        handle_id: u64,
+        wt: Object,
+        shared: Arc<Mutex<SharedWtQueues>>,
+        remote_label: String,
+        max_datagram_bytes: usize,
+    ) {
+        let wt: JsValue = wt.into();
+        spawn_local(async move {
+            let ready = match get(&wt, "ready") {
+                Ok(ready) => settle(ready).await,
+                Err(e) => Err(e),
+            };
+            if let Err(err) = ready {
+                report_closed(
+                    &shared,
+                    format!("WebTransport ready failed (fall back to wss://): {err:?}"),
+                );
+                return;
+            }
+            let datagrams = get(&wt, "datagrams").ok();
+            let writer = datagrams
+                .as_ref()
+                .and_then(|d| get(d, "writable").ok())
+                .and_then(|w| call(&w, "getWriter", None).ok())
+                .and_then(|w| w.dyn_into::<Object>().ok());
+            let browser_limit = datagrams
+                .as_ref()
+                .and_then(|d| get(d, "maxDatagramSize").ok())
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 65_536.0)
+                // The filter bounds the value, so the cast cannot truncate.
+                .map(|v| v as usize - 1);
+            HANDLES.with(|map| {
+                if let Some(handle) = map.borrow_mut().get_mut(&handle_id) {
+                    handle.datagram_writer = writer;
+                }
+            });
+            {
+                let mut g = lock_or_recover(&shared);
+                if g.closed {
+                    return;
+                }
+                g.ready = true;
+                g.max_datagram_payload =
+                    Some(browser_limit.map_or(max_datagram_bytes, |b| b.min(max_datagram_bytes)));
+                g.events.push_back(TransportEvent::Connected {
+                    peer: PeerId(1),
+                    remote_label,
+                });
+            }
+            if let Some(datagrams) = datagrams {
+                spawn_local(read_datagrams(
+                    datagrams,
+                    Arc::clone(&shared),
+                    max_datagram_bytes,
+                ));
+            }
+            spawn_local(read_incoming_streams(wt.clone(), Arc::clone(&shared)));
+            let reason = match get(&wt, "closed") {
+                Ok(closed) => match settle(closed).await {
+                    Ok(info) => format!(
+                        "WebTransport session closed: {}",
+                        get(&info, "reason")
+                            .ok()
+                            .and_then(|r| r.as_string())
+                            .unwrap_or_default()
+                    ),
+                    Err(err) => format!("WebTransport session failed: {err:?}"),
+                },
+                Err(err) => format!("WebTransport session failed: {err:?}"),
+            };
+            report_closed(&shared, reason);
+        });
+    }
+
+    async fn read_datagrams(datagrams: JsValue, shared: Arc<Mutex<SharedWtQueues>>, cap: usize) {
+        let Ok(reader) = get(&datagrams, "readable").and_then(|r| call(&r, "getReader", None))
+        else {
+            return;
+        };
+        while let Ok(Some(chunk)) = read(&reader).await {
+            let Ok(chunk) = chunk.dyn_into::<Uint8Array>() else {
+                continue;
+            };
+            let bytes = chunk.to_vec();
+            let Some((&lane, payload)) = bytes.split_first() else {
+                continue;
+            };
+            if payload.len() > cap {
+                continue;
+            }
+            if let Some(lane) = Lane::from_wire(lane) {
+                push(
+                    &shared,
+                    TransportEvent::Message {
+                        peer: PeerId(1),
+                        lane,
+                        payload: payload.to_vec(),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn read_incoming_streams(wt: JsValue, shared: Arc<Mutex<SharedWtQueues>>) {
+        let Ok(reader) =
+            get(&wt, "incomingUnidirectionalStreams").and_then(|s| call(&s, "getReader", None))
+        else {
+            return;
+        };
+        let in_progress = Rc::new(Cell::new(0u32));
+        while let Ok(Some(stream)) = read(&reader).await {
+            if in_progress.get() >= MAX_INCOMING_STREAMS {
+                let _ = call(&stream, "cancel", None);
+                continue;
+            }
+            in_progress.set(in_progress.get() + 1);
+            let in_progress = Rc::clone(&in_progress);
+            let shared = Arc::clone(&shared);
+            spawn_local(async move {
+                if let Some((lane, payload)) = read_message(&stream).await {
+                    push(
+                        &shared,
+                        TransportEvent::Message {
+                            peer: PeerId(1),
+                            lane,
+                            payload,
+                        },
+                    );
+                }
+                in_progress.set(in_progress.get().saturating_sub(1));
+            });
+        }
+    }
+
+    /// Read one `[lane][len u32 LE][payload]` message; anything malformed or oversized is dropped.
+    async fn read_message(stream: &JsValue) -> Option<(Lane, Vec<u8>)> {
+        let reader = call(stream, "getReader", None).ok()?;
+        let mut bytes = Vec::new();
+        let mut expected: Option<usize> = None;
+        while let Some(chunk) = read(&reader).await.ok()? {
+            bytes.extend_from_slice(&chunk.dyn_into::<Uint8Array>().ok()?.to_vec());
+            if expected.is_none() && bytes.len() >= RELIABLE_HEADER_BYTES {
+                let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                let len = usize::try_from(len).ok()?;
+                if len > MAX_RELIABLE_MESSAGE_BYTES {
+                    let _ = call(&reader, "cancel", None);
+                    return None;
+                }
+                expected = Some(RELIABLE_HEADER_BYTES + len);
+            }
+            if bytes.len() > expected.unwrap_or(RELIABLE_HEADER_BYTES + MAX_RELIABLE_MESSAGE_BYTES)
+            {
+                let _ = call(&reader, "cancel", None);
+                return None;
+            }
+        }
+        if Some(bytes.len()) != expected {
+            return None;
+        }
+        let lane = Lane::from_wire(bytes[0])?;
+        Some((lane, bytes.split_off(RELIABLE_HEADER_BYTES)))
+    }
+
+    /// Queue one datagram; the write's promise is awaited so a rejection is handled.
+    pub(super) fn send_datagram(writer: &Object, framed: &[u8]) -> bool {
+        let chunk = Uint8Array::from(framed);
+        match call(writer, "write", Some(&chunk)) {
+            Ok(promise) => {
+                spawn_local(async move {
+                    let _ = settle(promise).await;
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Send one reliable message on its own unidirectional stream.
+    pub(super) fn send_reliable(wt: JsValue, framed: Vec<u8>) {
+        spawn_local(async move {
+            let Ok(created) = call(&wt, "createUnidirectionalStream", None) else {
+                return;
+            };
+            let Ok(stream) = settle(created).await else {
+                return;
+            };
+            let Ok(writer) = call(&stream, "getWriter", None) else {
+                return;
+            };
+            let chunk = Uint8Array::from(framed.as_slice());
+            if let Ok(written) = call(&writer, "write", Some(&chunk))
+                && settle(written).await.is_ok()
+                && let Ok(closed) = call(&writer, "close", None)
+            {
+                let _ = settle(closed).await;
+            }
+        });
     }
 }
 
@@ -190,8 +477,8 @@ impl WebTransportAdapter {
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     fn connect_browser(config: WebTransportConfig) -> Result<Self, NetError> {
         use browser_handles::{BrowserWtHandle, HANDLES, NEXT_ID};
-        use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
-        use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+        use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+        use wasm_bindgen::{JsCast, JsValue};
 
         let global = js_sys::global();
         let ctor = Reflect::get(&global, &JsValue::from_str("WebTransport"))
@@ -254,50 +541,13 @@ impl WebTransportAdapter {
         });
 
         let shared = Arc::new(Mutex::new(SharedWtQueues::default()));
-        if let Ok(ready_val) = Reflect::get(&wt_obj, &JsValue::from_str("ready"))
-            && let Ok(ready_promise) = ready_val.dyn_into::<Promise>()
-        {
-            let shared_ok = Arc::clone(&shared);
-            let wt_ok = wt_obj.clone();
-            let remote = config.url.clone();
-            let on_ready = Closure::once(move |_val: JsValue| {
-                let mut writer_opt = None;
-                if let Ok(dgrams) = Reflect::get(&wt_ok, &JsValue::from_str("datagrams"))
-                    && let Ok(writable) = Reflect::get(&dgrams, &JsValue::from_str("writable"))
-                    && let Ok(get_writer) = Reflect::get(&writable, &JsValue::from_str("getWriter"))
-                    && let Ok(func) = get_writer.dyn_into::<Function>()
-                    && let Ok(writer) = func.call0(&writable)
-                    && let Ok(writer_obj) = writer.dyn_into::<Object>()
-                {
-                    writer_opt = Some(writer_obj);
-                }
-                HANDLES.with(|map| {
-                    if let Some(h) = map.borrow_mut().get_mut(&handle_id) {
-                        h.datagram_writer = writer_opt;
-                    }
-                });
-                let mut g = lock_or_recover(&shared_ok);
-                if !g.closed {
-                    g.ready = true;
-                    g.events.push_back(TransportEvent::Connected {
-                        peer: PeerId(1),
-                        remote_label: remote,
-                    });
-                }
-            });
-            let shared_err = Arc::clone(&shared);
-            let on_err = Closure::once(move |err: JsValue| {
-                let mut g = lock_or_recover(&shared_err);
-                g.closed = true;
-                g.events.push_back(TransportEvent::Disconnected {
-                    peer: PeerId(1),
-                    reason: format!("WebTransport ready failed (fall back to wss://): {err:?}"),
-                });
-            });
-            let _ = ready_promise.then2(&on_ready, &on_err);
-            on_ready.forget();
-            on_err.forget();
-        }
+        browser::spawn_session(
+            handle_id,
+            wt_obj,
+            Arc::clone(&shared),
+            config.url.clone(),
+            config.max_datagram_bytes,
+        );
 
         Ok(Self {
             handle_id,
@@ -349,39 +599,59 @@ impl TransportAdapter for WebTransportAdapter {
             });
         }
 
-        let ready = {
+        let (ready, browser_cap) = {
             let g = lock_or_recover(&self.shared);
-            g.ready && !g.closed
+            (g.ready && !g.closed, g.max_datagram_payload)
         };
         if !ready {
             return Err(NetError::Disconnected { peer });
+        }
+        if !lane.is_reliable()
+            && let Some(browser_cap) = browser_cap
+            && payload.len() > browser_cap
+        {
+            return Err(NetError::PayloadTooLarge {
+                lane,
+                size: payload.len(),
+                cap: browser_cap,
+            });
         }
 
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         {
             use browser_handles::HANDLES;
-            use js_sys::{Function, Reflect, Uint8Array};
-            use wasm_bindgen::{JsCast, JsValue};
 
-            let mut framed = Vec::with_capacity(1 + payload.len());
-            framed.push(lane.to_wire());
-            framed.extend_from_slice(payload);
+            let framed = if lane.is_reliable() {
+                let len = u32::try_from(payload.len()).map_err(|_| NetError::PayloadTooLarge {
+                    lane,
+                    size: payload.len(),
+                    cap: MAX_RELIABLE_MESSAGE_BYTES,
+                })?;
+                let mut framed = Vec::with_capacity(5 + payload.len());
+                framed.push(lane.to_wire());
+                framed.extend_from_slice(&len.to_le_bytes());
+                framed.extend_from_slice(payload);
+                framed
+            } else {
+                let mut framed = Vec::with_capacity(1 + payload.len());
+                framed.push(lane.to_wire());
+                framed.extend_from_slice(payload);
+                framed
+            };
             let sent = HANDLES.with(|map| {
                 let borrow = map.borrow();
                 let Some(handle) = borrow.get(&self.handle_id) else {
                     return false;
                 };
-                let Some(writer) = handle.datagram_writer.as_ref() else {
-                    return false;
-                };
-                let arr = Uint8Array::from(framed.as_slice());
-                let Some(write_fn) = Reflect::get(writer, &JsValue::from_str("write"))
-                    .ok()
-                    .and_then(|v| v.dyn_into::<Function>().ok())
-                else {
-                    return false;
-                };
-                write_fn.call1(writer, &arr).is_ok()
+                if lane.is_reliable() {
+                    browser::send_reliable(handle.wt.clone().into(), framed.clone());
+                    true
+                } else {
+                    handle
+                        .datagram_writer
+                        .as_ref()
+                        .is_some_and(|writer| browser::send_datagram(writer, &framed))
+                }
             });
             if !sent {
                 return Err(NetError::Disconnected { peer });
@@ -390,7 +660,7 @@ impl TransportAdapter for WebTransportAdapter {
             self.stats.bytes_sent = self
                 .stats
                 .bytes_sent
-                .saturating_add(u64::try_from(framed.len()).unwrap_or(0));
+                .saturating_add(u64::try_from(framed.len()).unwrap_or(u64::MAX));
             Ok(())
         }
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -419,12 +689,15 @@ impl TransportAdapter for WebTransportAdapter {
             });
         }
         let mut g = lock_or_recover(&self.shared);
+        let was_closed = g.closed;
         g.closed = true;
         g.ready = false;
-        g.events.push_back(TransportEvent::Disconnected {
-            peer,
-            reason: reason.to_owned(),
-        });
+        if !was_closed {
+            g.events.push_back(TransportEvent::Disconnected {
+                peer,
+                reason: reason.to_owned(),
+            });
+        }
     }
 
     fn security(&self) -> TransportSecurity {

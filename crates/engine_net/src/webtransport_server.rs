@@ -1,0 +1,376 @@
+//! Server side of WebTransport over HTTP/3 for browsers, on the same QUIC endpoint and UDP socket
+//! as native `patina-1` peers (`#![forbid(unsafe_code)]`, native only).
+//!
+//! A browser connection negotiates ALPN `h3`, opens one WebTransport session with an extended
+//! CONNECT to the configured path from an allowed origin, and then becomes an ordinary peer:
+//! - unreliable lanes travel as HTTP datagrams `[quarter session id][lane][payload]`;
+//! - reliable lanes travel as WebTransport unidirectional streams
+//!   `[0x54][session id][lane u8][len u32 LE][payload]`, one message per stream, the same inner
+//!   framing as `patina-1`.
+//!
+//! `web-transport-proto` (pinned) encodes SETTINGS and decodes the CONNECT request and capsules;
+//! stream typing, session checks and limits live here. Chromium still negotiates WebTransport
+//! draft-02, which the SETTINGS sent here also advertise.
+#![forbid(unsafe_code)]
+
+use crate::traits::NetError;
+use bytes::{BufMut, Bytes, BytesMut};
+use web_transport_proto::http::StatusCode;
+use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, VarInt};
+
+/// ALPN for HTTP/3.
+pub const ALPN_H3: &[u8] = b"h3";
+
+/// HTTP/3 control stream.
+const STREAM_CONTROL: u64 = 0x00;
+const STREAM_QPACK_ENCODER: u64 = 0x02;
+const STREAM_QPACK_DECODER: u64 = 0x03;
+/// WebTransport unidirectional stream.
+pub(crate) const STREAM_WEBTRANSPORT_UNI: u64 = 0x54;
+const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+/// Unidirectional streams an HTTP/3 peer keeps open for itself: control and the two QPACK streams.
+pub(crate) const H3_CONTROL_STREAMS: u32 = 3;
+/// HTTP/3 application error codes used when closing browser connections.
+const H3_NO_ERROR: u32 = 0x100;
+pub(crate) const H3_REQUEST_REJECTED: u32 = 0x10b;
+const H3_FRAME_DATA: u64 = 0x00;
+/// The protocol's limit on a close reason.
+const MAX_CLOSE_REASON_BYTES: usize = 1024;
+/// How long a server-side close waits for the browser to acknowledge the close capsule.
+const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Which browser sessions the server accepts.
+#[derive(Clone, Debug)]
+pub struct WebTransportServerConfig {
+    /// Request path of the session, e.g. `/patina`.
+    pub path: String,
+    /// Page origins allowed to open a session, e.g. `https://game.example`. `*` allows any origin;
+    /// use it only for local development.
+    pub allowed_origins: Vec<String>,
+}
+
+impl WebTransportServerConfig {
+    fn allows_origin(&self, origin: Option<&str>) -> bool {
+        self.allowed_origins
+            .iter()
+            .any(|allowed| allowed == "*" || Some(allowed.as_str()) == origin)
+    }
+}
+
+/// An accepted session. Dropping `connect_send` or `control` ends it; [`watch_session`] keeps
+/// them for the session's life.
+pub(crate) struct AcceptedSession {
+    pub session_id: u64,
+    pub origin: Option<String>,
+    pub path: String,
+    connect_send: quinn::SendStream,
+    connect_recv: quinn::RecvStream,
+    control: quinn::SendStream,
+}
+
+fn varint(value: u64) -> Result<VarInt, NetError> {
+    VarInt::from_u64(value).map_err(|_| NetError::Malformed {
+        reason: format!("{value} does not fit a QUIC varint"),
+    })
+}
+
+/// Send SETTINGS, read the extended CONNECT, check path and origin, and answer it.
+pub(crate) async fn accept_session(
+    conn: &quinn::Connection,
+    config: &WebTransportServerConfig,
+) -> Result<AcceptedSession, NetError> {
+    let mut control = conn.open_uni().await.map_err(|e| NetError::Rejected {
+        code: "webtransport_control_stream",
+        detail: e.to_string(),
+    })?;
+    let mut settings = Settings::default();
+    settings.enable_webtransport(1);
+    let mut buf = BytesMut::new();
+    settings.encode(&mut buf);
+    control
+        .write_all(&buf)
+        .await
+        .map_err(|e| NetError::Rejected {
+            code: "webtransport_settings",
+            detail: e.to_string(),
+        })?;
+
+    let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| NetError::Rejected {
+        code: "webtransport_no_connect",
+        detail: e.to_string(),
+    })?;
+    let request = ConnectRequest::read(&mut recv)
+        .await
+        .map_err(|e| NetError::Malformed {
+            reason: format!("invalid WebTransport CONNECT: {e}"),
+        })?;
+    let origin = request
+        .headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let path = request.url.path().to_owned();
+    let refusal = if path != config.path {
+        Some((StatusCode::NOT_FOUND, "webtransport_unknown_path"))
+    } else if !config.allows_origin(origin.as_deref()) {
+        Some((StatusCode::FORBIDDEN, "webtransport_origin_refused"))
+    } else {
+        None
+    };
+    let mut response = BytesMut::new();
+    ConnectResponse::new(refusal.map_or(StatusCode::OK, |(status, _)| status))
+        .encode(&mut response)
+        .map_err(|e| NetError::Malformed {
+            reason: format!("failed to encode CONNECT response: {e}"),
+        })?;
+    send.write_all(&response)
+        .await
+        .map_err(|e| NetError::Rejected {
+            code: "webtransport_connect_response",
+            detail: e.to_string(),
+        })?;
+    if let Some((_, code)) = refusal {
+        // Let the refusal reach the browser before the caller closes the connection.
+        let _ = send.finish();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), send.stopped()).await;
+        return Err(NetError::Rejected {
+            code,
+            detail: format!("path {path:?}, origin {origin:?}"),
+        });
+    }
+    Ok(AcceptedSession {
+        session_id: u64::from(recv.id()),
+        origin,
+        path,
+        connect_send: send,
+        connect_recv: recv,
+        control,
+    })
+}
+
+enum SessionEnd {
+    Remote(String),
+    Local(String),
+}
+
+/// Keep an accepted session open until either side ends it, then close the connection.
+///
+/// Sending a reason on the returned channel closes the session from the server: the browser
+/// receives `CLOSE_WEBTRANSPORT_SESSION` with that reason before the connection closes.
+pub(crate) fn watch_session(
+    conn: quinn::Connection,
+    session: AcceptedSession,
+) -> tokio::sync::mpsc::Sender<String> {
+    let AcceptedSession {
+        mut connect_send,
+        connect_recv,
+        control,
+        ..
+    } = session;
+    let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (end_tx, mut end_rx) = tokio::sync::mpsc::channel::<SessionEnd>(2);
+    let remote_tx = end_tx.clone();
+    let reader = tokio::spawn(async move {
+        let reason = session_closed(connect_recv).await;
+        let _ = remote_tx.send(SessionEnd::Remote(reason)).await;
+    });
+    let forward = tokio::spawn(async move {
+        if let Some(reason) = local_rx.recv().await {
+            let _ = end_tx.send(SessionEnd::Local(reason)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let end = end_rx.recv().await;
+        forward.abort();
+        // The reader keeps the CONNECT stream's receive side open while the close drains;
+        // dropping it earlier would send STOP_SENDING, which browsers treat as a lost session.
+        let reason = match end {
+            Some(SessionEnd::Local(reason)) => {
+                let frame = close_capsule_frame(0, &reason);
+                let _ = tokio::time::timeout(CLOSE_DRAIN, async {
+                    if let Ok(frame) = frame
+                        && connect_send.write_all(&frame).await.is_ok()
+                        && connect_send.finish().is_ok()
+                    {
+                        let _ = connect_send.stopped().await;
+                    }
+                })
+                .await;
+                reason
+            }
+            Some(SessionEnd::Remote(reason)) => reason,
+            None => "WebTransport session ended".into(),
+        };
+        reader.abort();
+        drop(control);
+        conn.close(H3_NO_ERROR.into(), reason.as_bytes());
+    });
+    local_tx
+}
+
+/// A `CLOSE_WEBTRANSPORT_SESSION` capsule inside an HTTP/3 DATA frame, with the reason cut to the
+/// protocol's 1024 bytes on a character boundary.
+fn close_capsule_frame(code: u32, reason: &str) -> Result<BytesMut, NetError> {
+    let mut end = reason.len().min(MAX_CLOSE_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capsule = BytesMut::new();
+    web_transport_proto::Capsule::CloseWebTransportSession {
+        code,
+        reason: reason[..end].to_owned(),
+    }
+    .encode(&mut capsule);
+    let mut frame = BytesMut::with_capacity(capsule.len() + 9);
+    varint(H3_FRAME_DATA)?.encode(&mut frame);
+    varint(
+        u64::try_from(capsule.len()).map_err(|_| NetError::Malformed {
+            reason: "close capsule length does not fit u64".into(),
+        })?,
+    )?
+    .encode(&mut frame);
+    frame.extend_from_slice(&capsule);
+    Ok(frame)
+}
+
+/// Wait until the browser closes the session (close capsule or end of the CONNECT stream).
+async fn session_closed(recv: quinn::RecvStream) -> String {
+    let mut capsules = web_transport_proto::Http3CapsuleReader::new(recv);
+    loop {
+        match capsules.read().await {
+            Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason })) => {
+                return format!("WebTransport session closed ({code}: {reason})");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return "WebTransport CONNECT stream ended".into(),
+            Err(e) => return format!("WebTransport capsule error: {e}"),
+        }
+    }
+}
+
+/// Strip the quarter-session-id prefix of an HTTP datagram belonging to `session_id`.
+pub(crate) fn datagram_payload(datagram: &Bytes, session_id: u64) -> Option<Bytes> {
+    let mut rest = &datagram[..];
+    let quarter = VarInt::decode(&mut rest).ok()?.into_inner();
+    if quarter.checked_mul(4)? != session_id {
+        return None;
+    }
+    let offset = datagram.len() - rest.len();
+    Some(datagram.slice(offset..))
+}
+
+/// Prefix `payload` (lane byte first) with the session's quarter id.
+pub(crate) fn datagram_frame(session_id: u64, payload: &[u8]) -> Result<Bytes, NetError> {
+    let mut frame = BytesMut::with_capacity(payload.len() + 8);
+    varint(session_id / 4)?.encode(&mut frame);
+    frame.put_slice(payload);
+    Ok(frame.freeze())
+}
+
+/// Header of a server-opened WebTransport unidirectional stream for `session_id`.
+pub(crate) fn uni_stream_header(session_id: u64) -> Result<BytesMut, NetError> {
+    let mut header = BytesMut::with_capacity(16);
+    varint(STREAM_WEBTRANSPORT_UNI)?.encode(&mut header);
+    varint(session_id)?.encode(&mut header);
+    Ok(header)
+}
+
+/// What an incoming unidirectional stream on an HTTP/3 connection carries.
+pub(crate) enum IncomingUni {
+    /// A WebTransport stream of this session, positioned at the Patina message.
+    Message(quinn::RecvStream),
+    /// HTTP/3 control or QPACK stream; read and discarded.
+    Drain(quinn::RecvStream),
+    /// Anything else was refused.
+    Refused,
+}
+
+/// Read a stream's type (and session id) and classify it.
+pub(crate) async fn classify_uni(mut recv: quinn::RecvStream, session_id: u64) -> IncomingUni {
+    let Ok(kind) = VarInt::read(&mut recv).await else {
+        return IncomingUni::Refused;
+    };
+    match kind.into_inner() {
+        STREAM_WEBTRANSPORT_UNI => match VarInt::read(&mut recv).await {
+            Ok(id) if id.into_inner() == session_id => IncomingUni::Message(recv),
+            _ => {
+                let _ = recv.stop(quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR));
+                IncomingUni::Refused
+            }
+        },
+        STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => IncomingUni::Drain(recv),
+        _ => {
+            let _ = recv.stop(quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR));
+            IncomingUni::Refused
+        }
+    }
+}
+
+/// Discard a long-lived HTTP/3 stream's bytes without buffering them.
+pub(crate) async fn drain(mut recv: quinn::RecvStream) {
+    let mut sink = [0u8; 512];
+    while let Ok(Some(_)) = recv.read(&mut sink).await {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datagram_prefix_round_trips_and_rejects_other_sessions() {
+        let frame = datagram_frame(8, &[2, 7, 7]).unwrap();
+        assert_eq!(&frame[..], &[2, 2, 7, 7]);
+        assert_eq!(&datagram_payload(&frame, 8).unwrap()[..], &[2, 7, 7]);
+        assert!(datagram_payload(&frame, 0).is_none());
+        assert!(datagram_payload(&Bytes::new(), 0).is_none());
+        // A two-byte varint quarter id (session 256 -> quarter 64).
+        let wide = datagram_frame(256, &[3]).unwrap();
+        assert_eq!(&wide[..], &[0x40, 64, 3]);
+        assert_eq!(&datagram_payload(&wide, 256).unwrap()[..], &[3]);
+    }
+
+    #[test]
+    fn origins_are_matched_exactly_unless_any_is_allowed() {
+        let config = WebTransportServerConfig {
+            path: "/patina".into(),
+            allowed_origins: vec!["https://game.example".into()],
+        };
+        assert!(config.allows_origin(Some("https://game.example")));
+        assert!(!config.allows_origin(Some("https://evil.example")));
+        assert!(!config.allows_origin(None));
+        let any = WebTransportServerConfig {
+            allowed_origins: vec!["*".into()],
+            ..config
+        };
+        assert!(any.allows_origin(None));
+    }
+
+    #[test]
+    fn close_capsule_is_framed_as_http3_data_and_caps_the_reason() {
+        let frame = close_capsule_frame(7, "bye").unwrap();
+        // DATA frame of 10 bytes: capsule type 0x2843 (2-byte varint 0x6843), length 7, code, reason.
+        assert_eq!(
+            &frame[..],
+            &[0x00, 10, 0x68, 0x43, 7, 0, 0, 0, 7, b'b', b'y', b'e']
+        );
+        let long = "\u{e9}".repeat(600); // 1200 bytes of two-byte characters
+        let frame = close_capsule_frame(0, &long).unwrap();
+        let mut rest = &frame[..];
+        assert_eq!(
+            VarInt::decode(&mut rest).unwrap().into_inner(),
+            H3_FRAME_DATA
+        );
+        let len = VarInt::decode(&mut rest).unwrap().into_inner();
+        assert_eq!(usize::try_from(len).unwrap(), rest.len());
+        let capsule = web_transport_proto::Capsule::decode(&mut rest).unwrap();
+        let web_transport_proto::Capsule::CloseWebTransportSession { reason, .. } = capsule else {
+            panic!("expected a close capsule");
+        };
+        assert_eq!(reason.len(), 1024);
+    }
+
+    #[test]
+    fn uni_stream_header_carries_type_and_session() {
+        assert_eq!(&uni_stream_header(0).unwrap()[..], &[0x40, 0x54, 0]);
+    }
+}
