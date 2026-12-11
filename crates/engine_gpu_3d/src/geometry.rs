@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode};
 use glam::Vec3;
 
-/// Packed 48-byte 3D mesh vertex (`position`, `normal`, `uv`, `tangent` with bitangent sign).
+/// Packed 56-byte 3D mesh vertex (`position`, `normal`, `uv`, `tangent`, `joints_packed`, `weights`).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex3d {
@@ -17,10 +17,14 @@ pub struct Vertex3d {
     pub uv: [f32; 2],
     /// Unit tangent along `+U` (`xyz`) and bitangent handedness sign (`w`: `+1.0` or `-1.0`, `@location(4)`).
     pub tangent: [f32; 4],
+    /// Four 8-bit joint indices packed as `j0 | (j1<<8) | (j2<<16) | (j3<<24)` (`@location(5)`).
+    pub joints_packed: u32,
+    /// Four normalized skinning weights (`Unorm8x4`, `[255, 0, 0, 0]` for rigid meshes, `@location(6)`).
+    pub weights: [u8; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Vertex3d>() == 48);
+    assert!(std::mem::size_of::<Vertex3d>() == 56);
 };
 
 impl Vertex3d {
@@ -28,7 +32,7 @@ impl Vertex3d {
     #[must_use]
     pub fn layout() -> VertexBufferLayout {
         VertexBufferLayout {
-            array_stride: 48,
+            array_stride: 56,
             step_mode: VertexStepMode::Vertex,
             attributes: vec![
                 VertexAttribute {
@@ -50,6 +54,16 @@ impl Vertex3d {
                     offset: 32,
                     shader_location: 4,
                     format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
                 },
             ],
         }
@@ -105,6 +119,8 @@ pub fn generate_uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData3d 
                     crate::camera3d::f64_to_f32_camera_rel(v),
                 ],
                 tangent: [tx, 0.0, tz, 1.0],
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
             });
         }
     }
@@ -210,6 +226,8 @@ pub fn generate_box(half_extents: [f32; 3]) -> MeshData3d {
                 normal: *normal,
                 uv: *uv,
                 tangent,
+                joints_packed: 0,
+                weights: [255, 0, 0, 0],
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -240,6 +258,8 @@ pub fn generate_ground_plane(half_x: f32, half_z: f32) -> MeshData3d {
             normal: n,
             uv,
             tangent,
+            joints_packed: 0,
+            weights: [255, 0, 0, 0],
         })
         .collect();
     let indices = vec![0, 1, 2, 0, 2, 3];

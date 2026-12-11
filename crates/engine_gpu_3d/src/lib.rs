@@ -14,13 +14,14 @@
 //!     maps driven through `engine_gpu::TextureTable`: `NativeBindingArray` binds all material
 //!     textures in 1 bind-group switch on `Tier3NativeModern`, while `WebGpuBounded` and
 //!     `CompatBatched` lower identically on WebGPU/WebGL2/GL.
-//!   - Tangent-space normal mapping using glTF 2.0-standard 48-byte `Vertex3d` tangents.
+//! - **Hardened zero-dependency glTF 2.0 `.glb` importer/encoder + GPU skeletal skinning:**
+//!   - Linear-blend skinning (`MAX_JOINTS_3D = 64`) deforms vertices, normals, and tangents
+//!     identically across directional shadow depth, Forward+ PBR+Cel, and Cel ink outlines.
+//!   - Deterministic TRS + quaternion SLERP skeletal keyframe playback (`Skeleton3d`, `AnimationClip3d`).
 //! - **Negotiated MSAA 4× HDR Forward Resolve:** automatically resolves 4× multisampled
 //!   `Rgba16Float` HDR into single-sample HDR for Bloom + Tonemap when `max_msaa_samples_hdr >= 4`.
 //! - **Coarse removable `RenderFeature` plugins (`RenderFeatureRegistry`):**
-//!   - [`DirectionalShadow3dFeature`]: 2×2 hardware PCF directional shadow map.
-//!   - [`CelOutline3dFeature`]: inverted-hull (`CullMode::Front`) stylized ink outlines.
-//!   - [`HdrBloom3dFeature`]: half-resolution bright-extract + separable 9-tap Gaussian bloom.
+//!   - [`DirectionalShadow3dFeature`], [`CelOutline3dFeature`], [`HdrBloom3dFeature`].
 //! - **Live [`DebugView3d`] modes:** `Lit`, `Albedo`, `WorldNormal`, `ClusterHeatmap`, `ShadowFactor`.
 
 #![forbid(unsafe_code)]
@@ -36,7 +37,9 @@
 pub mod camera3d;
 pub mod cluster;
 pub mod geometry;
+pub mod gltf_glb;
 pub mod renderer3d;
+pub mod skinning;
 pub mod textures;
 
 pub use camera3d::{Camera3d, DirectionalLight3d, PointLight3d, normal_matrix_from_model};
@@ -46,6 +49,10 @@ pub use cluster::{
     PointLightTable3d, assign_clusters_cpu, cluster_index,
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
+pub use gltf_glb::{
+    GlbAsset3d, GlbError, GlbPrimitive3d, MAX_GLB_BYTES, MAX_GLB_INDICES, MAX_GLB_JSON_BYTES,
+    MAX_GLB_VERTICES, encode_glb, parse_glb,
+};
 pub use renderer3d::{
     BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL, CelOutline3dFeature,
     CoreForwardPlus3dFeature, DebugView3d, DirectionalShadow3dFeature, DrawItem3d,
@@ -54,6 +61,10 @@ pub use renderer3d::{
     Material3d, MaterialTexturesHandle3d, MeshHandle3d, ObjectTable3d, ObjectUniform3d, Renderer3d,
     Renderer3dConfig, Scene3d, ShadingStyle3d, SkyUniform3d, Tonemap3dFeature, TonemapMode,
     TonemapUniform3d, cross_width_golden_digest,
+};
+pub use skinning::{
+    AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
+    SkinPalette3d, generate_articulated_pillar, pack_joint_indices, pack_joint_weights,
 };
 pub use textures::{
     PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,

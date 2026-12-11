@@ -28,6 +28,7 @@ use crate::cluster::{
     assign_clusters_cpu,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
+use crate::skinning::SkinPalette3d;
 use crate::textures::PbrTextureSet;
 
 /// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`13,312` bytes UBO).
@@ -439,6 +440,8 @@ pub struct DrawItem3d {
     pub material: Material3d,
     /// Whether this object writes into the directional shadow map.
     pub casts_shadow: bool,
+    /// Optional base joint offset into [`Scene3d::skin_palette`] (`None` = unskinned fast-path).
+    pub skin_joint_base: Option<u32>,
 }
 
 /// Complete 3D frame description rendered by [`Renderer3d`].
@@ -464,6 +467,8 @@ pub struct Scene3d {
     pub bloom_intensity: f32,
     /// Live diagnostic/visualization mode (default [`DebugView3d::Lit`]).
     pub debug_view: DebugView3d,
+    /// GPU skeletal skinning matrix palette shared by shadow, Forward+, and cel outline passes.
+    pub skin_palette: SkinPalette3d,
     /// Local point lights culled by the 3D froxel cluster grid (up to 32).
     pub point_lights: Vec<PointLight3d>,
     /// Mesh draw items (up to 64).
@@ -483,6 +488,7 @@ impl Default for Scene3d {
             bloom_threshold: 0.95,
             bloom_intensity: 0.35,
             debug_view: DebugView3d::Lit,
+            skin_palette: SkinPalette3d::default(),
             point_lights: Vec::new(),
             items: Vec::new(),
         }
@@ -735,16 +741,47 @@ struct ObjectTable3d {
     items: array<ObjectUniform3d, 64>,
 };
 
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
 @group(0) @binding(0) var<uniform> frame: FrameUniform3d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
+
+fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let w_sum = max(weights.x + weights.y + weights.z + weights.w, 1e-4);
+    let wn = weights / w_sum;
+    let j0 = min(base + (joints_packed & 255u), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 255u), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 255u), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 255u), 63u);
+    return skin_palette.joints[j0] * wn.x
+         + skin_palette.joints[j1] * wn.y
+         + skin_palette.joints[j2] * wn.z
+         + skin_palette.joints[j3] * wn.w;
+}
 
 @vertex
 fn vs_shadow(
     @location(0) position: vec3<f32>,
     @location(3) object_index: u32,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
     let idx = min(object_index, 63u);
-    let rel_world = objects.items[idx].model * vec4<f32>(position, 1.0);
+    let obj = objects.items[idx];
+    let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let rel_world = obj.model * (skin_mat * vec4<f32>(position, 1.0));
     return frame.light_view_proj * rel_world;
 }
 
@@ -854,6 +891,10 @@ struct ObjectTable3d {
     items: array<ObjectUniform3d, 64>,
 };
 
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
 @group(0) @binding(0) var<uniform> frame: FrameUniform3d;
 @group(0) @binding(1) var<uniform> light_table: PointLightTable3d;
 "#,
@@ -862,6 +903,7 @@ struct ObjectTable3d {
 @group(0) @binding(3) var shadow_map: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 "#,
             $mat_bindings,
             r#"
@@ -872,6 +914,8 @@ struct VsIn3d {
     @location(2) uv: vec2<f32>,
     @location(3) object_index: u32,
     @location(4) tangent: vec4<f32>,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
 };
 
 struct VsOut3d {
@@ -885,11 +929,39 @@ struct VsOut3d {
     @location(6) world_tangent: vec4<f32>,
 };
 
+fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let w_sum = max(weights.x + weights.y + weights.z + weights.w, 1e-4);
+    let wn = weights / w_sum;
+    let j0 = min(base + (joints_packed & 255u), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 255u), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 255u), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 255u), 63u);
+    return skin_palette.joints[j0] * wn.x
+         + skin_palette.joints[j1] * wn.y
+         + skin_palette.joints[j2] * wn.z
+         + skin_palette.joints[j3] * wn.w;
+}
+
 @vertex
 fn vs_forward(in: VsIn3d) -> VsOut3d {
     let idx = min(in.object_index, 63u);
     let obj = objects.items[idx];
-    let rel_world = obj.model * vec4<f32>(in.position, 1.0);
+    let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, in.joints_packed, in.weights);
+    let skin_rot = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    let skinned_pos = skin_mat * vec4<f32>(in.position, 1.0);
+    let skinned_norm = normalize(skin_rot * in.normal);
+    let skinned_tan = normalize(skin_rot * in.tangent.xyz);
+
+    let rel_world = obj.model * skinned_pos;
     let nmat = mat3x3<f32>(
         obj.normal_c0_metallic.xyz,
         obj.normal_c1_roughness.xyz,
@@ -898,12 +970,12 @@ fn vs_forward(in: VsIn3d) -> VsOut3d {
     var out: VsOut3d;
     out.clip_pos = frame.view_proj * rel_world;
     out.rel_world_pos = rel_world.xyz;
-    out.world_normal = normalize(nmat * in.normal);
+    out.world_normal = normalize(nmat * skinned_norm);
     out.uv = in.uv;
     out.view_pos = (frame.view * rel_world).xyz;
     out.light_clip = frame.light_view_proj * rel_world;
     out.object_index = idx;
-    out.world_tangent = vec4<f32>(normalize(nmat * in.tangent.xyz), in.tangent.w);
+    out.world_tangent = vec4<f32>(normalize(nmat * skinned_tan), in.tangent.w);
     return out;
 }
 "#,
@@ -1264,29 +1336,63 @@ struct ObjectTable3d {
     items: array<ObjectUniform3d, 64>,
 };
 
+struct SkinPalette3d {
+    joints: array<mat4x4<f32>, 64>,
+};
+
 @group(0) @binding(0) var<uniform> frame: FrameUniform3d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
+@group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 
 struct OutlineVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) @interpolate(flat) object_index: u32,
 };
 
+fn eval_skin_matrix(skin_flag: f32, joints_packed: u32, weights: vec4<f32>) -> mat4x4<f32> {
+    if (skin_flag < 0.5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let base = u32(floor(skin_flag + 0.5)) - 1u;
+    let w_sum = max(weights.x + weights.y + weights.z + weights.w, 1e-4);
+    let wn = weights / w_sum;
+    let j0 = min(base + (joints_packed & 255u), 63u);
+    let j1 = min(base + ((joints_packed >> 8u) & 255u), 63u);
+    let j2 = min(base + ((joints_packed >> 16u) & 255u), 63u);
+    let j3 = min(base + ((joints_packed >> 24u) & 255u), 63u);
+    return skin_palette.joints[j0] * wn.x
+         + skin_palette.joints[j1] * wn.y
+         + skin_palette.joints[j2] * wn.z
+         + skin_palette.joints[j3] * wn.w;
+}
+
 @vertex
 fn vs_outline(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(3) object_index: u32,
+    @location(5) joints_packed: u32,
+    @location(6) weights: vec4<f32>,
 ) -> OutlineVsOut {
     let idx = min(object_index, 63u);
     let obj = objects.items[idx];
-    let rel_world = (obj.model * vec4<f32>(position, 1.0)).xyz;
+    let skin_mat = eval_skin_matrix(obj.uv_normal_params.w, joints_packed, weights);
+    let skin_rot = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    let skinned_pos = skin_mat * vec4<f32>(position, 1.0);
+    let skinned_norm = normalize(skin_rot * normal);
+
+    let rel_world = (obj.model * skinned_pos).xyz;
     let nmat = mat3x3<f32>(
         obj.normal_c0_metallic.xyz,
         obj.normal_c1_roughness.xyz,
         obj.normal_c2_checker.xyz,
     );
-    let world_n = normalize(nmat * normal);
+    let world_n = normalize(nmat * skinned_norm);
     let dist = length(rel_world);
     let width = max(obj.cel_params.w, 0.0) * clamp(dist * 0.16, 0.55, 2.2);
     let extruded = rel_world + world_n * width;
@@ -1619,6 +1725,7 @@ pub struct Renderer3d {
     light_table_buf: BufferHandle,
     cluster_masks_buf: BufferHandle,
     object_table_buf: BufferHandle,
+    skin_palette_buf: BufferHandle,
     sky_uniform_buf: BufferHandle,
     tonemap_uniform_buf: BufferHandle,
     instance_ring: DynamicBufferRing,
@@ -1952,6 +2059,11 @@ impl Renderer3d {
             BufferUsage::UNIFORM,
             bytemuck::bytes_of(&ObjectTable3d::default()),
         )?;
+        let skin_palette_buf = gpu.create_buffer_init(
+            "skin_palette_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&SkinPalette3d::default()),
+        )?;
         let sky_uniform_buf = gpu.create_buffer_init(
             "sky_uniform_3d",
             BufferUsage::UNIFORM,
@@ -1972,27 +2084,45 @@ impl Renderer3d {
             },
         )?;
 
-        // 4. Shared ObjectTable bind group (@group(1) for shadow + forward)
+        // 4. Shared ObjectTable + SkinPalette bind group (@group(1) for shadow + forward + outline)
         let object_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "object_table_bgl_3d".to_owned(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                kind: BindingKind::UniformBuffer,
-                array_count: None,
-            }],
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
         })?;
         let object_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "object_table_bg_3d".to_owned(),
             layout: object_bgl,
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer {
-                    buffer: object_table_buf,
-                    offset: 0,
-                    size: None,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: object_table_buf,
+                        offset: 0,
+                        size: None,
+                    },
                 },
-            }],
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: skin_palette_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
         })?;
 
         // 5. Shadow depth pass pipeline
@@ -2031,13 +2161,25 @@ impl Renderer3d {
             }],
         };
         let shadow_pos_layout = VertexBufferLayout {
-            array_stride: 48,
+            array_stride: 56,
             step_mode: VertexStepMode::Vertex,
-            attributes: vec![VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: VertexFormat::Float32x3,
-            }],
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
         };
         let shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
             label: "shadow_depth_pipeline_3d".to_owned(),
@@ -2256,7 +2398,7 @@ impl Renderer3d {
                 wgsl: CEL_OUTLINE_WGSL.to_owned(),
             })?;
             let pos_norm_layout = VertexBufferLayout {
-                array_stride: 48,
+                array_stride: 56,
                 step_mode: VertexStepMode::Vertex,
                 attributes: vec![
                     VertexAttribute {
@@ -2268,6 +2410,16 @@ impl Renderer3d {
                         offset: 12,
                         shader_location: 1,
                         format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 5,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 52,
+                        shader_location: 6,
+                        format: VertexFormat::Unorm8x4,
                     },
                 ],
             };
@@ -2704,6 +2856,7 @@ impl Renderer3d {
             light_table_buf,
             cluster_masks_buf,
             object_table_buf,
+            skin_palette_buf,
             sky_uniform_buf,
             tonemap_uniform_buf,
             instance_ring,
@@ -2987,12 +3140,19 @@ impl Renderer3d {
                     mat.uv_scale.max(0.01),
                     mat.normal_strength.max(0.0),
                     if mat.use_orm_maps { 1.0 } else { 0.0 },
-                    0.0,
+                    item.skin_joint_base.map_or(0.0, |base| {
+                        f32::from(u16::try_from(base.min(63)).unwrap_or(0)) + 1.0
+                    }),
                 ],
             };
             instance_indices.push(u32::try_from(i).unwrap_or(0));
         }
         gpu.write_buffer(self.object_table_buf, 0, bytemuck::bytes_of(&object_table))?;
+        gpu.write_buffer(
+            self.skin_palette_buf,
+            0,
+            bytemuck::bytes_of(&scene.skin_palette),
+        )?;
 
         self.instance_ring.begin_frame();
         let instance_slice = if !instance_indices.is_empty() {
@@ -3491,6 +3651,7 @@ impl Renderer3d {
         self.instance_ring.destroy(gpu)?;
         gpu.destroy_buffer(self.tonemap_uniform_buf)?;
         gpu.destroy_buffer(self.sky_uniform_buf)?;
+        gpu.destroy_buffer(self.skin_palette_buf)?;
         gpu.destroy_buffer(self.object_table_buf)?;
         gpu.destroy_buffer(self.cluster_masks_buf)?;
         gpu.destroy_buffer(self.light_table_buf)?;
@@ -3633,6 +3794,12 @@ mod shader_contract_tests {
             .unwrap();
         shadow_val
             .assert_struct_layout::<ObjectTable3d>("ObjectTable3d", obj_table_fields)
+            .unwrap();
+        shadow_val
+            .assert_struct_layout::<SkinPalette3d>(
+                "SkinPalette3d",
+                &[("joints", offset_of!(SkinPalette3d, joints))],
+            )
             .unwrap();
 
         let sky_val = validate_contract(&ShaderContract {

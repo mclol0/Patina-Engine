@@ -1,0 +1,1339 @@
+//! Zero-dependency hardened glTF 2.0 `.glb` v2 binary parser and encoder.
+//!
+//! Enforces explicit `u64` size/offset policy caps (pointer-width clean per `AGENTS.md` Rule #10),
+//! rejects malformed, truncated, or overflowing untrusted binaries cleanly without panicking,
+//! and imports/exports standard glTF 2.0 meshes, tangents (with automatic fallback generation),
+//! PBR materials, skeletons (`skins` + `inverseBindMatrices`), and TRS/SLERP keyframe animations.
+
+use std::fmt;
+
+use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{MeshData3d, Vertex3d};
+use crate::renderer3d::Material3d;
+use crate::skinning::{
+    AnimationClip3d, Joint3d, JointChannel3d, JointTransform3d, MAX_JOINTS_3D, Skeleton3d,
+    pack_joint_indices, pack_joint_weights,
+};
+
+/// Explicit policy cap on total `.glb` input byte length (`64 MiB`).
+pub const MAX_GLB_BYTES: u64 = 64 * 1024 * 1024;
+/// Explicit policy cap on `.glb` JSON chunk byte length (`8 MiB`).
+pub const MAX_GLB_JSON_BYTES: u64 = 8 * 1024 * 1024;
+/// Explicit policy cap on vertices per imported primitive.
+pub const MAX_GLB_VERTICES: u32 = 250_000;
+/// Explicit policy cap on indices per imported primitive.
+pub const MAX_GLB_INDICES: u32 = 1_000_000;
+
+const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
+const GLB_VERSION: u32 = 2;
+const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
+const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+
+const COMP_UNSIGNED_BYTE: u32 = 5121;
+const COMP_UNSIGNED_SHORT: u32 = 5123;
+const COMP_UNSIGNED_INT: u32 = 5125;
+const COMP_FLOAT: u32 = 5126;
+
+/// Structured error returned by [`parse_glb`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlbError {
+    /// Input exceeded an explicit `u64` policy limit.
+    TooLarge {
+        /// Policy context label.
+        context: &'static str,
+        /// Actual size encountered.
+        actual: u64,
+        /// Enforced policy limit.
+        limit: u64,
+    },
+    /// `.glb` 12-byte header magic, version, or length was invalid.
+    InvalidHeader {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// A JSON or BIN chunk header/length was truncated or invalid.
+    InvalidChunk {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// JSON chunk failed to parse as glTF 2.0 schema.
+    InvalidJson {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// BufferView or accessor byte range exceeded available binary payload (`u64` checked).
+    OutOfBounds {
+        /// Failing field/accessor context.
+        context: &'static str,
+        /// Requested byte end offset.
+        requested: u64,
+        /// Available binary chunk bytes.
+        available: u64,
+    },
+    /// Valid glTF 2.0 construct not supported by this lean importer (e.g. non-triangle mode).
+    UnsupportedFormat {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+impl fmt::Display for GlbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge {
+                context,
+                actual,
+                limit,
+            } => write!(f, "glb `{context}` size {actual} exceeds cap {limit}"),
+            Self::InvalidHeader { detail } => write!(f, "invalid glb header: {detail}"),
+            Self::InvalidChunk { detail } => write!(f, "invalid glb chunk: {detail}"),
+            Self::InvalidJson { detail } => write!(f, "invalid glb json: {detail}"),
+            Self::OutOfBounds {
+                context,
+                requested,
+                available,
+            } => write!(
+                f,
+                "glb `{context}` out of bounds: requested {requested} > available {available}"
+            ),
+            Self::UnsupportedFormat { detail } => write!(f, "unsupported glb format: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for GlbError {}
+
+/// One imported primitive mesh paired with its parsed PBR material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbPrimitive3d {
+    /// Mesh/primitive debug name.
+    pub name: String,
+    /// Parsed triangle mesh with outward normals, UVs, tangents, and optional skin weights.
+    pub mesh: MeshData3d,
+    /// Parsed PBR material factors.
+    pub material: Material3d,
+}
+
+/// Result of importing a glTF 2.0 `.glb` binary asset via [`parse_glb`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbAsset3d {
+    /// Imported mesh primitives.
+    pub primitives: Vec<GlbPrimitive3d>,
+    /// Optional parsed skeleton (first `skins[0]` entry when present).
+    pub skeleton: Option<Skeleton3d>,
+    /// Parsed keyframe animation clips referencing `skeleton`.
+    pub animations: Vec<AnimationClip3d>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfRoot {
+    asset: GltfAssetMeta,
+    #[serde(default)]
+    buffers: Vec<GltfBuffer>,
+    #[serde(default, rename = "bufferViews")]
+    buffer_views: Vec<GltfBufferView>,
+    #[serde(default)]
+    accessors: Vec<GltfAccessor>,
+    #[serde(default)]
+    materials: Vec<GltfMaterial>,
+    #[serde(default)]
+    meshes: Vec<GltfMesh>,
+    #[serde(default)]
+    nodes: Vec<GltfNode>,
+    #[serde(default)]
+    skins: Vec<GltfSkin>,
+    #[serde(default)]
+    animations: Vec<GltfAnimation>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAssetMeta {
+    version: String,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfBuffer {
+    #[serde(rename = "byteLength")]
+    byte_length: u64,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfBufferView {
+    #[serde(default)]
+    buffer: u32,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: u64,
+    #[serde(rename = "byteLength")]
+    byte_length: u64,
+    #[serde(default, rename = "byteStride")]
+    byte_stride: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAccessor {
+    #[serde(default, rename = "bufferView")]
+    buffer_view: Option<u32>,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: u64,
+    #[serde(rename = "componentType")]
+    component_type: u32,
+    count: u32,
+    #[serde(rename = "type")]
+    accessor_type: String,
+    #[serde(default)]
+    min: Option<Vec<f32>>,
+    #[serde(default)]
+    max: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfMaterial {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "pbrMetallicRoughness")]
+    pbr_metallic_roughness: Option<GltfPbrMr>,
+    #[serde(default, rename = "emissiveFactor")]
+    emissive_factor: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfPbrMr {
+    #[serde(default, rename = "baseColorFactor")]
+    base_color_factor: Option<[f32; 4]>,
+    #[serde(default, rename = "metallicFactor")]
+    metallic_factor: Option<f32>,
+    #[serde(default, rename = "roughnessFactor")]
+    roughness_factor: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfMesh {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    primitives: Vec<GltfPrimitive>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfPrimitive {
+    attributes: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    indices: Option<u32>,
+    #[serde(default)]
+    material: Option<u32>,
+    #[serde(default)]
+    mode: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfNode {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    children: Vec<u32>,
+    #[serde(default)]
+    translation: Option<[f32; 3]>,
+    #[serde(default)]
+    rotation: Option<[f32; 4]>,
+    #[serde(default)]
+    scale: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfSkin {
+    #[serde(default, rename = "inverseBindMatrices")]
+    inverse_bind_matrices: Option<u32>,
+    #[serde(default)]
+    joints: Vec<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAnimation {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    channels: Vec<GltfAnimChannel>,
+    #[serde(default)]
+    samplers: Vec<GltfAnimSampler>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAnimChannel {
+    sampler: u32,
+    target: GltfAnimTarget,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAnimTarget {
+    #[serde(default)]
+    node: Option<u32>,
+    path: String,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct GltfAnimSampler {
+    input: u32,
+    output: u32,
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, GlbError> {
+    let slice =
+        bytes
+            .get(offset..offset.saturating_add(4))
+            .ok_or_else(|| GlbError::InvalidHeader {
+                detail: format!("unexpected EOF reading u32 at offset {offset}"),
+            })?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn accessor_components(ty: &str) -> Result<u64, GlbError> {
+    match ty {
+        "SCALAR" => Ok(1),
+        "VEC2" => Ok(2),
+        "VEC3" => Ok(3),
+        "VEC4" => Ok(4),
+        "MAT4" => Ok(16),
+        other => Err(GlbError::UnsupportedFormat {
+            detail: format!("unsupported glTF accessor type `{other}`"),
+        }),
+    }
+}
+
+fn component_byte_size(comp: u32) -> Result<u64, GlbError> {
+    match comp {
+        COMP_UNSIGNED_BYTE => Ok(1),
+        COMP_UNSIGNED_SHORT => Ok(2),
+        COMP_UNSIGNED_INT | COMP_FLOAT => Ok(4),
+        other => Err(GlbError::UnsupportedFormat {
+            detail: format!("unsupported glTF componentType {other}"),
+        }),
+    }
+}
+
+struct AccessorSlice<'a> {
+    data: &'a [u8],
+    stride: usize,
+    count: u32,
+    component_type: u32,
+}
+
+fn resolve_accessor<'a>(
+    root: &GltfRoot,
+    bin: &'a [u8],
+    accessor_idx: u32,
+    expected_type: &str,
+) -> Result<AccessorSlice<'a>, GlbError> {
+    let idx = usize::try_from(accessor_idx).map_err(|_| GlbError::OutOfBounds {
+        context: "accessor_index",
+        requested: u64::from(accessor_idx),
+        available: u64::try_from(root.accessors.len()).unwrap_or(0),
+    })?;
+    let acc = root.accessors.get(idx).ok_or(GlbError::OutOfBounds {
+        context: "accessor_index",
+        requested: u64::from(accessor_idx),
+        available: u64::try_from(root.accessors.len()).unwrap_or(0),
+    })?;
+    if acc.accessor_type != expected_type {
+        return Err(GlbError::UnsupportedFormat {
+            detail: format!(
+                "accessor {accessor_idx} expected `{expected_type}`, got `{}`",
+                acc.accessor_type
+            ),
+        });
+    }
+    let bv_idx = acc.buffer_view.ok_or_else(|| GlbError::UnsupportedFormat {
+        detail: format!("sparse/bufferless accessor {accessor_idx} is not supported"),
+    })?;
+    let bv_usize = usize::try_from(bv_idx).map_err(|_| GlbError::OutOfBounds {
+        context: "buffer_view_index",
+        requested: u64::from(bv_idx),
+        available: u64::try_from(root.buffer_views.len()).unwrap_or(0),
+    })?;
+    let bv = root
+        .buffer_views
+        .get(bv_usize)
+        .ok_or(GlbError::OutOfBounds {
+            context: "buffer_view_index",
+            requested: u64::from(bv_idx),
+            available: u64::try_from(root.buffer_views.len()).unwrap_or(0),
+        })?;
+    if bv.buffer != 0 {
+        return Err(GlbError::UnsupportedFormat {
+            detail: "only embedded GLB BIN chunk (buffer 0) is supported".to_owned(),
+        });
+    }
+
+    let comp_bytes = component_byte_size(acc.component_type)?;
+    let num_comps = accessor_components(&acc.accessor_type)?;
+    let elem_bytes = comp_bytes
+        .checked_mul(num_comps)
+        .ok_or(GlbError::OutOfBounds {
+            context: "accessor_elem_bytes",
+            requested: u64::MAX,
+            available: u64::try_from(bin.len()).unwrap_or(0),
+        })?;
+    let stride_u64 = bv.byte_stride.unwrap_or(elem_bytes);
+    if stride_u64 < elem_bytes {
+        return Err(GlbError::InvalidChunk {
+            detail: format!("bufferView {bv_idx} stride {stride_u64} < element size {elem_bytes}"),
+        });
+    }
+
+    let bin_len = u64::try_from(bin.len()).unwrap_or(0);
+    let bv_end = bv
+        .byte_offset
+        .checked_add(bv.byte_length)
+        .ok_or(GlbError::OutOfBounds {
+            context: "buffer_view_end",
+            requested: u64::MAX,
+            available: bin_len,
+        })?;
+    if bv_end > bin_len {
+        return Err(GlbError::OutOfBounds {
+            context: "buffer_view_end",
+            requested: bv_end,
+            available: bin_len,
+        });
+    }
+
+    let start_u64 = bv
+        .byte_offset
+        .checked_add(acc.byte_offset)
+        .ok_or(GlbError::OutOfBounds {
+            context: "accessor_start",
+            requested: u64::MAX,
+            available: bin_len,
+        })?;
+    let span_u64 = if acc.count == 0 {
+        0
+    } else {
+        u64::from(acc.count - 1)
+            .checked_mul(stride_u64)
+            .and_then(|s| s.checked_add(elem_bytes))
+            .ok_or(GlbError::OutOfBounds {
+                context: "accessor_span",
+                requested: u64::MAX,
+                available: bv_end,
+            })?
+    };
+    let end_u64 = start_u64
+        .checked_add(span_u64)
+        .ok_or(GlbError::OutOfBounds {
+            context: "accessor_end",
+            requested: u64::MAX,
+            available: bv_end,
+        })?;
+    if end_u64 > bv_end {
+        return Err(GlbError::OutOfBounds {
+            context: "accessor_end",
+            requested: end_u64,
+            available: bv_end,
+        });
+    }
+
+    let start = usize::try_from(start_u64).map_err(|_| GlbError::OutOfBounds {
+        context: "accessor_start_usize",
+        requested: start_u64,
+        available: bin_len,
+    })?;
+    let end = usize::try_from(end_u64).map_err(|_| GlbError::OutOfBounds {
+        context: "accessor_end_usize",
+        requested: end_u64,
+        available: bin_len,
+    })?;
+    let stride = usize::try_from(stride_u64).map_err(|_| GlbError::OutOfBounds {
+        context: "accessor_stride_usize",
+        requested: stride_u64,
+        available: bin_len,
+    })?;
+
+    Ok(AccessorSlice {
+        data: &bin[start..end],
+        stride,
+        count: acc.count,
+        component_type: acc.component_type,
+    })
+}
+
+fn read_f32_le(slice: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+}
+
+fn read_vec_f32<const N: usize>(slice: &AccessorSlice<'_>) -> Result<Vec<[f32; N]>, GlbError> {
+    if slice.component_type != COMP_FLOAT {
+        return Err(GlbError::UnsupportedFormat {
+            detail: format!(
+                "expected FLOAT componentType (5126), got {}",
+                slice.component_type
+            ),
+        });
+    }
+    let count = usize::try_from(slice.count).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = i * slice.stride;
+        let mut arr = [0.0f32; N];
+        for (c, dst) in arr.iter_mut().enumerate() {
+            *dst = read_f32_le(slice.data, base + c * 4);
+        }
+        out.push(arr);
+    }
+    Ok(out)
+}
+
+fn read_scalars_f32(slice: &AccessorSlice<'_>) -> Result<Vec<f32>, GlbError> {
+    Ok(read_vec_f32::<1>(slice)?
+        .into_iter()
+        .map(|v| v[0])
+        .collect())
+}
+
+fn read_indices(slice: &AccessorSlice<'_>) -> Result<Vec<u32>, GlbError> {
+    if slice.count > MAX_GLB_INDICES {
+        return Err(GlbError::TooLarge {
+            context: "indices",
+            actual: u64::from(slice.count),
+            limit: u64::from(MAX_GLB_INDICES),
+        });
+    }
+    let count = usize::try_from(slice.count).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    match slice.component_type {
+        COMP_UNSIGNED_BYTE => {
+            for i in 0..count {
+                out.push(u32::from(slice.data[i * slice.stride]));
+            }
+        }
+        COMP_UNSIGNED_SHORT => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                out.push(u32::from(u16::from_le_bytes([
+                    slice.data[b],
+                    slice.data[b + 1],
+                ])));
+            }
+        }
+        COMP_UNSIGNED_INT => {
+            for i in 0..count {
+                let b = i * slice.stride;
+                out.push(u32::from_le_bytes([
+                    slice.data[b],
+                    slice.data[b + 1],
+                    slice.data[b + 2],
+                    slice.data[b + 3],
+                ]));
+            }
+        }
+        other => {
+            return Err(GlbError::UnsupportedFormat {
+                detail: format!("unsupported index componentType {other}"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn fallback_tangent_for_normal(normal: [f32; 3]) -> [f32; 4] {
+    let n = Vec3::from_array(normal).normalize_or(Vec3::Y);
+    let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let t = ref_axis.cross(n).normalize_or(Vec3::X);
+    [t.x, t.y, t.z, 1.0]
+}
+
+/// Parses a glTF 2.0 `.glb` v2 binary buffer into meshes, PBR materials, skeleton, and animations.
+pub fn parse_glb(bytes: &[u8]) -> Result<GlbAsset3d, GlbError> {
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if total_len > MAX_GLB_BYTES {
+        return Err(GlbError::TooLarge {
+            context: "glb_file",
+            actual: total_len,
+            limit: MAX_GLB_BYTES,
+        });
+    }
+    if bytes.len() < 12 {
+        return Err(GlbError::InvalidHeader {
+            detail: format!("file too small ({} bytes < 12)", bytes.len()),
+        });
+    }
+    let magic = read_u32_le(bytes, 0)?;
+    if magic != GLB_MAGIC {
+        return Err(GlbError::InvalidHeader {
+            detail: format!("bad GLB magic {magic:#010x} (expected {GLB_MAGIC:#010x})"),
+        });
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != GLB_VERSION {
+        return Err(GlbError::InvalidHeader {
+            detail: format!("unsupported GLB version {version} (expected {GLB_VERSION})"),
+        });
+    }
+    let declared_len = u64::from(read_u32_le(bytes, 8)?);
+    if declared_len < 12 || declared_len > total_len {
+        return Err(GlbError::InvalidHeader {
+            detail: format!("declared length {declared_len} invalid for {total_len}-byte buffer"),
+        });
+    }
+
+    let mut cursor = 12usize;
+    let mut json_bytes: Option<&[u8]> = None;
+    let mut bin_bytes: &[u8] = &[];
+    let declared_usize = usize::try_from(declared_len).map_err(|_| GlbError::TooLarge {
+        context: "glb_declared_len",
+        actual: declared_len,
+        limit: MAX_GLB_BYTES,
+    })?;
+
+    while cursor < declared_usize {
+        if cursor.saturating_add(8) > declared_usize {
+            return Err(GlbError::InvalidChunk {
+                detail: format!("truncated chunk header at byte {cursor}"),
+            });
+        }
+        let chunk_len = u64::from(read_u32_le(bytes, cursor)?);
+        let chunk_type = read_u32_le(bytes, cursor + 4)?;
+        let data_start = cursor + 8;
+        let data_end_u64 = u64::try_from(data_start)
+            .unwrap_or(u64::MAX)
+            .checked_add(chunk_len)
+            .ok_or(GlbError::OutOfBounds {
+                context: "chunk_end",
+                requested: u64::MAX,
+                available: declared_len,
+            })?;
+        if data_end_u64 > declared_len {
+            return Err(GlbError::OutOfBounds {
+                context: "chunk_end",
+                requested: data_end_u64,
+                available: declared_len,
+            });
+        }
+        let data_end = usize::try_from(data_end_u64).map_err(|_| GlbError::OutOfBounds {
+            context: "chunk_end_usize",
+            requested: data_end_u64,
+            available: declared_len,
+        })?;
+        let chunk_slice = &bytes[data_start..data_end];
+        match chunk_type {
+            CHUNK_JSON => {
+                if chunk_len > MAX_GLB_JSON_BYTES {
+                    return Err(GlbError::TooLarge {
+                        context: "json_chunk",
+                        actual: chunk_len,
+                        limit: MAX_GLB_JSON_BYTES,
+                    });
+                }
+                if json_bytes.is_none() {
+                    json_bytes = Some(chunk_slice);
+                }
+            }
+            CHUNK_BIN if bin_bytes.is_empty() => {
+                bin_bytes = chunk_slice;
+            }
+            _ => {
+                // Unknown glTF chunk types are skipped safely per glTF 2.0 spec §4.4.
+            }
+        }
+        cursor = data_end;
+    }
+
+    let json_raw = json_bytes.ok_or_else(|| GlbError::InvalidChunk {
+        detail: "missing mandatory JSON chunk".to_owned(),
+    })?;
+    let root: GltfRoot = serde_json::from_slice(json_raw).map_err(|e| GlbError::InvalidJson {
+        detail: e.to_string(),
+    })?;
+    if !root.asset.version.starts_with("2.") {
+        return Err(GlbError::UnsupportedFormat {
+            detail: format!("unsupported glTF asset.version `{}`", root.asset.version),
+        });
+    }
+
+    // Parse meshes & primitives
+    let mut primitives = Vec::new();
+    for (mesh_i, mesh) in root.meshes.iter().enumerate() {
+        let base_name = mesh
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("glb_mesh_{mesh_i}"));
+        for (prim_i, prim) in mesh.primitives.iter().enumerate() {
+            if let Some(mode) = prim.mode
+                && mode != 4
+            {
+                return Err(GlbError::UnsupportedFormat {
+                    detail: format!(
+                        "primitive `{base_name}[{prim_i}]` mode {mode} != TRIANGLES(4)"
+                    ),
+                });
+            }
+            let pos_idx =
+                *prim
+                    .attributes
+                    .get("POSITION")
+                    .ok_or_else(|| GlbError::InvalidJson {
+                        detail: format!("primitive `{base_name}[{prim_i}]` missing POSITION"),
+                    })?;
+            let pos_slice = resolve_accessor(&root, bin_bytes, pos_idx, "VEC3")?;
+            if pos_slice.count > MAX_GLB_VERTICES {
+                return Err(GlbError::TooLarge {
+                    context: "vertices",
+                    actual: u64::from(pos_slice.count),
+                    limit: u64::from(MAX_GLB_VERTICES),
+                });
+            }
+            let positions = read_vec_f32::<3>(&pos_slice)?;
+            let vcount = positions.len();
+
+            let normals = if let Some(&n_idx) = prim.attributes.get("NORMAL") {
+                let s = resolve_accessor(&root, bin_bytes, n_idx, "VEC3")?;
+                read_vec_f32::<3>(&s)?
+            } else {
+                vec![[0.0, 1.0, 0.0]; vcount]
+            };
+
+            let uvs = if let Some(&uv_idx) = prim.attributes.get("TEXCOORD_0") {
+                let s = resolve_accessor(&root, bin_bytes, uv_idx, "VEC2")?;
+                read_vec_f32::<2>(&s)?
+            } else {
+                vec![[0.0, 0.0]; vcount]
+            };
+
+            let tangents = if let Some(&t_idx) = prim.attributes.get("TANGENT") {
+                let s = resolve_accessor(&root, bin_bytes, t_idx, "VEC4")?;
+                read_vec_f32::<4>(&s)?
+            } else {
+                normals
+                    .iter()
+                    .map(|&n| fallback_tangent_for_normal(n))
+                    .collect()
+            };
+
+            let joints_packed: Vec<u32> = if let Some(&j_idx) = prim.attributes.get("JOINTS_0") {
+                let s = resolve_accessor(&root, bin_bytes, j_idx, "VEC4")?;
+                let mut out = Vec::with_capacity(vcount);
+                let max_j = MAX_JOINTS_3D - 1;
+                for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                    let b = i * s.stride;
+                    let j = match s.component_type {
+                        COMP_UNSIGNED_BYTE => [
+                            u32::from(s.data[b]),
+                            u32::from(s.data[b + 1]),
+                            u32::from(s.data[b + 2]),
+                            u32::from(s.data[b + 3]),
+                        ],
+                        COMP_UNSIGNED_SHORT => [
+                            u32::from(u16::from_le_bytes([s.data[b], s.data[b + 1]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 2], s.data[b + 3]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 4], s.data[b + 5]])),
+                            u32::from(u16::from_le_bytes([s.data[b + 6], s.data[b + 7]])),
+                        ],
+                        other => {
+                            return Err(GlbError::UnsupportedFormat {
+                                detail: format!("unsupported JOINTS_0 componentType {other}"),
+                            });
+                        }
+                    };
+                    let clamp_u8 = |v: u32| u8::try_from(v.min(max_j)).unwrap_or(0);
+                    out.push(pack_joint_indices(
+                        clamp_u8(j[0]),
+                        clamp_u8(j[1]),
+                        clamp_u8(j[2]),
+                        clamp_u8(j[3]),
+                    ));
+                }
+                out
+            } else {
+                vec![0u32; vcount]
+            };
+
+            let weights: Vec<[u8; 4]> = if let Some(&w_idx) = prim.attributes.get("WEIGHTS_0") {
+                let s = resolve_accessor(&root, bin_bytes, w_idx, "VEC4")?;
+                let mut out = Vec::with_capacity(vcount);
+                match s.component_type {
+                    COMP_FLOAT => {
+                        for w in read_vec_f32::<4>(&s)? {
+                            out.push(pack_joint_weights(w));
+                        }
+                    }
+                    COMP_UNSIGNED_BYTE => {
+                        for i in 0..usize::try_from(s.count).unwrap_or(0) {
+                            let b = i * s.stride;
+                            out.push([s.data[b], s.data[b + 1], s.data[b + 2], s.data[b + 3]]);
+                        }
+                    }
+                    other => {
+                        return Err(GlbError::UnsupportedFormat {
+                            detail: format!("unsupported WEIGHTS_0 componentType {other}"),
+                        });
+                    }
+                }
+                out
+            } else {
+                vec![[255, 0, 0, 0]; vcount]
+            };
+
+            let mut vertices = Vec::with_capacity(vcount);
+            for (i, &position) in positions.iter().enumerate() {
+                vertices.push(Vertex3d {
+                    position,
+                    normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                    tangent: tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                    joints_packed: joints_packed.get(i).copied().unwrap_or(0),
+                    weights: weights.get(i).copied().unwrap_or([255, 0, 0, 0]),
+                });
+            }
+
+            let indices = if let Some(idx_acc) = prim.indices {
+                let s = resolve_accessor(&root, bin_bytes, idx_acc, "SCALAR")?;
+                let parsed = read_indices(&s)?;
+                let vcount_u32 = u32::try_from(vcount).unwrap_or(u32::MAX);
+                if let Some(&bad) = parsed.iter().find(|&&i| i >= vcount_u32) {
+                    return Err(GlbError::OutOfBounds {
+                        context: "primitive_index",
+                        requested: u64::from(bad),
+                        available: u64::from(vcount_u32),
+                    });
+                }
+                parsed
+            } else {
+                (0..u32::try_from(vcount).unwrap_or(0)).collect()
+            };
+
+            let material = prim
+                .material
+                .and_then(|m| usize::try_from(m).ok())
+                .and_then(|m| root.materials.get(m))
+                .map_or_else(
+                    || Material3d::pbr([0.8, 0.8, 0.8], 0.0, 0.5),
+                    |gm| {
+                        let pbr = gm.pbr_metallic_roughness.as_ref();
+                        let base = pbr
+                            .and_then(|p| p.base_color_factor)
+                            .map_or([0.8, 0.8, 0.8], |c| [c[0], c[1], c[2]]);
+                        let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(0.0);
+                        let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(0.5);
+                        let mut mat = Material3d::pbr(base, metallic, roughness);
+                        if let Some(em) = gm.emissive_factor {
+                            mat.emissive_or_rim = em;
+                        }
+                        mat
+                    },
+                );
+
+            primitives.push(GlbPrimitive3d {
+                name: format!("{base_name}_{prim_i}"),
+                mesh: MeshData3d { vertices, indices },
+                material,
+            });
+        }
+    }
+
+    // Parse optional first skeleton + node -> joint mapping
+    let mut node_to_joint = std::collections::BTreeMap::<u32, u32>::new();
+    let skeleton = if let Some(skin) = root.skins.first() {
+        if u32::try_from(skin.joints.len()).unwrap_or(u32::MAX) > MAX_JOINTS_3D {
+            return Err(GlbError::TooLarge {
+                context: "skin_joints",
+                actual: u64::try_from(skin.joints.len()).unwrap_or(u64::MAX),
+                limit: u64::from(MAX_JOINTS_3D),
+            });
+        }
+        for (j_i, &node_id) in skin.joints.iter().enumerate() {
+            node_to_joint.insert(node_id, u32::try_from(j_i).unwrap_or(0));
+        }
+
+        // Build parent map from node.children
+        let mut node_parent = std::collections::BTreeMap::<u32, u32>::new();
+        for (p_i, node) in root.nodes.iter().enumerate() {
+            let p_u32 = u32::try_from(p_i).unwrap_or(0);
+            for &child in &node.children {
+                node_parent.insert(child, p_u32);
+            }
+        }
+
+        let ibms: Vec<[[f32; 4]; 4]> = if let Some(ibm_acc) = skin.inverse_bind_matrices {
+            let s = resolve_accessor(&root, bin_bytes, ibm_acc, "MAT4")?;
+            read_vec_f32::<16>(&s)?
+                .into_iter()
+                .map(|m| Mat4::from_cols_array(&m).to_cols_array_2d())
+                .collect()
+        } else {
+            vec![Mat4::IDENTITY.to_cols_array_2d(); skin.joints.len()]
+        };
+
+        let mut joints = Vec::with_capacity(skin.joints.len());
+        for (j_i, &node_id) in skin.joints.iter().enumerate() {
+            let node_usize = usize::try_from(node_id).unwrap_or(usize::MAX);
+            let node = root.nodes.get(node_usize).ok_or(GlbError::OutOfBounds {
+                context: "skin_joint_node",
+                requested: u64::from(node_id),
+                available: u64::try_from(root.nodes.len()).unwrap_or(0),
+            })?;
+            let parent_joint = node_parent
+                .get(&node_id)
+                .and_then(|p_node| node_to_joint.get(p_node).copied());
+            joints.push(Joint3d {
+                name: node.name.clone().unwrap_or_else(|| format!("joint_{j_i}")),
+                parent: parent_joint,
+                rest_local: JointTransform3d {
+                    translation: node.translation.unwrap_or([0.0, 0.0, 0.0]),
+                    rotation: node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                    scale: node.scale.unwrap_or([1.0, 1.0, 1.0]),
+                },
+                inverse_bind_matrix: ibms
+                    .get(j_i)
+                    .copied()
+                    .unwrap_or_else(|| Mat4::IDENTITY.to_cols_array_2d()),
+            });
+        }
+        Some(Skeleton3d { joints })
+    } else {
+        None
+    };
+
+    // Parse animations referencing mapped skeleton joints
+    let mut animations = Vec::new();
+    for (anim_i, anim) in root.animations.iter().enumerate() {
+        let mut by_joint = std::collections::BTreeMap::<u32, JointChannel3d>::new();
+        let mut duration = 0.0f32;
+        for ch in &anim.channels {
+            let Some(node_id) = ch.target.node else {
+                continue;
+            };
+            let Some(&joint_index) = node_to_joint.get(&node_id) else {
+                continue;
+            };
+            let sampler_usize = usize::try_from(ch.sampler).unwrap_or(usize::MAX);
+            let sampler = anim
+                .samplers
+                .get(sampler_usize)
+                .ok_or(GlbError::OutOfBounds {
+                    context: "animation_sampler",
+                    requested: u64::from(ch.sampler),
+                    available: u64::try_from(anim.samplers.len()).unwrap_or(0),
+                })?;
+            let times_slice = resolve_accessor(&root, bin_bytes, sampler.input, "SCALAR")?;
+            let times = read_scalars_f32(&times_slice)?;
+            if let Some(&max_t) = times.last() {
+                duration = duration.max(max_t);
+            }
+            let entry = by_joint
+                .entry(joint_index)
+                .or_insert_with(|| JointChannel3d {
+                    joint_index,
+                    ..JointChannel3d::default()
+                });
+            match ch.target.path.as_str() {
+                "translation" => {
+                    let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
+                    entry.translation_times = times;
+                    entry.translations = read_vec_f32::<3>(&s)?;
+                }
+                "rotation" => {
+                    let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC4")?;
+                    entry.rotation_times = times;
+                    entry.rotations = read_vec_f32::<4>(&s)?;
+                }
+                "scale" => {
+                    let s = resolve_accessor(&root, bin_bytes, sampler.output, "VEC3")?;
+                    entry.scale_times = times;
+                    entry.scales = read_vec_f32::<3>(&s)?;
+                }
+                _ => {}
+            }
+        }
+        animations.push(AnimationClip3d {
+            name: anim
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("clip_{anim_i}")),
+            duration_secs: duration,
+            channels: by_joint.into_values().collect(),
+        });
+    }
+
+    Ok(GlbAsset3d {
+        primitives,
+        skeleton,
+        animations,
+    })
+}
+
+/// Encodes a single mesh, PBR material, optional skeleton, and optional animation clip into a
+/// spec-compliant glTF 2.0 `.glb` v2 binary buffer (4-byte aligned JSON + BIN chunks).
+#[must_use]
+pub fn encode_glb(
+    name: &str,
+    mesh: &MeshData3d,
+    material: &Material3d,
+    skeleton: Option<&Skeleton3d>,
+    clip: Option<&AnimationClip3d>,
+) -> Vec<u8> {
+    let mut bin = Vec::<u8>::new();
+    let mut buffer_views = Vec::<GltfBufferView>::new();
+    let mut accessors = Vec::<GltfAccessor>::new();
+
+    let push_accessor = |bin: &mut Vec<u8>,
+                         bvs: &mut Vec<GltfBufferView>,
+                         accs: &mut Vec<GltfAccessor>,
+                         raw: &[u8],
+                         comp_ty: u32,
+                         count: u32,
+                         acc_ty: &str|
+     -> u32 {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let byte_offset = u64::try_from(bin.len()).unwrap_or(0);
+        bin.extend_from_slice(raw);
+        let byte_length = u64::try_from(raw.len()).unwrap_or(0);
+        let bv_idx = u32::try_from(bvs.len()).unwrap_or(0);
+        bvs.push(GltfBufferView {
+            buffer: 0,
+            byte_offset,
+            byte_length,
+            byte_stride: None,
+        });
+        let acc_idx = u32::try_from(accs.len()).unwrap_or(0);
+        accs.push(GltfAccessor {
+            buffer_view: Some(bv_idx),
+            byte_offset: 0,
+            component_type: comp_ty,
+            count,
+            accessor_type: acc_ty.to_owned(),
+            min: None,
+            max: None,
+        });
+        acc_idx
+    };
+
+    let vcount = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+    let icount = u32::try_from(mesh.indices.len()).unwrap_or(0);
+
+    let pos_bytes: Vec<u8> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| bytemuck::bytes_of(&v.position).iter().copied())
+        .collect();
+    let norm_bytes: Vec<u8> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| bytemuck::bytes_of(&v.normal).iter().copied())
+        .collect();
+    let uv_bytes: Vec<u8> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| bytemuck::bytes_of(&v.uv).iter().copied())
+        .collect();
+    let tan_bytes: Vec<u8> = mesh
+        .vertices
+        .iter()
+        .flat_map(|v| bytemuck::bytes_of(&v.tangent).iter().copied())
+        .collect();
+    let idx_bytes: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+
+    let pos_acc = push_accessor(
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+        &pos_bytes,
+        COMP_FLOAT,
+        vcount,
+        "VEC3",
+    );
+    let norm_acc = push_accessor(
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+        &norm_bytes,
+        COMP_FLOAT,
+        vcount,
+        "VEC3",
+    );
+    let uv_acc = push_accessor(
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+        &uv_bytes,
+        COMP_FLOAT,
+        vcount,
+        "VEC2",
+    );
+    let tan_acc = push_accessor(
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+        &tan_bytes,
+        COMP_FLOAT,
+        vcount,
+        "VEC4",
+    );
+    let idx_acc = push_accessor(
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+        &idx_bytes,
+        COMP_UNSIGNED_INT,
+        icount,
+        "SCALAR",
+    );
+
+    let mut attributes = std::collections::BTreeMap::new();
+    attributes.insert("POSITION".to_owned(), pos_acc);
+    attributes.insert("NORMAL".to_owned(), norm_acc);
+    attributes.insert("TEXCOORD_0".to_owned(), uv_acc);
+    attributes.insert("TANGENT".to_owned(), tan_acc);
+
+    let mut nodes = Vec::new();
+    let mut skins = Vec::new();
+    let mut animations = Vec::new();
+
+    if let Some(skel) = skeleton {
+        let joint_bytes: Vec<u8> = mesh
+            .vertices
+            .iter()
+            .flat_map(|v| v.joints_packed.to_le_bytes())
+            .collect();
+        let weight_bytes: Vec<u8> = mesh.vertices.iter().flat_map(|v| v.weights).collect();
+        let j_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &joint_bytes,
+            COMP_UNSIGNED_BYTE,
+            vcount,
+            "VEC4",
+        );
+        let w_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &weight_bytes,
+            COMP_UNSIGNED_BYTE,
+            vcount,
+            "VEC4",
+        );
+        attributes.insert("JOINTS_0".to_owned(), j_acc);
+        attributes.insert("WEIGHTS_0".to_owned(), w_acc);
+
+        let ibm_bytes: Vec<u8> = skel
+            .joints
+            .iter()
+            .flat_map(|j| bytemuck::bytes_of(&j.inverse_bind_matrix).iter().copied())
+            .collect();
+        let ibm_acc = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &ibm_bytes,
+            COMP_FLOAT,
+            u32::try_from(skel.joints.len()).unwrap_or(0),
+            "MAT4",
+        );
+
+        let mut joint_node_ids = Vec::with_capacity(skel.joints.len());
+        for (j_i, joint) in skel.joints.iter().enumerate() {
+            joint_node_ids.push(u32::try_from(j_i).unwrap_or(0));
+            nodes.push(GltfNode {
+                name: Some(joint.name.clone()),
+                children: Vec::new(),
+                translation: Some(joint.rest_local.translation),
+                rotation: Some(joint.rest_local.rotation),
+                scale: Some(joint.rest_local.scale),
+            });
+        }
+        for (j_i, joint) in skel.joints.iter().enumerate() {
+            if let Some(p) = joint.parent
+                && let Ok(p_usize) = usize::try_from(p)
+                && let Some(parent_node) = nodes.get_mut(p_usize)
+            {
+                parent_node.children.push(u32::try_from(j_i).unwrap_or(0));
+            }
+        }
+        skins.push(GltfSkin {
+            inverse_bind_matrices: Some(ibm_acc),
+            joints: joint_node_ids,
+        });
+
+        if let Some(anim_clip) = clip {
+            let mut samplers = Vec::new();
+            let mut channels = Vec::new();
+            for ch in &anim_clip.channels {
+                if !ch.rotation_times.is_empty() && ch.rotation_times.len() == ch.rotations.len() {
+                    let t_bytes: Vec<u8> = ch
+                        .rotation_times
+                        .iter()
+                        .flat_map(|t| t.to_le_bytes())
+                        .collect();
+                    let r_bytes: Vec<u8> = ch
+                        .rotations
+                        .iter()
+                        .flat_map(|r| bytemuck::bytes_of(r).iter().copied())
+                        .collect();
+                    let in_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &t_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.rotation_times.len()).unwrap_or(0),
+                        "SCALAR",
+                    );
+                    let out_acc = push_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &r_bytes,
+                        COMP_FLOAT,
+                        u32::try_from(ch.rotations.len()).unwrap_or(0),
+                        "VEC4",
+                    );
+                    let samp_idx = u32::try_from(samplers.len()).unwrap_or(0);
+                    samplers.push(GltfAnimSampler {
+                        input: in_acc,
+                        output: out_acc,
+                    });
+                    channels.push(GltfAnimChannel {
+                        sampler: samp_idx,
+                        target: GltfAnimTarget {
+                            node: Some(ch.joint_index),
+                            path: "rotation".to_owned(),
+                        },
+                    });
+                }
+            }
+            animations.push(GltfAnimation {
+                name: Some(anim_clip.name.clone()),
+                channels,
+                samplers,
+            });
+        }
+    }
+
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let root = GltfRoot {
+        asset: GltfAssetMeta {
+            version: "2.0".to_owned(),
+        },
+        buffers: vec![GltfBuffer {
+            byte_length: u64::try_from(bin.len()).unwrap_or(0),
+        }],
+        buffer_views,
+        accessors,
+        materials: vec![GltfMaterial {
+            name: Some(format!("{name}_mat")),
+            pbr_metallic_roughness: Some(GltfPbrMr {
+                base_color_factor: Some([
+                    material.base_color[0],
+                    material.base_color[1],
+                    material.base_color[2],
+                    1.0,
+                ]),
+                metallic_factor: Some(material.metallic),
+                roughness_factor: Some(material.roughness),
+            }),
+            emissive_factor: Some(material.emissive_or_rim),
+        }],
+        meshes: vec![GltfMesh {
+            name: Some(name.to_owned()),
+            primitives: vec![GltfPrimitive {
+                attributes,
+                indices: Some(idx_acc),
+                material: Some(0),
+                mode: Some(4),
+            }],
+        }],
+        nodes,
+        skins,
+        animations,
+    };
+
+    let mut json = serde_json::to_vec(&root).expect("serialize gltf root");
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GLB_VERSION.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(total_len).unwrap_or(u32::MAX).to_le_bytes());
+
+    out.extend_from_slice(&u32::try_from(json.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json);
+
+    out.extend_from_slice(&u32::try_from(bin.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skinning::{SkinPalette3d, generate_articulated_pillar};
+
+    #[test]
+    fn glb_roundtrip_preserves_skinned_mesh_material_skeleton_and_animation() {
+        let (mesh, skel, clip) = generate_articulated_pillar(1.8, 0.22, 16, 10);
+        let mat = Material3d::pbr([0.75, 0.32, 0.18], 0.4, 0.35);
+
+        let glb = encode_glb("totem", &mesh, &mat, Some(&skel), Some(&clip));
+        let parsed = parse_glb(&glb).expect("valid GLB must parse cleanly");
+
+        assert_eq!(parsed.primitives.len(), 1);
+        assert_eq!(parsed.primitives[0].mesh, mesh);
+        assert_eq!(parsed.primitives[0].material.base_color, mat.base_color);
+        assert_eq!(parsed.primitives[0].material.metallic, mat.metallic);
+        assert_eq!(parsed.primitives[0].material.roughness, mat.roughness);
+
+        let parsed_skel = parsed.skeleton.expect("skeleton must round-trip");
+        assert_eq!(parsed_skel, skel);
+        assert_eq!(parsed.animations.len(), 1);
+        assert_eq!(parsed.animations[0].name, "sway_bend");
+
+        // Verify sampled skinning palette from parsed GLB matches original bit-for-bit!
+        let mut orig_pal = SkinPalette3d::default();
+        let mut parsed_pal = SkinPalette3d::default();
+        skel.compute_skin_palette(&clip.sample_pose(&skel, 0.5, true), &mut orig_pal, 0);
+        parsed_skel.compute_skin_palette(
+            &parsed.animations[0].sample_pose(&parsed_skel, 0.5, true),
+            &mut parsed_pal,
+            0,
+        );
+        assert_eq!(orig_pal, parsed_pal);
+    }
+
+    #[test]
+    fn malformed_and_overflowing_glb_inputs_fail_safely_without_panicking() {
+        // Truncated header
+        assert!(matches!(
+            parse_glb(b"glTF"),
+            Err(GlbError::InvalidHeader { .. })
+        ));
+        // Bad magic
+        assert!(matches!(
+            parse_glb(&[0u8; 24]),
+            Err(GlbError::InvalidHeader { .. })
+        ));
+        // Huge chunk length overflow attempt
+        let mut evil = Vec::new();
+        evil.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        evil.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        evil.extend_from_slice(&28u32.to_le_bytes());
+        evil.extend_from_slice(&u32::MAX.to_le_bytes());
+        evil.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        evil.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            parse_glb(&evil),
+            Err(GlbError::OutOfBounds { .. })
+        ));
+    }
+}
