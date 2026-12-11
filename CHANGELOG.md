@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Studio and MCP can start from an empty directory, preview and undo a new project, save it and open its map without installing sample art. The SDK smoke test starts from that command and exports a playable scene.
+
 - A headless Navigation Town route shares the playable town’s ladder and gate. MCP can run the successful route or the jammed-gate regression and inspect frame timings.
 
 - Four diagnostic game builds record frame and system CPU percentiles, GPU timestamps where supported, draw counts and scoped memory totals. CI runs the desktop game and both browser renderers.

@@ -10,6 +10,7 @@ mod material;
 mod navigation;
 mod playtest;
 mod progress;
+mod project;
 mod protocol;
 mod schema;
 mod session;
@@ -75,10 +76,28 @@ pub fn serve_documents(
     input: impl BufRead,
     output: impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let mut session = session::Session::open(project, scene, permissions, registry)?;
-    session.archive = archive
-        .map(|relative| progress::ArchiveSession::open(project, relative))
-        .transpose()?;
+    serve_project(
+        project,
+        Some(scene),
+        archive,
+        permissions,
+        registry,
+        input,
+        output,
+    )
+}
+
+/// Serve an existing scene or start a project creation session in the selected directory.
+pub fn serve_project(
+    project: &Path,
+    scene: Option<&Path>,
+    archive: Option<&Path>,
+    permissions: Permissions,
+    registry: ComponentRegistry,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let session = project::Host::open(project, scene, archive, permissions, registry)?;
     protocol::serve(session, input, output)?;
     Ok(())
 }
@@ -88,6 +107,17 @@ pub fn serve_documents(
 pub fn run_batch(
     project: &Path,
     scene: &Path,
+    permissions: Permissions,
+    input: impl std::io::Read,
+    out: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    run_project_batch(project, Some(scene), permissions, input, out)
+}
+
+/// Run the same cold-start and scene tools available over standard MCP.
+pub fn run_project_batch(
+    project: &Path,
+    scene: Option<&Path>,
     permissions: Permissions,
     input: impl std::io::Read,
     mut out: impl Write,
@@ -107,23 +137,25 @@ pub fn run_batch(
     if calls.is_empty() || calls.len() > 256 {
         return Err("provide 1..256 tool calls".into());
     }
-    let mut session = session::Session::open(
+    let mut session = project::Host::open(
         project,
         scene,
+        None,
         permissions,
         ComponentRegistry::with_engine_defaults(),
     )?;
-    let tools = schema::tools();
     let mut results = Vec::new();
     for (i, call) in calls.into_iter().enumerate() {
-        let tool = tools
+        let tools = session.tools();
+        let (name, access) = tools
             .iter()
             .find(|t| t.name == call.name)
+            .map(|t| (t.name, t.access))
             .ok_or_else(|| format!("unknown tool {}", call.name))?;
         results.push(
             session
-                .call(tool.name, tool.access, call.arguments)
-                .map_err(|e| format!("command {} ({}): {e}", i + 1, tool.name))?,
+                .call(name, access, call.arguments)
+                .map_err(|e| format!("command {} ({}): {e}", i + 1, name))?,
         );
     }
     serde_json::to_writer(&mut out, &results)?;

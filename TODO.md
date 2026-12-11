@@ -11,6 +11,7 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 - [x] Load and play native Aseprite and PNG recipes in World2d. Native/WASI file and composition tests, independent reference pixels, desktop last-good reload and Chromium WebGPU/WebGL2 rendering passed.
 
 - [x] Place an imported sprite and native tilemap into an empty scene and export a playable web project from the shared Studio/MCP/CLI path. Studio, WebGPU and WebGL2 matched the source pixels.
+- [x] Start with a genuinely empty project in Studio, MCP or Rust. Creation supports preview, undo/redo and saving a scene with three unpainted layers and an empty asset catalog. [Empty project workflow](docs/sprite-import.md#start-with-an-empty-project)
 - [ ] Finish the first-hour path from an empty project through import, Sprite Editor, animation states, collision and playable export. Verify the same workflow in Studio, MCP and code.
 - [x] Read native Aseprite files with bounded input and lossless RGBA, grayscale and indexed palettes. Preserve frame timings, tags/repeats, layers/groups, linked cels, blend modes, user data, keyed slices/nine-patches and pivots. Support embedded tilesets, safe external references, saved import settings and stable IDs on reimport. Test licensed real files and malformed inputs, including browser rendering and desktop hot reload.
 - [x] Support grid slicing by cell size or rows/columns, per-frame source images, frame picking and timing with named clips. Preserve the PNG and Aseprite JSON paths. Carry these settings through Studio and MCP.

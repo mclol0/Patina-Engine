@@ -354,7 +354,9 @@ impl SceneValidator for StudioSceneValidator {
             .filter(|l| l.name != "Collision")
             .map(|l| l.painted_tile_count())
             .sum();
-        if total_tiles == 0 {
+        // Painted terrain and a Player Spawn are conventions of the installed sample pack.
+        let uses_sample_pack = prefabs.get("player.spawn").is_some();
+        if uses_sample_pack && total_tiles == 0 {
             out.push(ValidationProblem {
                 severity: ProblemSeverity::Warning,
                 message: "No terrain tiles painted yet — select Brush (B) and paint on Ground."
@@ -453,7 +455,7 @@ impl SceneValidator for StudioSceneValidator {
             }
         }
 
-        if !has_player_spawn {
+        if uses_sample_pack && !has_player_spawn {
             out.push(ValidationProblem {
                 severity: ProblemSeverity::Warning,
                 message: "No 'Player Spawn' placed in scene — Play mode will spawn a temporary actor at (0, 0).".to_owned(),
@@ -2381,6 +2383,10 @@ impl StudioState {
         if let Err(err) = self.ensure_map_target_available(&target) {
             self.last_error_banner = Some(err.to_string());
             return false;
+        }
+        // Choosing a sample template explicitly makes its authoring prefabs available.
+        if self.prefabs.get("player.spawn").is_none() {
+            register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
         }
         self.scene_path = target;
         true
@@ -5283,6 +5289,15 @@ end
         }
         let loaded = SceneDocument::load_from_path(&scene_to_open)?;
         self.clear_project_documents();
+        // A new project starts with its own asset catalog. Legacy sample projects keep
+        // the built-in library and prefabs when opened after an empty project.
+        if !engine_scene::project::include_sample_assets(project_dir) {
+            self.files.entries.clear();
+            self.prefabs = PrefabRegistry::new();
+        } else if self.prefabs.get("player.spawn").is_none() {
+            self.files.entries = ProjectExplorerState::new_with_sample().entries;
+            register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
+        }
         self.files.scan_project_directory(project_dir, &rel_scene);
         if let Some(ref m) = manifest
             && !m.name.is_empty()

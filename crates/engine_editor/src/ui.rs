@@ -15,6 +15,8 @@ mod animator_panel;
 mod material_editor;
 #[path = "menu_access.rs"]
 mod menu_access;
+#[path = "new_project.rs"]
+mod new_project;
 #[path = "timeline_preview.rs"]
 mod timeline_preview;
 
@@ -71,6 +73,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    new_project: new_project::Panel,
     ai_preview: ai_preview::Panel,
     animator_panel: animator_panel::Panel,
     menu_access: menu_access::Panel,
@@ -255,6 +258,7 @@ pub fn draw_studio_ui(
         .sprite_import
         .show(&ctx, studio, dt_secs, drop_world);
 
+    ui_state.new_project.show(&ctx, studio);
     ui_state.materials.show(&ctx, studio);
     ui_state
         .crash_inspector
@@ -685,6 +689,14 @@ fn draw_title_menu_bar(
 
                 MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("New empty project…").clicked() {
+                            ui_state.new_project.begin(true);
+                            ui.close();
+                        }
+                        if ui.button("Open project directory…").clicked() {
+                            ui_state.new_project.begin(false);
+                            ui.close();
+                        }
                         if ui.button("2D materials…").clicked() {
                             ui_state.materials.open = true;
                             ui.close();
@@ -4714,8 +4726,9 @@ fn draw_start_screen_surface(
     let mut pending_new_roster = false;
     let mut pending_new_digest = false;
     let mut pending_new_empty = false;
+    let mut pending_open_directory = false;
     let mut pending_import_ldtk = false;
-    let mut pending_open_file_modal = false;
+
     let mut pending_open_recent: Option<String> = None;
     let mut pending_remove_recent: Option<usize> = None;
     let mut pending_locate_confirm: Option<(usize, String)> = None;
@@ -4790,13 +4803,18 @@ fn draw_start_screen_surface(
                         studio.execute_command_action(CommandAction::ToggleTheme);
                     }
 
+                    if ui.button("New empty project…").clicked() {
+                        studio.cancel_modal();
+                        ui_state.new_project.begin(true);
+                    }
                     let open_proj_btn = ui.button("Open project...");
                     open_proj_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Open project or scene file")
+                        WidgetInfo::labeled(Role::Button, true, "Open project directory")
                     });
                     paint_focus_ring(ui, &open_proj_btn, studio.theme);
                     if open_proj_btn.clicked() {
-                        pending_open_file_modal = true;
+                        studio.cancel_modal();
+                        ui_state.new_project.begin(false);
                     }
 
                     if !compact_width {
@@ -5052,7 +5070,7 @@ fn draw_start_screen_surface(
                         );
                         paint_focus_ring(ui, &another_btn, studio.theme);
                         if another_btn.clicked() {
-                            pending_open_file_modal = true;
+                            pending_open_directory = true;
                         }
                     },
                 );
@@ -5530,10 +5548,9 @@ fn draw_start_screen_surface(
         });
     } else if pending_import_ldtk {
         studio.execute_command_action(CommandAction::ImportLdtkModal);
-    } else if pending_open_file_modal {
-        studio.open_modal(StudioModal::OpenScene {
-            input_path: studio.scene_path.display().to_string(),
-        });
+    } else if pending_open_directory {
+        studio.cancel_modal();
+        ui_state.new_project.begin(false);
     } else if let Some(path) = pending_open_recent {
         let _ = studio.request_open_scene(path);
     } else if let Some(rem_idx) = pending_remove_recent {

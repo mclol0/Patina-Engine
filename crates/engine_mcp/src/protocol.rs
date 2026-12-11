@@ -1,7 +1,4 @@
-use crate::{
-    schema::{self, Access, Tool},
-    session::Session,
-};
+use crate::{project::Host, schema::Access};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -14,9 +11,8 @@ enum Phase {
     Ready,
 }
 struct Server {
-    session: Session,
+    session: Host,
     phase: Phase,
-    tools: Vec<Tool>,
 }
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -63,7 +59,7 @@ impl Server {
                 }
                 self.session.set_actor(client);
                 self.phase = Phase::Negotiated;
-                json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":VERSION,"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
             _ if self.phase != Phase::Ready => {
@@ -71,7 +67,7 @@ impl Server {
             }
             "tools/list" => {
                 let mut entries = Vec::new();
-                for tool in &self.tools {
+                for tool in self.session.tools() {
                     if (!self.session.writable() && matches!(tool.access, Access::Write))
                         || (!self.session.executable() && matches!(tool.access, Access::Execute))
                     {
@@ -91,10 +87,12 @@ impl Server {
                 let Some(params) = params else {
                     return Some(error(id, -32602, "Expected tool name and arguments"));
                 };
-                let Some(tool) = self
-                    .tools
+                let Some((name, access)) = self
+                    .session
+                    .tools()
                     .iter()
                     .find(|t| Some(t.name) == params["name"].as_str())
+                    .map(|tool| (tool.name, tool.access))
                 else {
                     return Some(error(id, -32602, "Unknown tool name"));
                 };
@@ -105,11 +103,11 @@ impl Server {
                 if !args.is_object() {
                     return Some(error(id, -32602, "Tool arguments must be an object"));
                 }
-                let (is_error, mut data) = match self.session.call(tool.name, tool.access, args) {
+                let (is_error, mut data) = match self.session.call(name, access, args) {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
-                let image = if tool.name == "animator_sample" && !is_error {
+                let image = if name == "animator_sample" && !is_error {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None
@@ -124,15 +122,10 @@ impl Server {
     }
 }
 
-pub fn serve(session: Session, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let mut tools = schema::tools();
-    if session.archive.is_some() {
-        tools.extend(crate::progress::tools());
-    }
+pub fn serve(session: Host, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut server = Server {
         session,
         phase: Phase::New,
-        tools,
     };
     let mut frame = Vec::new();
     loop {
@@ -147,6 +140,7 @@ pub fn serve(session: Session, mut input: impl BufRead, mut output: impl Write) 
         if u64::try_from(n).unwrap_or(u64::MAX) > MAX_FRAME {
             return Err(io::Error::other("MCP frame exceeds 1 MiB"));
         }
+        let was_cold = server.session.is_cold();
         let response = match serde_json::from_slice(&frame) {
             Ok(request) => server.dispatch(request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
@@ -154,6 +148,13 @@ pub fn serve(session: Session, mut input: impl BufRead, mut output: impl Write) 
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;
+            if was_cold && !server.session.is_cold() {
+                serde_json::to_writer(
+                    &mut output,
+                    &json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+                )?;
+                output.write_all(b"\n")?;
+            }
             output.flush()?;
         }
     }

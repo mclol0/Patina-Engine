@@ -29,6 +29,8 @@ pub mod navigation;
 pub mod persistence;
 pub mod preview;
 #[cfg(not(target_family = "wasm"))]
+pub mod project;
+#[cfg(not(target_family = "wasm"))]
 mod project_prefabs;
 mod proxy;
 pub mod registry;

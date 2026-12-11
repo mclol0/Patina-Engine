@@ -83,6 +83,7 @@ jobs:
       - name: Export a scene using the actual project tools
         if: matrix.example == 'authored_scene'
         run: |
+          sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
           python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
       - name: Verify primary WebGPU presentation and input

@@ -43,3 +43,19 @@ MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap` and `scene_
 ```
 
 The export returns the entry path and SHA-256 of every published file. Identical input reuses the verified export. Original project media and previous export directories remain available.
+
+## Start with an empty project
+
+In Studio, choose **File → New empty project**, enter a name and tile size, and choose a new or empty directory. **Stage empty project** lets you inspect or undo the draft. **Save and open project** publishes `patina.project.json` and `scenes/main.scene.json`. The map starts with empty Ground, Decor and Collision layers. Drop your PNG onto the canvas to start placing art.
+
+For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history`. A read-only session can preview creation. A writable client can send this batch to create the project and continue editing in the same session.
+
+```json
+[
+  {"name":"project_create","arguments":{"expected_revision":"0","project":{"name":"Paper town","tile_size":16},"dry_run":false}},
+  {"name":"project_history","arguments":{"expected_revision":"1","operation":"persist"}},
+  {"name":"scene_summary","arguments":{}}
+]
+```
+
+Before persisting, `project_history` accepts `undo` or `redo` with the latest creation revision. Persistence opens the scene at revision `0`. On later launches, omitting `--scene` opens the manifest's default scene. Rust clients use `engine_scene::project::{EmptyProject, ProjectDraft}` for the same commands.

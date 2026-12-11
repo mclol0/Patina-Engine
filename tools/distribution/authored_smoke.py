@@ -8,22 +8,35 @@ from pathlib import Path
 
 
 def author(executable, project, corpus):
-    project.mkdir(parents=True)
-    scene = "map.scene.json"
-    (project / "patina.project.json").write_text(json.dumps({"default_scene":scene}))
-    (project / scene).write_text(json.dumps(dict(schema_version=1, name="Paper town", tile_size=16,
-                                                next_entity_id=1, entities={}, tile_layers=[])))
-    shutil.copyfile(corpus / "basic-16x16.png", project / "actor.png")
-    shutil.copyfile(corpus / "tilemap.aseprite", project / "town.aseprite")
-    (project / "unrelated.txt").write_text("Never published")
+    project.parent.mkdir(parents=True, exist_ok=True)
 
     def run(calls):
-        process = subprocess.run([executable, "--batch", "--project", project, "--scene", scene, "--write"],
+        process = subprocess.run([executable, "--batch", "--project", project, "--write"],
                                  input=json.dumps([{"name": op, "arguments": args} for op, args in calls]),
-                                 text=True, capture_output=True, cwd=project)
+                                 text=True, capture_output=True, cwd=project.parent)
         if process.returncode:
             raise ValueError(process.stderr)
         return json.loads(process.stdout)
+
+    create = dict(project=dict(name="Paper town", tile_size=16), expected_revision="0", dry_run=False)
+    creation = run([
+        ("project_create", dict(create, dry_run=True)),
+        ("project_create", create),
+        ("project_history", dict(expected_revision="1", operation="undo")),
+        ("project_history", dict(expected_revision="2", operation="redo")),
+        ("project_history", dict(expected_revision="3", operation="persist")),
+        ("scene_summary", {}),
+    ])
+    assert creation[0]["dry_run"] and creation[2]["project"] is None
+    assert creation[-2]["scene"] == "scenes/main.scene.json"
+    saved = json.loads((project / creation[-2]["scene"]).read_text())
+    assert saved["next_entity_id"] == 1 and not saved["entities"]
+    assert [layer["name"] for layer in saved["tile_layers"]] == ["Ground", "Decor", "Collision"]
+    assert not any(layer["chunks"] for layer in saved["tile_layers"])
+
+    shutil.copyfile(corpus / "basic-16x16.png", project / "actor.png")
+    shutil.copyfile(corpus / "tilemap.aseprite", project / "town.aseprite")
+    (project / "unrelated.txt").write_text("Never published")
 
     source = "sprites/pilot/pilot.sprite.json"
     sprite = dict(source=source, sheet="merged", clip="default", position=[48, 32],
