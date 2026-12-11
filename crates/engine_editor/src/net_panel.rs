@@ -130,7 +130,7 @@ impl Panel {
                 if ui.button("Run replay & bisect check").clicked() {
                     self.last_replay = Some(run_replay_evidence_check());
                 }
-                if ui.button("Play x2 (Host + Client)").clicked() {
+                if ui.button("Run Play x2 QUIC smoke check").clicked() {
                     let cfg = active_cfg.clone().unwrap_or_else(Net::coop);
                     self.last_play_x2 = Some(
                         run_play_x2_session(&cfg, &studio.doc.name).map_err(|e| e.to_string()),

@@ -44,7 +44,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
   - **ECS integration, replication, modes, hardening, replay review, Play ×2, & dedicated host:**
-    `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`), spatial/owner/team interest
+    `NetReplicationPlugin` + `Replicated` ECS bridge (`ecs_bridge.rs`, in-process `SimulatedLink` only; injecting a real `TransportAdapter` is open), spatial/owner/team interest
     security boundary, acknowledged-baseline delta snapshots, server input sanity anomaly detection,
     client prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
     `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`,
@@ -53,9 +53,9 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     (`hardening.rs`), bounded privacy-redacted multiplayer replay evidence bundles + exact
     first-divergent-tick bisection + optional game-owned `IntegrityHook` seam (`replay_evidence.rs`),
     per-game diversified `SchemaManifest` + fail-closed authorized packet inspector
-    (`schema_manifest.rs`), zero-config local `Play ×2` Host+Client runner via `PinnedInviteCode`
+    (`schema_manifest.rs`), zero-config local `Play ×2` QUIC loopback smoke check via `PinnedInviteCode` (3 synthetic entities; it does not launch two playable Studio windows)
     (`play_x2.rs`), transport-agnostic `DedicatedServerHost` + scrapeable OpenMetrics/Prometheus
-    text & JSON metrics snapshot (`dedicated.rs`, zero phone-home), plus the playable `coop_relay`
+    text & JSON metrics snapshot (`dedicated.rs`, zero phone-home; a built-in 2D movement harness that admits connected peers without a session handshake or authentication, see [Known gaps](#known-gaps)), plus the playable `coop_relay`
     browser demo, which runs its server and both clients in one page over `SimulatedLink`, verified
     on real Chromium WebGPU and WebGL2.
 

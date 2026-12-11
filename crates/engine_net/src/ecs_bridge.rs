@@ -141,8 +141,9 @@ pub fn apply_client_replication_to_ecs(world: &mut World, client: &ReplicationCl
     }
 }
 
-/// Shared ECS networking resource driving both offline single-player (`Net::single()`) and online
-/// client/server loops through the exact same `ReplicationServer` + `ReplicationClient` pipeline.
+/// Shared ECS networking resource driving offline single-player (`Net::single()`) and in-process
+/// adverse-network replication over `SimulatedLink`, through the same `ReplicationServer` +
+/// `ReplicationClient` pipeline. Injecting a real-socket transport is not wired yet.
 pub struct NetReplicationResource {
     pub config: NetPresetConfig,
     pub server: ReplicationServer,
