@@ -14,20 +14,26 @@
     clippy::cast_lossless
 )]
 
+pub mod anim;
 pub mod camera;
 pub mod lighting;
+pub mod particles;
 pub mod renderer;
 pub mod sort_key;
 pub mod text;
 pub mod tilemap;
 pub mod ui;
 
+pub use anim::{
+    ClipFrame2d, FrameRect2d, LoopMode2d, SpriteAnimator2d, SpriteClip2d, SpriteSheet2d,
+};
 pub use camera::{Camera2d, Camera2dUniform, ResolvedCamera2d};
 pub use lighting::{
     DynamicLighting2dFeature, GpuLight2d, GpuLighting2dBlock, Lighting2dSettings, MAX_LIGHTS_2D,
     MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d, pack_raw_lights, preprocess_lights_cpu,
     segment_occludes_ray_2d,
 };
+pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
 pub use sort_key::{Layer2d, SortKey2d};
 pub use text::{

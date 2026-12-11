@@ -270,6 +270,8 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         module_name, exp_w, exp_h = "lean_proof", 256, 256
     elif scene == "courtyard_2d":
         module_name, exp_w, exp_h = "courtyard_2d", 320, 180
+    elif scene == "village_2d":
+        module_name, exp_w, exp_h = "village_2d", 320, 180
     elif scene == "forward_plus_3d":
         module_name, exp_w, exp_h = "forward_plus_3d", 320, 180
     else:
@@ -408,6 +410,9 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         if scene == "forward_plus_3d":
             if not (golden32 and "ptr_bits=32:" in golden32 and "big_off=4294967296" in golden32):
                 raise RuntimeError(f"expected verified 32-bit Wasm golden proof, got {golden32!r}")
+        if scene == "village_2d":
+            if not (golden32 and "ptr_bits=32:sim_digest=0xdccd7abb058870b9" in golden32):
+                raise RuntimeError(f"expected bit-exact 32-bit Wasm 2D sim digest, got {golden32!r}")
 
         if backend == "webgpu":
             if caps["backend"] != "BrowserWebGpu":
@@ -418,7 +423,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 raise RuntimeError("WebGPU tier must expose compute + storage buffers")
             if scene == "lean_proof" and path != "compute+storage+raster":
                 raise RuntimeError(f"expected compute+storage+raster on WebGPU, got {path}")
-            if scene == "courtyard_2d" and not (stats2d and stats2d.get("used_compute_lighting")):
+            if scene in ("courtyard_2d", "village_2d") and not (stats2d and stats2d.get("used_compute_lighting")):
                 raise RuntimeError(f"expected compute 2D lighting on WebGPU, got {stats2d}")
             if scene == "forward_plus_3d" and not (stats3d and stats3d.get("used_compute_clusters")):
                 raise RuntimeError(f"expected compute cluster culling on WebGPU, got {stats3d}")
@@ -431,7 +436,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 raise RuntimeError("WebGL2 Tier0 must not report compute or storage buffers")
             if scene == "lean_proof" and path != "cpu+raster-fallback":
                 raise RuntimeError(f"expected cpu+raster-fallback on WebGL2, got {path}")
-            if scene == "courtyard_2d" and (not stats2d or stats2d.get("used_compute_lighting")):
+            if scene in ("courtyard_2d", "village_2d") and (not stats2d or stats2d.get("used_compute_lighting")):
                 raise RuntimeError(f"expected CPU/uniform 2D lighting on WebGL2, got {stats2d}")
             if scene == "forward_plus_3d" and (not stats3d or stats3d.get("used_compute_clusters")):
                 raise RuntimeError(f"expected CPU cluster fallback on WebGL2, got {stats3d}")
@@ -490,6 +495,24 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 f"[{scene}:{backend}] ALL 4 lit 2D courtyard pixel checks PASSED "
                 f"(hero={hero}, ranger={ranger}, guard={guard}, glow={glow})"
             )
+        elif scene == "village_2d":
+            # 2x upscaled from 160x90 -> 320x180
+            lit_floor = rgb_at(84 * 2, 48 * 2)
+            shadow_floor = rgb_at(118 * 2, 48 * 2)
+            brazier = rgb_at(68 * 2, 52 * 2)
+            hud_border = rgb_at(6 * 2, 4 * 2)
+            if not (lit_floor[0] > shadow_floor[0] + 60):
+                raise RuntimeError(
+                    f"expected pillar 2D raycast shadow: lit={lit_floor}, shadow={shadow_floor}"
+                )
+            if not (brazier[0] > 230 and brazier[1] > 180):
+                raise RuntimeError(f"expected glowing brazier/embers, got {brazier}")
+            if not (hud_border[0] > 100 and hud_border[1] > 80):
+                raise RuntimeError(f"expected visible 9-slice HUD border, got {hud_border}")
+            print(
+                f"[{scene}:{backend}] ALL 3 village 2D shadow+HUD checks PASSED "
+                f"(lit_floor={lit_floor}, shadow_floor={shadow_floor}, brazier={brazier}, hud={hud_border})"
+            )
         elif scene == "forward_plus_3d":
             # Split screen 320x180: left half = Clean PBR, right half = Cel-banded; sky at top, lit spheres/pedestals in center.
             sky = rgb_at(160, 8)
@@ -519,7 +542,7 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
-    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "forward_plus_3d"])
+    parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "courtyard_2d", "village_2d", "forward_plus_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)

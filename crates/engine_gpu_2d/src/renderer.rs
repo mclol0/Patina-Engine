@@ -6,11 +6,11 @@ use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindGroupLayoutHandle, BindingKind, BindingResource, BlendMode,
     BufferDesc, BufferHandle, BufferRingDesc, BufferUsage, ClearColor, ColorAttachment,
-    ColorTargetState, ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass,
-    DeclaredTarget, DynamicBufferRing, FeatureManifest, FilterMode, FrameEncoder, GpuDevice,
-    GpuError, GpuTier, IndexFormat, PassKind, PrimitiveTopology, RenderFeature,
+    ColorTarget, ColorTargetState, ComputePipelineDesc, ComputePipelineHandle, CullMode,
+    DeclaredPass, DeclaredTarget, DynamicBufferRing, FeatureManifest, FilterMode, FrameEncoder,
+    GpuDevice, GpuError, GpuTier, IndexFormat, LoadOp, PassKind, PrimitiveTopology, RenderFeature,
     RenderFeatureRegistry, RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle,
-    ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderStages, SurfaceFrame,
+    ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderStages, StoreOp, SurfaceFrame,
     TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle, TextureTable, TextureTableDesc,
     TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
@@ -1285,7 +1285,8 @@ impl Renderer2d {
         keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
 
         let mut instances = Vec::with_capacity(keyed.len());
-        let mut batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
+        let mut world_batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
+        let mut ui_batches: Vec<(BlendMode, BindGroupHandle, u32, u32)> = Vec::new();
         for (_, _, sprite) in &keyed {
             let resolved = self.table.resolve_or_error(sprite.texture);
             let idx = u32::try_from(instances.len()).map_err(|_| GpuError::ArithmeticOverflow {
@@ -1309,15 +1310,22 @@ impl Renderer2d {
                 rot_sin,
                 _pad: 0,
             });
+            // When 2D dynamic lighting is active, Layer2d::UI+ composites unlit AFTER lighting
+            // so HUD panels and pixel text stay razor-sharp and never fall into world shadows.
+            let target_batches = if lighting_active && sprite.layer >= Layer2d::UI {
+                &mut ui_batches
+            } else {
+                &mut world_batches
+            };
             // In NativeBindingArray mode, all textures share one BindGroupHandle, so consecutive
             // sprites with the same BlendMode merge into ONE instanced draw call automatically!
-            if let Some(last) = batches.last_mut()
+            if let Some(last) = target_batches.last_mut()
                 && last.0 == sprite.blend
                 && last.1 == resolved.bind_group
             {
                 last.3 += 1;
             } else {
-                batches.push((sprite.blend, resolved.bind_group, idx, idx + 1));
+                target_batches.push((sprite.blend, resolved.bind_group, idx, idx + 1));
             }
         }
 
@@ -1377,7 +1385,7 @@ impl Renderer2d {
                         Some(slice.size_bytes),
                     )?;
                     pass.set_index_buffer(self.quad_ib, IndexFormat::Uint16)?;
-                    for &(blend, bg, start, end) in &batches {
+                    for &(blend, bg, start, end) in &world_batches {
                         let pipe = match blend {
                             BlendMode::Opaque => self.pipe_opaque,
                             BlendMode::Additive => self.pipe_additive,
@@ -1428,13 +1436,55 @@ impl Renderer2d {
             self.scene_color
         };
 
+        // Composite unlit Layer2d::UI overlay cleanly on top of the lit frame when present.
+        if !ui_batches.is_empty()
+            && let Some(slice) = instance_slice
+        {
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "ui_overlay_2d".to_owned(),
+                    color_attachments: vec![ColorAttachment {
+                        target: ColorTarget::Texture(output_tex),
+                        resolve_target: None,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_bind_group(0, self.camera_bg)?;
+                    pass.set_vertex_buffer_slice(
+                        0,
+                        slice.buffer,
+                        slice.offset,
+                        Some(slice.size_bytes),
+                    )?;
+                    pass.set_index_buffer(self.quad_ib, IndexFormat::Uint16)?;
+                    for &(blend, bg, start, end) in &ui_batches {
+                        let pipe = match blend {
+                            BlendMode::Opaque => self.pipe_opaque,
+                            BlendMode::Additive => self.pipe_additive,
+                            _ => self.pipe_alpha,
+                        };
+                        pass.set_pipeline(pipe)?;
+                        pass.set_bind_group(1, bg)?;
+                        pass.draw_indexed(0..6, 0, start..end);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
         gpu.try_submit(enc)?;
 
+        let total_draws = world_batches.len().saturating_add(ui_batches.len());
         Ok((
             output_tex,
             FrameStats2d {
                 sprite_count: u32::try_from(instances.len()).unwrap_or(u32::MAX),
-                sprite_draw_calls: u32::try_from(batches.len()).unwrap_or(u32::MAX),
+                sprite_draw_calls: u32::try_from(total_draws).unwrap_or(u32::MAX),
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
