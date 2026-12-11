@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), listen server push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasip1 test binary checked under wasmtime first).
 - **Disk (`df -h /`), WebSocket shedding push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasm intermediates kept until the browser check passed, then pruned).
 - **Disk (`df -h /`), export slice 6 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
 - **Disk (`df -h /`), export slice 5 push:** 68% used before and after; `tools/cleanup_build_junk.py` and scratch proof exports removed.
@@ -342,6 +343,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Proof: two unit tests (queue keeps the newest states and never drops reliable ones; an unconnected adapter keeps 8 newest of 100, 92 shed); `browser_transports.mjs` congestion step in Chromium and Firefox: 128 kept, 372 shed, states 372–499 arrive in order. Full browser transport check and `engine_net` tests pass.
     - Not covered: the server side's own backlog shedding (unchanged) and the soak's WebSocket outage backlog, which is server→client; the soak running now predates this change.
 
+39. **ECS listen server (`240f34a`), the rest of P1-4.**
+    - `memory_pair` (each end pumped on its own) + `ListenServerPlugin`: the host's `DedicatedServerHost` serves remote players on any transport and its own player in memory through `MultiTransportAdapter`; the host's player joins via `NetReplicationPlugin::remote_client`, so it takes the same handshake, authenticator, inputs and snapshots. `run_listen_server_check` backs MCP `net_preset` op `listen_check` and Studio's **Run listen server check**.
+    - Proof: `tests/ecs_listen_server.rs` (host + remote in memory and over the WebSocket fallback, both moving, both worlds settle on the server's positions; mutation-checked; the in-memory test passes under wasmtime on wasm32-wasip1); MCP read-only `listen_check` test; memory pair unit tests.
+    - Not covered: a native-vs-Wasm state-digest comparison of the listen check (the test passes on both but does not compare digests); a listen host over QUIC/WebTransport is not separately tested (same `MultiTransportAdapter` path as the WebSocket test).
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
@@ -349,7 +355,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
-6. **ECS listen-server host** (rest of P1-4): an in-memory transport pair so a host can run `DedicatedServerHost` for remote peers and its own player through `NetReplicationPlugin::remote_client`.
+6. **ECS listen-server host** (rest of P1-4). Done (item 39).
 
 **Slice C gap closed** (`279543a`): the browser WebSocket client now sheds stale datagrams under congestion.
 
