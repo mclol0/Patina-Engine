@@ -14,7 +14,6 @@ adaptive = []
 
 [dependencies]
 engine_core.workspace = true
-engine_platform.workspace = true
 engine_assets.workspace = true
 lewton.workspace = true
 ogg = "0.8"
@@ -27,6 +26,8 @@ log.workspace = true
 cpal.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# Only the browser output waits for the first user gesture.
+engine_platform.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
