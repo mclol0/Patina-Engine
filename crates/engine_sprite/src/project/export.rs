@@ -315,23 +315,25 @@ fn macos_info_plist(bundle_name: &str, executable: &str) -> String {
     )
 }
 
-/// Publish an immutable standalone game export for `target`.
-/// A repeat with the same player and scene reuses the verified directory, while changed
-/// or user-added files in previous exports are never overwritten.
-pub fn export_scene(
+/// What an export carries, checked without writing anything.
+struct Prepared {
+    source_paths: BTreeSet<String>,
+    verified: BTreeMap<String, String>,
+    scripts: Vec<String>,
+    starter_art: bool,
+    artwork: u64,
+    payload: Vec<u8>,
+}
+
+/// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
+/// it writes, shared with [`preflight_export`].
+fn prepare(
     root: &Path,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
-    target: ExportTarget,
-    template: &Path,
-) -> Result<Value, String> {
-    if let Some(reason) = target.unavailable_reason() {
-        return Err(reason.into());
-    }
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let template = template.canonicalize().map_err(|e| e.to_string())?;
-    let _lock = files::lock(&root)?;
+) -> Result<Prepared, String> {
+    let root = root.to_owned();
     let mut artwork: u64 = 0;
     // Painted tile layers draw with Studio's starter art, which the export carries.
     if let Some(layer) = doc
@@ -605,6 +607,175 @@ pub fn export_scene(
     if source_paths.len() > 4096 {
         return Err("export exceeds 4096 source files".into());
     }
+    if source_paths
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("scene.json"))
+    {
+        return Err("scene.json is reserved by the player".into());
+    }
+    let mut manifest: BTreeMap<&str, &str> = source_paths
+        .iter()
+        .map(|p| (p.as_str(), p.as_str()))
+        .collect();
+    if uses_starter_art {
+        let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
+        if source_paths.contains(atlas) {
+            return Err(format!("{atlas} is reserved for the starter art"));
+        }
+        manifest.insert(atlas, atlas);
+    }
+    // Scripts ship as source and compile when the game loads; check now that they will.
+    if !scripts.is_empty() {
+        let attached = engine_script::scene_play::attachments(&flattened, registry, prefabs)?;
+        engine_script::scene_play::ScenePlay::start(&scripts, &attached, 0).map_err(|e| {
+            format!("Script {e}. Fix it in the Script Workspace, then export again.")
+        })?;
+    }
+    let payload = serde_json::to_vec(
+        &json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}},"scripts":scripts}),
+    )
+    .map_err(|e| e.to_string())?;
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
+        return Err("exported scene exceeds the player's 8 MiB scene limit".into());
+    }
+    Ok(Prepared {
+        scripts: scripts.into_keys().collect(),
+        source_paths,
+        verified,
+        starter_art: uses_starter_art,
+        artwork,
+        payload,
+    })
+}
+
+/// What an export of the current scene would produce, from [`preflight_export`]. Studio's
+/// Export window and MCP `scene_export` with `dry_run` show the same plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportPlan {
+    pub target: ExportTarget,
+    pub title: String,
+    /// File name stem of the game executable.
+    pub slug: String,
+    /// Scene entities exported.
+    pub entities: u32,
+    /// Tile layers with painted tiles.
+    pub tile_layers: u32,
+    /// Script assets the game compiles when it loads. They travel inside `scene.json`.
+    pub scripts: Vec<String>,
+    /// Project files copied, plus the starter atlas when the scene uses starter art.
+    pub asset_count: u32,
+    /// Bytes the export writes: scene, assets and the player when it is found.
+    pub estimated_bytes: u64,
+    /// Whether [`export_scene`] can run now; when false, `warnings` says what is missing.
+    pub ready: bool,
+    pub warnings: Vec<String>,
+}
+
+fn file_len(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Check that `doc` exports for `target` and report what the export would hold, without
+/// writing anything. Runs every check [`export_scene`] runs on the scene and its files.
+/// `template` is the player [`template_for`] found, or why it found none; a missing player
+/// is reported in the plan instead of failing it.
+pub fn preflight_export(
+    root: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    target: ExportTarget,
+    template: Result<&Path, &str>,
+) -> Result<ExportPlan, String> {
+    if let Some(reason) = target.unavailable_reason() {
+        return Err(reason.into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let prepared = prepare(&root, doc, registry, prefabs)?;
+    let too_big = || "export exceeds 768 MiB".to_owned();
+    let mut bytes = u64::try_from(prepared.payload.len()).map_err(|_| too_big())?;
+    for source in &prepared.source_paths {
+        let len = file_len(&files::resolve(&root, source, false)?)?;
+        bytes = bytes.checked_add(len).ok_or_else(too_big)?;
+    }
+    let mut assets = prepared.source_paths.len();
+    if prepared.starter_art {
+        let png = engine_scene::starter_art::atlas_png()?;
+        let len = u64::try_from(png.len()).map_err(|_| too_big())?;
+        bytes = bytes.checked_add(len).ok_or_else(too_big)?;
+        assets += 1;
+    }
+    let mut warnings = Vec::new();
+    match template {
+        Ok(template) => {
+            let player = if target == ExportTarget::Web {
+                WEB_SHELL
+                    .iter()
+                    .map(|name| file_len(&template.join(name)))
+                    .try_fold(0u64, |sum, len| sum.checked_add(len?).ok_or_else(too_big))
+            } else {
+                file_len(template)
+            };
+            match player {
+                Ok(len) => bytes = bytes.checked_add(len).ok_or_else(too_big)?,
+                Err(e) => warnings.push(format!("The game player is incomplete: {e}")),
+            }
+        }
+        Err(reason) => warnings.push(reason.to_owned()),
+    }
+    if bytes > MAX_EXPORT_BYTES {
+        return Err(too_big());
+    }
+    let count =
+        |n: usize, what: &str| u32::try_from(n).map_err(|_| format!("too many {what} to export"));
+    let title = project_title(&root, &doc.name);
+    Ok(ExportPlan {
+        target,
+        slug: game_slug(&title),
+        title,
+        entities: count(doc.entities.len(), "entities")?,
+        tile_layers: count(
+            doc.tile_layers
+                .iter()
+                .filter(|l| l.chunks.values().flatten().any(|v| *v != 0))
+                .count(),
+            "tile layers",
+        )?,
+        scripts: prepared.scripts,
+        asset_count: count(assets, "files")?,
+        estimated_bytes: bytes,
+        ready: warnings.is_empty(),
+        warnings,
+    })
+}
+
+/// Publish an immutable standalone game export for `target`.
+/// A repeat with the same player and scene reuses the verified directory, while changed
+/// or user-added files in previous exports are never overwritten.
+pub fn export_scene(
+    root: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    target: ExportTarget,
+    template: &Path,
+) -> Result<Value, String> {
+    if let Some(reason) = target.unavailable_reason() {
+        return Err(reason.into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let template = template.canonicalize().map_err(|e| e.to_string())?;
+    let _lock = files::lock(&root)?;
+    let Prepared {
+        source_paths,
+        verified,
+        starter_art,
+        artwork,
+        payload,
+        ..
+    } = prepare(&root, doc, registry, prefabs)?;
     let path = root.join("exports");
     if path.try_exists().map_err(|e| e.to_string())? {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
@@ -696,38 +867,13 @@ pub fn export_scene(
         }
     };
 
-    let mut manifest: BTreeMap<&str, &str> = source_paths
-        .iter()
-        .map(|p| (p.as_str(), p.as_str()))
-        .collect();
-    if uses_starter_art {
-        let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
-        if source_paths.contains(atlas) {
-            return Err(format!("{atlas} is reserved for the starter art"));
-        }
+    if starter_art {
         let png = engine_scene::starter_art::atlas_png()?;
+        let atlas = engine_scene::starter::STARTER_ATLAS_ASSET;
         write(&format!("{assets_prefix}/{atlas}"), &png, false)?;
-        manifest.insert(atlas, atlas);
-    }
-    // Scripts ship as source and compile when the game loads; check now that they will.
-    if !scripts.is_empty() {
-        let attached = engine_script::scene_play::attachments(&flattened, registry, prefabs)?;
-        engine_script::scene_play::ScenePlay::start(&scripts, &attached, 0).map_err(|e| {
-            format!("Script {e}. Fix it in the Script Workspace, then export again.")
-        })?;
-    }
-    let payload = serde_json::to_vec(
-        &json!({"scene":flattened,"manifest":{"files":manifest,"bundles":{}},"scripts":scripts}),
-    )
-    .map_err(|e| e.to_string())?;
-    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_SCENE_JSON_BYTES {
-        return Err("exported scene exceeds the player's 8 MiB scene limit".into());
     }
     write(&format!("{assets_prefix}/scene.json"), &payload, false)?;
     for source in &source_paths {
-        if source.eq_ignore_ascii_case("scene.json") {
-            return Err("scene.json is reserved by the player".into());
-        }
         let raw = read_capped(&root, source, MAX_ASSET_FILE_BYTES)?;
         if verified.get(source).is_some_and(|d| *d != sha256_hex(&raw)) {
             return Err(format!("{source} changed during export; retry"));

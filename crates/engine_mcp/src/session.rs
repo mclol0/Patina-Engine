@@ -22,6 +22,20 @@ pub type ToolResult = Result<Value, Value>;
 pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
     json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
 }
+/// An export refusal, pointed at the entity it names when it names one.
+fn export_failure(message: String) -> Value {
+    let entity = message
+        .strip_prefix("Scene entity ")
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|id| !id.is_empty());
+    let path = entity.map_or_else(|| "scene".to_owned(), |id| format!("scene/entities/{id}"));
+    failure(
+        "export_error",
+        message,
+        &path,
+        "Fix what the message names, then call scene_export with dry_run: true to check again.",
+    )
+}
 pub(crate) fn arguments<T: DeserializeOwned>(v: Value) -> Result<T, Value> {
     serde_json::from_value(v).map_err(|e| {
         failure(
@@ -336,22 +350,28 @@ impl Session {
             }));
         }
         if matches!(name, "scene_export" | "scene_export_web") {
-            let (expected_revision, target) = if name == "scene_export" {
+            let (expected_revision, target, dry_run) = if name == "scene_export" {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct ExportArgs {
                     expected_revision: String,
                     target: engine_sprite::project::export::ExportTarget,
+                    #[serde(default)]
+                    dry_run: bool,
                 }
                 let a: ExportArgs = arguments(args)?;
-                (a.expected_revision, a.target)
+                (a.expected_revision, a.target, a.dry_run)
             } else {
                 let rev: Revision = arguments(args)?;
                 (
                     rev.expected_revision,
                     engine_sprite::project::export::ExportTarget::Web,
+                    false,
                 )
             };
+            if !dry_run {
+                self.require_writer()?;
+            }
             let expected = decimal(&expected_revision, "expected_revision")?;
             if self.history.revision() != expected {
                 return Err(conflict(expected, self.history.revision()));
@@ -363,6 +383,22 @@ impl Session {
                     "target",
                     "Call scene_export_targets to inspect targets available on this host OS.",
                 ));
+            }
+            if dry_run {
+                let player = engine_sprite::project::export::template_for(target);
+                let plan = engine_sprite::project::export::preflight_export(
+                    &self.root,
+                    &self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                    target,
+                    player.as_deref().map_err(String::as_str),
+                )
+                .map_err(export_failure)?;
+                let mut plan = serde_json::to_value(plan)
+                    .map_err(|e| failure("internal", e, "plan", "Report this export plan bug."))?;
+                plan["dry_run"] = json!(true);
+                return Ok(plan);
             }
             let player = engine_sprite::project::export::template_for(target).map_err(|e| {
                 failure(
@@ -380,14 +416,7 @@ impl Session {
                 target,
                 &player,
             )
-            .map_err(|e| {
-                failure(
-                    "export_error",
-                    e,
-                    "scene",
-                    "Check the source and selected clip.",
-                )
-            })?;
+            .map_err(export_failure)?;
             self.record(name, "Export playable 2D game");
             return Ok(receipt);
         }

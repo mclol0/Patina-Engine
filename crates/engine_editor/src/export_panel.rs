@@ -1,16 +1,42 @@
 //! Unified Studio export menu listing Web, Windows, macOS and Linux targets.
 //! Native desktop builds run on their matching host OS; other desktop targets stay visible
 //! and disabled with a plain host-OS explanation.
+//!
+//! The window checks the scene with the same [`preflight_export`] MCP `scene_export` runs
+//! with `dry_run`, and exports with the same [`export_scene`]. Both run on a worker thread,
+//! so hashing and copying a large player never freezes Studio.
 use crate::StudioState;
-use engine_sprite::project::export::{ExportTarget, available_targets, export_scene, template_for};
+use engine_sprite::project::export::{
+    ExportTarget, available_targets, export_scene, preflight_export, template_for,
+};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Check,
+    Export,
+}
+
+struct Job {
+    kind: Kind,
+    rx: mpsc::Receiver<Result<Value, String>>,
+}
 
 pub(super) struct Panel {
     open: bool,
     target: ExportTarget,
     receipt: Option<Value>,
     error: Option<String>,
+    /// The latest check of the current target, from [`preflight_export`].
+    plan: Option<Result<Value, String>>,
+    /// The target and scene revision `plan` describes.
+    checked: Option<(ExportTarget, u64)>,
+    job: Option<Job>,
 }
 
 impl Default for Panel {
@@ -20,6 +46,9 @@ impl Default for Panel {
             target: ExportTarget::host_desktop().unwrap_or(ExportTarget::Web),
             receipt: None,
             error: None,
+            plan: None,
+            checked: None,
+            job: None,
         }
     }
 }
@@ -28,45 +57,138 @@ impl Panel {
     pub(super) fn open(&mut self) {
         self.open = true;
         self.error = None;
+        self.checked = None;
         if !self.target.host_supported() {
             self.target = ExportTarget::host_desktop().unwrap_or(ExportTarget::Web);
         }
     }
 
-    pub(super) fn run_export(
+    /// Run `kind` for `target` on a worker thread with the player `template`.
+    fn spawn(
         &mut self,
         studio: &StudioState,
+        kind: Kind,
         target: ExportTarget,
-    ) -> Result<Value, String> {
-        self.target = target;
-        if let Some(reason) = target.unavailable_reason() {
-            let err = reason.to_owned();
-            self.error = Some(err.clone());
-            self.receipt = None;
-            return Err(err);
-        }
+        template: Result<PathBuf, String>,
+    ) -> Result<(), String> {
         let root = studio
             .files
             .project_root
-            .as_deref()
+            .clone()
             .ok_or_else(|| "Open a project folder before exporting.".to_owned())?;
-        let template = template_for(target)?;
-        let receipt = export_scene(
-            root,
-            &studio.doc,
-            &studio.registry,
-            &studio.prefabs,
-            target,
-            &template,
-        )?;
-        self.error = None;
-        self.receipt = Some(receipt.clone());
-        Ok(receipt)
+        let (doc, registry, prefabs) = (
+            studio.doc.clone(),
+            studio.registry.clone(),
+            studio.prefabs.clone(),
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("patina-export".into())
+            .spawn(move || {
+                let out = match kind {
+                    Kind::Check => preflight_export(
+                        &root,
+                        &doc,
+                        &registry,
+                        &prefabs,
+                        target,
+                        template.as_deref().map_err(String::as_str),
+                    )
+                    .and_then(|plan| serde_json::to_value(plan).map_err(|e| e.to_string())),
+                    Kind::Export => template.and_then(|template| {
+                        export_scene(&root, &doc, &registry, &prefabs, target, &template)
+                    }),
+                };
+                // The window may have been closed; nobody is waiting then.
+                let _ = tx.send(out);
+            })
+            .map_err(|e| format!("Could not start the export: {e}"))?;
+        self.job = Some(Job { kind, rx });
+        Ok(())
+    }
+
+    /// Check the scene for `target` in the background, as MCP `scene_export` `dry_run` does.
+    pub(super) fn start_check(&mut self, studio: &StudioState, target: ExportTarget) {
+        self.checked = Some((target, studio.undo.revision()));
+        self.plan = None;
+        if let Some(reason) = target.unavailable_reason() {
+            self.plan = Some(Err(reason.to_owned()));
+            return;
+        }
+        if let Err(e) = self.spawn(studio, Kind::Check, target, template_for(target)) {
+            self.plan = Some(Err(e));
+        }
+    }
+
+    /// Export for `target` in the background with the installed player.
+    pub(super) fn start_export(
+        &mut self,
+        studio: &StudioState,
+        target: ExportTarget,
+    ) -> Result<(), String> {
+        self.start_export_with(studio, target, template_for(target))
+    }
+
+    /// Export for `target` in the background with the player `template`.
+    fn start_export_with(
+        &mut self,
+        studio: &StudioState,
+        target: ExportTarget,
+        template: Result<PathBuf, String>,
+    ) -> Result<(), String> {
+        self.target = target;
+        self.receipt = None;
+        let started = match target.unavailable_reason() {
+            Some(reason) => Err(reason.to_owned()),
+            None => self.spawn(studio, Kind::Export, target, template),
+        };
+        self.error = started.as_ref().err().cloned();
+        started
+    }
+
+    /// Whether a check or export is still running.
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Collect a finished check or export, if one finished.
+    pub(super) fn poll(&mut self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let out = match job.rx.try_recv() {
+            Ok(out) => out,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The export stopped unexpectedly.".into()),
+        };
+        let kind = job.kind;
+        self.job = None;
+        match kind {
+            Kind::Check => self.plan = Some(out),
+            Kind::Export => match out {
+                Ok(receipt) => {
+                    self.error = None;
+                    self.receipt = Some(receipt);
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.receipt = None;
+                }
+            },
+        }
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, studio: &StudioState) {
         if !self.open {
             return;
+        }
+        self.poll();
+        let current = (self.target, studio.undo.revision());
+        if !self.busy() && studio.files.project_root.is_some() && self.checked != Some(current) {
+            self.start_check(studio, self.target);
+        }
+        if self.busy() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         let mut opened = true;
         egui::Window::new("Export game")
@@ -77,7 +199,7 @@ impl Panel {
                 ui.add_space(4.0);
                 for info in available_targets() {
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(info.available, |ui| {
+                        ui.add_enabled_ui(info.available && !self.busy(), |ui| {
                             ui.radio_value(&mut self.target, info.target, info.label);
                         });
                         if let Some(reason) = info.reason {
@@ -86,19 +208,33 @@ impl Panel {
                     });
                 }
                 ui.add_space(6.0);
-                let can_export =
-                    self.target.host_supported() && studio.files.project_root.is_some();
                 if studio.files.project_root.is_none() {
                     ui.weak("Open or create a project directory before exporting.");
                 }
-                if ui
-                    .add_enabled(can_export, egui::Button::new("Export"))
-                    .clicked()
-                    && let Err(err) = self.run_export(studio, self.target)
-                {
-                    self.error = Some(err);
-                    self.receipt = None;
-                }
+                self.show_plan(ui);
+                let ready = self
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| p.as_ref().is_ok_and(|p| p["ready"] == true));
+                let can_export = self.target.host_supported()
+                    && studio.files.project_root.is_some()
+                    && !self.busy()
+                    && ready;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_export, egui::Button::new("Export"))
+                        .clicked()
+                    {
+                        let _ = self.start_export(studio, self.target);
+                    }
+                    if self.busy() {
+                        ui.spinner();
+                        ui.weak(match self.job.as_ref().map(|j| j.kind) {
+                            Some(Kind::Export) => "Exporting…",
+                            _ => "Checking the scene…",
+                        });
+                    }
+                });
                 if let Some(receipt) = &self.receipt {
                     let dir = receipt["directory"].as_str().unwrap_or_default();
                     let entry = receipt["entry"].as_str().unwrap_or_default();
@@ -125,6 +261,32 @@ impl Panel {
                 }
             });
         self.open &= opened;
+    }
+
+    /// The latest check: what the export holds, or what stops it.
+    fn show_plan(&self, ui: &mut egui::Ui) {
+        match &self.plan {
+            None => {}
+            Some(Err(problem)) => {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+            Some(Ok(plan)) => {
+                let scripts = plan["scripts"].as_array().map_or(0, Vec::len);
+                // Sizes are shown to a tenth of a MiB; precision beyond that does not matter.
+                #[allow(clippy::cast_precision_loss, reason = "display only")]
+                let mib = plan["estimated_bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+                ui.label(format!(
+                    "{} entities, {} painted tile layers, {} scripts, {} asset files, about {mib:.1} MiB.",
+                    plan["entities"], plan["tile_layers"], scripts, plan["asset_count"],
+                ));
+                for warning in plan["warnings"].as_array().into_iter().flatten() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        warning.as_str().unwrap_or_default(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -165,7 +327,8 @@ mod tests {
 
         for info in targets {
             if !info.available {
-                let err = panel.run_export(&studio, info.target).unwrap_err();
+                let err = panel.start_export(&studio, info.target).unwrap_err();
+                assert!(!panel.busy());
                 assert_eq!(Some(err.as_str()), info.reason);
             }
         }
@@ -325,7 +488,49 @@ mod tests {
             b"\0asm\x01\0\0\0test",
         )
         .unwrap();
-        let receipt = export_scene(
+        // Opening the window checks the scene in the background, as MCP's dry run does.
+        let mut panel = Panel {
+            target: ExportTarget::Web,
+            ..Panel::default()
+        };
+        panel.open();
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel| {
+            let mut out = ctx.run_ui(Default::default(), |ui| panel.show(ui.ctx(), &studio));
+            out.textures_delta.clear();
+        };
+        frame(&mut panel);
+        assert!(panel.busy(), "the check runs off the UI thread");
+        let wait = |panel: &mut Panel| {
+            let start = std::time::Instant::now();
+            while panel.busy() {
+                assert!(
+                    start.elapsed().as_secs() < 120,
+                    "export work did not finish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                panel.poll();
+            }
+        };
+        wait(&mut panel);
+        let plan = panel.plan.clone().unwrap().unwrap();
+        assert_eq!(
+            plan["scripts"],
+            serde_json::json!(["behaviors/guide.pscript"])
+        );
+        assert_eq!(plan["entities"], studio.doc.entities.len());
+        frame(&mut panel);
+        assert!(!panel.busy(), "an unchanged scene is not checked again");
+
+        panel
+            .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
+            .unwrap();
+        frame(&mut panel);
+        wait(&mut panel);
+        assert_eq!(panel.error, None);
+        let receipt = panel.receipt.clone().unwrap();
+        // The same shared export MCP runs: a repeat gives the same digest.
+        let again = export_scene(
             project.path(),
             &studio.doc,
             &studio.registry,
@@ -334,6 +539,7 @@ mod tests {
             web.path(),
         )
         .unwrap();
+        assert_eq!(receipt["sha256"], again["sha256"]);
         let dir = project.path().join(receipt["directory"].as_str().unwrap());
         let scene: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();

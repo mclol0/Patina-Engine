@@ -346,3 +346,73 @@ fn a_material_exports_with_its_shader_and_an_invalid_one_is_refused() {
         "{refused}"
     );
 }
+
+#[test]
+fn a_read_only_dry_run_plans_the_meadowbrook_export_without_writing() {
+    let project = meadowbrook_copy();
+    let templates = tempfile::tempdir().unwrap();
+    stub_web_player(templates.path());
+    let mut cmd = command(project.path(), "scenes/meadowbrook.scene.json", false);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let plan = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0","dry_run":true}),
+        true,
+    );
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["ready"], true, "{plan}");
+    assert_eq!(plan["target"], "web");
+    assert_eq!(plan["scripts"], json!(["behaviors/guide.pscript"]));
+    let scene: Value = serde_json::from_slice(
+        &fs::read(project.path().join("scenes/meadowbrook.scene.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan["entities"],
+        scene["entities"].as_object().unwrap().len()
+    );
+    assert!(plan["tile_layers"].as_u64().unwrap() >= 1);
+    // Only the starter atlas: scripts travel inside scene.json.
+    assert_eq!(plan["asset_count"], 1);
+    assert!(plan["estimated_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        !project.path().join("exports").exists(),
+        "a dry run writes nothing"
+    );
+
+    // Without dry_run a read-only session may not export.
+    let denied = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        false,
+    );
+    assert!(denied.to_string().contains("permission_denied"), "{denied}");
+    drop(c);
+
+    // A refusal points at the entity it is about.
+    let mut cmd = command(project.path(), "scenes/meadowbrook.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let out = c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Add a spot","dry_run":false,"edits":[
+            {"op":"entity.spawn","position":[0.0,0.0],"name":"Spot","components":{
+                "engine.spot_light2d":{"radius":60}}}]}),
+        true,
+    );
+    let id = out["created"][0].as_str().map(str::to_owned);
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"1","dry_run":true}),
+        false,
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains("export_error") && text.contains("scene/entities/"),
+        "{text} {out}"
+    );
+    if let Some(id) = id {
+        assert!(text.contains(&format!("scene/entities/{id}")), "{text}");
+    }
+}

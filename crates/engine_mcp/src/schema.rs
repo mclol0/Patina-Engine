@@ -148,12 +148,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export",
-            description: "Export the current authored sprite/tilemap scene and validated project assets as a standalone build for web, linux, windows or macos (native targets build on their matching host OS).",
-            access: Access::Write,
+            description: "Export the current authored scene and validated project assets as a standalone build for web, linux, windows or macos (native targets build on their matching host OS). dry_run checks the export and returns its plan without writing; it works in read-only sessions.",
+            access: Access::PreviewOrWrite,
             input: object(
                 json!({
                     "expected_revision": decimal(),
-                    "target": {"enum": ["web", "linux", "windows", "macos"]}
+                    "target": {"enum": ["web", "linux", "windows", "macos"]},
+                    "dry_run": {"type": "boolean"}
                 }),
                 &["expected_revision", "target"],
             ),
