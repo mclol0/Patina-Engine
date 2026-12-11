@@ -18,6 +18,7 @@ pub mod anim;
 pub mod camera;
 pub mod lighting;
 pub mod particles;
+pub mod psd;
 pub mod renderer;
 pub mod rig;
 pub mod sort_key;
@@ -36,6 +37,11 @@ pub use lighting::{
     segment_occludes_ray_2d,
 };
 pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
+pub use psd::{
+    MAX_PSD_BYTES, MAX_PSD_DIM, MAX_PSD_LAYERS, MAX_PSD_TOTAL_PIXELS, PsdBlendMode, PsdCompression,
+    PsdDocument2d, PsdError, PsdLayer2d, UploadedPsdLayer2d, emit_psd_layer_sprites, encode_psd,
+    parse_psd,
+};
 pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
 pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, Rig2d, RigBlender2d, RigClip2d,

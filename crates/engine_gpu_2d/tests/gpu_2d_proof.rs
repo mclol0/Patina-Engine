@@ -11,10 +11,12 @@
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
     Bone2d, BoneChannel2d, BoneTransform2d, Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings,
-    NineSlice2d, Palette2d, PixelFont2d, PointLight2d, Renderer2d, Renderer2dConfig, Rig2d,
-    RigBlender2d, RigClip2d, Spline2d, SplineTerrainStyle2d, Sprite2d, SpriteAttachment2d,
-    SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d,
-    TwoBoneIk2d, emit_spline_terrain_sprites, generate_ui_frame_rgba8, solve_two_bone_ik_2d,
+    NineSlice2d, Palette2d, PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d,
+    PsdLayer2d, Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, Spline2d,
+    SplineTerrainStyle2d, Sprite2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
+    TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, emit_psd_layer_sprites,
+    emit_spline_terrain_sprites, encode_psd, generate_ui_frame_rgba8, parse_psd,
+    solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -982,6 +984,138 @@ fn spline_2d_terrain_and_hill_shadows_live() {
     eprintln!(
         "[gpu_2d_proof] spline2d_ok: draws={} sprites={} left_lit={left_lit:?} right_shadow={right_shadow:?} crest={crest_grass:?}",
         stats.sprite_draw_calls, stats.sprite_count
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live layered PSD import & composite proof"
+)]
+fn psd_2d_layered_import_rle_and_composite_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [0, 0, 0, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    // Author a 4-layer PackBits-RLE Photoshop PSD:
+    // 0: full 160x90 deep-blue sky backdrop
+    // 1: offset 60x40 emerald island at (20, 30)
+    // 2: offset 24x24 additive amber glow at (40, 40) overlapping the island
+    // 3: HIDDEN bright magenta guide at (2, 2) that MUST NOT be uploaded or drawn!
+    let doc = PsdDocument2d {
+        width: W,
+        height: H,
+        layers: vec![
+            PsdLayer2d {
+                name: "sky".to_owned(),
+                left: 0,
+                top: 0,
+                width: W,
+                height: H,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [24, 48, 120, 255].repeat(usize::try_from(W * H).unwrap_or(0)),
+            },
+            PsdLayer2d {
+                name: "island".to_owned(),
+                left: 20,
+                top: 30,
+                width: 60,
+                height: 40,
+                opacity: 255,
+                visible: true,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [40, 175, 85, 255].repeat(60 * 40),
+            },
+            PsdLayer2d {
+                name: "glow".to_owned(),
+                left: 40,
+                top: 40,
+                width: 24,
+                height: 24,
+                opacity: 200,
+                visible: true,
+                blend_mode: PsdBlendMode::LinearDodgeAdd,
+                rgba8: [200, 140, 30, 255].repeat(24 * 24),
+            },
+            PsdLayer2d {
+                name: "hidden_debug".to_owned(),
+                left: 2,
+                top: 2,
+                width: 12,
+                height: 12,
+                opacity: 255,
+                visible: false,
+                blend_mode: PsdBlendMode::Normal,
+                rgba8: [255, 0, 255, 255].repeat(12 * 12),
+            },
+        ],
+    };
+
+    let rle_bytes = encode_psd(&doc, PsdCompression::PackBitsRle);
+    let parsed = parse_psd(&rle_bytes).expect("RLE PSD must parse cleanly");
+    assert_eq!(parsed.layers.len(), 4);
+
+    let uploaded = parsed
+        .upload_visible_layers(&mut renderer, &mut gpu, "psd_scene")
+        .expect("upload_visible_layers failed");
+    assert_eq!(uploaded.len(), 3, "hidden layer must be skipped on upload");
+
+    let mut sprites = Vec::new();
+    emit_psd_layer_sprites(
+        &uploaded,
+        [0.0, 0.0],
+        Layer2d::ACTORS,
+        45.0,
+        1,
+        &mut sprites,
+    );
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let (tex, stats) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+
+    // Hidden magenta layer at (6, 6) must NOT appear — must still be sky blue!
+    assert_eq!(pixel(&rgba, 6, 6), [24, 48, 120, 255]);
+    // Offset emerald island at (26, 36)
+    assert_eq!(pixel(&rgba, 26, 36), [40, 175, 85, 255]);
+    // Additive amber glow overlapping island at (50, 50) brightens R & G strongly!
+    let glow_px = pixel(&rgba, 50, 50);
+    assert!(
+        glow_px[0] > 180 && glow_px[1] > 230,
+        "additive PSD LinearDodge layer must brighten island: got {glow_px:?}"
+    );
+    eprintln!(
+        "[gpu_2d_proof] psd2d_ok: rle_bytes={} layers={} draws={} sky={:?} island={:?} glow={glow_px:?}",
+        rle_bytes.len(),
+        uploaded.len(),
+        stats.sprite_draw_calls,
+        pixel(&rgba, 6, 6),
+        pixel(&rgba, 26, 36)
     );
 
     renderer.destroy(&mut gpu).unwrap();
