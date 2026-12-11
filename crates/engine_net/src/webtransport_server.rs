@@ -240,9 +240,47 @@ fn close_capsule_frame(code: u32, reason: &str) -> Result<BytesMut, NetError> {
     Ok(frame)
 }
 
-/// Wait until the browser closes the session (close capsule or end of the CONNECT stream).
-async fn session_closed(recv: quinn::RecvStream) -> String {
-    let mut capsules = web_transport_proto::Http3CapsuleReader::new(recv);
+/// Bytes a browser may send on the CONNECT stream over a whole session. It sends one close
+/// capsule (at most about 1 KiB) and perhaps a few grease capsules; anything near this is abuse.
+const MAX_CONNECT_STREAM_BYTES: u64 = 64 * 1024;
+
+/// An `AsyncRead` that fails once its budget of bytes has been read, and records that it did.
+struct ByteBudget<R> {
+    inner: R,
+    remaining: u64,
+    exhausted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ByteBudget<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.remaining == 0 {
+            self.exhausted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return std::task::Poll::Ready(Err(std::io::Error::other(format!(
+                "CONNECT stream exceeded its {MAX_CONNECT_STREAM_BYTES}-byte budget"
+            ))));
+        }
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let read = u64::try_from(buf.filled().len() - before).unwrap_or(u64::MAX);
+        self.remaining = self.remaining.saturating_sub(read);
+        poll
+    }
+}
+
+/// Wait until the browser closes the session (close capsule or end of the CONNECT stream), or
+/// sends more than `MAX_CONNECT_STREAM_BYTES` on the CONNECT stream.
+async fn session_closed<R: tokio::io::AsyncRead + Unpin>(recv: R) -> String {
+    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut capsules = web_transport_proto::Http3CapsuleReader::new(ByteBudget {
+        inner: recv,
+        remaining: MAX_CONNECT_STREAM_BYTES,
+        exhausted: std::sync::Arc::clone(&exhausted),
+    });
     loop {
         match capsules.read().await {
             Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason })) => {
@@ -250,6 +288,12 @@ async fn session_closed(recv: quinn::RecvStream) -> String {
             }
             Ok(Some(_)) => {}
             Ok(None) => return "WebTransport CONNECT stream ended".into(),
+            // The capsule reader reports a failed read as a short buffer; say which it was.
+            Err(_) if exhausted.load(std::sync::atomic::Ordering::Relaxed) => {
+                return format!(
+                    "WebTransport CONNECT stream exceeded its {MAX_CONNECT_STREAM_BYTES}-byte budget"
+                );
+            }
             Err(e) => return format!("WebTransport capsule error: {e}"),
         }
     }
@@ -674,6 +718,33 @@ mod tests {
             ..config
         };
         assert!(any.allows_origin(None));
+    }
+
+    /// Endless empty DATA frames would keep the session watcher reading forever; the byte
+    /// budget ends the session instead.
+    #[test]
+    fn connect_stream_byte_budget_ends_endless_capsule_traffic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 0x00 0x00 repeated is an endless run of empty HTTP/3 DATA frames.
+        let reason = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), session_closed(tokio::io::repeat(0))).await
+        });
+        let reason = reason.expect("the watcher must stop at its byte budget");
+        assert!(reason.contains("budget"), "{reason}");
+
+        // A capsule declaring 1 MiB is refused at its header.
+        let mut frame = vec![0x00, 0x08, 0x68, 0x43, 0x80, 0x10, 0x00, 0x00];
+        frame.extend_from_slice(&[0, 0]);
+        let reason = rt.block_on(session_closed(&frame[..]));
+        assert!(reason.contains("capsule error"), "{reason}");
+
+        // A browser's close capsule still closes with its reason.
+        let close = close_capsule_frame(0, "bye").unwrap();
+        let reason = rt.block_on(session_closed(&close[..]));
+        assert_eq!(reason, "WebTransport session closed (0: bye)");
     }
 
     #[test]

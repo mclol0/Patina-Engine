@@ -34,7 +34,7 @@ bytes = { version = "1", optional = true }
 # Builds the CONNECT request of the WebTransport loopback check.
 url = { version = "2", optional = true }
 # `signal` lets patina-net-server export its replay on SIGINT/SIGTERM.
-tokio = { workspace = true, optional = true, features = ["signal"] }
+tokio = { workspace = true, optional = true, features = ["signal", "io-util"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 wasm-bindgen.workspace = true
