@@ -1,6 +1,6 @@
 // A Web export of a scene painted with the starter palette draws Studio's starter art.
 // Usage: node tools/export_verify/painted.mjs <exported web dir> <webgpu|webgl2>
-// The scene paints Ground tile 1 (meadow grass) at cell (0, 0) and tall grass on Decor at
+// The scene (build_scenes.py painted) paints Ground tile 1 (meadow grass) at cell (0, 0) and tall grass on Decor at
 // cells (2..4, 1), and has no actors, so the camera sits at the origin: cell (0, 0) fills
 // screen (160..192, 90..122) of the 320 x 180 frame.
 import assert from 'node:assert/strict';

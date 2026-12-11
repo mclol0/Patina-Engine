@@ -32,6 +32,8 @@ pub mod png_import;
 mod proxy_binding;
 pub mod proxy_sidecar;
 mod set;
+#[cfg(feature = "scene")]
+pub mod starter_play;
 mod timing;
 
 pub use aseprite::{

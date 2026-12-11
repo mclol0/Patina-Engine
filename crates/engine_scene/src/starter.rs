@@ -118,6 +118,8 @@ pub struct SampleNpc {
     pub patrol_span_tiles: i32,
     /// Greeting line shown when the player approaches in Play mode.
     pub greeting: String,
+    /// Starter visual: `"villager"` or `"guide"`.
+    pub look: String,
 }
 
 impl Default for SampleNpc {
@@ -129,6 +131,7 @@ impl Default for SampleNpc {
             patrol_span_tiles: 3,
             greeting: "Welcome to Meadowbrook! Edit my name or walk speed in the Inspector."
                 .to_owned(),
+            look: "villager".to_owned(),
         }
     }
 }
@@ -192,6 +195,9 @@ fn def_npc_span() -> Value {
 fn def_npc_greeting() -> Value {
     json!("Welcome to Meadowbrook! Edit my name or walk speed in the Inspector.")
 }
+fn def_npc_look() -> Value {
+    json!("villager")
+}
 
 static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
     FieldSpec {
@@ -250,7 +256,20 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
         hidden: false,
         kind: FieldKind::Text,
     },
+    FieldSpec {
+        name: "look",
+        label: "Look",
+        tooltip: "Starter character art: a villager or the village guide.",
+        category: "Appearance",
+        default_value: def_npc_look,
+        step: None,
+        hidden: false,
+        kind: FieldKind::Enum(NPC_LOOKS),
+    },
 ];
+
+/// Starter character looks, in `sample.npc`'s `look` field.
+pub const NPC_LOOKS: &[&str] = &["villager", "guide"];
 
 fn def_spawn_tag() -> Value {
     json!("default")
@@ -471,7 +490,8 @@ pub fn register_starter_pack(registry: &mut ComponentRegistry, prefabs: &mut Pre
                     "walk_speed": 2.0,
                     "patrol_mode": "idle",
                     "patrol_span_tiles": 2,
-                    "greeting": "Welcome to Meadowbrook! The old bridge is east of here, past the tall grass."
+                    "greeting": "Welcome to Meadowbrook! The old bridge is east of here, past the tall grass.",
+                    "look": "guide"
                 }),
             ),
     );
@@ -679,4 +699,53 @@ pub fn collision_kind(
         }
     }
     Some(engine_ecs::physics2d::CollisionKind::Solid)
+}
+
+/// Atlas rectangle and tint of a starter character with `look` (`sample.npc`'s field).
+pub fn npc_sprite(look: &str) -> (AtlasRect, [f32; 4]) {
+    if look == "guide" {
+        (sprite_rects::NPC_GUIDE, [1.0; 4])
+    } else {
+        (sprite_rects::PLAYER_SOUTH, [0.90, 0.96, 1.0, 1.0])
+    }
+}
+
+/// A starter actor's sprite stands on the bottom centre of its tile: an entity at `pos` (the
+/// tile's top-left corner) has its feet at `pos + foot_offset(tile_size)`.
+pub fn foot_offset(tile_size: f32) -> glam::Vec2 {
+    glam::Vec2::new(tile_size * 0.5, tile_size)
+}
+
+/// Play mode blocks the player within this many tiles of a solid prop's tile centre.
+pub const PROP_BLOCK_RADIUS_TILES: f32 = 0.62;
+
+/// Painted extent of a scene in world pixels, `(min, max)`, over every tile layer.
+pub fn painted_bounds_px(doc: &crate::SceneDocument) -> Option<(glam::Vec2, glam::Vec2)> {
+    let (min, max) = doc
+        .tile_layers
+        .iter()
+        .filter_map(crate::TileLayerDoc::painted_tile_bounds)
+        .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))?;
+    let ts = doc.tile_size.max(1) as f32;
+    Some((min.as_vec2() * ts, (max + glam::IVec2::ONE).as_vec2() * ts))
+}
+
+/// Centre a camera of half-size `half_view` on `target`, kept inside `bounds` (world pixels).
+/// A map narrower or shorter than the view is centred on that axis instead.
+pub fn clamp_camera(
+    target: glam::Vec2,
+    (min, max): (glam::Vec2, glam::Vec2),
+    half_view: glam::Vec2,
+) -> glam::Vec2 {
+    let axis = |t: f32, lo: f32, hi: f32, half: f32| {
+        if hi - lo <= half * 2.0 {
+            (lo + hi) * 0.5
+        } else {
+            t.clamp(lo + half, hi - half)
+        }
+    };
+    glam::Vec2::new(
+        axis(target.x, min.x, max.x, half_view.x),
+        axis(target.y, min.y, max.y, half_view.y),
+    )
 }

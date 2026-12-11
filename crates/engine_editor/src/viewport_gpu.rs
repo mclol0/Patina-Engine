@@ -2347,13 +2347,13 @@ impl WgpuViewportRenderer {
                     })
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                 (atlas_uvs::PLAYER_SOUTH, t, false)
-            } else if resolved.contains_key("sample.npc") {
-                let is_ranger = rec.prefab.as_deref() == Some("npc.ranger");
-                if is_ranger {
-                    (atlas_uvs::NPC_GUIDE, [1.0, 1.0, 1.0, 1.0], false)
-                } else {
-                    (atlas_uvs::PLAYER_SOUTH, [0.90, 0.96, 1.0, 1.0], false)
-                }
+            } else if let Some(npc) = resolved.get("sample.npc") {
+                let look = npc
+                    .get("look")
+                    .and_then(Value::as_str)
+                    .unwrap_or("villager");
+                let (rect, tint) = engine_scene::starter::npc_sprite(look);
+                (AtlasUv::from_rect(rect), tint, false)
             } else if let Some(prop) = resolved.get("sample.prop") {
                 let kind = prop
                     .get("sprite_kind")

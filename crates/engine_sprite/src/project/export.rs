@@ -343,7 +343,7 @@ pub fn export_scene(
         ));
     }
     let starter_tiles = engine_tilemap::starter::starter_project(doc)?;
-    let uses_starter_art = starter_tiles.is_some();
+    let mut uses_starter_art = starter_tiles.is_some();
     if starter_tiles.is_some() {
         artwork += 1;
     }
@@ -374,11 +374,20 @@ pub fn export_scene(
                     | "engine.audio_emitter_2d"
                     | "engine.rig_2d"
                     | "engine.spline_terrain_2d"
+                    | "sample.npc"
+                    | "sample.player_spawn"
+                    | "sample.prop"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0
                 ));
+            }
+            if name.starts_with("sample.") {
+                // Drawn from the starter art, which the export carries.
+                uses_starter_art = true;
+                artwork += 1;
+                continue;
             }
             if name == "engine.particle_emitter_2d" {
                 let cfg: engine_core::ParticleEmitterConfig2d =

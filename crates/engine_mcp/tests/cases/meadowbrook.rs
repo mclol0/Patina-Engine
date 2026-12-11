@@ -107,6 +107,12 @@ fn painted_starter_tiles_export_with_the_starter_art() {
         }
         edits.push(json!({"op":"tile.paint","layer":"Collision","cell":[5,y],"tile":8}));
     }
+    edits.push(
+        json!({"op":"entity.spawn","position":[32.0,32.0],"name":"Hero","prefab":"player.spawn"}),
+    );
+    edits.push(
+        json!({"op":"entity.spawn","position":[96.0,32.0],"name":"Rowan","prefab":"npc.ranger"}),
+    );
     let painted = c.call(
         "transaction_apply",
         json!({"expected_revision":"0","label":"Paint a field","dry_run":false,"edits":edits}),
@@ -130,6 +136,26 @@ fn painted_starter_tiles_export_with_the_starter_art() {
     assert_eq!(
         scene["manifest"]["files"]["patina/starter_atlas.png"],
         "patina/starter_atlas.png"
+    );
+    // Starter actors export flattened, with the components the player draws them from.
+    let entities = scene["scene"]["entities"].as_object().unwrap();
+    let with = |component: &str| {
+        entities
+            .values()
+            .filter(|e| e["components"].get(component).is_some())
+            .count()
+    };
+    assert_eq!(with("sample.player_spawn"), 1);
+    assert_eq!(with("sample.npc"), 1);
+    assert!(
+        entities
+            .values()
+            .any(|e| e["components"]["sample.npc"]["look"] == "guide")
+    );
+    assert!(
+        entities
+            .values()
+            .all(|e| e.get("prefab").is_none_or(Value::is_null))
     );
     let layers = scene["scene"]["tile_layers"].as_array().unwrap();
     assert!(

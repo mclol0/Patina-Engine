@@ -2442,26 +2442,18 @@ impl StudioState {
 
     /// Clamps a logical world camera target to the painted map bounds for a `640 × 360` game camera frame.
     pub fn clamp_camera_to_map_bounds(&self, target_logical: Vec2) -> Vec2 {
+        engine_scene::starter::clamp_camera(
+            target_logical,
+            self.map_bounds_px(),
+            Vec2::new(320.0, 180.0),
+        )
+    }
+
+    /// Painted map extent in world pixels, or Studio's default 20 × 12 tile area when empty.
+    fn map_bounds_px(&self) -> (Vec2, Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
-        let (min_c, max_c) = self.painted_map_tile_bounds();
-        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
-        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
-        let half_cam = Vec2::new(320.0, 180.0);
-        let cx = if max_w.x - min_w.x <= half_cam.x * 2.0 {
-            (min_w.x + max_w.x) * 0.5
-        } else {
-            target_logical
-                .x
-                .clamp(min_w.x + half_cam.x, max_w.x - half_cam.x)
-        };
-        let cy = if max_w.y - min_w.y <= half_cam.y * 2.0 {
-            (min_w.y + max_w.y) * 0.5
-        } else {
-            target_logical
-                .y
-                .clamp(min_w.y + half_cam.y, max_w.y - half_cam.y)
-        };
-        Vec2::new(cx, cy)
+        engine_scene::starter::painted_bounds_px(&self.doc)
+            .unwrap_or((Vec2::new(-10.0, -6.0) * ts, Vec2::new(10.0, 6.0) * ts))
     }
 
     /// Computes the `640 × 360` game camera preview center in logical world pixels:
@@ -3707,9 +3699,7 @@ impl StudioState {
     /// Never mutates `self.doc`!
     pub fn step_play(&mut self, dt_secs: f32, move_input: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
-        let (min_c, max_c) = self.painted_map_tile_bounds();
-        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
-        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let (min_w, max_w) = self.map_bounds_px();
         // Pre-borrow collision layer immutably from authoring doc (tiles are static in E1).
         let collision_layer = self.doc.layer("Collision");
 
@@ -3933,25 +3923,13 @@ impl StudioState {
         } else {
             player_pos + Vec2::new(ts * 0.5, ts)
         };
-        let half_cam = Vec2::new(320.0, 180.0);
-        let clamped_x = if max_w.x - min_w.x <= half_cam.x * 2.0 {
-            (min_w.x + max_w.x) * 0.5
-        } else {
-            player_foot
-                .x
-                .clamp(min_w.x + half_cam.x, max_w.x - half_cam.x)
-        };
-        let clamped_y = if max_w.y - min_w.y <= half_cam.y * 2.0 {
-            (min_w.y + max_w.y) * 0.5
-        } else {
-            player_foot
-                .y
-                .clamp(min_w.y + half_cam.y, max_w.y - half_cam.y)
-        };
+        let clamped = engine_scene::starter::clamp_camera(
+            player_foot,
+            (min_w, max_w),
+            Vec2::new(320.0, 180.0),
+        );
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
-        let target_view = self
-            .camera
-            .logical_to_view(Vec2::new(clamped_x, clamped_y), ts);
+        let target_view = self.camera.logical_to_view(clamped, ts);
         self.camera.center_world = self.camera.center_world.lerp(target_view, follow_alpha);
 
         // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
