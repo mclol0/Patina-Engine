@@ -822,3 +822,161 @@ fn sorting_groups_and_sprite_masks_discover_validate_edit_undo_and_export_over_s
         "visible_inside_mask"
     );
 }
+
+#[test]
+fn particle_emitters_discover_validate_edit_undo_and_export_over_stdio() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("EmberYard", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    fs::write(root.path().join("idle.png"), PNG).unwrap();
+    fs::create_dir_all(root.path().join("fx")).unwrap();
+    fs::write(root.path().join("fx/spark.png"), PNG).unwrap();
+
+    let templates = tempfile::tempdir().unwrap();
+    let web_dir = templates.path().join("web");
+    fs::create_dir(&web_dir).unwrap();
+    for name in [
+        "index.html",
+        "authored_scene.js",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    ] {
+        fs::write(web_dir.join(name), name).unwrap();
+    }
+    fs::write(web_dir.join("authored_scene_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", &web_dir);
+    let mut writer = Client::launch(cmd);
+
+    // 1. Discover engine.particle_emitter_2d via generic reflection with zero hand-wired MCP tools.
+    let schema = writer.call(
+        "schema_describe",
+        json!({"component": "engine.particle_emitter_2d"}),
+        true,
+    );
+    assert_eq!(schema["component"], "engine.particle_emitter_2d");
+    assert!(!schema["fields"].as_array().unwrap().is_empty());
+    let docs = writer.call("docs_search", json!({"query": "particle"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["component"] == "engine.particle_emitter_2d")
+    );
+
+    // 2. Import and place a sprite entity so the scene is exportable.
+    let stage = writer.call(
+        "sprite_import_stage",
+        json!({"name": "ember_prop", "paths": ["idle.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    let def = stage["definition"].clone();
+    writer.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "0", "dry_run": false, "edit": {"op": "replace", "definition": def}}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "1", "operation": "persist"}),
+        true,
+    );
+    let placed = writer.call(
+        "sprite_place",
+        json!({
+            "source": source,
+            "sheet": "merged",
+            "clip": "default",
+            "position": [48, 48],
+            "expected_revision": "0",
+            "dry_run": false
+        }),
+        true,
+    );
+    let entity = placed["entity"].as_str().unwrap().to_owned();
+
+    // 3. Invalid blend mode and over-limit per_interval are rejected with structured errors.
+    let bad_blend = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Bad blend",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.particle_emitter_2d",
+                "field": "blend",
+                "value": "multiply"
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_blend["code"], "invalid_edit");
+
+    let bad_count = writer.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "label": "Over cap",
+            "dry_run": false,
+            "edits": [{
+                "op": "component.set",
+                "entity": entity,
+                "component": "engine.particle_emitter_2d",
+                "field": "per_interval",
+                "value": 9999
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_count["code"], "invalid_edit");
+
+    // 4. Dry-run and commit reflected particle emitter edits.
+    let edits = json!([
+        {"op": "component.set", "entity": entity, "component": "engine.particle_emitter_2d", "field": "blend", "value": "additive"},
+        {"op": "component.set", "entity": entity, "component": "engine.particle_emitter_2d", "field": "image", "value": "fx/spark.png"},
+        {"op": "component.set", "entity": entity, "component": "engine.particle_emitter_2d", "field": "per_interval", "value": 4},
+        {"op": "component.set", "entity": entity, "component": "engine.particle_emitter_2d", "field": "initial_burst", "value": 8},
+        {"op": "component.set", "entity": entity, "component": "engine.particle_emitter_2d", "field": "color_start", "value": [1.0, 0.8, 0.2, 1.0]}
+    ]);
+    let dry = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Add ember emitter", "dry_run": true, "edits": edits}),
+        true,
+    );
+    assert_eq!(dry["revision"], "1");
+    let committed = writer.call(
+        "transaction_apply",
+        json!({"expected_revision": "1", "label": "Add ember emitter", "dry_run": false, "edits": edits}),
+        true,
+    );
+    assert_eq!(committed["revision"], "2");
+
+    // 5. Undo, redo, save, and verify scene_export bundles custom fx/spark.png and component data.
+    writer.call("undo", json!({"expected_revision": "2"}), true);
+    let after_undo = writer.call("entity_get", json!({"entity": entity}), true);
+    assert!(after_undo["components"]["engine.particle_emitter_2d"].is_null());
+    writer.call("redo", json!({"expected_revision": "3"}), true);
+    writer.call("scene_save", json!({"expected_revision": "4"}), true);
+
+    let exported = writer.call(
+        "scene_export",
+        json!({"expected_revision": "4", "target": "web"}),
+        true,
+    );
+    let out_dir = root.path().join(exported["directory"].as_str().unwrap());
+    assert!(out_dir.join("assets/fx/spark.png").is_file());
+    let shipped_scene: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("assets/scene.json")).unwrap()).unwrap();
+    let emitter =
+        &shipped_scene["scene"]["entities"][&entity]["components"]["engine.particle_emitter_2d"];
+    assert_eq!(emitter["blend"], "additive");
+    assert_eq!(emitter["image"], "fx/spark.png");
+    assert_eq!(emitter["initial_burst"], 8);
+}

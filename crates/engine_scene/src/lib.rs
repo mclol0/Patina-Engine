@@ -25,6 +25,7 @@ pub mod menu_access;
 pub mod metadata;
 #[cfg(feature = "nav")]
 pub mod navigation;
+pub mod particles;
 #[cfg(feature = "save")]
 pub mod persistence;
 pub mod preview;

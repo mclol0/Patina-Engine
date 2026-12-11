@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod lights2d;
 pub mod logging;
 pub mod message;
+pub mod particles;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod render_types;
@@ -51,6 +52,10 @@ pub use jobs::{
     execute_deterministic_handlers,
 };
 pub use logging::init_logging;
+pub use particles::{
+    MAX_EMITTER_INITIAL_BURST, MAX_EMITTER_INTERVAL_TICKS, MAX_EMITTER_PER_INTERVAL,
+    ParticleBlendMode, ParticleEmitterConfig2d, PreviewParticle2d,
+};
 pub use render_types::{
     ComputedViewport, EffectPreferences, InheritedVisibility, MAX_MASK_CHANNEL, MaskInteraction,
     RenderLayer, ScalingMode, SortingGroup, SpriteMask, SpriteMaskInteraction, ViewportConfig,

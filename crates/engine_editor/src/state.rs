@@ -5944,3 +5944,64 @@ fn speaker_name_for_scene_id(session: &PreviewSession, sid: SceneEntityId) -> St
     }
     format!("Entity #{}", sid.0)
 }
+
+#[cfg(test)]
+mod particle_authoring_tests {
+    use super::*;
+    use engine_core::{ParticleBlendMode, ParticleEmitterConfig2d};
+
+    #[test]
+    fn studio_authors_undoes_and_instantiates_particle_emitters_in_play() {
+        let mut studio = StudioState::new_with_sample();
+        let entity = studio.selected_entity.expect("selected sample entity");
+        studio
+            .set_entity_property(
+                entity,
+                engine_scene::particles::COMPONENT,
+                "blend",
+                json!("additive"),
+                None,
+            )
+            .unwrap();
+        studio
+            .set_entity_property(
+                entity,
+                engine_scene::particles::COMPONENT,
+                "height_velocity",
+                json!(36.0),
+                None,
+            )
+            .unwrap();
+
+        let resolved = studio.resolve_effective_components(entity).unwrap();
+        let cfg: ParticleEmitterConfig2d =
+            serde_json::from_value(resolved[engine_scene::particles::COMPONENT].clone()).unwrap();
+        assert_eq!(cfg.blend, ParticleBlendMode::Additive);
+        assert_eq!(cfg.height_velocity, 36.0);
+        assert!(
+            !cfg.sample_preview_particles(Vec2::splat(64.0), 1.5, 32)
+                .is_empty()
+        );
+
+        // Enter Play and confirm the isolated PreviewSession carries the live ParticleEmitterConfig2d.
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_ref().unwrap();
+        let ecs = pie.session.map.scene_to_ecs[&entity];
+        let live = pie
+            .session
+            .world()
+            .get::<&ParticleEmitterConfig2d>(ecs)
+            .unwrap();
+        assert_eq!(live.blend, ParticleBlendMode::Additive);
+        assert_eq!(live.height_velocity, 36.0);
+        drop(live);
+        studio.stop_play();
+
+        // Undo reverts height_velocity cleanly.
+        studio.undo().unwrap();
+        let after_undo = studio.resolve_effective_components(entity).unwrap();
+        let reverted: ParticleEmitterConfig2d =
+            serde_json::from_value(after_undo[engine_scene::particles::COMPONENT].clone()).unwrap();
+        assert_eq!(reverted.height_velocity, 24.0);
+    }
+}

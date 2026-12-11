@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {openGame} from '../browser_verify/game.mjs';
+import {openGame,count} from '../browser_verify/game.mjs';
 
 const [,backend]=process.argv.slice(2);
 const bundle=(await readFile(process.env.PATINA_AUTHORED_EXPORT || 'target/authored-export-path.txt','utf8')).trim();
@@ -29,6 +29,7 @@ try {
     }
     const actorPixels=await read([160,90,16,16],p=>matches(p,0,16,sprite,16),'placed-png');
     const tilePixels=await read([120,90,32,32],p=>matches(p,0,32,tiles,32),'native-tilemap');
+    const particlePixels=await read([196,86,8,8],p=>count(p,[255,0,255])>=48,'authored-particles');
     await page.keyboard.down('ArrowRight');await page.waitForTimeout(400);await page.keyboard.up('ArrowRight');
     const moved=await read([160,90,140,16],p=>{
         if(matches(p,0,140,sprite,16))return false;
@@ -36,5 +37,5 @@ try {
         return false;
     },'keyboard-move');
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({backend,adapter:await adapter(),actorPixels,tilePixels,moved}));
+    console.log(JSON.stringify({backend,adapter:await adapter(),actorPixels,tilePixels,particlePixels,moved}));
 } catch(error){console.error(logs);throw error;}finally{await browser.close();}

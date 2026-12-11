@@ -364,11 +364,31 @@ pub fn export_scene(
                     | "engine.sorting_group"
                     | "engine.sprite_mask"
                     | "engine.sprite_mask_interaction"
+                    | "engine.particle_emitter_2d"
             ) {
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0
                 ));
+            }
+            if name == "engine.particle_emitter_2d" {
+                let cfg: engine_core::ParticleEmitterConfig2d =
+                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                cfg.validate()?;
+                if !cfg.image.is_empty() {
+                    let max_bytes = usize::try_from(MAX_ASSET_FILE_BYTES)
+                        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+                    let bytes = files::read(&root, &cfg.image, max_bytes)?;
+                    let digest = sha256_hex(&bytes);
+                    if verified
+                        .insert(cfg.image.clone(), digest.clone())
+                        .is_some_and(|old| old != digest)
+                    {
+                        return Err(format!("{} changed during export; retry", cfg.image));
+                    }
+                    source_paths.insert(cfg.image);
+                }
+                continue;
             }
             if name != COMPONENT && name != TILE_COMPONENT {
                 continue;

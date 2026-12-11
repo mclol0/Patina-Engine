@@ -64,3 +64,7 @@ For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or
 ```
 
 Before persisting, `project_history` accepts `undo` or `redo` with the latest creation revision. Persistence opens the scene at revision `0`. On later launches, omitting `--scene` opens the manifest's default scene. Rust clients use `engine_scene::project::{EmptyProject, ProjectDraft}` for the same commands.
+
+## Authored 2D GPU particle emitters
+
+Attach `engine.particle_emitter_2d` (`engine_core::ParticleEmitterConfig2d`) to any entity in Studio’s Inspector or through MCP `transaction_apply` / `schema_describe` / `docs_search` (zero hand-wired MCP tools). Leave `image` empty to emit crisp procedural quads immediately, or point `image` to a project-relative PNG asset path. Motion uses Patina’s `(X, Y, H)` world-space convention (`+H` lifts upward via `(X, Y - H)`), supports `alpha` and `additive` blending, birth/half-life/death size and sRGB color curves, weather wind response, and deterministic SplitMix64 seeding. Studio previews emitters live in the 2D viewport (with an Edit-mode spread gizmo when selected), `ParticlePlugin` automatically syncs authored emitters to GPU `ParticleEmitter2d` instances, and unified Web + Desktop exports (`scene_export`) bundle optional custom particle textures and render them out of the box in `authored_scene`.

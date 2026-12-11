@@ -4,7 +4,7 @@ use engine::{
     glam::{UVec2, Vec2},
     physics2d::Physics2dPlugin,
     prelude::*,
-    render::{Camera2d, RenderPlugin},
+    render::{Camera2d, RenderPlugin, particles::ParticlePlugin},
     scene_sdk::{ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT},
     sprite::SpriteAnimationPlugin,
     tilemap::TilemapPlugin,
@@ -193,7 +193,8 @@ fn main() {
     if smoke_ticks.is_none() {
         app.add_plugin(RenderPlugin::default());
     }
-    app.add_plugin(TilemapPlugin)
+    app.add_plugin(ParticlePlugin)
+        .add_plugin(TilemapPlugin)
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)
         .add_system(Stage::Startup, begin)
@@ -219,6 +220,10 @@ fn main() {
                     .sum();
                 let tilemaps = app.world.query::<&Tilemap>().iter().count();
                 let actors = app.resources.get::<Cast>().map_or(0, |c| c.actors.len());
+                let particles = app
+                    .resources
+                    .get::<engine::render::particles::ParticleSystem>()
+                    .map_or(0, |s| s.live_count());
                 if (hitboxes > 0 && tilemaps > 0)
                     || app
                         .resources
@@ -226,7 +231,7 @@ fn main() {
                         .is_some_and(|c| c.ticks >= limit + 120)
                 {
                     println!(
-                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps}"
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} particles={particles}"
                     );
                     return;
                 }

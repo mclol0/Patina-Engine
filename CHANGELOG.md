@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Added reflected 2D GPU particle emitter authoring (`engine.particle_emitter_2d` / `engine_core::ParticleEmitterConfig2d`) with automatic `ParticlePlugin` runtime syncing (built-in procedural quad or project PNG, alpha/additive blend, birth/mid/death size and color curves, `(X, Y, H)` ballistics, live hot-update and teardown), Studio Inspector + live viewport preview + Edit spread gizmo, zero-custom-tool MCP reflection parity, unified Web + Desktop export bundling (`authored_scene`), Mesa Vulkan/GL GPU readbacks, WASI parity, and Chromium WebGPU/WebGL2 pixel verification.
+
 - Added 2D atomic `SortingGroup`s (hierarchy-scoped via `Parent` and flat shared `group_id`) and 8-channel hardware stencil `SpriteMask` / `SpriteMaskInteraction` cutouts (`VisibleInsideMask`, `VisibleOutsideMask`, alpha cutoff, RGBA and indexed palette masks, unlit and Lit World2d) with reflected `engine_scene` components, Studio viewport/Inspector support, MCP reflection parity, Mesa Vulkan/GL readbacks, and the playable `sprite_masks` WebGPU/WebGL2 example.
 
 - Studio and MCP provide a unified Export game flow (`File → Export game…`, `scene_export_targets`, `scene_export`) listing Web, Windows, macOS and Linux. Web exports from any OS; native desktop exports build standalone per-OS executables/app bundles with packaged `assets/` on their matching host OS and disable non-host desktop targets with plain host-OS explanations. Release SDK bundles ship both the web player and host native player (`player/patina-player`) and verify clean-folder standalone launch.

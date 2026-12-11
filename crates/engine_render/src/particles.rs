@@ -4,10 +4,11 @@ mod pass;
 pub(crate) use pass::ParticlePass;
 
 use crate::SpriteRect;
-use engine_assets::{Handle, ImageAsset};
+use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
-    App, Color, Entity, Environment, GlobalTransform, InheritedVisibility, Plugin, Resources,
-    Stage, Time, Transform, Visibility, World, world_space,
+    App, Color, Entity, Environment, GlobalTransform, InheritedVisibility, ParticleBlendMode,
+    ParticleEmitterConfig2d, Plugin, Resources, Stage, Time, Transform, Visibility, World,
+    world_space,
 };
 use engine_ecs::Parent;
 use glam::{Vec2, Vec3};
@@ -18,6 +19,21 @@ use std::sync::Arc;
 pub enum ParticleBlend {
     Alpha,
     Additive,
+}
+
+impl From<ParticleBlendMode> for ParticleBlend {
+    fn from(mode: ParticleBlendMode) -> Self {
+        match mode {
+            ParticleBlendMode::Alpha => Self::Alpha,
+            ParticleBlendMode::Additive => Self::Additive,
+        }
+    }
+}
+
+struct DefaultParticleTexture(Handle<ImageAsset>);
+
+struct SyncedAuthoredEmitter {
+    last_config: ParticleEmitterConfig2d,
 }
 
 /// Size in world pixels and raw sRGB tint at birth, half life, and death. The GPU interpolates
@@ -173,9 +189,131 @@ impl Plugin for ParticlePlugin {
     }
 }
 
+/// Synchronizes authored [`ParticleEmitterConfig2d`] components into live GPU [`ParticleEmitter2d`]
+/// components using either the configured project texture or a cached crisp 1×1 white quad.
+pub fn sync_authored_particle_emitters(world: &mut World, res: &mut Resources) {
+    let mut to_remove = Vec::new();
+    let mut to_sync: Vec<(Entity, ParticleEmitterConfig2d)> = Vec::new();
+    for (entity, config, synced) in world
+        .query::<(
+            Entity,
+            &ParticleEmitterConfig2d,
+            Option<&SyncedAuthoredEmitter>,
+        )>()
+        .iter()
+    {
+        if !config.enabled || config.validate().is_err() {
+            if synced.is_some() {
+                to_remove.push(entity);
+            }
+            continue;
+        }
+        if synced.is_none_or(|s| s.last_config != *config) {
+            to_sync.push((entity, config.clone()));
+        }
+    }
+    for entity in world
+        .query::<Entity>()
+        .with::<&SyncedAuthoredEmitter>()
+        .without::<&ParticleEmitterConfig2d>()
+        .iter()
+    {
+        to_remove.push(entity);
+    }
+    for entity in to_remove {
+        let _ = world.remove::<(ParticleEmitter2d, SyncedAuthoredEmitter)>(entity);
+    }
+    if to_sync.is_empty() {
+        return;
+    }
+    to_sync.sort_unstable_by_key(|(e, _)| e.to_bits().get());
+
+    let needs_default = to_sync.iter().any(|(_, c)| c.image.is_empty());
+    let default_tex = if needs_default {
+        if let Some(cached) = res.get::<DefaultParticleTexture>() {
+            Some(cached.0.clone())
+        } else if let Some(assets) = res.get_mut::<AssetServer>() {
+            let handle = assets.insert(ImageAsset::solid(1, 1, [255, 255, 255, 255]));
+            res.insert(DefaultParticleTexture(handle.clone()));
+            Some(handle)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut built = Vec::with_capacity(to_sync.len());
+    for (entity, config) in to_sync {
+        let image = if config.image.is_empty() {
+            let Some(ref h) = default_tex else {
+                continue;
+            };
+            h.clone()
+        } else {
+            let Some(assets) = res.get_mut::<AssetServer>() else {
+                continue;
+            };
+            assets.load_image(&config.image)
+        };
+        let style = Arc::new(ParticleStyle {
+            image,
+            frame: None,
+            blend: config.blend.into(),
+            sizes: [
+                Vec2::from_array(config.size_start),
+                Vec2::from_array(config.size_mid),
+                Vec2::from_array(config.size_end),
+            ],
+            colors: [
+                Color::rgba(
+                    config.color_start[0],
+                    config.color_start[1],
+                    config.color_start[2],
+                    config.color_start[3],
+                ),
+                Color::rgba(
+                    config.color_mid[0],
+                    config.color_mid[1],
+                    config.color_mid[2],
+                    config.color_mid[3],
+                ),
+                Color::rgba(
+                    config.color_end[0],
+                    config.color_end[1],
+                    config.color_end[2],
+                    config.color_end[3],
+                ),
+            ],
+            layer: config.layer,
+        });
+        let mut emitter = ParticleEmitter2d::new(style, config.seed);
+        emitter.motion = ParticleMotion {
+            offset: config.offset_vec3(),
+            position_spread: config.position_spread_vec3(),
+            velocity: config.velocity_vec3(),
+            velocity_spread: config.velocity_spread_vec3(),
+            acceleration: config.acceleration_vec3(),
+            wind_response: config.wind_response,
+        };
+        emitter.lifetime_ticks = [config.lifetime_min_ticks, config.lifetime_max_ticks];
+        emitter.interval_ticks = config.interval_ticks;
+        emitter.per_interval = config.per_interval;
+        if config.initial_burst > 0 {
+            emitter.burst(config.initial_burst);
+        }
+        built.push((entity, emitter, config));
+    }
+
+    for (entity, emitter, last_config) in built {
+        let _ = world.insert(entity, (emitter, SyncedAuthoredEmitter { last_config }));
+    }
+}
+
 /// Advances lifetimes and integrates changing wind on fixed ticks. Ballistic motion and
 /// appearance are evaluated analytically in the vertex shader.
 pub fn step_particles(world: &mut World, res: &mut Resources) {
+    sync_authored_particle_emitters(world, res);
     let dt = res.get::<Time>().map_or(1.0 / 60.0, Time::fixed_delta_secs);
     let wind = res
         .get::<Environment>()

@@ -2086,6 +2086,12 @@ impl WgpuViewportRenderer {
             }
         };
 
+        let mut particle_previews: Vec<(
+            engine_scene::SceneEntityId,
+            Vec2,
+            engine_core::ParticleEmitterConfig2d,
+        )> = Vec::new();
+
         for (&id, rec) in &studio.doc.entities {
             let Ok(resolved) = studio
                 .resolve_effective_components(id)
@@ -2105,6 +2111,15 @@ impl WgpuViewportRenderer {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
+            if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
+                && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
+                    raw_particles.clone(),
+                )
+                && cfg.enabled
+                && cfg.validate().is_ok()
+            {
+                particle_previews.push((id, pos, cfg));
+            }
             let sort_override = compute_sort_override(id, &resolved, pos);
             let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
                 let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -2528,13 +2543,18 @@ impl WgpuViewportRenderer {
             };
             if missing_pin {
                 if !hide_editor_chrome && studio.pie.is_none() {
+                    let pin_color = if resolved.contains_key(engine_scene::particles::COMPONENT) {
+                        [246, 174, 72, 240]
+                    } else {
+                        [218, 138, 82, 235]
+                    };
                     drawables.push(DrawableEntity {
                         scene_id: Some(id),
                         foot_pos: foot_center,
                         layer_pass: 2,
                         sort_override,
                         visual: EntityVisual::NonCharacterPin {
-                            color_rgba: [218, 138, 82, 235],
+                            color_rgba: pin_color,
                             missing_warning: false,
                         },
                     });
@@ -2713,6 +2733,48 @@ impl WgpuViewportRenderer {
                         selected_gizmo_box = Some((pin_min, pin_sz, p_view));
                     }
                 }
+            }
+        }
+
+        // Render deterministic 2D GPU particle previews above World2d sprites (matching ParticlePass order).
+        particle_previews.sort_by_key(|(id, _, cfg)| (cfg.layer, id.0));
+        let particle_secs = studio.pie.as_ref().map_or(1.5_f32, |p| p.elapsed_secs);
+        for (id, pos, cfg) in &particle_previews {
+            for p in cfg.sample_preview_particles(*pos, particle_secs, 48) {
+                let center = if is_iso {
+                    studio.camera.logical_to_view(p.center_plane, ts)
+                } else {
+                    p.center_plane
+                };
+                let size = p.size.max(Vec2::splat(1.0));
+                let rgba_u8 = [
+                    (p.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (p.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (p.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (p.color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                if rgba_u8[3] == 0 {
+                    continue;
+                }
+                self.push_solid_rect(center - size * 0.5, size, srgb_u8_to_linear(rgba_u8));
+            }
+            if !hide_editor_chrome && studio.pie.is_none() && studio.selected_entity == Some(*id) {
+                let origin_plane = Vec2::new(
+                    pos.x + cfg.offset[0],
+                    pos.y + cfg.offset[1] - cfg.height_offset,
+                );
+                let center = if is_iso {
+                    studio.camera.logical_to_view(origin_plane, ts)
+                } else {
+                    origin_plane
+                };
+                let half = Vec2::from_array(cfg.position_spread).max(Vec2::splat(2.0));
+                self.push_outline_rect(
+                    center - half,
+                    half * 2.0,
+                    (1.5 / zoom).max(1.0),
+                    srgb_u8_to_linear([252, 186, 68, 220]),
+                );
             }
         }
 
