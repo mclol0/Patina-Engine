@@ -8,7 +8,8 @@
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
-- **HEAD:** see `git log -1`. This batch sits on `1adb2e3`.
+- **HEAD:** see `git log -1`. This batch sits on `42e09b7`.
+- **Disk (`df -h /`), CI-fix push on `42e09b7`:** 68% used (293G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 407 MiB of stale `target/debug/deps` artifacts.
 - **Disk (`df -h /`), S8 push:** 68% used (291G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.8 GiB:
   - 374 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (the browser and wasmtime checks had passed);
   - 12 MiB of `target/debug/examples`;
@@ -255,19 +256,21 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Frame budgets** is the known SwiftShader p95 miss.
       - The wasmtime step's result is not readable without a token.
 
-### Open, in order
+26. **CI on `42e09b7`.**
+    - **Windows failed to build** the `dedicated_subprocess` test: `ReplayEvent` was imported for the Unix-only SIGTERM test, so it was unused on Windows and `-D warnings` stopped the build. Because cargo builds every test target before running any, no Windows tests ran, so the `7089b0b` WebSocket fix is still unverified there. Fixed in `4d87cb1`: the Unix test names the type by path.
+    - **`engine_audio` warned of an unused `engine_platform`** on native builds; only the wasm32 output uses it. It is now a wasm32-only dependency (`0ce3d62`). Clippy is clean on native and wasm32, and the 29 native tests pass.
+    - Format, Clippy, tests and license audit; macOS; wasmtime; and the Mesa Vulkan and GL readback jobs all passed.
+    - **Browser 2D passed.**
+    - **Frame budgets:** `town_day` and `navigation_town` missed only the SwiftShader GPU-window p95 (77.5 ms and 95.2 ms against 66.7 ms). Their CPU frame p95 passed (4.4 ms and 9.6 ms) and `breaches` was empty. This is the known hosted SwiftShader miss; the budgets were not changed.
 
-1. **Check CI on this push,** especially the format, Windows and wasmtime jobs.
-2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge. This needs root: unprivileged user namespaces are blocked by AppArmor, and `sch_netem`/`veth` are not loaded. I asked Peter in hub #2368 whether to use sudo; no answer yet. If refused, run an in-process adverse-network soak and record the netem gate as blocked.
-3. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`.
-4. **Antigravity's later audits** in `~/WorkDIR/codex-patina/`:
-   - Studio robustness: `patina-studio-robustness-audit-2026-12-11.md`, 5 P0;
-   - scripting: `patina-scripting-audit-2026-12-11.md`, 5 P0;
-   - export parity: `patina-export-studio-mcp-spec-2026-12-11.md`;
-   - CI flakes: `patina-ci-flaky-specs-2026-12-11.md`;
-   - lean graphics/3D first slices: `patina-lean-3d-first-slices-2026-12-11.md`.
+### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
-   They are not yet triaged against networking.
+1. **E. Namespace + netem soak.** Matthew approved sudo for this only (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc. Record host state before, after setup and after teardown; stop and report on anything unexpected. Run it detached and keep working on the queue.
+2. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`; verify each against the code first.
+3. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
+4. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
+5. **Browser WebSocket client sheds stale unreliable datagrams under congestion.**
+6. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-3 have landed or are honestly blocked.
 
 **Gap still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not shed stale datagrams under congestion.
 
