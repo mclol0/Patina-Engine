@@ -15,21 +15,30 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–3 ship the sans-I/O protocol core, versioned public
-  traits (`TransportAdapter`, `SimulationMode`, `NetCodec`, `Authenticator`), bounded bitstream
-  codec, deterministic token-bucket rate limiters & sliding replay window, exact-match versioned
-  handshake with single-use rotated resume tokens, seeded adverse-network simulator, one-line
-  presets with Studio + MCP parity, conformance test kit, `WsFallbackAdapter` (bridging live
-  WebSocket onto `TransportAdapter` with honest degraded stale-snapshot shedding), browser
-  `WebTransportAdapter` (`webtransport_adapter.rs` — zero `--cfg=web_sys_unstable_apis` build trap,
-  fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` leaf pinning),
-  authoritative replication + spatial/ownership/team interest-security boundary + acknowledged-
-  baseline delta snapshots + server input sanity anomaly detection + deterministic client
-  prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
-  `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, and
-  MMO-lite spatial `ShardRouter` + single-use audience-bound `ShardHandoffToken` (`modes.rs`),
-  plus the playable `coop_relay` browser demo verified on real Chromium WebGPU and WebGL2.
-  Native QUIC (`quinn`/`rustls` TLS 1.3) wire adapter follows next.
+- **Current status:** Foundation Slices 1–4 ship the complete networking foundation:
+  - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
+    `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
+    & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
+    seeded adverse-network simulator, one-line presets with Studio + MCP parity, and conformance kit.
+  - **All four transports behind `TransportAdapter`:**
+    1. **Native QUIC (`quic_adapter.rs`, feature `quic`, desktop-only):** `quinn` + `rustls` TLS 1.3
+       only (`0-RTT` disabled, ALPN `patina-1`, constant-time SHA-256 leaf certificate pinning,
+       RFC 9221 datagrams for unreliable lanes, bounded length-prefixed QUIC streams for reliable
+       lanes, `tokio` strictly quarantined on a dedicated OS thread — zero async types in public
+       API, zero Wasm/default-game linkage).
+    2. **Browser WebTransport (`webtransport_adapter.rs`):** `HTTP/3` QUIC TLS 1.3 via browser
+       `WebTransport` (`js_sys::Reflect`, zero `--cfg=web_sys_unstable_apis` trap, zero crypto in
+       Wasm, fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` pinning).
+    3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` with
+       1-byte lane framing, `degraded = true`, and drop-stale-unreliable backpressure shedding.
+    4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
+       code for offline single-player and deterministic bad-network CI.
+  - **Authoritative replication & multiplayer modes:** spatial/owner/team interest security
+    boundary, acknowledged-baseline delta snapshots, server input sanity anomaly detection, client
+    prediction reconciliation (`replication.rs`), deterministic Rollback (`RollbackSession` +
+    `DesyncReport`), Lockstep (`LockstepSession`), bounded lag-compensation `RewindBuffer`, and
+    MMO-lite spatial `ShardRouter` + single-use audience-bound `ShardHandoffToken` (`modes.rs`),
+    plus the playable `coop_relay` browser demo verified on real Chromium WebGPU and WebGL2.
 
 ## One-Line Presets (Rust, Studio, & MCP Parity)
 
@@ -46,7 +55,7 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
 - **Studio:** Select the scene in the Inspector and expand **Networking presets & conformance**
   under `scene.properties.network_session` to pick from the 7 plain-English preset cards, inspect
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
 
@@ -90,3 +99,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   both real Chromium **WebGPU** (`swiftshader`) and **WebGL2** (`ANGLE`), proving live replicated
   movement over `SimulatedLink(WifiJitter)`, server-enforced `OwnerOnly` off-wire interest
   isolation, and live in-browser Wasm execution of `run_modes_check()`.
+- **Native encrypted QUIC TLS 1.3 loopback (`run_quic_loopback_check` / `quic_conformance`):**
+  - ALPN `patina-1`, TLS 1.3 only (`0-RTT` strictly disabled), constant-time SHA-256 leaf pin
+    verification (wrong pin fails closed).
+  - Live localhost UDP handshake: `< 1 ms`; `100/100` encrypted RFC 9221 datagrams (`64 B` payload)
+    + `4/4` reliable QUIC streams delivered end-to-end at **`~10.7 µs/packet`** (`10,663 ns/pkt`)
+    including OS UDP loopback, TLS 1.3 AEAD, and quarantined I/O thread boundary.
+  - Verified live authoritative `ReplicationServer` <-> `ReplicationClient` (`MoveInput2d` +
+    interest-filtered `SnapshotDelta`) over real encrypted UDP QUIC TLS 1.3.

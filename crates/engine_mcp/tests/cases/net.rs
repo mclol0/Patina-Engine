@@ -140,4 +140,14 @@ fn networking_presets_warnings_undo_and_conformance_work_over_stdio() {
     assert_eq!(modes["shard_replay_rejected"], true);
     assert_eq!(modes["shard_wrong_audience_rejected"], true);
     assert_eq!(modes["shard_overload_shed"], true);
+
+    // 8. Run live encrypted native QUIC TLS 1.3 loopback check over MCP.
+    let quic = c.call("net_preset", json!({"op": "quic_check"}), true);
+    assert_eq!(quic["passed"], true);
+    assert_eq!(quic["alpn"], "patina-1");
+    assert_eq!(quic["tls_version"], "TLS 1.3");
+    assert_eq!(quic["zero_rtt_disabled"], true);
+    assert_eq!(quic["wrong_pin_rejected"], true);
+    assert!(quic["datagrams_received"].as_u64().unwrap() >= 95);
+    assert_eq!(quic["reliable_messages_received"], 4);
 }

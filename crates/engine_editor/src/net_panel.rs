@@ -5,8 +5,8 @@ use crate::StudioState;
 use egui::{Color32, RichText, Ui};
 use engine_net::{
     ConformanceReport, ModesReport, Net, NetPresetConfig, NetProfile, PRESET_CARDS,
-    ReplicationReport, WarningSeverity, run_conformance_profile, run_modes_check,
-    run_replication_check,
+    QuicBenchReport, ReplicationReport, WarningSeverity, run_conformance_profile, run_modes_check,
+    run_quic_loopback_check, run_replication_check,
 };
 use serde_json::{Value, json};
 
@@ -16,6 +16,7 @@ pub(crate) struct Panel {
     last_report: Option<ConformanceReport>,
     last_replication: Option<ReplicationReport>,
     last_modes: Option<ModesReport>,
+    last_quic: Option<Result<QuicBenchReport, String>>,
 }
 
 impl Panel {
@@ -107,6 +108,9 @@ impl Panel {
                 if ui.button("Run mode & shard check").clicked() {
                     self.last_modes = Some(run_modes_check());
                 }
+                if ui.button("Run QUIC TLS 1.3 check").clicked() {
+                    self.last_quic = Some(run_quic_loopback_check().map_err(|e| e.to_string()));
+                }
             });
 
             if let Some(r) = &self.last_report {
@@ -168,6 +172,38 @@ impl Panel {
                     ))
                     .color(col),
                 );
+            }
+            if let Some(quic) = &self.last_quic {
+                match quic {
+                    Ok(q) => {
+                        let col = if q.passed {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "QUIC {}: {} · ALPN {} · hs {} ms · dg {}/{} ({} ns/pkt) · rel {} · wrong pin rejected: {}",
+                                q.tls_version,
+                                if q.passed { "PASS" } else { "FAIL" },
+                                q.alpn,
+                                q.handshake_ms,
+                                q.datagrams_received,
+                                q.datagrams_sent,
+                                q.encrypted_datagram_ns_per_packet,
+                                q.reliable_messages_received,
+                                q.wrong_pin_rejected
+                            ))
+                            .color(col),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("QUIC check error: {e}"))
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
+                }
             }
         });
     }

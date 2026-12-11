@@ -13,6 +13,8 @@ pub mod conformance;
 pub mod limits;
 pub mod modes;
 pub mod presets;
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub mod quic_adapter;
 pub mod replication;
 pub mod session;
 pub mod sim_transport;
@@ -32,6 +34,11 @@ pub use modes::{
 pub use presets::{
     HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
     TransportKind, WarningSeverity,
+};
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub use quic_adapter::{
+    PATINA_QUIC_ALPN, QuicBenchReport, QuicClientAdapter, QuicClientConfig, QuicServerAdapter,
+    QuicServerConfig, loopback_test_credentials, run_quic_loopback_check,
 };
 pub use replication::{
     AnomalyEvent, InterestScope, MAX_BASELINE_HISTORY, MAX_ENTITIES_PER_SNAPSHOT,

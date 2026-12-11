@@ -9,6 +9,12 @@ description = "Sans-I/O game-agnostic networking foundation: versioned public tr
 [lints]
 workspace = true
 
+[features]
+default = []
+# Native-only encrypted QUIC + TLS 1.3 wire adapter (quarantines tokio/quinn/rustls inside
+# `quic_adapter.rs`; never compiled into Wasm or required by offline/single-player builds).
+quic = ["dep:quinn", "dep:rustls", "dep:tokio"]
+
 [dependencies]
 engine_core.workspace = true
 serde.workspace = true
@@ -18,6 +24,9 @@ web-time.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tungstenite.workspace = true
+quinn = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 wasm-bindgen.workspace = true

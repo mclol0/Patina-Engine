@@ -1,0 +1,958 @@
+//! Native encrypted `QUIC` (`quinn` + `rustls` TLS 1.3) wire adapter implementing Patina's
+//! synchronous [`TransportAdapter`] trait (`#![forbid(unsafe_code)]`, pointer-width clean).
+//!
+//! Security & architecture guarantees:
+//! - **Quarantined async runtime:** `tokio` runs exclusively on a dedicated background OS thread
+//!   (`new_current_thread`) behind bounded non-blocking queues. Zero `tokio`, `quinn`, or `rustls`
+//!   types appear in the public API, and the crate compiles with zero async dependencies on Wasm.
+//! - **TLS 1.3 only, 0-RTT disabled:** `rustls::version::TLS13` enforced; `max_early_data_size = 0`
+//!   and `enable_early_data = false` prevent 0-RTT gameplay replay.
+//! - **ALPN `patina-1`:** identifies Patina's native framing on the authenticated TLS transcript.
+//! - **Explicit SHA-256 certificate pinning:** constant-time comparison against `CertSha256Pin`
+//!   plus vetted `rustls::crypto::verify_tls13_signature` — never an "accept any certificate" mode.
+//! - **Lane mapping:** `StateUnreliable` / `InputUnreliable` -> QUIC RFC 9221 DATAGRAM frames;
+//!   `ControlReliable` / `GameplayReliable` -> bounded length-prefixed QUIC unidirectional streams
+//!   (cap checked before allocation).
+#![forbid(unsafe_code)]
+
+use crate::traits::{
+    Lane, MAX_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES, NetError, PeerId, TransportAdapter,
+    TransportEvent, TransportSecurity, TransportStats,
+};
+use crate::webtransport_adapter::CertSha256Pin;
+use engine_core::digest::sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Provisional native ALPN identifier negotiated inside the TLS 1.3 handshake.
+pub const PATINA_QUIC_ALPN: &[u8] = b"patina-1";
+
+const MAX_INBOUND_EVENTS: usize = 2048;
+const MAX_OUTBOUND_CMDS: usize = 512;
+
+/// Native QUIC server configuration (public API exposes only plain Rust/DER types).
+#[derive(Clone, Debug)]
+pub struct QuicServerConfig {
+    /// Local UDP bind address (e.g. `"127.0.0.1:0"` or `"0.0.0.0:4433"`).
+    pub bind_addr: String,
+    /// DER-encoded X.509v3 leaf certificate chain (leaf first).
+    pub cert_der: Vec<u8>,
+    /// DER-encoded PKCS#8 private key matching `cert_der`.
+    pub key_der: Vec<u8>,
+    /// Maximum concurrent authenticated peers accepted.
+    pub max_peers: u32,
+    /// Maximum unreliable gameplay datagram payload in bytes.
+    pub max_datagram_bytes: usize,
+}
+
+/// Native QUIC client configuration requiring an explicit SHA-256 leaf certificate pin.
+#[derive(Clone, Debug)]
+pub struct QuicClientConfig {
+    /// Remote UDP `ip:port` server address.
+    pub server_addr: String,
+    /// TLS SNI server name (e.g. `"localhost"` or game server hostname).
+    pub server_name: String,
+    /// Explicit SHA-256 DER leaf certificate pin (fail-closed on mismatch).
+    pub pinned_cert_sha256: CertSha256Pin,
+    /// Maximum unreliable gameplay datagram payload in bytes.
+    pub max_datagram_bytes: usize,
+}
+
+/// Measured results from [`run_quic_loopback_check`], runnable from Studio, MCP, and CI tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicBenchReport {
+    pub alpn: String,
+    pub tls_version: String,
+    pub zero_rtt_disabled: bool,
+    pub handshake_ms: u64,
+    pub datagrams_sent: u32,
+    pub datagrams_received: u32,
+    pub reliable_messages_received: u32,
+    pub encrypted_datagram_ns_per_packet: u64,
+    pub wrong_pin_rejected: bool,
+    pub passed: bool,
+}
+
+enum IoCmd {
+    Send {
+        peer: PeerId,
+        lane: Lane,
+        payload: Vec<u8>,
+    },
+    Disconnect {
+        peer: PeerId,
+        reason: String,
+    },
+    Shutdown,
+}
+
+/// Constant-time SHA-256 leaf certificate pin verifier backed by `rustls` / `ring` TLS 1.3 signatures.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_sha256_hex: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl PinnedCertVerifier {
+    fn new(pin: CertSha256Pin, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        let mut expected_sha256_hex = String::with_capacity(64);
+        for b in pin.0 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut expected_sha256_hex, "{b:02x}");
+        }
+        Self {
+            expected_sha256_hex,
+            provider,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual = sha256_hex(end_entity.as_ref());
+        let a = actual.as_bytes();
+        let b = self.expected_sha256_hex.as_bytes();
+        if a.len() != b.len() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff != 0 {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 is disabled by Patina QUIC policy (TLS 1.3 only)".into(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_transport_config() -> Result<Arc<quinn::TransportConfig>, NetError> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(65_536));
+    transport.datagram_send_buffer_size(65_536);
+    let idle =
+        quinn::IdleTimeout::try_from(Duration::from_secs(10)).map_err(|e| NetError::Malformed {
+            reason: format!("invalid QUIC idle timeout: {e}"),
+        })?;
+    transport.max_idle_timeout(Some(idle));
+    Ok(Arc::new(transport))
+}
+
+fn push_bounded(queue: &Arc<Mutex<VecDeque<TransportEvent>>>, ev: TransportEvent) {
+    let mut g = queue.lock().unwrap();
+    if g.len() >= MAX_INBOUND_EVENTS {
+        let _ = g.pop_front();
+    }
+    g.push_back(ev);
+}
+
+fn spawn_connection_readers(
+    peer: PeerId,
+    conn: quinn::Connection,
+    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    max_datagram_bytes: usize,
+) {
+    // 1. Unreliable RFC 9221 datagram reader loop.
+    let conn_dg = conn.clone();
+    let in_dg = Arc::clone(&inbound);
+    tokio::spawn(async move {
+        while let Ok(bytes) = conn_dg.read_datagram().await {
+            if bytes.is_empty() || bytes.len() - 1 > max_datagram_bytes {
+                continue;
+            }
+            if let Some(lane) = Lane::from_wire(bytes[0]) {
+                push_bounded(
+                    &in_dg,
+                    TransportEvent::Message {
+                        peer,
+                        lane,
+                        payload: bytes[1..].to_vec(),
+                    },
+                );
+            }
+        }
+        push_bounded(
+            &in_dg,
+            TransportEvent::Disconnected {
+                peer,
+                reason: "QUIC connection closed".into(),
+            },
+        );
+    });
+
+    // 2. Reliable length-prefixed unidirectional stream reader loop.
+    let conn_uni = conn;
+    let in_uni = inbound;
+    tokio::spawn(async move {
+        while let Ok(mut recv) = conn_uni.accept_uni().await {
+            let in_stream = Arc::clone(&in_uni);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 5];
+                if recv.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let Some(lane) = Lane::from_wire(hdr[0]) else {
+                    return;
+                };
+                let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                let Ok(len_usize) = usize::try_from(len) else {
+                    return;
+                };
+                if len_usize > MAX_RELIABLE_MESSAGE_BYTES {
+                    return;
+                }
+                let mut payload = vec![0u8; len_usize];
+                if recv.read_exact(&mut payload).await.is_ok() {
+                    push_bounded(
+                        &in_stream,
+                        TransportEvent::Message {
+                            peer,
+                            lane,
+                            payload,
+                        },
+                    );
+                }
+            });
+        }
+    });
+}
+
+fn dispatch_send(conn: &quinn::Connection, lane: Lane, payload: Vec<u8>) {
+    if lane.is_reliable() {
+        let conn_clone = conn.clone();
+        tokio::spawn(async move {
+            let Ok(len_u32) = u32::try_from(payload.len()) else {
+                return;
+            };
+            if let Ok(mut send) = conn_clone.open_uni().await {
+                let mut hdr = [0u8; 5];
+                hdr[0] = lane.to_wire();
+                hdr[1..5].copy_from_slice(&len_u32.to_le_bytes());
+                if send.write_all(&hdr).await.is_ok() && send.write_all(&payload).await.is_ok() {
+                    let _ = send.finish();
+                }
+            }
+        });
+    } else {
+        let mut buf = Vec::with_capacity(1 + payload.len());
+        buf.push(lane.to_wire());
+        buf.extend_from_slice(&payload);
+        let _ = conn.send_datagram(buf.into());
+    }
+}
+
+/// Synchronous `Send + Sync` native QUIC TLS 1.3 server implementing [`TransportAdapter`].
+pub struct QuicServerAdapter {
+    local_addr: SocketAddr,
+    max_datagram_bytes: usize,
+    tx_cmd: tokio::sync::mpsc::Sender<IoCmd>,
+    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    stats: TransportStats,
+    io_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QuicServerAdapter {
+    /// Binds a real UDP QUIC TLS 1.3 server endpoint (0-RTT disabled, ALPN `patina-1`).
+    pub fn bind(config: QuicServerConfig) -> Result<Self, NetError> {
+        if config.max_datagram_bytes == 0 || config.max_datagram_bytes > MAX_DATAGRAM_BYTES {
+            return Err(NetError::PayloadTooLarge {
+                lane: Lane::StateUnreliable,
+                size: config.max_datagram_bytes,
+                cap: MAX_DATAGRAM_BYTES,
+            });
+        }
+        let bind_addr: SocketAddr = config.bind_addr.parse().map_err(|e| NetError::Malformed {
+            reason: format!("invalid QUIC bind address `{}`: {e}", config.bind_addr),
+        })?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = rustls::pki_types::CertificateDer::from(config.cert_der);
+        let key = rustls::pki_types::PrivateKeyDer::try_from(config.key_der).map_err(|e| {
+            NetError::Malformed {
+                reason: format!("invalid DER private key: {e}"),
+            }
+        })?;
+        let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| NetError::Rejected {
+                code: "tls13_init_failed",
+                detail: e.to_string(),
+            })?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|e| NetError::Malformed {
+                reason: format!("invalid TLS certificate/key pair: {e}"),
+            })?;
+        server_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+        server_crypto.max_early_data_size = 0; // 0-RTT strictly disabled
+
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
+            .map_err(|e| NetError::Rejected {
+                code: "quic_server_crypto_failed",
+                detail: e.to_string(),
+            })?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(build_transport_config()?);
+
+        let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let inbound_io = Arc::clone(&inbound);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+        let max_peers = usize::try_from(config.max_peers.max(1)).unwrap_or(64);
+        let max_dg = config.max_datagram_bytes;
+
+        let io_thread = std::thread::Builder::new()
+            .name("patina-quic-server".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = addr_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let endpoint = match quinn::Endpoint::server(server_cfg, bind_addr) {
+                        Ok(ep) => ep,
+                        Err(e) => {
+                            let _ = addr_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let Ok(actual_addr) = endpoint.local_addr() else {
+                        let _ = addr_tx.send(Err("failed to read local UDP address".into()));
+                        return;
+                    };
+                    let _ = addr_tx.send(Ok(actual_addr));
+
+                    let peers: Arc<Mutex<BTreeMap<PeerId, quinn::Connection>>> =
+                        Arc::new(Mutex::new(BTreeMap::new()));
+                    let peers_accept = Arc::clone(&peers);
+                    let inbound_accept = Arc::clone(&inbound_io);
+                    let ep_accept = endpoint.clone();
+
+                    let accept_task = tokio::spawn(async move {
+                        let mut next_peer_id = 1u64;
+                        while let Some(incoming) = ep_accept.accept().await {
+                            if peers_accept.lock().unwrap().len() >= max_peers {
+                                incoming.refuse();
+                                continue;
+                            }
+                            let peers_conn = Arc::clone(&peers_accept);
+                            let in_conn = Arc::clone(&inbound_accept);
+                            let peer = PeerId(next_peer_id);
+                            next_peer_id = next_peer_id.saturating_add(1);
+                            tokio::spawn(async move {
+                                if let Ok(conn) = incoming.await {
+                                    let remote_label = conn.remote_address().to_string();
+                                    peers_conn.lock().unwrap().insert(peer, conn.clone());
+                                    push_bounded(
+                                        &in_conn,
+                                        TransportEvent::Connected { peer, remote_label },
+                                    );
+                                    spawn_connection_readers(peer, conn, in_conn, max_dg);
+                                }
+                            });
+                        }
+                    });
+
+                    while let Some(cmd) = rx_cmd.recv().await {
+                        match cmd {
+                            IoCmd::Send {
+                                peer,
+                                lane,
+                                payload,
+                            } => {
+                                let conn_opt = peers.lock().unwrap().get(&peer).cloned();
+                                if let Some(conn) = conn_opt {
+                                    dispatch_send(&conn, lane, payload);
+                                }
+                            }
+                            IoCmd::Disconnect { peer, reason } => {
+                                if let Some(conn) = peers.lock().unwrap().remove(&peer) {
+                                    conn.close(0u32.into(), reason.as_bytes());
+                                }
+                            }
+                            IoCmd::Shutdown => break,
+                        }
+                    }
+                    accept_task.abort();
+                    endpoint.close(0u32.into(), b"server shutdown");
+                });
+            })
+            .map_err(|e| NetError::Malformed {
+                reason: format!("failed to spawn QUIC server thread: {e}"),
+            })?;
+
+        let local_addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| NetError::Rejected {
+                code: "quic_server_bind_timeout",
+                detail: "QUIC server thread failed to report local address".into(),
+            })?
+            .map_err(|reason| NetError::Rejected {
+                code: "quic_server_bind_failed",
+                detail: reason,
+            })?;
+
+        Ok(Self {
+            local_addr,
+            max_datagram_bytes: config.max_datagram_bytes,
+            tx_cmd,
+            inbound,
+            stats: TransportStats {
+                degraded: false,
+                ..TransportStats::default()
+            },
+            io_thread: Some(io_thread),
+        })
+    }
+
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Drop for QuicServerAdapter {
+    fn drop(&mut self) {
+        let _ = self.tx_cmd.try_send(IoCmd::Shutdown);
+        if let Some(handle) = self.io_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl TransportAdapter for QuicServerAdapter {
+    fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+        let mut g = self.inbound.lock().unwrap();
+        while let Some(ev) = g.pop_front() {
+            if let TransportEvent::Message { ref payload, .. } = ev {
+                self.stats.packets_received = self.stats.packets_received.saturating_add(1);
+                self.stats.bytes_received = self
+                    .stats
+                    .bytes_received
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+            }
+            out.push(ev);
+        }
+    }
+
+    fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+        let cap = if lane.is_reliable() {
+            MAX_RELIABLE_MESSAGE_BYTES
+        } else {
+            self.max_datagram_bytes
+        };
+        if payload.len() > cap {
+            return Err(NetError::PayloadTooLarge {
+                lane,
+                size: payload.len(),
+                cap,
+            });
+        }
+        self.tx_cmd
+            .try_send(IoCmd::Send {
+                peer,
+                lane,
+                payload: payload.to_vec(),
+            })
+            .map_err(|_| NetError::QueueFull {
+                lane,
+                capacity: MAX_OUTBOUND_CMDS,
+            })?;
+        self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+        self.stats.bytes_sent = self
+            .stats
+            .bytes_sent
+            .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+        Ok(())
+    }
+
+    fn disconnect(&mut self, peer: PeerId, reason: &str) {
+        let _ = self.tx_cmd.try_send(IoCmd::Disconnect {
+            peer,
+            reason: reason.to_owned(),
+        });
+    }
+
+    fn security(&self) -> TransportSecurity {
+        TransportSecurity::EncryptedAuthenticated {
+            protocol: "Native QUIC (TLS 1.3 / ALPN patina-1)".into(),
+            cipher_note: "TLS 1.3 AEAD (AES-GCM / ChaCha20-Poly1305), 0-RTT disabled".into(),
+        }
+    }
+
+    fn stats(&self) -> TransportStats {
+        self.stats.clone()
+    }
+}
+
+/// Synchronous `Send + Sync` native QUIC TLS 1.3 client implementing [`TransportAdapter`].
+pub struct QuicClientAdapter {
+    peer_id: PeerId,
+    max_datagram_bytes: usize,
+    tx_cmd: tokio::sync::mpsc::Sender<IoCmd>,
+    inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
+    stats: TransportStats,
+    io_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QuicClientAdapter {
+    /// Connects to a native QUIC TLS 1.3 server with mandatory SHA-256 leaf pin verification.
+    pub fn connect(config: QuicClientConfig) -> Result<Self, NetError> {
+        if config.max_datagram_bytes == 0 || config.max_datagram_bytes > MAX_DATAGRAM_BYTES {
+            return Err(NetError::PayloadTooLarge {
+                lane: Lane::StateUnreliable,
+                size: config.max_datagram_bytes,
+                cap: MAX_DATAGRAM_BYTES,
+            });
+        }
+        let server_addr: SocketAddr =
+            config
+                .server_addr
+                .parse()
+                .map_err(|e| NetError::Malformed {
+                    reason: format!("invalid QUIC server address `{}`: {e}", config.server_addr),
+                })?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedCertVerifier::new(
+            config.pinned_cert_sha256,
+            Arc::clone(&provider),
+        ));
+        let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| NetError::Rejected {
+                code: "tls13_client_init_failed",
+                detail: e.to_string(),
+            })?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+        client_crypto.enable_early_data = false; // 0-RTT strictly disabled
+
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+            .map_err(|e| NetError::Rejected {
+                code: "quic_client_crypto_failed",
+                detail: e.to_string(),
+            })?;
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(build_transport_config()?);
+
+        let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let inbound_io = Arc::clone(&inbound);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let server_name = config.server_name;
+        let max_dg = config.max_datagram_bytes;
+
+        let io_thread = std::thread::Builder::new()
+            .name("patina-quic-client".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let bind: SocketAddr = if server_addr.is_ipv6() {
+                        "[::]:0".parse().unwrap()
+                    } else {
+                        "0.0.0.0:0".parse().unwrap()
+                    };
+                    let mut endpoint = match quinn::Endpoint::client(bind) {
+                        Ok(ep) => ep,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    endpoint.set_default_client_config(client_cfg);
+                    let connecting = match endpoint.connect(server_addr, &server_name) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let conn = match connecting.await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    push_bounded(
+                        &inbound_io,
+                        TransportEvent::Connected {
+                            peer: PeerId(1),
+                            remote_label: server_addr.to_string(),
+                        },
+                    );
+                    spawn_connection_readers(PeerId(1), conn.clone(), inbound_io, max_dg);
+
+                    while let Some(cmd) = rx_cmd.recv().await {
+                        match cmd {
+                            IoCmd::Send { lane, payload, .. } => {
+                                dispatch_send(&conn, lane, payload);
+                            }
+                            IoCmd::Disconnect { reason, .. } => {
+                                conn.close(0u32.into(), reason.as_bytes());
+                                break;
+                            }
+                            IoCmd::Shutdown => {
+                                conn.close(0u32.into(), b"client shutdown");
+                                break;
+                            }
+                        }
+                    }
+                    endpoint.wait_idle().await;
+                });
+            })
+            .map_err(|e| NetError::Malformed {
+                reason: format!("failed to spawn QUIC client thread: {e}"),
+            })?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                peer_id: PeerId(1),
+                max_datagram_bytes: config.max_datagram_bytes,
+                tx_cmd,
+                inbound,
+                stats: TransportStats {
+                    degraded: false,
+                    ..TransportStats::default()
+                },
+                io_thread: Some(io_thread),
+            }),
+            Ok(Err(reason)) => {
+                let _ = io_thread.join();
+                Err(NetError::Rejected {
+                    code: "quic_handshake_rejected",
+                    detail: reason,
+                })
+            }
+            Err(_) => {
+                let _ = tx_cmd.try_send(IoCmd::Shutdown);
+                let _ = io_thread.join();
+                Err(NetError::Rejected {
+                    code: "quic_connect_timeout",
+                    detail: "QUIC handshake timed out".into(),
+                })
+            }
+        }
+    }
+}
+
+impl Drop for QuicClientAdapter {
+    fn drop(&mut self) {
+        let _ = self.tx_cmd.try_send(IoCmd::Shutdown);
+        if let Some(handle) = self.io_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl TransportAdapter for QuicClientAdapter {
+    fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+        let mut g = self.inbound.lock().unwrap();
+        while let Some(ev) = g.pop_front() {
+            if let TransportEvent::Message { ref payload, .. } = ev {
+                self.stats.packets_received = self.stats.packets_received.saturating_add(1);
+                self.stats.bytes_received = self
+                    .stats
+                    .bytes_received
+                    .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+            }
+            out.push(ev);
+        }
+    }
+
+    fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+        if peer != self.peer_id {
+            return Err(NetError::Disconnected { peer });
+        }
+        let cap = if lane.is_reliable() {
+            MAX_RELIABLE_MESSAGE_BYTES
+        } else {
+            self.max_datagram_bytes
+        };
+        if payload.len() > cap {
+            return Err(NetError::PayloadTooLarge {
+                lane,
+                size: payload.len(),
+                cap,
+            });
+        }
+        self.tx_cmd
+            .try_send(IoCmd::Send {
+                peer,
+                lane,
+                payload: payload.to_vec(),
+            })
+            .map_err(|_| NetError::QueueFull {
+                lane,
+                capacity: MAX_OUTBOUND_CMDS,
+            })?;
+        self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+        self.stats.bytes_sent = self
+            .stats
+            .bytes_sent
+            .saturating_add(u64::try_from(payload.len()).unwrap_or(0));
+        Ok(())
+    }
+
+    fn disconnect(&mut self, peer: PeerId, reason: &str) {
+        if peer == self.peer_id {
+            let _ = self.tx_cmd.try_send(IoCmd::Disconnect {
+                peer,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
+    fn security(&self) -> TransportSecurity {
+        TransportSecurity::EncryptedAuthenticated {
+            protocol: "Native QUIC (TLS 1.3 / ALPN patina-1)".into(),
+            cipher_note: "TLS 1.3 AEAD (AES-GCM / ChaCha20-Poly1305), 0-RTT disabled".into(),
+        }
+    }
+
+    fn stats(&self) -> TransportStats {
+        self.stats.clone()
+    }
+}
+
+// TEST-ONLY LOOPBACK FIXTURE (CN=localhost, SAN=DNS:localhost,IP:127.0.0.1, ECDSA P-256).
+// Used exclusively by `run_quic_loopback_check()` for localhost self-tests — NEVER use in production.
+const LOOPBACK_TEST_CERT_DER: &[u8] = &[
+    0x30, 0x82, 0x01, 0x98, 0x30, 0x82, 0x01, 0x3f, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x6e,
+    0x63, 0x43, 0x54, 0x37, 0xa6, 0x62, 0x63, 0xee, 0x06, 0xa5, 0xa8, 0xf4, 0xfe, 0xe8, 0xfe, 0x03,
+    0xbe, 0x33, 0xc9, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
+    0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61,
+    0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x31, 0x31, 0x30,
+    0x35, 0x31, 0x30, 0x33, 0x39, 0x5a, 0x17, 0x0d, 0x33, 0x36, 0x31, 0x32, 0x30, 0x38, 0x30, 0x35,
+    0x31, 0x30, 0x33, 0x39, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03,
+    0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x59, 0x30, 0x13, 0x06,
+    0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+    0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x32, 0x6e, 0x10, 0x5f, 0x78, 0x38, 0xe8, 0xce, 0xb1, 0xd6,
+    0x69, 0x7a, 0x62, 0x73, 0xda, 0x72, 0x71, 0x3d, 0x6f, 0x6c, 0x5f, 0x93, 0x8e, 0xe5, 0xd5, 0xb7,
+    0xf4, 0xcd, 0xac, 0xdb, 0xfb, 0xff, 0x2a, 0xc5, 0xfc, 0x22, 0x32, 0x2f, 0xe4, 0x64, 0x4f, 0xfe,
+    0x30, 0x5e, 0xd6, 0xd7, 0x0c, 0x8b, 0xe2, 0x27, 0xd8, 0x38, 0xd3, 0x99, 0x7f, 0xca, 0xa2, 0xa3,
+    0xa2, 0xfe, 0x5b, 0x38, 0x48, 0x39, 0xa3, 0x6f, 0x30, 0x6d, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d,
+    0x0e, 0x04, 0x16, 0x04, 0x14, 0x35, 0x0a, 0xe3, 0x4c, 0x77, 0x3c, 0x1f, 0x6e, 0x40, 0x1c, 0xde,
+    0x57, 0xa2, 0x1a, 0x38, 0xd0, 0x62, 0x43, 0xb7, 0x64, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x1d, 0x23,
+    0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x35, 0x0a, 0xe3, 0x4c, 0x77, 0x3c, 0x1f, 0x6e, 0x40, 0x1c,
+    0xde, 0x57, 0xa2, 0x1a, 0x38, 0xd0, 0x62, 0x43, 0xb7, 0x64, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d,
+    0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x1a, 0x06, 0x03, 0x55,
+    0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x82, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73,
+    0x74, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+    0x04, 0x03, 0x02, 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x0a, 0x8b, 0xd4, 0x47, 0x1f, 0x1f,
+    0x1c, 0x07, 0x7a, 0x1c, 0x53, 0xc7, 0xc4, 0x79, 0xf6, 0x94, 0xa8, 0x79, 0x69, 0xc5, 0x24, 0x52,
+    0x0c, 0xae, 0x04, 0xb4, 0xd2, 0x08, 0xc0, 0x7b, 0xf4, 0xc0, 0x02, 0x20, 0x43, 0xc3, 0x5b, 0x31,
+    0x33, 0x24, 0xc7, 0x03, 0x30, 0xe3, 0xd1, 0xe4, 0xa0, 0x97, 0xef, 0x5f, 0x0e, 0xd6, 0xfd, 0x35,
+    0xcd, 0xbf, 0x20, 0x7e, 0x13, 0xbd, 0xbf, 0x97, 0x7e, 0x59, 0x2c, 0xb2,
+];
+
+const LOOPBACK_TEST_KEY_DER: &[u8] = &[
+    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+    0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+    0x01, 0x01, 0x04, 0x20, 0xe3, 0xa8, 0x43, 0xd9, 0x32, 0xd6, 0x34, 0x91, 0xc2, 0x74, 0xbe, 0x4d,
+    0x49, 0x30, 0x1d, 0xcc, 0xac, 0x74, 0x11, 0x39, 0xa0, 0x57, 0x64, 0x5f, 0x9c, 0x58, 0x63, 0x15,
+    0x06, 0x3a, 0x64, 0x99, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x32, 0x6e, 0x10, 0x5f, 0x78, 0x38,
+    0xe8, 0xce, 0xb1, 0xd6, 0x69, 0x7a, 0x62, 0x73, 0xda, 0x72, 0x71, 0x3d, 0x6f, 0x6c, 0x5f, 0x93,
+    0x8e, 0xe5, 0xd5, 0xb7, 0xf4, 0xcd, 0xac, 0xdb, 0xfb, 0xff, 0x2a, 0xc5, 0xfc, 0x22, 0x32, 0x2f,
+    0xe4, 0x64, 0x4f, 0xfe, 0x30, 0x5e, 0xd6, 0xd7, 0x0c, 0x8b, 0xe2, 0x27, 0xd8, 0x38, 0xd3, 0x99,
+    0x7f, 0xca, 0xa2, 0xa3, 0xa2, 0xfe, 0x5b, 0x38, 0x48, 0x39,
+];
+
+/// Returns `(cert_der, key_der, sha256_pin)` for the built-in localhost (`127.0.0.1`) self-test
+/// fixture. Strictly for local loopback tests — NEVER deploy in production.
+#[must_use]
+pub fn loopback_test_credentials() -> (Vec<u8>, Vec<u8>, CertSha256Pin) {
+    let pin = CertSha256Pin::from_hex(&sha256_hex(LOOPBACK_TEST_CERT_DER))
+        .expect("static loopback cert SHA-256");
+    (
+        LOOPBACK_TEST_CERT_DER.to_vec(),
+        LOOPBACK_TEST_KEY_DER.to_vec(),
+        pin,
+    )
+}
+
+/// Runs a live localhost UDP QUIC TLS 1.3 verification & benchmark:
+/// 1. Starts `QuicServerAdapter` on `127.0.0.1:0` (`ALPN patina-1`, TLS 1.3 only, 0-RTT disabled).
+/// 2. Proves a wrong SHA-256 certificate pin fails closed.
+/// 3. Connects `QuicClientAdapter` with the matching SHA-256 leaf pin, sends 100 encrypted RFC 9221
+///    gameplay datagrams + 4 reliable control streams, and measures real encrypted per-packet cost.
+pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
+    let pin = CertSha256Pin::from_hex(&sha256_hex(LOOPBACK_TEST_CERT_DER))?;
+    let mut server = QuicServerAdapter::bind(QuicServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        cert_der: LOOPBACK_TEST_CERT_DER.to_vec(),
+        key_der: LOOPBACK_TEST_KEY_DER.to_vec(),
+        max_peers: 8,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })?;
+    let server_addr = server.local_addr().to_string();
+
+    // 1. Negative security proof: wrong certificate pin MUST fail closed.
+    let mut bad_pin_bytes = pin.0;
+    bad_pin_bytes[0] ^= 0xFF;
+    let wrong_pin_rejected = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: server_addr.clone(),
+        server_name: "localhost".into(),
+        pinned_cert_sha256: CertSha256Pin(bad_pin_bytes),
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .is_err();
+
+    // 2. Real encrypted TLS 1.3 QUIC handshake with exact SHA-256 pin.
+    let t_hs = web_time::Instant::now();
+    let mut client = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr,
+        server_name: "localhost".into(),
+        pinned_cert_sha256: pin,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })?;
+    let handshake_ms = u64::try_from(t_hs.elapsed().as_millis()).unwrap_or(0);
+
+    // Wait briefly for server to register PeerId(1).
+    let mut server_peer = None;
+    let mut evs = Vec::new();
+    for _ in 0..100 {
+        server.poll(0, &mut evs);
+        for ev in evs.drain(..) {
+            if let TransportEvent::Connected { peer, .. } = ev {
+                server_peer = Some(peer);
+            }
+        }
+        if server_peer.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let server_peer = server_peer.ok_or_else(|| NetError::Rejected {
+        code: "quic_server_accept_timeout",
+        detail: "QUIC server did not observe client Connected event".into(),
+    })?;
+
+    // 3. Measure 100 encrypted QUIC RFC 9221 datagrams + 4 reliable control frames.
+    const DATAGRAM_COUNT: u32 = 100;
+    const RELIABLE_COUNT: u32 = 4;
+    let payload = [0x5Au8; 64];
+
+    let t_dg = web_time::Instant::now();
+    for i in 0..DATAGRAM_COUNT {
+        let mut p = payload;
+        p[0..4].copy_from_slice(&i.to_le_bytes());
+        client.send(PeerId(1), Lane::InputUnreliable, &p)?;
+    }
+    for i in 0..RELIABLE_COUNT {
+        let msg = format!("patina-control-{i}");
+        server.send(server_peer, Lane::ControlReliable, msg.as_bytes())?;
+    }
+
+    let mut dg_rx = 0u32;
+    let mut rel_rx = 0u32;
+    let deadline = web_time::Instant::now() + Duration::from_secs(3);
+    while (dg_rx < DATAGRAM_COUNT || rel_rx < RELIABLE_COUNT) && web_time::Instant::now() < deadline
+    {
+        server.poll(0, &mut evs);
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message {
+                lane: Lane::InputUnreliable,
+                payload,
+                ..
+            } = ev
+                && payload.len() == 64
+            {
+                dg_rx = dg_rx.saturating_add(1);
+            }
+        }
+        client.poll(0, &mut evs);
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message {
+                lane: Lane::ControlReliable,
+                payload,
+                ..
+            } = ev
+                && payload.starts_with(b"patina-control-")
+            {
+                rel_rx = rel_rx.saturating_add(1);
+            }
+        }
+        if dg_rx < DATAGRAM_COUNT || rel_rx < RELIABLE_COUNT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let elapsed_ns = u64::try_from(t_dg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let per_pkt_ns = elapsed_ns / u64::from(dg_rx.max(1));
+
+    let passed = wrong_pin_rejected && dg_rx >= 95 && rel_rx == RELIABLE_COUNT;
+    Ok(QuicBenchReport {
+        alpn: String::from_utf8_lossy(PATINA_QUIC_ALPN).into_owned(),
+        tls_version: "TLS 1.3".into(),
+        zero_rtt_disabled: true,
+        handshake_ms,
+        datagrams_sent: DATAGRAM_COUNT,
+        datagrams_received: dg_rx,
+        reliable_messages_received: rel_rx,
+        encrypted_datagram_ns_per_packet: per_pkt_ns,
+        wrong_pin_rejected,
+        passed,
+    })
+}

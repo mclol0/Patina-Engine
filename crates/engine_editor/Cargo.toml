@@ -52,6 +52,7 @@ wgpu.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_net = { workspace = true, features = ["quic"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
 
 [dev-dependencies]
