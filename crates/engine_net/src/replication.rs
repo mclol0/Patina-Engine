@@ -641,6 +641,134 @@ impl ReplicationClient {
     }
 }
 
+/// Hard cap on timestamped remote snapshots retained by [`SnapshotInterpolator2d`].
+pub const MAX_INTERP_BUFFER: usize = 32;
+
+/// Deterministically interpolated remote entity pose in quantized `1/64 px` fixed-point units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpolatedPose2d {
+    pub id: ReplicatedId,
+    pub pos_x_q64: i32,
+    pub pos_y_q64: i32,
+    /// `true` when the client ran past the newest buffered snapshot and clamped without wild extrapolation.
+    pub underrun: bool,
+}
+
+impl InterpolatedPose2d {
+    #[must_use]
+    pub fn pos_px(&self) -> [f32; 2] {
+        [self.pos_x_q64 as f32 / 64.0, self.pos_y_q64 as f32 / 64.0]
+    }
+}
+
+/// Fixed-capacity deterministic remote entity snapshot interpolator (`interp_delay_ms` behind server time).
+///
+/// Smoothly interpolates remote entities between bracketing server snapshots using integer fixed-point
+/// math (bit-identical native & WASI), clamps cleanly without unbounded extrapolation on packet stalls,
+/// and counts `underruns` for Studio/MCP network diagnostics.
+#[derive(Clone, Debug)]
+pub struct SnapshotInterpolator2d {
+    pub interp_delay_ms: u64,
+    pub underruns: u64,
+    frames: VecDeque<(u64, BTreeMap<ReplicatedId, ReplicatedState2d>)>,
+}
+
+impl SnapshotInterpolator2d {
+    #[must_use]
+    pub fn new(interp_delay_ms: u64) -> Self {
+        Self {
+            interp_delay_ms: interp_delay_ms.max(1),
+            underruns: 0,
+            frames: VecDeque::with_capacity(MAX_INTERP_BUFFER),
+        }
+    }
+
+    /// Pushes one reconstructed server entity table stamped at monotonic millisecond `server_time_ms`.
+    pub fn push_snapshot(
+        &mut self,
+        server_time_ms: u64,
+        entities: &BTreeMap<ReplicatedId, ReplicatedState2d>,
+    ) {
+        if self
+            .frames
+            .back()
+            .is_some_and(|(t, _)| server_time_ms <= *t)
+        {
+            return;
+        }
+        if self.frames.len() >= MAX_INTERP_BUFFER {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((server_time_ms, entities.clone()));
+    }
+
+    /// Samples entity `id` at `render_time_ms.saturating_sub(interp_delay_ms)` using integer fixed-point
+    /// linear interpolation (`0..=1000` permille) between the bracketing server snapshots.
+    pub fn sample(&mut self, id: ReplicatedId, render_time_ms: u64) -> Option<InterpolatedPose2d> {
+        let target_ms = render_time_ms.saturating_sub(self.interp_delay_ms);
+        let newest = self.frames.back()?;
+        if target_ms >= newest.0 {
+            let st = newest.1.get(&id)?;
+            let is_underrun = target_ms > newest.0;
+            if is_underrun {
+                self.underruns = self.underruns.saturating_add(1);
+            }
+            return Some(InterpolatedPose2d {
+                id,
+                pos_x_q64: st.pos_x_q64,
+                pos_y_q64: st.pos_y_q64,
+                underrun: is_underrun,
+            });
+        }
+        let oldest = self.frames.front()?;
+        if target_ms <= oldest.0 {
+            let st = oldest.1.get(&id)?;
+            return Some(InterpolatedPose2d {
+                id,
+                pos_x_q64: st.pos_x_q64,
+                pos_y_q64: st.pos_y_q64,
+                underrun: false,
+            });
+        }
+
+        // Locate bracketing pair `(a, b)` where `a.0 <= target_ms <= b.0`.
+        for i in 0..self.frames.len().saturating_sub(1) {
+            let (ta, map_a) = &self.frames[i];
+            let (tb, map_b) = &self.frames[i + 1];
+            if *ta <= target_ms && target_ms <= *tb {
+                let sb = map_b.get(&id)?;
+                let Some(sa) = map_a.get(&id) else {
+                    return Some(InterpolatedPose2d {
+                        id,
+                        pos_x_q64: sb.pos_x_q64,
+                        pos_y_q64: sb.pos_y_q64,
+                        underrun: false,
+                    });
+                };
+                let span = tb.saturating_sub(*ta).max(1);
+                let elapsed = target_ms.saturating_sub(*ta);
+                let dx = i64::from(sb.pos_x_q64) - i64::from(sa.pos_x_q64);
+                let dy = i64::from(sb.pos_y_q64) - i64::from(sa.pos_y_q64);
+                let ix = i64::from(sa.pos_x_q64)
+                    + (dx.saturating_mul(i64::try_from(elapsed).unwrap_or(0)))
+                        / i64::try_from(span).unwrap_or(1);
+                let iy = i64::from(sa.pos_y_q64)
+                    + (dy.saturating_mul(i64::try_from(elapsed).unwrap_or(0)))
+                        / i64::try_from(span).unwrap_or(1);
+                return Some(InterpolatedPose2d {
+                    id,
+                    pos_x_q64: i32::try_from(ix.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+                        .unwrap_or(sb.pos_x_q64),
+                    pos_y_q64: i32::try_from(iy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+                        .unwrap_or(sb.pos_y_q64),
+                    underrun: false,
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Structured report from [`run_replication_check`] verifying interest security, delta savings,
 /// hostile-input clamping, prediction reconciliation, and measured µs/snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,5 +980,51 @@ mod tests {
         assert!(rep.interest_hidden_absent_from_wire);
         assert!(rep.prediction_matched_authority);
         assert!(rep.hostile_anomalies_recorded >= 3);
+    }
+
+    #[test]
+    fn remote_snapshot_interpolator_blends_fixed_point_and_counts_underruns() {
+        let mut interp = SnapshotInterpolator2d::new(100);
+        let id = ReplicatedId(7);
+        let mut s0 = BTreeMap::new();
+        s0.insert(
+            id,
+            ReplicatedState2d::from_pixels(
+                id,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                100,
+                0,
+                None,
+                InterestScope::SpatialPublic,
+            ),
+        );
+        let mut s1 = BTreeMap::new();
+        s1.insert(
+            id,
+            ReplicatedState2d::from_pixels(
+                id,
+                [20.0, -10.0],
+                [0.0, 0.0],
+                100,
+                0,
+                None,
+                InterestScope::SpatialPublic,
+            ),
+        );
+        interp.push_snapshot(100, &s0);
+        interp.push_snapshot(200, &s1);
+
+        // render_time_ms = 250 with delay 100 => target_ms = 150 (exact midpoint between 100 & 200!).
+        let mid = interp.sample(id, 250).expect("midpoint sample");
+        assert!(!mid.underrun);
+        assert_eq!(mid.pos_px(), [10.0, -5.0]);
+        assert_eq!(interp.underruns, 0);
+
+        // render_time_ms = 350 => target_ms = 250 > newest 200 => clamps cleanly & records underrun!
+        let stall = interp.sample(id, 350).expect("underrun clamp");
+        assert!(stall.underrun);
+        assert_eq!(stall.pos_px(), [20.0, -10.0]);
+        assert_eq!(interp.underruns, 1);
     }
 }

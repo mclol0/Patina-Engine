@@ -543,6 +543,14 @@ pub enum ShardLoadState {
     RefusingJoins,
 }
 
+/// Explicit cross-shard ownership routing result (`NotOwner` signals border handoff).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ShardOwnership {
+    Owned,
+    NotOwner { target_shard: ShardId },
+}
+
 /// Short-lived, audience-bound, single-use transfer token proving a player may move from
 /// `from_shard` to `to_shard`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +621,25 @@ impl ShardRouter {
         let row = (i64::from(pos_y_q64).div_euclid(cell_q64))
             .clamp(0, i64::from(self.grid_rows - 1)) as u32;
         ShardId(row.saturating_mul(self.grid_cols).saturating_add(col))
+    }
+
+    /// Evaluates whether `local_shard` still owns `(pos_x_q64, pos_y_q64)` or must route a
+    /// `NotOwner` border handoff to `target_shard`.
+    #[must_use]
+    pub fn check_ownership(
+        &self,
+        local_shard: ShardId,
+        pos_x_q64: i32,
+        pos_y_q64: i32,
+    ) -> ShardOwnership {
+        let owner = self.shard_for_pos_q64(pos_x_q64, pos_y_q64);
+        if owner == local_shard {
+            ShardOwnership::Owned
+        } else {
+            ShardOwnership::NotOwner {
+                target_shard: owner,
+            }
+        }
     }
 
     /// Updates the live player population of `shard` and returns its honest load-shedding state.

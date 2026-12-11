@@ -47,7 +47,7 @@ pub use modes::{
     DEFAULT_MAX_REWIND_MS, DesyncReport, LockstepCommand, LockstepSession, MAX_COMMANDS_PER_TURN,
     MAX_PENDING_HANDOFFS, MAX_REWIND_SNAPSHOTS, MAX_ROLLBACK_FRAMES, MAX_ROLLBACK_HISTORY,
     ModesReport, RewindBuffer, RewindHitResult, RollbackSession, ShardHandoffToken, ShardId,
-    ShardLoadState, ShardRouter, run_modes_check, state_checksum,
+    ShardLoadState, ShardOwnership, ShardRouter, run_modes_check, state_checksum,
 };
 pub use play_x2::{INVITE_PREFIX, PinnedInviteCode, PlayX2Report, run_play_x2_session};
 pub use presets::{
@@ -67,9 +67,10 @@ pub use replay_evidence::{
     verify_and_bisect_replay,
 };
 pub use replication::{
-    AnomalyEvent, InterestScope, MAX_BASELINE_HISTORY, MAX_ENTITIES_PER_SNAPSHOT,
-    MAX_PENDING_INPUTS, MoveInput2d, ReplicatedId, ReplicatedState2d, ReplicationClient,
-    ReplicationReport, ReplicationServer, SnapshotDelta, integrate_step_q64, run_replication_check,
+    AnomalyEvent, InterestScope, InterpolatedPose2d, MAX_BASELINE_HISTORY,
+    MAX_ENTITIES_PER_SNAPSHOT, MAX_INTERP_BUFFER, MAX_PENDING_INPUTS, MoveInput2d, ReplicatedId,
+    ReplicatedState2d, ReplicationClient, ReplicationReport, ReplicationServer, SnapshotDelta,
+    SnapshotInterpolator2d, integrate_step_q64, run_replication_check,
 };
 pub use schema_manifest::{
     DecodedEntityRow, DecodedPacketRow, SCHEMA_MANIFEST_VERSION, SchemaComponentSpec,

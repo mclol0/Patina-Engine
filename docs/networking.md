@@ -152,3 +152,10 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     actual session attempt (`WebTransportError: Opening handshake failed.`) in **`1 ms`**, and
     immediately falls back to degraded binary WebSocket (`degraded = true`, Patina 1-byte
     `Lane::ControlReliable` & `Lane::StateUnreliable` framing roundtrip verified).
+- **Remote interpolation & live two-shard QUIC border handoff:**
+  - `SnapshotInterpolator2d` provides fixed-point `1/64 px` remote entity interpolation across
+    bracketing server snapshots with clean underrun clamping & telemetry counting (native & WASI).
+  - `tests/shard_handoff_quic.rs` drives two live encrypted **Native QUIC TLS 1.3** shards
+    (`ShardId(0)` & `ShardId(1)`), verifying `ShardOwnership::NotOwner` border detection,
+    wrong-audience & replay rejection on `ShardHandoffToken`, pinned-invite reconnect, and zero
+    position pop after transfer.

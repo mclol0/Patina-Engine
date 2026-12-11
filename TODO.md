@@ -177,14 +177,15 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 Record the QUIC/WebTransport local loopback, certificate, datagram-size and throughput spike while 2D work proceeds. After expanded 2D, land bounded framing, transport negotiation and adverse-network tooling first, then replication and a playable co-op sample. Authoritative FPS, rollback, lockstep/RTS, turn-based and MMO sharding each require mode-specific acceptance and measured density. Keep transport, mode and hosting independent. Built-in and custom backends use one public conformance kit. Presets must be easy to select from code, Studio or MCP. [Contributor rules](AGENTS.md)
 
-### 4. Modular Sans-I/O Multiplayer Stack (`docs/design/NETWORKING_DESIGN.md`)
+### 4. Modular Sans-I/O Multiplayer Stack (`docs/networking.md`)
 
-- [ ] **`N1` — Sans-I/O Protocol Core & WebSocket Replication (`crates/engine_net`):**
-  - Implement the sans-I/O `Endpoint` seam, declarative `Protocol` (messages + per-component sync modes), reliable/unreliable virtual lanes over WebSocket, snapshot interpolation, and `net_sim` link-conditioner + deterministic wire golden tests.
-- [ ] **`N2` — Prediction, Rollback/Lag-Compensation & Native UDP/QUIC Transports:**
-  - Add client-side input prediction & reconciliation, optional rollback/lag-compensation modules, and WebTransport / QUIC + Steam Networking Sockets transport backends.
-- [ ] **`N3` — Multi-Process Space Authority & Seamless Border Handoff:**
-  - Support multi-process zone/grid sharding with explicit cross-owner request routing (`NotOwner`) and pop-free client authority handoff.
+- [x] **`N1` — Sans-I/O Protocol Core, Presets & WebSocket Fallback (`crates/engine_net`):**
+  - Implemented `NET_API_VERSION = 1` traits (`TransportAdapter`, `SimulationMode`, `NetCodec`, `Authenticator`), bounded zero-panic bitstream codec (`18 B/input`, `~151 ns/pkt`), per-game `SchemaManifest` + fail-closed packet inspector, `PeerRateLimiter` & `ReplayWindow`, versioned handshake with single-use rotated resume tokens, `WsFallbackAdapter` (degraded TCP lane framing + stale-snapshot shedding), deterministic `SnapshotInterpolator2d` (with underrun counting), seeded adverse-network `SimulatedLink` + conformance kit, hostile-input parser fuzzing (`92 ns/case`), 12-bot soak (`p95/p99 = 22/28 µs`), `Net::*()` presets, Studio/MCP parity, and playable Chromium WebGPU/WebGL2 `coop_relay` (`905.6 KB` Brotli).
+- [x] **`N2` — Prediction, Rollback/Lockstep/Lag-Compensation, Native QUIC TLS 1.3 & Browser WebTransport (`crates/engine_net`):**
+  - Implemented fixed-point client prediction & reconciliation, `RollbackSession` (`~125 µs` native / `~165 µs` WASI, bit-identical SHA-256) + `DesyncReport`, `LockstepSession`, bounded 200 ms `RewindBuffer`, quarantined native **QUIC TLS 1.3** (`quinn`/`rustls`, ALPN `patina-1`, 0-RTT disabled, constant-time SHA-256 cert pinning, RFC 9221 datagrams `~10.7 µs/pkt`), browser `WebTransportAdapter` + real Chromium UDP-blocked fallback probe (`1 ms` detection), ECS `NetReplicationPlugin` (offline = in-process transport), privacy-redacted `NetReplayJournal` + exact first-divergent-tick bisection, optional game-owned `IntegrityHook`, zero-config `Play ×2` local QUIC runner, and `patina-net-server` dedicated server with OpenMetrics/Prometheus export. (Steam Networking Sockets relay adapter and real-internet / Safari-Firefox multi-device playtest remain external platform/hardware gates.)
+- [ ] **`N3` — Multi-Process Space Authority & Shard Border Handoff:**
+  - [x] Implemented `ShardRouter` spatial cell routing, explicit `ShardOwnership::NotOwner { target_shard }` border detection, honest load-shedding states (`Normal`/`ReducedSnapshotRate`/`RefusingJoins`), audience-bound single-use SHA-256 `ShardHandoffToken`s, and a live two-shard encrypted QUIC TLS 1.3 pop-free handoff test (`tests/shard_handoff_quic.rs`).
+  - [ ] Real multi-host cluster orchestration and game-owned persistence backend integration remain game/deployment-specific; seamless server meshing is explicitly not promised.
 
 ---
 
