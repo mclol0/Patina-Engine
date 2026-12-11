@@ -263,9 +263,20 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Browser 2D passed.**
     - **Frame budgets:** `town_day` and `navigation_town` missed only the SwiftShader GPU-window p95 (77.5 ms and 95.2 ms against 66.7 ms). Their CPU frame p95 passed (4.4 ms and 9.6 ms) and `breaches` was empty. This is the known hosted SwiftShader miss; the budgets were not changed.
 
+27. **E. Two-namespace netem soak (`3e0d14b`), sudo approved for this only (hub #2441).**
+    - **`net_soak` example:** QUIC and WebSocket bots against `patina-net-server`. Each joins through the session handshake, sends an input every tick and reconnects with its resume secret. It reports, per network profile and transport, state delay (arrival minus server tick time, against the quietest moment), state gaps, reconnects and server metrics. `--verify-replay` checks an exported journal.
+    - **`tools/net_verify/netem_soak.sh`:** `patina-a`/`patina-b` joined by one veth pair (10.99.0.1/2) created inside the namespaces. It cycles six netem profiles on the two veth ends: clean; broadband 20±5 ms with 0.1% loss; wifi 40±20 ms with 1% loss, duplication and reordering; mobile 80±30 ms with 3% loss and 4 Mbit/s shared; bad 150±50 ms with 8% loss, duplication, 0.1% corruption and reordering; and a 15 s total outage.
+    - **Host safety:** links, addresses, routes, rules, qdiscs and namespaces are recorded before setup, after setup, every 5 minutes and after teardown; any difference stops the soak, as does DBZFE or Clipper stopping. Every trial so far set up and tore down with the host namespace unchanged.
+    - **Trials (6 QUIC + 2 WebSocket bots, `fps` preset):**
+      - **Recovery from the outage works:** QUIC bots rejoined as the same player about 5 s after the link returned, and WebSocket bots kept their connection.
+      - **QUIC states go stale under loss:** with 8% loss, state delay was 300 ms at p50, 3.2 s at p99 and 4.4 s at most. That fits states queuing in quinn's 64 KiB datagram send buffer behind a collapsed congestion window (several seconds of 60 Hz state).
+      - **The WebSocket fallback delivers the outage's backlog:** after the outage it delivered about 15 s of stale states (p99 delay 16.6 s) before returning to 1 ms. This is the known stale-shedding gap, here on the native server path.
+      - A first trial seemed to show QUIC never recovering. That was my client stalling on a blocking metrics scrape; it now scrapes on its own thread.
+    - **Running:** a 3-hour soak (12 QUIC + 4 WebSocket bots, 10 minutes per profile) started 20:58Z into `target/netem-soak/run-20261211`. Do not edit `netem_soak.sh` while it runs; bash reads it as it goes.
+
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
-1. **E. Namespace + netem soak.** Matthew approved sudo for this only (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc. Record host state before, after setup and after teardown; stop and report on anything unexpected. Run it detached and keep working on the queue.
+1. **E. Collect the 3-hour netem soak** (item 27) and report it. Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Engine P1 specs P1-1, P1-5, P1-6a and P1-4** from `patina-p1-fix-specs-2026-12-11.md`; verify each against the code first.
 3. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
 4. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only.
