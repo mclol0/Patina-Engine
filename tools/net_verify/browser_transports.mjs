@@ -1,0 +1,295 @@
+// Real-browser check of Patina's browser transports. The page runs the Rust `WebTransportAdapter`
+// and `WsFallbackAdapter` (compiled to wasm, `net_probe`) against the Rust echo server
+// (`net_echo`): WebTransport on the shared QUIC endpoint and the loopback WebSocket fallback.
+//
+// Proves, per browser and transport:
+// 1. A session opens. WebTransport pins a 7-day ECDSA development certificate
+//    (serverCertificateHashes).
+// 2. All four lanes round-trip byte for byte, including a 48 KiB reliable message.
+// 3. A burst of 64 reliable messages sent right after connecting all arrive back, in order.
+// 4. An oversized unreliable message is refused by the adapter instead of being truncated.
+// 5. A server-side disconnect reaches the page with its reason, a page-side close reaches the
+//    server, and each side reports it exactly once.
+// 6. WebTransport only: a page from an origin the server does not allow cannot open a session.
+//
+// usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import readline from 'node:readline';
+import {createRequire} from 'node:module';
+
+const require = createRequire(import.meta.url);
+const pwRoot = process.env.PATINA_PLAYWRIGHT_ROOT || path.resolve('target/proxy-browser');
+const playwright = require(path.join(pwRoot, 'node_modules/playwright'));
+
+const [echoBinary, probeDir, ...requested] = process.argv.slice(2);
+assert.ok(echoBinary && probeDir, 'usage: browser_transports.mjs <echo binary> <probe dir> [browsers]');
+const browsers = requested.length ? requested : ['chromium', 'firefox'];
+
+// Pages come from real loopback HTTP servers, not Playwright request interception: in Firefox,
+// interception also captures the WebTransport CONNECT channel and aborts it.
+async function startPageServer(probe) {
+    const server = http.createServer(async (req, res) => {
+        const name = new URL(req.url, 'http://127.0.0.1').pathname;
+        if (name === '/') {
+            res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+            return res.end('<!doctype html><title>patina transports</title>');
+        }
+        if (name === '/net_probe.js' || name === '/net_probe_bg.wasm') {
+            res.writeHead(200, {'content-type': name.endsWith('.js') ? 'text/javascript' : 'application/wasm'});
+            return res.end(await readFile(path.join(probe, name.slice(1))));
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    return {server, origin: `http://127.0.0.1:${server.address().port}`};
+}
+
+const allowedPages = await startPageServer(probeDir);
+const refusedPages = await startPageServer(probeDir);
+const ALLOWED = allowedPages.origin;
+const REFUSED = refusedPages.origin;
+
+function startServer() {
+    const child = spawn(echoBinary, [ALLOWED], {stdio: ['pipe', 'pipe', 'inherit']});
+    const lines = [];
+    let onReady;
+    const ready = new Promise((resolve, reject) => {
+        onReady = resolve;
+        child.once('exit', code => reject(Error(`echo server exited early with ${code}`)));
+    });
+    readline.createInterface({input: child.stdout}).on('line', line => {
+        const event = JSON.parse(line);
+        lines.push(event);
+        if (event.event === 'ready') onReady(event);
+    });
+    return {child, lines, ready};
+}
+
+async function waitFor(predicate, label, ms = 10_000) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise(r => setTimeout(r, 20));
+    }
+    throw Error('timed out waiting for ' + label);
+}
+
+async function openPage(browser, origin) {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(origin + '/');
+    return {context, page, errors};
+}
+
+// Runs in the page: drive one wasm adapter through a full session, then open and close a second.
+async function sessionInPage({transport, port, wsPort, pin}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const open = () => transport === 'webtransport'
+        ? new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin)
+        : new wasm.WsProbe(`ws://127.0.0.1:${wsPort}/`);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const events = [];
+    const pump = probe => { for (const e of probe.poll()) events.push(e); };
+    const waitFor = async (predicate, label) => {
+        for (let i = 0; i < 500; i++) {
+            if (predicate()) return;
+            await sleep(20);
+        }
+        throw Error('page timed out waiting for ' + label + ': ' + JSON.stringify(events.map(e => e.kind + ':' + (e.detail ?? e.lane))));
+    };
+    const messages = lane => events.filter(e => e.kind === 'message' && e.lane === lane);
+    const out = {};
+
+    const probe = open();
+    const pumping = setInterval(() => pump(probe), 5);
+    try {
+        await waitFor(() => events.some(e => e.kind === 'connected'), 'connected');
+        // Burst first, before the server has sent anything.
+        const burst = Array.from({length: 64}, (_, i) => new TextEncoder().encode(`burst-${i}`));
+        for (const message of burst) probe.send(0, message);
+        await waitFor(() => messages(0).length >= 64, 'the reliable burst');
+        const echoed = messages(0).map(e => new TextDecoder().decode(e.payload));
+        out.burst = burst.filter(m => echoed.includes(new TextDecoder().decode(m))).length;
+        out.burstInOrder = echoed.every((text, i) => text === `burst-${i}`);
+        events.length = 0;
+
+        const big = new Uint8Array(48 * 1024).map((_, i) => (i * 31 + 7) & 0xff);
+        const sent = {
+            0: new TextEncoder().encode('control-hello'),
+            1: big,
+            2: new TextEncoder().encode('state-datagram'),
+            3: new TextEncoder().encode('input-datagram'),
+        };
+        for (const lane of [0, 1]) probe.send(lane, sent[lane]);
+        // Unreliable lanes may drop by design, so resend until each has echoed once.
+        for (let attempt = 0; attempt < 20; attempt++) {
+            for (const lane of [2, 3]) {
+                if (!messages(lane).length) probe.send(lane, sent[lane]);
+            }
+            await sleep(50);
+            if ([0, 1, 2, 3].every(l => messages(l).length)) break;
+        }
+        await waitFor(() => [0, 1, 2, 3].every(l => messages(l).length), 'all four lanes');
+        out.echoes = {};
+        for (const lane of [0, 1, 2, 3]) {
+            const echo = messages(lane)[0];
+            out.echoes[lane] = {
+                bytes: echo.payload.length,
+                identical: echo.payload.length === sent[lane].length && echo.payload.every((b, i) => b === sent[lane][i]),
+            };
+        }
+        try {
+            probe.send(2, new Uint8Array(1201));
+            out.oversized = 'accepted';
+        } catch (e) {
+            out.oversized = String(e);
+        }
+        out.stats = JSON.parse(probe.stats());
+        probe.send(1, new TextEncoder().encode('close'));
+        await waitFor(() => events.some(e => e.kind === 'disconnected'), 'server-side disconnect');
+        await sleep(100);
+        out.serverClose = events.filter(e => e.kind === 'disconnected').map(e => e.detail);
+        try {
+            probe.send(0, new Uint8Array([1]));
+            out.sendAfterClose = 'accepted';
+        } catch (e) {
+            out.sendAfterClose = String(e);
+        }
+    } finally {
+        clearInterval(pumping);
+    }
+
+    events.length = 0;
+    const second = open();
+    const pumpingSecond = setInterval(() => pump(second), 5);
+    try {
+        await waitFor(() => events.some(e => e.kind === 'connected'), 'second session connected');
+        second.disconnect();
+        second.disconnect();
+        await sleep(200);
+        pump(second);
+        out.pageClose = events.filter(e => e.kind === 'disconnected').length;
+    } finally {
+        clearInterval(pumpingSecond);
+    }
+    return out;
+}
+
+async function refusedInPage({port, pin}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const probe = new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin);
+    for (let i = 0; i < 500; i++) {
+        const events = probe.poll();
+        if (events.length) return events.map(e => ({kind: e.kind, detail: e.detail}));
+        await new Promise(r => setTimeout(r, 20));
+    }
+    return [];
+}
+
+function check(result, transport) {
+    for (const lane of ['0', '1', '2', '3']) {
+        assert.ok(result.echoes[lane].identical, `lane ${lane} echo differs`);
+    }
+    assert.equal(result.burst, 64);
+    assert.ok(result.burstInOrder, 'reliable burst arrived out of order');
+    assert.equal(result.echoes['1'].bytes, 48 * 1024);
+    assert.equal(result.server.bigMessageBytes, 48 * 1024);
+    assert.deepEqual(result.server.messageLanes, [0, 1, 2, 3]);
+    assert.match(result.oversized, /exceeds/);
+    assert.match(result.sendAfterClose, /disconnect/i);
+    assert.equal(result.serverClose.length, 1);
+    assert.match(result.serverClose[0], /closed by the echo server/);
+    assert.equal(result.pageClose, 1);
+    assert.equal(result.server.connected.length, 2);
+    assert.equal(result.server.disconnected.length, 2);
+    assert.equal(result.stats.degraded, transport === 'websocket');
+    if (transport === 'webtransport') {
+        assert.ok(result.server.connected.every(r => r.includes('webtransport /patina origin ' + ALLOWED)));
+    }
+    assert.deepEqual(result.pageErrors, []);
+}
+
+const server = startServer();
+const results = {};
+try {
+    const {port, ws_port: wsPort, cert_sha256: pin, not_after_unix: notAfter} = await server.ready;
+    results.server = {port, wsPort, notAfterDays: (notAfter - Date.now() / 1000) / 86400};
+    for (const name of browsers) {
+        const launchOptions = name === 'firefox' ? {firefoxUserPrefs: {
+            'network.http.http3.enable': true,
+            'network.webtransport.enabled': true,
+            'network.webtransport.datagrams.enabled': true,
+        }} : {};
+        const browser = await playwright[name].launch({headless: true, ...launchOptions});
+        results[name] = {version: browser.version()};
+        try {
+            for (const transport of ['webtransport', 'websocket']) {
+                const result = {};
+                results[name][transport] = result;
+                try {
+                    const before = server.lines.length;
+                    const seen = () => server.lines.slice(before).filter(e => e.transport === transport);
+                    const allowed = await openPage(browser, ALLOWED);
+                    Object.assign(result, await allowed.page.evaluate(sessionInPage, {transport, port, wsPort, pin}));
+                    await waitFor(() => seen().filter(e => e.event === 'disconnected').length >= 2, 'the server to see both sessions end');
+                    await new Promise(r => setTimeout(r, 200));
+                    result.server = {
+                        connected: seen().filter(e => e.event === 'connected').map(e => e.remote),
+                        messageLanes: [...new Set(seen().filter(e => e.event === 'message').map(e => e.lane))].sort(),
+                        bigMessageBytes: seen().find(e => e.event === 'message' && e.lane === 1 && e.len > 1000)?.len,
+                        disconnected: seen().filter(e => e.event === 'disconnected').map(e => e.reason),
+                    };
+                    result.pageErrors = allowed.errors;
+                    await allowed.context.close();
+                    check(result, transport);
+                    result.pass = true;
+                } catch (error) {
+                    result.pass = false;
+                    result.error = String(error?.stack || error);
+                    const tally = {};
+                    for (const e of server.lines.filter(e => e.transport === transport)) {
+                        const key = e.event + (e.lane === undefined ? '' : ':' + e.lane);
+                        tally[key] = (tally[key] || 0) + 1;
+                    }
+                    result.serverEvents = tally;
+                    result.serverErrors = server.lines.filter(e => e.event === 'send_failed').slice(0, 5);
+                }
+            }
+            const refusal = {};
+            results[name].refusedOrigin = refusal;
+            try {
+                const before = server.lines.length;
+                const refused = await openPage(browser, REFUSED);
+                refusal.events = await refused.page.evaluate(refusedInPage, {port, pin});
+                refusal.serverConnects = server.lines.slice(before).filter(e => e.event === 'connected').length;
+                await refused.context.close();
+                assert.equal(refusal.events.length, 1);
+                assert.equal(refusal.events[0].kind, 'disconnected');
+                assert.equal(refusal.serverConnects, 0);
+                refusal.pass = true;
+            } catch (error) {
+                refusal.pass = false;
+                refusal.error = String(error?.stack || error);
+            }
+        } finally {
+            await browser.close();
+        }
+    }
+} finally {
+    server.child.stdin.end();
+    server.child.kill();
+    allowedPages.server.close();
+    refusedPages.server.close();
+}
+console.log(JSON.stringify(results, null, 2));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+process.exit(passed ? 0 : 1);

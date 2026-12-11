@@ -13,7 +13,7 @@ workspace = true
 default = []
 # Native-only encrypted QUIC + TLS 1.3 wire adapter (quarantines tokio/quinn/rustls inside
 # `quic_adapter.rs`; never compiled into Wasm or required by offline/single-player builds).
-quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:ring", "dep:web-transport-proto", "dep:bytes"]
+quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:ring", "dep:web-transport-proto", "dep:bytes", "dep:url"]
 
 [dependencies]
 engine_core.workspace = true
@@ -31,6 +31,8 @@ ring = { workspace = true, optional = true }
 # HTTP/3 SETTINGS, CONNECT and capsule codec for the WebTransport server; exact pin, see docs/networking.md.
 web-transport-proto = { version = "=0.7.0", optional = true }
 bytes = { version = "1", optional = true }
+# Builds the CONNECT request of the WebTransport loopback check.
+url = { version = "2", optional = true }
 # `signal` lets patina-net-server export its replay on SIGINT/SIGTERM.
 tokio = { workspace = true, optional = true, features = ["signal"] }
 
@@ -46,13 +48,10 @@ path = "src/bin/patina_net_server.rs"
 required-features = ["quic"]
 
 [[example]]
-name = "webtransport_echo"
+name = "net_echo"
 required-features = ["quic"]
 
 [[example]]
-name = "webtransport_probe"
+name = "net_probe"
 crate-type = ["cdylib"]
 
-[dev-dependencies]
-# Builds CONNECT request URLs for the WebTransport server tests.
-url = "2"

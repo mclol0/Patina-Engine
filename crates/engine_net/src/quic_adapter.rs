@@ -36,12 +36,17 @@ pub const PATINA_QUIC_ALPN: &[u8] = b"patina-1";
 
 const MAX_INBOUND_EVENTS: usize = 2048;
 const MAX_OUTBOUND_CMDS: usize = 512;
-/// Reliable messages each use one unidirectional stream; QUIC flow control caps how many a peer
-/// may have open at once, and the reader holds at most this many in progress.
+/// Each reliable lane is one long-lived unidirectional stream per direction, so a well-behaved
+/// peer keeps two open. QUIC flow control caps how many a peer may open, and the reader serves at
+/// most this many at once.
 const MAX_CONCURRENT_UNI_STREAMS_PER_PEER: u32 = 8;
+/// Reliable frames waiting for their lane's stream. A peer that stops reading until this fills is
+/// disconnected rather than buffered without limit.
+const MAX_QUEUED_RELIABLE_FRAMES: usize = 1024;
 /// A connection that has not finished its TLS handshake by then is dropped and its slot freed.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// A reliable message whose bytes have not all arrived by then is dropped.
+/// A reliable message whose bytes have not all arrived this long after its header is dropped,
+/// together with the rest of its stream. A stream may idle between messages.
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_READ_CHUNK_BYTES: usize = 4096;
 /// Longest a dropped client waits for the server to acknowledge its close.
@@ -54,8 +59,73 @@ struct PeerEntry {
     wire: Wire,
     /// For a WebTransport peer: closes its session with a reason before the connection closes.
     session_close: Option<tokio::sync::mpsc::Sender<String>>,
+    reliable: ReliableLanes,
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
+
+/// The sending side of a connection's reliable lanes: one long-lived unidirectional stream per
+/// lane, opened on first use and written in order by its own task.
+#[derive(Default)]
+struct ReliableLanes {
+    writers: [Option<tokio::sync::mpsc::Sender<Vec<u8>>>; 2],
+}
+
+impl ReliableLanes {
+    /// Queue one framed message on `lane`'s stream. Must run inside the I/O runtime. Returns
+    /// `false` when the lane's queue is full, meaning the peer has stopped reading.
+    fn send(&mut self, conn: &quinn::Connection, wire: Wire, lane: Lane, frame: Vec<u8>) -> bool {
+        let index = usize::from(lane == Lane::GameplayReliable);
+        let writer = self.writers[index].get_or_insert_with(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED_RELIABLE_FRAMES);
+            tokio::spawn(run_lane_writer(conn.clone(), wire, rx));
+            tx
+        });
+        match writer.try_send(frame) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => false,
+            // The writer ended with its stream; the connection is going away.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
+        }
+    }
+}
+
+/// Write one lane's frames, in order, onto a single unidirectional stream.
+async fn run_lane_writer(
+    conn: quinn::Connection,
+    wire: Wire,
+    mut frames: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let Ok(mut stream) = conn.open_uni().await else {
+        return;
+    };
+    if let Wire::WebTransport { session } = wire {
+        let Ok(header) = crate::webtransport_server::uni_stream_header(session) else {
+            return;
+        };
+        if stream.write_all(&header).await.is_err() {
+            return;
+        }
+    }
+    while let Some(frame) = frames.recv().await {
+        if stream.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+    let _ = stream.finish();
+}
+
+/// `[lane u8][len u32 LE][payload]`
+fn reliable_frame(lane: Lane, payload: &[u8]) -> Option<Vec<u8>> {
+    let len = u32::try_from(payload.len()).ok()?;
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(lane.to_wire());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(payload);
+    Some(frame)
+}
+
+/// Reason given when a peer's reliable queue overflows.
+const RELIABLE_BACKLOG_REASON: &str = "reliable send queue full: the peer stopped reading";
 
 /// How a peer's lanes map onto its connection.
 #[derive(Clone, Copy)]
@@ -369,15 +439,13 @@ fn spawn_connection_readers(
     });
 }
 
-/// Read one reliable message under the stream deadline and queue it.
+/// Read a reliable stream's messages until it ends, queueing each as it completes.
 async fn read_into(
-    recv: quinn::RecvStream,
+    mut recv: quinn::RecvStream,
     peer: PeerId,
     inbound: &Arc<Mutex<VecDeque<TransportEvent>>>,
 ) {
-    if let Ok(Some((lane, payload))) =
-        tokio::time::timeout(STREAM_READ_TIMEOUT, read_reliable_message(recv)).await
-    {
+    while let Some((lane, payload)) = read_reliable_message(&mut recv).await {
         push_bounded(
             inbound,
             TransportEvent::Message {
@@ -389,68 +457,68 @@ async fn read_into(
     }
 }
 
-/// Read one `[lane u8][len u32 LE][payload]` message. Memory grows with bytes that actually
-/// arrive, never with the declared length alone.
-async fn read_reliable_message(mut recv: quinn::RecvStream) -> Option<(Lane, Vec<u8>)> {
+/// Read the next `[lane u8][len u32 LE][payload]` message. `None` at the stream's end or on a
+/// malformed, oversized or stalled message, after which the stream is dropped. Memory grows with
+/// bytes that actually arrive, never with the declared length alone.
+async fn read_reliable_message(recv: &mut quinn::RecvStream) -> Option<(Lane, Vec<u8>)> {
     let mut hdr = [0u8; 5];
-    recv.read_exact(&mut hdr).await.ok()?;
-    let lane = Lane::from_wire(hdr[0])?;
-    let len = usize::try_from(u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).ok()?;
-    if len > MAX_RELIABLE_MESSAGE_BYTES {
-        return None;
+    // Waiting for the next message has no deadline; a long-lived lane stream idles between them.
+    match recv.read(&mut hdr[..1]).await {
+        Ok(Some(1)) => {}
+        _ => return None,
     }
-    let mut payload = Vec::with_capacity(len.min(STREAM_READ_CHUNK_BYTES));
-    let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
-    while payload.len() < len {
-        let want = (len - payload.len()).min(chunk.len());
-        match recv.read(&mut chunk[..want]).await {
-            Ok(Some(n)) if n > 0 => payload.extend_from_slice(&chunk[..n]),
-            _ => return None,
+    tokio::time::timeout(STREAM_READ_TIMEOUT, async {
+        recv.read_exact(&mut hdr[1..]).await.ok()?;
+        let lane = Lane::from_wire(hdr[0])?;
+        let len = usize::try_from(u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).ok()?;
+        if len > MAX_RELIABLE_MESSAGE_BYTES {
+            return None;
         }
-    }
-    Some((lane, payload))
+        let mut payload = Vec::with_capacity(len.min(STREAM_READ_CHUNK_BYTES));
+        let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
+        while payload.len() < len {
+            let want = (len - payload.len()).min(chunk.len());
+            match recv.read(&mut chunk[..want]).await {
+                Ok(Some(n)) if n > 0 => payload.extend_from_slice(&chunk[..n]),
+                _ => return None,
+            }
+        }
+        Some((lane, payload))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-fn dispatch_send(conn: &quinn::Connection, wire: Wire, lane: Lane, payload: Vec<u8>) {
+/// Send one message: reliable lanes go to their stream's writer, unreliable lanes as datagrams.
+/// Returns `false` when the peer's reliable backlog is full.
+fn dispatch_send(
+    conn: &quinn::Connection,
+    wire: Wire,
+    reliable: &mut ReliableLanes,
+    lane: Lane,
+    payload: &[u8],
+) -> bool {
     if lane.is_reliable() {
-        let conn_clone = conn.clone();
-        tokio::spawn(async move {
-            let Ok(len_u32) = u32::try_from(payload.len()) else {
-                return;
-            };
-            let mut header = match wire {
-                Wire::Native => Vec::with_capacity(5),
-                Wire::WebTransport { session } => {
-                    match crate::webtransport_server::uni_stream_header(session) {
-                        Ok(prefix) => prefix.to_vec(),
-                        Err(_) => return,
-                    }
-                }
-            };
-            header.push(lane.to_wire());
-            header.extend_from_slice(&len_u32.to_le_bytes());
-            if let Ok(mut send) = conn_clone.open_uni().await
-                && send.write_all(&header).await.is_ok()
-                && send.write_all(&payload).await.is_ok()
-            {
-                let _ = send.finish();
-            }
-        });
-    } else {
-        let mut buf = Vec::with_capacity(1 + payload.len());
-        buf.push(lane.to_wire());
-        buf.extend_from_slice(&payload);
-        let datagram = match wire {
-            Wire::Native => buf.into(),
-            Wire::WebTransport { session } => {
-                match crate::webtransport_server::datagram_frame(session, &buf) {
-                    Ok(frame) => frame,
-                    Err(_) => return,
-                }
-            }
+        return match reliable_frame(lane, payload) {
+            Some(frame) => reliable.send(conn, wire, lane, frame),
+            None => true,
         };
-        let _ = conn.send_datagram(datagram);
     }
+    let mut buf = Vec::with_capacity(1 + payload.len());
+    buf.push(lane.to_wire());
+    buf.extend_from_slice(payload);
+    let datagram = match wire {
+        Wire::Native => buf.into(),
+        Wire::WebTransport { session } => {
+            match crate::webtransport_server::datagram_frame(session, &buf) {
+                Ok(frame) => frame,
+                Err(_) => return true,
+            }
+        }
+    };
+    let _ = conn.send_datagram(datagram);
+    true
 }
 
 /// Finish the QUIC handshake and, for an `h3` connection, open its WebTransport session.
@@ -661,6 +729,7 @@ impl QuicServerAdapter {
                                         conn: conn.clone(),
                                         wire,
                                         session_close,
+                                        reliable: ReliableLanes::default(),
                                         _slot: Some(slot),
                                     },
                                 );
@@ -685,11 +754,19 @@ impl QuicServerAdapter {
                                 lane,
                                 payload,
                             } => {
-                                let conn_opt = lock_or_recover(&peers)
-                                    .get(&peer)
-                                    .map(|e| (e.conn.clone(), e.wire));
-                                if let Some((conn, wire)) = conn_opt {
-                                    dispatch_send(&conn, wire, lane, payload);
+                                let mut map = lock_or_recover(&peers);
+                                if let Some(entry) = map.get_mut(&peer) {
+                                    let conn = entry.conn.clone();
+                                    if !dispatch_send(
+                                        &conn,
+                                        entry.wire,
+                                        &mut entry.reliable,
+                                        lane,
+                                        &payload,
+                                    ) {
+                                        // The readers report the close as a disconnect.
+                                        conn.close(0u32.into(), RELIABLE_BACKLOG_REASON.as_bytes());
+                                    }
                                 }
                             }
                             IoCmd::Disconnect { peer, reason } => {
@@ -833,7 +910,7 @@ fn pinned_client_config(pin: CertSha256Pin) -> Result<quinn::ClientConfig, NetEr
     pinned_client_config_for(pin, PATINA_QUIC_ALPN)
 }
 
-fn pinned_client_config_for(
+pub(crate) fn pinned_client_config_for(
     pin: CertSha256Pin,
     alpn: &[u8],
 ) -> Result<quinn::ClientConfig, NetError> {
@@ -959,6 +1036,7 @@ impl QuicClientAdapter {
                             conn: conn.clone(),
                             wire: Wire::Native,
                             session_close: None,
+                            reliable: ReliableLanes::default(),
                             _slot: None,
                         },
                     );
@@ -979,13 +1057,22 @@ impl QuicClientAdapter {
                         max_dg,
                     );
 
+                    let mut reliable = ReliableLanes::default();
                     while let Some(cmd) = rx_cmd.recv().await {
                         if stop_io.load(Ordering::Acquire) {
                             break;
                         }
                         match cmd {
                             IoCmd::Send { lane, payload, .. } => {
-                                dispatch_send(&conn, Wire::Native, lane, payload);
+                                if !dispatch_send(
+                                    &conn,
+                                    Wire::Native,
+                                    &mut reliable,
+                                    lane,
+                                    &payload,
+                                ) {
+                                    conn.close(0u32.into(), RELIABLE_BACKLOG_REASON.as_bytes());
+                                }
                             }
                             IoCmd::Disconnect { reason, .. } => {
                                 if lock_or_recover(&peers_io).remove(&peer).is_some() {
@@ -1362,9 +1449,66 @@ mod tests {
         assert_eq!(messages, vec![&b"ok".to_vec()], "{events:?}");
     }
 
+    /// Far more reliable messages than the per-peer stream limit all arrive, in both directions:
+    /// finished streams return their QUIC stream credit.
+    #[test]
+    fn reliable_messages_beyond_the_stream_limit_all_arrive() {
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let mut server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut client = QuicClientAdapter::connect(QuicClientConfig {
+            server_addr: server.local_addr().to_string(),
+            server_name: "localhost".into(),
+            pinned_cert_sha256: pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut server_events = Vec::new();
+        poll_until(&mut server, &mut server_events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, .. }) = server_events.first().cloned() else {
+            panic!("no peer: {server_events:?}");
+        };
+        let count = MAX_CONCURRENT_UNI_STREAMS_PER_PEER * 8;
+        for i in 0..count {
+            client
+                .send(PeerId(1), Lane::GameplayReliable, &i.to_le_bytes())
+                .unwrap();
+            server
+                .send(peer, Lane::GameplayReliable, &i.to_le_bytes())
+                .unwrap();
+        }
+        let messages = |events: &[TransportEvent]| {
+            events
+                .iter()
+                .filter(|e| matches!(e, TransportEvent::Message { .. }))
+                .count()
+        };
+        let mut client_events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && (messages(&server_events) < count as usize
+                || messages(&client_events) < count as usize)
+        {
+            server.poll(0, &mut server_events);
+            client.poll(0, &mut client_events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(messages(&server_events), count as usize);
+        assert_eq!(messages(&client_events), count as usize);
+    }
+
     use crate::webtransport_server::WebTransportServerConfig;
     use std::time::Instant;
-    use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, VarInt};
+    use web_transport_proto::VarInt;
 
     fn webtransport_server(max_peers: u32) -> (QuicServerAdapter, CertSha256Pin) {
         let cert = crate::dev_cert::generate_browser_dev_certificate(3600).unwrap();
@@ -1385,8 +1529,7 @@ mod tests {
         (server, cert.pin)
     }
 
-    /// What a browser does: HTTP/3 SETTINGS, then an extended CONNECT. Returns the response
-    /// status and the open connection with its CONNECT stream.
+    /// What a browser does: HTTP/3 SETTINGS, then an extended CONNECT.
     async fn open_browser_session(
         addr: SocketAddr,
         pin: CertSha256Pin,
@@ -1399,29 +1542,16 @@ mod tests {
         quinn::SendStream,
         u16,
     ) {
-        let mut endpoint =
-            quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))).unwrap();
-        endpoint.set_default_client_config(
-            pinned_client_config_for(pin, crate::webtransport_server::ALPN_H3).unwrap(),
-        );
-        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
-        let mut control = conn.open_uni().await.unwrap();
-        let mut settings = Settings::default();
-        settings.enable_webtransport(1);
-        let mut buf = bytes::BytesMut::new();
-        settings.encode(&mut buf);
-        control.write_all(&buf).await.unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let url = url::Url::parse(&format!("https://localhost:{}{path}", addr.port())).unwrap();
-        let request = ConnectRequest::new(url).with_header(
-            web_transport_proto::http::header::ORIGIN,
-            web_transport_proto::http::HeaderValue::from_str(origin).unwrap(),
-        );
-        let mut buf = bytes::BytesMut::new();
-        request.encode(&mut buf).unwrap();
-        send.write_all(&buf).await.unwrap();
-        let response = ConnectResponse::read(&mut recv).await.unwrap();
-        (endpoint, conn, control, send, response.status.as_u16())
+        let session = crate::webtransport_server::open_client_session(addr, pin, path, origin)
+            .await
+            .unwrap();
+        (
+            session.endpoint,
+            session.conn,
+            session.control,
+            session.connect_send,
+            session.status,
+        )
     }
 
     fn poll_until(
@@ -1520,7 +1650,10 @@ mod tests {
                     continue;
                 }
                 assert_eq!(VarInt::read(&mut recv).await.unwrap().into_inner(), session);
-                break (datagram, recv.read_to_end(1024).await.unwrap());
+                // The lane's stream stays open for later messages; read one frame.
+                let mut frame = vec![0u8; 5 + b"stream-down".len()];
+                recv.read_exact(&mut frame).await.unwrap();
+                break (datagram, frame);
             }
         });
         assert_eq!(
@@ -1553,6 +1686,99 @@ mod tests {
         );
         assert!(server.send(peer, Lane::StateUnreliable, b"late").is_err());
         drop((control, conn, endpoint));
+    }
+
+    /// A WebTransport peer can send and receive far more reliable messages than the per-peer
+    /// stream limit, and each lane keeps its order.
+    #[test]
+    fn webtransport_reliable_bursts_beyond_the_stream_limit_all_arrive() {
+        let (mut server, pin) = webtransport_server(2);
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_endpoint, conn, _control, _connect_send, status) = rt.block_on(open_browser_session(
+            addr,
+            pin,
+            "/patina",
+            "https://game.example",
+        ));
+        assert_eq!(status, 200);
+        let count = MAX_CONCURRENT_UNI_STREAMS_PER_PEER * 8;
+        let mut events = Vec::new();
+        poll_until(&mut server, &mut events, |e| {
+            e.iter()
+                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        });
+        let Some(TransportEvent::Connected { peer, .. }) = events.first().cloned() else {
+            panic!("no peer: {events:?}");
+        };
+        for i in 0..count {
+            server
+                .send(peer, Lane::GameplayReliable, &i.to_le_bytes())
+                .unwrap();
+        }
+        // Like a browser, also keep the two QPACK streams open.
+        let _qpack = rt.block_on(async {
+            let mut encoder = conn.open_uni().await.unwrap();
+            encoder.write_all(&[0x02]).await.unwrap();
+            let mut decoder = conn.open_uni().await.unwrap();
+            decoder.write_all(&[0x03]).await.unwrap();
+            (encoder, decoder)
+        });
+        // Like a browser, send every message on the lane's one stream.
+        rt.block_on(async {
+            let mut uni = conn.open_uni().await.unwrap();
+            let mut stream = crate::webtransport_server::uni_stream_header(0)
+                .unwrap()
+                .to_vec();
+            for i in 0..count {
+                stream.extend_from_slice(&[Lane::GameplayReliable.to_wire(), 4, 0, 0, 0]);
+                stream.extend_from_slice(&i.to_le_bytes());
+            }
+            uni.write_all(&stream).await.unwrap();
+        });
+        // The server's messages arrive in order on its one stream for the lane.
+        let received_down: Vec<u32> = rt.block_on(async {
+            loop {
+                let mut recv = tokio::time::timeout(Duration::from_secs(5), conn.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if VarInt::read(&mut recv).await.unwrap().into_inner()
+                    != crate::webtransport_server::STREAM_WEBTRANSPORT_UNI
+                {
+                    continue;
+                }
+                assert_eq!(VarInt::read(&mut recv).await.unwrap().into_inner(), 0);
+                let mut frames = vec![0u8; 9 * count as usize];
+                recv.read_exact(&mut frames).await.unwrap();
+                break frames
+                    .chunks(9)
+                    .map(|f| u32::from_le_bytes([f[5], f[6], f[7], f[8]]))
+                    .collect();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let messages = |events: &[TransportEvent]| -> Vec<u32> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    TransportEvent::Message { payload, .. } => {
+                        Some(u32::from_le_bytes(payload[..4].try_into().unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        while Instant::now() < deadline && messages(&events).len() < count as usize {
+            server.poll(0, &mut events);
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        }
+        let in_order: Vec<u32> = (0..count).collect();
+        assert_eq!(messages(&events), in_order);
+        assert_eq!(received_down, in_order);
     }
 
     /// Wrong paths and origins are refused with HTTP status codes, free their peer slot, and

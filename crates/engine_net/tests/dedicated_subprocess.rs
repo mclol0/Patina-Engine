@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use engine_net::{
-    Lane, MAX_DATAGRAM_BYTES, MoveInput2d, NetReplayJournal, PeerId, PinnedInviteCode,
-    QuicClientAdapter, QuicClientConfig, SnapshotDelta, TransportAdapter, TransportEvent,
-    verify_and_bisect_replay,
+    CertSha256Pin, Lane, MAX_DATAGRAM_BYTES, MoveInput2d, NetReplayJournal, PeerId,
+    PinnedInviteCode, QuicClientAdapter, QuicClientConfig, SnapshotDelta, TransportAdapter,
+    TransportEvent, verify_and_bisect_replay,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -140,6 +140,10 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
 
 /// Start an unbounded server (`--max-ticks 0`) and return it with its parsed ready line.
 fn spawn_unbounded(extra: &[&str]) -> (std::process::Child, serde_json::Value) {
+    spawn_with_cert("--dev-loopback-cert", extra)
+}
+
+fn spawn_with_cert(cert: &str, extra: &[&str]) -> (std::process::Child, serde_json::Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
         .args([
             "--bind",
@@ -148,7 +152,7 @@ fn spawn_unbounded(extra: &[&str]) -> (std::process::Child, serde_json::Value) {
             "127.0.0.1:0",
             "--preset",
             "coop",
-            "--dev-loopback-cert",
+            cert,
             "--max-ticks",
             "0",
         ])
@@ -248,4 +252,87 @@ fn metrics_endpoint_serves_while_another_client_idles() {
         elapsed < Duration::from_millis(150),
         "scrape took {elapsed:?} behind an idle client"
     );
+}
+
+/// With a browser certificate and a WebTransport path, the server reports the session URL and a
+/// pin under the 14-day browser limit, native clients still connect with that pin, and
+/// inconsistent flags are refused before anything binds.
+#[test]
+fn patina_net_server_advertises_webtransport_with_a_browser_certificate() {
+    let (mut child, ready) = spawn_with_cert(
+        "--dev-browser-cert",
+        &[
+            "--webtransport-path",
+            "/patina",
+            "--webtransport-origin",
+            "http://127.0.0.1:8080",
+        ],
+    );
+    let port = ready["quic_addr"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        ready["webtransport_url"],
+        format!("https://localhost:{port}/patina")
+    );
+    assert_eq!(ready["webtransport_origins"][0], "http://127.0.0.1:8080");
+    let pin = ready["cert_sha256"].as_str().unwrap();
+    assert_eq!(pin.len(), 64);
+    let not_after = ready["cert_not_after_unix"].as_u64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(not_after > now && not_after - now <= 14 * 24 * 60 * 60);
+
+    let mut client = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: ready["quic_addr"].as_str().unwrap().to_owned(),
+        server_name: "localhost".into(),
+        pinned_cert_sha256: CertSha256Pin::from_hex(pin).unwrap(),
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .expect("native client pins the browser certificate");
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    {
+        client.poll(0, &mut events);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+    drop(client);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    for bad in [
+        &["--dev-browser-cert", "--webtransport-path", "/patina"][..],
+        &[
+            "--dev-loopback-cert",
+            "--webtransport-path",
+            "/patina",
+            "--webtransport-origin",
+            "http://127.0.0.1:8080",
+        ],
+        &["--dev-loopback-cert", "--dev-browser-cert"],
+        &["--dev-browser-cert", "--webtransport-path", "patina"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
+            .args(["--bind", "127.0.0.1:0"])
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bad:?} should be refused");
+        assert!(output.stdout.is_empty(), "{bad:?} must not report ready");
+    }
 }

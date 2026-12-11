@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
-//! Echo server for the browser WebTransport check (`tools/net_verify/webtransport_live.mjs`).
+//! Echo server for the browser transport check (`tools/net_verify/browser_transports.mjs`).
 //!
 //! Binds the shared QUIC endpoint with WebTransport on `/patina`, using a fresh 7-day ECDSA
-//! development certificate. It prints one JSON `ready` line with the port and certificate pin,
-//! then one JSON line per transport event. Every message is echoed on the lane it arrived on, a
-//! reliable `close` message makes the server disconnect that peer, and the server exits when
-//! stdin closes.
+//! development certificate, and a loopback WebSocket fallback listener. It prints one JSON `ready`
+//! line with both ports and the certificate pin, then one JSON line per transport event. Every
+//! message is echoed on the lane it arrived on, a reliable `close` message makes the server
+//! disconnect that peer, and the server exits when stdin closes.
 //!
 //! ```bash
-//! cargo run -p engine_net --features quic --example webtransport_echo -- http://127.0.0.1:7316
+//! cargo run -p engine_net --features quic --example net_echo -- http://127.0.0.1:7316
 //! ```
 
 #[cfg(target_family = "wasm")]
@@ -31,6 +31,7 @@ mod native {
     use engine_net::webtransport_server::WebTransportServerConfig;
     use engine_net::{
         MAX_DATAGRAM_BYTES, QuicServerAdapter, QuicServerConfig, TransportAdapter, TransportEvent,
+        WsServerAdapter, WsServerConfig,
     };
     use serde_json::json;
     use std::io::{BufRead, Write};
@@ -62,9 +63,17 @@ mod native {
             }),
         )
         .map_err(|e| e.to_string())?;
+        let mut fallback = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 4,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .map_err(|e| e.to_string())?;
         emit(&json!({
             "event": "ready",
             "port": server.local_addr().port(),
+            "ws_port": fallback.local_addr().port(),
             "cert_sha256": pin,
             "not_after_unix": cert.not_after_unix,
         }));
@@ -76,37 +85,45 @@ mod native {
             watcher.store(false, Ordering::Release);
         });
 
-        let mut events = Vec::new();
         while stdin_open.load(Ordering::Acquire) {
-            server.poll(0, &mut events);
-            for event in events.drain(..) {
-                match event {
-                    TransportEvent::Connected { peer, remote_label } => emit(&json!({
-                        "event": "connected", "peer": peer.0, "remote": remote_label,
-                    })),
-                    TransportEvent::Disconnected { peer, reason } => emit(&json!({
-                        "event": "disconnected", "peer": peer.0, "reason": reason,
-                    })),
-                    TransportEvent::Message {
-                        peer,
-                        lane,
-                        payload,
-                    } => {
-                        emit(&json!({
-                            "event": "message", "peer": peer.0, "lane": lane.to_wire(),
-                            "len": payload.len(),
-                        }));
-                        if lane.is_reliable() && payload == b"close" {
-                            server.disconnect(peer, "closed by the echo server");
-                        } else if let Err(e) = server.send(peer, lane, &payload) {
-                            emit(&json!({ "event": "send_failed", "error": e.to_string() }));
-                        }
-                    }
-                }
-            }
+            pump(&mut server, "webtransport");
+            pump(&mut fallback, "websocket");
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
+    }
+
+    /// Report and echo everything one transport has received.
+    fn pump(transport: &mut dyn TransportAdapter, name: &str) {
+        let mut events = Vec::new();
+        transport.poll(0, &mut events);
+        for event in events {
+            match event {
+                TransportEvent::Connected { peer, remote_label } => emit(&json!({
+                    "event": "connected", "transport": name, "peer": peer.0, "remote": remote_label,
+                })),
+                TransportEvent::Disconnected { peer, reason } => emit(&json!({
+                    "event": "disconnected", "transport": name, "peer": peer.0, "reason": reason,
+                })),
+                TransportEvent::Message {
+                    peer,
+                    lane,
+                    payload,
+                } => {
+                    emit(&json!({
+                        "event": "message", "transport": name, "peer": peer.0,
+                        "lane": lane.to_wire(), "len": payload.len(),
+                    }));
+                    if lane.is_reliable() && payload == b"close" {
+                        transport.disconnect(peer, "closed by the echo server");
+                    } else if let Err(e) = transport.send(peer, lane, &payload) {
+                        emit(
+                            &json!({ "event": "send_failed", "transport": name, "error": e.to_string() }),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn emit(value: &serde_json::Value) {

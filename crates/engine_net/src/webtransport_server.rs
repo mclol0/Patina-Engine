@@ -13,8 +13,15 @@
 //! draft-02, which the SETTINGS sent here also advertise.
 #![forbid(unsafe_code)]
 
-use crate::traits::NetError;
+use crate::quic_adapter::{
+    QuicClientAdapter, QuicClientConfig, QuicServerAdapter, QuicServerConfig,
+};
+use crate::traits::{Lane, MAX_DATAGRAM_BYTES, NetError, TransportAdapter, TransportEvent};
+use crate::webtransport_adapter::CertSha256Pin;
 use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::time::Duration;
 use web_transport_proto::http::StatusCode;
 use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, VarInt};
 
@@ -312,6 +319,330 @@ pub(crate) async fn drain(mut recv: quinn::RecvStream) {
     while let Ok(Some(_)) = recv.read(&mut sink).await {}
 }
 
+/// A browser's side of a session, for the loopback check and tests: HTTP/3 SETTINGS, then an
+/// extended CONNECT with an `Origin`.
+pub(crate) struct ClientSession {
+    #[allow(
+        dead_code,
+        reason = "held to keep the client session open; read only by tests"
+    )]
+    pub endpoint: quinn::Endpoint,
+    pub conn: quinn::Connection,
+    #[allow(
+        dead_code,
+        reason = "held to keep the client session open; read only by tests"
+    )]
+    pub control: quinn::SendStream,
+    #[allow(
+        dead_code,
+        reason = "held to keep the client session open; read only by tests"
+    )]
+    pub connect_send: quinn::SendStream,
+    pub connect_recv: quinn::RecvStream,
+    pub status: u16,
+}
+
+fn client_error(code: &'static str) -> impl Fn(String) -> NetError {
+    move |detail| NetError::Rejected { code, detail }
+}
+
+pub(crate) async fn open_client_session(
+    addr: SocketAddr,
+    pin: CertSha256Pin,
+    path: &str,
+    origin: &str,
+) -> Result<ClientSession, NetError> {
+    let mut endpoint =
+        quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+            .map_err(|e| client_error("webtransport_client_bind")(e.to_string()))?;
+    endpoint
+        .set_default_client_config(crate::quic_adapter::pinned_client_config_for(pin, ALPN_H3)?);
+    let conn = endpoint
+        .connect(addr, "localhost")
+        .map_err(|e| client_error("webtransport_client_connect")(e.to_string()))?
+        .await
+        .map_err(|e| client_error("webtransport_client_handshake")(e.to_string()))?;
+    let mut control = conn
+        .open_uni()
+        .await
+        .map_err(|e| client_error("webtransport_client_control")(e.to_string()))?;
+    let mut settings = Settings::default();
+    settings.enable_webtransport(1);
+    let mut buf = BytesMut::new();
+    settings.encode(&mut buf);
+    control
+        .write_all(&buf)
+        .await
+        .map_err(|e| client_error("webtransport_client_control")(e.to_string()))?;
+    let (mut connect_send, mut connect_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| client_error("webtransport_client_connect_stream")(e.to_string()))?;
+    let url = url::Url::parse(&format!("https://localhost:{}{path}", addr.port()))
+        .map_err(|e| client_error("webtransport_client_url")(e.to_string()))?;
+    let origin = web_transport_proto::http::HeaderValue::from_str(origin)
+        .map_err(|e| client_error("webtransport_client_origin")(e.to_string()))?;
+    let request =
+        ConnectRequest::new(url).with_header(web_transport_proto::http::header::ORIGIN, origin);
+    let mut buf = BytesMut::new();
+    request
+        .encode(&mut buf)
+        .map_err(|e| client_error("webtransport_client_request")(e.to_string()))?;
+    connect_send
+        .write_all(&buf)
+        .await
+        .map_err(|e| client_error("webtransport_client_request")(e.to_string()))?;
+    let response = ConnectResponse::read(&mut connect_recv)
+        .await
+        .map_err(|e| client_error("webtransport_client_response")(e.to_string()))?;
+    Ok(ClientSession {
+        endpoint,
+        conn,
+        control,
+        connect_send,
+        connect_recv,
+        status: response.status.as_u16(),
+    })
+}
+
+/// Result of [`run_webtransport_loopback_check`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebTransportCheckReport {
+    pub alpn: String,
+    /// Validity of the generated development certificate; browsers accept at most 14 days.
+    pub dev_cert_validity_secs: u64,
+    /// QUIC handshake plus the extended CONNECT.
+    pub session_open_ms: u64,
+    pub connect_status: u16,
+    pub datagram_round_trip: bool,
+    pub reliable_round_trip: bool,
+    /// The reason the client read from the server's session close.
+    pub server_close_reason: Option<String>,
+    pub unknown_path_status: u16,
+    pub refused_origin_status: u16,
+    /// A native `patina-1` client connected to the same UDP port.
+    pub native_client_on_same_port: bool,
+    pub passed: bool,
+}
+
+const CHECK_PATH: &str = "/patina";
+const CHECK_ORIGIN: &str = "https://check.patina.invalid";
+const CHECK_CLOSE_REASON: &str = "webtransport check complete";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for<T>(
+    server: &mut QuicServerAdapter,
+    mut found: impl FnMut(&TransportEvent) -> Option<T>,
+    what: &'static str,
+) -> Result<T, NetError> {
+    let deadline = web_time::Instant::now() + CHECK_TIMEOUT;
+    let mut events = Vec::new();
+    while web_time::Instant::now() < deadline {
+        server.poll(0, &mut events);
+        if let Some(hit) = events.iter().find_map(&mut found) {
+            return Ok(hit);
+        }
+        events.clear();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err(NetError::Rejected {
+        code: "webtransport_check_timeout",
+        detail: format!("timed out waiting for {what}"),
+    })
+}
+
+/// Bind a WebTransport server on loopback with a fresh development certificate and exercise it as
+/// a browser would: open a session, round-trip a datagram and a reliable message, receive the
+/// server's close reason, and confirm that an unknown path and an unlisted origin are refused and
+/// that a native client shares the port.
+pub fn run_webtransport_loopback_check() -> Result<WebTransportCheckReport, NetError> {
+    let cert = crate::dev_cert::generate_browser_dev_certificate(3600)?;
+    let pin = cert.pin;
+    let dev_cert_validity_secs = cert.not_after_unix.saturating_sub(cert.not_before_unix);
+    let mut server = QuicServerAdapter::bind_with_webtransport(
+        QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der: cert.cert_der,
+            key_der: cert.key_pkcs8_der,
+            max_peers: 4,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        },
+        Some(WebTransportServerConfig {
+            path: CHECK_PATH.into(),
+            allowed_origins: vec![CHECK_ORIGIN.into()],
+        }),
+    )?;
+    let addr = server.local_addr();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| client_error("webtransport_check_runtime")(e.to_string()))?;
+    let settle = |rt: &tokio::runtime::Runtime| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+    };
+
+    let started = web_time::Instant::now();
+    let mut session = rt.block_on(async {
+        tokio::time::timeout(
+            CHECK_TIMEOUT,
+            open_client_session(addr, pin, CHECK_PATH, CHECK_ORIGIN),
+        )
+        .await
+        .map_err(|_| client_error("webtransport_check_timeout")("session open".into()))?
+    })?;
+    let session_open_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let connect_status = session.status;
+    let peer = wait_for(
+        &mut server,
+        |e| match e {
+            TransportEvent::Connected { peer, .. } => Some(*peer),
+            _ => None,
+        },
+        "the session to become a peer",
+    )?;
+
+    // Browser to server: one datagram and one reliable message.
+    rt.block_on(async {
+        let datagram = datagram_frame(0, &[Lane::InputUnreliable.to_wire(), b'u', b'p'])?;
+        session
+            .conn
+            .send_datagram(datagram)
+            .map_err(|e| client_error("webtransport_check_datagram")(e.to_string()))?;
+        let mut stream = session
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| client_error("webtransport_check_stream")(e.to_string()))?;
+        let mut message = uni_stream_header(0)?;
+        message.extend_from_slice(&[Lane::ControlReliable.to_wire(), 2, 0, 0, 0, b'u', b'p']);
+        stream
+            .write_all(&message)
+            .await
+            .map_err(|e| client_error("webtransport_check_stream")(e.to_string()))?;
+        let _ = stream.finish();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok::<(), NetError>(())
+    })?;
+    let mut inbound_lanes = Vec::new();
+    let _ = wait_for(
+        &mut server,
+        |e| {
+            if let TransportEvent::Message { lane, payload, .. } = e
+                && payload == b"up"
+                && !inbound_lanes.contains(lane)
+            {
+                inbound_lanes.push(*lane);
+            }
+            (inbound_lanes.len() == 2).then_some(())
+        },
+        "both messages from the client",
+    );
+
+    // Server to browser.
+    server.send(peer, Lane::StateUnreliable, b"down")?;
+    server.send(peer, Lane::GameplayReliable, b"down")?;
+    let (datagram_down, reliable_down) = rt.block_on(async {
+        let datagram = tokio::time::timeout(CHECK_TIMEOUT, session.conn.read_datagram())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|d| datagram_payload(&d, 0))
+            .is_some_and(|p| p[..] == [Lane::StateUnreliable.to_wire(), b'd', b'o', b'w', b'n']);
+        let reliable = tokio::time::timeout(CHECK_TIMEOUT, async {
+            while let Ok(stream) = session.conn.accept_uni().await {
+                let mut bytes = [0u8; 9];
+                if let IncomingUni::Message(mut recv) = classify_uni(stream, 0).await
+                    && recv.read_exact(&mut bytes).await.is_ok()
+                {
+                    return bytes[..]
+                        == [
+                            Lane::GameplayReliable.to_wire(),
+                            4,
+                            0,
+                            0,
+                            0,
+                            b'd',
+                            b'o',
+                            b'w',
+                            b'n',
+                        ];
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        (datagram, reliable)
+    });
+
+    // The server's close reaches the browser with its reason.
+    server.disconnect(peer, CHECK_CLOSE_REASON);
+    let server_close_reason = rt.block_on(async {
+        let mut capsules = web_transport_proto::Http3CapsuleReader::new(&mut session.connect_recv);
+        match tokio::time::timeout(CHECK_TIMEOUT, capsules.read()).await {
+            Ok(Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession {
+                reason, ..
+            }))) => Some(reason),
+            _ => None,
+        }
+    });
+    drop(session);
+
+    // Refusals answer with HTTP status codes and never become peers.
+    let refusal = |path: &str, origin: &str| -> Result<u16, NetError> {
+        let refused = rt.block_on(open_client_session(addr, pin, path, origin))?;
+        settle(&rt);
+        Ok(refused.status)
+    };
+    let unknown_path_status = refusal("/elsewhere", CHECK_ORIGIN)?;
+    let refused_origin_status = refusal(CHECK_PATH, "https://not-allowed.patina.invalid")?;
+
+    let native_client = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: addr.to_string(),
+        server_name: "localhost".into(),
+        pinned_cert_sha256: pin,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })?;
+    let native_client_on_same_port = wait_for(
+        &mut server,
+        |e| match e {
+            TransportEvent::Connected { remote_label, .. }
+                if !remote_label.contains("webtransport") =>
+            {
+                Some(())
+            }
+            _ => None,
+        },
+        "the native client",
+    )
+    .is_ok();
+    drop(native_client);
+
+    let datagram_round_trip = datagram_down && inbound_lanes.contains(&Lane::InputUnreliable);
+    let reliable_round_trip = reliable_down && inbound_lanes.contains(&Lane::ControlReliable);
+    let passed = connect_status == 200
+        && datagram_round_trip
+        && reliable_round_trip
+        && server_close_reason.as_deref() == Some(CHECK_CLOSE_REASON)
+        && unknown_path_status == 404
+        && refused_origin_status == 403
+        && native_client_on_same_port
+        && dev_cert_validity_secs <= crate::dev_cert::MAX_BROWSER_PIN_VALIDITY_SECS;
+    Ok(WebTransportCheckReport {
+        alpn: String::from_utf8_lossy(ALPN_H3).into_owned(),
+        dev_cert_validity_secs,
+        session_open_ms,
+        connect_status,
+        datagram_round_trip,
+        reliable_round_trip,
+        server_close_reason,
+        unknown_path_status,
+        refused_origin_status,
+        native_client_on_same_port,
+        passed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +698,14 @@ mod tests {
             panic!("expected a close capsule");
         };
         assert_eq!(reason.len(), 1024);
+    }
+
+    #[test]
+    fn loopback_check_passes_every_step() {
+        let report = run_webtransport_loopback_check().unwrap();
+        assert!(report.passed, "{report:?}");
+        assert_eq!(report.alpn, "h3");
+        assert_eq!(report.dev_cert_validity_secs, 3600);
     }
 
     #[test]

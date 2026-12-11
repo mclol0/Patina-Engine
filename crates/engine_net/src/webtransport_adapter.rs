@@ -5,12 +5,12 @@
 //! - Enforces `https://` URLs (fail-closed against plaintext `http://`/`ws://`).
 //! - Supports optional `serverCertificateHashes` SHA-256 leaf pinning for local 13-day ECDSA
 //!   development certificates.
-//! - Maps unreliable lanes onto WebTransport datagrams `[lane][payload]` and reliable lanes onto
-//!   one unidirectional stream per message `[lane][len u32 LE][payload]`, the framing of the
-//!   native `patina-1` QUIC adapter and the server in `webtransport_server`. Like the native
-//!   adapter, separate reliable messages are not ordered relative to each other.
+//! - Maps unreliable lanes onto WebTransport datagrams `[lane][payload]`, and each reliable lane
+//!   onto one long-lived unidirectional stream of `[lane][len u32 LE][payload]` frames, so every
+//!   reliable lane is ordered. This is the framing of the native `patina-1` QUIC adapter and the
+//!   server in `webtransport_server`.
 //! - Bounds what the server can make it hold: datagrams above the cap are dropped, at most
-//!   8 incoming streams are read at once, a stream longer than its declared message is cancelled,
+//!   8 incoming streams are read at once, a malformed or oversized message cancels its stream,
 //!   and the inbound queue holds at most 4096 events.
 //! - On non-browser targets, validates configuration and fails closed with an explicit error
 //!   directing callers to native QUIC or `WsFallbackAdapter`.
@@ -143,6 +143,7 @@ mod browser_handles {
     pub(super) struct BrowserWtHandle {
         pub(super) wt: js_sys::Object,
         pub(super) datagram_writer: Option<js_sys::Object>,
+        pub(super) reliable: std::rc::Rc<super::browser::ReliableSender>,
     }
 
     thread_local! {
@@ -160,7 +161,7 @@ mod browser {
     use crate::lock_or_recover;
     use crate::traits::{Lane, MAX_RELIABLE_MESSAGE_BYTES, PeerId, TransportEvent};
     use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use wasm_bindgen::{JsCast, JsValue};
@@ -168,7 +169,8 @@ mod browser {
 
     /// Inbound events held before `poll`; newer messages are dropped past this.
     const MAX_INBOUND_EVENTS: usize = 4096;
-    /// Server-opened streams read at once; more are cancelled.
+    /// Server-opened streams read at once. Later streams wait unaccepted in the browser, whose
+    /// QUIC stream credit then holds the server back.
     const MAX_INCOMING_STREAMS: u32 = 8;
     /// `[lane u8][len u32 LE]`
     const RELIABLE_HEADER_BYTES: usize = 5;
@@ -326,64 +328,101 @@ mod browser {
         }
     }
 
+    /// Counts streams being read and wakes the accept loop when one finishes.
+    #[derive(Default)]
+    struct StreamSlots {
+        in_progress: Cell<u32>,
+        waiter: RefCell<Option<Function>>,
+    }
+
+    impl StreamSlots {
+        /// Wait until fewer than `MAX_INCOMING_STREAMS` streams are being read, then take a slot.
+        async fn acquire(&self) {
+            while self.in_progress.get() >= MAX_INCOMING_STREAMS {
+                let freed = Promise::new(&mut |resolve, _reject| {
+                    *self.waiter.borrow_mut() = Some(resolve);
+                });
+                let _ = JsFuture::from(freed).await;
+            }
+            self.in_progress.set(self.in_progress.get() + 1);
+        }
+
+        fn release(&self) {
+            self.in_progress
+                .set(self.in_progress.get().saturating_sub(1));
+            if let Some(resolve) = self.waiter.borrow_mut().take() {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        }
+    }
+
     async fn read_incoming_streams(wt: JsValue, shared: Arc<Mutex<SharedWtQueues>>) {
         let Ok(reader) =
             get(&wt, "incomingUnidirectionalStreams").and_then(|s| call(&s, "getReader", None))
         else {
             return;
         };
-        let in_progress = Rc::new(Cell::new(0u32));
-        while let Ok(Some(stream)) = read(&reader).await {
-            if in_progress.get() >= MAX_INCOMING_STREAMS {
-                let _ = call(&stream, "cancel", None);
-                continue;
-            }
-            in_progress.set(in_progress.get() + 1);
-            let in_progress = Rc::clone(&in_progress);
+        let slots = Rc::new(StreamSlots::default());
+        loop {
+            // Take a slot before accepting, so waiting streams stay unaccepted in the browser.
+            slots.acquire().await;
+            let Ok(Some(stream)) = read(&reader).await else {
+                return;
+            };
+            let slots = Rc::clone(&slots);
             let shared = Arc::clone(&shared);
             spawn_local(async move {
-                if let Some((lane, payload)) = read_message(&stream).await {
-                    push(
-                        &shared,
-                        TransportEvent::Message {
-                            peer: PeerId(1),
-                            lane,
-                            payload,
-                        },
-                    );
-                }
-                in_progress.set(in_progress.get().saturating_sub(1));
+                read_messages(&stream, &shared).await;
+                slots.release();
             });
         }
     }
 
-    /// Read one `[lane][len u32 LE][payload]` message; anything malformed or oversized is dropped.
-    async fn read_message(stream: &JsValue) -> Option<(Lane, Vec<u8>)> {
-        let reader = call(stream, "getReader", None).ok()?;
-        let mut bytes = Vec::new();
-        let mut expected: Option<usize> = None;
-        while let Some(chunk) = read(&reader).await.ok()? {
-            bytes.extend_from_slice(&chunk.dyn_into::<Uint8Array>().ok()?.to_vec());
-            if expected.is_none() && bytes.len() >= RELIABLE_HEADER_BYTES {
+    /// Read a stream's `[lane][len u32 LE][payload]` messages until it ends, queueing each as it
+    /// completes. A malformed or oversized message cancels the rest of the stream.
+    async fn read_messages(stream: &JsValue, shared: &Mutex<SharedWtQueues>) {
+        let Ok(reader) = call(stream, "getReader", None) else {
+            return;
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let chunk = match read(&reader).await {
+                Ok(Some(chunk)) => chunk,
+                // Leftover bytes at the end are a truncated message; drop them.
+                Ok(None) | Err(_) => return,
+            };
+            let Ok(chunk) = chunk.dyn_into::<Uint8Array>() else {
+                let _ = call(&reader, "cancel", None);
+                return;
+            };
+            bytes.extend_from_slice(&chunk.to_vec());
+            while bytes.len() >= RELIABLE_HEADER_BYTES {
                 let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-                let len = usize::try_from(len).ok()?;
+                let (Some(lane), Ok(len)) = (Lane::from_wire(bytes[0]), usize::try_from(len))
+                else {
+                    let _ = call(&reader, "cancel", None);
+                    return;
+                };
                 if len > MAX_RELIABLE_MESSAGE_BYTES {
                     let _ = call(&reader, "cancel", None);
-                    return None;
+                    return;
                 }
-                expected = Some(RELIABLE_HEADER_BYTES + len);
-            }
-            if bytes.len() > expected.unwrap_or(RELIABLE_HEADER_BYTES + MAX_RELIABLE_MESSAGE_BYTES)
-            {
-                let _ = call(&reader, "cancel", None);
-                return None;
+                if bytes.len() < RELIABLE_HEADER_BYTES + len {
+                    break;
+                }
+                let rest = bytes.split_off(RELIABLE_HEADER_BYTES + len);
+                let payload = bytes.split_off(RELIABLE_HEADER_BYTES);
+                bytes = rest;
+                push(
+                    shared,
+                    TransportEvent::Message {
+                        peer: PeerId(1),
+                        lane,
+                        payload,
+                    },
+                );
             }
         }
-        if Some(bytes.len()) != expected {
-            return None;
-        }
-        let lane = Lane::from_wire(bytes[0])?;
-        Some((lane, bytes.split_off(RELIABLE_HEADER_BYTES)))
     }
 
     /// Queue one datagram; the write's promise is awaited so a rejection is handled.
@@ -400,26 +439,115 @@ mod browser {
         }
     }
 
-    /// Send one reliable message on its own unidirectional stream.
-    pub(super) fn send_reliable(wt: JsValue, framed: Vec<u8>) {
-        spawn_local(async move {
-            let Ok(created) = call(&wt, "createUnidirectionalStream", None) else {
+    /// The sending side of the reliable lanes: one long-lived unidirectional stream per lane,
+    /// written in order. Few streams also matter for browsers: when a session's stream credit is
+    /// used up, Chromium rejects `createUnidirectionalStream` and Firefox never settles it.
+    #[derive(Default)]
+    pub(super) struct ReliableSender {
+        lanes: [LaneSender; 2],
+    }
+
+    #[derive(Default)]
+    struct LaneSender {
+        queue: RefCell<std::collections::VecDeque<Vec<u8>>>,
+        writer: RefCell<Option<JsValue>>,
+        running: Cell<bool>,
+    }
+
+    /// Reliable messages waiting per lane before `send` reports `QueueFull`.
+    pub(super) const MAX_QUEUED_RELIABLE: usize = 1024;
+    /// Wait before retrying after the browser refused a new stream.
+    const STREAM_RETRY_MS: i32 = 5;
+
+    /// Queue one framed reliable message on `lane`; `false` when that lane's queue is full.
+    pub(super) fn send_reliable(
+        wt: &Object,
+        sender: &Rc<ReliableSender>,
+        lane: Lane,
+        shared: &Arc<Mutex<SharedWtQueues>>,
+        framed: Vec<u8>,
+    ) -> bool {
+        let index = usize::from(lane == Lane::GameplayReliable);
+        let lane_sender = &sender.lanes[index];
+        if lane_sender.queue.borrow().len() >= MAX_QUEUED_RELIABLE {
+            return false;
+        }
+        lane_sender.queue.borrow_mut().push_back(framed);
+        if !lane_sender.running.get() {
+            lane_sender.running.set(true);
+            spawn_local(drive_lane(
+                wt.clone().into(),
+                Rc::clone(sender),
+                index,
+                Arc::clone(shared),
+            ));
+        }
+        true
+    }
+
+    /// Write a lane's queued frames in order, opening its stream first if needed.
+    async fn drive_lane(
+        wt: JsValue,
+        sender: Rc<ReliableSender>,
+        index: usize,
+        shared: Arc<Mutex<SharedWtQueues>>,
+    ) {
+        let lane = &sender.lanes[index];
+        loop {
+            if lock_or_recover(&shared).closed {
+                lane.queue.borrow_mut().clear();
+                lane.running.set(false);
+                return;
+            }
+            let existing = lane.writer.borrow().clone();
+            let writer = match existing {
+                Some(writer) => writer,
+                None => match open_writer(&wt).await {
+                    Some(writer) => {
+                        *lane.writer.borrow_mut() = Some(writer.clone());
+                        writer
+                    }
+                    None => {
+                        sleep_ms(STREAM_RETRY_MS).await;
+                        continue;
+                    }
+                },
+            };
+            let Some(frame) = lane.queue.borrow_mut().pop_front() else {
+                lane.running.set(false);
                 return;
             };
-            let Ok(stream) = settle(created).await else {
-                return;
+            let chunk = Uint8Array::from(frame.as_slice());
+            let written = match call(&writer, "write", Some(&chunk)) {
+                Ok(promise) => settle(promise).await.is_ok(),
+                Err(_) => false,
             };
-            let Ok(writer) = call(&stream, "getWriter", None) else {
+            if !written {
+                // The stream broke, so the session is going away; `closed` reports it.
+                lane.queue.borrow_mut().clear();
+                *lane.writer.borrow_mut() = None;
+                lane.running.set(false);
                 return;
-            };
-            let chunk = Uint8Array::from(framed.as_slice());
-            if let Ok(written) = call(&writer, "write", Some(&chunk))
-                && settle(written).await.is_ok()
-                && let Ok(closed) = call(&writer, "close", None)
+            }
+        }
+    }
+
+    async fn open_writer(wt: &JsValue) -> Option<JsValue> {
+        let created = call(wt, "createUnidirectionalStream", None).ok()?;
+        let stream = settle(created).await.ok()?;
+        call(&stream, "getWriter", None).ok()
+    }
+
+    async fn sleep_ms(ms: i32) {
+        let timer = Promise::new(&mut |resolve, _reject| {
+            let global = js_sys::global();
+            if let Ok(set_timeout) =
+                get(&global, "setTimeout").and_then(|f| f.dyn_into::<Function>())
             {
-                let _ = settle(closed).await;
+                let _ = set_timeout.call2(&global, &resolve, &JsValue::from(ms));
             }
         });
+        let _ = JsFuture::from(timer).await;
     }
 }
 
@@ -536,6 +664,7 @@ impl WebTransportAdapter {
                 BrowserWtHandle {
                     wt: wt_obj.clone(),
                     datagram_writer: None,
+                    reliable: std::rc::Rc::default(),
                 },
             );
         });
@@ -638,24 +767,36 @@ impl TransportAdapter for WebTransportAdapter {
                 framed.extend_from_slice(payload);
                 framed
             };
-            let sent = HANDLES.with(|map| {
+            HANDLES.with(|map| {
                 let borrow = map.borrow();
                 let Some(handle) = borrow.get(&self.handle_id) else {
-                    return false;
+                    return Err(NetError::Disconnected { peer });
                 };
                 if lane.is_reliable() {
-                    browser::send_reliable(handle.wt.clone().into(), framed.clone());
-                    true
+                    if browser::send_reliable(
+                        &handle.wt,
+                        &handle.reliable,
+                        lane,
+                        &self.shared,
+                        framed.clone(),
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(NetError::QueueFull {
+                            lane,
+                            capacity: browser::MAX_QUEUED_RELIABLE,
+                        })
+                    }
+                } else if handle
+                    .datagram_writer
+                    .as_ref()
+                    .is_some_and(|writer| browser::send_datagram(writer, &framed))
+                {
+                    Ok(())
                 } else {
-                    handle
-                        .datagram_writer
-                        .as_ref()
-                        .is_some_and(|writer| browser::send_datagram(writer, &framed))
+                    Err(NetError::Disconnected { peer })
                 }
-            });
-            if !sent {
-                return Err(NetError::Disconnected { peer });
-            }
+            })?;
             self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
             self.stats.bytes_sent = self
                 .stats

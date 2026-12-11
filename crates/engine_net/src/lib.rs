@@ -102,6 +102,10 @@ pub use traits::{
     TransportSecurity, TransportStats,
 };
 pub use webtransport_adapter::{CertSha256Pin, WebTransportAdapter, WebTransportConfig};
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+pub use webtransport_server::{
+    WebTransportCheckReport, WebTransportServerConfig, run_webtransport_loopback_check,
+};
 pub use ws_adapter::WsFallbackAdapter;
 #[cfg(not(target_family = "wasm"))]
 pub use ws_adapter::{WsServerAdapter, WsServerConfig};

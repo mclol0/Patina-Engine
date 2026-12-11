@@ -2,7 +2,9 @@
 //! Standalone headless Patina dedicated authoritative server example (`dedicated_server`).
 //!
 //! Runs a fixed-tick `DedicatedServerHost` over encrypted native **QUIC (TLS 1.3 / ALPN `patina-1`,
-//! 0-RTT disabled)**, optionally serves a bounded read-only localhost HTTP Prometheus `/metrics`
+//! 0-RTT disabled)**, optionally accepts browsers over **WebTransport** (ALPN `h3`) on the same UDP
+//! port (`--webtransport-path /patina --webtransport-origin https://game.example`, with
+//! `--dev-browser-cert` for a 13-day development certificate browsers can pin), optionally serves a bounded read-only localhost HTTP Prometheus `/metrics`
 //! and `/metrics.json` endpoint (zero phone-home, zero write/admin endpoints), and optionally
 //! exports a privacy-redacted `NetReplayJournal` evidence bundle on clean shutdown.
 //!
@@ -11,6 +13,11 @@
 //! cargo run --locked -p engine_net --features quic --bin patina-net-server -- \
 //!     --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop \
 //!     --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json
+//!
+//! # Browsers too: the ready line carries `webtransport_url` and the `cert_sha256` pin.
+//! cargo run --locked -p engine_net --features quic --bin patina-net-server -- \
+//!     --bind 127.0.0.1:4433 --dev-browser-cert \
+//!     --webtransport-path /patina --webtransport-origin http://127.0.0.1:8080
 //! ```
 
 #[cfg(target_family = "wasm")]
@@ -31,10 +38,12 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
+    use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::{
         CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, MultiTransportAdapter, Net,
         PATINA_QUIC_ALPN, PinnedInviteCode, QuicServerAdapter, QuicServerConfig,
-        ServerMetricsSnapshot, WsServerAdapter, WsServerConfig, loopback_test_credentials,
+        ServerMetricsSnapshot, WebTransportServerConfig, WsServerAdapter, WsServerConfig,
+        loopback_test_credentials,
     };
     use serde_json::json;
     use std::io::{Read, Write};
@@ -53,6 +62,8 @@ mod native {
     const METRICS_REQUEST_BYTES: usize = 2048;
     /// Longest single sleep, so a stop request is noticed promptly at low tick rates.
     const STOP_POLL: Duration = Duration::from_millis(50);
+    /// Below the 14-day browser limit for pinned certificates, leaving a day for clock skew.
+    const DEV_BROWSER_CERT_VALIDITY_SECS: u64 = 13 * 24 * 60 * 60;
 
     fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         // A panicked holder cannot leave a metrics snapshot half-written; keep serving it.
@@ -177,8 +188,11 @@ mod native {
         metrics_bind: Option<String>,
         allow_non_loopback_metrics: bool,
         dev_loopback_cert: bool,
+        dev_browser_cert: bool,
         cert_der: Option<PathBuf>,
         key_der: Option<PathBuf>,
+        webtransport_path: Option<String>,
+        webtransport_origins: Vec<String>,
         max_ticks: u64,
         export_replay: Option<PathBuf>,
     }
@@ -192,8 +206,11 @@ mod native {
             metrics_bind: None,
             allow_non_loopback_metrics: false,
             dev_loopback_cert: false,
+            dev_browser_cert: false,
             cert_der: None,
             key_der: None,
+            webtransport_path: None,
+            webtransport_origins: Vec::new(),
             max_ticks: 0,
             export_replay: None,
         };
@@ -234,6 +251,27 @@ mod native {
                 "--dev-loopback-cert" => {
                     out.dev_loopback_cert = true;
                 }
+                "--dev-browser-cert" => {
+                    out.dev_browser_cert = true;
+                }
+                "--webtransport-path" => {
+                    i += 1;
+                    let path = args
+                        .get(i)
+                        .ok_or("missing value after --webtransport-path")?;
+                    if !path.starts_with('/') {
+                        return Err(format!("--webtransport-path `{path}` must start with `/`"));
+                    }
+                    out.webtransport_path = Some(path.clone());
+                }
+                "--webtransport-origin" => {
+                    i += 1;
+                    out.webtransport_origins.push(
+                        args.get(i)
+                            .ok_or("missing value after --webtransport-origin")?
+                            .clone(),
+                    );
+                }
                 "--cert-der" => {
                     i += 1;
                     out.cert_der = Some(PathBuf::from(
@@ -262,6 +300,32 @@ mod native {
                 other => return Err(format!("unknown argument `{other}`")),
             }
             i += 1;
+        }
+        if out.webtransport_path.is_some() && out.webtransport_origins.is_empty() {
+            return Err(
+                "--webtransport-path needs at least one --webtransport-origin (the page origins allowed to connect)"
+                    .into(),
+            );
+        }
+        if out.webtransport_path.is_none() && !out.webtransport_origins.is_empty() {
+            return Err("--webtransport-origin needs --webtransport-path".into());
+        }
+        let sources = [
+            out.dev_loopback_cert,
+            out.dev_browser_cert,
+            out.cert_der.is_some() || out.key_der.is_some(),
+        ];
+        if sources.iter().filter(|s| **s).count() > 1 {
+            return Err(
+                "choose one certificate source: --dev-loopback-cert, --dev-browser-cert, or --cert-der with --key-der"
+                    .into(),
+            );
+        }
+        if out.dev_loopback_cert && out.webtransport_path.is_some() {
+            return Err(
+                "browsers cannot pin the long-lived loopback certificate; use --dev-browser-cert or --cert-der/--key-der with WebTransport"
+                    .into(),
+            );
         }
         Ok(out)
     }
@@ -332,8 +396,14 @@ mod native {
             .ok_or_else(|| format!("unknown preset `{}`", args.preset))?
             .dedicated();
 
+        let mut cert_not_after_unix = None;
         let (cert_der, key_der, pin) = if args.dev_loopback_cert {
             loopback_test_credentials()
+        } else if args.dev_browser_cert {
+            let cert = generate_browser_dev_certificate(DEV_BROWSER_CERT_VALIDITY_SECS)
+                .map_err(|e| format!("failed to generate --dev-browser-cert: {e}"))?;
+            cert_not_after_unix = Some(cert.not_after_unix);
+            (cert.cert_der, cert.key_pkcs8_der, cert.pin)
         } else if let (Some(cp), Some(kp)) = (&args.cert_der, &args.key_der) {
             let c = std::fs::read(cp).map_err(|e| format!("failed reading --cert-der: {e}"))?;
             let k = std::fs::read(kp).map_err(|e| format!("failed reading --key-der: {e}"))?;
@@ -342,20 +412,36 @@ mod native {
             (c, k, p)
         } else {
             return Err(
-                "supply --cert-der & --key-der (or --dev-loopback-cert for localhost dev)".into(),
+                "supply --cert-der & --key-der (or --dev-loopback-cert / --dev-browser-cert for localhost dev)"
+                    .into(),
             );
         };
 
-        let quic = QuicServerAdapter::bind(QuicServerConfig {
-            bind_addr: args.bind.clone(),
-            cert_der,
-            key_der,
-            max_peers: preset.max_players.max(2),
-            max_datagram_bytes: MAX_DATAGRAM_BYTES,
-        })
+        let webtransport = args
+            .webtransport_path
+            .clone()
+            .map(|path| WebTransportServerConfig {
+                path,
+                allowed_origins: args.webtransport_origins.clone(),
+            });
+        let quic = QuicServerAdapter::bind_with_webtransport(
+            QuicServerConfig {
+                bind_addr: args.bind.clone(),
+                cert_der,
+                key_der,
+                max_peers: preset.max_players.max(2),
+                max_datagram_bytes: MAX_DATAGRAM_BYTES,
+            },
+            webtransport,
+        )
         .map_err(|e| format!("QUIC server bind failed: {e}"))?;
 
         let quic_addr = quic.local_addr().to_string();
+        let webtransport_url = args
+            .webtransport_path
+            .as_ref()
+            .map(|path| format!("https://localhost:{}{path}", quic.local_addr().port()));
+        let cert_sha256: String = pin.0.iter().map(|b| format!("{b:02x}")).collect();
         let (ws_fallback_opt, ws_fallback_addr_str) = if let Some(ws_bind) = &args.ws_fallback_bind
         {
             let ws = WsServerAdapter::bind(WsServerConfig {
@@ -404,6 +490,10 @@ mod native {
             "short_fingerprint": invite.short_fingerprint(),
             "metrics_addr": metrics_addr_str,
             "alpn": String::from_utf8_lossy(PATINA_QUIC_ALPN),
+            "webtransport_url": webtransport_url,
+            "webtransport_origins": args.webtransport_origins,
+            "cert_sha256": cert_sha256,
+            "cert_not_after_unix": cert_not_after_unix,
         });
         println!("{ready}");
         let _ = std::io::stdout().flush();
