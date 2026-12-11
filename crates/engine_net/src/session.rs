@@ -1043,6 +1043,9 @@ pub struct ClientSession {
     pub clock: ClockSync,
     pub state_replay: ReplayWindow,
     pub dropped_replays: u64,
+    /// Messages that arrived on a lane their kind never uses (a `Reject` as a datagram, say),
+    /// and were dropped.
+    pub dropped_wrong_lane: u64,
     auth_ticket: Vec<u8>,
     use_resume: bool,
     next_input_seq: u32,
@@ -1066,6 +1069,7 @@ impl ClientSession {
             clock: ClockSync::default(),
             state_replay: ReplayWindow::new(),
             dropped_replays: 0,
+            dropped_wrong_lane: 0,
             auth_ticket,
             use_resume: false,
             next_input_seq: 1,
@@ -1113,14 +1117,16 @@ impl ClientSession {
         bytes: &[u8],
         now_ms: u64,
     ) -> Result<ClientInboundOutcome, NetError> {
-        let expected = match SessionMessage::decode(bytes)? {
+        let msg = SessionMessage::decode(bytes)?;
+        let expected = match msg {
             SessionMessage::StateDelta { .. } => Lane::StateUnreliable,
             _ => Lane::ControlReliable,
         };
         if lane != expected {
+            self.dropped_wrong_lane += 1;
             return Ok((None, None));
         }
-        self.on_message(bytes, now_ms)
+        self.on_decoded_message(msg, now_ms)
     }
 
     /// Processes an inbound message from the server, returning optional reply or accepted state
@@ -1132,6 +1138,18 @@ impl ClientSession {
         now_ms: u64,
     ) -> Result<ClientInboundOutcome, NetError> {
         let msg = SessionMessage::decode(bytes)?;
+        self.on_decoded_message(msg, now_ms)
+    }
+
+    fn on_decoded_message(
+        &mut self,
+        msg: SessionMessage,
+        now_ms: u64,
+    ) -> Result<ClientInboundOutcome, NetError> {
+        // A closed or failed session keeps its last state, and the reason it ended.
+        if matches!(self.state, SessionState::Closed | SessionState::Failed) {
+            return Ok((None, None));
+        }
         match msg {
             SessionMessage::ServerHello {
                 chosen_version,
@@ -1369,6 +1387,7 @@ mod tests {
             .on_lane_message(Lane::GameplayReliable, &delta, 1_000)
             .unwrap();
         assert!(state.is_none(), "a snapshot on a reliable lane was taken");
+        assert_eq!(client.dropped_wrong_lane, 1);
         let reject = SessionMessage::Reject {
             code: RejectCode::ServerFull,
             detail: "spoofed".into(),
@@ -1383,10 +1402,45 @@ mod tests {
             SessionState::Active,
             "a datagram Reject ended the session"
         );
+        assert_eq!(client.dropped_wrong_lane, 2);
         let (_, state) = client
             .on_lane_message(Lane::StateUnreliable, &delta, 1_000)
             .unwrap();
         assert!(state.is_some());
+    }
+
+    /// A failed session keeps the reason it ended: a later `Reject` does not replace it.
+    #[test]
+    fn a_failed_client_session_keeps_its_first_reject() {
+        let mut client = ClientSession::new(1, 2, 0, b"ticket".to_vec());
+        let _ = client.begin_handshake([0; 16]);
+        let reject = |code, detail: &str| {
+            SessionMessage::Reject {
+                code,
+                detail: detail.into(),
+            }
+            .encode()
+            .unwrap()
+        };
+        client
+            .on_lane_message(
+                Lane::ControlReliable,
+                &reject(RejectCode::ServerFull, "full"),
+                0,
+            )
+            .unwrap();
+        client
+            .on_lane_message(
+                Lane::ControlReliable,
+                &reject(RejectCode::AuthRefused, "late"),
+                0,
+            )
+            .unwrap();
+        assert_eq!(client.state, SessionState::Failed);
+        assert_eq!(
+            client.last_reject,
+            Some((RejectCode::ServerFull, "full".into()))
+        );
     }
 
     /// A resumed session starts its snapshot sequence again at 1; the client must accept it
