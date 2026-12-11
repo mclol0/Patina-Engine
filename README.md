@@ -1,6 +1,6 @@
 # Patina Engine
 
-Patina is a Rust game engine for pixel-art games on Windows, macOS, Linux and the web. Patina Studio is its desktop editor. The same scene, script and game code can run on desktop or in a browser using WebGPU, with a WebGL2 fallback.
+Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. 2D is the current focus — with strong pixel-art support — and early 3D rendering is already in tree, with full 3D support coming after 2D and Studio are complete. The same scene, script and game code can run on desktop or in a browser using WebGPU, with a WebGL2 fallback.
 
 ![The Meadowbrook scene open in Patina Studio, with a tile brush selected and its script alongside the map](docs/screenshots/patina-studio-files-map.png)
 
