@@ -18,13 +18,18 @@
 - **Safe shader/pipeline hot-reload (`hot-reload` feature):** Stages WGSL validation, dependent entry-point verification, and pipeline compilation before atomically replacing GPU objects behind unchanged handles; invalid reloads return `GpuError::HotReloadRejected` and leave the last-good pipeline rendering untouched (`tests/hot_reload_proof.rs`).
 - **Logical `TextureTable` with 3 physical lowerings (`resource_table.rs`):** Fixed-width 8-byte `TextureSlotHandle` (never a raw shader index), reserved error slot `0` (2×2 magenta/black checkerboard), deferred slot retirement (`retirement_frames`), capacity exhaustion handling, and hot texture replacement behind unchanged handles — lowering cleanly to `CompatBatched` (`Tier0`), `WebGpuBounded` (`Tier1`/`Tier2`), or `NativeBindingArray` (`Tier3`) with bit-identical rendered pixels (`tests/resource_table_and_recovery_proof.rs`).
 - **Device-loss detection & handle-preserving recovery (`GpuDevice::recreate_device`):** Wires `set_device_lost_callback`, refuses submits cleanly with `GpuError::DeviceLost`, retains bounded droppable CPU copies (`max_retained_recovery_bytes`, `drop_retained_texture_copy`), and recreates every live buffer, texture, sampler, shader, bind group, and pipeline behind unchanged handles (`tests/resource_table_and_recovery_proof.rs`).
+- **GPU-driven indirect draw/dispatch (`draw_indirect`, `draw_indexed_indirect`, `dispatch_indirect`):** Gated on `capabilities.has_indirect_draw` with structured `UnsupportedCapability` errors on `Tier0WebGl2Compat`, verified with compute culling + indirect draw matching CPU fallback bit-for-bit (`tests/indirect_hdr_msaa_profiler_proof.rs`).
+- **HDR `Rgba16Float` targets & MSAA 4× hardware resolve (`ColorAttachment::clear_texture_msaa`):** Queried per format (`max_msaa_samples_rgba8`, `max_msaa_samples_hdr`), proven with super-white `(4.0, 2.0, 0.5)` HDR preservation through tonemapping and diagonal MSAA 4× anti-aliasing (`tests/indirect_hdr_msaa_profiler_proof.rs`).
+- **Aligned multi-frame staging ring (`ring.rs`):** `DynamicBufferRing` & `RingAllocator` with `u64` offsets aligned to `min_uniform_buffer_offset_alignment` / `min_storage_buffer_offset_alignment`, cycling partitions with zero per-frame buffer allocations.
+- **Honest GPU timestamp profiler (`profiler.rs`):** Allocates a `wgpu::QuerySet` + resolve buffer only when `capabilities.has_timestamps` is granted, reading back real GPU nanoseconds (`TimingSource::GpuTimestamp`) and reporting `TimingSource::CpuOnly` honestly on adapters without timestamp queries.
+- **Coarse render-feature plugin registry (`feature.rs`):** `RenderFeature` + `RenderFeatureRegistry` proving that disabling or unregistering an optional feature leaves core and sibling features compiling and validating without editing core code.
 - **Standalone rendered proof (`tests/gpu_proof.rs`, `examples/lean_proof.rs`):** Zero direct `wgpu` imports; runs compute+storage on `Tier1+` and CPU+raster fallback on `Tier0`, exercising depth occlusion, texture sampling, alpha blending, optional post-pass toggling, and cross-tier pixel parity.
 
 ## What Is NOT Done Yet
 
-- Not yet wired into `engine_render`, `engine_editor` (Studio), or `engine_mcp`.
-- No desktop windowing (`winit`) wrapper inside `engine_gpu` (window policy belongs outside `engine_gpu`).
-- No indirect-draw helpers, MSAA resolve targets, or timestamp query readback passes yet.
+- Not yet wired into `engine_render`, `engine_editor` (Studio), or `engine_mcp` (intentionally isolated until proven and reviewed).
+- No desktop windowing (`winit`) surface wrapper inside `engine_gpu` (window policy belongs outside `engine_gpu`).
+- No `wasm32` async texture/timestamp readback helper yet (native blocking readback exists; browser verification uses canvas presentation + Chromium CDP screenshots).
 - No experimental unsafe `wgpu` extensions (mesh shaders, ray queries, cooperative matrices).
 
 ## Running Tests

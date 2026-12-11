@@ -21,6 +21,11 @@ use crate::handle::{
     BindGroupHandle, BindGroupLayoutHandle, BufferHandle, ComputePipelineHandle,
     RenderPipelineHandle, SamplerHandle, ShaderHandle, SlotMap, TextureHandle,
 };
+use crate::profiler::TimingSource;
+#[cfg(not(target_family = "wasm"))]
+use crate::profiler::ticks_to_nanos;
+#[cfg(not(target_family = "wasm"))]
+use crate::profiler::{FrameTimings, PassTiming};
 #[cfg(feature = "hot-reload")]
 use crate::shader_contract::ShaderStage;
 #[cfg(feature = "naga-validate")]
@@ -83,6 +88,61 @@ struct RenderPipelineEntry {
 struct ComputePipelineEntry {
     raw: wgpu::ComputePipeline,
     desc: ComputePipelineDesc,
+}
+
+const MAX_TIMESTAMP_PASSES: u32 = 64;
+const TIMESTAMP_QUERY_COUNT: u32 = MAX_TIMESTAMP_PASSES * 2;
+
+#[derive(Debug)]
+struct TimestampPool {
+    query_set: wgpu::QuerySet,
+    resolve_buffer: wgpu::Buffer,
+    period_ns: f32,
+}
+
+impl TimestampPool {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("engine_gpu_timestamp_queries"),
+            ty: wgpu::QueryType::Timestamp,
+            count: TIMESTAMP_QUERY_COUNT,
+        });
+        let resolve_size = u64::from(TIMESTAMP_QUERY_COUNT) * u64::from(wgpu::QUERY_SIZE);
+        let resolve_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine_gpu_timestamp_resolve"),
+            size: resolve_size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self {
+            query_set,
+            resolve_buffer,
+            period_ns: queue.get_timestamp_period(),
+        }
+    }
+}
+
+/// Token returned by [`FrameEncoder::resolve_timestamps`] identifying which passes were
+/// recorded in a submission for subsequent timing readback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampSubmission {
+    source: TimingSource,
+    passes: Vec<(String, Option<(u32, u32)>)>,
+    query_count: u32,
+}
+
+impl TimestampSubmission {
+    /// Whether GPU timestamps were actually encoded for this submission.
+    #[must_use]
+    pub const fn source(&self) -> TimingSource {
+        self.source
+    }
+
+    /// Number of passes tracked in this submission.
+    #[must_use]
+    pub fn pass_count(&self) -> u32 {
+        u32::try_from(self.passes.len()).unwrap_or(u32::MAX)
+    }
 }
 
 /// Summary returned after [`GpuDevice::recreate_device`] rebuilds all live GPU objects
@@ -161,6 +221,7 @@ pub struct GpuDevice {
     retained_cpu_bytes: u64,
     capabilities: GpuCapabilities,
     report: DiagnosticReport,
+    timestamps: Option<TimestampPool>,
     buffers: SlotMap<BufferEntry>,
     textures: SlotMap<TextureEntry>,
     samplers: SlotMap<SamplerEntry>,
@@ -292,6 +353,10 @@ impl GpuDevice {
         );
         log::info!("{}", report.adapter_summary_line());
 
+        let timestamps = capabilities
+            .has_timestamps
+            .then(|| TimestampPool::new(&device, &queue));
+
         Ok(Self {
             instance,
             adapter,
@@ -303,6 +368,7 @@ impl GpuDevice {
             retained_cpu_bytes: 0,
             capabilities,
             report,
+            timestamps,
             buffers: SlotMap::new(BufferHandle::KIND),
             textures: SlotMap::new(TextureHandle::KIND),
             samplers: SlotMap::new(SamplerHandle::KIND),
@@ -429,12 +495,17 @@ impl GpuDevice {
             probe.driver_info.clone(),
         );
 
+        let timestamps = capabilities
+            .has_timestamps
+            .then(|| TimestampPool::new(&device, &queue));
+
         self.adapter = adapter;
         self.device = device;
         self.queue = queue;
         self.device_lost = device_lost;
         self.capabilities = capabilities;
         self.report = report;
+        self.timestamps = timestamps;
 
         // 1. Recreate buffers and restore retained CPU bytes.
         let live_buffers: Vec<(u32, u32, BufferDesc, Option<Vec<u8>>)> = self
@@ -886,6 +957,32 @@ impl GpuDevice {
                 active_tier: self.capabilities.tier,
                 fix_hint: "use render attachments or sampled textures on Tier0WebGl2Compat",
             });
+        }
+        let samples = desc.sample_count.max(1);
+        if samples != 1 {
+            if samples != 4 {
+                return Err(GpuError::InvalidDescriptor {
+                    field: "TextureDesc.sample_count",
+                    detail: format!(
+                        "texture `{}` sample_count must be 1 or 4, got {samples}",
+                        desc.label
+                    ),
+                });
+            }
+            let max_samples = match desc.format {
+                TextureFormat::Rgba16Float => self.capabilities.max_msaa_samples_hdr,
+                TextureFormat::Depth24Plus | TextureFormat::Depth32Float => {
+                    self.capabilities.max_msaa_samples_rgba8
+                }
+                _ => self.capabilities.max_msaa_samples_rgba8,
+            };
+            if samples > max_samples {
+                return Err(GpuError::UnsupportedCapability {
+                    capability: "msaa_4x",
+                    active_tier: self.capabilities.tier,
+                    fix_hint: "fall back to sample_count = 1 when max_msaa_samples < 4",
+                });
+            }
         }
         if desc.format == TextureFormat::Rgba16Float
             && desc.usage.contains(TextureUsage::RENDER_ATTACHMENT)
@@ -1639,7 +1736,119 @@ impl GpuDevice {
         let encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        FrameEncoder { encoder }
+        FrameEncoder {
+            encoder,
+            next_query_index: 0,
+            recorded_passes: Vec::new(),
+        }
+    }
+
+    /// Reads back pass timings for a [`TimestampSubmission`] produced before submitting.
+    ///
+    /// When `capabilities.has_timestamps` is `true`, resolves real GPU ticks into nanoseconds;
+    /// otherwise returns an explicit [`TimingSource::CpuOnly`] report with `gpu_ns: None`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn readback_timings(
+        &self,
+        submission: &TimestampSubmission,
+    ) -> Result<FrameTimings, GpuError> {
+        let Some(pool) = self.timestamps.as_ref() else {
+            return Ok(FrameTimings {
+                source: TimingSource::CpuOnly,
+                timestamp_period_ns: 0.0,
+                passes: submission
+                    .passes
+                    .iter()
+                    .map(|(name, _)| PassTiming {
+                        pass_name: name.clone(),
+                        gpu_ns: None,
+                        source: TimingSource::CpuOnly,
+                    })
+                    .collect(),
+            });
+        };
+        if submission.query_count == 0 {
+            return Ok(FrameTimings {
+                source: TimingSource::GpuTimestamp,
+                timestamp_period_ns: pool.period_ns,
+                passes: Vec::new(),
+            });
+        }
+
+        let byte_len = u64::from(submission.query_count) * u64::from(wgpu::QUERY_SIZE);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine_gpu_timestamp_staging"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("engine_gpu_timestamp_readback"),
+            });
+        encoder.copy_buffer_to_buffer(&pool.resolve_buffer, 0, &staging, 0, byte_len);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let (tx, rx) = mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::ReadbackFailed {
+                detail: format!("timestamp poll failed: {e}"),
+            })?;
+        rx.recv()
+            .map_err(|e| GpuError::ReadbackFailed {
+                detail: format!("timestamp callback dropped: {e}"),
+            })?
+            .map_err(|e| GpuError::ReadbackFailed {
+                detail: format!("timestamp map failed: {e}"),
+            })?;
+
+        let ticks: Vec<u64> = {
+            let mapped = staging
+                .get_mapped_range(..)
+                .map_err(|e| GpuError::ReadbackFailed {
+                    detail: format!("timestamp mapped range unavailable: {e:?}"),
+                })?;
+            mapped
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| u64::from_le_bytes(*chunk))
+                .collect()
+        };
+        staging.unmap();
+        staging.destroy();
+
+        let passes = submission
+            .passes
+            .iter()
+            .map(|(name, slot)| {
+                let gpu_ns = slot.and_then(|(begin, end)| {
+                    let b = *ticks.get(usize::try_from(begin).ok()?)?;
+                    let e = *ticks.get(usize::try_from(end).ok()?)?;
+                    Some(ticks_to_nanos(b, e, pool.period_ns))
+                });
+                PassTiming {
+                    pass_name: name.clone(),
+                    gpu_ns,
+                    source: if gpu_ns.is_some() {
+                        TimingSource::GpuTimestamp
+                    } else {
+                        TimingSource::CpuOnly
+                    },
+                }
+            })
+            .collect();
+
+        Ok(FrameTimings {
+            source: TimingSource::GpuTimestamp,
+            timestamp_period_ns: pool.period_ns,
+            passes,
+        })
     }
 
     /// Submits a finished [`FrameEncoder`] to the GPU queue, returning [`GpuError::DeviceLost`]
@@ -2001,9 +2210,52 @@ impl SurfaceContext {
 #[derive(Debug)]
 pub struct FrameEncoder {
     encoder: wgpu::CommandEncoder,
+    next_query_index: u32,
+    recorded_passes: Vec<(String, Option<(u32, u32)>)>,
 }
 
 impl FrameEncoder {
+    fn alloc_timestamp_slot(&mut self, gpu: &GpuDevice, label: &str) -> Option<(u32, u32)> {
+        let slot = if gpu.timestamps.is_some() && self.next_query_index + 2 <= TIMESTAMP_QUERY_COUNT
+        {
+            let begin = self.next_query_index;
+            let end = begin + 1;
+            self.next_query_index += 2;
+            Some((begin, end))
+        } else {
+            None
+        };
+        self.recorded_passes.push((label.to_owned(), slot));
+        slot
+    }
+
+    /// Resolves any GPU timestamp queries recorded in this encoder into the device resolve
+    /// buffer and returns a [`TimestampSubmission`] for readback after submitting.
+    pub fn resolve_timestamps(&mut self, gpu: &GpuDevice) -> TimestampSubmission {
+        let query_count = self.next_query_index;
+        if let Some(pool) = gpu.timestamps.as_ref() {
+            if query_count > 0 {
+                self.encoder.resolve_query_set(
+                    &pool.query_set,
+                    0..query_count,
+                    &pool.resolve_buffer,
+                    0,
+                );
+            }
+            TimestampSubmission {
+                source: TimingSource::GpuTimestamp,
+                passes: self.recorded_passes.clone(),
+                query_count,
+            }
+        } else {
+            TimestampSubmission {
+                source: TimingSource::CpuOnly,
+                passes: self.recorded_passes.clone(),
+                query_count: 0,
+            }
+        }
+    }
+
     /// Records one compute pass (`Tier1WebGpuCore` or higher).
     pub fn compute_pass<F>(
         &mut self,
@@ -2021,11 +2273,21 @@ impl FrameEncoder {
                 fix_hint: "use the CPU/raster fallback path when has_compute is false",
             });
         }
+        let slot = self.alloc_timestamp_slot(gpu, label);
+        let timestamp_writes = slot.and_then(|(begin, end)| {
+            gpu.timestamps
+                .as_ref()
+                .map(|pool| wgpu::ComputePassTimestampWrites {
+                    query_set: &pool.query_set,
+                    beginning_of_pass_write_index: Some(begin),
+                    end_of_pass_write_index: Some(end),
+                })
+        });
         let pass = self
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: None,
+                timestamp_writes,
             });
         let mut wrapper = ComputePassEncoder { gpu, pass };
         record(&mut wrapper)
@@ -2055,28 +2317,38 @@ impl FrameEncoder {
         let mut color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
             Vec::with_capacity(desc.color_attachments.len());
         for attachment in &desc.color_attachments {
-            let view = match attachment.target {
-                ColorTarget::Texture(tex) => {
-                    let entry = gpu.textures.get(tex.index(), tex.generation())?;
-                    if !entry.desc.usage.contains(TextureUsage::RENDER_ATTACHMENT) {
-                        return Err(GpuError::InvalidDescriptor {
-                            field: "ColorAttachment.target",
-                            detail: format!(
-                                "texture `{}` lacks RENDER_ATTACHMENT usage",
-                                entry.desc.label
-                            ),
-                        });
+            let resolve_view = |target: ColorTarget,
+                                field: &'static str|
+             -> Result<&wgpu::TextureView, GpuError> {
+                match target {
+                    ColorTarget::Texture(tex) => {
+                        let entry = gpu.textures.get(tex.index(), tex.generation())?;
+                        if !entry.desc.usage.contains(TextureUsage::RENDER_ATTACHMENT) {
+                            return Err(GpuError::InvalidDescriptor {
+                                field,
+                                detail: format!(
+                                    "texture `{}` lacks RENDER_ATTACHMENT usage",
+                                    entry.desc.label
+                                ),
+                            });
+                        }
+                        Ok(&entry.view)
                     }
-                    &entry.view
+                    ColorTarget::Surface => {
+                        let frame = surface.ok_or_else(|| GpuError::InvalidDescriptor {
+                            field,
+                            detail:
+                                "ColorTarget::Surface requested but no SurfaceFrame was supplied"
+                                    .to_owned(),
+                        })?;
+                        Ok(&frame.view)
+                    }
                 }
-                ColorTarget::Surface => {
-                    let frame = surface.ok_or_else(|| GpuError::InvalidDescriptor {
-                        field: "ColorAttachment.target",
-                        detail: "ColorTarget::Surface requested but no SurfaceFrame was supplied"
-                            .to_owned(),
-                    })?;
-                    &frame.view
-                }
+            };
+            let view = resolve_view(attachment.target, "ColorAttachment.target")?;
+            let resolve_target = match attachment.resolve_target {
+                Some(rt) => Some(resolve_view(rt, "ColorAttachment.resolve_target")?),
+                None => None,
             };
             let load = match attachment.load {
                 LoadOp::Clear(c) => wgpu::LoadOp::Clear(c.to_wgpu()),
@@ -2085,7 +2357,7 @@ impl FrameEncoder {
             color_attachments.push(Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target,
                 ops: wgpu::Operations {
                     load,
                     store: attachment.store.to_wgpu(),
@@ -2122,11 +2394,22 @@ impl FrameEncoder {
             None
         };
 
+        let slot = self.alloc_timestamp_slot(gpu, &desc.label);
+        let timestamp_writes = slot.and_then(|(begin, end)| {
+            gpu.timestamps
+                .as_ref()
+                .map(|pool| wgpu::RenderPassTimestampWrites {
+                    query_set: &pool.query_set,
+                    beginning_of_pass_write_index: Some(begin),
+                    end_of_pass_write_index: Some(end),
+                })
+        });
+
         let pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(&desc.label),
             color_attachments: &color_attachments,
             depth_stencil_attachment,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2221,6 +2504,17 @@ impl RenderPassEncoder<'_> {
 
     /// Binds a vertex buffer handle to vertex buffer `slot`.
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle) -> Result<(), GpuError> {
+        self.set_vertex_buffer_slice(slot, buffer, 0, None)
+    }
+
+    /// Binds a `u64` byte subrange of a vertex buffer handle (e.g. from [`crate::DynamicBufferRing`]).
+    pub fn set_vertex_buffer_slice(
+        &mut self,
+        slot: u32,
+        buffer: BufferHandle,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<(), GpuError> {
         let entry = self.gpu.buffers.get(buffer.index(), buffer.generation())?;
         if !entry.desc.usage.contains(BufferUsage::VERTEX) {
             return Err(GpuError::InvalidDescriptor {
@@ -2228,7 +2522,11 @@ impl RenderPassEncoder<'_> {
                 detail: format!("buffer `{}` lacks VERTEX usage", entry.desc.label),
             });
         }
-        self.pass.set_vertex_buffer(slot, entry.raw.slice(..));
+        let len = size.unwrap_or(entry.desc.size_bytes.saturating_sub(offset));
+        checked_buffer_range(&entry.desc.label, offset, len, entry.desc.size_bytes)?;
+        let end = offset + len;
+        self.pass
+            .set_vertex_buffer(slot, entry.raw.slice(offset..end));
         Ok(())
     }
 
@@ -2238,6 +2536,17 @@ impl RenderPassEncoder<'_> {
         buffer: BufferHandle,
         format: IndexFormat,
     ) -> Result<(), GpuError> {
+        self.set_index_buffer_slice(buffer, format, 0, None)
+    }
+
+    /// Binds a `u64` byte subrange of an index buffer handle.
+    pub fn set_index_buffer_slice(
+        &mut self,
+        buffer: BufferHandle,
+        format: IndexFormat,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<(), GpuError> {
         let entry = self.gpu.buffers.get(buffer.index(), buffer.generation())?;
         if !entry.desc.usage.contains(BufferUsage::INDEX) {
             return Err(GpuError::InvalidDescriptor {
@@ -2245,8 +2554,11 @@ impl RenderPassEncoder<'_> {
                 detail: format!("buffer `{}` lacks INDEX usage", entry.desc.label),
             });
         }
+        let len = size.unwrap_or(entry.desc.size_bytes.saturating_sub(offset));
+        checked_buffer_range(&entry.desc.label, offset, len, entry.desc.size_bytes)?;
+        let end = offset + len;
         self.pass
-            .set_index_buffer(entry.raw.slice(..), format.to_wgpu());
+            .set_index_buffer(entry.raw.slice(offset..end), format.to_wgpu());
         Ok(())
     }
 
@@ -2278,6 +2590,67 @@ impl RenderPassEncoder<'_> {
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
+
+    /// Issues a GPU-driven non-indexed indirect draw reading a 16-byte [`crate::DrawIndirectArgs`]
+    /// struct at `indirect_offset` (`Tier1WebGpuCore`+ / `capabilities.has_indirect_draw`).
+    pub fn draw_indirect(
+        &mut self,
+        indirect_buffer: BufferHandle,
+        indirect_offset: u64,
+    ) -> Result<(), GpuError> {
+        let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 16)?;
+        self.pass.draw_indirect(&entry.raw, indirect_offset);
+        Ok(())
+    }
+
+    /// Issues a GPU-driven indexed indirect draw reading a 20-byte [`crate::DrawIndexedIndirectArgs`]
+    /// struct at `indirect_offset` (`Tier1WebGpuCore`+ / `capabilities.has_indirect_draw`).
+    pub fn draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: BufferHandle,
+        indirect_offset: u64,
+    ) -> Result<(), GpuError> {
+        let entry = validate_indirect_arg(self.gpu, indirect_buffer, indirect_offset, 20)?;
+        self.pass.draw_indexed_indirect(&entry.raw, indirect_offset);
+        Ok(())
+    }
+}
+
+fn validate_indirect_arg(
+    gpu: &GpuDevice,
+    indirect_buffer: BufferHandle,
+    indirect_offset: u64,
+    arg_bytes: u64,
+) -> Result<&BufferEntry, GpuError> {
+    if !gpu.capabilities.has_indirect_draw {
+        return Err(GpuError::UnsupportedCapability {
+            capability: "indirect_draw",
+            active_tier: gpu.capabilities.tier,
+            fix_hint: "submit CPU draw lists via draw/draw_indexed on Tier0WebGl2Compat",
+        });
+    }
+    if !indirect_offset.is_multiple_of(4) {
+        return Err(GpuError::InvalidDescriptor {
+            field: "indirect_offset",
+            detail: format!("indirect_offset {indirect_offset} must be a multiple of 4 bytes"),
+        });
+    }
+    let entry = gpu
+        .buffers
+        .get(indirect_buffer.index(), indirect_buffer.generation())?;
+    if !entry.desc.usage.contains(BufferUsage::INDIRECT) {
+        return Err(GpuError::InvalidDescriptor {
+            field: "BufferDesc.usage",
+            detail: format!("buffer `{}` lacks INDIRECT usage", entry.desc.label),
+        });
+    }
+    checked_buffer_range(
+        &entry.desc.label,
+        indirect_offset,
+        arg_bytes,
+        entry.desc.size_bytes,
+    )?;
+    Ok(entry)
 }
 
 /// Scoped compute pass recorder operating purely on generational handles.
@@ -2331,6 +2704,47 @@ impl ComputePassEncoder<'_> {
             }
         }
         self.pass.dispatch_workgroups(x, y, z);
+        Ok(())
+    }
+
+    /// Issues a GPU-driven indirect compute dispatch reading a 12-byte
+    /// [`crate::DispatchIndirectArgs`] struct at `indirect_offset`.
+    pub fn dispatch_indirect(
+        &mut self,
+        indirect_buffer: BufferHandle,
+        indirect_offset: u64,
+    ) -> Result<(), GpuError> {
+        if !self.gpu.capabilities.has_indirect_draw {
+            return Err(GpuError::UnsupportedCapability {
+                capability: "indirect_draw",
+                active_tier: self.gpu.capabilities.tier,
+                fix_hint: "use CPU-driven dispatch or fallback on Tier0WebGl2Compat",
+            });
+        }
+        if !indirect_offset.is_multiple_of(4) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "indirect_offset",
+                detail: format!("indirect_offset {indirect_offset} must be a multiple of 4 bytes"),
+            });
+        }
+        let entry = self
+            .gpu
+            .buffers
+            .get(indirect_buffer.index(), indirect_buffer.generation())?;
+        if !entry.desc.usage.contains(BufferUsage::INDIRECT) {
+            return Err(GpuError::InvalidDescriptor {
+                field: "BufferDesc.usage",
+                detail: format!("buffer `{}` lacks INDIRECT usage", entry.desc.label),
+            });
+        }
+        checked_buffer_range(
+            &entry.desc.label,
+            indirect_offset,
+            12,
+            entry.desc.size_bytes,
+        )?;
+        self.pass
+            .dispatch_workgroups_indirect(&entry.raw, indirect_offset);
         Ok(())
     }
 }

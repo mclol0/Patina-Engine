@@ -428,6 +428,10 @@ mod tests {
             max_buffer_size_bytes: 256 * 1024 * 1024,
             max_compute_workgroups_per_dim: if modern { 65_535 } else { 0 },
             max_compute_invocations_per_workgroup: if modern { 256 } else { 0 },
+            max_msaa_samples_rgba8: 4,
+            max_msaa_samples_hdr: if modern { 4 } else { 1 },
+            min_uniform_buffer_offset_alignment: 256,
+            min_storage_buffer_offset_alignment: 256,
             fallback_reason: None,
         }
     }

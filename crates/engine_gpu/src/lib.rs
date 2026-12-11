@@ -25,9 +25,12 @@
 pub mod capabilities;
 pub mod device;
 pub mod error;
+pub mod feature;
 pub mod handle;
 pub mod pass_plan;
+pub mod profiler;
 pub mod resource_table;
+pub mod ring;
 #[cfg(feature = "naga-validate")]
 pub mod shader_contract;
 pub mod types;
@@ -42,9 +45,13 @@ pub use device::RawWgpuRefs;
 pub use device::ReloadReport;
 pub use device::{
     ComputePassEncoder, FrameEncoder, GpuDevice, RecoveryReport, RenderPassEncoder, ResourceStats,
-    SurfaceContext, SurfaceFrame,
+    SurfaceContext, SurfaceFrame, TimestampSubmission,
 };
 pub use error::GpuError;
+pub use feature::{
+    CompiledFeaturePlan, FeatureManifest, FeaturePlanError, FeatureStatus, RenderFeature,
+    RenderFeatureRegistry,
+};
 pub use handle::{
     BindGroupHandle, BindGroupLayoutHandle, BufferHandle, ComputePipelineHandle,
     RenderPipelineHandle, SamplerHandle, ShaderHandle, TextureHandle,
@@ -53,9 +60,11 @@ pub use pass_plan::{
     DeclaredPass, DeclaredTarget, PassKind, PassPlan, PassValidationError, ResolvedPassPlan,
     ResolvedPassStatus,
 };
+pub use profiler::{FrameTimings, PassTiming, TimingSource, ticks_to_nanos};
 pub use resource_table::{
     ERROR_TEXTURE_RGBA8, ResolvedTextureBinding, TextureSlotHandle, TextureTable, TextureTableDesc,
 };
+pub use ring::{BufferRingDesc, DynamicBufferRing, RingAllocator, RingSlice};
 #[cfg(feature = "naga-validate")]
 pub use shader_contract::{
     EntryPointSpec, ShaderContract, ShaderStage, ShaderTier, StructFieldLayout, StructLayout,
@@ -65,8 +74,9 @@ pub use types::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
     ColorTarget, ColorTargetState, CompareOp, ComputePipelineDesc, CullMode, DepthAttachment,
-    DepthState, FilterMode, IndexFormat, LoadOp, PrimitiveTopology, RenderPassDesc,
-    RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages, StoreOp, SurfaceConfig, TextureDesc,
-    TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
-    checked_buffer_range, checked_readback_layout, checked_texture_byte_size,
+    DepthState, DispatchIndirectArgs, DrawIndexedIndirectArgs, DrawIndirectArgs, FilterMode,
+    IndexFormat, LoadOp, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, SamplerDesc,
+    ShaderDesc, ShaderStages, StoreOp, SurfaceConfig, TextureDesc, TextureFormat, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, checked_buffer_range,
+    checked_readback_layout, checked_texture_byte_size,
 };

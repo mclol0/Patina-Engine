@@ -4,6 +4,7 @@
 //! offsets use explicit `u64` (never `usize`). Every descriptor implements `Default` where
 //! sensible so future options can be added cleanly without breaking callers.
 
+use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
 use crate::error::GpuError;
@@ -934,8 +935,10 @@ pub enum ColorTarget {
 /// Color attachment specification for a render pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorAttachment {
-    /// Color render target.
+    /// Color render target (single-sample or MSAA).
     pub target: ColorTarget,
+    /// Optional single-sample resolve target when `target` is multisampled (`sample_count > 1`).
+    pub resolve_target: Option<ColorTarget>,
     /// Load / clear behavior.
     pub load: LoadOp<ClearColor>,
     /// Store / discard behavior.
@@ -948,8 +951,25 @@ impl ColorAttachment {
     pub const fn clear_texture(texture: TextureHandle, color: ClearColor) -> Self {
         Self {
             target: ColorTarget::Texture(texture),
+            resolve_target: None,
             load: LoadOp::Clear(color),
             store: StoreOp::Store,
+        }
+    }
+
+    /// Clears a multisampled (`sample_count > 1`) offscreen texture and resolves it into
+    /// `resolve_texture` (`sample_count == 1`), discarding transient MSAA storage afterward.
+    #[must_use]
+    pub const fn clear_texture_msaa(
+        msaa_texture: TextureHandle,
+        resolve_texture: TextureHandle,
+        color: ClearColor,
+    ) -> Self {
+        Self {
+            target: ColorTarget::Texture(msaa_texture),
+            resolve_target: Some(ColorTarget::Texture(resolve_texture)),
+            load: LoadOp::Clear(color),
+            store: StoreOp::Discard,
         }
     }
 
@@ -958,11 +978,60 @@ impl ColorAttachment {
     pub const fn clear_surface(color: ClearColor) -> Self {
         Self {
             target: ColorTarget::Surface,
+            resolve_target: None,
             load: LoadOp::Clear(color),
             store: StoreOp::Store,
         }
     }
 }
+
+/// GPU-side arguments layout for non-indexed `draw_indirect` (16 bytes, WebGPU spec §13.3).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct DrawIndirectArgs {
+    /// Number of vertices to draw.
+    pub vertex_count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// First vertex index.
+    pub first_vertex: u32,
+    /// First instance index.
+    pub first_instance: u32,
+}
+
+/// GPU-side arguments layout for `draw_indexed_indirect` (20 bytes, WebGPU spec §13.3).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct DrawIndexedIndirectArgs {
+    /// Number of indices to draw.
+    pub index_count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// First index in the index buffer.
+    pub first_index: u32,
+    /// Signed value added to each index before fetching vertices.
+    pub base_vertex: i32,
+    /// First instance index.
+    pub first_instance: u32,
+}
+
+/// GPU-side arguments layout for `dispatch_indirect` (12 bytes, WebGPU spec §13.3).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct DispatchIndirectArgs {
+    /// Number of workgroups along X.
+    pub x: u32,
+    /// Number of workgroups along Y.
+    pub y: u32,
+    /// Number of workgroups along Z.
+    pub z: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DrawIndirectArgs>() == 16);
+    assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
+    assert!(std::mem::size_of::<DispatchIndirectArgs>() == 12);
+};
 
 /// Depth attachment specification for a render pass.
 #[derive(Debug, Clone, Copy, PartialEq)]

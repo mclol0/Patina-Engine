@@ -289,6 +289,14 @@ pub struct GpuCapabilities {
     pub max_compute_workgroups_per_dim: u32,
     /// Negotiated maximum compute invocations per workgroup (`0` on `Tier0WebGl2Compat`).
     pub max_compute_invocations_per_workgroup: u32,
+    /// Maximum supported MSAA sample count for `Rgba8Unorm` render targets (`1` or `4`).
+    pub max_msaa_samples_rgba8: u32,
+    /// Maximum supported MSAA sample count for `Rgba16Float` HDR targets (`1` or `4`).
+    pub max_msaa_samples_hdr: u32,
+    /// Required byte alignment for uniform buffer offsets (`min_uniform_buffer_offset_alignment`).
+    pub min_uniform_buffer_offset_alignment: u32,
+    /// Required byte alignment for storage buffer offsets (`min_storage_buffer_offset_alignment`).
+    pub min_storage_buffer_offset_alignment: u32,
     /// Documented reason if a fallback tier or reduced profile was selected.
     pub fallback_reason: Option<String>,
 }
@@ -453,18 +461,26 @@ pub(crate) struct AdapterProbe {
     pub(crate) limits: wgpu::Limits,
     pub(crate) downlevel_flags: wgpu::DownlevelFlags,
     pub(crate) rgba16f_renderable_filterable: bool,
+    pub(crate) rgba8_msaa_4x: bool,
+    pub(crate) rgba16f_msaa_4x: bool,
 }
 
 impl AdapterProbe {
     pub(crate) fn from_adapter(adapter: &wgpu::Adapter) -> Self {
         let info = adapter.get_info();
         let downlevel = adapter.get_downlevel_capabilities();
+        let msaa4_flags = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+            | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE;
+        let rgba8_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
+        let rgba8_msaa_4x = rgba8_features.flags.contains(msaa4_flags);
         let hdr_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
         let rgba16f_renderable_filterable = hdr_features.allowed_usages.contains(
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         ) && hdr_features
             .flags
             .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        let rgba16f_msaa_4x =
+            rgba16f_renderable_filterable && hdr_features.flags.contains(msaa4_flags);
 
         Self {
             backend: BackendKind::from_wgpu(info.backend),
@@ -476,6 +492,8 @@ impl AdapterProbe {
             limits: adapter.limits(),
             downlevel_flags: downlevel.flags,
             rgba16f_renderable_filterable,
+            rgba8_msaa_4x,
+            rgba16f_msaa_4x,
         }
     }
 }
@@ -804,6 +822,14 @@ pub(crate) fn freeze_capabilities(
         } else {
             0
         },
+        max_msaa_samples_rgba8: if probe.rgba8_msaa_4x { 4 } else { 1 },
+        max_msaa_samples_hdr: if probe.rgba16f_msaa_4x { 4 } else { 1 },
+        min_uniform_buffer_offset_alignment: granted_limits
+            .min_uniform_buffer_offset_alignment
+            .max(16),
+        min_storage_buffer_offset_alignment: granted_limits
+            .min_storage_buffer_offset_alignment
+            .max(16),
         fallback_reason,
     }
 }
@@ -829,6 +855,8 @@ mod tests {
             limits,
             downlevel_flags,
             rgba16f_renderable_filterable: hdr,
+            rgba8_msaa_4x: true,
+            rgba16f_msaa_4x: hdr,
         }
     }
 
