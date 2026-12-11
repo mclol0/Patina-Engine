@@ -47,7 +47,17 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
    - Avatar IDs are checked: past `u32::MAX`, the peer is refused with `entity_id_exhausted`.
    - Journal format 2 adds per-frame joins and leaves plus per-peer input counters. Evicted frames are folded into the starting state, so late-join and long matches verify. Format 1 still loads.
    - Golden JSON and digest pass on native and on wasm32-wasip1 under wasmtime. The SIGTERM subprocess test now asserts `verified`.
-7. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
+7. **S5, native QUIC reliability (`76bc871`).**
+   - Remote disconnects now leave the server's peer map. Before, the server refused every client after `max_peers` connections.
+   - Peer slots are semaphore permits taken before the handshake and held by the map entry, so a handshake flood cannot exceed `max_peers`. A stalled handshake frees its slot after 5 s.
+   - Reliable streams: 8 per peer (QUIC flow control plus the reader), read incrementally within 5 s.
+   - `Drop` closes a full command channel instead of hanging. The client handshake is bounded inside the runtime. Close drains for at most 250 ms.
+   - `send` to a departed peer returns `Disconnected`, and its stats are untouched.
+   - Silent WebSocket handshakes time out after 5 s.
+   - New tests: four in `quic_conformance.rs` (each fails on the old adapter), a truncated-stream unit test and a WebSocket slot test.
+8. **S4, partial (`e819cc3`, plus the mutex locks in `76bc871`).** Session, replication and WebSocket paths no longer unwrap, and mutexes recover from poisoning.
+   - Still open: about 30 unwraps in the deterministic `run_conformance_profile` and replication-check harnesses (fixed messages, but reachable from MCP), and a static loopback-certificate `expect`.
+9. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
    - The judge recommends a hand-rolled session layer on our `quinn::Endpoint` with `web-transport-proto =0.7.0`. The fallback is `web-transport-quinn =0.13.6` (never 0.14, which depends on `rind`). Reject `wtransport`: 68 extra crates, mandatory `rustls-native-certs`, and draft-02 only.
    - Spike to start from: `/tmp/claude-1000/s/417354763952/scratchpad/wt-vet-handrolled`, plus the ring-only certificate generator in `wt-vet-wtq/spike/src/cert.rs`.
    - Gotchas: Chromium still negotiates WebTransport draft-02. A `page.route` origin needs `grantPermissions(['local-network-access'])`. The browser's `maxDatagramSize` is 1211.
@@ -55,11 +65,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 ### Open, in order
 
-1. **S5, native QUIC reliability.** Peer slots, `Drop`/connect timeouts, bounded `accept_uni`, and a `WsServerAdapter` handshake timeout.
-2. **S4, `engine_net` unwraps.** Coordinate with Slice C in `webtransport_adapter.rs`.
-3. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
-4. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
-5. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+1. **S4 remainder.** Make the conformance and replication-check harnesses fallible.
+2. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
+3. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+4. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
