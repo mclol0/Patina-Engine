@@ -4,6 +4,11 @@
 //! answers the server through the handshake, sends sequenced inputs once welcomed, and hands back
 //! the state deltas whose epoch and sequence the session accepted. Native QUIC, WebTransport,
 //! the WebSocket fallback and in-process links all use it the same way.
+//!
+//! When the transport connects again (a WebSocket with `auto_reconnect`, say), the client runs
+//! the handshake again with its ticket, and the server admits it as a new join with a fresh
+//! snapshot sequence. To keep the same player instead, make a [`SessionClient::resuming`] with
+//! the secret from the last `Welcome` ([`ClientSession::resume_secret`]).
 #![forbid(unsafe_code)]
 
 use crate::replication::ReplicatedId;

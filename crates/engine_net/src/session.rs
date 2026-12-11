@@ -1113,6 +1113,10 @@ impl ClientSession {
                 self.replication_epoch = replication_epoch;
                 self.resume_secret = Some(resume_secret);
                 self.use_resume = false;
+                // A new session numbers its snapshots and inputs from 1 again; the previous
+                // session's sequence numbers would make every new snapshot look stale.
+                self.state_replay = ReplayWindow::new();
+                self.next_input_seq = 1;
                 self.state = SessionState::Active;
                 Ok((
                     Some((
@@ -1236,6 +1240,45 @@ mod tests {
             let bytes = welcome.encode().unwrap();
             assert_eq!(SessionMessage::decode(&bytes).unwrap(), welcome);
         }
+    }
+
+    /// A resumed session starts its snapshot sequence again at 1; the client must accept it
+    /// rather than drop everything below the previous session's high-water mark.
+    #[test]
+    fn a_resumed_session_accepts_snapshots_numbered_from_one_again() {
+        let mut server = ServerSessionManager::new(ServerPolicy::default());
+        let mut client = client();
+        handshake(&mut server, &mut client, PeerId(4), &mut |_, _| Ok(None));
+        let epoch = client.replication_epoch;
+        let delta = |seq: u32, epoch: u32| {
+            SessionMessage::StateDelta {
+                seq,
+                epoch,
+                tick: u64::from(seq),
+                payload: vec![1],
+            }
+            .encode()
+            .unwrap()
+        };
+        for seq in 1..=200 {
+            let (_, state) = client.on_message(&delta(seq, epoch), 1_000).unwrap();
+            assert!(state.is_some(), "snapshot {seq} dropped");
+        }
+
+        server.on_disconnected(PeerId(4));
+        let secret = client.resume_secret.unwrap();
+        client.prepare_resume(secret);
+        handshake(&mut server, &mut client, PeerId(5), &mut |_, _| Ok(None));
+        assert_eq!(client.state, SessionState::Active);
+        let epoch = client.replication_epoch;
+        for seq in 1..=5 {
+            let (_, state) = client.on_message(&delta(seq, epoch), 1_000).unwrap();
+            assert!(
+                state.is_some(),
+                "snapshot {seq} of the resumed session dropped"
+            );
+        }
+        assert_eq!(client.dropped_replays, 0);
     }
 
     /// Resume secrets depend on the server's secret key, not only on the counter, session id
