@@ -58,6 +58,10 @@ name = "net_echo"
 required-features = ["test-hooks"]
 
 [[example]]
+name = "net_soak"
+required-features = ["quic"]
+
+[[example]]
 name = "net_probe"
 crate-type = ["cdylib"]
 
