@@ -5292,6 +5292,8 @@ end
 
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_project_documents(&mut self) {
+        // File undo records name paths in the old project; never replay them in a new one.
+        self.files.file_undo_stack.clear();
         self.prefab_drafts.clear();
         self.loop_drafts.clear();
         self.parked_maps.clear();
@@ -5457,6 +5459,8 @@ end
     /// `root.join(rel)` once `rel` is a path inside the project (see
     /// [`engine_scene::project_path::confined_join`]); otherwise a validation error, also shown
     /// in the banner.
+    // Gated like `ProjectExplorerState::project_root`, which it serves.
+    #[cfg(not(target_arch = "wasm32"))]
     fn project_file_path(
         &mut self,
         root: &std::path::Path,
@@ -5536,6 +5540,7 @@ end
         self.files.file_undo_stack.push(FileUndoRecord::Created {
             rel_path: norm.clone(),
             wrote_disk,
+            source: src.to_owned(),
         });
         self.last_error_banner = None;
         self.log(LogLevel::Info, format!("Created script `{norm}`."));
@@ -5791,19 +5796,14 @@ end
         }
 
         #[cfg(target_arch = "wasm32")]
-        let disk_bytes: Option<Vec<u8>> = None;
+        let trashed: Vec<(String, std::path::PathBuf)> = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
-        let disk_bytes = if let Some(root) = self.files.project_root.clone() {
-            let full = self.project_file_path(&root, &norm)?;
-            if full.exists() {
-                let bytes = std::fs::read(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-                std::fs::remove_file(&full).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-                Some(bytes)
-            } else {
-                None
-            }
+        let trashed = if let Some(root) = self.files.project_root.clone() {
+            self.project_file_path(&root, &norm)?;
+            crate::file_relocation::move_to_trash(&root, &norm, entry.kind)
+                .inspect_err(|error| self.last_error_banner = Some(error.to_string()))?
         } else {
-            None
+            Vec::new()
         };
 
         let script_source = self.scripts.documents.remove(&norm).map(|d| d.source);
@@ -5845,14 +5845,14 @@ end
         self.files.file_undo_stack.push(FileUndoRecord::Trashed {
             entry,
             script_source,
-            disk_bytes,
+            trashed,
             kept_as_missing,
         });
         self.last_error_banner = None;
         self.refresh_validation();
         self.log(
             LogLevel::Info,
-            format!("Moved `{norm}` to recoverable Trash (use Undo File Action to restore)."),
+            format!("Moved `{norm}` to the project's Trash (Undo File Action restores it)."),
         );
         Ok(())
     }
@@ -5866,17 +5866,52 @@ end
             FileUndoRecord::Created {
                 rel_path,
                 wrote_disk,
+                source,
             } => {
+                // Undo removes only the untouched template: a script edited since (in Studio or
+                // on disk) is the user's work, and stays.
+                let edited = self
+                    .scripts
+                    .documents
+                    .get(&rel_path)
+                    .is_some_and(|doc| doc.source != source);
                 #[cfg(not(target_arch = "wasm32"))]
-                if wrote_disk
-                    && let Some(root) = self.files.project_root.clone()
-                    && let Ok(full) = engine_scene::project_path::confined_join(&root, &rel_path)
-                    && full.exists()
-                {
-                    let _ = std::fs::remove_file(&full);
-                }
+                let removed = if edited {
+                    Err(SceneSdkError::Io(format!(
+                        "Not undoing the creation of `{rel_path}`: it has been edited. Move it to Trash instead."
+                    )))
+                } else if wrote_disk && let Some(root) = self.files.project_root.clone() {
+                    engine_scene::project_path::confined_join(&root, &rel_path)
+                        .map_err(SceneSdkError::Io)
+                        .and_then(|full| match std::fs::read(&full) {
+                            Ok(bytes) if bytes != source.as_bytes() => Err(SceneSdkError::Io(format!(
+                                "Not undoing the creation of `{rel_path}`: the file changed on disk. Move it to Trash instead."
+                            ))),
+                            Ok(_) => std::fs::remove_file(&full)
+                                .map_err(|e| SceneSdkError::Io(e.to_string())),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(SceneSdkError::Io(e.to_string())),
+                        })
+                } else {
+                    Ok(())
+                };
                 #[cfg(target_arch = "wasm32")]
-                let _ = wrote_disk;
+                let removed: Result<(), SceneSdkError> = if edited {
+                    Err(SceneSdkError::Io(format!(
+                        "Not undoing the creation of `{rel_path}`: it has been edited."
+                    )))
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = removed {
+                    self.last_error_banner = Some(error.to_string());
+                    self.files.file_undo_stack.push(FileUndoRecord::Created {
+                        rel_path,
+                        wrote_disk,
+                        source,
+                    });
+                    return Err(error);
+                }
 
                 self.scripts.documents.remove(&rel_path);
                 if self.scripts.active_script.as_deref() == Some(&rel_path) {
@@ -5940,22 +5975,41 @@ end
             FileUndoRecord::Trashed {
                 mut entry,
                 script_source,
-                disk_bytes,
-                kept_as_missing: _,
+                trashed,
+                kept_as_missing,
             } => {
-                entry.is_missing = false;
                 let rel = entry.rel_path.clone();
+                // Something new at the path is never overwritten: the record stays for later.
+                let occupied = self.files.entries.get(&rel).is_some_and(|e| !e.is_missing);
                 #[cfg(not(target_arch = "wasm32"))]
-                if let (Some(root), Some(bytes)) = (self.files.project_root.clone(), &disk_bytes) {
-                    let full = self.project_file_path(&root, &rel)?;
-                    if let Some(parent) = full.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
-                    }
-                    std::fs::write(&full, bytes).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-                }
+                let restored = if occupied {
+                    Err(SceneSdkError::Io(format!(
+                        "Cannot restore `{rel}` from Trash: the project has a file there again. Rename or move it, then Undo again."
+                    )))
+                } else if let Some(root) = self.files.project_root.clone() {
+                    crate::file_relocation::restore_from_trash(&root, &trashed)
+                } else {
+                    Ok(())
+                };
                 #[cfg(target_arch = "wasm32")]
-                let _ = disk_bytes;
+                let restored: Result<(), SceneSdkError> = if occupied {
+                    Err(SceneSdkError::Io(format!(
+                        "Cannot restore `{rel}`: the project has a file there again."
+                    )))
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = restored {
+                    self.last_error_banner = Some(error.to_string());
+                    self.files.file_undo_stack.push(FileUndoRecord::Trashed {
+                        entry,
+                        script_source,
+                        trashed,
+                        kept_as_missing,
+                    });
+                    return Err(error);
+                }
+                entry.is_missing = false;
 
                 if let Some(src) = script_source {
                     let doc = ScriptDocument::new(
@@ -6049,7 +6103,16 @@ fn speaker_name_for_scene_id(session: &PreviewSession, sid: SceneEntityId) -> St
     let Some(&ecs_e) = session.map.scene_to_ecs.get(&sid) else {
         return format!("Entity #{}", sid.0);
     };
-    engine_sprite::starter_play::speaker_name(session.world(), ecs_e, sid.0)
+    // The same rule as exported games (`engine_sprite::starter_play::speaker_name`), written
+    // here because Studio's web build does not link `engine_sprite`.
+    let world = session.world();
+    if let Ok(npc) = world.get::<&engine_scene::starter::SampleNpc>(ecs_e) {
+        return npc.display_name.clone();
+    }
+    if let Ok(name) = world.get::<&Name>(ecs_e) {
+        return name.0.clone();
+    }
+    format!("Entity #{}", sid.0)
 }
 
 #[cfg(test)]

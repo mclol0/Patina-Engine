@@ -238,7 +238,10 @@ pub fn draw_files_panel_contents(
                     .on_hover_text("Undo last Create / Rename / Move / Trash action in Files")
                     .clicked()
                 {
-                    let _ = studio.undo_file_operation();
+                    // A refused undo explains itself in the banner and the log.
+                    if let Err(error) = studio.undo_file_operation() {
+                        studio.log(crate::state::LogLevel::Warn, error.to_string());
+                    }
                 }
             }
         });

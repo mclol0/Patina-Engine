@@ -182,6 +182,8 @@ pub enum FileUndoRecord {
         rel_path: String,
         /// Whether a file was written under `project_root`.
         wrote_disk: bool,
+        /// The text written. Undo deletes the file only while it still holds exactly this.
+        source: String,
     },
     /// Undo renaming or moving `old_rel` -> `new_rel`.
     RenamedOrMoved {
@@ -200,8 +202,10 @@ pub enum FileUndoRecord {
         entry: ProjectFileEntry,
         /// Optional in-memory `.pscript` source before trashing.
         script_source: Option<String>,
-        /// Optional raw bytes read from disk before removal.
-        disk_bytes: Option<Vec<u8>>,
+        /// Where each trashed file now lives: `(project-relative path, path in the project's
+        /// `.patina-trash` folder)`, the file first, then its companions. Empty when nothing was
+        /// on disk.
+        trashed: Vec<(String, std::path::PathBuf)>,
         /// Whether `entry` remained as `is_missing = true` because entities still referenced it.
         kept_as_missing: bool,
     },

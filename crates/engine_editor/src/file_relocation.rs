@@ -74,6 +74,135 @@ fn check_destination(dst: &Path, case_only: bool) -> Result<(), SceneSdkError> {
     Ok(())
 }
 
+/// The project's Trash folder. Studio's scan skips dot-folders, so trashed files leave the
+/// Files tree but stay on disk until the user empties the folder.
+pub(crate) const TRASH_DIR: &str = ".patina-trash";
+
+fn confined(root: &Path, rel: &str) -> Result<std::path::PathBuf, SceneSdkError> {
+    engine_scene::project_path::confined_join(root, rel).map_err(|reason| {
+        SceneSdkError::ValidationFailed {
+            component: "project".to_owned(),
+            field: "rel_path".to_owned(),
+            reason,
+        }
+    })
+}
+
+/// The project-relative companions that travel with `rel`: a sound's `.meta.json`, a PNG
+/// sprite's Aseprite `.json`.
+fn companion_rels(rel: &str, kind: ProjectItemKind) -> Vec<String> {
+    match kind {
+        ProjectItemKind::Sound => vec![format!("{rel}.meta.json")],
+        ProjectItemKind::Sprite if rel.to_ascii_lowercase().ends_with(".png") => {
+            vec![format!("{}.json", &rel[..rel.len() - ".png".len()])]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Move `rel` and its companions into a new numbered slot of the project's [`TRASH_DIR`],
+/// returning where each went. Nothing is read into memory and nothing is deleted, so the
+/// files survive Studio closing or crashing. On a failure, whatever moved is moved back.
+pub(crate) fn move_to_trash(
+    root: &Path,
+    rel: &str,
+    kind: ProjectItemKind,
+) -> Result<Vec<(String, std::path::PathBuf)>, SceneSdkError> {
+    if !confined(root, rel)?.try_exists().map_err(io_error)? {
+        return Ok(Vec::new());
+    }
+    let mut rels = vec![rel.to_owned()];
+    for companion in companion_rels(rel, kind) {
+        if confined(root, &companion)?.try_exists().map_err(io_error)? {
+            rels.push(companion);
+        }
+    }
+    let trash = root.join(TRASH_DIR);
+    if fs::symlink_metadata(&trash).is_ok_and(|m| !m.file_type().is_dir()) {
+        return Err(SceneSdkError::Io(format!(
+            "`{TRASH_DIR}` in the project is not a folder; move it aside to use Trash."
+        )));
+    }
+    fs::create_dir_all(&trash).map_err(io_error)?;
+    let mut n: u64 = 1;
+    let slot = loop {
+        let slot = trash.join(n.to_string());
+        match fs::create_dir(&slot) {
+            Ok(()) => break slot,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                n = n
+                    .checked_add(1)
+                    .ok_or_else(|| SceneSdkError::Io("The project's Trash is full.".into()))?;
+            }
+            Err(e) => return Err(io_error(e)),
+        }
+    };
+    let mut moved: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for r in rels {
+        let from = confined(root, &r)?;
+        let to = slot.join(&r);
+        let result = to
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(&from, &to));
+        if let Err(e) = result {
+            for (back, held) in moved.iter().rev() {
+                let _ = fs::rename(held, root.join(back));
+            }
+            return Err(io_error(e));
+        }
+        moved.push((r, to));
+    }
+    Ok(moved)
+}
+
+/// Move trashed files back. Refuses, changing nothing, if any original path is taken again.
+pub(crate) fn restore_from_trash(
+    root: &Path,
+    trashed: &[(String, std::path::PathBuf)],
+) -> Result<(), SceneSdkError> {
+    for (rel, held) in trashed {
+        if confined(root, rel)?.try_exists().map_err(io_error)? {
+            return Err(SceneSdkError::Io(format!(
+                "Cannot restore `{rel}` from Trash: a file now exists there. Rename or move it, then Undo again."
+            )));
+        }
+        if !held.try_exists().map_err(io_error)? {
+            return Err(SceneSdkError::Io(format!(
+                "Cannot restore `{rel}`: it is no longer in the project's Trash ({}).",
+                held.display()
+            )));
+        }
+    }
+    let mut restored: Vec<(&std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for (rel, held) in trashed {
+        let to = confined(root, rel)?;
+        let result = to
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(held, &to));
+        if let Err(e) = result {
+            for (held, to) in restored.iter().rev() {
+                let _ = fs::rename(to, held);
+            }
+            return Err(io_error(e));
+        }
+        restored.push((held, to));
+    }
+    // Tidy the now-empty slot folders; anything left in them stays.
+    let trash = root.join(TRASH_DIR);
+    for (_, held) in trashed {
+        let mut dir = held.parent();
+        while let Some(d) = dir {
+            if d == trash || !d.starts_with(&trash) || fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn relocate(
     root: &Path,
     old: &str,
