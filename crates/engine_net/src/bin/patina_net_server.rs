@@ -38,13 +38,136 @@ mod native {
     };
     use serde_json::json;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
     use std::time::{Duration, Instant};
+
+    /// Metrics connections served at once; further clients wait in the listen backlog.
+    const MAX_METRICS_CONNECTIONS: usize = 8;
+    /// A metrics client that has not sent a complete request by then is dropped.
+    const METRICS_REQUEST_DEADLINE: Duration = Duration::from_millis(500);
+    const METRICS_REQUEST_BYTES: usize = 2048;
+    /// Longest single sleep, so a stop request is noticed promptly at low tick rates.
+    const STOP_POLL: Duration = Duration::from_millis(50);
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        // A panicked holder cannot leave a metrics snapshot half-written; keep serving it.
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Set `stop` on SIGINT or (on Unix) SIGTERM so the server exports its replay and exits cleanly.
+    fn spawn_signal_watcher(stop: Arc<AtomicBool>) -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .map_err(|e| format!("failed to build signal runtime: {e}"))?;
+        // Register the handlers before returning so a signal sent right after the ready line counts.
+        let fired = Arc::new(tokio::sync::Notify::new());
+        {
+            let _guard = runtime.enter();
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .map_err(|e| format!("failed to watch SIGTERM: {e}"))?;
+                let fired = Arc::clone(&fired);
+                tokio::spawn(async move {
+                    terminate.recv().await;
+                    fired.notify_one();
+                });
+            }
+            let fired = Arc::clone(&fired);
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    fired.notify_one();
+                }
+            });
+        }
+        std::thread::Builder::new()
+            .name("patina-signal-watcher".into())
+            .spawn(move || {
+                runtime.block_on(fired.notified());
+                stop.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("failed to spawn signal watcher: {e}"))?;
+        Ok(())
+    }
+
+    struct PendingRequest {
+        stream: TcpStream,
+        accepted: Instant,
+        request: Vec<u8>,
+    }
+
+    impl PendingRequest {
+        /// Read what is available. Returns true once the request is complete or the peer stopped sending.
+        fn read_available(&mut self) -> std::io::Result<bool> {
+            let mut chunk = [0u8; 512];
+            loop {
+                let room = METRICS_REQUEST_BYTES - self.request.len();
+                if room == 0 {
+                    return Ok(true);
+                }
+                let take = room.min(chunk.len());
+                match self.stream.read(&mut chunk[..take]) {
+                    Ok(0) => return Ok(true),
+                    Ok(n) => {
+                        self.request.extend_from_slice(&chunk[..n]);
+                        if self.request.windows(4).any(|w| w == b"\r\n\r\n")
+                            || self.request.windows(2).any(|w| w == b"\n\n")
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    fn respond(stream: &mut TcpStream, request: &[u8], snapshot: &Mutex<ServerMetricsSnapshot>) {
+        let line = std::str::from_utf8(request)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        let snap = lock(snapshot).clone();
+        let (status, ctype, body) = if line.starts_with("GET /metrics ") {
+            (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                snap.to_prometheus_text(),
+            )
+        } else if line.starts_with("GET /metrics.json ") {
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()),
+            )
+        } else {
+            (
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                "not found\n".into(),
+            )
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // The response is small; a blocking write with a deadline keeps it whole without stalling long.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(METRICS_REQUEST_DEADLINE));
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
 
     struct CliArgs {
         bind: String,
@@ -169,45 +292,34 @@ mod native {
         let handle = std::thread::Builder::new()
             .name("patina-metrics-http".into())
             .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut req = [0u8; 2048];
-                            let n = stream.read(&mut req).unwrap_or(0);
-                            let line = std::str::from_utf8(&req[..n])
-                                .unwrap_or("")
-                                .lines()
-                                .next()
-                                .unwrap_or("");
-                            let snap = snapshot.lock().unwrap().clone();
-                            let (status, ctype, body) = if line.starts_with("GET /metrics ") {
-                                (
-                                    "200 OK",
-                                    "text/plain; version=0.0.4; charset=utf-8",
-                                    snap.to_prometheus_text(),
-                                )
-                            } else if line.starts_with("GET /metrics.json ") {
-                                (
-                                    "200 OK",
-                                    "application/json",
-                                    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()),
-                                )
-                            } else {
-                                ("404 Not Found", "text/plain; charset=utf-8", "not found\n".into())
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
+                // Connections are polled without blocking, so an idle or slow client cannot hold up
+                // another scrape; each gets a fixed deadline and request size.
+                let mut pending: Vec<PendingRequest> = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    while pending.len() < MAX_METRICS_CONNECTIONS {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                if stream.set_nonblocking(true).is_ok() {
+                                    pending.push(PendingRequest {
+                                        stream,
+                                        accepted: Instant::now(),
+                                        request: Vec::new(),
+                                    });
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => return,
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
                     }
+                    pending.retain_mut(|conn| match conn.read_available() {
+                        Ok(true) => {
+                            respond(&mut conn.stream, &conn.request, &snapshot);
+                            false
+                        }
+                        Ok(false) => conn.accepted.elapsed() < METRICS_REQUEST_DEADLINE,
+                        Err(_) => false,
+                    });
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             })
             .map_err(|e| format!("failed to spawn metrics thread: {e}"))?;
@@ -268,6 +380,7 @@ mod native {
         let mut host = DedicatedServerHost::new("patina-dedicated-server", preset);
         let shared_metrics = Arc::new(Mutex::new(host.metrics_snapshot(&transport)));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        spawn_signal_watcher(Arc::clone(&stop_flag))?;
 
         let mut metrics_addr_str: Option<String> = None;
         let mut metrics_handle = None;
@@ -303,27 +416,42 @@ mod native {
                 host.accept_pending_connections(&mut transport, 0);
                 let snap = host.metrics_snapshot(&transport);
                 let has_peer = snap.active_peers > 0;
-                *shared_metrics.lock().unwrap() = snap;
-                if has_peer {
+                *lock(&shared_metrics) = snap;
+                if has_peer || stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
 
-        let tick_ms = 1000u64 / u64::from(host.preset.sim_tick_hz.max(1));
+        // Pace ticks against absolute deadlines so step time and timer slack do not accumulate.
+        let period =
+            Duration::from_nanos(1_000_000_000 / u64::from(host.preset.sim_tick_hz.max(1)));
         let start = Instant::now();
+        let mut deadline = start + period;
         let mut tick = 0u64;
-        loop {
+        while !stop_flag.load(Ordering::Acquire) {
             tick = tick.saturating_add(1);
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             host.step(&mut transport, now_ms);
-            *shared_metrics.lock().unwrap() = host.metrics_snapshot(&transport);
+            *lock(&shared_metrics) = host.metrics_snapshot(&transport);
 
             if args.max_ticks > 0 && tick >= args.max_ticks {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(tick_ms));
+            let now = Instant::now();
+            if now.saturating_duration_since(deadline) > period.saturating_mul(4) {
+                // More than four ticks behind: resynchronise instead of running a burst of catch-up ticks.
+                deadline = now + period;
+            } else {
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(STOP_POLL));
+                }
+                deadline += period;
+            }
         }
 
         if let Some(replay_path) = &args.export_replay {
@@ -335,7 +463,7 @@ mod native {
                 .map_err(|e| format!("failed writing replay journal: {e}"))?;
         }
 
-        stop_flag.store(true, Ordering::Relaxed);
+        stop_flag.store(true, Ordering::Release);
         if let Some(h) = metrics_handle {
             let _ = h.join();
         }

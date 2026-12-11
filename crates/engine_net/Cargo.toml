@@ -27,7 +27,8 @@ web-time.workspace = true
 tungstenite.workspace = true
 quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+# `signal` lets patina-net-server export its replay on SIGINT/SIGTERM.
+tokio = { workspace = true, optional = true, features = ["signal"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 wasm-bindgen.workspace = true

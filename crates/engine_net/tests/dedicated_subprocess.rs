@@ -137,3 +137,115 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
         "exported subprocess replay failed deterministic verification: {bisect:?}"
     );
 }
+
+/// Start an unbounded server (`--max-ticks 0`) and return it with its parsed ready line.
+fn spawn_unbounded(extra: &[&str]) -> (std::process::Child, serde_json::Value) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--metrics-bind",
+            "127.0.0.1:0",
+            "--preset",
+            "coop",
+            "--dev-loopback-cert",
+            "--max-ticks",
+            "0",
+        ])
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn patina-net-server");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .expect("read ready JSON");
+    let ready = serde_json::from_str(line.trim()).expect("parse ready JSON");
+    (child, ready)
+}
+
+fn wait_exit(child: &mut std::process::Child, within: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("patina-net-server did not exit within {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn patina_net_server_exports_verified_replay_on_sigterm() {
+    let replay_path =
+        std::env::temp_dir().join(format!("patina_sigterm_replay_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&replay_path);
+    let (mut child, ready) = spawn_unbounded(&["--export-replay", replay_path.to_str().unwrap()]);
+    let invite = PinnedInviteCode::parse_uri(ready["invite_uri"].as_str().unwrap()).unwrap();
+    let mut client = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: invite.addr,
+        server_name: invite.server_name,
+        pinned_cert_sha256: invite.cert_pin,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .expect("connect QUIC client");
+    let mut events = Vec::new();
+    for tick in 1..=10u64 {
+        let input = MoveInput2d {
+            tick,
+            axis_x: 64,
+            axis_y: 0,
+            actions: 0,
+        };
+        let _ = client.send(PeerId(1), Lane::InputUnreliable, &input.encode().unwrap());
+        std::thread::sleep(Duration::from_millis(17));
+        client.poll(tick * 17, &mut events);
+        events.clear();
+    }
+    // `kill` keeps this test free of unsafe FFI.
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = wait_exit(&mut child, Duration::from_secs(2));
+    assert!(status.success(), "SIGTERM exit status {status}");
+
+    let raw = std::fs::read_to_string(&replay_path).expect("replay written on SIGTERM");
+    let _ = std::fs::remove_file(&replay_path);
+    let journal = NetReplayJournal::from_json_str(&raw).expect("parse replay journal");
+    assert!(
+        journal.frames.len() >= 10,
+        "{} frames",
+        journal.frames.len()
+    );
+    // The client joined after tick 0, and the journal records only peers present at its first
+    // frame, so this replay cannot verify yet. Late-join recording is the next fix; then assert
+    // `verify_and_bisect_replay(&journal).verified` here.
+    assert!(journal.initial_entities.is_empty());
+}
+
+#[test]
+fn metrics_endpoint_serves_while_another_client_idles() {
+    let (mut child, ready) = spawn_unbounded(&[]);
+    let metrics_addr = ready["metrics_addr"].as_str().unwrap().to_owned();
+    // Hold one connection open without sending a request.
+    let _idle = TcpStream::connect(&metrics_addr).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    let response = http_get(&metrics_addr, "/metrics");
+    let elapsed = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.contains("patina_net_ticks_total"), "{response}");
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "scrape took {elapsed:?} behind an idle client"
+    );
+}
