@@ -111,13 +111,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **P1-C (`47c7242`):** browser datagram writes in flight are capped at `max_send_queue` (64); past it, datagrams are shed and counted. `browser_transports.mjs` floods 500 datagrams in one turn: 64 sent and 436 shed in both browsers. The browser WebSocket client does not shed (new Known gap).
     - **P1-E:** measured, not changed. Recording past the journal cap costs 3.4 µs per frame at 64 entities and 26.7 µs at 1,024 (Ryzen 7 9700X, release). Fixing the rebuild and the digest's missing roster both change the journal, so they go into the v3 journal with `DedicatedSimHook` (S8). Recorded in `docs/networking.md` Known gaps.
 
+17. **Gap specs 2A and 2C.**
+    - **2A, WebSocket origin guard (`2a07506`):** `WsServerAdapter` refuses any `Origin` outside `allowed_origins` with `403`. Native clients without `Origin` are admitted unless `require_origin` is set.
+      - `patina-net-server` gains `--ws-origin` (defaults to `--webtransport-origin`) and `--ws-require-origin`.
+      - The WebTransport check (Studio and MCP) reports the fallback's 403/101.
+      - Preflight reminds about the list.
+      - Tested by unit, subprocess and MCP tests, and in both browsers.
+    - **Browser WebSocket close reasons (`f06ee17`):** "websocket failed to open (code 1006) …" instead of an empty reason.
+    - **2C, browser read deadlines (`1d4e5d4`):** an incoming reliable message has 5 s from its first byte (`stream_read_timeout_ms`); idle lane streams are never timed out.
+      - A new `test-hooks` feature (never shipped) lets `net_echo` stall a stream mid-message.
+      - In `browser_transports.mjs`, an idle stream outlives a 400 ms deadline, and ten stalled streams are all cancelled in both browsers.
+      - **`net_echo` now builds with `--features test-hooks`.**
+
 ### Open, in order
 
-1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; WebSocket Origin checking, browser WebSocket reconnect and browser stream read deadlines from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (2B's socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
+1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; browser WebSocket reconnect (2B) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (its socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
 
-**Gaps still open from Slice C** (also in `docs/networking.md` Known gaps): `WsServerAdapter` has no Origin check, the browser WebSocket client does not reconnect, and browser incoming streams have no read deadline.
+**Gaps still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not reconnect, and it does not shed stale datagrams under congestion.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
