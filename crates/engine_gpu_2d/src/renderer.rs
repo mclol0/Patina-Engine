@@ -666,7 +666,7 @@ pub struct Renderer2d {
     config: Renderer2dConfig,
     features: RenderFeatureRegistry,
     table: TextureTable,
-    owned_textures: Vec<TextureHandle>,
+    slot_textures: std::collections::BTreeMap<u32, TextureHandle>,
     quad_ib: BufferHandle,
     camera_ubo: BufferHandle,
     camera_bgl: BindGroupLayoutHandle,
@@ -873,7 +873,7 @@ impl Renderer2d {
             config,
             features,
             table,
-            owned_textures: Vec::new(),
+            slot_textures: std::collections::BTreeMap::new(),
             quad_ib,
             camera_ubo,
             camera_bgl,
@@ -1136,8 +1136,40 @@ impl Renderer2d {
             ..TextureDesc::default()
         })?;
         gpu.write_texture_2d(tex, rgba8)?;
-        self.owned_textures.push(tex);
-        self.table.insert(gpu, tex)
+        let slot = self.table.insert(gpu, tex)?;
+        self.slot_textures.insert(slot.index(), tex);
+        Ok(slot)
+    }
+
+    /// Hot-replaces the RGBA8 texture behind an existing live [`TextureSlotHandle`] (e.g. for
+    /// runtime palette swaps or seasonal tileset changes) without invalidating the slot handle,
+    /// destroying the superseded GPU texture immediately.
+    pub fn replace_rgba8_texture(
+        &mut self,
+        gpu: &mut GpuDevice,
+        slot: TextureSlotHandle,
+        label: &str,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(), GpuError> {
+        let new_tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(new_tex, rgba8)?;
+        if let Err(err) = self.table.replace(gpu, slot, new_tex) {
+            let _ = gpu.destroy_texture(new_tex);
+            return Err(err);
+        }
+        if let Some(old_tex) = self.slot_textures.insert(slot.index(), new_tex) {
+            gpu.destroy_texture(old_tex)?;
+        }
+        Ok(())
     }
 
     /// Returns the active logical render target dimensions `(width, height)`.
@@ -1493,7 +1525,7 @@ impl Renderer2d {
         gpu.destroy_buffer(self.quad_ib)?;
 
         self.table.destroy(gpu)?;
-        for tex in self.owned_textures.drain(..) {
+        for (_, tex) in std::mem::take(&mut self.slot_textures) {
             gpu.destroy_texture(tex)?;
         }
         gpu.destroy_sampler(self.nearest_sampler)?;

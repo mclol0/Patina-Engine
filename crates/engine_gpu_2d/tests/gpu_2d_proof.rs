@@ -10,8 +10,9 @@
 
 use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
-    Camera2d, Layer2d, Lighting2dSettings, PointLight2d, Renderer2d, Renderer2dConfig, Sprite2d,
-    TILE_FLIP_X, TilemapChunk2d,
+    Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d, Palette2d, PixelFont2d,
+    PointLight2d, Renderer2d, Renderer2dConfig, Sprite2d, TILE_FLIP_X, TextAlign2d, TextStyle2d,
+    TilemapChunk2d, generate_ui_frame_rgba8,
 };
 
 const W: u32 = 160;
@@ -413,6 +414,147 @@ fn tilemap_2d_shadows_rotation_resize_and_device_loss_recovery_live() {
     );
 
     // 5. Clean teardown: zero leaked GPU handles!
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D font/nine-slice/palette proof"
+)]
+fn ui_9slice_pixel_font_and_hot_palette_swap_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let font = PixelFont2d::upload_builtin(&mut renderer, &mut gpu).unwrap();
+    let panel_rgba = generate_ui_frame_rgba8(
+        16,
+        [240, 210, 120, 255],
+        [90, 120, 180, 255],
+        [22, 28, 48, 240],
+    );
+    let panel_tex = renderer
+        .register_rgba8_texture(&mut gpu, "ui_panel", 16, 16, &panel_rgba)
+        .unwrap();
+
+    // Indexed 4x4 character badge for hot team-palette swapping
+    let badge_img = IndexedImage2d {
+        width: 4,
+        height: 4,
+        indices: vec![1; 16],
+    };
+    let pal_crimson = Palette2d {
+        entries: vec![[0, 0, 0, 0], [235, 55, 65, 255]],
+    };
+    let pal_emerald = Palette2d {
+        entries: vec![[0, 0, 0, 0], [45, 225, 115, 255]],
+    };
+    let badge_slot = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "badge_red",
+            4,
+            4,
+            &pal_crimson.bake_rgba8(&badge_img),
+        )
+        .unwrap();
+
+    let panel = NineSlice2d::new(panel_tex, [16, 16], [3, 3, 3, 3]);
+    let mut sprites = Vec::new();
+    let panel_quads = panel.emit_sprites([10.0, 10.0], [140.0, 44.0], 100, &mut sprites);
+    assert_eq!(panel_quads, 9);
+
+    let text_style = TextStyle2d {
+        scale: 1,
+        color: [1.0, 0.96, 0.72, 1.0],
+        align: TextAlign2d::Center,
+        max_width_px: Some(128.0),
+        ..TextStyle2d::default()
+    };
+    let glyph_quads = font.emit_sprites(
+        "PATINA 2D\nENGINE READY!",
+        [16.0, 18.0],
+        &text_style,
+        200,
+        &mut sprites,
+    );
+    assert!(glyph_quads >= 30);
+
+    let mut badge = Sprite2d::new(badge_slot, [70.0, 62.0], [20.0, 20.0]);
+    badge.layer = Layer2d::UI;
+    badge.stable_id = 900;
+    sprites.push(badge);
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Render with crimson team palette
+    let (tex_red, stats_red) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let rgba_red = gpu.readback_rgba8(tex_red).unwrap();
+    // Crisp golden outer border at top-left corner (10, 10)
+    assert_eq!(pixel(&rgba_red, 10, 10), [240, 210, 120, 255]);
+    // Badge center at (80, 72) is crimson!
+    assert_eq!(pixel(&rgba_red, 80, 72), [235, 55, 65, 255]);
+    // Count bright golden text glyph pixels inside panel interior (16..144, 16..50)
+    let mut bright_glyph_px = 0u32;
+    for y in 16..50 {
+        for x in 16..144 {
+            let p = pixel(&rgba_red, x, y);
+            if p[0] > 220 && p[1] > 200 {
+                bright_glyph_px += 1;
+            }
+        }
+    }
+    assert!(
+        bright_glyph_px > 120,
+        "expected > 120 crisp pixel-font glyph pixels inside 9-slice panel, got {bright_glyph_px}"
+    );
+
+    // 2. Hot-swap badge texture to emerald palette WITHOUT changing `badge_slot` or `sprites`!
+    renderer
+        .replace_rgba8_texture(
+            &mut gpu,
+            badge_slot,
+            "badge_emerald",
+            4,
+            4,
+            &pal_emerald.bake_rgba8(&badge_img),
+        )
+        .unwrap();
+    let (tex_green, _) = renderer.render(&mut gpu, &cam, &sprites, None).unwrap();
+    let rgba_green = gpu.readback_rgba8(tex_green).unwrap();
+    assert_eq!(pixel(&rgba_green, 80, 72), [45, 225, 115, 255]);
+    // Panel corner untouched
+    assert_eq!(pixel(&rgba_green, 10, 10), [240, 210, 120, 255]);
+    eprintln!(
+        "[gpu_2d_proof] ui_text_palette_ok: draws={} glyph_px={} red={:?} -> emerald={:?}",
+        stats_red.sprite_draw_calls,
+        bright_glyph_px,
+        pixel(&rgba_red, 80, 72),
+        pixel(&rgba_green, 80, 72)
+    );
+
+    // 3. Clean teardown: zero leaked GPU handles (including replaced crimson texture!)
     renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");

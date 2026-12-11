@@ -18,7 +18,9 @@ pub mod camera;
 pub mod lighting;
 pub mod renderer;
 pub mod sort_key;
+pub mod text;
 pub mod tilemap;
+pub mod ui;
 
 pub use camera::{Camera2d, Camera2dUniform, ResolvedCamera2d};
 pub use lighting::{
@@ -28,4 +30,9 @@ pub use lighting::{
 };
 pub use renderer::{FrameStats2d, Renderer2d, Renderer2dConfig, SPRITE_TABLE_SLOTS, Sprite2d};
 pub use sort_key::{Layer2d, SortKey2d};
+pub use text::{
+    FONT_ADVANCE_X, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_CELL_H, FONT_CELL_W, FONT_LINE_HEIGHT,
+    PixelFont2d, TextAlign2d, TextStyle2d,
+};
 pub use tilemap::{TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TilemapChunk2d};
+pub use ui::{IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8};

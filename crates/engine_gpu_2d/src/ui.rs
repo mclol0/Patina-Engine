@@ -1,0 +1,239 @@
+//! Crisp 9-slice 2D UI panels ([`NineSlice2d`]) and deterministic indexed/RGBA8 palette swaps
+//! ([`Palette2d`], [`IndexedImage2d`]).
+
+use engine_gpu::{BlendMode, TextureSlotHandle};
+
+use crate::renderer::Sprite2d;
+use crate::sort_key::Layer2d;
+
+/// Crisp 9-slice 2D panel emitter (`[left, top, right, bottom]` border insets in texels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NineSlice2d {
+    /// Registered panel texture slot in [`crate::Renderer2d`].
+    pub texture: TextureSlotHandle,
+    /// Full texture dimensions `(width, height)` in pixels.
+    pub tex_size_px: [u32; 2],
+    /// Unstretched corner/edge border insets `[left, top, right, bottom]` in pixels.
+    pub border_px: [u32; 4],
+    /// Linear RGBA tint multiplier.
+    pub tint: [f32; 4],
+    /// Render layer (default [`Layer2d::UI`]).
+    pub layer: Layer2d,
+    /// Blend pipeline (default [`BlendMode::AlphaBlend`]).
+    pub blend: BlendMode,
+}
+
+impl NineSlice2d {
+    /// Creates a 9-slice panel descriptor on [`Layer2d::UI`] with white tint.
+    #[must_use]
+    pub const fn new(
+        texture: TextureSlotHandle,
+        tex_size_px: [u32; 2],
+        border_px: [u32; 4],
+    ) -> Self {
+        Self {
+            texture,
+            tex_size_px,
+            border_px,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            layer: Layer2d::UI,
+            blend: BlendMode::AlphaBlend,
+        }
+    }
+
+    /// Emits up to 9 exact UV-sliced [`Sprite2d`] quads covering `(pos_px, size_px)` with zero
+    /// corner distortion. Returns the number of emitted quads.
+    pub fn emit_sprites(
+        &self,
+        pos_px: [f32; 2],
+        size_px: [f32; 2],
+        base_id: u64,
+        out: &mut Vec<Sprite2d>,
+    ) -> u32 {
+        let tw = f32::from(u16::try_from(self.tex_size_px[0].max(1)).unwrap_or(16));
+        let th = f32::from(u16::try_from(self.tex_size_px[1].max(1)).unwrap_or(16));
+        let w = size_px[0].max(0.0);
+        let h = size_px[1].max(0.0);
+        if w <= 0.0 || h <= 0.0 {
+            return 0;
+        }
+
+        let b_l = f32::from(u16::try_from(self.border_px[0]).unwrap_or(0));
+        let b_t = f32::from(u16::try_from(self.border_px[1]).unwrap_or(0));
+        let b_r = f32::from(u16::try_from(self.border_px[2]).unwrap_or(0));
+        let b_b = f32::from(u16::try_from(self.border_px[3]).unwrap_or(0));
+
+        // Clamp drawn border widths gracefully when panel is smaller than left+right / top+bottom.
+        let scale_x = if b_l + b_r > w && (b_l + b_r) > 0.0 {
+            w / (b_l + b_r)
+        } else {
+            1.0
+        };
+        let scale_y = if b_t + b_b > h && (b_t + b_b) > 0.0 {
+            h / (b_t + b_b)
+        } else {
+            1.0
+        };
+        let dl = b_l * scale_x;
+        let dr = b_r * scale_x;
+        let dt = b_t * scale_y;
+        let db = b_b * scale_y;
+
+        let xs = [pos_px[0], pos_px[0] + dl, pos_px[0] + w - dr, pos_px[0] + w];
+        let ys = [pos_px[1], pos_px[1] + dt, pos_px[1] + h - db, pos_px[1] + h];
+        let us = [0.0, (b_l / tw).min(1.0), (1.0 - b_r / tw).max(0.0), 1.0];
+        let vs = [0.0, (b_t / th).min(1.0), (1.0 - b_b / th).max(0.0), 1.0];
+
+        let mut emitted = 0u32;
+        for row in 0..3 {
+            let qh = ys[row + 1] - ys[row];
+            if qh <= 0.0 {
+                continue;
+            }
+            for col in 0..3 {
+                let qw = xs[col + 1] - xs[col];
+                if qw <= 0.0 {
+                    continue;
+                }
+                let mut sp = Sprite2d::new(self.texture, [xs[col], ys[row]], [qw, qh]);
+                sp.uv_rect = [us[col], vs[row], us[col + 1], vs[row + 1]];
+                sp.tint = self.tint;
+                sp.layer = self.layer;
+                sp.blend = self.blend;
+                sp.sort_y = pos_px[1];
+                sp.stable_id = base_id.saturating_add(u64::from(emitted));
+                out.push(sp);
+                emitted = emitted.saturating_add(1);
+            }
+        }
+        emitted
+    }
+}
+
+/// Generates a crisp pixel-art beveled UI panel RGBA8 texture (`size x size`, `size >= 6`)
+/// suitable for [`NineSlice2d`] with border inset `[3, 3, 3, 3]`.
+#[must_use]
+pub fn generate_ui_frame_rgba8(
+    size: u32,
+    outer_border: [u8; 4],
+    inner_highlight: [u8; 4],
+    fill: [u8; 4],
+) -> Vec<u8> {
+    let dim = size.max(6);
+    let mut out = vec![0u8; usize::try_from(u64::from(dim) * u64::from(dim) * 4).unwrap_or(0)];
+    for y in 0..dim {
+        for x in 0..dim {
+            let on_outer = x == 0 || y == 0 || x + 1 == dim || y + 1 == dim;
+            let on_inner = !on_outer && (x == 1 || y == 1 || x + 2 == dim || y + 2 == dim);
+            let px = if on_outer {
+                outer_border
+            } else if on_inner {
+                inner_highlight
+            } else {
+                fill
+            };
+            let idx = usize::try_from((y * dim + x) * 4).unwrap_or(0);
+            out[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    out
+}
+
+/// Indexed-color 8-bit 2D sprite image (`0..255` palette indices) for instant team/season swaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedImage2d {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Row-major palette indices (`width * height`).
+    pub indices: Vec<u8>,
+}
+
+/// Color lookup table mapping 8-bit palette indices or exact RGBA8 keys to replacement colors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Palette2d {
+    /// Ordered RGBA8 entries (`index 0` is typically transparent `[0, 0, 0, 0]`).
+    pub entries: Vec<[u8; 4]>,
+}
+
+impl Palette2d {
+    /// Bakes an [`IndexedImage2d`] into tightly packed RGBA8 pixels ready for
+    /// [`crate::Renderer2d::register_rgba8_texture`] or [`crate::Renderer2d::replace_rgba8_texture`].
+    #[must_use]
+    pub fn bake_rgba8(&self, img: &IndexedImage2d) -> Vec<u8> {
+        let count = usize::try_from(u64::from(img.width).saturating_mul(u64::from(img.height)))
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(count.saturating_mul(4));
+        for i in 0..count {
+            let idx = usize::from(img.indices.get(i).copied().unwrap_or(0));
+            let color = self.entries.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            out.extend_from_slice(&color);
+        }
+        out
+    }
+
+    /// Remaps exact source RGBA8 colors to destination colors (preserving unmapped pixels).
+    #[must_use]
+    pub fn remap_rgba8(src_rgba8: &[u8], mappings: &[([u8; 4], [u8; 4])]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(src_rgba8.len());
+        for px in src_rgba8.as_chunks::<4>().0 {
+            let mapped = mappings
+                .iter()
+                .find_map(|&(from, to)| (from == *px).then_some(to))
+                .unwrap_or(*px);
+            out.extend_from_slice(&mapped);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nine_slice_emits_9_non_overlapping_uv_sliced_quads() {
+        let ns = NineSlice2d::new(TextureSlotHandle::invalid(), [16, 16], [3, 3, 3, 3]);
+        let mut sprites = Vec::new();
+        let count = ns.emit_sprites([10.0, 20.0], [100.0, 40.0], 500, &mut sprites);
+        assert_eq!(count, 9);
+        // Top-left corner is exact 3x3 px with UVs [0..3/16, 0..3/16]
+        assert_eq!(sprites[0].pos_px, [10.0, 20.0]);
+        assert_eq!(sprites[0].size_px, [3.0, 3.0]);
+        assert_eq!(sprites[0].uv_rect, [0.0, 0.0, 3.0 / 16.0, 3.0 / 16.0]);
+        // Center fill is 94x34 px
+        assert_eq!(sprites[4].pos_px, [13.0, 23.0]);
+        assert_eq!(sprites[4].size_px, [94.0, 34.0]);
+        // Bottom-right corner is exact 3x3 px at [107, 57]
+        assert_eq!(sprites[8].pos_px, [107.0, 57.0]);
+        assert_eq!(sprites[8].size_px, [3.0, 3.0]);
+    }
+
+    #[test]
+    fn palette_baking_and_rgba_remapping_swap_colors_deterministically() {
+        let img = IndexedImage2d {
+            width: 2,
+            height: 1,
+            indices: vec![1, 2],
+        };
+        let team_red = Palette2d {
+            entries: vec![[0, 0, 0, 0], [220, 40, 40, 255], [255, 220, 80, 255]],
+        };
+        let team_blue = Palette2d {
+            entries: vec![[0, 0, 0, 0], [40, 120, 240, 255], [160, 240, 255, 255]],
+        };
+        let red_px = team_red.bake_rgba8(&img);
+        let blue_px = team_blue.bake_rgba8(&img);
+        assert_eq!(&red_px[0..4], &[220, 40, 40, 255]);
+        assert_eq!(&blue_px[0..4], &[40, 120, 240, 255]);
+        let remapped = Palette2d::remap_rgba8(
+            &red_px,
+            &[
+                ([220, 40, 40, 255], [40, 120, 240, 255]),
+                ([255, 220, 80, 255], [160, 240, 255, 255]),
+            ],
+        );
+        assert_eq!(remapped, blue_px);
+    }
+}
