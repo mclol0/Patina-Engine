@@ -9,7 +9,8 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
-- **Disk (`df -h /`), Slice D + P1-A/P1-D push:** 68% used (292G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.9 GiB: 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.5 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
+- **Disk (`df -h /`), gap specs 2A–2C push:** 68% used (291G free) before cleanup, 67% (294G free) after. `tools/cleanup_build_junk.py` removed 2.8 GiB: 687 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 18 MiB of `target/debug/examples` and 2.1 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
+- **Disk, Slice D + P1-A/P1-D push:** 68% used (292G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 1.9 GiB: 366 MiB of `wasm32-unknown-unknown`/`wasm32-wasip1` intermediates (browser and wasmtime checks had passed), 12 MiB of `target/debug/examples` and 1.5 GiB of stale `target/debug/deps` artifacts. `target/net-probe` and `target/release` were kept.
 - **Disk, Slice C push:** 68% before, 67% after; 4.0 GiB removed.
 
 ### Done in this batch
@@ -122,14 +123,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - A new `test-hooks` feature (never shipped) lets `net_echo` stall a stream mid-message.
       - In `browser_transports.mjs`, an idle stream outlives a 400 ms deadline, and ten stalled streams are all cancelled in both browsers.
       - **`net_echo` now builds with `--features test-hooks`.**
+18. **Gap spec 2B, browser WebSocket reconnect (`0f1c61c`).**
+    - With `auto_reconnect`, the browser `WsClient` reconnects after `compute_backoff_ms` as the native one does, reporting `NetEvent::Reconnecting`. `WsFallbackAdapter::reconnecting_attempt()` exposes the attempt.
+    - The pending timer is owned like the sockets, so `disconnect()` and drop clear it.
+    - Frames queued when a session ends are dropped on both platforms.
+    - Tests: native reconnect-and-drop, plus a browser check in both browsers that also cancels a pending reconnect. The check fails without the cancellation.
+19. **Windows CI fix (`0b651de`).** On the 8a556d0 run, the Windows job failed in `engine_sprite`'s `scene_source_reimport…` hot-reload test. The 4- and 3-pixel test PNGs are both 76 bytes, and hot reload compares mtime and length, so two quick Windows writes with one timestamp went unseen. Reproduced on Linux by giving both writes one time. The test now gives each write its own time.
+    - **Open for the sprite owner:** a real same-length save within one timestamp tick is still missed.
+    - **Rest of the 8a556d0 run:** macOS, Mesa GL/Vulkan, WASI, frame budgets, and every lint/test step up to the web example build passed.
+    - **Browser 2D:** `harbor_menu` failed on apt (infrastructure). `terrain_painter` failed at "Verify primary WebGPU presentation and input" on the hosted runner; it passes locally (WebGPU 3/3, WebGL2 1/1). It is unexplained without job logs.
 
 ### Open, in order
 
-1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; browser WebSocket reconnect (2B) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md` (its socket table is partly done by P0-D). `DedicatedSimHook` (S8) is specified there too.
+1. **Remaining review findings and gap specs.** The P2s from `patina-landed-slices-review-2026-12-11.md`; `DedicatedSimHook` (S8) from `patina-networking-gaps-and-simhook-spec-2026-12-11.md`.
 2. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
 3. **P1 fix specs** for the rest of the engine: `~/WorkDIR/codex-patina/patina-p1-fix-specs-2026-12-11.md`.
 
-**Gaps still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not reconnect, and it does not shed stale datagrams under congestion.
+**Gap still open from Slice C** (also in `docs/networking.md` Known gaps): the browser WebSocket client does not shed stale datagrams under congestion.
 
 **External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
 
