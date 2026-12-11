@@ -1201,8 +1201,43 @@ pub struct QuicClientAdapter {
 }
 
 impl QuicClientAdapter {
-    /// Connects to a native QUIC TLS 1.3 server with mandatory SHA-256 leaf pin verification.
+    /// Connects to a native QUIC TLS 1.3 server with mandatory SHA-256 leaf pin verification,
+    /// blocking until the handshake finishes (at most about 5 s against a silent server).
+    ///
+    /// # Errors
+    /// An invalid config, `quic_handshake_rejected` or `quic_connect_timeout`.
     pub fn connect(config: QuicClientConfig) -> Result<Self, NetError> {
+        let (adapter, ready) = Self::start(config)?;
+        match ready.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(adapter),
+            Ok(Err(reason)) => Err(NetError::Rejected {
+                code: "quic_handshake_rejected",
+                detail: reason,
+            }),
+            // Dropping the adapter stops the handshake.
+            Err(_) => Err(NetError::Rejected {
+                code: "quic_connect_timeout",
+                detail: "QUIC handshake timed out".into(),
+            }),
+        }
+    }
+
+    /// Like [`Self::connect`], but returns at once. The handshake's outcome arrives from
+    /// `poll`: `Connected`, or `Disconnected` with the reason it failed. Until then `send`
+    /// returns `Disconnected`. Dropping or disconnecting the adapter stops the handshake, so a
+    /// [`crate::FallbackClient`] deadline applies natively as in browsers.
+    ///
+    /// # Errors
+    /// Only an invalid config or a failure to start the IO thread.
+    pub fn connect_nonblocking(config: QuicClientConfig) -> Result<Self, NetError> {
+        Self::start(config).map(|(adapter, _ready)| adapter)
+    }
+
+    /// Start the IO thread, which handshakes and then serves the connection. `ready` gets the
+    /// handshake's outcome; a failure is also queued as `Disconnected`.
+    fn start(
+        config: QuicClientConfig,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<Result<(), String>>), NetError> {
         if config.max_datagram_bytes == 0 || config.max_datagram_bytes > MAX_DATAGRAM_BYTES {
             return Err(NetError::PayloadTooLarge {
                 lane: Lane::StateUnreliable,
@@ -1233,13 +1268,24 @@ impl QuicClientAdapter {
         let io_thread = std::thread::Builder::new()
             .name("patina-quic-client".into())
             .spawn(move || {
+                let fail = {
+                    let ready_tx = ready_tx.clone();
+                    let inbound = Arc::clone(&inbound_io);
+                    move |reason: String| {
+                        let _ = ready_tx.send(Err(reason.clone()));
+                        inbound.push_lifecycle(TransportEvent::Disconnected {
+                            peer: PeerId(1),
+                            reason: format!("QUIC connect failed: {reason}"),
+                        });
+                    }
+                };
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
+                        fail(e.to_string());
                         return;
                     }
                 };
@@ -1252,7 +1298,7 @@ impl QuicClientAdapter {
                     let mut endpoint = match quinn::Endpoint::client(bind) {
                         Ok(ep) => ep,
                         Err(e) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
+                            fail(e.to_string());
                             return;
                         }
                     };
@@ -1260,20 +1306,42 @@ impl QuicClientAdapter {
                     let connecting = match endpoint.connect(server_addr, &server_name) {
                         Ok(c) => c,
                         Err(e) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
+                            fail(e.to_string());
                             return;
                         }
                     };
-                    // Bounded inside the runtime, so a silent server cannot outlive connect().
-                    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
-                        Ok(Ok(c)) => c,
-                        Ok(Err(e)) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = ready_tx.send(Err("QUIC handshake timed out".into()));
-                            return;
+                    // Bounded inside the runtime, so a silent server cannot outlive connect(), and
+                    // a disconnect or drop meanwhile stops it at once.
+                    let mut handshake =
+                        std::pin::pin!(tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting));
+                    let conn = loop {
+                        let next = std::future::poll_fn(|cx| {
+                            if let std::task::Poll::Ready(outcome) = handshake.as_mut().poll(cx) {
+                                return std::task::Poll::Ready(Ok(outcome));
+                            }
+                            rx_cmd.poll_recv(cx).map(Err)
+                        })
+                        .await;
+                        match next {
+                            Ok(Ok(Ok(c))) => break c,
+                            Ok(Ok(Err(e))) => {
+                                fail(e.to_string());
+                                return;
+                            }
+                            Ok(Err(_)) => {
+                                fail("QUIC handshake timed out".into());
+                                return;
+                            }
+                            // `send` refuses before the handshake, so nothing else is queued.
+                            Err(Some(IoCmd::Disconnect { reason, .. })) => {
+                                fail(format!("disconnected while connecting: {reason}"));
+                                return;
+                            }
+                            Err(Some(IoCmd::Shutdown) | None) => {
+                                fail("stopped while connecting".into());
+                                return;
+                            }
+                            Err(Some(_)) => {}
                         }
                     };
                     let peer = PeerId(1);
@@ -1348,8 +1416,8 @@ impl QuicClientAdapter {
                 reason: format!("failed to spawn QUIC client thread: {e}"),
             })?;
 
-        match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
-            Ok(Ok(())) => Ok(Self {
+        Ok((
+            Self {
                 peer_id: PeerId(1),
                 max_datagram_bytes: config.max_datagram_bytes,
                 tx_cmd: Some(tx_cmd),
@@ -1361,24 +1429,9 @@ impl QuicClientAdapter {
                     ..TransportStats::default()
                 },
                 io_thread: Some(io_thread),
-            }),
-            Ok(Err(reason)) => {
-                let _ = io_thread.join();
-                Err(NetError::Rejected {
-                    code: "quic_handshake_rejected",
-                    detail: reason,
-                })
-            }
-            Err(_) => {
-                stop.store(true, Ordering::Release);
-                drop(tx_cmd);
-                let _ = io_thread.join();
-                Err(NetError::Rejected {
-                    code: "quic_connect_timeout",
-                    detail: "QUIC handshake timed out".into(),
-                })
-            }
-        }
+            },
+            ready_rx,
+        ))
     }
 }
 
@@ -1881,6 +1934,84 @@ mod tests {
 
     /// Far more reliable messages than the per-peer stream limit, sent at once, all arrive in the
     /// order they were sent, in both directions: each lane is one long-lived stream.
+    /// `connect_nonblocking` returns at once and reports the handshake from `poll`. A client
+    /// dropped or disconnected mid-handshake stops at once instead of waiting out the timeout.
+    #[test]
+    fn a_nonblocking_client_reports_its_handshake_and_stops_when_dropped() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = |addr: String| QuicClientConfig {
+            server_addr: addr,
+            server_name: "localhost".into(),
+            pinned_cert_sha256: loopback_test_credentials().2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        };
+        let started = std::time::Instant::now();
+        let client = QuicClientAdapter::connect_nonblocking(config(
+            silent.local_addr().unwrap().to_string(),
+        ))
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
+        let dropping = std::time::Instant::now();
+        drop(client);
+        assert!(
+            dropping.elapsed() < Duration::from_secs(1),
+            "drop waited {:?}",
+            dropping.elapsed()
+        );
+
+        let mut client = QuicClientAdapter::connect_nonblocking(config(
+            silent.local_addr().unwrap().to_string(),
+        ))
+        .unwrap();
+        assert!(
+            client
+                .send(PeerId(1), Lane::ControlReliable, b"early")
+                .is_err()
+        );
+        client.disconnect(PeerId(1), "gave up");
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while events.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no disconnect");
+            client.poll(0, &mut events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&events[..], [TransportEvent::Disconnected { reason, .. }] if reason.contains("gave up")),
+            "{events:?}"
+        );
+
+        let (cert_der, key_der, _) = loopback_test_credentials();
+        let mut server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut client =
+            QuicClientAdapter::connect_nonblocking(config(server.local_addr().to_string()))
+                .unwrap();
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while events.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            let mut ignored = Vec::new();
+            server.poll(0, &mut ignored);
+            client.poll(0, &mut events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&events[..], [TransportEvent::Connected { .. }]),
+            "{events:?}"
+        );
+        client
+            .send(PeerId(1), Lane::ControlReliable, b"hello")
+            .unwrap();
+    }
+
     /// A datagram burst that fills the send queue cannot crowd out reliable messages: the
     /// datagrams past the queue's share are refused, and every reliable send still succeeds.
     #[test]

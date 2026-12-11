@@ -21,8 +21,7 @@ use crate::ws_adapter::{WsFallbackAdapter, WsServerAdapter, WsServerConfig};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// How long the whole check may take. The native QUIC client gives up on a silent server after
-/// its 5 s handshake timeout, so most of this is that wait.
+/// How long the whole check may take. About 3 s of it is the fallback deadline.
 const CHECK_DEADLINE: Duration = Duration::from_secs(20);
 /// Ticks of input sent after the player is welcomed.
 const INPUT_TICKS: u64 = 30;
@@ -54,8 +53,8 @@ fn check_error(code: &'static str, detail: impl Into<String>) -> NetError {
     }
 }
 
-/// Run the check on loopback; see the module docs. Takes about 6 s, most of it the QUIC client
-/// waiting out its handshake timeout against the silent port.
+/// Run the check on loopback; see the module docs. Takes about 3.5 s, most of it
+/// [`FallbackClient`]'s deadline running out against the silent port.
 ///
 /// # Errors
 /// `fallback_check_*` codes when a socket cannot bind, the player is never welcomed, or no state
@@ -94,7 +93,8 @@ pub fn run_fallback_session_check() -> Result<FallbackSessionCheckReport, NetErr
         .local_addr()
         .map_err(|e| check_error("fallback_check_bind", e.to_string()))?;
     let pin = loopback_test_credentials().2;
-    let primary = QuicClientAdapter::connect(QuicClientConfig {
+    // Non-blocking, so the fallback deadline applies as it does in browsers.
+    let primary = QuicClientAdapter::connect_nonblocking(QuicClientConfig {
         server_addr: silent_addr.to_string(),
         server_name: "localhost".into(),
         pinned_cert_sha256: pin,
@@ -228,10 +228,12 @@ mod tests {
         let report = run_fallback_session_check().unwrap();
         assert!(report.passed, "{report:?}");
         assert!(report.used_fallback);
-        assert!(
-            report.fallback_reason.contains("primary transport failed"),
+        // The deadline, not the 5 s QUIC handshake timeout, moved the player on.
+        assert_eq!(
+            report.fallback_reason, "primary transport did not connect within 3000 ms",
             "{report:?}"
         );
+        assert!(report.welcomed_after_ms < 4_500, "{report:?}");
         assert!(
             matches!(report.peer_security, TransportSecurity::Unencrypted { .. }),
             "{report:?}"

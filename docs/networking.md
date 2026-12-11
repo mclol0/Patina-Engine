@@ -144,7 +144,10 @@ fails before connecting, or has not connected within a deadline
 silently, where the handshake would otherwise hang. `SessionClient` runs over it unchanged:
 the primary's failure is never reported, only the connection that worked. `using_fallback()`,
 `fallback_reason()` and `fallback_after_ms()` say what happened. Once a transport has connected,
-its disconnects are reported normally, and reconnecting is the game's decision.
+its disconnects are reported normally, and reconnecting is the game's decision. Natively, give it
+`QuicClientAdapter::connect_nonblocking`: it returns at once and reports the handshake from
+`poll`, while `QuicClientAdapter::connect` blocks for up to its 5 s handshake timeout, past the
+deadline.
 
 ```rust
 use engine_net::{FallbackClient, SessionClient, DEFAULT_PRIMARY_CONNECT_DEADLINE_MS};
@@ -274,8 +277,9 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
   the loopback WebSocket fallback. The client's QUIC goes to a UDP port that never answers, so
   `FallbackClient` switches to the WebSocket path; the player then completes the session
   handshake and its avatar moves. The report gives the fallback reason, the time to `Welcome`,
-  the player, its avatar, the peer's transport security and the avatar's first and last x. It
-  takes about 6 s, most of it the native QUIC client's 5 s handshake timeout.
+  the player, its avatar, the peer's transport security and the avatar's first and last x. The
+  QUIC client connects without blocking, so the 3 s fallback deadline moves the player on, as
+  in browsers; the check takes about 3.6 s. Studio runs it off the UI thread.
 - **Browser players on a dedicated server (`tools/net_verify/browser_session.mjs`), 2026-12-11:**
   - Starts `patina-net-server` with a browser certificate, a WebTransport path and the loopback
     WebSocket fallback, then opens two pages at once in each browser. Each runs Patina's Wasm
