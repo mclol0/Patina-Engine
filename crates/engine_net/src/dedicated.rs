@@ -415,7 +415,7 @@ impl DedicatedServerHost {
         for event in events {
             match event {
                 TransportEvent::Connected { peer, remote_label } => {
-                    self.sessions.on_connected(peer, remote_label);
+                    self.sessions.on_connected_at(peer, remote_label, now_ms);
                 }
                 TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer),
                 TransportEvent::Message {
@@ -446,6 +446,11 @@ impl DedicatedServerHost {
                     }
                 }
             }
+        }
+        // A connection that never finishes the handshake would hold a transport slot forever.
+        for peer in self.sessions.expire_stalled_handshakes(now_ms) {
+            transport.disconnect(peer, "session handshake timed out");
+            self.cleanup_peer(peer);
         }
         bytes_in
     }
@@ -901,7 +906,7 @@ mod tests {
         assert!(rep.prometheus_text.contains("patina_net_active_peers 1"));
     }
 
-    use crate::session::ClientSession;
+    use crate::session::{ClientSession, DEFAULT_HANDSHAKE_TIMEOUT_MS};
     use crate::traits::{AuthRefusal, ConnectionFacts, TransportSecurity, TransportStats};
 
     /// Hands out scripted events and records what the host sends and disconnects.
@@ -1152,6 +1157,44 @@ mod tests {
         assert_eq!(host.peer_count(), 0);
         assert_eq!(host.sessions.peer_state(PeerId(1)), SessionState::Closed);
         assert!(verify_and_bisect_replay(&host.journal).verified);
+    }
+
+    /// Connections that never finish the handshake are dropped once their deadline passes,
+    /// so they cannot hold every slot; a real player then joins.
+    #[test]
+    fn stalled_handshakes_are_disconnected_and_free_their_slots() {
+        let mut host = DedicatedServerHost::new("stalled", Net::coop().dedicated());
+        let mut t = Scripted {
+            inbound: vec![connected(7), connected(8)],
+            ..Scripted::default()
+        };
+        host.accept_pending_connections(&mut t, 1_000);
+        host.accept_pending_connections(&mut t, 1_000 + DEFAULT_HANDSHAKE_TIMEOUT_MS - 1);
+        assert!(t.disconnected.is_empty(), "dropped before the deadline");
+        host.accept_pending_connections(&mut t, 1_000 + DEFAULT_HANDSHAKE_TIMEOUT_MS);
+        let mut dropped: Vec<_> = t
+            .disconnected
+            .iter()
+            .map(|(p, r)| (p.0, r.as_str()))
+            .collect();
+        dropped.sort_unstable();
+        assert_eq!(
+            dropped,
+            [
+                (7, "session handshake timed out"),
+                (8, "session handshake timed out")
+            ]
+        );
+        assert_eq!(host.sessions.handshake_timeouts, 2);
+        assert_eq!(host.sessions.peer_state(PeerId(7)), SessionState::Closed);
+
+        // A player who completes the handshake in time is never expired.
+        let mut p1 = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
+        assert!(p1.active());
+        host.step(&mut t, 60_000);
+        assert_eq!(host.peer_count(), 1);
+        assert_eq!(t.disconnected.len(), 2);
     }
 
     #[test]

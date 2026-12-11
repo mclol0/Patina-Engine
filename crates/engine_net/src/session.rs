@@ -482,7 +482,14 @@ pub struct ServerPolicy {
     pub allow_unencrypted: bool,
     pub resume_ttl_ms: u64,
     pub rate_policy: PeerRatePolicy,
+    /// How long a connected peer may take to finish the handshake before
+    /// [`ServerSessionManager::expire_stalled_handshakes`] returns it. Without a limit, idle
+    /// connections could hold every transport slot and lock players out.
+    pub handshake_timeout_ms: u64,
 }
+
+/// [`ServerPolicy::handshake_timeout_ms`] by default.
+pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 
 impl Default for ServerPolicy {
     fn default() -> Self {
@@ -498,6 +505,7 @@ impl Default for ServerPolicy {
             allow_unencrypted: false,
             resume_ttl_ms: 120_000,
             rate_policy: PeerRatePolicy::default(),
+            handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
         }
     }
 }
@@ -518,6 +526,9 @@ struct ServerPeerSlot {
     session_id: Option<u64>,
     replication_epoch: u32,
     input_replay: ReplayWindow,
+    /// When the peer connected; `None` until the first handshake sweep sees it, for peers
+    /// added without a time ([`ServerSessionManager::on_connected`]).
+    connected_at_ms: Option<u64>,
 }
 
 /// Why the game refused to place an authenticated player; sent to the client as a `Reject`.
@@ -544,6 +555,8 @@ pub struct ServerSessionManager {
     pub dropped_replays: u64,
     pub dropped_rate_limited: u64,
     pub dropped_malformed: u64,
+    /// Peers returned by [`Self::expire_stalled_handshakes`].
+    pub handshake_timeouts: u64,
 }
 
 impl ServerSessionManager {
@@ -591,6 +604,7 @@ impl ServerSessionManager {
             dropped_replays: 0,
             dropped_rate_limited: 0,
             dropped_malformed: 0,
+            handshake_timeouts: 0,
         }
     }
 
@@ -610,6 +624,40 @@ impl ServerSessionManager {
     }
 
     pub fn on_connected(&mut self, peer: PeerId, remote_label: String) {
+        self.insert_peer(peer, remote_label, None);
+    }
+
+    /// Like [`Self::on_connected`], noting that the peer connected at `now_ms`, from which its
+    /// handshake deadline runs.
+    pub fn on_connected_at(&mut self, peer: PeerId, remote_label: String, now_ms: u64) {
+        self.insert_peer(peer, remote_label, Some(now_ms));
+    }
+
+    /// Remove and return the peers that have not finished the handshake within
+    /// `policy.handshake_timeout_ms` of connecting. The caller disconnects them. A peer added
+    /// without a time starts its deadline at the first call that sees it.
+    pub fn expire_stalled_handshakes(&mut self, now_ms: u64) -> Vec<PeerId> {
+        let timeout = self.policy.handshake_timeout_ms;
+        let mut expired = Vec::new();
+        for (peer, slot) in &mut self.peers {
+            if slot.state == SessionState::Active {
+                continue;
+            }
+            let since = *slot.connected_at_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= timeout {
+                expired.push(*peer);
+            }
+        }
+        for peer in &expired {
+            self.on_disconnected(*peer);
+        }
+        self.handshake_timeouts = self
+            .handshake_timeouts
+            .saturating_add(u64::try_from(expired.len()).unwrap_or(u64::MAX));
+        expired
+    }
+
+    fn insert_peer(&mut self, peer: PeerId, remote_label: String, connected_at_ms: Option<u64>) {
         self.peers.insert(
             peer,
             ServerPeerSlot {
@@ -619,6 +667,7 @@ impl ServerSessionManager {
                 session_id: None,
                 replication_epoch: 0,
                 input_replay: ReplayWindow::new(),
+                connected_at_ms,
             },
         );
     }

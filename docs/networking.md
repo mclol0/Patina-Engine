@@ -118,6 +118,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
 5. Inputs then arrive as sequenced `InputFrame`s through a replay window. Snapshots go out as
    `StateDelta` messages stamped with the epoch and a sequence number, which the client checks.
 
+A connected peer has `ServerPolicy::handshake_timeout_ms` (5 s by default) to be welcomed. The
+host then disconnects it with "session handshake timed out", so idle connections cannot hold the
+transport's slots and lock players out.
+
 A refused peer gets a `Reject` and is disconnected with the reason
 `rejected: <code>: <detail>`, because some transports drop unsent data when they close.
 

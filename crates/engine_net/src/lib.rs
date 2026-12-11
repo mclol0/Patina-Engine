@@ -98,8 +98,9 @@ pub use schema_manifest::{
     SchemaFieldSpec, SchemaManifest, inspect_input_packet, inspect_snapshot_packet,
 };
 pub use session::{
-    AssignRefusal, ClientInboundOutcome, ClientSession, ClockSync, RejectCode,
-    ServerInboundOutcome, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
+    AssignRefusal, ClientInboundOutcome, ClientSession, ClockSync, DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    RejectCode, ServerInboundOutcome, ServerPolicy, ServerSessionManager, SessionMessage,
+    SessionState,
 };
 pub use session_client::{SessionClient, SessionEvent, SessionTarget};
 pub use sim_transport::{LinkCondition, NetProfile, SimulatedEndpoint, SimulatedLink};
