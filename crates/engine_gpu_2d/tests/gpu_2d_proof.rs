@@ -12,9 +12,9 @@ use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
     Bone2d, BoneChannel2d, BoneTransform2d, Camera2d, IndexedImage2d, Layer2d, Lighting2dSettings,
     NineSlice2d, Palette2d, PixelFont2d, PointLight2d, Renderer2d, Renderer2dConfig, Rig2d,
-    RigBlender2d, RigClip2d, Sprite2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
-    TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d, generate_ui_frame_rgba8,
-    solve_two_bone_ik_2d,
+    RigBlender2d, RigClip2d, Spline2d, SplineTerrainStyle2d, Sprite2d, SpriteAttachment2d,
+    SpriteSwapOverride2d, SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d,
+    TwoBoneIk2d, emit_spline_terrain_sprites, generate_ui_frame_rgba8, solve_two_bone_ik_2d,
 };
 
 const W: u32 = 160;
@@ -857,6 +857,131 @@ fn rig_2d_skeletal_ik_crossfade_and_sprite_swap_live() {
     eprintln!(
         "[gpu_2d_proof] rig2d_ok: draws={} crossfade_diff={} ik_err={:.4}px ruby_swapped_px={}",
         rest_stats.sprite_draw_calls, crossfade_diff, ik_res.residual_error_px, ruby_swapped_px
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D spline terrain & hill shadow proof"
+)]
+fn spline_2d_terrain_and_hill_shadows_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [120, 130, 150, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let solid = |r: u8, g: u8, b: u8| [r, g, b, 255].repeat(16);
+    let dirt_slot = renderer
+        .register_rgba8_texture(&mut gpu, "hill_dirt", 4, 4, &solid(110, 74, 52))
+        .unwrap();
+    let grass_slot = renderer
+        .register_rgba8_texture(&mut gpu, "hill_grass", 4, 4, &solid(64, 210, 88))
+        .unwrap();
+    let sky_slot = renderer
+        .register_rgba8_texture(&mut gpu, "hill_backdrop", 4, 4, &solid(180, 185, 200))
+        .unwrap();
+
+    // Rolling 2D hill cresting at x=80, y=30 with valleys at left (y=72) and right (y=72)
+    let hill = Spline2d::open(vec![
+        [0.0, 72.0],
+        [40.0, 62.0],
+        [80.0, 30.0],
+        [120.0, 62.0],
+        [160.0, 72.0],
+    ]);
+    let samples = hill.sample_polyline(8);
+    let occluders = Spline2d::extract_shadow_segments(&samples, 16);
+    assert!(!occluders.is_empty());
+
+    let mut sprites = Vec::new();
+    let mut backdrop = Sprite2d::new(sky_slot, [0.0, 0.0], [160.0, 90.0]);
+    backdrop.layer = Layer2d::GROUND;
+    backdrop.blend = BlendMode::Opaque;
+    backdrop.stable_id = 1;
+    sprites.push(backdrop);
+
+    let emitted = emit_spline_terrain_sprites(
+        &samples,
+        &SplineTerrainStyle2d {
+            fill_texture: dirt_slot,
+            cap_texture: grass_slot,
+            fill_column_width_px: 2.0,
+            fill_bottom_y_px: 90.0,
+            cap_thickness_px: 5.0,
+            fill_tint: [1.0, 1.0, 1.0, 1.0],
+            cap_tint: [1.0, 1.0, 1.0, 1.0],
+            layer: Layer2d::ACTORS,
+            sort_y: 45.0,
+        },
+        100,
+        &mut sprites,
+    );
+    assert!(emitted > 80);
+
+    // Put a warm sun/lantern on the LEFT valley at (36, 52): left side illuminates brightly while
+    // the extracted hill-crest ShadowSegment2d blocks rays from reaching the RIGHT valley (124, 52)!
+    let lighting = Lighting2dSettings {
+        ambient_rgb: [0.16, 0.18, 0.24],
+        lights: vec![PointLight2d {
+            pos_px: [36.0, 52.0],
+            radius_px: 135.0,
+            color_rgb: [1.0, 0.90, 0.72],
+            intensity: 1.6,
+        }],
+        occluders,
+    };
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    let (tex, stats) = renderer
+        .render(&mut gpu, &cam, &sprites, Some(&lighting))
+        .unwrap();
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+
+    // Left valley above ground (42, 48) is directly lit; right valley behind crest (118, 52) is shadowed!
+    let left_lit = pixel(&rgba, 42, 48);
+    let right_shadow = pixel(&rgba, 118, 52);
+    assert!(
+        left_lit[0] > right_shadow[0].saturating_add(90),
+        "hill spline shadow occluder must cast crisp 2D shadow onto right valley: left={left_lit:?} right={right_shadow:?}"
+    );
+    // Hill crest grass cap near (80, 30) is visibly green!
+    let crest_grass = pixel(&rgba, 80, 30);
+    assert!(
+        crest_grass[1] > crest_grass[0] && crest_grass[1] > crest_grass[2],
+        "curved hill crest must render green grass cap ribbon, got {crest_grass:?}"
+    );
+    // Deep subsurface dirt fill inside hill (80, 72) is darker warm brown!
+    let dirt_fill = pixel(&rgba, 80, 72);
+    assert!(
+        dirt_fill[0] >= dirt_fill[2],
+        "hill interior must render subsurface dirt fill, got {dirt_fill:?}"
+    );
+    eprintln!(
+        "[gpu_2d_proof] spline2d_ok: draws={} sprites={} left_lit={left_lit:?} right_shadow={right_shadow:?} crest={crest_grass:?}",
+        stats.sprite_draw_calls, stats.sprite_count
     );
 
     renderer.destroy(&mut gpu).unwrap();

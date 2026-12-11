@@ -21,6 +21,7 @@ pub mod particles;
 pub mod renderer;
 pub mod rig;
 pub mod sort_key;
+pub mod spline;
 pub mod text;
 pub mod tilemap;
 pub mod ui;
@@ -42,6 +43,10 @@ pub use rig::{
     lerp_angle_rad, solve_two_bone_ik_2d,
 };
 pub use sort_key::{Layer2d, SortKey2d};
+pub use spline::{
+    Spline2d, SplineRibbonStyle2d, SplineSample2d, SplineTerrainStyle2d,
+    emit_spline_ribbon_sprites, emit_spline_terrain_sprites,
+};
 pub use text::{
     FONT_ADVANCE_X, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_CELL_H, FONT_CELL_W, FONT_LINE_HEIGHT,
     PixelFont2d, TextAlign2d, TextStyle2d,
