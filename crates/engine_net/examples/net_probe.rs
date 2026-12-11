@@ -94,6 +94,23 @@ mod probe {
             Ok(WtProbe { adapter })
         }
 
+        /// Like `new`, with `stream_read_timeout_ms` for incoming reliable messages.
+        pub fn new_with_stream_timeout(
+            url: String,
+            pin_hex: String,
+            stream_read_timeout_ms: u32,
+        ) -> Result<WtProbe, JsValue> {
+            let pin = CertSha256Pin::from_hex(&pin_hex).map_err(to_js)?;
+            let adapter = WebTransportAdapter::connect(WebTransportConfig {
+                url,
+                cert_pins: vec![pin],
+                stream_read_timeout_ms: u64::from(stream_read_timeout_ms),
+                ..WebTransportConfig::default()
+            })
+            .map_err(to_js)?;
+            Ok(WtProbe { adapter })
+        }
+
         /// Send `payload` on lane `lane` (0..=3) to the server.
         pub fn send(&mut self, lane: u8, payload: &[u8]) -> Result<(), JsValue> {
             send(&mut self.adapter, lane, payload)

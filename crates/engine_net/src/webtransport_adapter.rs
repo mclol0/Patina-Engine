@@ -74,6 +74,18 @@ pub struct WebTransportConfig {
     /// Most unreliable datagrams the browser may hold unsent (at least 4). Past it, new datagrams
     /// are dropped as stale and counted in `packets_dropped_stale`.
     pub max_send_queue: usize,
+    /// How long an incoming reliable message may take to arrive once its first byte has, before
+    /// its stream is cancelled (clamped to `100..=60_000` ms). A stream idle between messages is
+    /// never timed out: each reliable lane is one long-lived stream.
+    #[serde(default = "default_stream_read_timeout_ms")]
+    pub stream_read_timeout_ms: u64,
+}
+
+/// The server's per-message read deadline, so both ends give a stalled message the same time.
+pub const DEFAULT_STREAM_READ_TIMEOUT_MS: u64 = 5_000;
+
+fn default_stream_read_timeout_ms() -> u64 {
+    DEFAULT_STREAM_READ_TIMEOUT_MS
 }
 
 impl Default for WebTransportConfig {
@@ -83,6 +95,7 @@ impl Default for WebTransportConfig {
             cert_pins: Vec::new(),
             max_datagram_bytes: MAX_DATAGRAM_BYTES,
             max_send_queue: 64,
+            stream_read_timeout_ms: DEFAULT_STREAM_READ_TIMEOUT_MS,
         }
     }
 }
@@ -270,6 +283,7 @@ mod browser {
         shared: Arc<Mutex<SharedWtQueues>>,
         remote_label: String,
         max_datagram_bytes: usize,
+        stream_read_timeout: web_time::Duration,
     ) {
         let wt: JsValue = wt.into();
         spawn_local(async move {
@@ -330,7 +344,11 @@ mod browser {
                     max_datagram_bytes,
                 ));
             }
-            spawn_local(read_incoming_streams(wt.clone(), Arc::clone(&shared)));
+            spawn_local(read_incoming_streams(
+                wt.clone(),
+                Arc::clone(&shared),
+                stream_read_timeout,
+            ));
             let reason = match get(&wt, "closed") {
                 Ok(closed) => match settle(closed).await {
                     Ok(info) => format!(
@@ -408,7 +426,11 @@ mod browser {
         }
     }
 
-    async fn read_incoming_streams(wt: JsValue, shared: Arc<Mutex<SharedWtQueues>>) {
+    async fn read_incoming_streams(
+        wt: JsValue,
+        shared: Arc<Mutex<SharedWtQueues>>,
+        stream_read_timeout: web_time::Duration,
+    ) {
         let Ok(reader) =
             get(&wt, "incomingUnidirectionalStreams").and_then(|s| call(&s, "getReader", None))
         else {
@@ -424,24 +446,90 @@ mod browser {
             let slots = Rc::clone(&slots);
             let shared = Arc::clone(&shared);
             spawn_local(async move {
-                read_messages(&stream, &shared).await;
+                read_messages(&stream, &shared, stream_read_timeout).await;
                 slots.release();
             });
         }
     }
 
+    enum StreamRead {
+        Chunk(JsValue),
+        /// The stream ended or failed.
+        End,
+        TimedOut,
+    }
+
+    /// One `reader.read()`, given up at `deadline`. The timer is cleared once either settles.
+    async fn read_before(reader: &JsValue, deadline: web_time::Instant) -> StreamRead {
+        let remaining = deadline.saturating_duration_since(web_time::Instant::now());
+        if remaining.is_zero() {
+            return StreamRead::TimedOut;
+        }
+        let Ok(read) = call(reader, "read", None).and_then(|p| p.dyn_into::<Promise>()) else {
+            return StreamRead::End;
+        };
+        let ms = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let timed_out = JsValue::from_str("patina-stream-read-deadline");
+        let global = js_sys::global();
+        let timer_id = Rc::new(RefCell::new(None::<JsValue>));
+        let timer = Promise::new(&mut |resolve, _reject| {
+            // setTimeout(resolve, ms, marker): no Rust closure, so nothing to outlive.
+            if let Ok(set_timeout) =
+                get(&global, "setTimeout").and_then(|f| f.dyn_into::<Function>())
+            {
+                let args = js_sys::Array::of3(&resolve, &JsValue::from(ms), &timed_out);
+                if let Ok(id) = Reflect::apply(&set_timeout, &global, &args) {
+                    *timer_id.borrow_mut() = Some(id);
+                }
+            }
+        });
+        // `race` subscribes to the read too, so a read that rejects after losing is handled.
+        let outcome = JsFuture::from(Promise::race(&js_sys::Array::of2(&read, &timer))).await;
+        if let Some(id) = timer_id.borrow_mut().take() {
+            let _ = call(&global, "clearTimeout", Some(&id));
+        }
+        match outcome {
+            Ok(value) if value == timed_out => StreamRead::TimedOut,
+            Ok(result) => match get(&result, "done").map(|d| d.as_bool()) {
+                Ok(Some(false)) => get(&result, "value").map_or(StreamRead::End, StreamRead::Chunk),
+                _ => StreamRead::End,
+            },
+            Err(_) => StreamRead::End,
+        }
+    }
+
     /// Read a stream's `[lane][len u32 LE][payload]` messages until it ends, queueing each as it
-    /// completes. A malformed or oversized message cancels the rest of the stream.
-    async fn read_messages(stream: &JsValue, shared: &Mutex<SharedWtQueues>) {
+    /// completes. A malformed or oversized message cancels the rest of the stream, and so does a
+    /// message not complete `timeout` after its first byte. Between messages the stream may idle.
+    async fn read_messages(
+        stream: &JsValue,
+        shared: &Mutex<SharedWtQueues>,
+        timeout: web_time::Duration,
+    ) {
         let Ok(reader) = call(stream, "getReader", None) else {
             return;
         };
         let mut bytes: Vec<u8> = Vec::new();
+        // Set while a message is partly read.
+        let mut deadline: Option<web_time::Instant> = None;
         loop {
-            let chunk = match read(&reader).await {
-                Ok(Some(chunk)) => chunk,
+            let next = match deadline {
+                None => match read(&reader).await {
+                    Ok(Some(chunk)) => StreamRead::Chunk(chunk),
+                    Ok(None) | Err(_) => StreamRead::End,
+                },
+                Some(deadline) => read_before(&reader, deadline).await,
+            };
+            let chunk = match next {
+                StreamRead::Chunk(chunk) => chunk,
                 // Leftover bytes at the end are a truncated message; drop them.
-                Ok(None) | Err(_) => return,
+                StreamRead::End => return,
+                StreamRead::TimedOut => {
+                    let _ = call(&reader, "cancel", None);
+                    return;
+                }
             };
             let Ok(chunk) = chunk.dyn_into::<Uint8Array>() else {
                 let _ = call(&reader, "cancel", None);
@@ -466,10 +554,17 @@ mod browser {
                 let rest = bytes.split_off(RELIABLE_HEADER_BYTES + len);
                 let payload = bytes.split_off(RELIABLE_HEADER_BYTES);
                 bytes = rest;
+                // The next message, if it has started, gets its own full time.
+                deadline = None;
                 if !push_reliable(shared, lane, payload).await {
                     let _ = call(&reader, "cancel", None);
                     return;
                 }
+            }
+            if bytes.is_empty() {
+                deadline = None;
+            } else if deadline.is_none() {
+                deadline = Some(web_time::Instant::now() + timeout);
             }
         }
     }
@@ -768,6 +863,7 @@ impl WebTransportAdapter {
             Arc::clone(&shared),
             config.url.clone(),
             config.max_datagram_bytes,
+            web_time::Duration::from_millis(config.stream_read_timeout_ms.clamp(100, 60_000)),
         );
 
         Ok(Self {

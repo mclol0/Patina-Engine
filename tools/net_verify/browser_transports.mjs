@@ -15,6 +15,9 @@
 //    dropping the adapter without closing it, or a refused origin.
 // 7. A page from an origin the server does not allow cannot connect over either transport: the
 //    WebTransport CONNECT and the WebSocket upgrade both get 403.
+// 8. WebTransport read deadlines: an idle lane stream survives past the deadline, and streams the
+//    server stalls mid-message are cancelled (more than the stream slots), so the session goes
+//    on working.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
 import assert from 'node:assert/strict';
@@ -213,6 +216,48 @@ async function sessionInPage({transport, port, wsPort, pin}) {
     return out;
 }
 
+// WebTransport read deadlines, with a 400 ms limit: a lane stream idle longer than that between
+// messages lives on, while streams the server stalls partway through a message are cancelled,
+// more of them than the eight incoming stream slots, and the session keeps working.
+async function deadlineInPage({port, pin}) {
+    const wasm = await import('/net_probe.js');
+    await wasm.default();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const events = [];
+    const probe = wasm.WtProbe.new_with_stream_timeout(`https://127.0.0.1:${port}/patina`, pin, 400);
+    const pumping = setInterval(() => { for (const e of probe.poll()) events.push(e); }, 5);
+    const text = e => new TextDecoder().decode(e.payload);
+    const waitFor = async (predicate, label) => {
+        for (let i = 0; i < 300; i++) {
+            if (predicate()) return;
+            await sleep(20);
+        }
+        throw Error('page timed out waiting for ' + label);
+    };
+    const echoed = message => events.some(e => e.kind === 'message' && e.lane === 0 && text(e) === message);
+    const out = {};
+    try {
+        await waitFor(() => events.some(e => e.kind === 'connected'), 'connected');
+        probe.send(0, new TextEncoder().encode('idle-1'));
+        await waitFor(() => echoed('idle-1'), 'the first echo');
+        await sleep(600);
+        probe.send(0, new TextEncoder().encode('idle-2'));
+        await waitFor(() => echoed('idle-2'), 'an echo on the stream idle past the deadline');
+        out.idleStreamSurvived = true;
+        for (let i = 0; i < 10; i++) probe.send(0, new TextEncoder().encode('stall'));
+        await sleep(2000);
+        probe.send(0, new TextEncoder().encode('after-stalls'));
+        await waitFor(() => echoed('after-stalls'), 'an echo after the stalled streams');
+        out.echoAfterStalls = true;
+    } finally {
+        clearInterval(pumping);
+        out.disconnects = events.filter(e => e.kind === 'disconnected').map(e => e.detail);
+        out.stalledMessagesDelivered = events.filter(e => e.kind === 'message' && e.lane === 1).length;
+        probe.disconnect();
+    }
+    return out;
+}
+
 // Both transports from a page whose origin the server does not allow.
 async function refusedInPage({port, wsPort, pin}) {
     const wasm = await import('/net_probe.js');
@@ -311,6 +356,29 @@ try {
                     result.serverErrors = server.lines.filter(e => e.event === 'send_failed').slice(0, 5);
                 }
             }
+            const deadline = {};
+            results[name].readDeadline = deadline;
+            try {
+                const before = server.lines.length;
+                const page = await openPage(browser, ALLOWED);
+                Object.assign(deadline, await page.page.evaluate(deadlineInPage, {port, pin}));
+                const stopped = () => Math.max(0, ...server.lines.slice(before).filter(e => e.event === 'stalled_stream_stopped').map(e => e.total));
+                const startTotal = Math.max(0, ...server.lines.slice(0, before).filter(e => e.event === 'stalled_stream_stopped').map(e => e.total));
+                await waitFor(() => stopped() - startTotal >= 10, 'the browser to stop all ten stalled streams').catch(() => {});
+                deadline.stalledStreamsStopped = stopped() - startTotal;
+                deadline.pageErrors = page.errors;
+                await page.context.close();
+                assert.ok(deadline.idleStreamSurvived);
+                assert.ok(deadline.echoAfterStalls);
+                assert.equal(deadline.stalledStreamsStopped, 10, 'stalled streams the browser kept');
+                assert.equal(deadline.stalledMessagesDelivered, 0);
+                assert.deepEqual(deadline.disconnects, []);
+                assert.deepEqual(deadline.pageErrors, []);
+                deadline.pass = true;
+            } catch (error) {
+                deadline.pass = false;
+                deadline.error = String(error?.stack || error);
+            }
             const refusal = {};
             results[name].refusedOrigin = refusal;
             try {
@@ -349,5 +417,5 @@ try {
     refusedPages.server.close();
 }
 console.log(JSON.stringify(results, null, 2));
-const passed = browsers.every(name => ['webtransport', 'websocket', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
+const passed = browsers.every(name => ['webtransport', 'websocket', 'readDeadline', 'refusedOrigin'].every(k => results[name]?.[k]?.pass));
 process.exit(passed ? 0 : 1);

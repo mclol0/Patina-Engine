@@ -42,7 +42,9 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          `serverCertificateHashes` pins). It reads datagrams and incoming streams and sends each
          reliable lane on one ordered stream. It never holds more than 8 incoming streams or
          4096 events, and it queues at most 1024 reliable messages per lane before `send`
-         returns `QueueFull`.
+         returns `QueueFull`. Like the server, it gives an incoming reliable message 5 s from
+         its first byte (`stream_read_timeout_ms`) before cancelling the stream; a stream idle
+         between messages is never timed out.
        - **Browser certificates (`dev_cert.rs`):** browsers accept `serverCertificateHashes` only
          for ECDSA certificates valid for 14 days or less. `generate_browser_dev_certificate`
          makes one. `patina-net-server --dev-browser-cert --webtransport-path /patina
@@ -280,7 +282,12 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     seven consecutive runs; the last four also asserted burst order.
   - No session keeps browser objects after a server close, a page close, a dropped adapter or a
     refused origin (`open_browser_sessions()`, `open_browser_websockets()`).
-  - Run it with `cargo build -p engine_net --features quic --example net_echo`,
+  - Read deadlines, with a 400 ms limit: a reliable lane stream idle for 600 ms between messages
+    still delivers, and ten streams the server stalls partway through a message (more than the
+    eight stream slots) are all cancelled by the browser while the session keeps echoing. The
+    stall comes from `net_echo`'s `stall` command, built with the test-only `test-hooks`
+    feature.
+  - Run it with `cargo build -p engine_net --features test-hooks --example net_echo`,
     `cargo build -p engine_net --example net_probe --target wasm32-unknown-unknown`,
     `wasm-bindgen --target web --out-dir target/net-probe target/wasm32-unknown-unknown/debug/examples/net_probe.wasm`,
     then `node tools/net_verify/browser_transports.mjs target/debug/examples/net_echo target/net-probe`.
@@ -311,7 +318,6 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 
 - The browser WebSocket client does not reconnect on its own.
 - The browser WebSocket client hands every frame to the socket, whose send buffer (`bufferedAmount`) has no limit; under congestion it does not shed stale datagrams as the WebTransport client does.
-- A browser-side incoming stream has no read deadline. The server's has one: 5 s per message.
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - Once a replay journal holds `max_frames` frames, recording a frame rebuilds a replication server to advance the journal's starting state past the evicted frame. Measured on Homebase (Ryzen 7 9700X, release, 64 peers each sending an input every frame): 0.1 µs per frame before the cap, 3.4 µs after it with 64 entities, 26.7 µs with 1,024 entities (0.16% of a 60 Hz tick). The canonical bundle digest also leaves out the starting roster and entities. Both are planned for the version 3 journal in the `DedicatedSimHook` slice, which changes the digest anyway.

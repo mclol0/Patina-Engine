@@ -149,6 +149,35 @@ async fn run_lane_writer(
     }
 }
 
+/// Test only: write the start of a 500-byte reliable message and nothing more, then wait for
+/// the peer to stop the stream, as a reader with a deadline must.
+#[cfg(feature = "test-hooks")]
+async fn open_stalled_stream(
+    conn: quinn::Connection,
+    wire: Wire,
+    stopped: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let Ok(mut stream) = conn.open_uni().await else {
+        return;
+    };
+    let mut start = Vec::new();
+    if let Wire::WebTransport { session } = wire {
+        let Ok(header) = crate::webtransport_server::uni_stream_header(session) else {
+            return;
+        };
+        start.extend_from_slice(&header);
+    }
+    start.push(Lane::GameplayReliable.to_wire());
+    start.extend_from_slice(&500u32.to_le_bytes());
+    start.extend_from_slice(&[0x5a; 10]);
+    if stream.write_all(&start).await.is_err() {
+        return;
+    }
+    if matches!(stream.stopped().await, Ok(Some(_))) {
+        stopped.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// `[lane u8][len u32 LE][payload]`
 fn reliable_frame(lane: Lane, payload: &[u8]) -> Option<Vec<u8>> {
     let len = u32::try_from(payload.len()).ok()?;
@@ -259,6 +288,13 @@ enum IoCmd {
     Disconnect {
         peer: PeerId,
         reason: String,
+    },
+    /// Test only: open a reliable stream to `peer` that stops partway through a message, and
+    /// count in `stopped` when the peer stops reading it.
+    #[cfg(feature = "test-hooks")]
+    OpenStalledStream {
+        peer: PeerId,
+        stopped: Arc<std::sync::atomic::AtomicU64>,
     },
     Shutdown,
 }
@@ -705,9 +741,29 @@ pub struct QuicServerAdapter {
     inbound: Arc<Inbound>,
     stats: TransportStats,
     io_thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(feature = "test-hooks")]
+    stalled_streams_stopped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl QuicServerAdapter {
+    /// Test only: open a reliable stream to `peer` that stops partway through a message.
+    #[cfg(feature = "test-hooks")]
+    pub fn open_stalled_stream(&mut self, peer: PeerId) {
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.try_send(IoCmd::OpenStalledStream {
+                peer,
+                stopped: Arc::clone(&self.stalled_streams_stopped),
+            });
+        }
+    }
+
+    /// Test only: stalled streams the peer has stopped reading.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn stalled_streams_stopped(&self) -> u64 {
+        self.stalled_streams_stopped.load(Ordering::Acquire)
+    }
+
     /// Binds a real UDP QUIC TLS 1.3 server endpoint (0-RTT disabled, ALPN `patina-1`).
     pub fn bind(config: QuicServerConfig) -> Result<Self, NetError> {
         Self::bind_with_webtransport(config, None)
@@ -905,6 +961,15 @@ impl QuicServerAdapter {
                                     });
                                 }
                             }
+                            #[cfg(feature = "test-hooks")]
+                            IoCmd::OpenStalledStream { peer, stopped } => {
+                                let entry = lock_or_recover(&peers)
+                                    .get(&peer)
+                                    .map(|e| (e.conn.clone(), e.wire));
+                                if let Some((conn, wire)) = entry {
+                                    tokio::spawn(open_stalled_stream(conn, wire, stopped));
+                                }
+                            }
                             IoCmd::Shutdown => break,
                         }
                     }
@@ -939,6 +1004,8 @@ impl QuicServerAdapter {
                 ..TransportStats::default()
             },
             io_thread: Some(io_thread),
+            #[cfg(feature = "test-hooks")]
+            stalled_streams_stopped: Arc::default(),
         })
     }
 
@@ -1184,6 +1251,8 @@ impl QuicClientAdapter {
                                     closer.close(reason);
                                 }
                             }
+                            #[cfg(feature = "test-hooks")]
+                            IoCmd::OpenStalledStream { .. } => {}
                             IoCmd::Disconnect { reason, .. } => {
                                 if lock_or_recover(&peers_io).remove(&peer).is_some() {
                                     inbound_io.push_lifecycle(TransportEvent::Disconnected {

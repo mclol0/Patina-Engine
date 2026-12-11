@@ -7,8 +7,12 @@
 //! message is echoed on the lane it arrived on, a reliable `close` message makes the server
 //! disconnect that peer, and the server exits when stdin closes.
 //!
+//! A reliable `stall` message over WebTransport makes the server open a stream that stops
+//! partway through a message (feature `test-hooks`); a `stalled_stream_stopped` line reports
+//! each one the browser gives up on.
+//!
 //! ```bash
-//! cargo run -p engine_net --features quic --example net_echo -- http://127.0.0.1:7316
+//! cargo run -p engine_net --features test-hooks --example net_echo -- http://127.0.0.1:7316
 //! ```
 
 #[cfg(target_family = "wasm")]
@@ -30,8 +34,8 @@ mod native {
     use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::webtransport_server::WebTransportServerConfig;
     use engine_net::{
-        MAX_DATAGRAM_BYTES, QuicServerAdapter, QuicServerConfig, TransportAdapter, TransportEvent,
-        WsServerAdapter, WsServerConfig,
+        MAX_DATAGRAM_BYTES, PeerId, QuicServerAdapter, QuicServerConfig, TransportAdapter,
+        TransportEvent, WsServerAdapter, WsServerConfig,
     };
     use serde_json::json;
     use std::io::{BufRead, Write};
@@ -89,9 +93,19 @@ mod native {
         });
 
         let mut refused_origins = 0;
+        let mut stalled_stopped = 0;
         while stdin_open.load(Ordering::Acquire) {
-            pump(&mut server, "webtransport");
+            for peer in pump(&mut server, "webtransport") {
+                server.open_stalled_stream(peer);
+            }
             pump(&mut fallback, "websocket");
+            if server.stalled_streams_stopped() > stalled_stopped {
+                stalled_stopped = server.stalled_streams_stopped();
+                emit(&json!({
+                    "event": "stalled_stream_stopped", "transport": "webtransport",
+                    "total": stalled_stopped,
+                }));
+            }
             if fallback.refused_origins() > refused_origins {
                 refused_origins = fallback.refused_origins();
                 emit(&json!({
@@ -103,8 +117,10 @@ mod native {
         Ok(())
     }
 
-    /// Report and echo everything one transport has received.
-    fn pump(transport: &mut dyn TransportAdapter, name: &str) {
+    /// Report and echo everything one transport has received. Returns the peers that asked for
+    /// a stalled stream.
+    fn pump(transport: &mut dyn TransportAdapter, name: &str) -> Vec<PeerId> {
+        let mut stall = Vec::new();
         let mut events = Vec::new();
         transport.poll(0, &mut events);
         for event in events {
@@ -126,6 +142,8 @@ mod native {
                     }));
                     if lane.is_reliable() && payload == b"close" {
                         transport.disconnect(peer, "closed by the echo server");
+                    } else if lane.is_reliable() && payload == b"stall" {
+                        stall.push(peer);
                     } else if let Err(e) = transport.send(peer, lane, &payload) {
                         emit(
                             &json!({ "event": "send_failed", "transport": name, "error": e.to_string() }),
@@ -134,6 +152,7 @@ mod native {
                 }
             }
         }
+        stall
     }
 
     fn emit(value: &serde_json::Value) {
