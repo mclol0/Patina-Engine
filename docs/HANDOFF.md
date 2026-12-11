@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), export slices 1-2 push:** 68% used (286G free) before cleanup, 68% after; `tools/cleanup_build_junk.py` removed stale debug artifacts and the scratch export projects were deleted.
 - **Disk (`df -h /`), P1-4 push:** 68% used (291G free); nothing to clean beyond the previous push an hour earlier.
 - **Disk (`df -h /`), P1-1/P1-5/P1-6a push:** 68% used (288G free) before cleanup, 68% (291G free) after. `tools/cleanup_build_junk.py` removed 2.6 GiB of `target/debug/examples`, wasm intermediates (the browser checks had passed) and stale `target/debug/deps` artifacts; the `authored_smoke.py` scratch project was deleted. The running soak's `target/netem-soak` and its copied binaries were kept.
 - **Disk (`df -h /`), CI-fix push on `42e09b7`:** 68% used (293G free) before cleanup, 67% (293G free) after. `tools/cleanup_build_junk.py` removed 407 MiB of stale `target/debug/deps` artifacts.
@@ -299,6 +300,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The in-process path is unchanged; its test passes natively and under wasmtime on `wasm32-wasip1`. Clippy is clean with and without `quic`, on wasm32 and on wasip1.
     - The spec's remote client sent raw `MoveInput2d` bytes, which the real server drops; this one goes through the session.
     - **Not done:** the spec's ECS listen-server host. It needs an in-memory transport pair that the host and the local player can each own (`SimulatedLink` needs both ends pumped together). Filed as open item 6.
+
+32. **Real-game export, slice 1: shared starter pack (`44da502`).** The tile palette, the `sample.npc` / `sample.player_spawn` / `sample.prop` components and the starter prefabs moved from `engine_editor` to `engine_scene::starter`; Studio re-exports them. MCP sessions now register them and `patina.behavior`, so an agent can describe, search and edit Meadowbrook's guide, props and spawn (before, MCP could not resolve them). Test: `meadowbrook::agents_can_inspect_and_edit_meadowbrooks_starter_components`.
+33. **Real-game export, slice 2: painted tile layers (`0d82e47`).**
+    - The starter art atlas composition moved out of the Studio viewport into `engine_scene::starter_art` (feature `starter-art`), with the starter PNGs (`crates/engine_scene/assets/starter`). Studio's `atlas_uvs` and Wang tables now come from `engine_scene::starter`, so Studio and games cannot drift.
+    - `engine_tilemap::starter` builds painted layers as a tilemap with Studio's rules (plain tiles, plus dirt paths and tall grass blended on a half-tile dual grid). Export writes `assets/patina/starter_atlas.png`; the player draws the layers and makes the Collision layer solid (`starter::collision_kind`, Play mode's rule). Layers painted from their own tileset image are refused.
+    - Proof: builder tests (dirt patch, 16 px grid, Meadowbrook); MCP paints and exports with the exact Studio atlas; a painted Linux export copied out of the project boots with `tilemaps=1 tile_colliders=1`; `tools/export_verify/painted.mjs` found the meadow tile pixel-exact and the tall grass blended in Chromium WebGPU and WebGL2.
+    - Next: starter props, NPCs and the player spawn (visuals, solidity, `Character2d`, camera follow), then scripts and dialogue, then lights/materials, then the Meadowbrook proof.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
