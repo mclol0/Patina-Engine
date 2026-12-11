@@ -1,5 +1,6 @@
-//! Project sprite import, reimport, frame picking and preview for the Studio drop wizard.
+//! Project sprite import, reimport, frame picking, hitboxes and preview for the Studio drop wizard.
 mod clips;
+mod hitboxes;
 mod layout;
 use crate::StudioState;
 use engine_scene::{
@@ -26,6 +27,7 @@ struct Draft {
     play_ms: f64,
     playing: bool,
     picks: clips::Picks,
+    hitboxes: hitboxes::HitboxEditor,
     json: String,
 }
 impl Draft {
@@ -42,7 +44,35 @@ impl Draft {
             play_ms: 0.,
             playing: true,
             picks: Default::default(),
+            hitboxes: Default::default(),
             json: String::new(),
+        }
+    }
+    fn commit_hitbox_edit(&mut self, edit: Edit) -> Result<(), String> {
+        if self.definition == self.synchronized {
+            let expected = (self.previewed == self.definition)
+                .then(|| self.preview.as_ref().map(Preview::source_digest))
+                .flatten();
+            let result = self
+                .doc
+                .edit(self.doc.revision(), edit, false, expected.as_deref())?;
+            let definition = self.doc.definition().unwrap_or(Value::Null);
+            self.definition = definition.clone();
+            self.synchronized = definition.clone();
+            self.previewed = definition;
+            self.preview = Some(result);
+            self.textures.clear();
+            Ok(())
+        } else if let Edit::SetHitboxes {
+            scope,
+            key,
+            rectangles,
+        } = edit
+        {
+            engine_sprite::project::set_hitboxes(&mut self.definition, scope, key, rectangles)?;
+            self.apply(true)
+        } else {
+            Ok(())
         }
     }
     fn apply(&mut self, dry_run: bool) -> Result<(), String> {
@@ -97,12 +127,12 @@ impl Draft {
             )
         }))
     }
-    fn draw_frame(&mut self, ui: &mut egui::Ui, dt: f32) {
+    fn draw_frame(&mut self, ui: &mut egui::Ui, dt: f32) -> Option<String> {
         let Some(preview) = &self.preview else {
-            return;
+            return None;
         };
         if preview.clips.is_empty() {
-            return;
+            return None;
         }
         self.clip = self.clip.min(preview.clips.len() - 1);
         let mut clip = self.clip;
@@ -117,47 +147,80 @@ impl Draft {
             self.clip = clip;
             self.play_ms = 0.;
         }
-        if ui
-            .button(if self.playing {
-                "Pause animation"
-            } else {
-                "Play animation"
-            })
-            .clicked()
-        {
-            self.playing = !self.playing;
-        }
+        let clip_info = preview.clips[self.clip].clone();
+        let playback = preview.playback(self.clip)?;
+        let frame_count = playback.step_count().max(1);
+        ui.horizontal(|ui| {
+            if ui
+                .button(if self.playing {
+                    "Pause animation"
+                } else {
+                    "Play animation"
+                })
+                .clicked()
+            {
+                self.playing = !self.playing;
+            }
+            if ui.button("Prev frame").clicked() {
+                self.playing = false;
+                let step = playback.step_at(self.play_ms as u64);
+                let prev = if step == 0 { frame_count - 1 } else { step - 1 };
+                self.play_ms = playback.step_start_ms(prev) as f64;
+            }
+            if ui.button("Next frame").clicked() {
+                self.playing = false;
+                let step = playback.step_at(self.play_ms as u64);
+                let next = (step + 1) % frame_count;
+                self.play_ms = playback.step_start_ms(next) as f64;
+            }
+        });
         if self.playing {
             self.play_ms += f64::from(dt.clamp(0., 0.25)) * 1000.;
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
-        let Some(playback) = preview.playback(clip) else {
-            return;
-        };
         let i = playback.at(self.play_ms as u64);
-        let frame = &preview.frames[i];
+        let frame = preview.frames[i].clone();
         let [x, y, w, h]: [u32; 4] =
             serde_json::from_value(frame["rect"].clone()).unwrap_or_default();
+        let source_size: [u32; 2] =
+            serde_json::from_value(frame["source_size"].clone()).unwrap_or([w.max(1), h.max(1)]);
+        let trim_offset: [f32; 2] =
+            serde_json::from_value(frame["trim_offset"].clone()).unwrap_or([0.0, 0.0]);
+        let pivot: [f32; 2] = serde_json::from_value(frame["pivot"].clone()).unwrap_or([0.0, 0.0]);
+        let frame_id = frame["id"].as_str().unwrap_or("").to_owned();
+        let clip_id = clip_info["id"].as_str().unwrap_or("").to_owned();
         let page = frame["page"].as_u64().unwrap_or_default() as usize;
         ui.label(format!(
-            "{} · {} ms · {} × {} px",
-            frame["id"].as_str().unwrap_or(""),
+            "{frame_id} · {} ms · {} × {} px",
             frame["duration_ms"].as_u64().unwrap_or(100),
             w,
             h
         ));
-        let Some(tex) = self.texture(ui.ctx(), page) else {
-            return;
-        };
+        let tex = self.texture(ui.ctx(), page)?.clone();
         let size = tex.size_vec2();
         let uv = egui::Rect::from_min_max(
             egui::pos2(x as f32 / size.x, y as f32 / size.y),
             egui::pos2((x + w) as f32 / size.x, (y + h) as f32 / size.y),
         );
-        let px = egui::vec2(w.max(1) as f32, h.max(1) as f32);
-        let scale = (128. / px.max_elem()).clamp(0.05, 8.);
-        ui.add(egui::Image::new((tex.id(), px * scale)).uv(uv));
+        let view = hitboxes::FrameView {
+            frame_id: &frame_id,
+            clip_id: &clip_id,
+            texture: &tex,
+            uv,
+            rect: [x, y, w, h],
+            source_size,
+            trim_offset,
+            pivot,
+        };
+        let canvas_edit = self.hitboxes.draw_canvas(ui, &self.definition, &view);
+        let panel_edit =
+            self.hitboxes
+                .draw_controls(ui, &self.definition, &frame_id, &clip_id, source_size);
+        if let Some(edit) = canvas_edit.or(panel_edit) {
+            return self.commit_hitbox_edit(edit).err();
+        }
+        None
     }
 }
 fn clip_label(c: &Value) -> String {
@@ -316,7 +379,9 @@ impl Panel {
                     self.status = d.apply(true).err().unwrap_or_default();
                 }
             });
-            d.draw_frame(ui, dt);
+            if let Some(err) = d.draw_frame(ui, dt) {
+                self.status = err;
+            }
             ui.horizontal(|ui| {
                 ui.label("Canvas position");
                 ui.add(egui::DragValue::new(&mut self.position[0]).prefix("X "));
@@ -547,9 +612,94 @@ mod tests {
             json!(selection)
         );
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(Default::default(), |ui| draft.draw_frame(ui, 0.016));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(draft.draw_frame(ui, 0.016).is_none());
+        });
         output.textures_delta.clear();
         assert_eq!(draft.textures.len(), 1);
+    }
+
+    #[test]
+    fn studio_hitbox_editor_commits_undoable_frame_and_clip_rectangles_for_native_and_png() {
+        use engine_sprite::project::{Hitbox, HitboxScope};
+        let project = tempfile::tempdir().unwrap();
+        let ase = project.path().join("hero.aseprite");
+        std::fs::write(&ase, ASE).unwrap();
+        let mut panel = Panel::default();
+        panel.drop_files(project.path(), &[ase]).unwrap();
+        let draft = panel
+            .docs
+            .get_mut(panel.selected.as_ref().unwrap())
+            .unwrap();
+        // Clip fallback on untagged native Aseprite ("default").
+        draft
+            .commit_hitbox_edit(Edit::SetHitboxes {
+                scope: HitboxScope::Clip,
+                key: "default".into(),
+                rectangles: Some(vec![Hitbox {
+                    id: 0,
+                    rect: [2, 2, 12, 12],
+                    sensor: false,
+                }]),
+            })
+            .unwrap();
+        assert_eq!(draft.doc.revision(), 1);
+        assert_eq!(draft.definition["hitboxes"]["clips"]["default"][0]["id"], 0);
+        // Frame override with sensor rectangle.
+        draft
+            .commit_hitbox_edit(Edit::SetHitboxes {
+                scope: HitboxScope::Frame,
+                key: "0".into(),
+                rectangles: Some(vec![
+                    Hitbox {
+                        id: 0,
+                        rect: [2, 2, 12, 12],
+                        sensor: false,
+                    },
+                    Hitbox {
+                        id: 1,
+                        rect: [10, 4, 6, 8],
+                        sensor: true,
+                    },
+                ]),
+            })
+            .unwrap();
+        assert_eq!(draft.doc.revision(), 2);
+        // Reject unknown frame target cleanly without advancing revision.
+        assert!(
+            draft
+                .commit_hitbox_edit(Edit::SetHitboxes {
+                    scope: HitboxScope::Frame,
+                    key: "99".into(),
+                    rectangles: Some(vec![Hitbox {
+                        id: 0,
+                        rect: [0, 0, 4, 4],
+                        sensor: false,
+                    }]),
+                })
+                .is_err()
+        );
+        assert_eq!(draft.doc.revision(), 2);
+        // Render interactive canvas and hitbox controls in headless egui.
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(draft.draw_frame(ui, 0.016).is_none());
+        });
+        output.textures_delta.clear();
+        // Undo reverts frame override while keeping clip fallback.
+        draft.doc.undo_redo(draft.doc.revision(), false).unwrap();
+        draft.reload().unwrap();
+        assert!(draft.definition["hitboxes"]["frames"].is_null());
+        assert_eq!(draft.definition["hitboxes"]["clips"]["default"][0]["id"], 0);
+        // Redo and persist, then reopen from disk through shared SpriteDocument.
+        draft.doc.undo_redo(draft.doc.revision(), true).unwrap();
+        draft.reload().unwrap();
+        draft.save().unwrap();
+        let reopened = SpriteDocument::open(project.path(), "hero.aseprite").unwrap();
+        assert_eq!(
+            reopened.definition().unwrap()["hitboxes"],
+            draft.definition["hitboxes"]
+        );
     }
 
     #[test]

@@ -135,7 +135,8 @@ pub(crate) fn move_player(pie: &mut LivePieRuntime, from: Vec2, to: Vec2, dt: f3
         for e in pie.sensor_reader.read(events) {
             if e.character == pie.player_entity
                 && e.phase == SensorPhase::Enter
-                && let ColliderId::Entity(sensor) = e.sensor
+                && let ColliderId::Entity(sensor) | ColliderId::Part { entity: sensor, .. } =
+                    e.sensor
                 && let Some(target) = pie.session.map.ecs_to_scene.get(&sensor)
             {
                 pie.script_runtime.schedule_trigger(

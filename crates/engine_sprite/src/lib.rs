@@ -17,6 +17,8 @@
 #[cfg(feature = "animator")]
 pub mod animator;
 mod aseprite;
+mod hitboxes;
+pub use hitboxes::sync_hitboxes;
 mod fallback;
 #[cfg(feature = "aseprite-native")]
 pub mod native;
@@ -73,6 +75,7 @@ impl Plugin for SpriteAnimationPlugin {
             app.add_system(Stage::FixedUpdate, animator::select);
         }
         app.add_system(Stage::FixedUpdate, advance_animations);
+        app.add_system(Stage::FixedUpdate, sync_hitboxes);
         #[cfg(all(feature = "sprite-import", feature = "scene"))]
         png_import::install(app);
         app.add_system(Stage::Update, sync_animations);
@@ -141,7 +144,7 @@ fn run_players(
             let Some(set) = server.get(&player.set) else {
                 return;
             };
-            #[cfg(feature = "aseprite-native")]
+            #[cfg(any(feature = "aseprite-native", feature = "sprite-import"))]
             if let Some(revision) = server.revision(&player.set) {
                 player.observe_set_revision(revision);
             }

@@ -10,6 +10,7 @@ description = "Versioned PNG sprite recipes, bounded source slicing, animation c
 workspace = true
 
 [dependencies]
+engine_core.workspace = true
 engine_assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true

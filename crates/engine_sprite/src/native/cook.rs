@@ -15,6 +15,7 @@ const MAX_VISITS: u64 = 64 * 1024 * 1024;
 pub struct CookedSheet {
     /// "merged" or a layer identity derived from the document.
     pub key: String,
+    pub hitboxes: std::sync::Arc<engine_core::sprite_hitboxes::Hitboxes>,
     pub pages: Vec<ImageAsset>,
     pub frame_pages: Vec<usize>,
     pub sheet: AsepriteSheet,
@@ -37,6 +38,23 @@ pub fn cook_with_palette(
     palette: Option<&[PaletteEntry]>,
 ) -> Result<Vec<CookedSheet>, String> {
     settings.validate().map_err(|e| e.to_string())?;
+    if !settings.hitboxes.is_empty() {
+        let ids = (0..file.frames.len())
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>();
+        let mut clips = file
+            .tags
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>();
+        if clips.is_empty() {
+            clips.push("default");
+        }
+        settings
+            .hitboxes
+            .validate_targets(ids.iter().map(String::as_str), clips.into_iter())?;
+    }
+    let hitboxes = std::sync::Arc::new(settings.hitboxes.clone());
     if file.frames.is_empty() || page_limit == 0 || page_limit > 16384 {
         return Err("provide at least one frame and a texture limit between 1 and 16384".into());
     }
@@ -216,6 +234,7 @@ pub fn cook_with_palette(
                 image_size: (pages.len() == 1).then(|| UVec2::new(pages[0].width, pages[0].height)),
             };
             Ok(CookedSheet {
+                hitboxes: hitboxes.clone(),
                 key,
                 pages,
                 frame_pages: page_indices,

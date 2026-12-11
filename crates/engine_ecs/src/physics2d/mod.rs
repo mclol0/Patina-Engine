@@ -79,9 +79,18 @@ pub struct Collider2d {
     pub kind: CollisionKind,
 }
 
+/// Additional stable solid or sensor rectangles attached to a root entity. Each shape's
+/// bounds are relative to the entity pivot, in world pixels, just like a single collider.
+#[derive(Debug, Clone, Default)]
+pub struct ColliderParts2d(pub Vec<(u16, Collider2d)>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColliderId {
     Entity(Entity),
+    Part {
+        entity: Entity,
+        part: u16,
+    },
     /// Stable layer ID supplied by the game, and the coordinates supplied to the tile field.
     Tile {
         layer: u32,
@@ -193,13 +202,16 @@ pub struct CollisionWorld2d {
     /// Stable layer IDs permit atomic replacement/unload when an area streams in or out.
     pub tiles: BTreeMap<u32, CollisionTiles>,
     entities: BTreeMap<Entity, Collider2d>,
+    parts: BTreeMap<(Entity, u16), Collider2d>,
     entity_tiles: BTreeMap<Entity, Arc<CollisionTiles>>,
 }
 
 impl ColliderId {
-    fn owner(self) -> Option<Entity> {
+    pub fn owner(self) -> Option<Entity> {
         match self {
-            Self::Entity(entity) | Self::EntityTile { entity, .. } => Some(entity),
+            Self::Entity(entity) | Self::EntityTile { entity, .. } | Self::Part { entity, .. } => {
+                Some(entity)
+            }
             Self::Tile { .. } => None,
         }
     }
@@ -210,6 +222,11 @@ impl CollisionWorld2d {
         for (&id, &c) in &self.entities {
             if area.min.cmple(c.bounds.max).all() && c.bounds.min.cmple(area.max).all() {
                 f(ColliderId::Entity(id), c);
+            }
+        }
+        for (&(entity, part), &c) in &self.parts {
+            if area.min.cmple(c.bounds.max).all() && c.bounds.min.cmple(area.max).all() {
+                f(ColliderId::Part { entity, part }, c);
             }
         }
         for (&layer, tiles) in &self.tiles {

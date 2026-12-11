@@ -27,9 +27,64 @@ pub use tilemap::place as place_tilemap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
-    Replace { definition: Value },
-    SetClip { clip: Clip },
-    RemoveClip { id: String },
+    SetHitboxes {
+        scope: HitboxScope,
+        key: String,
+        rectangles: Option<Vec<Hitbox>>,
+    },
+    Replace {
+        definition: Value,
+    },
+    SetClip {
+        clip: Clip,
+    },
+    RemoveClip {
+        id: String,
+    },
+}
+pub use engine_core::sprite_hitboxes::{Hitbox, Hitboxes};
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitboxScope {
+    #[default]
+    Frame,
+    Clip,
+}
+
+/// Edit the same draft data used by the Studio drag controls and the command host.
+/// None removes a rule; an explicit empty list suppresses a clip fallback on this frame.
+pub fn set_hitboxes(
+    value: &mut Value,
+    scope: HitboxScope,
+    key: String,
+    rectangles: Option<Vec<Hitbox>>,
+) -> Result<(), String> {
+    let doc = value
+        .as_object_mut()
+        .ok_or("choose a sprite source before editing hitboxes")?;
+    let mut rules: Hitboxes = doc
+        .get("hitboxes")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let list = match scope {
+        HitboxScope::Frame => &mut rules.frames,
+        HitboxScope::Clip => &mut rules.clips,
+    };
+    if let Some(rects) = rectangles {
+        list.insert(key, rects);
+    } else {
+        list.remove(&key);
+    }
+    rules.validate()?;
+    if rules.is_empty() {
+        doc.remove("hitboxes");
+    } else {
+        doc.insert("hitboxes".into(), json!(rules));
+    }
+    Ok(())
 }
 struct Replace {
     before: Option<Value>,
@@ -154,6 +209,17 @@ impl SpriteDocument {
     fn revised(&self, edit: Edit) -> Result<Value, String> {
         let mut value = match edit {
             Edit::Replace { definition } => definition,
+            Edit::SetHitboxes {
+                scope,
+                key,
+                rectangles,
+            } => {
+                let mut value = self
+                    .definition()
+                    .ok_or("choose a sprite source before editing hitboxes")?;
+                set_hitboxes(&mut value, scope, key, rectangles)?;
+                value
+            }
             other => {
                 if native(&self.source) {
                     return Err("native clips are the source file’s frame tags; edit custom clips in a PNG recipe".into());
@@ -180,7 +246,7 @@ impl SpriteDocument {
                             .ok_or("unknown clip ID")?;
                         recipe.clips.remove(index);
                     }
-                    Edit::Replace { .. } => unreachable!(),
+                    Edit::Replace { .. } | Edit::SetHitboxes { .. } => unreachable!(),
                 }
                 json!(recipe)
             }
@@ -289,8 +355,9 @@ pub fn schema(native: bool) -> Value {
     if !native {
         return engine_sprite_import::schema();
     }
-    json!({"type":"object","additionalProperties":false,"properties":{
-        "schema_version":{"const":1},"layers":{"oneOf":[{"enum":["merged","individual"]},{"type":"object","required":["selected"],"additionalProperties":false,"properties":{"selected":{"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string"}}}}]},
+    let png = engine_sprite_import::schema();
+    json!({"type":"object","additionalProperties":false,"$defs":{"hitbox":png["$defs"]["hitbox"]},"properties":{
+        "hitboxes":png["properties"]["hitboxes"],"schema_version":{"const":1},"layers":{"oneOf":[{"enum":["merged","individual"]},{"type":"object","required":["selected"],"additionalProperties":false,"properties":{"selected":{"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string"}}}}]},
         "include_hidden":{"type":"boolean"},"trim":{"type":"boolean"},"padding":{"type":"integer","minimum":0,"maximum":64},"pixels_per_unit":{"type":"number","exclusiveMinimum":0},
         "pivot_space":{"enum":["canvas","local"]},"pivot":{"oneOf":[{"enum":["top_left","top","top_right","left","center","right","bottom_left","bottom","bottom_right"]},{"type":"object","required":["pixels"],"additionalProperties":false,"properties":{"pixels":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}}}]},
         "pivot_slice":{"type":["string","null"]}}})

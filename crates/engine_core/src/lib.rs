@@ -25,6 +25,7 @@ pub mod profiling;
 pub mod render_types;
 pub mod resources;
 pub mod scene;
+pub mod sprite_hitboxes;
 pub mod storage;
 pub mod time;
 pub mod transform;

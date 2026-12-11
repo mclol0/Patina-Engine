@@ -43,6 +43,8 @@ pub enum Pivot {
 #[serde(default, deny_unknown_fields)]
 pub struct ImportSettings {
     pub schema_version: u16,
+    #[serde(skip_serializing_if = "engine_core::sprite_hitboxes::Hitboxes::is_empty")]
+    pub hitboxes: engine_core::sprite_hitboxes::Hitboxes,
     pub layers: Layers,
     pub include_hidden: bool,
     pub trim: bool,
@@ -56,6 +58,7 @@ impl Default for ImportSettings {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            hitboxes: Default::default(),
             layers: Layers::Merged,
             include_hidden: false,
             trim: true,
@@ -72,6 +75,7 @@ impl ImportSettings {
         format!("{source}.import.json")
     }
     pub fn validate(&self) -> Result<()> {
+        self.hitboxes.validate().map_err(Error::new)?;
         if self.schema_version != 1 {
             return Err(Error::new("unsupported sprite import settings version"));
         }

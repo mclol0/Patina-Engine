@@ -102,7 +102,7 @@ pub struct AnimationPlayer {
     pub paused: bool,
     requested: Option<Arc<str>>,
     restart: bool,
-    #[cfg(feature = "aseprite-native")]
+    #[cfg(any(feature = "aseprite-native", feature = "sprite-import"))]
     seen_revision: Option<u64>,
     active: Option<ActiveClip>,
     step: u64,
@@ -126,7 +126,7 @@ impl AnimationPlayer {
             paused: false,
             requested: None,
             restart: false,
-            #[cfg(feature = "aseprite-native")]
+            #[cfg(any(feature = "aseprite-native", feature = "sprite-import"))]
             seen_revision: None,
             active: None,
             step: 0,
@@ -138,7 +138,7 @@ impl AnimationPlayer {
         }
     }
 
-    #[cfg(feature = "aseprite-native")]
+    #[cfg(any(feature = "aseprite-native", feature = "sprite-import"))]
     pub(crate) fn observe_set_revision(&mut self, revision: u64) {
         if self.seen_revision.is_some_and(|r| r != revision) {
             self.restart = true;

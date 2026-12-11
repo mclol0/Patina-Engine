@@ -15,13 +15,26 @@ pub struct Playback {
 }
 impl Playback {
     pub fn at(&self, elapsed_ms: u64) -> usize {
+        self.sequence[self.step_at(elapsed_ms)].1
+    }
+    pub fn step_count(&self) -> usize {
+        self.sequence.len()
+    }
+    pub fn step_at(&self, elapsed_ms: u64) -> usize {
         let period = self.sequence.last().unwrap().0;
         let time = if self.repeat > 0 && elapsed_ms / period >= self.repeat {
             period - 1
         } else {
             elapsed_ms % period
         };
-        self.sequence[self.sequence.partition_point(|(end, _)| *end <= time)].1
+        self.sequence.partition_point(|(end, _)| *end <= time)
+    }
+    pub fn step_start_ms(&self, step: usize) -> u64 {
+        if step == 0 {
+            0
+        } else {
+            self.sequence.get(step - 1).map_or(0, |(end, _)| *end)
+        }
     }
 }
 

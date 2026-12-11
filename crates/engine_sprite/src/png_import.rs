@@ -11,6 +11,14 @@ use glam::{IVec2, UVec2};
 /// Uploads one nearest-sampled atlas and preserves named clips, authored ordering, pivots,
 /// events and frame durations. In scenes the resolver maps stable clip IDs to display names.
 pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> AnimationSet {
+    let hitboxes = crate::hitboxes::Tracks::prepare(
+        &cooked.hitboxes,
+        cooked.frames.iter().map(|f| f.id.clone()),
+        cooked
+            .clips
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str())),
+    );
     let image = assets.insert(ImageAsset {
         width: cooked.width,
         height: cooked.height,
@@ -79,7 +87,8 @@ pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> An
         image: None,
         image_size: Some(UVec2::new(cooked.width, cooked.height)),
     };
-    let set = AnimationSet::from_sheet(sheet, image, &AsepriteImportOptions::default());
+    let mut set = AnimationSet::from_sheet(sheet, image, &AsepriteImportOptions::default());
+    set.hitboxes = hitboxes;
     #[cfg(feature = "animator")]
     let set = {
         let mut set = set;

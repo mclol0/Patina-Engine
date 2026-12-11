@@ -1188,6 +1188,7 @@ dependencies = [
 name = "engine_aseprite"
 version = "0.1.0"
 dependencies = [
+ "engine_core",
  "flate2",
  "png",
  "serde",
@@ -1558,6 +1559,7 @@ name = "engine_sprite_import"
 version = "0.1.0"
 dependencies = [
  "engine_assets",
+ "engine_core",
  "png",
  "serde",
  "serde_json",

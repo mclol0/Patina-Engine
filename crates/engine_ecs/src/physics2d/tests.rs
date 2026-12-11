@@ -232,3 +232,117 @@ fn entity_colliders_block_later_movers_and_support_ignoring_self() {
         .unwrap();
     assert_eq!(hit.collider, ColliderId::Entity(b));
 }
+
+#[test]
+fn collider_parts_block_trigger_sensors_ignore_owner_and_move_with_character() {
+    let mut app = setup();
+    let actor = character(&mut app, Vec2::ZERO, Vec2::new(400., 0.));
+    // Attach a self-overlapping sensor part (must not self-trigger) and a forward sword sensor.
+    app.world
+        .insert_one(
+            actor,
+            ColliderParts2d(vec![
+                (
+                    1,
+                    Collider2d {
+                        bounds: rect(0., 0., 2., 2.),
+                        kind: CollisionKind::Sensor,
+                    },
+                ),
+                (
+                    2,
+                    Collider2d {
+                        bounds: rect(2., 0., 4., 2.),
+                        kind: CollisionKind::Sensor,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let prop = app.world.spawn((
+        Transform::from_xy(10., 0.),
+        ColliderParts2d(vec![
+            (
+                7,
+                Collider2d {
+                    bounds: rect(0., 0., 4., 4.),
+                    kind: CollisionKind::Solid,
+                },
+            ),
+            (
+                9,
+                Collider2d {
+                    bounds: rect(-4., 0., 4., 4.),
+                    kind: CollisionKind::Sensor,
+                },
+            ),
+        ]),
+    ));
+    // Tick 1: actor moves x: 0 -> 4 (bounds [4, 6]), touching prop sensor [6, 10] only on face.
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    assert!(events(&app).is_empty());
+    // Actor's own sensor part moved along with it to [6, 10].
+    let space = app.resources.get::<CollisionWorld2d>().unwrap();
+    let hit = space
+        .raycast(
+            Vec2::new(5., 1.),
+            Vec2::new(15., 1.),
+            Some(CollisionKind::Solid),
+            Some(actor),
+        )
+        .unwrap();
+    assert_eq!(
+        hit.collider,
+        ColliderId::Part {
+            entity: prop,
+            part: 7
+        }
+    );
+    assert!(
+        space
+            .overlap(rect(6.5, 0.5, 1.0, 1.0), Some(CollisionKind::Sensor))
+            .contains(&ColliderId::Part {
+                entity: actor,
+                part: 2
+            })
+    );
+    // Tick 2: actor moves x: 4 -> 8 (bounds [8, 10]), enters prop sensor 9 and hits solid part 7.
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    let body = *app.world.get::<&Character2d>(actor).unwrap();
+    assert_eq!(body.movement.applied, DVec2::new(4., 0.));
+    assert_eq!(
+        body.movement.contacts[0],
+        Some(ColliderId::Part {
+            entity: prop,
+            part: 7
+        })
+    );
+    assert_eq!(
+        events(&app),
+        [SensorEvent2d {
+            tick: 2,
+            character: actor,
+            sensor: ColliderId::Part {
+                entity: prop,
+                part: 9
+            },
+            phase: SensorPhase::Enter,
+        }]
+    );
+    // Removing the sensor part while actor stands still emits Exit cleanly.
+    app.world.get::<&mut Character2d>(actor).unwrap().velocity = Vec2::ZERO;
+    app.world.get::<&mut ColliderParts2d>(prop).unwrap().0.pop();
+    app.tick_frame_with_dt(Duration::from_millis(10));
+    assert_eq!(
+        events(&app),
+        [SensorEvent2d {
+            tick: 3,
+            character: actor,
+            sensor: ColliderId::Part {
+                entity: prop,
+                part: 9
+            },
+            phase: SensorPhase::Exit,
+        }]
+    );
+}

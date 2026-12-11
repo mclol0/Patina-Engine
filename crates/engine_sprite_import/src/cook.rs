@@ -225,7 +225,12 @@ pub fn cook_with_images<'a>(
     for f in &mut frames {
         f.rect = mapped[&(paths[f.source.as_str()], f.rect)];
     }
+    recipe.hitboxes.validate_targets(
+        catalog.iter().map(|f| f.id.as_str()),
+        clips.iter().map(|c| c.id.as_str()),
+    )?;
     Ok(CookedSprite {
+        hitboxes: recipe.hitboxes.clone(),
         id: recipe.id.clone(),
         name: recipe.name.clone(),
         width,

@@ -16,10 +16,9 @@ The current priority is 2D. Target-device lighting and debugger acceptance gates
 - [x] Read native Aseprite files with bounded input and lossless RGBA, grayscale and indexed palettes. Preserve frame timings, tags/repeats, layers/groups, linked cels, blend modes, user data, keyed slices/nine-patches and pivots. Support embedded tilesets, safe external references, saved import settings and stable IDs on reimport. Test licensed real files and malformed inputs, including browser rendering and desktop hot reload.
 - [x] Support grid slicing by cell size or rows/columns, per-frame source images, frame picking and timing with named clips. Preserve the PNG and Aseprite JSON paths. Carry these settings through Studio and MCP.
 - [x] Run and author animation-state graphs with typed transitions, one-shot triggers and frame events through code, Studio and MCP. [Animation states](docs/sprite-animator.md)
-- [ ] Complete the Sprite Editor, remaining dynamic physics authoring, sprite masks and sorting groups. Extend UI, audio, particle and material authoring against playable samples after terrain painting.
+- [x] Author per-frame and per-clip sprite collision rectangles (solids and sensors) in untrimmed source coordinates for PNG recipes and native Aseprite files, with Studio rectangle drawing/editing, shared MCP `set_hitboxes` commands, physics queries across flips/trim/animation/hot reload, and native/WASI tests. [Sprite import and hitboxes](docs/sprite-import.md)
+- [ ] Complete the unified Export menu (Windows, Linux, Mac, Web — host-OS native builds + cross-platform Web), remaining dynamic physics authoring, sprite masks and sorting groups. Extend UI, audio, particle and material authoring against playable samples after terrain painting.
 - [ ] Follow with 2D bones, skinning, IK and sprite swapping, layered PSD import and spline terrain. Track console/XR/store programmes separately. The [contributor rules](AGENTS.md) define acceptance.
-
-The unfinished source hitbox editor has a recoverable Homebase draft. The handoff lists the exact stash, working components, missing tests, and the pending Windows, browser and Vulkan hosted checks. [Resume the first-hour workflow](docs/HANDOFF.md#transfer-to-antigravity)
 
 ## Browser renderer
 

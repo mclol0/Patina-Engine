@@ -6,22 +6,23 @@
 
 ## Active handoff state
 
-- **Status:** Antigravity accepted T-192 at `08ede47` and fixed the hosted CI/package failures on `main`:
-  - `crates/engine_debug/src/crash/mod.rs`: removed Windows `unused_mut` warning in `private_dir` under `RUSTFLAGS="-D warnings"`.
-  - `crates/engine_core/src/profiling/budget.rs`: gated native-only test imports under `#[cfg(not(target_family = "wasm"))]` so the `wasm32-wasip1` job builds cleanly under `-D warnings`.
-  - `tools/distribution/replay/{session_journal.jsonl,comment.json}` & `crates/engine_editor/src/replay.rs`: refreshed the Meadowbrook starter replay tick-60 digest after `3716929` added `patina.haptic` to `BehaviorRegistry::with_patina_defaults()` (which updates `CompiledBehavior.artifact_hash`) and added a unit test verifying the bundled starter replay.
-  - `tools/audio_verify/quarry.mjs` & `tools/input_verify/ferry.mjs`: eliminated slow-runner timing races (`ArrowDown` now reaches `y >= 72` inside the cave's full-wet band before walking right; virtual gamepad presses wait for animation frames so slow SwiftShader frames cannot skip a button tap).
-- **In progress next:** Restoring the Homebase sprite hitbox draft (`f2c257097122c928b55f7002d9aa3a75b6998062`) to finish per-frame and per-clip sprite collision rectangles across PNG and native Aseprite sources, Studio rectangle editing, placed-actor physics queries across animation/flips/reimport, and real stdio MCP tests.
-- **Homebase recovery stash (keep until hitbox slice is committed):**
-  - `f2c257097122c928b55f7002d9aa3a75b6998062`: 22-file unfinished per-frame/per-clip sprite hitbox draft (`target/transfer-stashes.json`).
-  - `1e7046cc7ea0e7c688e3aa25e33695ce5a99f337`: transfer archive of prior staging layout/formatter diffs.
+- **Status:** Antigravity landed the hosted CI fixes (`e41cf7f`) and finished the Sprite Editor per-frame and per-clip collision hitbox slice (this commit), plus Matthew's factual `README.md` correction (general-purpose Rust game engine, 2D first with pixel art as a strength, early 3D in tree with full 3D after 2D and Studio).
+- **Completed in this batch:**
+  - `e41cf7f`: Fixed Windows `unused_mut` in `engine_debug`, WASI test import gate in `engine_core`, Meadowbrook starter replay digest after `3716929` (plus regression unit test), and slow-runner timing races in `quarry.mjs`/`ferry.mjs`. Hosted CI on `e41cf7f` passed macOS, Mesa Vulkan/GL, WASI, Echo Quarry WebGPU+WebGL2, Signal Ferry WebGPU, and both Linux and macOS release bundle verifications (Windows CI/bundle still finishing).
+  - Sprite Editor per-frame & per-clip hitboxes (PNG recipes + native `.ase`/`.aseprite`):
+    - Fixed-width `Hitbox`/`Hitboxes` types in `engine_core::sprite_hitboxes` with bounded validation, frame overrides > clip fallbacks > explicit empty-frame suppression (`[]`), and WASI unit tests.
+    - Compound `ColliderParts2d` / `ColliderId::Part { entity, part }` in `engine_ecs::physics2d` with solid blocking/sliding, sensor Enter/Exit, self-owner sensor exclusion, raycasts, overlaps, and mover-attached part tracking (native + WASI verified).
+    - `engine_sprite::sync_hitboxes` mirroring active hitboxes in `Stage::FixedUpdate` (respecting trim, pivot, flips, and hot reload across PNG `.sprite.json` and native `.aseprite.import.json` sidecars; invalid hot reloads keep last-good shapes).
+    - Studio interactive untrimmed-frame canvas overlay + rectangle drawing/editing controls in `crates/engine_editor/src/sprite_author/hitboxes.rs` (with frame scrubbing) routed 100% through shared `Edit::SetHitboxes` commands and `SpriteDocument` undo/redo.
+    - MCP `sprite_import_edit` (`op: "set_hitboxes"`), schema exposure for both `png` and `native`, `docs_search` discoverability, and real stdio mutation tests (33/33 passed).
+    - Verified: `cargo fmt --all -- --check`, strict native + wasm32 + `mesh3d` Clippy under `-D warnings`, native/WASI `sprite_hitboxes` & `physics2d`, `engine_sprite` hitbox integration tests, `engine_editor` `sprite_author` tests, all 33 `engine_mcp` stdio tests, full `--workspace --features engine/mesh3d`, and both Mesa Vulkan & GL GPU suites (2D + materials + 3D M2–M6).
+- **Homebase transfer stashes:** `f2c257097122c928b55f7002d9aa3a75b6998062` (original hitbox draft) is now superseded by this committed & verified slice on `main`.
 
 **Next steps**
 
-1. Restore `f2c257097122c928b55f7002d9aa3a75b6998062`, fix draft gaps (including untagged native Aseprite `"default"` clip hitbox tracks, `Tracks::is_empty`, unused `AnimationSet` import, pivot/trim/flip verification), and exercise solid + sensor physics queries across animation changes and hot reload for both PNG and native Aseprite.
-2. Finish shared undoable hitbox commands, Studio Sprite Editor rectangle drawing/editing overlay, and real stdio MCP discovery, preview, invalid-edit, commit, undo/redo, and reimport tests. Run strict Clippy, fmt, native/WASI tests, both Mesa suites, and full workspace with `mesh3d`, then commit and push.
-3. Build the unified Studio + MCP Export menu (Windows, Linux, Mac, Web — native desktop builds on host OS with honest host-OS gating for other desktop targets, Web from any OS) and complete the empty-project first-hour proof through import, hitboxes, animation, and standalone export.
-4. Build sprite sorting groups and sprite masks through a playable scene on native Vulkan/GL, Chromium WebGPU, and WebGL2, then continue the remaining 2D parity roadmap from [TODO](../TODO.md).
+1. Build the unified Studio + MCP Export menu (Windows, Linux, Mac, Web — native desktop builds on the host OS with honest host-OS gating for other desktop targets, Web from any OS) and complete the empty-project first-hour proof through import, hitboxes, animation, and standalone export.
+2. Build sprite sorting groups and sprite masks through a playable scene on native Vulkan/GL, Chromium WebGPU, and WebGL2.
+3. Continue the remaining 2D Studio and engine parity roadmap from [TODO](../TODO.md), preserving all standing hard rules and stopping cleanly around ~3% weekly usage for Claude's morning handoff.
 
 **Completed at transfer (`08ede47`).** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
 
@@ -32,7 +33,7 @@
 - **Surface materials.** `640ef18` adds sprite and selected tile surface shaders. Native Vulkan and GL verified lit neutral pixels, indexed palettes, original caster masks, invalid shader recovery and retirement after the last owner. Both browsers matched eight pixel probes in each of four states, including fractional alpha.
 - **2D-F diagnostics.** `b3f326e` records local Rust panics with a bounded journal and explicit save/settings policy. The real subprocess test recovered tick 3,673, including rollover, and recovered tick 59 from an interruption during tick 60. Studio and MCP inspect the local bundle. Core debugger on WASI remains blocked by its existing windowing dependency. Four-game frame-budget gates passed all 12 local captures. Review [the measurements and reproduction steps](frame-budgets.md) and the hosted workflow. The Navigation Town bot uses the playable town’s map and character path. Its 360-tick native/WASI digest is `d51ca8ef4c335bd0c0c427de4c9614c3305de767900cada5a3a06206d3d42d02`. Its deliberately jammed gate reports failure at tick 278. The empty project path also passed the local UI and browser export proof.
 - **Networking.** Accepted owner order #2266. Read the December 10 networking security plan and supporting research with the brief. Preserve speed budgets, independent transport/mode/hosting, built-in presets and custom public implementations. An isolated localhost QUIC/WebTransport risk probe may proceed alongside current work. Foundation and later game modes follow expanded 2D. No networking feature is marked shipped.
-- **Next implementation.** Resume at the sprite hitbox draft. Complete its editor, runtime fixtures and first-hour workflow. Track the remaining Studio/scripting and MCP debugger operations in the [roadmap](../TODO.md).
+- **Next implementation.** Implement the unified Studio + MCP Export menu (Windows, Linux, Mac, Web) and complete the empty-project first-hour proof, then sprite sorting groups and masks. Track the remaining Studio/scripting and MCP debugger operations in the [roadmap](../TODO.md).
 
 ## Done and verified
 

@@ -209,3 +209,208 @@ fn place_sprite_and_tilemap_in_empty_scene_save_and_reopen_original_ids() {
         json!([-12., 9.5])
     );
 }
+
+#[test]
+fn sprite_hitbox_edits_discover_validate_preview_commit_undo_and_persist_over_stdio() {
+    let root = project();
+    let mut writer = Client::new(root.path(), true);
+    let mut reader = Client::new(root.path(), false);
+
+    // Discovery via schemas and docs_search.
+    for format in ["png", "native"] {
+        let schema = reader.call("sprite_import_schema", json!({"format": format}), true);
+        assert_eq!(schema["$defs"]["hitbox"]["required"], json!(["id", "rect"]));
+        assert!(schema["properties"]["hitboxes"]["properties"]["frames"].is_object());
+        assert!(schema["properties"]["hitboxes"]["properties"]["clips"].is_object());
+    }
+    let docs = reader.call("docs_search", json!({"query": "hitbox"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["tool"] == "sprite_import_edit")
+    );
+
+    // Stage and persist a 2-frame PNG recipe.
+    let stage = writer.call(
+        "sprite_import_stage",
+        json!({"name": "guard", "paths": ["idle.png", "step.png"]}),
+        true,
+    );
+    let source = stage["source"].as_str().unwrap().to_owned();
+    let mut def = stage["definition"].clone();
+    def["clips"] = json!([{
+        "id": "swing",
+        "name": "Swing",
+        "frames": [
+            {"frame": "image_0", "duration_ms": 80},
+            {"frame": "image_1", "duration_ms": 80}
+        ]
+    }]);
+    writer.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "0", "dry_run": false, "edit": {"op": "replace", "definition": def}}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "1", "operation": "persist"}),
+        true,
+    );
+
+    // Read-only client may dry-run preview but cannot commit.
+    let clip_box = json!({
+        "op": "set_hitboxes",
+        "scope": "clip",
+        "key": "swing",
+        "rectangles": [{"id": 1, "rect": [1, 1, 2, 2], "sensor": false}]
+    });
+    assert_eq!(
+        reader.call(
+            "sprite_import_edit",
+            json!({"source": source, "expected_revision": "0", "dry_run": false, "edit": clip_box}),
+            false
+        )["code"],
+        "permission_denied"
+    );
+    let dry = reader.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "0", "dry_run": true, "edit": clip_box}),
+        true,
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["revision"], "0");
+
+    // Reject unknown target, zero size, duplicate ID, and out-of-bounds coords without advancing revision.
+    for bad in [
+        json!({"op": "set_hitboxes", "scope": "frame", "key": "missing_frame", "rectangles": [{"id": 1, "rect": [0, 0, 2, 2]}]}),
+        json!({"op": "set_hitboxes", "scope": "clip", "key": "missing_clip", "rectangles": [{"id": 1, "rect": [0, 0, 2, 2]}]}),
+        json!({"op": "set_hitboxes", "scope": "frame", "key": "image_0", "rectangles": [{"id": 1, "rect": [0, 0, 0, 2]}]}),
+        json!({"op": "set_hitboxes", "scope": "frame", "key": "image_0", "rectangles": [{"id": 1, "rect": [0, 0, 2, 2]}, {"id": 1, "rect": [1, 1, 2, 2]}]}),
+        json!({"op": "set_hitboxes", "scope": "frame", "key": "image_0", "rectangles": [{"id": 1, "rect": [70000, 0, 2, 2]}]}),
+    ] {
+        assert_eq!(
+            writer.call(
+                "sprite_import_edit",
+                json!({"source": source, "expected_revision": "1", "dry_run": false, "edit": bad}),
+                false
+            )["code"],
+            "sprite_import_error"
+        );
+    }
+
+    // Commit clip fallback, frame sensor override, and explicit empty-frame suppression.
+    let c1 = writer.call(
+        "sprite_import_edit",
+        json!({"source": source, "expected_revision": "1", "dry_run": false, "edit": clip_box}),
+        true,
+    );
+    assert_eq!(c1["revision"], "2");
+    assert_eq!(c1["definition"]["hitboxes"]["clips"]["swing"][0]["id"], 1);
+    let c2 = writer.call(
+        "sprite_import_edit",
+        json!({
+            "source": source,
+            "expected_revision": "2",
+            "dry_run": false,
+            "edit": {
+                "op": "set_hitboxes",
+                "scope": "frame",
+                "key": "image_0",
+                "rectangles": [
+                    {"id": 1, "rect": [0, 0, 2, 2], "sensor": false},
+                    {"id": 2, "rect": [2, 0, 2, 2], "sensor": true}
+                ]
+            }
+        }),
+        true,
+    );
+    assert_eq!(c2["revision"], "3");
+    let c3 = writer.call(
+        "sprite_import_edit",
+        json!({
+            "source": source,
+            "expected_revision": "3",
+            "dry_run": false,
+            "edit": {"op": "set_hitboxes", "scope": "frame", "key": "image_1", "rectangles": []}
+        }),
+        true,
+    );
+    assert_eq!(c3["revision"], "4");
+    assert_eq!(c3["definition"]["hitboxes"]["frames"]["image_1"], json!([]));
+
+    // Undo and redo over stdio, then persist and verify in a fresh client.
+    let undone = writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "4", "operation": "undo"}),
+        true,
+    );
+    assert!(undone["definition"]["hitboxes"]["frames"]["image_1"].is_null());
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "5", "operation": "redo"}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": source, "expected_revision": "6", "operation": "persist"}),
+        true,
+    );
+    let mut fresh = Client::new(root.path(), false);
+    let saved = fresh.call("sprite_import_read", json!({"source": source}), true);
+    assert_eq!(
+        saved["definition"]["hitboxes"],
+        c3["definition"]["hitboxes"]
+    );
+
+    // Native Aseprite hitboxes: set clip + frame, remove rule with null, persist sidecar.
+    let native_base = writer.call("sprite_reimport", json!({"source": "bell.ase"}), true);
+    let digest = native_base["preview"]["source_digest"].clone();
+    let n1 = writer.call(
+        "sprite_import_edit",
+        json!({
+            "source": "bell.ase",
+            "expected_revision": "0",
+            "dry_run": false,
+            "expected_source_digest": digest,
+            "edit": {
+                "op": "set_hitboxes",
+                "scope": "frame",
+                "key": "0",
+                "rectangles": [{"id": 7, "rect": [0, 0, 2, 2], "sensor": true}]
+            }
+        }),
+        true,
+    );
+    assert_eq!(n1["revision"], "1");
+    assert_eq!(n1["definition"]["hitboxes"]["frames"]["0"][0]["id"], 7);
+    let n2 = writer.call(
+        "sprite_import_edit",
+        json!({
+            "source": "bell.ase",
+            "expected_revision": "1",
+            "dry_run": false,
+            "edit": {"op": "set_hitboxes", "scope": "frame", "key": "0", "rectangles": null}
+        }),
+        true,
+    );
+    assert_eq!(n2["revision"], "2");
+    assert!(n2["definition"]["hitboxes"].is_null());
+    // Undo the removal so frame 0 hitbox is persisted in bell.ase.import.json.
+    writer.call(
+        "sprite_import_history",
+        json!({"source": "bell.ase", "expected_revision": "2", "operation": "undo"}),
+        true,
+    );
+    writer.call(
+        "sprite_import_history",
+        json!({"source": "bell.ase", "expected_revision": "3", "operation": "persist"}),
+        true,
+    );
+    let reopened_native = fresh.call("sprite_import_read", json!({"source": "bell.ase"}), true);
+    assert_eq!(
+        reopened_native["definition"]["hitboxes"]["frames"]["0"][0]["sensor"],
+        true
+    );
+}

@@ -20,6 +20,11 @@ fn duration() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[serde(
+        default,
+        skip_serializing_if = "engine_core::sprite_hitboxes::Hitboxes::is_empty"
+    )]
+    pub hitboxes: engine_core::sprite_hitboxes::Hitboxes,
     pub version: u16,
     pub id: String,
     pub name: String,
@@ -130,6 +135,7 @@ pub struct CookedClip {
 }
 #[derive(Debug)]
 pub struct CookedSprite {
+    pub hitboxes: engine_core::sprite_hitboxes::Hitboxes,
     pub id: String,
     pub name: String,
     pub width: u32,
@@ -170,6 +176,7 @@ impl Recipe {
         Ok(recipe)
     }
     pub fn validate(&self) -> Result<(), String> {
+        self.hitboxes.validate()?;
         if self.version != 1 {
             return Err(format!(
                 "unsupported sprite recipe version {}",

@@ -1,6 +1,6 @@
 use crate::{Blackboard, Fact, Shift};
 use engine_core::{Entity, PrecipitationKind, WeatherState, WorldClock};
-use engine_ecs::physics2d::{ColliderId, CollisionKind, CollisionWorld2d};
+use engine_ecs::physics2d::{CollisionKind, CollisionWorld2d};
 use engine_nav::Cell;
 use glam::IVec2;
 use serde::{Deserialize, Serialize};
@@ -174,9 +174,11 @@ impl Perception {
                     Some(CollisionKind::Solid),
                     agent.body.owner,
                 );
-                if hit.is_none_or(
-                    |h| matches!(h.collider,ColliderId::Entity(e) if Some(e)==target.owner),
-                ) {
+                if hit.is_none_or(|h| {
+                    h.collider
+                        .owner()
+                        .is_some_and(|owner| Some(owner) == target.owner)
+                }) {
                     self.visible = true;
                     self.last_seen = Some(Observation::new(*target, frame.tick));
                     break;

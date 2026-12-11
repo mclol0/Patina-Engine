@@ -119,6 +119,7 @@ pub struct ResolvedClip {
 /// [`AnimationPlayer`]: crate::AnimationPlayer
 #[derive(Debug, Clone)]
 pub struct AnimationSet {
+    pub(crate) hitboxes: crate::hitboxes::Tracks,
     /// Atlas image (an index image when the sprites use a `SpritePalette`).
     pub image: Handle<ImageAsset>,
     /// Clip fallbacks consulted when a requested clip is missing.
@@ -226,6 +227,7 @@ impl AnimationSet {
             })
             .collect();
         Self {
+            hitboxes: Default::default(),
             image,
             fallbacks: ClipFallbackTable::default(),
             #[cfg(feature = "aseprite-native")]

@@ -84,6 +84,33 @@ pub fn step_physics2d(world: &mut World, resources: &mut Resources) {
             .iter()
             .map(|(id, field)| (id, Arc::clone(&field.0))),
     );
+    space.parts.clear();
+    for (entity, tf, parts, body, parent) in world
+        .query::<(
+            Entity,
+            &Transform,
+            &ColliderParts2d,
+            Option<&Character2d>,
+            Option<&Parent>,
+        )>()
+        .iter()
+    {
+        if parent.is_some() {
+            continue;
+        }
+        let pivot = body.map_or_else(|| snap(tf.xy().as_dvec2()), |b| b.pivot(tf));
+        if let Some(pivot) = pivot {
+            for &(key, c) in &parts.0 {
+                space.parts.insert(
+                    (entity, key),
+                    Collider2d {
+                        bounds: c.bounds.moved(pivot),
+                        kind: c.kind,
+                    },
+                );
+            }
+        }
+    }
     space.entities.clear();
     let mut movers = Vec::new();
     for (id, tf, c, body, parent) in world
@@ -157,6 +184,7 @@ pub fn step_physics2d(world: &mut World, resources: &mut Resources) {
         let mut inside: BTreeSet<_> = space
             .overlap(bounds, Some(CollisionKind::Sensor))
             .into_iter()
+            .filter(|s| s.owner() != Some(id))
             .collect();
         for &sensor in before.difference(&inside) {
             emit(sensor, SensorPhase::Exit);
@@ -176,6 +204,9 @@ pub fn step_physics2d(world: &mut World, resources: &mut Resources) {
             let swept = from.union(to);
             let mut changes = Vec::new();
             space.visit(swept, |sensor, c| {
+                if sensor.owner() == Some(id) {
+                    return;
+                }
                 if c.kind != CollisionKind::Sensor || !swept.overlaps(c.bounds) {
                     return;
                 }
@@ -213,6 +244,9 @@ pub fn step_physics2d(world: &mut World, resources: &mut Resources) {
         }
         if !inside.is_empty() {
             next.insert(id, inside);
+        }
+        for (_, part) in space.parts.range_mut((id, 0)..=(id, u16::MAX)) {
+            part.bounds = part.bounds.moved(position - pivot);
         }
         space
             .entities

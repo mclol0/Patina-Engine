@@ -268,11 +268,21 @@ fn publish(server: &mut AssetServer, cooked: CookedSheet, prior: Option<Publishe
         };
         pages.push(handle);
     }
+    let tracks = crate::hitboxes::Tracks::prepare(
+        &cooked.hitboxes,
+        (0..cooked.sheet.frames.len()).map(|i| i.to_string()),
+        cooked
+            .sheet
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.name.as_str())),
+    );
     let mut set = AnimationSet::from_sheet(
         cooked.sheet,
         pages[0].clone(),
         &AsepriteImportOptions::default(),
     );
+    set.hitboxes = tracks;
     set.native_pages(
         cooked
             .frame_pages

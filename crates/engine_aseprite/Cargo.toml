@@ -10,9 +10,10 @@ description = "Bounded native Aseprite decoding and 2D frame composition."
 workspace = true
 
 [features]
-import = ["dep:serde"]
+import = ["dep:serde","dep:engine_core"]
 
 [dependencies]
+engine_core = {workspace=true,optional=true}
 serde = { workspace = true, optional = true }
 flate2 = "1"
 

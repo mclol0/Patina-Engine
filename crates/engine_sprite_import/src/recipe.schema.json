@@ -289,6 +289,52 @@
         "name",
         "frames"
       ]
+    },
+    "hitbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "rect"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "rect": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "prefixItems": [
+            {
+              "type": "integer",
+              "minimum": -65536,
+              "maximum": 65536
+            },
+            {
+              "type": "integer",
+              "minimum": -65536,
+              "maximum": 65536
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            }
+          ]
+        },
+        "sensor": {
+          "type": "boolean",
+          "default": false
+        }
+      }
     }
   },
   "type": "object",
@@ -335,6 +381,44 @@
         "$ref": "#/$defs/clip"
       },
       "maxItems": 256
+    },
+    "hitboxes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "frames": {
+          "type": "object",
+          "maxProperties": 4096,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/$defs/hitbox"
+            }
+          }
+        },
+        "clips": {
+          "type": "object",
+          "maxProperties": 4096,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/$defs/hitbox"
+            }
+          }
+        }
+      }
     }
   },
   "required": [
