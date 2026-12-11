@@ -23,7 +23,7 @@ use crate::traits::{
 use crate::webtransport_adapter::CertSha256Pin;
 use engine_core::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{
     Arc, Mutex,
@@ -415,6 +415,9 @@ struct InboundState {
     datagrams: usize,
     reliable_bytes: BTreeMap<PeerId, usize>,
     dropped_datagrams: u64,
+    /// Peers between their `Connected` and `Disconnected`. Messages for any other peer are
+    /// dropped, so nothing for a peer is ever queued after its `Disconnected`.
+    open: BTreeSet<PeerId>,
 }
 
 /// The inbound queue, with a wakeup for stream readers waiting for room.
@@ -425,14 +428,31 @@ struct Inbound {
 }
 
 impl Inbound {
-    /// Queue a connection event. These are one per connection, so they are never refused.
+    /// Queue a connection event. These are one per connection, so they are never refused. A
+    /// disconnect wakes readers waiting for room, which then drop their message.
     fn push_lifecycle(&self, event: TransportEvent) {
-        lock_or_recover(&self.state).events.push_back(event);
+        let mut g = lock_or_recover(&self.state);
+        let closed = match &event {
+            TransportEvent::Connected { peer, .. } => {
+                g.open.insert(*peer);
+                false
+            }
+            TransportEvent::Disconnected { peer, .. } => g.open.remove(peer),
+            TransportEvent::Message { .. } => false,
+        };
+        g.events.push_back(event);
+        drop(g);
+        if closed {
+            self.room.notify_waiters();
+        }
     }
 
     /// Queue an unreliable datagram, or drop it when `MAX_INBOUND_DATAGRAMS` are waiting.
     fn push_datagram(&self, peer: PeerId, lane: Lane, payload: Vec<u8>) {
         let mut g = lock_or_recover(&self.state);
+        if !g.open.contains(&peer) {
+            return;
+        }
         if g.datagrams >= MAX_INBOUND_DATAGRAMS {
             g.dropped_datagrams = g.dropped_datagrams.saturating_add(1);
             return;
@@ -453,6 +473,10 @@ impl Inbound {
             let room = self.room.notified();
             {
                 let mut g = lock_or_recover(&self.state);
+                if !g.open.contains(&peer) {
+                    // The peer disconnected while this message waited; it goes nowhere.
+                    return;
+                }
                 let pending = g.reliable_bytes.get(&peer).copied().unwrap_or(0);
                 if pending == 0 || pending + payload.len() <= MAX_PENDING_RELIABLE_BYTES_PER_PEER {
                     g.reliable_bytes.insert(peer, pending + payload.len());
@@ -1829,6 +1853,72 @@ mod tests {
 
     /// Far more reliable messages than the per-peer stream limit, sent at once, all arrive in the
     /// order they were sent, in both directions: each lane is one long-lived stream.
+    /// A reliable message that was waiting for queue room when its peer disconnected is
+    /// dropped, not delivered after the `Disconnected`: a `MultiTransportAdapter` would map such
+    /// a message to a new peer that never goes away.
+    #[test]
+    fn no_reliable_message_follows_a_peers_disconnect() {
+        use crate::multi_transport::MultiTransportAdapter;
+        use crate::ws_adapter::WsServerAdapter;
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let addr = server.local_addr().to_string();
+        let mut multi: MultiTransportAdapter<QuicServerAdapter, WsServerAdapter> =
+            MultiTransportAdapter::new(server, None);
+        let mut client = QuicClientAdapter::connect(QuicClientConfig {
+            server_addr: addr,
+            server_name: "localhost".into(),
+            pinned_cert_sha256: pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline, "no connection");
+            multi.poll(0, &mut events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // More than the 256 KiB a peer may have queued, so the last messages wait for room.
+        let big = vec![7u8; 60 * 1024];
+        for _ in 0..6 {
+            client
+                .send(PeerId(1), Lane::GameplayReliable, &big)
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        client.disconnect(PeerId(1), "leaving");
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..10 {
+            multi.poll(0, &mut events);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let disconnect_at = events
+            .iter()
+            .position(|e| matches!(e, TransportEvent::Disconnected { .. }))
+            .expect("the server saw the disconnect");
+        let late: Vec<_> = events[disconnect_at..]
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Message { .. }))
+            .collect();
+        assert!(
+            late.is_empty(),
+            "{} messages after Disconnected",
+            late.len()
+        );
+        assert_eq!(multi.primary_peer_count(), 0);
+    }
+
     #[test]
     fn reliable_messages_beyond_the_stream_limit_all_arrive_in_order() {
         let (cert_der, key_der, pin) = loopback_test_credentials();
