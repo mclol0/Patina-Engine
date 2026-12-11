@@ -109,7 +109,10 @@ pub fn spawn_starter_actors(
             }
             let look = sprite(atlas, sprite_rects::PLAYER_SOUTH, spawn.tint, ts);
             let _ = world.insert(entity, (look, ysort, RenderLayer::ACTORS));
-            if let Some(bounds) = tile_box(ts, PLAYER_HALF_TILES) {
+            // An authored `engine.collider2d` wins over the default foot box.
+            if world.get::<&Collider2d>(entity).is_err()
+                && let Some(bounds) = tile_box(ts, PLAYER_HALF_TILES)
+            {
                 let _ = world.insert_one(
                     entity,
                     Collider2d {
@@ -143,7 +146,13 @@ pub fn spawn_starter_actors(
             }
             // Play mode stops the player's centre within 0.62 tiles of a solid prop's centre;
             // with the player's box that is a prop box reaching 0.37 tiles from its centre.
-            if prop.solid
+            // An authored `engine.collider2d` wins over the prop's `solid` flag.
+            let authored = world.get::<&Collider2d>(entity).ok().map(|c| c.kind);
+            if let Some(kind) = authored {
+                if kind == CollisionKind::Solid {
+                    cast.solid_props.push(entity);
+                }
+            } else if prop.solid
                 && let Some(bounds) = tile_box(ts, PROP_BLOCK_RADIUS_TILES - PLAYER_HALF_TILES)
             {
                 let _ = world.insert_one(

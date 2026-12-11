@@ -15,7 +15,7 @@ use glam::Vec2;
 use std::{sync::Arc, time::Duration};
 
 const SCENE: &str = r#"{
-  "schema_version": 1, "name": "Yard", "tile_size": 32, "next_entity_id": 5,
+  "schema_version": 1, "name": "Yard", "tile_size": 32, "next_entity_id": 6,
   "tile_layers": [
     {"name": "Ground", "elevation": 0.0, "chunks": {}},
     {"name": "Collision", "elevation": 0.0, "kind": "int_grid", "chunks": {}}
@@ -26,7 +26,10 @@ const SCENE: &str = r#"{
     "3": {"id": 3, "prefab": "npc.villager", "components": {
       "engine.transform": {"xy": [320.0, 320.0]},
       "sample.npc": {"walk_speed": 2.0, "patrol_mode": "ping_pong", "patrol_span_tiles": 1}}},
-    "4": {"id": 4, "prefab": "player.spawn", "components": {"engine.transform": {"xy": [64.0, 0.0]}}}
+    "4": {"id": 4, "prefab": "player.spawn", "components": {"engine.transform": {"xy": [64.0, 0.0]}}},
+    "5": {"id": 5, "prefab": "prop.cottage", "components": {
+      "engine.transform": {"xy": [-320.0, 0.0]},
+      "engine.collider2d": {"offset": [-32, -64], "size": [96, 96], "sensor": false}}}
   }
 }"#;
 
@@ -75,7 +78,14 @@ fn the_player_is_stopped_by_props_and_walls_and_characters_patrol() {
         "the first spawn in scene order is the player"
     );
     assert_eq!(cast.player_speed, 4.5 * 32.0, "move_speed tiles/s");
-    assert_eq!(cast.solid_props, [order[1]]);
+    assert_eq!(cast.solid_props, [order[1], order[4]]);
+    // The cottage's authored collider wins over the starter prop box.
+    let cottage = app
+        .world
+        .get::<&engine_ecs::physics2d::Collider2d>(order[4])
+        .unwrap();
+    assert_eq!(cottage.bounds.min(), glam::DVec2::new(-32.0, -64.0));
+    drop(cottage);
     assert_eq!(cast.npcs, [order[2]]);
     let sprite = app.world.get::<&Sprite>(player).unwrap();
     let rect = sprite.source_rect.unwrap();

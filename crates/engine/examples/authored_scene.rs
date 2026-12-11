@@ -6,7 +6,8 @@ use engine::{
     physics2d::{Physics2dPlugin, TileCollider2d},
     prelude::*,
     render::{
-        Camera2d, RenderPlugin, Rig2dPlugin, SplineTerrain2dPlugin, particles::ParticlePlugin,
+        Camera2d, LookQuality, LookSettings, PointLight2d, RenderPlugin, Rig2dPlugin,
+        SplineTerrain2dPlugin, particles::ParticlePlugin,
     },
     scene_sdk::{
         ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT, starter,
@@ -177,6 +178,16 @@ fn load(world: &mut World, res: &mut Resources) {
                 }
             }
             world.spawn((Camera2d::new(center),));
+            // Point lights glow through the additive PostLights pass, on WebGPU and WebGL2 alike.
+            if world.query::<&PointLight2d>().iter().next().is_some() {
+                let mut look = LookSettings {
+                    quality: LookQuality::Medium,
+                    gl_quality_cap: LookQuality::Medium,
+                    ..LookSettings::default()
+                };
+                look.lights.enabled = true;
+                res.insert(look);
+            }
             res.insert(AudioListener2d::from_xy(center.x, center.y));
             match attachments {
                 Ok(attachments) if !attachments.is_empty() => {
@@ -665,6 +676,7 @@ fn main() {
         })
         .add_plugin(TilemapPlugin)
         .add_plugin(TextPlugin)
+        .add_plugin(engine::render::material::MaterialPlugin)
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)
         .add_system(Stage::Startup, begin)

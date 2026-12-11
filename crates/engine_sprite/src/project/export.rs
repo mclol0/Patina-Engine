@@ -27,6 +27,8 @@ const MAX_EXPORT_BYTES: u64 = 768 << 20;
 const MAX_NATIVE_PLAYER_BYTES: u64 = 512 << 20;
 const MAX_ASSET_FILE_BYTES: u64 = 64 << 20;
 const MAX_SCENE_JSON_BYTES: u64 = 8 << 20;
+/// Largest `.material.json` definition export reads.
+const MAX_MATERIAL_BYTES: u64 = 64 << 10;
 
 /// Target platform selectable in Studio's unified Export menu and MCP `scene_export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +174,7 @@ pub fn native_player_template() -> Result<PathBuf, String> {
         }
     }
     Err(
-        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator script text\" --release"
+        "Install the Patina SDK native player or build it with: cargo build -p engine --example authored_scene --features \"scene aseprite-native sprite-import input tilemap animator script text materials\" --release"
             .into(),
     )
 }
@@ -352,6 +354,7 @@ pub fn export_scene(
     let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
+    let mut materials = BTreeSet::new();
     for record in flattened.entities.values_mut() {
         record.components = record
             .resolve_components(registry, prefabs)
@@ -379,11 +382,44 @@ pub fn export_scene(
                     | "sample.player_spawn"
                     | "sample.prop"
                     | "patina.behavior"
+                    | "engine.collider2d"
+                    | "engine.point_light2d"
+                    | "engine.material2d"
+                    | "engine.tile_surface_filter"
             ) {
+                if name == "engine.spot_light2d" {
+                    return Err(format!(
+                        "Scene entity {} has a spot light, which needs the calibrated lit look (ADR-0007) that exported games do not set up yet. Use a point light.",
+                        record.id.0
+                    ));
+                }
                 return Err(format!(
                     "Scene entity {} uses {name}, which needs a game-specific engine entry point.",
                     record.id.0
                 ));
+            }
+            if name == "engine.material2d" {
+                let material = value
+                    .get("material")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !material.is_empty() && materials.insert(material.to_owned()) {
+                    let max = usize::try_from(MAX_MATERIAL_BYTES).map_err(|_| {
+                        "material size cap exceeds platform address space".to_owned()
+                    })?;
+                    let bytes = files::read(&root, material, max).map_err(|e| {
+                        format!("Scene entity {} material {material}: {e}", record.id.0)
+                    })?;
+                    let def: engine_scene::material::MaterialDef =
+                        serde_json::from_slice(&bytes).map_err(|e| format!("{material}: {e}"))?;
+                    def.validate().map_err(|e| format!("{material}: {e}"))?;
+                    verified.insert(material.to_owned(), sha256_hex(&bytes));
+                    source_paths.insert(material.to_owned());
+                    // The shader and textures load by asset path when the game binds the material.
+                    source_paths.insert(def.shader.clone());
+                    source_paths.extend(def.textures.iter().map(|t| t.path.clone()));
+                }
+                continue;
             }
             if name == "patina.behavior" {
                 let asset = value

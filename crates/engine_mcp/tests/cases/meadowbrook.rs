@@ -233,3 +233,116 @@ fn meadowbrook_exports_with_its_guide_script_and_a_broken_script_is_refused() {
         "{refused}"
     );
 }
+
+#[test]
+fn colliders_and_point_lights_export_and_spot_lights_are_refused() {
+    let project = tempfile::tempdir().unwrap();
+    let templates = tempfile::tempdir().unwrap();
+    stub_web_player(templates.path());
+    engine_scene::SceneDocument::new_template("Lit", 32)
+        .save_to_path(&project.path().join("lit.scene.json"))
+        .unwrap();
+    let mut cmd = command(project.path(), "lit.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let edits = json!([
+        {"op":"tile.paint","layer":"Ground","cell":[0,0],"tile":1},
+        {"op":"entity.spawn","position":[64.0,0.0],"name":"Fence","components":{
+            "engine.collider2d":{"offset":[0,0],"size":[32,64],"sensor":false}}},
+        {"op":"entity.spawn","position":[0.0,64.0],"name":"Lamp","components":{
+            "engine.point_light2d":{"color":[1.0,0.7,0.3,1.0],"radius":64}}}
+    ]);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Light a field","dry_run":false,"edits":edits}),
+        true,
+    );
+    let out = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"1"}),
+        true,
+    );
+    let dir = project.path().join(out["directory"].as_str().unwrap());
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    let entities = scene["scene"]["entities"].as_object().unwrap();
+    let has = |c: &str| entities.values().any(|e| e["components"].get(c).is_some());
+    assert!(has("engine.collider2d") && has("engine.point_light2d"));
+
+    // A spot light needs the calibrated lit look, which exports do not set up yet.
+    let spot = json!([{"op":"entity.spawn","position":[0.0,0.0],"name":"Spot","components":{
+        "engine.spot_light2d":{"radius":60}}}]);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"1","label":"Add a spot","dry_run":false,"edits":spot}),
+        true,
+    );
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"2"}),
+        false,
+    );
+    assert!(
+        refused.to_string().contains("Use a point light"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_material_exports_with_its_shader_and_an_invalid_one_is_refused() {
+    let project = tempfile::tempdir().unwrap();
+    let templates = tempfile::tempdir().unwrap();
+    stub_web_player(templates.path());
+    let root = project.path();
+    fs::create_dir(root.join("materials")).unwrap();
+    let ink = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/materials");
+    fs::copy(ink.join("ink.wgsl"), root.join("materials/ink.wgsl")).unwrap();
+    let mut def: Value =
+        serde_json::from_slice(&fs::read(ink.join("ink.material.json")).unwrap()).unwrap();
+    def["shader"] = json!("materials/ink.wgsl");
+    fs::write(root.join("materials/ink.material.json"), def.to_string()).unwrap();
+    engine_scene::SceneDocument::new_template("Dye", 32)
+        .save_to_path(&root.join("dye.scene.json"))
+        .unwrap();
+    let mut cmd = command(root, "dye.scene.json", true);
+    cmd.env("PATINA_WEB_PLAYER", templates.path());
+    let mut c = Client::launch(cmd);
+    let edits = json!([
+        {"op":"tile.paint","layer":"Ground","cell":[0,0],"tile":1},
+        {"op":"entity.spawn","position":[0.0,0.0],"name":"Dyed","prefab":"prop.signpost","components":{
+            "engine.material2d":{"material":"materials/ink.material.json","overrides":{"color":[0.1,0.6,0.7,1.0]}}}}
+    ]);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Dye a sign","dry_run":false,"edits":edits}),
+        true,
+    );
+    let out = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"1"}),
+        true,
+    );
+    let dir = root.join(out["directory"].as_str().unwrap());
+    let scene: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    for file in ["materials/ink.material.json", "materials/ink.wgsl"] {
+        assert_eq!(scene["manifest"]["files"][file], file);
+        assert_eq!(
+            fs::read(dir.join("assets").join(file)).unwrap(),
+            fs::read(root.join(file)).unwrap()
+        );
+    }
+
+    // A definition that fails validation stops the export.
+    def["stage"] = json!("post_sparkle");
+    fs::write(root.join("materials/ink.material.json"), def.to_string()).unwrap();
+    let refused = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"1"}),
+        false,
+    );
+    assert!(
+        refused.to_string().contains("materials/ink.material.json"),
+        "{refused}"
+    );
+}

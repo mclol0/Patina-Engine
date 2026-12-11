@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -9,6 +9,11 @@ painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) 
 starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wall down column 8,
          a player spawn at (64, 96), an oak at (64, 224), a villager and the guide
          (tools/export_verify/starter.mjs).
+lit:     the starter meadow with a player spawn at (64, 96), a collider-only fence from x = 192
+         (engine.collider2d) and a warm point light at (64, 160) (tools/export_verify/lit.mjs).
+material: the starter meadow with a player spawn at (64, 96), a plain signpost at (0, 96) and
+         one at (160, 96) bound to testdata's ink material dyed teal
+         (tools/export_verify/material.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
@@ -52,6 +57,29 @@ if kind == "painted":
     edits += [paint("Ground", x, y, 3 if y == 3 else 1) for y in range(6) for x in range(10)]
     edits += [paint("Collision", 9, y, 8) for y in range(6)]
     edits += [paint("Decor", x, 1, 2) for x in range(2, 5)]
+elif kind == "lit":
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
+              {"op": "entity.spawn", "position": [192.0, 32.0], "name": "Fence", "components": {
+                  "engine.collider2d": {"offset": [0, 0], "size": [32, 128], "sensor": False}}},
+              {"op": "entity.spawn", "position": [64.0, 160.0], "name": "Lamp", "components": {
+                  "engine.point_light2d": {"color": [1.0, 0.7, 0.3, 1.0], "radius": 64,
+                                           "intensity": 1.0}}}]
+elif kind == "material":
+    testdata = os.path.join(os.path.dirname(__file__), "../../testdata/materials")
+    os.makedirs(os.path.join(root, "materials"), exist_ok=True)
+    shutil.copy(os.path.join(testdata, "ink.wgsl"), os.path.join(root, "materials/ink.wgsl"))
+    with open(os.path.join(testdata, "ink.material.json")) as f:
+        ink = json.load(f)
+    ink["shader"] = "materials/ink.wgsl"
+    with open(os.path.join(root, "materials/ink.material.json"), "w") as f:
+        json.dump(ink, f)
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [spawn(64.0, 96.0, "Hero", "player.spawn"), spawn(0.0, 96.0, "Plain", "prop.signpost"),
+              {"op": "entity.spawn", "position": [160.0, 96.0], "name": "Dyed",
+               "prefab": "prop.signpost", "components": {"engine.material2d": {
+                   "material": "materials/ink.material.json",
+                   "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}}}}]
 else:
     edits += [paint("Ground", x, y, 3 if y == 6 else 1) for y in range(-2, 14) for x in range(-2, 24)]
     edits += [paint("Collision", 8, y, 8) for y in range(-2, 14)]

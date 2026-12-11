@@ -17,6 +17,12 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   and tall grass is blended on the half-tile grid.
 - `starter` / `starter.mjs`: the player is drawn from the starter art at its spawn, walks with
   the arrow keys, stops at the Collision layer's wall, and the camera follows it.
+- `lit` / `lit.mjs`: the meadow next to an authored point light is brighter than the meadow
+  away from it. Natively, `--smoke-move 1,0` stops the player at the collider-only fence
+  (`player=168,96`).
+- `material` / `material.mjs`: the export carries `materials/ink.material.json` and its shader;
+  the plain signpost matches the starter art texel for texel, and the one bound to the ink
+  material is dyed teal by its shader.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
   in the dialogue banner.
