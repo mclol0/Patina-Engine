@@ -4,11 +4,13 @@ The local `patina-mcp` host shares the Studio brush and property Inspector comma
 
 The `tween_gatehouse` example runs reflected tween tracks from a script interaction. Native and Wasmtime reproduce the same gate, panel and lantern state across the replay.
 
-**Last updated:** 2026-12-10  
+**Last updated:** 2026-12-11
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
 Linux verified the December 10 2D batch locally. The full workspace with `mesh3d` enabled passed 769 tests. Both Mesa GPU suites passed, and Wasmtime passed 161 camera, mesh, 2D physics and atmosphere tests. Chromium exercised the 2D WebGL2 scenes, WebAudio, embedded canvas and the existing 3D showcase. Native and Wasm Clippy passed, as did the dependency license, source and ban checks. Hosted Windows and macOS results are tracked in the [handoff](docs/HANDOFF.md). Studio and MCP can edit the same scene, query weighted navigation and inspect portable save slots. Native and WASI matched the 200-agent movement digest. Chromium presented the World2d reference, lit and graded scene through both Dawn WebGPU and ANGLE WebGL2. Linux, macOS and Windows passed SDK download, replay and game export together on `fa0551e`. All core and browser jobs passed on that revision, and Preview 1 is published. All three downloaded archive hashes matched. The extracted Linux SDK rendered Studio, replayed 60 ticks and exported a new game. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
+
+Four playable scenes passed their CPU budgets on native Vulkan and Chromium WebGPU/WebGL2. The eight timestamp-capable captures also passed GPU budgets. Navigation Town drew 201 sprites and measured 3.222 ms desktop CPU p95 and 6.100 ms WebGPU CPU p95. [Measurements and limits](docs/frame-budgets.md)
 
 ---
 

@@ -252,6 +252,9 @@ fn update(_: &mut World, res: &mut Resources) {
     }
     res.insert(q);
 }
+#[cfg(feature = "profiling")]
+#[path = "common/frame_budget.rs"]
+mod frame_budget;
 fn main() {
     let mut app = App::new(AppConfig {
         title: "Echo Quarry".into(),
@@ -275,6 +278,17 @@ fn main() {
     .add_plugin(AtmospherePlugin::default())
     .add_system(Stage::Startup, setup)
     .add_system(Stage::PreUpdate, control)
-    .add_system(Stage::FixedPostUpdate, update);
+    .add_named_system(Stage::FixedPostUpdate, "quarry.acoustics", update);
+    #[cfg(feature = "profiling")]
+    app.add_system(Stage::Startup, |_, res| {
+        let mut storm = WeatherState::CLEAR;
+        storm.precipitation = PrecipitationKind::Rain;
+        storm.precipitation_rate = 0.95;
+        storm.wind.x = 66.;
+        res.insert(Atmosphere::stationary(storm));
+        res.get_mut::<Quarry>().unwrap().storm = true;
+    });
+    #[cfg(feature = "profiling")]
+    frame_budget::install(&mut app, "echo_quarry", &["quarry.acoustics"]);
     app.run();
 }

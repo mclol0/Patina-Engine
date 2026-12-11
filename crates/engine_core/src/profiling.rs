@@ -1,5 +1,6 @@
 //! Opt-in CPU timings for registered systems. A report is diagnostic data and never enters a
 //! save, deterministic digest or simulation decision. Add a FrameProfiler to the app's resources.
+pub mod budget;
 use crate::{Resources, Stage, Time};
 use serde::Serialize;
 use std::{collections::VecDeque, time::Duration};

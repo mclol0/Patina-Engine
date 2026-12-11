@@ -41,7 +41,7 @@ impl Plugin for DynamicsPlugin {
             }
         }
         app.add_event::<DynamicContact>();
-        app.add_system(Stage::FixedUpdate, step_dynamics);
+        app.add_named_system(Stage::FixedUpdate, "dynamics.step", step_dynamics);
     }
 }
 pub fn step_dynamics(world: &mut World, res: &mut Resources) {

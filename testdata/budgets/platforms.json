@@ -1,0 +1,16 @@
+{
+  "desktop": {
+    "frame_p95_us": 16667,
+    "system_p95_us": 6000,
+    "gpu_p95_us": 16667
+  },
+  "browser-webgpu": {
+    "frame_p95_us": 33334,
+    "system_p95_us": 9000,
+    "gpu_p95_us": 66667
+  },
+  "browser-webgl2": {
+    "frame_p95_us": 33334,
+    "system_p95_us": 9000
+  }
+}

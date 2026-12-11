@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Runtime
 
+- Four diagnostic game builds record frame and system CPU percentiles, GPU timestamps where supported, draw counts and scoped memory totals. CI runs the desktop game and both browser renderers.
+
 - Games can capture a local Rust panic with a bounded journal, approved save/settings and hashed panic frames. Studio and MCP inspect the recovered session.
 
 - Games can drive sprite animations with deterministic named states, typed parameters and buffered triggers. Studio and MCP sample the same source clips and frame events.

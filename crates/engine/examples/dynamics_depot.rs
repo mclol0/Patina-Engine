@@ -187,6 +187,9 @@ fn show(_: &mut World, res: &mut Resources) {
     }
     res.insert(depot);
 }
+#[cfg(feature = "profiling")]
+#[path = "common/frame_budget.rs"]
+mod frame_budget;
 fn main() {
     let mut app = App::new(AppConfig {
         title: "Drawbridge depot".into(),
@@ -215,6 +218,12 @@ fn main() {
     #[cfg(feature = "dynamic-physics")]
     app.add_plugin(engine::dynamics::DynamicsPlugin::default());
     app.add_system(Stage::Update, show);
+    #[cfg(feature = "profiling")]
+    frame_budget::install(
+        &mut app,
+        "dynamics_depot",
+        &["depot.drive", "dynamics.step"],
+    );
     app.run();
 }
 

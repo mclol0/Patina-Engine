@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Workspace build & web server tool:
-//! - `cargo xtask web-build [--example <name>] [--release]`
+//! - `cargo xtask web-build [--example <name>] [--release] [--profile-frames]`
 //! - `cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]`
 //! - `cargo xtask web-serve [--example <name>] [--release] [--port 8080]`
 
@@ -40,6 +40,7 @@ enum CliCommand {
     },
     Help,
     WebBuild {
+        profile_frames: bool,
         example: String,
         release: bool,
     },
@@ -87,7 +88,11 @@ fn main() -> ExitCode {
             println!("{}", usage_text());
             ExitCode::SUCCESS
         }
-        CliCommand::WebBuild { example, release } => match build_web_example(&example, release) {
+        CliCommand::WebBuild {
+            example,
+            release,
+            profile_frames,
+        } => match build_web_example(&example, release, profile_frames) {
             Ok(stats) => {
                 println!(
                     "Built `{}` -> {} (raw: {:.1} KB, brotli: {:.1} KB / {:.3} MB)",
@@ -131,7 +136,7 @@ fn main() -> ExitCode {
             release,
             port,
         } => {
-            let stats = match build_web_example(&example, release) {
+            let stats = match build_web_example(&example, release, false) {
                 Ok(stats) => stats,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -148,7 +153,7 @@ fn main() -> ExitCode {
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  cargo xtask loc-check <catalog-directory> <reference-locale> <content>\n  cargo xtask atlas-pack <output.json> <input-directory>\n  cargo xtask web-build [--example <name>] [--release]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
+    "Usage:\n  cargo xtask loc-check <catalog-directory> <reference-locale> <content>\n  cargo xtask atlas-pack <output.json> <input-directory>\n  cargo xtask web-build [--example <name>] [--release] [--profile-frames]\n  cargo xtask size-report [--release] [--max-brotli-bytes <bytes>]\n  cargo xtask web-serve [--example <name>] [--release] [--port 8080]"
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
@@ -181,12 +186,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         },
         "web-build" => {
             let mut release = false;
+            let mut profile_frames = false;
             let mut example = DEFAULT_EXAMPLE.to_owned();
             let mut i = 1;
             while i < args.len() {
                 let arg = args[i].as_str();
                 if matches!(arg, "--help" | "-h") {
                     return Ok(CliCommand::Help);
+                } else if arg == "--profile-frames" {
+                    profile_frames = true;
+                    i += 1;
                 } else if arg == "--release" {
                     release = true;
                     i += 1;
@@ -207,7 +216,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     return Err(format!("Unknown argument `{arg}` for `web-build`"));
                 }
             }
-            Ok(CliCommand::WebBuild { example, release })
+            Ok(CliCommand::WebBuild {
+                example,
+                release,
+                profile_frames,
+            })
         }
         "size-report" => {
             let mut release = false;
@@ -440,11 +453,18 @@ fn target_from_metadata(metadata: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "cargo metadata did not report a target directory".into())
 }
 
-fn build_web_example(example: &str, release: bool) -> Result<BuildStats, String> {
+fn build_web_example(
+    example: &str,
+    release: bool,
+    profile_frames: bool,
+) -> Result<BuildStats, String> {
     let root = workspace_root()?;
     let metadata = cargo_metadata(&root)?;
     let examples = parse_package_examples_from_metadata_json(&metadata, ENGINE_PACKAGE_NAME)?;
-    let required_features = resolve_example_features(&examples, example)?;
+    let mut required_features = resolve_example_features(&examples, example)?;
+    if profile_frames {
+        required_features.push("profiling".into());
+    }
     let target = ExampleTarget {
         name: example.to_owned(),
         required_features,

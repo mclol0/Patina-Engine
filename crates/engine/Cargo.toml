@@ -15,6 +15,7 @@ categories = ["game-engines", "rendering", "wasm"]
 workspace = true
 
 [features]
+profiling = ["engine_core/profiling", "engine_render?/profiling"]
 animator = ["sprites", "engine_sprite/animator", "engine_scene?/animator"]
 dynamic-physics = ["dep:engine_physics_rapier2d", "engine_physics_rapier2d/solver", "engine_scene?/dynamic-physics"]
 default = ["platform", "assets", "input", "scene", "script", "camera", "render", "sprites", "tilemap", "text", "ui", "audio"]

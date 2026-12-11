@@ -198,6 +198,8 @@ pub fn encode_world_2d_pass_split(
 
 /// GPU state for the whole pipeline, stored in `RenderResources`.
 pub struct Renderer {
+    #[cfg(feature = "profiling")]
+    timer: Option<crate::gpu_timing::FrameTimer>,
     gpu: GpuContext,
     surface: Option<SurfaceState>,
     /// One scene target per cached scene size (the unzoomed size and up to three zoom steps).
@@ -255,6 +257,8 @@ impl Renderer {
         let scene = SceneCache::new(&gpu.device, layout.scene_size());
         let sprites = SpriteBatcher::new(&gpu);
         Self {
+            #[cfg(feature = "profiling")]
+            timer: crate::gpu_timing::FrameTimer::new(&gpu.device),
             gpu,
             surface,
             scene,
@@ -277,6 +281,19 @@ impl Renderer {
             pending_size: None,
             fallback_assets: AssetServer::new(""),
         }
+    }
+
+    /// Most recent asynchronous duration for the main World2d submission, in nanoseconds.
+    /// Available after readback on a backend that granted timestamp queries.
+    #[cfg(feature = "profiling")]
+    pub fn gpu_frame_ns(&self) -> Option<u64> {
+        self.timer.as_ref()?.latest_ns()
+    }
+
+    /// Completed sample count and nearest-rank p95 of the last 60 asynchronous World2d GPU measurements.
+    #[cfg(feature = "profiling")]
+    pub fn gpu_p95_ns(&self) -> Option<(usize, u64)> {
+        self.timer.as_ref()?.p95_ns()
     }
 
     /// Device context (create external targets on `gpu().device`).
@@ -869,6 +886,19 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("engine_render_frame"),
             });
+        #[cfg(feature = "profiling")]
+        let measure = {
+            #[cfg(feature = "mesh3d")]
+            let world2d = !route_a2;
+            #[cfg(not(feature = "mesh3d"))]
+            let world2d = true;
+            world2d
+                && self
+                    .timer
+                    .as_mut()
+                    .is_some_and(|t| t.begin(&self.gpu.device, &self.gpu.queue, &mut encoder))
+        };
+
         #[cfg(feature = "materials")]
         let mut draw_calls = self.surfaces.draws;
         #[cfg(not(feature = "materials"))]
@@ -1105,7 +1135,15 @@ impl Renderer {
                 _ => {}
             }
         }
+        #[cfg(feature = "profiling")]
+        if measure && let Some(t) = &self.timer {
+            t.end(&mut encoder);
+        }
         self.gpu.queue.submit(std::iter::once(encoder.finish()));
+        #[cfg(feature = "profiling")]
+        if measure && let Some(t) = &mut self.timer {
+            t.submitted();
+        }
 
         RenderFrameStats {
             rendered: true,

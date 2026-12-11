@@ -200,7 +200,13 @@ async fn request_device(
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine_render_device"),
-            required_features: wgpu::Features::empty(),
+            required_features: if cfg!(feature = "profiling")
+                && adapter.get_info().backend != wgpu::Backend::Gl
+            {
+                adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: required_limits(adapter.get_info().backend, adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,

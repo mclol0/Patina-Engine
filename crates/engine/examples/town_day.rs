@@ -137,6 +137,9 @@ fn present(_: &mut World, res: &mut Resources) {
         .unwrap() = img;
 }
 
+#[cfg(feature = "profiling")]
+#[path = "common/frame_budget.rs"]
+mod frame_budget;
 fn main() {
     let mut app = App::new(AppConfig {
         title: "Bracken Square • Patina town AI".into(),
@@ -157,6 +160,8 @@ fn main() {
     .add_system(Stage::PreUpdate, input)
     .add_named_system(Stage::FixedUpdate, "town.decide_and_move", simulate)
     .add_system(Stage::Update, present);
+    #[cfg(feature = "profiling")]
+    frame_budget::install(&mut app, "town_day", &["town.decide_and_move"]);
     app.run();
 }
 

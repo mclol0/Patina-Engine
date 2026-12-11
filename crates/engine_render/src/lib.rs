@@ -96,6 +96,8 @@ mod composite;
 mod extract;
 mod fog;
 mod gpu;
+#[cfg(feature = "profiling")]
+mod gpu_timing;
 mod grade;
 mod instance;
 pub mod lighting;

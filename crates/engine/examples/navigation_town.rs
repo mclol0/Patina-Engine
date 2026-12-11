@@ -164,6 +164,25 @@ fn setup(world: &mut World, res: &mut Resources) {
     ] {
         spawn(world, assets, pos, shirt, 36);
     }
+    // The opt-in measured scenario uses the same navigation and collision components as the leader.
+    #[cfg(feature = "profiling")]
+    {
+        let mut walkers = 0;
+        for (y, row) in layout.rows.iter().enumerate() {
+            for (x, tile) in row.iter().enumerate() {
+                if walkers < 196 && matches!(*tile, b'.' | b'=' | b'm' | b' ') {
+                    spawn(
+                        world,
+                        assets,
+                        Cell::new(x as i32, y as i32),
+                        [112, 177, 160],
+                        36,
+                    );
+                    walkers += 1;
+                }
+            }
+        }
+    }
     res.insert(grid);
     res.insert(space());
     res.insert(Town {
@@ -301,6 +320,9 @@ fn drive(world: &mut World, res: &mut Resources) {
     res.insert(town);
 }
 
+#[cfg(feature = "profiling")]
+#[path = "common/frame_budget.rs"]
+mod frame_budget;
 fn main() {
     let mut app = App::new(AppConfig {
         title: "Towpath crossing • Patina navigation".into(),
@@ -325,6 +347,8 @@ fn main() {
     .add_system(Stage::Startup, setup)
     .add_system(Stage::PreUpdate, keyboard)
     .add_named_system(Stage::FixedPreUpdate, "towpath.route", drive);
+    #[cfg(feature = "profiling")]
+    frame_budget::install(&mut app, "navigation_town", &["towpath.route"]);
     app.run();
 }
 
