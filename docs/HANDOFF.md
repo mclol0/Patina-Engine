@@ -2,33 +2,66 @@
 
 **Branch** `main`. Preview 1 is published at `fa0551e`. Animation states, sprite and tile material surfaces, panic replay, frame budgets, the Navigation Town bot and the empty-project workflow landed after this preview. Use main for these features.
 
-**Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Read and acknowledge the handoff on the default collaboration project as Antigravity, task T-192. Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub.
+**Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner: Claude (from 2026-12-11)
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
-- **HEAD:** see `git log -1`; the parent of this batch is `f76fd73` (Antigravity's clean stop, hub #2337).
-- **Disk (`df -h /`):** 67% used (297G free) before and after. Only the existing `navigation_town` and `town_day` web bundles were rebuilt for the frame-budget check, and nothing was deleted.
+- **HEAD:** see `git log -1`. This batch sits on `920e0f3`.
+- **Disk (`df -h /`):** 68% used (285G free) before cleanup and 67% (294G free) after. Deleted: about 68 MiB of WebTransport spike binaries and their crates from `target/release` (nothing else there), then `tools/cleanup_build_junk.py` removed 9.0 GiB: the `target/authored-project` export, the `wasm32-unknown-unknown` intermediates, `target/debug/examples` and stale `target/debug/deps` artifacts.
 
-### In progress
+### Done in this batch
 
-1. **Hosted `2D frame budgets` is red.** It failed on 13 of the last 15 pushes to `main`, including `f76fd73`. The failing step is always `Measure WebGPU`, on `navigation_town`, `town_day` or `dynamics_depot`. The note below that this workflow passed 4/4 cites the single green run (`48729410761` on `e176c50`). On Homebase the same step passed 6/6, with CPU p95 at 0.7–1.9 ms and GPU p95 at about 10 ms against a 66.7 ms limit. Reading job logs and artifacts requires repository admin rights, so `tools/performance_verify/browser.mjs` now writes the failure reason and the report summary as a public GitHub annotation. Next: read the annotations from the next run on `main`, using the public `check-runs/<job>/annotations` API. Then fix the actual cause without raising a real budget to hide a regression.
-2. **Multi-browser and real-internet playtest gate.** Mapping is done (hub #2342). No browser can connect to a Patina server today:
-   - The server negotiates only ALPN `patina-1` (`quic_adapter.rs:31`) and has no HTTP/3 WebTransport.
-   - The browser `WebTransportAdapter` cannot receive, and it sends reliable lanes as datagrams.
-   - `coop_relay` runs fully in-process over `SimulatedLink`.
-   - The dev certificate is valid for 10 years. Browser hash pinning requires 14 days or less.
-   - The hardening soak is 120 in-process ticks.
+1. **S2, MCP permission tiers (`d35d99b`).** `net_preset` is now preview-or-write. `quic_check`, `play_x2` and `dedicated_metrics` open loopback sockets, so they need `--execute`. `debug_session` `field_change` no longer unwraps, and `capture` reports `capture_mode: cpu_schematic_2d`. Covered by `net_preset_enforces_write_and_execute_permission_tiers`.
+2. **S1, honest status wording (`b67e129`).** Covers export scope (sprite-player scenes only, no collider blocking, Meadowbrook needs Rust), the CPU-schematic debugger capture, the Play x2 smoke check, `NetReplicationPlugin` over `SimulatedLink`, the handshake-less dedicated host and MCP-4 not built. Specs: `~/WorkDIR/codex-patina/patina-p0-fix-specs-2026-12-11.md` (Antigravity, hub #2350).
+3. **S3, `patina-net-server` (`4baaf0e`).**
+   - Ticks follow absolute deadlines: 301 ticks in 5 s live, where the old truncated-millisecond loop drifted below 60 Hz.
+   - SIGINT/SIGTERM stop the loop, so `--export-replay` is written on `--max-ticks 0`. Live SIGINT exits 0.
+   - `/metrics` polls up to 8 non-blocking connections with a 500 ms deadline, so an idle client no longer stalls scrapes.
+   - The tokio `signal` feature is enabled on `engine_net` only. It adds no new crates, only a `signal-hook-registry` lock edge.
+4. **Frame budgets (`fc9ef06`).**
+   - Cause found: the asynchronous GPU timer completes one readback every few frames, so at frame 125 its 60-sample window still held first-frame shader compilation, unlike the 60-frame CPU window.
+   - The GPU window now restarts at presented frame 65 and drops the readback in flight. The browser check requires at least 10 samples.
+   - Local WebGPU GPU p95 for Navigation Town fell from 31.0 to 15.6 ms on 19 warm samples. The table in `docs/frame-budgets.md` was refreshed.
+   - Still to confirm: the hosted `Measure WebGPU` red runs (Antigravity also correlates them with slow runner VMs). Read the public annotations if it fails again. A separate CI-software profile stays a decision for after that evidence, and `browser-webgpu` stays unchanged.
+5. **Slice B, multi-browser harness (`5367ac0`).**
+   - `PATINA_BROWSER=chromium|firefox|webkit` selects the browser (`tools/browser_verify/engines.mjs`).
+   - Each run asserts which wgpu backend the engine selected, from its `engine_render adapter:` line.
+   - Each run is classified as pass, `unavailable` (WebGPU fell back to GL), `blocked` (the browser never ran a WebAudio context) or fail.
+   - `python3 tools/browser_verify/matrix.py [--build]` runs the `browser-2d.yml` example list and writes `target/browser-matrix/matrix.{json,md}`.
+   - Result at this HEAD, 19 examples × 3 browsers × 2 backends, 114 runs, 0 failures (`authored_scene` run after its `authored_smoke.py` export):
 
-   Slices, in order:
-   - **A. Doc corrections.** Done in this batch: `docs/networking.md` Known gaps, TODO N2 unticked with the open items, STATUS, CHANGELOG, README.
-   - **B. Multi-browser harness.** Playwright Firefox 159 and WebKit 27.2 install into `target/proxy-browser/browsers` only. Never use `~/.cache/ms-playwright`, which belongs to DBZFE. Assert the wgpu backend from the engine's `engine_render adapter:` console line.
-   - **C. Server HTTP/3 WebTransport.** A vetted crate with ring only and clean cargo-deny, a 14-day ECDSA P-256 dev certificate, fixes to the WebTransport and WebSocket clients, and Studio/MCP parity.
-   - **D. Networked browser client.** A welcome message with player assignment, then end-to-end runs of `patina-net-server` with two browser pages over WebTransport and over the WebSocket fallback with UDP dropped.
-   - **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+     | Browser | WebGPU | WebGL2 |
+     |---|---|---|
+     | Chromium 159 | 19/19 pass (Dawn SwiftShader) | 19/19 pass (ANGLE SwiftShader) |
+     | Firefox 159 | 15 pass (Mesa lavapipe), 2 blocked (`echo_quarry`, `gate_intro`: no audio output on this host), 2 Chromium-only | 15 pass (headed Xvfb, llvmpipe), 2 blocked, 2 Chromium-only |
+     | WebKit 27.2 | 17 unavailable (WebKitGTK offers no WebGPU, wgpu selects GL), 2 Chromium-only | 17/17 pass |
 
-   External blockers: physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase).
+   - Chromium-only means `polyglot_menu` (IME composition) and `harbor_menu` (accessibility tree), which use the Chrome DevTools Protocol.
+   - Firefox's audio is blocked: its AudioContext stays `suspended` with every cubeb backend and autoplay pref tried. Homebase has no PulseAudio, and installing one needs a system change (see the apt incident below).
+   - Firefox/WebKit are not in hosted CI yet. Adding them is a workflow change to `browser-2d.yml`; check its cost first.
+6. **WebTransport server vetting (Slice C prep).** Three spikes each completed a real Chromium 159 WebTransport session pinned with `serverCertificateHashes`: datagrams, bidirectional and unidirectional streams, a 14-day certificate passes and a 15-day one fails.
+   - The judge recommends a hand-rolled session layer on our `quinn::Endpoint` with `web-transport-proto =0.7.0`. The fallback is `web-transport-quinn =0.13.6` (never 0.14, which depends on `rind`). Reject `wtransport`: 68 extra crates, mandatory `rustls-native-certs`, and draft-02 only.
+   - Spike to start from: `/tmp/claude-1000/s/417354763952/scratchpad/wt-vet-handrolled`, plus the ring-only certificate generator in `wt-vet-wtq/spike/src/cert.rs`.
+   - Gotchas: Chromium still negotiates WebTransport draft-02. A `page.route` origin needs `grantPermissions(['local-network-access'])`. The browser's `maxDatagramSize` is 1211.
+   - Firefox WebTransport is unverified: it timed out with no CONNECT reaching the server.
+
+### Open, in order
+
+1. **S6, late joiners and peer cleanup.** `DedicatedServerHost` records peers in the journal only before the first frame. A client joining an unbounded server therefore exports a replay that cannot verify, as shown by `patina_net_server_exports_verified_replay_on_sigterm`. Disconnects are not recorded either.
+   - Add per-frame join/leave records, bump the journal format with golden tests, then tighten that test to `verified`.
+   - Also: `ReplicationServer::remove_peer`, cleanup on refusal, keeping events that arrive during `accept_pending_connections`, and checked entity IDs.
+   - Also found: the journal keeps 2048 frames in a ring but never rebases `initial_entities`, so any run longer than about 34 s exports an unverifiable replay. This matters for the Slice E soak.
+2. **S5, native QUIC reliability.** Peer slots, `Drop`/connect timeouts, bounded `accept_uni`, and a `WsServerAdapter` handshake timeout.
+3. **S4, `engine_net` unwraps.** Coordinate with Slice C in `webtransport_adapter.rs`.
+4. **C. Server HTTP/3 WebTransport** on the vetted design, a 14-day ECDSA P-256 dev certificate, the WebTransport/WebSocket client fixes, and Studio/MCP parity.
+5. **S7 + D. Session handshake and welcome with `controlled_entity`,** then a networked browser client with end-to-end runs over WebTransport and the WebSocket fallback with UDP dropped.
+6. **E. Namespace + netem two-host emulation and multi-hour socket soak.** Shape only veth links, never `enp6s0` or the Windows VM bridge.
+
+**External blockers:** physical Safari 26.4+, a second machine on another network, and a public HTTPS + HTTP/3 endpoint (Matthew decides about opening ports on Homebase). On Homebase itself, Firefox audio needs a sound server.
+
+**System incident (hub #2348).** `playwright install-deps webkit` upgraded Homebase's shared Mesa 26.0.8 → 26.2.4, libdrm 2.4.131 → 2.4.134 and a GStreamer plugin. No services were restarted, and DBZFE and Clipper kept their PIDs. Revert is awaiting a decision. Run no further apt changes without approval, and only `--no-upgrade` with explicit packages.
 
 ## Active handoff state
 
@@ -47,7 +80,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
   - `de2f7ba`: **Hosted CI & Fixed-Timestep Browser Input-Latching Hardening** — verified full-board GREEN on GitHub Actions: **`CI` `48731524512` 6/6 GREEN** (Linux `fmt`/Clippy/tests/QUIC TLS 1.3/`size-report --release`/`cargo-deny`, `windows-latest`, `macos-latest`, Mesa Vulkan, Mesa GL, Wasmtime WASI including `engine_net`/`rig2d`/`spline_terrain`/`engine_sprite_import`), **`Browser 2D` `48731524498` 19/19 GREEN** (WebGPU + WebGL2), and **`Patina download` `48731524465` 3/3 OS GREEN** (`linux-x86_64`, `windows-x86_64`, `macos-aarch64`). Hosted `2D frame budgets` (`48729410761`) confirmed **4/4 GREEN**.
   - `e176c50`: **Networking Foundation Slice 10** (fixed-point `SnapshotInterpolator2d`, `ShardRouter::check_ownership`, live two-shard encrypted Native QUIC TLS 1.3 pop-free border handoff `shard_handoff_quic.rs`, `TODO.md` N1/N2/N3 status update).
   - `1c0bcb5`: **Networking Foundation Slice 9** (standalone headless `patina-net-server` binary gated behind `quic`, opt-in read-only localhost HTTP `/metrics` & `/metrics.json`, `--export-replay`, and live separate-OS-process QUIC/HTTP/replay integration test `dedicated_subprocess.rs`).
-  - `6f6cdd8`: **Networking Foundation Slice 8** (transport-agnostic `DedicatedServerHost` `p50/p95/p99 = 7/10/10 µs` on Native QUIC TLS 1.3 + Prometheus text export, real Chromium `tools/net_verify/webtransport_fallback.mjs` `1 ms` UDP-blocked detection -> degraded binary WebSocket, Studio/MCP `dedicated_metrics`).
+  - `6f6cdd8`: **Networking Foundation Slice 8** (transport-agnostic `DedicatedServerHost` `p50/p95/p99 = 7/10/10 µs` on Native QUIC TLS 1.3 + Prometheus text export, a Chromium page-script probe of WebTransport failure against a closed port (see networking Known gaps), Studio/MCP `dedicated_metrics`).
   - `64b8e8f`: **Networking Foundation Slice 7** (per-game `SchemaManifest` + fail-closed authorized packet inspector, zero-config local `Play ×2` Host+Client Native QUIC TLS 1.3 runner via `PinnedInviteCode` `2ec5-5a5c`, Studio/MCP `play_x2` + `schema_manifest`).
   - `503ee5d`: **Networking Foundation Slice 6** (bounded privacy-redacted `NetReplayJournal` `9,911 B` JSON / digest `c5a5cc4ae4afa4d4`, exact first-divergent-tick bisection to `Some(18)`, optional game-owned `IntegrityHook` seam, Studio/MCP `replay_evidence_check`).
   - `66f3de0`: **Networking Foundation Slice 5** (ECS `NetReplicationPlugin` bridge sharing one loop across offline `Net::single()` & online `Net::coop()`, hostile parser fuzz `92 ns/case` / `103 ns/case` WASI, 12-bot `WifiJitter` soak `p95/p99 = 22/28 µs` / `69 B/bot/tick` / `11/11` honest bots zero-starvation / `1,238` flood packets shed, deployment preflight, Studio/MCP `hardening_check` + `preflight`).
