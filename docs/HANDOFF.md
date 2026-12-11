@@ -6,10 +6,12 @@
 
 ## Active handoff state
 
-- **Status:** Antigravity landed the hosted CI fixes (`e41cf7f`), the `README.md` scope clarification (`82d63ec`), Sprite Editor per-frame/per-clip hitboxes (`ec7c312`), the unified Studio + MCP Export menu & all-3-OS standalone proof (`35820cb`), 2D Sprite Sorting Groups & Hardware Stencil Sprite Masks (`10451a9`), MCP-5 Isolated Debugger Control & Shared Studio World-Comment Pin Parity (`0d6e6cc`), the `sprite_masks` browser-probe clamp fix (`4ecac63`), Reflected 2D GPU Particle Emitter Authoring (`8e644c2`), Build-Junk Cleanup Hard Rule & Helper (`98c9899`), and Reflected 2D Spatial Audio Emitter Authoring (`1cb87b8`). Parked/removed the draft graphics API ADR (`e8e0d27`) per Matthew's `#2313`/`#2314` order to stay 100% on 2D work only.
+- **Status:** Antigravity landed the hosted CI fixes (`e41cf7f`), the `README.md` scope clarification (`82d63ec`), Sprite Editor per-frame/per-clip hitboxes (`ec7c312`), the unified Studio + MCP Export menu & all-3-OS standalone proof (`35820cb`), 2D Sprite Sorting Groups & Hardware Stencil Sprite Masks (`10451a9`), MCP-5 Isolated Debugger Control & Shared Studio World-Comment Pin Parity (`0d6e6cc`), the `sprite_masks` browser-probe clamp fix (`4ecac63`), Reflected 2D GPU Particle Emitter Authoring (`8e644c2`), Build-Junk Cleanup Hard Rule & Helper (`98c9899`), Reflected 2D Spatial Audio Emitter Authoring (`1cb87b8`), draft ADR-0013 removal per `#2313`/`#2314` (`2e590b3`), and stabilized `tools/input_verify/ferry.mjs` against slow-WebGL2 screenshot overshoot (6/6 consecutive passes: 3× WebGPU + 3× WebGL2 under SwiftShader).
 - **Homebase disk state (`df -h /`):**
-  - Docs-only revert (no build junk generated): `/dev/md3 935G | 590G used | 298G avail | 67% /` (unchanged after the 50.3 GiB cleanup on `1cb87b8`).
+  - Before/after `python3 tools/cleanup_build_junk.py`: `/dev/md3 935G | 590G used | 298G avail | 67% /` (0.0 B reclaimed; no new build junk produced by JS browser probe verification).
 - **Completed in this batch:**
+  - `ferry.mjs` stabilization: Zeroes `ferryTest.axis(0, 0)` inside a clamped-`dt` (`min(250ms)`) `requestAnimationFrame` accumulator (`800ms` simulated travel) BEFORE taking screenshots and widens boat 1's lane probes (`y = 77..94`) so slow software-WebGL2 screenshots cannot drift boat 1 past `rejoined`/`unplugged` or trigger camera scroll; verified 3× WebGPU + 3× WebGL2 consecutive passes under `xvfb-run`.
+  - `2e590b3`: Cleanly removed parked draft ADR-0013 per `#2313`/`#2314` to stay 100% on 2D work only.
   - `1cb87b8`: Reflected 2D Spatial Audio Emitter Authoring (`engine.audio_emitter_2d`, `AudioPlugin` voice sync, Studio near/far reach gizmos, MCP parity, unified export bundling, 979/979 mesh3d workspace tests).
   - `98c9899`: Added Matthew's build-junk cleanup hard rule to `AGENTS.md` + `tools/cleanup_build_junk.py` (reclaimed 229.8 GiB, dropping `/` from 92% to 67%).
   - `8e644c2`: Reflected 2D GPU Particle Emitter Authoring (`engine.particle_emitter_2d`) — hosted `Browser 2D` (`48696759718`) confirmed **`authored_scene` (with live particles) AND `sprite_masks` PASSED on BOTH WebGPU and WebGL2**!
@@ -24,9 +26,8 @@
 
 **Next steps**
 
-1. Stabilize the intermittent hosted `signal_ferry` WebGL2 lane-overshoot flake (`tools/input_verify/ferry.mjs`) so hosted `Browser 2D` runs 15/15 GREEN reliably.
-2. Ship dynamic physics (`engine.rigid_body_2d` / `engine.joint_2d`) Studio viewport collider & hinge-joint gizmos + Play preview, and extend remaining 2D UI / material authoring polish tracked in [TODO](../TODO.md).
-3. Preserve all standing hard rules (WebGPU primary + WebGL2 fallback, no GUI-only features, pointer-width clean, 2D only while preserving 3D builds/tests, `CARGO_INCREMENTAL=0`, run `python3 tools/cleanup_build_junk.py` before every push) and stop cleanly around ~3% weekly usage for Claude's morning handoff.
+1. Ship dynamic physics (`engine.rigid_body_2d` / `engine.joint_2d`) Studio viewport collider & hinge-joint gizmos + live Play preview + MCP parity tests, and extend remaining 2D UI / material authoring polish tracked in [TODO](../TODO.md).
+2. Preserve all standing hard rules (WebGPU primary + WebGL2 fallback, no GUI-only features, pointer-width clean, 2D only while preserving 3D builds/tests, `CARGO_INCREMENTAL=0`, run `python3 tools/cleanup_build_junk.py` before every push) and stop cleanly around ~3% weekly usage for Claude's morning handoff.
 
 **Completed at transfer (`08ede47`).** `a741281` gates four real games on desktop and two Chromium backends. `87e875c` shares the Navigation Town map, gate and ladder with a 360-tick reproducible playtest. `92f802f` implements the empty-project command in Studio, MCP and Rust. Local receipts include `target/performance-exact.log`, `target/performance-frame-proof.log`, `target/town-bot-exact.log`, `target/project-create-webgpu.log`, `target/project-create-webgl2.log` and `target/empty-project-exact.log`.
 
@@ -37,7 +38,7 @@
 - **Surface materials.** `640ef18` adds sprite and selected tile surface shaders. Native Vulkan and GL verified lit neutral pixels, indexed palettes, original caster masks, invalid shader recovery and retirement after the last owner. Both browsers matched eight pixel probes in each of four states, including fractional alpha.
 - **2D-F diagnostics.** `b3f326e` records local Rust panics with a bounded journal and explicit save/settings policy. The real subprocess test recovered tick 3,673, including rollover, and recovered tick 59 from an interruption during tick 60. Studio and MCP inspect the local bundle. Core debugger on WASI remains blocked by its existing windowing dependency. Four-game frame-budget gates passed all 12 local captures. Review [the measurements and reproduction steps](frame-budgets.md) and the hosted workflow. The Navigation Town bot uses the playable town’s map and character path. Its 360-tick native/WASI digest is `d51ca8ef4c335bd0c0c427de4c9614c3305de767900cada5a3a06206d3d42d02`. Its deliberately jammed gate reports failure at tick 278. The empty project path also passed the local UI and browser export proof.
 - **Networking.** Accepted owner order #2266. Read the December 10 networking security plan and supporting research with the brief. Preserve speed budgets, independent transport/mode/hosting, built-in presets and custom public implementations. An isolated localhost QUIC/WebTransport risk probe may proceed alongside current work. Foundation and later game modes follow expanded 2D. No networking feature is marked shipped.
-- **Next implementation.** Stabilize the `signal_ferry` WebGL2 lane-overshoot probe and ship dynamic physics (`engine.rigid_body_2d` / `engine.joint_2d`) Studio viewport collider & hinge-joint gizmos + live Play preview tracked in the [roadmap](../TODO.md).
+- **Next implementation.** Ship dynamic physics (`engine.rigid_body_2d` / `engine.joint_2d`) Studio viewport collider & hinge-joint gizmos + live Play preview + MCP parity tests, then audit and finish remaining 2D UI & material authoring parity tracked in the [roadmap](../TODO.md).
 
 ## Done and verified
 

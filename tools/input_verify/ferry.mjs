@@ -40,15 +40,27 @@ try{
     await page.evaluate(()=>{ferryTest.add(0,'Xbox Controller');ferryTest.add(1,'DualSense');});
     await press(0,9);await press(1,9);
     await boat(1,90,78,36,'pad-one');await boat(2,105,95,36,'pad-two');
-    await page.evaluate(()=>ferryTest.axis(0,1));await boat(1,150,78,65,'independent-move');await page.evaluate(()=>ferryTest.axis(0,0));
+    await page.evaluate(()=>new Promise(resolve=>{
+        ferryTest.axis(0,1);
+        let prev=performance.now(),simMs=0;
+        const step=now=>{
+            simMs+=Math.min(250,Math.max(0,now-prev));
+            prev=now;
+            if(simMs>=800){ferryTest.axis(0,0);resolve();return;}
+            requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+    }));
+    await frames(2);
+    await boat(1,145,78,120,'independent-move');
     await boat(2,105,95,36,'idle-partner');
     await press(1,0);await page.waitForFunction(()=>ferryTest.motors.some(x=>x.index===1&&x.type==='dual-rumble'&&x.weakMagnitude>.45));
     assert.ok(await page.evaluate(()=>!ferryTest.motors.some(e=>e.index===0&&e.type==='dual-rumble')));
     await page.keyboard.press('3');await frames(4);await page.waitForTimeout(350);
     const old=await page.evaluate(()=>ferryTest.motors.length);await press(1,0);
     assert.deepEqual(await page.evaluate(n=>ferryTest.motors.slice(n).filter(e=>e.index===1&&e.type==='dual-rumble'),old),[]);
-    await page.evaluate(()=>ferryTest.remove(0));await read([132,77,89,17],p=>count(p,hulls[1])===0,'unplugged');
-    await page.evaluate(()=>ferryTest.add(3,'Xbox Controller'));await boat(1,143,78,80,'rejoined');
-    await press(3,8);await read([122,77,120,17],p=>count(p,hulls[1])===0,'left');
+    await page.evaluate(()=>ferryTest.remove(0));await read([132,77,150,17],p=>count(p,hulls[1])===0,'unplugged');
+    await page.evaluate(()=>ferryTest.add(3,'Xbox Controller'));await boat(1,140,78,135,'rejoined');
+    await press(3,8);await read([122,77,165,17],p=>count(p,hulls[1])===0,'left');
     assert.deepEqual(errors,[]);console.log(JSON.stringify({adapter:await adapter(),signals:await page.evaluate(()=>ferryTest.motors.length),players:3}));
 }finally{await browser.close();}
