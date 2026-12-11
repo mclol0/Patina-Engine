@@ -38,6 +38,9 @@ pub struct FallbackClient<P, F> {
     fallback_reason: Option<String>,
     fell_back_at_ms: Option<u64>,
     scratch: Vec<TransportEvent>,
+    /// A `Disconnected` for the caller's own disconnect before anything connected, reported by
+    /// the next `poll`.
+    pending_disconnect: Option<TransportEvent>,
 }
 
 impl<P: TransportAdapter, F: TransportAdapter> FallbackClient<P, F> {
@@ -57,6 +60,7 @@ impl<P: TransportAdapter, F: TransportAdapter> FallbackClient<P, F> {
             fallback_reason: None,
             fell_back_at_ms: None,
             scratch: Vec::new(),
+            pending_disconnect: None,
         };
         match primary {
             Ok(adapter) => {
@@ -102,6 +106,9 @@ impl<P: TransportAdapter, F: TransportAdapter> FallbackClient<P, F> {
 
 impl<P: TransportAdapter, F: TransportAdapter> TransportAdapter for FallbackClient<P, F> {
     fn poll(&mut self, now_ms: u64, out: &mut Vec<TransportEvent>) {
+        if let Some(event) = self.pending_disconnect.take() {
+            out.push(event);
+        }
         let started = *self.started_ms.get_or_insert(now_ms);
         if let Active::Primary { adapter, connected } = &mut self.active {
             self.scratch.clear();
@@ -158,8 +165,14 @@ impl<P: TransportAdapter, F: TransportAdapter> TransportAdapter for FallbackClie
             Active::Primary { adapter, connected } => {
                 adapter.disconnect(peer, reason);
                 if !*connected {
-                    // The caller gave up; do not try the fallback afterwards.
+                    // The caller gave up: do not try the fallback afterwards, and report the
+                    // disconnect as a connected transport would.
                     self.make_fallback = None;
+                    self.active = Active::Closed;
+                    self.pending_disconnect = Some(TransportEvent::Disconnected {
+                        peer,
+                        reason: reason.to_owned(),
+                    });
                 }
             }
             Active::Fallback(adapter) => adapter.disconnect(peer, reason),
@@ -323,5 +336,12 @@ mod tests {
         client.poll(500, &mut events);
         assert!(!client.using_fallback());
         assert!(client.send(PeerId(1), Lane::ControlReliable, b"x").is_err());
+        // The caller hears its disconnect once, as from a connected transport.
+        assert!(
+            matches!(&events[..], [TransportEvent::Disconnected { reason, .. }] if reason == "player left"),
+            "{events:?}"
+        );
+        client.poll(600, &mut events);
+        assert_eq!(events.len(), 1);
     }
 }
