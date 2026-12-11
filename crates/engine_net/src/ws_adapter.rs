@@ -180,20 +180,25 @@ impl Default for WsServerConfig {
 /// bounds in-flight handshakes, never blocks the 60 Hz tick loop, and sheds stale unreliable frames
 /// on TCP backpressure (`stats.degraded == true`).
 #[cfg(not(target_family = "wasm"))]
+type PendingWsHandshake = tungstenite::handshake::MidHandshake<
+    tungstenite::ServerHandshake<std::net::TcpStream, tungstenite::handshake::server::NoCallback>,
+>;
+
+/// A TCP client that has not completed its WebSocket upgrade by then is dropped, so silent
+/// sockets cannot hold every handshake slot.
+#[cfg(not(target_family = "wasm"))]
+const WS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(not(target_family = "wasm"))]
 pub struct WsServerAdapter {
     listener: std::net::TcpListener,
     local_addr: std::net::SocketAddr,
     max_peers: usize,
     behind_tls_proxy: bool,
     next_peer_id: u64,
-    pending_handshakes: Vec<
-        tungstenite::handshake::MidHandshake<
-            tungstenite::ServerHandshake<
-                std::net::TcpStream,
-                tungstenite::handshake::server::NoCallback,
-            >,
-        >,
-    >,
+    /// In-flight upgrades with their accept time; see `WS_HANDSHAKE_TIMEOUT`.
+    pending_handshakes: Vec<(std::time::Instant, PendingWsHandshake)>,
+    handshake_timeout: std::time::Duration,
     peers: std::collections::BTreeMap<PeerId, tungstenite::WebSocket<std::net::TcpStream>>,
     stats: TransportStats,
 }
@@ -235,6 +240,7 @@ impl WsServerAdapter {
             behind_tls_proxy: config.behind_tls_proxy,
             next_peer_id: 1,
             pending_handshakes: Vec::new(),
+            handshake_timeout: WS_HANDSHAKE_TIMEOUT,
             peers: std::collections::BTreeMap::new(),
             stats: TransportStats {
                 degraded: true,
@@ -290,7 +296,8 @@ impl TransportAdapter for WsServerAdapter {
                     match tungstenite::accept_with_config(stream, Some(ws_cfg)) {
                         Ok(ws) => self.register_peer(ws, out),
                         Err(tungstenite::HandshakeError::Interrupted(mid)) => {
-                            self.pending_handshakes.push(mid);
+                            self.pending_handshakes
+                                .push((std::time::Instant::now(), mid));
                         }
                         Err(tungstenite::HandshakeError::Failure(_)) => {}
                     }
@@ -303,11 +310,16 @@ impl TransportAdapter for WsServerAdapter {
         // 2. Advance in-flight WebSocket handshakes without blocking.
         let mut remaining = Vec::with_capacity(self.pending_handshakes.len());
         let pending = std::mem::take(&mut self.pending_handshakes);
-        for mid in pending {
+        for (started, mid) in pending {
             match mid.handshake() {
                 Ok(ws) => self.register_peer(ws, out),
-                Err(tungstenite::HandshakeError::Interrupted(next)) => remaining.push(next),
-                Err(tungstenite::HandshakeError::Failure(_)) => {}
+                Err(tungstenite::HandshakeError::Interrupted(next))
+                    if started.elapsed() < self.handshake_timeout =>
+                {
+                    remaining.push((started, next));
+                }
+                // Timed out or failed: dropping the handshake closes its socket.
+                Err(_) => {}
             }
         }
         self.pending_handshakes = remaining;
@@ -429,5 +441,50 @@ impl TransportAdapter for WsServerAdapter {
 
     fn stats(&self) -> TransportStats {
         self.stats.clone()
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    /// Silent TCP sockets that never send an upgrade are dropped after the handshake timeout, so
+    /// a real WebSocket client can still connect.
+    #[test]
+    fn silent_sockets_time_out_and_free_handshake_slots() {
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .unwrap();
+        server.handshake_timeout = std::time::Duration::from_millis(100);
+        let addr = server.local_addr();
+        let mut events = Vec::new();
+        // max_pending is 4 for max_peers 1; fill every slot with a silent socket.
+        let silent: Vec<_> = (0..4)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        server.poll(0, &mut events);
+        assert_eq!(server.pending_handshakes.len(), 4);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        server.poll(0, &mut events);
+        assert!(server.pending_handshakes.is_empty());
+
+        let url = format!("ws://{addr}/");
+        let client = std::thread::spawn(move || tungstenite::connect(url).map(|_| ()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline, "{events:?}");
+            server.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(client.join().unwrap().is_ok());
+        drop(silent);
     }
 }

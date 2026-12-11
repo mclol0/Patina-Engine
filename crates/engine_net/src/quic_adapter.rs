@@ -15,6 +15,7 @@
 //!   (cap checked before allocation).
 #![forbid(unsafe_code)]
 
+use crate::lock_or_recover;
 use crate::traits::{
     Lane, MAX_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES, NetError, PeerId, TransportAdapter,
     TransportEvent, TransportSecurity, TransportStats,
@@ -24,7 +25,10 @@ use engine_core::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 /// Provisional native ALPN identifier negotiated inside the TLS 1.3 handshake.
@@ -32,6 +36,56 @@ pub const PATINA_QUIC_ALPN: &[u8] = b"patina-1";
 
 const MAX_INBOUND_EVENTS: usize = 2048;
 const MAX_OUTBOUND_CMDS: usize = 512;
+/// Reliable messages each use one unidirectional stream; QUIC flow control caps how many a peer
+/// may have open at once, and the reader holds at most this many in progress.
+const MAX_CONCURRENT_UNI_STREAMS_PER_PEER: u32 = 8;
+/// A connection that has not finished its TLS handshake by then is dropped and its slot freed.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A reliable message whose bytes have not all arrived by then is dropped.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_READ_CHUNK_BYTES: usize = 4096;
+/// Longest a dropped client waits for the server to acknowledge its close.
+const CLIENT_CLOSE_DRAIN: Duration = Duration::from_millis(250);
+
+/// A live connection. A server entry owns its peer-slot permit, so removing the entry is what
+/// frees the slot, exactly once whichever side closed first.
+struct PeerEntry {
+    conn: quinn::Connection,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+type PeerMap = Arc<Mutex<BTreeMap<PeerId, PeerEntry>>>;
+
+/// Map a failed command enqueue to the error a caller can act on.
+fn queue_error(
+    error: &tokio::sync::mpsc::error::TrySendError<IoCmd>,
+    peer: PeerId,
+    lane: Lane,
+) -> NetError {
+    match error {
+        tokio::sync::mpsc::error::TrySendError::Full(_) => NetError::QueueFull {
+            lane,
+            capacity: MAX_OUTBOUND_CMDS,
+        },
+        tokio::sync::mpsc::error::TrySendError::Closed(_) => NetError::Disconnected { peer },
+    }
+}
+
+/// Stop the IO thread without blocking: set the flag, close the command channel even when it is
+/// full, then join.
+fn shut_down(
+    stop: &AtomicBool,
+    tx_cmd: &mut Option<tokio::sync::mpsc::Sender<IoCmd>>,
+    io_thread: &mut Option<std::thread::JoinHandle<()>>,
+) {
+    stop.store(true, Ordering::Release);
+    if let Some(tx) = tx_cmd.take() {
+        let _ = tx.try_send(IoCmd::Shutdown);
+    }
+    if let Some(handle) = io_thread.take() {
+        let _ = handle.join();
+    }
+}
 
 /// Native QUIC server configuration (public API exposes only plain Rust/DER types).
 #[derive(Clone, Debug)]
@@ -180,11 +234,14 @@ fn build_transport_config() -> Result<Arc<quinn::TransportConfig>, NetError> {
             reason: format!("invalid QUIC idle timeout: {e}"),
         })?;
     transport.max_idle_timeout(Some(idle));
+    transport
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS_PER_PEER));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0));
     Ok(Arc::new(transport))
 }
 
 fn push_bounded(queue: &Arc<Mutex<VecDeque<TransportEvent>>>, ev: TransportEvent) {
-    let mut g = queue.lock().unwrap();
+    let mut g = lock_or_recover(queue);
     if g.len() >= MAX_INBOUND_EVENTS {
         let _ = g.pop_front();
     }
@@ -194,12 +251,14 @@ fn push_bounded(queue: &Arc<Mutex<VecDeque<TransportEvent>>>, ev: TransportEvent
 fn spawn_connection_readers(
     peer: PeerId,
     conn: quinn::Connection,
+    peers: PeerMap,
     inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
     max_datagram_bytes: usize,
 ) {
-    // 1. Unreliable RFC 9221 datagram reader loop.
+    // 1. Unreliable RFC 9221 datagram reader loop. Its end marks the end of the connection.
     let conn_dg = conn.clone();
     let in_dg = Arc::clone(&inbound);
+    let stable_id = conn.stable_id();
     tokio::spawn(async move {
         while let Ok(bytes) = conn_dg.read_datagram().await {
             if bytes.is_empty() || bytes.len() - 1 > max_datagram_bytes {
@@ -216,38 +275,42 @@ fn spawn_connection_readers(
                 );
             }
         }
-        push_bounded(
-            &in_dg,
-            TransportEvent::Disconnected {
-                peer,
-                reason: "QUIC connection closed".into(),
-            },
-        );
+        // A local disconnect already removed the entry and reported it; report remote closes once.
+        let removed = {
+            let mut map = lock_or_recover(&peers);
+            match map.get(&peer) {
+                Some(entry) if entry.conn.stable_id() == stable_id => map.remove(&peer),
+                _ => None,
+            }
+        };
+        if removed.is_some() {
+            push_bounded(
+                &in_dg,
+                TransportEvent::Disconnected {
+                    peer,
+                    reason: "QUIC connection closed".into(),
+                },
+            );
+        }
     });
 
-    // 2. Reliable length-prefixed unidirectional stream reader loop.
+    // 2. Reliable length-prefixed unidirectional stream readers, bounded per connection.
     let conn_uni = conn;
     let in_uni = inbound;
+    let in_progress = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_UNI_STREAMS_PER_PEER as usize,
+    ));
     tokio::spawn(async move {
-        while let Ok(mut recv) = conn_uni.accept_uni().await {
+        while let Ok(recv) = conn_uni.accept_uni().await {
+            let Ok(permit) = Arc::clone(&in_progress).acquire_owned().await else {
+                return;
+            };
             let in_stream = Arc::clone(&in_uni);
             tokio::spawn(async move {
-                let mut hdr = [0u8; 5];
-                if recv.read_exact(&mut hdr).await.is_err() {
-                    return;
-                }
-                let Some(lane) = Lane::from_wire(hdr[0]) else {
-                    return;
-                };
-                let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-                let Ok(len_usize) = usize::try_from(len) else {
-                    return;
-                };
-                if len_usize > MAX_RELIABLE_MESSAGE_BYTES {
-                    return;
-                }
-                let mut payload = vec![0u8; len_usize];
-                if recv.read_exact(&mut payload).await.is_ok() {
+                let _permit = permit;
+                if let Ok(Some((lane, payload))) =
+                    tokio::time::timeout(STREAM_READ_TIMEOUT, read_reliable_message(recv)).await
+                {
                     push_bounded(
                         &in_stream,
                         TransportEvent::Message {
@@ -260,6 +323,28 @@ fn spawn_connection_readers(
             });
         }
     });
+}
+
+/// Read one `[lane u8][len u32 LE][payload]` message. Memory grows with bytes that actually
+/// arrive, never with the declared length alone.
+async fn read_reliable_message(mut recv: quinn::RecvStream) -> Option<(Lane, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    recv.read_exact(&mut hdr).await.ok()?;
+    let lane = Lane::from_wire(hdr[0])?;
+    let len = usize::try_from(u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).ok()?;
+    if len > MAX_RELIABLE_MESSAGE_BYTES {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(len.min(STREAM_READ_CHUNK_BYTES));
+    let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
+    while payload.len() < len {
+        let want = (len - payload.len()).min(chunk.len());
+        match recv.read(&mut chunk[..want]).await {
+            Ok(Some(n)) if n > 0 => payload.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    }
+    Some((lane, payload))
 }
 
 fn dispatch_send(conn: &quinn::Connection, lane: Lane, payload: Vec<u8>) {
@@ -290,7 +375,9 @@ fn dispatch_send(conn: &quinn::Connection, lane: Lane, payload: Vec<u8>) {
 pub struct QuicServerAdapter {
     local_addr: SocketAddr,
     max_datagram_bytes: usize,
-    tx_cmd: tokio::sync::mpsc::Sender<IoCmd>,
+    tx_cmd: Option<tokio::sync::mpsc::Sender<IoCmd>>,
+    peers: PeerMap,
+    stop: Arc<AtomicBool>,
     inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
     stats: TransportStats,
     io_thread: Option<std::thread::JoinHandle<()>>,
@@ -344,6 +431,10 @@ impl QuicServerAdapter {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
         let max_peers = usize::try_from(config.max_peers.max(1)).unwrap_or(64);
         let max_dg = config.max_datagram_bytes;
+        let peers: PeerMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let peers_io = Arc::clone(&peers);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_io = Arc::clone(&stop);
 
         let io_thread = std::thread::Builder::new()
             .name("patina-quic-server".into())
@@ -372,52 +463,73 @@ impl QuicServerAdapter {
                     };
                     let _ = addr_tx.send(Ok(actual_addr));
 
-                    let peers: Arc<Mutex<BTreeMap<PeerId, quinn::Connection>>> =
-                        Arc::new(Mutex::new(BTreeMap::new()));
+                    let peers = peers_io;
                     let peers_accept = Arc::clone(&peers);
                     let inbound_accept = Arc::clone(&inbound_io);
                     let ep_accept = endpoint.clone();
+                    // Handshakes in progress hold a slot too, so a flood of Initial packets
+                    // cannot admit more than max_peers connections.
+                    let slots = Arc::new(tokio::sync::Semaphore::new(max_peers));
 
                     let accept_task = tokio::spawn(async move {
                         let mut next_peer_id = 1u64;
                         while let Some(incoming) = ep_accept.accept().await {
-                            if peers_accept.lock().unwrap().len() >= max_peers {
+                            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                                 incoming.refuse();
                                 continue;
-                            }
+                            };
                             let peers_conn = Arc::clone(&peers_accept);
                             let in_conn = Arc::clone(&inbound_accept);
                             let peer = PeerId(next_peer_id);
                             next_peer_id = next_peer_id.saturating_add(1);
                             tokio::spawn(async move {
-                                if let Ok(conn) = incoming.await {
-                                    let remote_label = conn.remote_address().to_string();
-                                    peers_conn.lock().unwrap().insert(peer, conn.clone());
-                                    push_bounded(
-                                        &in_conn,
-                                        TransportEvent::Connected { peer, remote_label },
-                                    );
-                                    spawn_connection_readers(peer, conn, in_conn, max_dg);
-                                }
+                                // A failed or stalled handshake drops `slot`, freeing it.
+                                let Ok(Ok(conn)) =
+                                    tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await
+                                else {
+                                    return;
+                                };
+                                let remote_label = conn.remote_address().to_string();
+                                lock_or_recover(&peers_conn).insert(
+                                    peer,
+                                    PeerEntry {
+                                        conn: conn.clone(),
+                                        _slot: Some(slot),
+                                    },
+                                );
+                                push_bounded(
+                                    &in_conn,
+                                    TransportEvent::Connected { peer, remote_label },
+                                );
+                                spawn_connection_readers(peer, conn, peers_conn, in_conn, max_dg);
                             });
                         }
                     });
 
                     while let Some(cmd) = rx_cmd.recv().await {
+                        if stop_io.load(Ordering::Acquire) {
+                            break;
+                        }
                         match cmd {
                             IoCmd::Send {
                                 peer,
                                 lane,
                                 payload,
                             } => {
-                                let conn_opt = peers.lock().unwrap().get(&peer).cloned();
+                                let conn_opt =
+                                    lock_or_recover(&peers).get(&peer).map(|e| e.conn.clone());
                                 if let Some(conn) = conn_opt {
                                     dispatch_send(&conn, lane, payload);
                                 }
                             }
                             IoCmd::Disconnect { peer, reason } => {
-                                if let Some(conn) = peers.lock().unwrap().remove(&peer) {
-                                    conn.close(0u32.into(), reason.as_bytes());
+                                let removed = lock_or_recover(&peers).remove(&peer);
+                                if let Some(entry) = removed {
+                                    entry.conn.close(0u32.into(), reason.as_bytes());
+                                    push_bounded(
+                                        &inbound_io,
+                                        TransportEvent::Disconnected { peer, reason },
+                                    );
                                 }
                             }
                             IoCmd::Shutdown => break,
@@ -445,7 +557,9 @@ impl QuicServerAdapter {
         Ok(Self {
             local_addr,
             max_datagram_bytes: config.max_datagram_bytes,
-            tx_cmd,
+            tx_cmd: Some(tx_cmd),
+            peers,
+            stop,
             inbound,
             stats: TransportStats {
                 degraded: false,
@@ -463,16 +577,13 @@ impl QuicServerAdapter {
 
 impl Drop for QuicServerAdapter {
     fn drop(&mut self) {
-        let _ = self.tx_cmd.try_send(IoCmd::Shutdown);
-        if let Some(handle) = self.io_thread.take() {
-            let _ = handle.join();
-        }
+        shut_down(&self.stop, &mut self.tx_cmd, &mut self.io_thread);
     }
 }
 
 impl TransportAdapter for QuicServerAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
-        let mut g = self.inbound.lock().unwrap();
+        let mut g = lock_or_recover(&self.inbound);
         while let Some(ev) = g.pop_front() {
             if let TransportEvent::Message { ref payload, .. } = ev {
                 self.stats.packets_received = self.stats.packets_received.saturating_add(1);
@@ -498,16 +609,19 @@ impl TransportAdapter for QuicServerAdapter {
                 cap,
             });
         }
-        self.tx_cmd
-            .try_send(IoCmd::Send {
-                peer,
-                lane,
-                payload: payload.to_vec(),
-            })
-            .map_err(|_| NetError::QueueFull {
-                lane,
-                capacity: MAX_OUTBOUND_CMDS,
-            })?;
+        if !lock_or_recover(&self.peers).contains_key(&peer) {
+            return Err(NetError::Disconnected { peer });
+        }
+        let tx = self
+            .tx_cmd
+            .as_ref()
+            .ok_or(NetError::Disconnected { peer })?;
+        tx.try_send(IoCmd::Send {
+            peer,
+            lane,
+            payload: payload.to_vec(),
+        })
+        .map_err(|e| queue_error(&e, peer, lane))?;
         self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
         self.stats.bytes_sent = self
             .stats
@@ -517,10 +631,12 @@ impl TransportAdapter for QuicServerAdapter {
     }
 
     fn disconnect(&mut self, peer: PeerId, reason: &str) {
-        let _ = self.tx_cmd.try_send(IoCmd::Disconnect {
-            peer,
-            reason: reason.to_owned(),
-        });
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.try_send(IoCmd::Disconnect {
+                peer,
+                reason: reason.to_owned(),
+            });
+        }
     }
 
     fn security(&self) -> TransportSecurity {
@@ -535,11 +651,42 @@ impl TransportAdapter for QuicServerAdapter {
     }
 }
 
+/// Client configuration that accepts only the pinned leaf over TLS 1.3 with ALPN `patina-1`.
+fn pinned_client_config(pin: CertSha256Pin) -> Result<quinn::ClientConfig, NetError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertVerifier::new(pin, Arc::clone(&provider)));
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| NetError::Rejected {
+            code: "tls13_client_init_failed",
+            detail: e.to_string(),
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    client_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+    client_crypto.enable_early_data = false; // 0-RTT strictly disabled
+
+    let quic_crypto =
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).map_err(|e| {
+            NetError::Rejected {
+                code: "quic_client_crypto_failed",
+                detail: e.to_string(),
+            }
+        })?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    client_cfg.transport_config(build_transport_config()?);
+    Ok(client_cfg)
+}
+
 /// Synchronous `Send + Sync` native QUIC TLS 1.3 client implementing [`TransportAdapter`].
 pub struct QuicClientAdapter {
     peer_id: PeerId,
     max_datagram_bytes: usize,
-    tx_cmd: tokio::sync::mpsc::Sender<IoCmd>,
+    tx_cmd: Option<tokio::sync::mpsc::Sender<IoCmd>>,
+    /// Holds the server connection while it is open.
+    peers: PeerMap,
+    stop: Arc<AtomicBool>,
     inbound: Arc<Mutex<VecDeque<TransportEvent>>>,
     stats: TransportStats,
     io_thread: Option<std::thread::JoinHandle<()>>,
@@ -562,30 +709,7 @@ impl QuicClientAdapter {
                 .map_err(|e| NetError::Malformed {
                     reason: format!("invalid QUIC server address `{}`: {e}", config.server_addr),
                 })?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = Arc::new(PinnedCertVerifier::new(
-            config.pinned_cert_sha256,
-            Arc::clone(&provider),
-        ));
-        let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| NetError::Rejected {
-                code: "tls13_client_init_failed",
-                detail: e.to_string(),
-            })?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-        client_crypto.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
-        client_crypto.enable_early_data = false; // 0-RTT strictly disabled
-
-        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
-            .map_err(|e| NetError::Rejected {
-                code: "quic_client_crypto_failed",
-                detail: e.to_string(),
-            })?;
-        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(build_transport_config()?);
+        let client_cfg = pinned_client_config(config.pinned_cert_sha256)?;
 
         let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::channel::<IoCmd>(MAX_OUTBOUND_CMDS);
         let inbound = Arc::new(Mutex::new(VecDeque::new()));
@@ -593,6 +717,10 @@ impl QuicClientAdapter {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let server_name = config.server_name;
         let max_dg = config.max_datagram_bytes;
+        let peers: PeerMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let peers_io = Arc::clone(&peers);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_io = Arc::clone(&stop);
 
         let io_thread = std::thread::Builder::new()
             .name("patina-quic-client".into())
@@ -608,10 +736,10 @@ impl QuicClientAdapter {
                     }
                 };
                 rt.block_on(async move {
-                    let bind: SocketAddr = if server_addr.is_ipv6() {
-                        "[::]:0".parse().unwrap()
+                    let bind = if server_addr.is_ipv6() {
+                        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
                     } else {
-                        "0.0.0.0:0".parse().unwrap()
+                        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
                     };
                     let mut endpoint = match quinn::Endpoint::client(bind) {
                         Ok(ep) => ep,
@@ -628,50 +756,83 @@ impl QuicClientAdapter {
                             return;
                         }
                     };
-                    let conn = match connecting.await {
-                        Ok(c) => c,
-                        Err(e) => {
+                    // Bounded inside the runtime, so a silent server cannot outlive connect().
+                    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
                             let _ = ready_tx.send(Err(e.to_string()));
                             return;
                         }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err("QUIC handshake timed out".into()));
+                            return;
+                        }
                     };
+                    let peer = PeerId(1);
+                    lock_or_recover(&peers_io).insert(
+                        peer,
+                        PeerEntry {
+                            conn: conn.clone(),
+                            _slot: None,
+                        },
+                    );
                     let _ = ready_tx.send(Ok(()));
                     push_bounded(
                         &inbound_io,
                         TransportEvent::Connected {
-                            peer: PeerId(1),
+                            peer,
                             remote_label: server_addr.to_string(),
                         },
                     );
-                    spawn_connection_readers(PeerId(1), conn.clone(), inbound_io, max_dg);
+                    spawn_connection_readers(
+                        peer,
+                        conn.clone(),
+                        Arc::clone(&peers_io),
+                        Arc::clone(&inbound_io),
+                        max_dg,
+                    );
 
                     while let Some(cmd) = rx_cmd.recv().await {
+                        if stop_io.load(Ordering::Acquire) {
+                            break;
+                        }
                         match cmd {
                             IoCmd::Send { lane, payload, .. } => {
                                 dispatch_send(&conn, lane, payload);
                             }
                             IoCmd::Disconnect { reason, .. } => {
+                                if lock_or_recover(&peers_io).remove(&peer).is_some() {
+                                    push_bounded(
+                                        &inbound_io,
+                                        TransportEvent::Disconnected {
+                                            peer,
+                                            reason: reason.clone(),
+                                        },
+                                    );
+                                }
                                 conn.close(0u32.into(), reason.as_bytes());
                                 break;
                             }
-                            IoCmd::Shutdown => {
-                                conn.close(0u32.into(), b"client shutdown");
-                                break;
-                            }
+                            IoCmd::Shutdown => break,
                         }
                     }
-                    endpoint.wait_idle().await;
+                    lock_or_recover(&peers_io).remove(&peer);
+                    conn.close(0u32.into(), b"client shutdown");
+                    // Without a reply from the server, do not hold the dropping thread for long.
+                    let _ = tokio::time::timeout(CLIENT_CLOSE_DRAIN, endpoint.wait_idle()).await;
                 });
             })
             .map_err(|e| NetError::Malformed {
                 reason: format!("failed to spawn QUIC client thread: {e}"),
             })?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(Self {
                 peer_id: PeerId(1),
                 max_datagram_bytes: config.max_datagram_bytes,
-                tx_cmd,
+                tx_cmd: Some(tx_cmd),
+                peers,
+                stop,
                 inbound,
                 stats: TransportStats {
                     degraded: false,
@@ -687,7 +848,8 @@ impl QuicClientAdapter {
                 })
             }
             Err(_) => {
-                let _ = tx_cmd.try_send(IoCmd::Shutdown);
+                stop.store(true, Ordering::Release);
+                drop(tx_cmd);
                 let _ = io_thread.join();
                 Err(NetError::Rejected {
                     code: "quic_connect_timeout",
@@ -700,16 +862,13 @@ impl QuicClientAdapter {
 
 impl Drop for QuicClientAdapter {
     fn drop(&mut self) {
-        let _ = self.tx_cmd.try_send(IoCmd::Shutdown);
-        if let Some(handle) = self.io_thread.take() {
-            let _ = handle.join();
-        }
+        shut_down(&self.stop, &mut self.tx_cmd, &mut self.io_thread);
     }
 }
 
 impl TransportAdapter for QuicClientAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
-        let mut g = self.inbound.lock().unwrap();
+        let mut g = lock_or_recover(&self.inbound);
         while let Some(ev) = g.pop_front() {
             if let TransportEvent::Message { ref payload, .. } = ev {
                 self.stats.packets_received = self.stats.packets_received.saturating_add(1);
@@ -738,16 +897,19 @@ impl TransportAdapter for QuicClientAdapter {
                 cap,
             });
         }
-        self.tx_cmd
-            .try_send(IoCmd::Send {
-                peer,
-                lane,
-                payload: payload.to_vec(),
-            })
-            .map_err(|_| NetError::QueueFull {
-                lane,
-                capacity: MAX_OUTBOUND_CMDS,
-            })?;
+        if !lock_or_recover(&self.peers).contains_key(&peer) {
+            return Err(NetError::Disconnected { peer });
+        }
+        let tx = self
+            .tx_cmd
+            .as_ref()
+            .ok_or(NetError::Disconnected { peer })?;
+        tx.try_send(IoCmd::Send {
+            peer,
+            lane,
+            payload: payload.to_vec(),
+        })
+        .map_err(|e| queue_error(&e, peer, lane))?;
         self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
         self.stats.bytes_sent = self
             .stats
@@ -757,8 +919,10 @@ impl TransportAdapter for QuicClientAdapter {
     }
 
     fn disconnect(&mut self, peer: PeerId, reason: &str) {
-        if peer == self.peer_id {
-            let _ = self.tx_cmd.try_send(IoCmd::Disconnect {
+        if peer == self.peer_id
+            && let Some(tx) = &self.tx_cmd
+        {
+            let _ = tx.try_send(IoCmd::Disconnect {
                 peer,
                 reason: reason.to_owned(),
             });
@@ -955,4 +1119,59 @@ pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
         wrong_pin_rejected,
         passed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open raw streams against a real server: a stream that declares 64 KiB and ends after its
+    /// header is dropped, and a valid message on the same connection still arrives.
+    #[test]
+    fn truncated_reliable_stream_is_dropped_and_later_streams_deliver() {
+        let (cert_der, key_der, pin) = loopback_test_credentials();
+        let mut server = QuicServerAdapter::bind(QuicServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            cert_der,
+            key_der,
+            max_peers: 2,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_endpoint, _conn) = rt.block_on(async {
+            let mut endpoint =
+                quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+                    .unwrap();
+            endpoint.set_default_client_config(pinned_client_config(pin).unwrap());
+            let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+            let mut truncated = conn.open_uni().await.unwrap();
+            let mut header = [Lane::GameplayReliable.to_wire(), 0, 0, 0, 0];
+            header[1..].copy_from_slice(&65_536u32.to_le_bytes());
+            truncated.write_all(&header).await.unwrap();
+            truncated.finish().unwrap();
+            let mut valid = conn.open_uni().await.unwrap();
+            valid
+                .write_all(&[Lane::GameplayReliable.to_wire(), 2, 0, 0, 0, b'o', b'k'])
+                .await
+                .unwrap();
+            valid.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            (endpoint, conn)
+        });
+        let mut events = Vec::new();
+        server.poll(0, &mut events);
+        let messages: Vec<&Vec<u8>> = events
+            .iter()
+            .filter_map(|e| match e {
+                TransportEvent::Message { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, vec![&b"ok".to_vec()], "{events:?}");
+    }
 }

@@ -11,6 +11,8 @@
 //!   directing callers to native QUIC or `WsFallbackAdapter`.
 #![forbid(unsafe_code)]
 
+use crate::lock_or_recover;
+
 use crate::traits::{
     Lane, MAX_DATAGRAM_BYTES, MAX_RELIABLE_MESSAGE_BYTES, NetError, PeerId, TransportAdapter,
     TransportEvent, TransportSecurity, TransportStats,
@@ -274,7 +276,7 @@ impl WebTransportAdapter {
                         h.datagram_writer = writer_opt;
                     }
                 });
-                let mut g = shared_ok.lock().unwrap();
+                let mut g = lock_or_recover(&shared_ok);
                 if !g.closed {
                     g.ready = true;
                     g.events.push_back(TransportEvent::Connected {
@@ -285,7 +287,7 @@ impl WebTransportAdapter {
             });
             let shared_err = Arc::clone(&shared);
             let on_err = Closure::once(move |err: JsValue| {
-                let mut g = shared_err.lock().unwrap();
+                let mut g = lock_or_recover(&shared_err);
                 g.closed = true;
                 g.events.push_back(TransportEvent::Disconnected {
                     peer: PeerId(1),
@@ -317,7 +319,7 @@ impl WebTransportAdapter {
 
 impl TransportAdapter for WebTransportAdapter {
     fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
-        let mut g = self.shared.lock().unwrap();
+        let mut g = lock_or_recover(&self.shared);
         while let Some(ev) = g.events.pop_front() {
             if let TransportEvent::Message { ref payload, .. } = ev {
                 self.stats.packets_received = self.stats.packets_received.saturating_add(1);
@@ -348,7 +350,7 @@ impl TransportAdapter for WebTransportAdapter {
         }
 
         let ready = {
-            let g = self.shared.lock().unwrap();
+            let g = lock_or_recover(&self.shared);
             g.ready && !g.closed
         };
         if !ready {
@@ -416,7 +418,7 @@ impl TransportAdapter for WebTransportAdapter {
                 }
             });
         }
-        let mut g = self.shared.lock().unwrap();
+        let mut g = lock_or_recover(&self.shared);
         g.closed = true;
         g.ready = false;
         g.events.push_back(TransportEvent::Disconnected {

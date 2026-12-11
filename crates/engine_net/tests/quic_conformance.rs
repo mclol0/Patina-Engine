@@ -182,3 +182,178 @@ fn authoritative_replication_delta_over_real_quic_tls13_datagrams() {
     assert_eq!(rep_client.entities[&ReplicatedId(1)].pos_px(), [13.0, 20.0]);
     assert!(!rep_client.entities.contains_key(&ReplicatedId(2)));
 }
+
+fn bind_server(max_peers: u32) -> (QuicServerAdapter, CertSha256Pin) {
+    let (cert_der, key_der, pin) = loopback_test_credentials();
+    let server = QuicServerAdapter::bind(QuicServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        cert_der,
+        key_der,
+        max_peers,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .expect("bind QUIC server");
+    (server, pin)
+}
+
+fn connect_to(
+    server: &QuicServerAdapter,
+    pin: CertSha256Pin,
+) -> Result<QuicClientAdapter, engine_net::NetError> {
+    QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: server.local_addr().to_string(),
+        server_name: "localhost".into(),
+        pinned_cert_sha256: pin,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+}
+
+/// Poll until `want` events matching `pred` arrive or two seconds pass.
+fn wait_for(
+    server: &mut QuicServerAdapter,
+    want: usize,
+    pred: impl Fn(&TransportEvent) -> bool,
+) -> Vec<TransportEvent> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut seen = Vec::new();
+    while seen.iter().filter(|e| pred(e)).count() < want && std::time::Instant::now() < deadline {
+        server.poll(0, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    seen
+}
+
+#[test]
+fn quic_server_reclaims_peer_slots_after_remote_disconnects() {
+    let (mut server, pin) = bind_server(2);
+    for round in 0..5 {
+        let mut clients: Vec<QuicClientAdapter> = (0..2)
+            .map(|i| {
+                connect_to(&server, pin)
+                    .unwrap_or_else(|e| panic!("round {round} client {i}: {e:?}"))
+            })
+            .collect();
+        for c in &mut clients {
+            c.send(PeerId(1), Lane::InputUnreliable, b"hi").unwrap();
+        }
+        let got = wait_for(&mut server, 2, |e| {
+            matches!(e, TransportEvent::Message { .. })
+        });
+        assert!(
+            got.iter()
+                .filter(|e| matches!(e, TransportEvent::Message { .. }))
+                .count()
+                >= 2,
+            "round {round}: {got:?}"
+        );
+        drop(clients);
+        let gone = wait_for(&mut server, 2, |e| {
+            matches!(e, TransportEvent::Disconnected { .. })
+        });
+        assert_eq!(
+            gone.iter()
+                .filter(|e| matches!(e, TransportEvent::Disconnected { .. }))
+                .count(),
+            2,
+            "round {round}: {gone:?}"
+        );
+    }
+}
+
+#[test]
+fn quic_server_enforces_max_peers_under_concurrent_handshakes() {
+    let (server, pin) = bind_server(2);
+    let addr = server.local_addr().to_string();
+    let attempts: Vec<_> = (0..8)
+        .map(|_| {
+            let addr = addr.clone();
+            std::thread::spawn(move || {
+                QuicClientAdapter::connect(QuicClientConfig {
+                    server_addr: addr,
+                    server_name: "localhost".into(),
+                    pinned_cert_sha256: pin,
+                    max_datagram_bytes: MAX_DATAGRAM_BYTES,
+                })
+            })
+        })
+        .collect();
+    // Keep the winners connected until every attempt has finished.
+    let results: Vec<_> = attempts.into_iter().map(|h| h.join().unwrap()).collect();
+    let connected = results.iter().filter(|r| r.is_ok()).count();
+    assert!(
+        (1..=2).contains(&connected),
+        "{connected} of 8 connected with max_peers 2"
+    );
+    drop(server);
+}
+
+#[test]
+fn quic_server_send_rejects_unknown_or_disconnected_peer() {
+    let (mut server, pin) = bind_server(2);
+    assert_eq!(
+        server.send(PeerId(999), Lane::StateUnreliable, b"hi"),
+        Err(engine_net::NetError::Disconnected { peer: PeerId(999) })
+    );
+    assert_eq!(server.stats().packets_sent, 0);
+
+    let mut client = connect_to(&server, pin).unwrap();
+    let connected = wait_for(&mut server, 1, |e| {
+        matches!(e, TransportEvent::Connected { .. })
+    });
+    let peer = connected
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { peer, .. } => Some(*peer),
+            _ => None,
+        })
+        .expect("server saw the client");
+    assert!(server.send(peer, Lane::StateUnreliable, b"hi").is_ok());
+    client.disconnect(PeerId(1), "bye");
+    wait_for(&mut server, 1, |e| {
+        matches!(e, TransportEvent::Disconnected { .. })
+    });
+    assert_eq!(
+        server.send(peer, Lane::StateUnreliable, b"hi"),
+        Err(engine_net::NetError::Disconnected { peer })
+    );
+    assert_eq!(
+        client.send(PeerId(1), Lane::InputUnreliable, b"late"),
+        Err(engine_net::NetError::Disconnected { peer: PeerId(1) })
+    );
+}
+
+#[test]
+fn quic_adapters_drop_promptly_with_a_full_outbound_queue() {
+    let (mut server, pin) = bind_server(2);
+    let client = connect_to(&server, pin).unwrap();
+    let connected = wait_for(&mut server, 1, |e| {
+        matches!(e, TransportEvent::Connected { .. })
+    });
+    let peer = connected
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { peer, .. } => Some(*peer),
+            _ => None,
+        })
+        .unwrap();
+    let payload = vec![7u8; 1024];
+    for _ in 0..20_000 {
+        if matches!(
+            server.send(peer, Lane::GameplayReliable, &payload),
+            Err(engine_net::NetError::QueueFull { .. })
+        ) {
+            break;
+        }
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        drop(server);
+        drop(client);
+        let _ = done_tx.send(started.elapsed());
+    });
+    let elapsed = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("adapters did not drop within 3 s");
+    assert!(elapsed < Duration::from_secs(2), "drop took {elapsed:?}");
+}

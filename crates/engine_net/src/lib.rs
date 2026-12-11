@@ -8,6 +8,14 @@
 //! - One-line game-named presets (`presets`: `Net::single()`, `coop()`, `fps()`, `rollback()`, `rts()`, `turn_based()`, `mmo()`, `custom()`)
 //! - Cross-platform binary WebSocket fallback (`WsClient`) and in-process `LoopbackTransport`.
 
+/// Lock a mutex, recovering the data if a panicking holder poisoned it. Queues and peer maps
+/// guarded this way stay structurally valid across a panic, so serving them beats propagating it.
+pub(crate) fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub mod bitstream;
 pub mod conformance;
 pub mod dedicated;
@@ -229,7 +237,7 @@ impl WsClient {
         let Some(cfg) = &self.config else {
             return Err(WsError::Disconnected);
         };
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = lock_or_recover(&self.shared);
         if guard.closing {
             return Err(WsError::Disconnected);
         }
@@ -244,24 +252,24 @@ impl WsClient {
 
     /// Current number of buffered outbound messages awaiting socket flush.
     pub fn queued_outbound_len(&self) -> usize {
-        self.shared.lock().unwrap().outbound.len()
+        lock_or_recover(&self.shared).outbound.len()
     }
 
     /// Returns `true` if the underlying WebSocket handshake is currently open.
     pub fn is_connected(&self) -> bool {
-        self.shared.lock().unwrap().connected
+        lock_or_recover(&self.shared).connected
     }
 
     /// Cleanly closes any active connection and stops auto-reconnect.
     pub fn disconnect(&mut self) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = lock_or_recover(&self.shared);
         guard.closing = true;
         guard.connected = false;
     }
 
     /// Drains newly received `NetEvent`s into the caller or `Events<NetEvent>`.
     pub fn drain_events(&self) -> Vec<NetEvent> {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = lock_or_recover(&self.shared);
         guard.inbound.drain(..).collect()
     }
 }
@@ -277,7 +285,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
         let mut attempt: u32 = 0;
 
         loop {
-            if shared.lock().unwrap().closing {
+            if lock_or_recover(&shared).closing {
                 return;
             }
 
@@ -288,7 +296,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                         let _ = tcp.set_nonblocking(true);
                     }
                     {
-                        let mut g = shared.lock().unwrap();
+                        let mut g = lock_or_recover(&shared);
                         g.connected = true;
                         g.inbound.push_back(NetEvent::Connected {
                             url: config.url.clone(),
@@ -297,7 +305,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
 
                     let closed_reason = loop {
                         let next_out = {
-                            let mut g = shared.lock().unwrap();
+                            let mut g = lock_or_recover(&shared);
                             if g.closing {
                                 let _ = socket.close(None);
                                 return;
@@ -338,7 +346,7 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
 
                     let _ = TcpStream::shutdown;
                     {
-                        let mut g = shared.lock().unwrap();
+                        let mut g = lock_or_recover(&shared);
                         g.connected = false;
                         g.inbound.push_back(NetEvent::Disconnected {
                             reason: closed_reason,
@@ -346,13 +354,13 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     }
                 }
                 Err(e) => {
-                    let mut g = shared.lock().unwrap();
+                    let mut g = lock_or_recover(&shared);
                     g.connected = false;
                     g.inbound.push_back(NetEvent::Error(e.to_string()));
                 }
             }
 
-            if !config.auto_reconnect || shared.lock().unwrap().closing {
+            if !config.auto_reconnect || lock_or_recover(&shared).closing {
                 return;
             }
             attempt = attempt.saturating_add(1);
@@ -387,7 +395,7 @@ fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     let url_open = config.url.clone();
     let ws_flush = ws.clone();
     let on_open = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-        let mut g = shared_open.lock().unwrap();
+        let mut g = lock_or_recover(&shared_open);
         g.connected = true;
         g.inbound.push_back(NetEvent::Connected {
             url: url_open.clone(),
@@ -404,7 +412,7 @@ fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     let on_msg = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
         if let Ok(abuf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
             let bytes = js_sys::Uint8Array::new(&abuf).to_vec();
-            let mut g = shared_msg.lock().unwrap();
+            let mut g = lock_or_recover(&shared_msg);
             g.inbound.push_back(NetEvent::Binary(bytes));
             while let Some(pkt) = g.outbound.pop_front() {
                 let _ = ws_pump.send_with_u8_array(&pkt);
@@ -416,7 +424,7 @@ fn spawn_web_ws(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
 
     let shared_close = Arc::clone(&shared);
     let on_close = Closure::wrap(Box::new(move |e: web_sys::CloseEvent| {
-        let mut g = shared_close.lock().unwrap();
+        let mut g = lock_or_recover(&shared_close);
         g.connected = false;
         g.inbound
             .push_back(NetEvent::Disconnected { reason: e.reason() });
@@ -498,10 +506,10 @@ impl LoopbackTransport {
     pub fn close(&self, reason: impl Into<String>) {
         let reason = reason.into();
         {
-            let mut m = self.mine.lock().unwrap();
+            let mut m = lock_or_recover(&self.mine);
             m.connected = false;
         }
-        let mut p = self.peer.lock().unwrap();
+        let mut p = lock_or_recover(&self.peer);
         if p.connected {
             p.connected = false;
             p.inbox.push_back(NetEvent::Disconnected { reason });
@@ -511,7 +519,7 @@ impl LoopbackTransport {
 
 impl Transport for LoopbackTransport {
     fn send(&self, payload: Vec<u8>) -> Result<(), WsError> {
-        let mut peer = self.peer.lock().unwrap();
+        let mut peer = lock_or_recover(&self.peer);
         if !peer.connected {
             return Err(WsError::Disconnected);
         }
@@ -530,11 +538,11 @@ impl Transport for LoopbackTransport {
     }
 
     fn poll_events(&self) -> Vec<NetEvent> {
-        self.mine.lock().unwrap().inbox.drain(..).collect()
+        lock_or_recover(&self.mine).inbox.drain(..).collect()
     }
 
     fn is_connected(&self) -> bool {
-        self.mine.lock().unwrap().connected
+        lock_or_recover(&self.mine).connected
     }
 }
 
