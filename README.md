@@ -36,6 +36,9 @@ cargo xtask web-serve --example overworld --release
 
 - Build, use and verify the combined Studio and SDK download. [Distribution guide](tools/distribution/README.md)
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
+- Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
+- Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)
+- Build co-op, rollback, lockstep, or dedicated-server multiplayer over QUIC TLS 1.3, WebTransport and WebSocket fallback. [Networking](docs/networking.md)
 - Automate tile and property edits with the local MCP server. [Command interface](docs/adr/0012-local-scene-command-transport.md)
 - Capture a local Rust panic and replay the last completed fixed tick. [Crash replay](docs/crash-replay.md)
 - Author translated menus, map labels and dialogue. [Localization](docs/LOCALIZATION.md)

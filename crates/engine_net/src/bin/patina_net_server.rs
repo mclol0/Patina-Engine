@@ -32,9 +32,9 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use engine_net::{
-        CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, Net, PATINA_QUIC_ALPN,
-        PinnedInviteCode, QuicServerAdapter, QuicServerConfig, ServerMetricsSnapshot,
-        loopback_test_credentials,
+        CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, MultiTransportAdapter, Net,
+        PATINA_QUIC_ALPN, PinnedInviteCode, QuicServerAdapter, QuicServerConfig,
+        ServerMetricsSnapshot, WsServerAdapter, WsServerConfig, loopback_test_credentials,
     };
     use serde_json::json;
     use std::io::{Read, Write};
@@ -48,6 +48,8 @@ mod native {
 
     struct CliArgs {
         bind: String,
+        ws_fallback_bind: Option<String>,
+        allow_non_loopback_ws_fallback: bool,
         preset: String,
         metrics_bind: Option<String>,
         allow_non_loopback_metrics: bool,
@@ -61,6 +63,8 @@ mod native {
     fn parse_args() -> Result<CliArgs, String> {
         let mut out = CliArgs {
             bind: "127.0.0.1:0".into(),
+            ws_fallback_bind: None,
+            allow_non_loopback_ws_fallback: false,
             preset: "coop".into(),
             metrics_bind: None,
             allow_non_loopback_metrics: false,
@@ -77,6 +81,17 @@ mod native {
                 "--bind" => {
                     i += 1;
                     out.bind = args.get(i).ok_or("missing value after --bind")?.clone();
+                }
+                "--ws-fallback-bind" => {
+                    i += 1;
+                    out.ws_fallback_bind = Some(
+                        args.get(i)
+                            .ok_or("missing value after --ws-fallback-bind")?
+                            .clone(),
+                    );
+                }
+                "--allow-non-loopback-ws-fallback" => {
+                    out.allow_non_loopback_ws_fallback = true;
                 }
                 "--preset" => {
                     i += 1;
@@ -219,7 +234,7 @@ mod native {
             );
         };
 
-        let mut transport = QuicServerAdapter::bind(QuicServerConfig {
+        let quic = QuicServerAdapter::bind(QuicServerConfig {
             bind_addr: args.bind.clone(),
             cert_der,
             key_der,
@@ -228,8 +243,25 @@ mod native {
         })
         .map_err(|e| format!("QUIC server bind failed: {e}"))?;
 
+        let quic_addr = quic.local_addr().to_string();
+        let (ws_fallback_opt, ws_fallback_addr_str) = if let Some(ws_bind) = &args.ws_fallback_bind
+        {
+            let ws = WsServerAdapter::bind(WsServerConfig {
+                bind_addr: ws_bind.clone(),
+                max_peers: preset.max_players.max(2),
+                allow_non_loopback: args.allow_non_loopback_ws_fallback,
+                behind_tls_proxy: args.allow_non_loopback_ws_fallback,
+            })
+            .map_err(|e| format!("WebSocket fallback bind failed: {e}"))?;
+            let addr = ws.local_addr().to_string();
+            (Some(ws), Some(addr))
+        } else {
+            (None, None)
+        };
+        let mut transport = MultiTransportAdapter::new(quic, ws_fallback_opt);
+
         let invite = PinnedInviteCode {
-            addr: transport.local_addr().to_string(),
+            addr: quic_addr.clone(),
             server_name: "localhost".into(),
             cert_pin: pin,
         };
@@ -253,7 +285,8 @@ mod native {
         // Emit structured machine-readable startup line and flush stdout immediately.
         let ready = json!({
             "event": "patina_dedicated_ready",
-            "quic_addr": transport.local_addr().to_string(),
+            "quic_addr": quic_addr,
+            "ws_fallback_addr": ws_fallback_addr_str,
             "invite_uri": invite.format_uri(),
             "short_fingerprint": invite.short_fingerprint(),
             "metrics_addr": metrics_addr_str,

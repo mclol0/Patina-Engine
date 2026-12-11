@@ -15,6 +15,7 @@ pub mod ecs_bridge;
 pub mod hardening;
 pub mod limits;
 pub mod modes;
+pub mod multi_transport;
 pub mod play_x2;
 pub mod presets;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
@@ -49,6 +50,7 @@ pub use modes::{
     ModesReport, RewindBuffer, RewindHitResult, RollbackSession, ShardHandoffToken, ShardId,
     ShardLoadState, ShardOwnership, ShardRouter, run_modes_check, state_checksum,
 };
+pub use multi_transport::{MultiTransportAdapter, TransportSlot};
 pub use play_x2::{INVITE_PREFIX, PinnedInviteCode, PlayX2Report, run_play_x2_session};
 pub use presets::{
     HostingKind, Net, NetPresetConfig, NetWarning, PRESET_CARDS, PresetCard, SimModeKind,
@@ -89,6 +91,8 @@ pub use traits::{
 };
 pub use webtransport_adapter::{CertSha256Pin, WebTransportAdapter, WebTransportConfig};
 pub use ws_adapter::WsFallbackAdapter;
+#[cfg(not(target_family = "wasm"))]
+pub use ws_adapter::{WsServerAdapter, WsServerConfig};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -466,7 +466,7 @@ impl DedicatedServerHost {
         ServerMetricsSnapshot {
             server_name: self.name.clone(),
             transport_protocol,
-            degraded: sec.is_degraded(),
+            degraded: sec.is_degraded() || transport.stats().degraded,
             active_peers,
             max_peers,
             ticks_completed: self.tick,

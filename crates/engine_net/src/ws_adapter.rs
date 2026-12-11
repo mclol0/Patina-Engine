@@ -144,3 +144,290 @@ impl TransportAdapter for WsFallbackAdapter {
         self.stats.clone()
     }
 }
+
+/// Configuration for the native non-blocking degraded WebSocket fallback server
+/// ([`WsServerAdapter`]).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Debug)]
+pub struct WsServerConfig {
+    /// Local TCP bind address (e.g. `"127.0.0.1:0"`). Non-loopback binds are refused unless
+    /// `allow_non_loopback` is explicitly set (for deployments behind a TLS `wss://` proxy).
+    pub bind_addr: String,
+    /// Maximum concurrent fallback peers allowed.
+    pub max_peers: u32,
+    /// Must be `true` to bind a non-loopback address (explicit operator opt-in).
+    pub allow_non_loopback: bool,
+    /// Declares whether a reverse proxy terminates TLS 1.3 (`wss://`) in front of this socket.
+    pub behind_tls_proxy: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for WsServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 32,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        }
+    }
+}
+
+/// Native non-blocking degraded WebSocket fallback server implementing [`TransportAdapter`].
+///
+/// Uses Patina's 1-byte [`Lane`] binary frame prefix (matching [`WsFallbackAdapter`] and browser
+/// WebSocket fallback probes), caps message/frame sizes inside `tungstenite` before allocation,
+/// bounds in-flight handshakes, never blocks the 60 Hz tick loop, and sheds stale unreliable frames
+/// on TCP backpressure (`stats.degraded == true`).
+#[cfg(not(target_family = "wasm"))]
+pub struct WsServerAdapter {
+    listener: std::net::TcpListener,
+    local_addr: std::net::SocketAddr,
+    max_peers: usize,
+    behind_tls_proxy: bool,
+    next_peer_id: u64,
+    pending_handshakes: Vec<
+        tungstenite::handshake::MidHandshake<
+            tungstenite::ServerHandshake<
+                std::net::TcpStream,
+                tungstenite::handshake::server::NoCallback,
+            >,
+        >,
+    >,
+    peers: std::collections::BTreeMap<PeerId, tungstenite::WebSocket<std::net::TcpStream>>,
+    stats: TransportStats,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl WsServerAdapter {
+    /// Binds a non-blocking WebSocket fallback listener with fail-closed loopback protection.
+    pub fn bind(config: WsServerConfig) -> Result<Self, NetError> {
+        let addr: std::net::SocketAddr =
+            config.bind_addr.parse().map_err(|e| NetError::Rejected {
+                code: "invalid_ws_bind_addr",
+                detail: format!("invalid ws bind address: {e}"),
+            })?;
+        if !addr.ip().is_loopback() && !config.allow_non_loopback {
+            return Err(NetError::UnencryptedRefused {
+                reason:
+                    "refusing non-loopback plaintext ws:// bind without allow_non_loopback opt-in"
+                        .into(),
+            });
+        }
+        let listener = std::net::TcpListener::bind(addr).map_err(|e| NetError::Rejected {
+            code: "ws_bind_failed",
+            detail: format!("ws bind failed: {e}"),
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| NetError::Rejected {
+                code: "ws_nonblocking_failed",
+                detail: format!("ws set_nonblocking failed: {e}"),
+            })?;
+        let local_addr = listener.local_addr().map_err(|e| NetError::Rejected {
+            code: "ws_local_addr_failed",
+            detail: format!("ws local_addr failed: {e}"),
+        })?;
+        Ok(Self {
+            listener,
+            local_addr,
+            max_peers: usize::try_from(config.max_peers.max(1)).unwrap_or(32),
+            behind_tls_proxy: config.behind_tls_proxy,
+            next_peer_id: 1,
+            pending_handshakes: Vec::new(),
+            peers: std::collections::BTreeMap::new(),
+            stats: TransportStats {
+                degraded: true,
+                ..TransportStats::default()
+            },
+        })
+    }
+
+    /// Returns the actual bound TCP socket address.
+    #[must_use]
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    fn ws_protocol_config() -> tungstenite::protocol::WebSocketConfig {
+        let max_bytes = MAX_RELIABLE_MESSAGE_BYTES + 1;
+        let mut cfg = tungstenite::protocol::WebSocketConfig::default();
+        cfg.max_message_size = Some(max_bytes);
+        cfg.max_frame_size = Some(max_bytes);
+        cfg
+    }
+
+    fn register_peer(
+        &mut self,
+        ws: tungstenite::WebSocket<std::net::TcpStream>,
+        out: &mut Vec<TransportEvent>,
+    ) {
+        if self.peers.len() >= self.max_peers {
+            return;
+        }
+        let remote_label = ws
+            .get_ref()
+            .peer_addr()
+            .map_or_else(|_| "ws-peer".into(), |a| a.to_string());
+        let peer = PeerId(self.next_peer_id);
+        self.next_peer_id = self.next_peer_id.saturating_add(1);
+        self.peers.insert(peer, ws);
+        out.push(TransportEvent::Connected { peer, remote_label });
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl TransportAdapter for WsServerAdapter {
+    fn poll(&mut self, _now_ms: u64, out: &mut Vec<TransportEvent>) {
+        // 1. Accept new TCP connections up to a bounded in-flight handshake cap.
+        let max_pending = self.max_peers.saturating_mul(2).max(4);
+        let ws_cfg = Self::ws_protocol_config();
+        while self.peers.len() + self.pending_handshakes.len() < max_pending {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nonblocking(true);
+                    match tungstenite::accept_with_config(stream, Some(ws_cfg)) {
+                        Ok(ws) => self.register_peer(ws, out),
+                        Err(tungstenite::HandshakeError::Interrupted(mid)) => {
+                            self.pending_handshakes.push(mid);
+                        }
+                        Err(tungstenite::HandshakeError::Failure(_)) => {}
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        // 2. Advance in-flight WebSocket handshakes without blocking.
+        let mut remaining = Vec::with_capacity(self.pending_handshakes.len());
+        let pending = std::mem::take(&mut self.pending_handshakes);
+        for mid in pending {
+            match mid.handshake() {
+                Ok(ws) => self.register_peer(ws, out),
+                Err(tungstenite::HandshakeError::Interrupted(next)) => remaining.push(next),
+                Err(tungstenite::HandshakeError::Failure(_)) => {}
+            }
+        }
+        self.pending_handshakes = remaining;
+
+        // 3. Drain non-blocking binary frames from all connected peers in deterministic PeerId order.
+        let mut disconnected = Vec::new();
+        for (&peer, ws) in &mut self.peers {
+            for _ in 0..64 {
+                match ws.read() {
+                    Ok(tungstenite::Message::Binary(bytes)) => {
+                        if let Some((&lane_byte, body)) = bytes.split_first()
+                            && let Some(lane) = Lane::from_wire(lane_byte)
+                        {
+                            let cap = if lane.is_reliable() {
+                                MAX_RELIABLE_MESSAGE_BYTES
+                            } else {
+                                MAX_DATAGRAM_BYTES
+                            };
+                            if body.len() <= cap {
+                                self.stats.packets_received =
+                                    self.stats.packets_received.saturating_add(1);
+                                self.stats.bytes_received =
+                                    self.stats.bytes_received.saturating_add(body.len() as u64);
+                                out.push(TransportEvent::Message {
+                                    peer,
+                                    lane,
+                                    payload: body.to_vec(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_)) => {}
+                    Ok(tungstenite::Message::Close(_)) => {
+                        disconnected.push((peer, "peer closed websocket".to_owned()));
+                        break;
+                    }
+                    Ok(tungstenite::Message::Text(_) | tungstenite::Message::Frame(_)) => {}
+                    Err(tungstenite::Error::Io(ref err))
+                        if err.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        break;
+                    }
+                    Err(err) => {
+                        disconnected.push((peer, format!("websocket io error: {err}")));
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (peer, reason) in disconnected {
+            self.peers.remove(&peer);
+            out.push(TransportEvent::Disconnected { peer, reason });
+        }
+    }
+
+    fn send(&mut self, peer: PeerId, lane: Lane, payload: &[u8]) -> Result<(), NetError> {
+        let cap = if lane.is_reliable() {
+            MAX_RELIABLE_MESSAGE_BYTES
+        } else {
+            MAX_DATAGRAM_BYTES
+        };
+        if payload.len() > cap {
+            return Err(NetError::PayloadTooLarge {
+                lane,
+                size: payload.len(),
+                cap,
+            });
+        }
+        let Some(ws) = self.peers.get_mut(&peer) else {
+            return Err(NetError::Disconnected { peer });
+        };
+        let mut framed = Vec::with_capacity(1 + payload.len());
+        framed.push(lane.to_wire());
+        framed.extend_from_slice(payload);
+        match ws.send(tungstenite::Message::Binary(framed.into())) {
+            Ok(()) => {
+                self.stats.packets_sent = self.stats.packets_sent.saturating_add(1);
+                self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(payload.len() as u64);
+                Ok(())
+            }
+            Err(tungstenite::Error::Io(ref err))
+                if err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if !lane.is_reliable() {
+                    self.stats.packets_dropped_stale =
+                        self.stats.packets_dropped_stale.saturating_add(1);
+                    Ok(())
+                } else {
+                    Err(NetError::QueueFull { lane, capacity: 1 })
+                }
+            }
+            Err(_) => {
+                self.peers.remove(&peer);
+                Err(NetError::Disconnected { peer })
+            }
+        }
+    }
+
+    fn disconnect(&mut self, peer: PeerId, _reason: &str) {
+        if let Some(mut ws) = self.peers.remove(&peer) {
+            let _ = ws.close(None);
+        }
+    }
+
+    fn security(&self) -> TransportSecurity {
+        if self.behind_tls_proxy {
+            TransportSecurity::DegradedEncrypted {
+                protocol: "wss/tls-proxy".into(),
+                reason: "WebSocket over TCP suffers head-of-line blocking on loss".into(),
+            }
+        } else {
+            TransportSecurity::Unencrypted {
+                reason: "Loopback ws:// fallback; terminate TLS 1.3 via reverse proxy for internet"
+                    .into(),
+            }
+        }
+    }
+
+    fn stats(&self) -> TransportStats {
+        self.stats.clone()
+    }
+}

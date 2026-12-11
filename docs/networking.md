@@ -15,7 +15,7 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
   vetted libraries (`rustls`/`quinn`) or the browser (`WebTransport` / `wss://`).
 - **No engine account system.** Authentication, bans, and persistence belong to the game via the
   opaque [`Authenticator`] hook (bounded at 4 KiB per ticket).
-- **Current status:** Foundation Slices 1–8 ship the complete networking foundation:
+- **Current status:** Foundation Slices 1–11 ship the complete networking foundation:
   - Sans-I/O protocol core (`NET_API_VERSION = 1` traits `TransportAdapter`, `SimulationMode`,
     `NetCodec`, `Authenticator`), bounded bitstream codec, deterministic token-bucket rate limiters
     & sliding replay window, exact-match versioned handshake with single-use rotated resume tokens,
@@ -30,8 +30,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        `WebTransport` (`js_sys::Reflect`, zero `--cfg=web_sys_unstable_apis` trap, zero crypto in
        Wasm, fail-closed `https://` enforcement, optional SHA-256 `serverCertificateHashes` pinning),
        plus real Chromium UDP-blocked fallback verification (`tools/net_verify/webtransport_fallback.mjs`).
-    3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` with
-       1-byte lane framing, `degraded = true`, and drop-stale-unreliable backpressure shedding.
+    3. **Degraded WebSocket Fallback (`ws_adapter.rs`):** live cross-platform `WsClient` /
+       `WsFallbackAdapter` and native non-blocking `WsServerAdapter` (loopback-guarded by default
+       unless explicitly opted in behind a TLS reverse proxy) with 1-byte lane framing,
+       `degraded = true`, and drop-stale-unreliable backpressure shedding, plus
+       `MultiTransportAdapter<P, F>` (`multi_transport.rs`) so ONE `DedicatedServerHost` or
+       `patina-net-server --ws-fallback-bind <addr>` can serve encrypted Native QUIC TLS 1.3 and
+       degraded WebSocket fallback peers simultaneously in one authoritative world.
     4. **In-Process / Seeded Adverse Simulator (`sim_transport.rs`):** same simulation & session
        code for offline single-player and deterministic bad-network CI.
   - **ECS integration, replication, modes, hardening, replay review, Play ×2, & dedicated host:**
@@ -159,3 +164,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     (`ShardId(0)` & `ShardId(1)`), verifying `ShardOwnership::NotOwner` border detection,
     wrong-audience & replay rejection on `ShardHandoffToken`, pinned-invite reconnect, and zero
     position pop after transfer.
+- **Cross-transport QUIC + WebSocket fallback multiplexing (`MultiTransportAdapter` & `WsServerAdapter`):**
+  - `tests/cross_transport_quic_ws.rs` verifies `WsServerAdapter` refuses non-loopback plaintext
+    binds by default (`UnencryptedRefused`), then connects Player 1 over encrypted **Native QUIC
+    TLS 1.3** and Player 2 over degraded **WebSocket fallback** to ONE `DedicatedServerHost`,
+    proving exact fixed-point cross-transport convergence, off-wire `OwnerOnly` isolation, combined
+    Prometheus metrics (`patina_net_active_peers 2`, `degraded = true`), and verified
+    `NetReplayJournal` playback. `patina-net-server` exposes this directly via
+    `--ws-fallback-bind <addr>`.

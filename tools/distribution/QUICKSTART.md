@@ -18,7 +18,7 @@ Select **Play** in Studio to explore the map. Stop play mode to edit the map and
 
 ## Export your own sprite scene
 
-Open a project, drop a PNG or native Aseprite file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
+Open a project, drop a PNG, native Aseprite, or layered PSD file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**. Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. In the published game, the arrows or WASD move the selected sprite and Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
 
 ## Build and export a Rust game
 
@@ -50,4 +50,4 @@ Read `sdk/EDITOR_DESIGN.md` for Studio’s editing model, `sdk/SCRIPTING_DESIGN.
 
 The release’s adjacent `.sha256` file contains the SHA-256 and filename of your archive. Compare it to `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.
 
-Use `patina-save` to inspect and transfer versioned save slots. The [save guide](sdk/docs/save-slots.md) describes native and browser storage. The SDK includes the [Studio design](sdk/docs/design/EDITOR_DESIGN.md) and [scripting reference](sdk/docs/design/SCRIPTING_DESIGN.md).
+Use `patina-save` to inspect and transfer versioned save slots. The [save guide](sdk/docs/save-slots.md) describes native and browser storage. The SDK includes the [Studio design](sdk/docs/design/EDITOR_DESIGN.md), [scripting reference](sdk/docs/design/SCRIPTING_DESIGN.md), [2D rigging guide](sdk/docs/rig2d.md), [spline terrain guide](sdk/docs/spline-terrain.md), and [networking guide](sdk/docs/networking.md).
