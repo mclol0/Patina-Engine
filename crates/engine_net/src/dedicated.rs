@@ -490,6 +490,9 @@ impl DedicatedServerHost {
         let anomalies_before = self.replication.anomalies.len();
         let mut inputs = std::mem::take(&mut self.deferred_inputs);
         let tick_bytes_in = self.handle_events(transport, events, now_ms, &mut inputs);
+        // Apply in the order the replay journal records them: by peer (each peer has one
+        // avatar), then input tick. Arrival order varies with UDP reordering; replay must not.
+        inputs.sort_by_key(|(peer, input)| (*peer, input.tick));
         for (peer, input) in inputs {
             if let Some(slot) = self.peers.get(&peer) {
                 let entity = slot.entity;
@@ -1251,6 +1254,24 @@ mod tests {
         let mut player = Player::new(&host, 1);
         join_before_start(&mut host, &mut t, &mut [&mut player]);
         assert!(player.active());
+    }
+
+    /// UDP can deliver a later input first. The host must apply a tick's inputs in the order the
+    /// journal records them, or the replay of honest, reordered traffic diverges.
+    #[test]
+    fn reordered_inputs_within_a_tick_replay_identically() {
+        let mut host = DedicatedServerHost::new("reorder", Net::coop().dedicated());
+        let mut t = Scripted::default();
+        let mut p1 = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p1]);
+        let first = p1.input(1, 127);
+        let second = p1.input(2, 127);
+        t.inbound = vec![second, first];
+        host.step(&mut t, 16);
+        assert_eq!(host.journal.frames[0].inputs.len(), 2);
+        let result = verify_and_bisect_replay(&host.journal);
+        assert!(result.verified, "{result:?}");
+        assert_eq!(result.first_divergent_tick, None);
     }
 
     #[test]
