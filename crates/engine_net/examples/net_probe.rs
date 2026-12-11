@@ -67,6 +67,14 @@ mod probe {
         )
     }
 
+    /// Browser sessions and sockets still holding JavaScript objects; 0 once all are closed.
+    #[wasm_bindgen]
+    pub fn open_handles() -> u32 {
+        let open = engine_net::webtransport_adapter::open_browser_sessions()
+            .saturating_add(engine_net::open_browser_websockets());
+        u32::try_from(open).unwrap_or(u32::MAX)
+    }
+
     /// A WebTransport session, driven by page JavaScript.
     #[wasm_bindgen]
     pub struct WtProbe {

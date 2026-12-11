@@ -275,6 +275,7 @@ mod browser {
                 Err(e) => Err(e),
             };
             if let Err(err) = ready {
+                HANDLES.with(|map| map.borrow_mut().remove(&handle_id));
                 report_closed(
                     &shared,
                     format!("WebTransport ready failed (fall back to wss://): {err:?}"),
@@ -333,8 +334,15 @@ mod browser {
                 },
                 Err(err) => format!("WebTransport session failed: {err:?}"),
             };
+            // The session is over; release its JavaScript objects.
+            HANDLES.with(|map| map.borrow_mut().remove(&handle_id));
             report_closed(&shared, reason);
         });
+    }
+
+    /// Sessions whose JavaScript objects are still held (for leak checks).
+    pub(super) fn open_handles() -> usize {
+        HANDLES.with(|map| map.borrow().len())
     }
 
     async fn read_datagrams(datagrams: JsValue, shared: Arc<Mutex<SharedWtQueues>>, cap: usize) {
@@ -888,6 +896,21 @@ impl TransportAdapter for WebTransportAdapter {
     fn stats(&self) -> TransportStats {
         self.stats.clone()
     }
+}
+
+impl Drop for WebTransportAdapter {
+    /// Close the browser session and release its JavaScript objects.
+    fn drop(&mut self) {
+        self.disconnect(self.peer_id, "adapter dropped");
+    }
+}
+
+/// Browser WebTransport sessions still holding JavaScript objects in this page. Every session
+/// releases them when it closes, fails to open, or its adapter is dropped.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[must_use]
+pub fn open_browser_sessions() -> usize {
+    browser::open_handles()
 }
 
 #[cfg(test)]

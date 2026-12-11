@@ -10,7 +10,9 @@
 // 4. An oversized unreliable message is refused by the adapter instead of being truncated.
 // 5. A server-side disconnect reaches the page with its reason, a page-side close reaches the
 //    server, and each side reports it exactly once.
-// 6. WebTransport only: a page from an origin the server does not allow cannot open a session.
+// 6. Sessions release their browser objects: none stay open after a server close, a page close,
+//    dropping the adapter without closing it, or a refused origin.
+// 7. WebTransport only: a page from an origin the server does not allow cannot open a session.
 //
 // usage: node tools/net_verify/browser_transports.mjs <net_echo binary> <wasm-bindgen dir> [chromium|firefox ...]
 import assert from 'node:assert/strict';
@@ -157,6 +159,7 @@ async function sessionInPage({transport, port, wsPort, pin}) {
         await waitFor(() => events.some(e => e.kind === 'disconnected'), 'server-side disconnect');
         await sleep(100);
         out.serverClose = events.filter(e => e.kind === 'disconnected').map(e => e.detail);
+        out.handlesAfterServerClose = wasm.open_handles();
         try {
             probe.send(0, new Uint8Array([1]));
             out.sendAfterClose = 'accepted';
@@ -177,9 +180,23 @@ async function sessionInPage({transport, port, wsPort, pin}) {
         await sleep(200);
         pump(second);
         out.pageClose = events.filter(e => e.kind === 'disconnected').length;
+        out.handlesAfterPageClose = wasm.open_handles();
     } finally {
         clearInterval(pumpingSecond);
     }
+
+    // A third session is dropped (freed) without a disconnect call.
+    events.length = 0;
+    const third = open();
+    const pumpingThird = setInterval(() => pump(third), 5);
+    try {
+        await waitFor(() => events.some(e => e.kind === 'connected'), 'third session connected');
+    } finally {
+        clearInterval(pumpingThird);
+    }
+    third.free();
+    await sleep(200);
+    out.handlesAfterDrop = wasm.open_handles();
     return out;
 }
 
@@ -189,10 +206,15 @@ async function refusedInPage({port, pin}) {
     const probe = new wasm.WtProbe(`https://127.0.0.1:${port}/patina`, pin);
     for (let i = 0; i < 500; i++) {
         const events = probe.poll();
-        if (events.length) return events.map(e => ({kind: e.kind, detail: e.detail}));
+        if (events.length) {
+            return {
+                events: events.map(e => ({kind: e.kind, detail: e.detail})),
+                handles: wasm.open_handles(),
+            };
+        }
         await new Promise(r => setTimeout(r, 20));
     }
-    return [];
+    return {events: [], handles: wasm.open_handles()};
 }
 
 function check(result, transport) {
@@ -209,8 +231,11 @@ function check(result, transport) {
     assert.equal(result.serverClose.length, 1);
     assert.match(result.serverClose[0], /closed by the echo server/);
     assert.equal(result.pageClose, 1);
-    assert.equal(result.server.connected.length, 2);
-    assert.equal(result.server.disconnected.length, 2);
+    assert.equal(result.handlesAfterServerClose, 0, 'a server-closed session kept its handles');
+    assert.equal(result.handlesAfterPageClose, 0, 'a page-closed session kept its handles');
+    assert.equal(result.handlesAfterDrop, 0, 'a dropped adapter kept its session open');
+    assert.equal(result.server.connected.length, 3);
+    assert.equal(result.server.disconnected.length, 3);
     assert.equal(result.stats.degraded, transport === 'websocket');
     if (transport === 'webtransport') {
         assert.ok(result.server.connected.every(r => r.includes('webtransport /patina origin ' + ALLOWED)));
@@ -240,7 +265,7 @@ try {
                     const seen = () => server.lines.slice(before).filter(e => e.transport === transport);
                     const allowed = await openPage(browser, ALLOWED);
                     Object.assign(result, await allowed.page.evaluate(sessionInPage, {transport, port, wsPort, pin}));
-                    await waitFor(() => seen().filter(e => e.event === 'disconnected').length >= 2, 'the server to see both sessions end');
+                    await waitFor(() => seen().filter(e => e.event === 'disconnected').length >= 3, 'the server to see all three sessions end');
                     await new Promise(r => setTimeout(r, 200));
                     result.server = {
                         connected: seen().filter(e => e.event === 'connected').map(e => e.remote),
@@ -269,12 +294,15 @@ try {
             try {
                 const before = server.lines.length;
                 const refused = await openPage(browser, REFUSED);
-                refusal.events = await refused.page.evaluate(refusedInPage, {port, pin});
+                const refusedResult = await refused.page.evaluate(refusedInPage, {port, pin});
+                refusal.events = refusedResult.events;
+                refusal.handles = refusedResult.handles;
                 refusal.serverConnects = server.lines.slice(before).filter(e => e.event === 'connected').length;
                 await refused.context.close();
                 assert.equal(refusal.events.length, 1);
                 assert.equal(refusal.events[0].kind, 'disconnected');
                 assert.equal(refusal.serverConnects, 0);
+                assert.equal(refusal.handles, 0, 'a refused session kept its handles');
                 refusal.pass = true;
             } catch (error) {
                 refusal.pass = false;

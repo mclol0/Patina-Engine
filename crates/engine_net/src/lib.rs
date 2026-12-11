@@ -233,6 +233,13 @@ impl Default for WsClient {
     }
 }
 
+impl Drop for WsClient {
+    /// Stop the native worker thread (and its reconnects) or close the browser socket.
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
 impl WsClient {
     /// Creates an idle `WsClient` (call `connect` when ready to dial a server).
     pub fn new() -> Self {
@@ -454,6 +461,14 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
     });
 }
 
+/// Browser WebSockets still open in this page. A socket and its event handlers are released
+/// when it closes or its `WsClient` disconnects or is dropped.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[must_use]
+pub fn open_browser_websockets() -> usize {
+    web_ws::open_sockets()
+}
+
 /// Browser WebSocket glue. Sockets live in a thread-local table keyed by a plain ID, so
 /// `WsClient` stays `Send + Sync`. Browsers do not reconnect automatically.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -465,10 +480,34 @@ mod web_ws {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
+    /// A browser socket and the event handlers it calls, released together.
+    struct OpenSocket {
+        ws: web_sys::WebSocket,
+        _on_open: Closure<dyn FnMut(web_sys::Event)>,
+        _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
+        _on_error: Closure<dyn FnMut(web_sys::Event)>,
+        _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
+    }
+
+    impl OpenSocket {
+        /// Detach the handlers, so the browser stops calling them before they are freed.
+        fn detach(&self) {
+            self.ws.set_onopen(None);
+            self.ws.set_onmessage(None);
+            self.ws.set_onerror(None);
+            self.ws.set_onclose(None);
+        }
+    }
+
     thread_local! {
-        static SOCKETS: RefCell<BTreeMap<u64, web_sys::WebSocket>> =
+        static SOCKETS: RefCell<BTreeMap<u64, OpenSocket>> =
             const { RefCell::new(BTreeMap::new()) };
         static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+    }
+
+    /// Browser sockets still open in this page (for leak checks).
+    pub(super) fn open_sockets() -> usize {
+        SOCKETS.with(|map| map.borrow().len())
     }
 
     /// Open `config.url`; `None` if the browser refused to create the socket.
@@ -488,7 +527,6 @@ mod web_ws {
             next.set(id.saturating_add(1));
             id
         });
-        SOCKETS.with(|map| map.borrow_mut().insert(id, ws.clone()));
 
         let shared_open = Arc::clone(&shared);
         let url = config.url.clone();
@@ -502,7 +540,6 @@ mod web_ws {
             flush(id, &mut g);
         });
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-        on_open.forget();
 
         let shared_msg = Arc::clone(&shared);
         let on_msg =
@@ -513,19 +550,22 @@ mod web_ws {
                 }
             });
         ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
-        on_msg.forget();
 
         let shared_error = Arc::clone(&shared);
         let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
             lock_or_recover(&shared_error).push_inbound(NetEvent::Error("WebSocket error".into()));
         });
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        on_error.forget();
 
         let shared_close = Arc::clone(&shared);
         let on_close =
             Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |e: web_sys::CloseEvent| {
-                SOCKETS.with(|map| map.borrow_mut().remove(&id));
+                // This handler is one of the closures being released, so free them after it
+                // returns.
+                if let Some(socket) = SOCKETS.with(|map| map.borrow_mut().remove(&id)) {
+                    socket.detach();
+                    wasm_bindgen_futures::spawn_local(async move { drop(socket) });
+                }
                 let mut g = lock_or_recover(&shared_close);
                 g.connected = false;
                 if !g.closing {
@@ -534,7 +574,18 @@ mod web_ws {
                 }
             });
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-        on_close.forget();
+        SOCKETS.with(|map| {
+            map.borrow_mut().insert(
+                id,
+                OpenSocket {
+                    ws,
+                    _on_open: on_open,
+                    _on_message: on_msg,
+                    _on_error: on_error,
+                    _on_close: on_close,
+                },
+            )
+        });
         Some(id)
     }
 
@@ -542,7 +593,7 @@ mod web_ws {
     pub(super) fn flush(id: u64, queues: &mut SharedQueues) {
         SOCKETS.with(|map| {
             let map = map.borrow();
-            let Some(ws) = map.get(&id) else {
+            let Some(OpenSocket { ws, .. }) = map.get(&id) else {
                 return;
             };
             while let Some(frame) = queues.outbound.pop_front() {
@@ -554,8 +605,9 @@ mod web_ws {
     }
 
     pub(super) fn close(id: u64) {
-        if let Some(ws) = SOCKETS.with(|map| map.borrow_mut().remove(&id)) {
-            let _ = ws.close();
+        if let Some(socket) = SOCKETS.with(|map| map.borrow_mut().remove(&id)) {
+            socket.detach();
+            let _ = socket.ws.close();
         }
     }
 }

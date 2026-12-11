@@ -801,6 +801,50 @@ mod tests {
         );
     }
 
+    /// Dropping a connected client without `disconnect` stops its worker thread, which closes
+    /// the socket; the server sees the peer leave.
+    #[test]
+    fn dropping_the_fallback_client_closes_its_connection() {
+        use crate::WsConfig;
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+        })
+        .unwrap();
+        let mut client = WsFallbackAdapter::connect(
+            PeerId(1),
+            WsConfig {
+                url: format!("ws://{}/", server.local_addr()),
+                auto_reconnect: true,
+                ..WsConfig::default()
+            },
+        );
+        let mut events = Vec::new();
+        let mut client_events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !client.is_connected() {
+            assert!(std::time::Instant::now() < deadline);
+            server.poll(0, &mut events);
+            client.poll(0, &mut client_events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        drop(client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped client is still connected: {events:?}"
+            );
+            server.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// The fallback client sends a burst to a server that never speaks first, reports its own
     /// disconnect exactly once, and refuses sends afterwards.
     #[test]
