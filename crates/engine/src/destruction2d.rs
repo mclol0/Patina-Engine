@@ -18,7 +18,7 @@ pub use engine_destruction_2d::runtime::{
 };
 pub use engine_destruction_2d::{DrawBody, PieceState};
 use glam::{Vec2, Vec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The source art of each standing destructible, and the piece sprites drawn from it.
@@ -26,6 +26,8 @@ use std::path::Path;
 pub struct DestructionSprites {
     sources: BTreeMap<StructureId, Source>,
     drawn: BTreeMap<(StructureId, PieceId), Entity>,
+    /// Destructibles whose art cannot be cut, so they are never taken.
+    refused: BTreeSet<StructureId>,
     /// Destructibles whose art cannot be cut into pieces (rotated, scaled or flipped
     /// sprites); they keep their whole sprite and are simulated as usual.
     pub issues: Vec<Issue>,
@@ -49,7 +51,9 @@ impl DestructionSprites {
 
 /// Start destruction for an instantiated scene ([`engine_destruction_2d::runtime::start`])
 /// and take each standing destructible's sprite to draw it piece by piece. `ids` maps scene
-/// entity IDs to live entities, as instantiating gives it.
+/// entity IDs to live entities, as instantiating gives it. A destructible whose image has not
+/// loaded yet is reported as `destruction.sprite_not_loaded`; a game that starts destruction
+/// before its art arrives calls [`take_loaded_art`] until nothing waits.
 pub fn start(
     world: &mut World,
     res: &mut Resources,
@@ -58,22 +62,72 @@ pub fn start(
 ) -> Result<Vec<Skipped>, Issue> {
     let skipped = engine_destruction_2d::runtime::start(world, res, ids, root)?;
     let mut sprites = DestructionSprites::default();
+    for id in take_art(world, res, &mut sprites, ids) {
+        sprites.issues.push(Issue {
+            code: "destruction.sprite_not_loaded",
+            path: format!("entities[{id}].engine.sprite.image"),
+            expected: "an image loaded before destruction starts".into(),
+            got: "no image yet".into(),
+            hint: "Start destruction once the destructible's image has loaded, or call take_loaded_art when it has.".into(),
+        });
+    }
+    res.insert(sprites);
+    Ok(skipped)
+}
+
+/// Take the sprite of each standing destructible that [`start`] could not take because its
+/// art had not loaded (no sprite yet, or its image still loading), so it is drawn piece by
+/// piece from now on. Returns how many standing destructibles still wait for their art.
+/// Only drawing changes: the simulation, and every digest, is the same whenever art arrives.
+pub fn take_loaded_art(world: &mut World, res: &mut Resources, ids: &BTreeMap<u64, Entity>) -> u32 {
+    let Some(mut sprites) = res.remove::<DestructionSprites>() else {
+        return 0;
+    };
+    let waiting = take_art(world, res, &mut sprites, ids);
+    // Those drawn now no longer wait for their image.
+    sprites.issues.retain(|i| {
+        i.code != "destruction.sprite_not_loaded"
+            || waiting
+                .iter()
+                .any(|id| i.path == format!("entities[{id}].engine.sprite.image"))
+    });
+    res.insert(sprites);
+    u32::try_from(waiting.len()).unwrap_or(u32::MAX)
+}
+
+/// Take the art of each standing destructible in `ids` not yet drawn or refused, into
+/// `sprites`. Returns the scene IDs of those whose art has not loaded yet.
+fn take_art(
+    world: &mut World,
+    res: &Resources,
+    sprites: &mut DestructionSprites,
+    ids: &BTreeMap<u64, Entity>,
+) -> Vec<u64> {
+    let mut waiting = Vec::new();
     for (&id, &e) in ids {
         let structure = StructureId(id);
         let standing = res
             .get::<Destruction2d>()
             .is_some_and(|d| d.view(structure).is_some());
-        if !standing {
+        if !standing
+            || sprites.sources.contains_key(&structure)
+            || sprites.refused.contains(&structure)
+        {
             continue;
         }
         let sprite = world.get::<&Sprite>(e).ok().map(|s| (*s).clone());
-        let tf = world.get::<&Transform>(e).ok().map(|t| *t);
-        let (Some(sprite), Some(tf)) = (sprite, tf) else {
+        let Some(tf) = world.get::<&Transform>(e).ok().map(|t| *t) else {
+            continue;
+        };
+        let Some(sprite) = sprite else {
+            // No sprite yet: its art (a sprite source) may still be loading.
+            waiting.push(id);
             continue;
         };
         let uncut =
             tf.rotation_2d() != 0.0 || tf.scale != Vec3::ONE || sprite.flip_x || sprite.flip_y;
         if uncut {
+            sprites.refused.insert(structure);
             sprites.issues.push(Issue {
                 code: "destruction.sprite_not_cut",
                 path: format!("entities[{id}].engine.sprite"),
@@ -96,13 +150,7 @@ pub fn start(
                     .get::<AssetServer>()
                     .and_then(|a| a.get::<ImageAsset>(&sprite.image))
                 else {
-                    sprites.issues.push(Issue {
-                        code: "destruction.sprite_not_loaded",
-                        path: format!("entities[{id}].engine.sprite.image"),
-                        expected: "an image loaded before destruction starts".into(),
-                        got: "no image yet".into(),
-                        hint: "Start destruction once the destructible's image has loaded.".into(),
-                    });
+                    waiting.push(id);
                     continue;
                 };
                 SpriteRect {
@@ -114,6 +162,7 @@ pub fn start(
             }
         };
         if frame.width > MAX_ART_SIDE || frame.height > MAX_ART_SIDE {
+            sprites.refused.insert(structure);
             sprites.issues.push(Issue {
                 code: "destruction.sprite_not_cut",
                 path: format!("entities[{id}].engine.sprite.source_rect"),
@@ -136,8 +185,7 @@ pub fn start(
             },
         );
     }
-    res.insert(sprites);
-    Ok(skipped)
+    waiting
 }
 
 /// Where a game keeps destruction in its save's game state (`engine_save`'s
@@ -458,6 +506,73 @@ mod tests {
         assert_eq!(save(&res2).unwrap().unwrap(), text);
         let summary = |r: &Resources| r.get::<Destruction2d>().unwrap().summary();
         assert_eq!(summary(&res2), summary(&res));
+    }
+
+    /// A game that stands its destructibles before their art arrives draws them once it does,
+    /// and simulates exactly as one that waited: drawing never feeds the simulation.
+    #[test]
+    fn art_that_arrives_after_destruction_starts_is_drawn_without_changing_the_simulation() {
+        let run = |late: bool| {
+            let (mut world, mut res, ids, e) = wall(0.0);
+            let sprite = world.remove_one::<Sprite>(e).unwrap();
+            if !late {
+                world.insert_one(e, sprite.clone()).unwrap();
+            }
+            assert!(start(&mut world, &mut res, &ids, None).unwrap().is_empty());
+            if late {
+                // No sprite yet: nothing is drawn and it waits.
+                assert_eq!(take_loaded_art(&mut world, &mut res, &ids), 1);
+                sync_destruction_sprites(&mut world, &mut res);
+                assert!(res.get::<DestructionSprites>().unwrap().drawn().is_empty());
+            }
+            let structure = StructureId(*ids.keys().next().unwrap());
+            res.get_mut::<Destruction2d>()
+                .unwrap()
+                .hit(
+                    structure,
+                    engine_destruction::journal::DamageKind::Explosive,
+                    60_000.0,
+                    [140.0, 150.0],
+                    1,
+                )
+                .unwrap();
+            for tick in 0..120 {
+                if late && tick == 30 {
+                    // The art arrives mid-collapse.
+                    world.insert_one(e, sprite.clone()).unwrap();
+                    assert_eq!(take_loaded_art(&mut world, &mut res, &ids), 0);
+                    assert!(world.get::<&Sprite>(e).is_err(), "pieces draw it now");
+                }
+                res.get_mut::<DynamicsWorld>().unwrap().step();
+                engine_destruction_2d::runtime::step_destruction(&mut world, &mut res);
+                sync_destruction_sprites(&mut world, &mut res);
+            }
+            let sprites = res.get::<DestructionSprites>().unwrap();
+            assert!(sprites.issues.is_empty(), "{:?}", sprites.issues);
+            let drawn = sprites.drawn().len();
+            let d = res.get::<Destruction2d>().unwrap();
+            (
+                d.digest(res.get::<DynamicsWorld>().unwrap()),
+                d.summary(),
+                drawn,
+            )
+        };
+        let (waited, late) = (run(false), run(true));
+        assert_eq!(late, waited);
+        assert!(waited.2 > 0);
+        // An image still loading waits too, and is reported until it loads.
+        let (mut world, mut res, ids, e) = wall(0.0);
+        let mut sprite = world.remove_one::<Sprite>(e).unwrap();
+        sprite.image = res
+            .get_mut::<AssetServer>()
+            .unwrap()
+            .load_image("later.png");
+        world.insert_one(e, sprite).unwrap();
+        start(&mut world, &mut res, &ids, None).unwrap();
+        let sprites = res.get::<DestructionSprites>().unwrap();
+        assert_eq!(sprites.issues[0].code, "destruction.sprite_not_loaded");
+        assert_eq!(take_loaded_art(&mut world, &mut res, &ids), 1);
+        assert_eq!(res.get::<DestructionSprites>().unwrap().issues.len(), 1);
     }
 
     #[test]
