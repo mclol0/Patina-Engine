@@ -28,8 +28,8 @@ use crate::mesh2d::{
     MAX_MESH_INDICES_2D, MAX_MESH_VERTICES_2D, MESH_2D_WGSL, Mesh2d, Vertex2d,
 };
 use crate::postfx::{
-    GpuBloom2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL,
-    PostFx2dSettings,
+    COLOR_LUT_STRIP_HEIGHT_2D, COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, GpuBloom2dUniform,
+    POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
 };
 use crate::sdf_font::{
     GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, SDF_TEXT_2D_WGSL, SDF_TEXT_BLEND, SdfFontHandle2d,
@@ -1364,6 +1364,7 @@ struct PostFx2dResources {
     bloom_ping: TextureHandle,
     bloom_pong: TextureHandle,
     postfx_color: TextureHandle,
+    color_lut_tex: TextureHandle,
     linear_sampler: SamplerHandle,
     extract_ubo: BufferHandle,
     blur_h_ubo: BufferHandle,
@@ -1395,6 +1396,7 @@ impl PostFx2dResources {
         lit_color: TextureHandle,
         bloom_ping: TextureHandle,
         bloom_pong: TextureHandle,
+        color_lut_tex: TextureHandle,
         linear_sampler: SamplerHandle,
         extract_ubo: BufferHandle,
         blur_h_ubo: BufferHandle,
@@ -1450,6 +1452,10 @@ impl PostFx2dResources {
                             size: None,
                         },
                     },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(color_lut_tex),
+                    },
                 ],
             })
         };
@@ -1496,6 +1502,16 @@ impl PostFx2dResources {
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
             ..TextureDesc::default()
         })?;
+        let default_lut = ColorLut2d::identity();
+        let color_lut_tex = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_color_lut".to_owned(),
+            width: COLOR_LUT_STRIP_WIDTH_2D,
+            height: COLOR_LUT_STRIP_HEIGHT_2D,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(color_lut_tex, default_lut.strip_rgba8())?;
         let linear_sampler = gpu.create_sampler(&SamplerDesc {
             label: "postfx2d_linear".to_owned(),
             min_filter: FilterMode::Linear,
@@ -1587,6 +1603,12 @@ impl PostFx2dResources {
                     kind: BindingKind::UniformBuffer,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
             ],
         })?;
 
@@ -1605,6 +1627,7 @@ impl PostFx2dResources {
             lit_color,
             bloom_ping,
             bloom_pong,
+            color_lut_tex,
             linear_sampler,
             extract_ubo,
             blur_h_ubo,
@@ -1667,6 +1690,7 @@ impl PostFx2dResources {
             bloom_ping,
             bloom_pong,
             postfx_color,
+            color_lut_tex,
             linear_sampler,
             extract_ubo,
             blur_h_ubo,
@@ -1731,6 +1755,7 @@ impl PostFx2dResources {
             lit_color,
             new_ping,
             new_pong,
+            self.color_lut_tex,
             self.linear_sampler,
             self.extract_ubo,
             self.blur_h_ubo,
@@ -1795,6 +1820,7 @@ impl PostFx2dResources {
         gpu.destroy_buffer(self.blur_h_ubo)?;
         gpu.destroy_buffer(self.extract_ubo)?;
         gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.color_lut_tex)?;
         gpu.destroy_texture(self.postfx_color)?;
         gpu.destroy_texture(self.bloom_pong)?;
         gpu.destroy_texture(self.bloom_ping)?;
@@ -3224,6 +3250,25 @@ impl Renderer2d {
     /// used when computing `N·L` lighting for sprites with [`Sprite2d::normal_texture`].
     pub fn set_normal_light_height_px(&mut self, height_px: f32) {
         self.normal_light_height_px = height_px.max(1.0);
+    }
+
+    /// Uploads a packed `16×16×16` [`ColorLut2d`] (`256×16` `Rgba8Unorm` strip) into the live 2D
+    /// post-FX composite pass in place (automatically retained across live `resize()` and
+    /// `recreate_device_blocking()` with zero bind-group rebuilds).
+    ///
+    /// Blend it onto frames by setting `PostFx2dSettings::lut_intensity` in `(0.0, 1.0]`.
+    pub fn set_color_lut(
+        &mut self,
+        gpu: &mut GpuDevice,
+        lut: &ColorLut2d,
+    ) -> Result<(), GpuError> {
+        gpu.write_texture_2d(self.postfx.color_lut_tex, lut.strip_rgba8())
+    }
+
+    /// Resets the live 2D post-FX color-grading LUT back to [`ColorLut2d::identity`].
+    pub fn clear_color_lut(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        let id = ColorLut2d::identity();
+        self.set_color_lut(gpu, &id)
     }
 
     /// Toggles the removable `lighting_2d` feature on/off without rebuilding pipelines.
@@ -4802,7 +4847,7 @@ mod shader_tests {
                         offset_of!(GpuPostFx2dUniform, tint_vig_smooth_pad),
                     ),
                     ("flash_rgba", offset_of!(GpuPostFx2dUniform, flash_rgba)),
-                    ("_pad", offset_of!(GpuPostFx2dUniform, _pad)),
+                    ("lut_crt_params", offset_of!(GpuPostFx2dUniform, lut_crt_params)),
                 ],
             )
             .unwrap();

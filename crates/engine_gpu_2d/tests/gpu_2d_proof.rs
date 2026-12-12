@@ -4206,3 +4206,197 @@ fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_color_lut_gameboy_cube_crt_scanlines_curvature_and_recovery() {
+    use engine_gpu_2d::{ColorLut2d, ColorLutPreset2d, PostFx2dSettings};
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [40, 96, 210, 255], // vibrant blue sky background
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let red_tex = renderer
+        .register_rgba8_texture(&mut gpu, "lut2d_red", 2, 2, &make_solid([238, 42, 46, 255]))
+        .unwrap();
+    let gold_tex = renderer
+        .register_rgba8_texture(&mut gpu, "lut2d_gold", 2, 2, &make_solid([248, 214, 48, 255]))
+        .unwrap();
+    let ui_white_tex = renderer
+        .register_rgba8_texture(&mut gpu, "lut2d_ui_white", 2, 2, &make_solid([250, 250, 250, 255]))
+        .unwrap();
+
+    let mut left_banner = Sprite2d::new(red_tex, [14.0, 14.0], [56.0, 62.0]);
+    left_banner.layer = Layer2d::ACTORS;
+    left_banner.stable_id = 1;
+    let mut right_banner = Sprite2d::new(gold_tex, [88.0, 14.0], [56.0, 62.0]);
+    right_banner.layer = Layer2d::ACTORS;
+    right_banner.stable_id = 2;
+    let mut ui_pip = Sprite2d::new(ui_white_tex, [74.0, 4.0], [12.0, 10.0]);
+    ui_pip.layer = Layer2d::UI;
+    ui_pip.stable_id = 3;
+
+    let sprites = [left_banner, right_banner, ui_pip];
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // 1. Ungraded baseline (default PostFx2dSettings is exact identity -> postfx skipped).
+    let (base_tex, base_stats) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&PostFx2dSettings::default()))
+        .unwrap();
+    assert!(!base_stats.postfx_active);
+    let rgba_base = gpu.readback_rgba8(base_tex).unwrap();
+
+    // 2. Identity LUT at lut_intensity=1.0 must match baseline within <= 1 LSB across all 14,400 pixels!
+    let pfx_lut_only = PostFx2dSettings {
+        lut_intensity: 1.0,
+        affect_ui: false,
+        ..PostFx2dSettings::default()
+    };
+    let (id_tex, id_stats) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&pfx_lut_only))
+        .unwrap();
+    assert!(id_stats.postfx_active);
+    let rgba_id = gpu.readback_rgba8(id_tex).unwrap();
+    let max_id_err = rgba_base
+        .iter()
+        .zip(rgba_id.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_id_err <= 1,
+        "2D identity LUT must match baseline within 1 LSB, got {max_id_err}"
+    );
+
+    // 3. GameBoyClassic .cube round-tripped LUT turns full-color RGB world into classic olive-green
+    //    handheld palette while affect_ui=false keeps Layer2d::UI crisp pure white!
+    let gb_lut = ColorLut2d::preset(ColorLutPreset2d::GameBoyClassic);
+    let gb_reparsed = ColorLut2d::parse_cube(gb_lut.encode_cube().as_bytes()).unwrap();
+    renderer.set_color_lut(&mut gpu, &gb_reparsed).unwrap();
+    let (gb_tex, _) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&pfx_lut_only))
+        .unwrap();
+    let rgba_gb = gpu.readback_rgba8(gb_tex).unwrap();
+
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * W + x) * 4).unwrap();
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let gb_red_sample = px(&rgba_gb, 40, 45);
+    let gb_sky_sample = px(&rgba_gb, 6, 45);
+    let gb_ui_sample = px(&rgba_gb, 80, 9);
+    assert!(
+        gb_red_sample[1] > gb_red_sample[0] && gb_red_sample[1] > gb_red_sample[2] + 15,
+        "GameBoyClassic LUT must map red sprite into olive green: {gb_red_sample:?}"
+    );
+    assert!(
+        gb_sky_sample[1] > gb_sky_sample[2] + 15,
+        "GameBoyClassic LUT must map blue sky into olive green: {gb_sky_sample:?}"
+    );
+    assert_eq!(
+        gb_ui_sample,
+        [250, 250, 250, 255],
+        "affect_ui=false must keep Layer2d::UI untouched by 2D LUT"
+    );
+
+    // 4. Retro CRT scanlines + barrel screen curvature (affect_ui=true):
+    //    - corners outside warped UV mask to dark CRT bezel [0,0,0]
+    //    - adjacent scanlines visibly alternate brightness on the bright gold banner!
+    renderer.clear_color_lut(&mut gpu).unwrap();
+    let pfx_crt = PostFx2dSettings {
+        scanline_intensity: 0.70,
+        scanline_count: 45.0,
+        crt_curvature: 0.24,
+        affect_ui: true,
+        ..PostFx2dSettings::default()
+    };
+    let (crt_tex, _) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&pfx_crt))
+        .unwrap();
+    let rgba_crt = gpu.readback_rgba8(crt_tex).unwrap();
+    let corner_px = px(&rgba_crt, 0, 0);
+    assert_eq!(
+        [corner_px[0], corner_px[1], corner_px[2]],
+        [0, 0, 0],
+        "CRT barrel curvature must mask out-of-frame corner to black bezel: {corner_px:?}"
+    );
+    let mut min_scan_r = 255u8;
+    let mut max_scan_r = 0u8;
+    for y in 24..64 {
+        let r = px(&rgba_crt, 115, y)[0];
+        min_scan_r = min_scan_r.min(r);
+        max_scan_r = max_scan_r.max(r);
+    }
+    assert!(
+        max_scan_r >= min_scan_r.saturating_add(70),
+        "CRT scanlines must produce clear bright/dark row modulation: min_r={min_scan_r} max_r={max_scan_r}"
+    );
+
+    // 5. Re-upload GameBoyClassic + prove live resize AND live device-loss recovery reproduce it bit-identically!
+    renderer.set_color_lut(&mut gpu, &gb_reparsed).unwrap();
+    renderer.resize(&mut gpu, 128, 72).unwrap();
+    renderer
+        .render_full(
+            &mut gpu,
+            &Camera2d {
+                center: [64.0, 36.0],
+                viewport_px: [128, 72],
+                snap_to_texels: true,
+            },
+            &sprites,
+            &[],
+            None,
+            Some(&pfx_lut_only),
+        )
+        .unwrap();
+    renderer.resize(&mut gpu, W, H).unwrap();
+    let (resized_tex, _) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&pfx_lut_only))
+        .unwrap();
+    assert_eq!(
+        rgba_gb,
+        gpu.readback_rgba8(resized_tex).unwrap(),
+        "2D color LUT must roundtrip resize bit-identically"
+    );
+
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for 2D color LUT");
+    let (rec_tex, _) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&pfx_lut_only))
+        .unwrap();
+    assert_eq!(
+        rgba_gb,
+        gpu.readback_rgba8(rec_tex).unwrap(),
+        "device-loss recovery must automatically replay uploaded 2D color LUT bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] color_lut_crt_2d_ok: backend={:?} id_err={max_id_err} gb_red={gb_red_sample:?} gb_ui={gb_ui_sample:?} crt_corner={corner_px:?} scan_r=({min_scan_r}..{max_scan_r}) resize_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

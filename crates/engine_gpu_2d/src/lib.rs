@@ -66,8 +66,10 @@ pub use mesh2d::{
 };
 pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
 pub use postfx::{
-    GpuBloom2dUniform, GpuPostFx2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL,
-    POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
+    COLOR_LUT_DIM_2D, COLOR_LUT_STRIP_BYTES_2D, COLOR_LUT_STRIP_HEIGHT_2D,
+    COLOR_LUT_STRIP_WIDTH_2D, ColorLut2d, ColorLutError2d, ColorLutPreset2d, GpuBloom2dUniform,
+    GpuPostFx2dUniform, MAX_CUBE_LUT_BYTES_2D, MAX_CUBE_LUT_DIM_2D, POSTFX_2D_BLUR_WGSL,
+    POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
 };
 pub use psd::{
     MAX_PSD_BYTES, MAX_PSD_DIM, MAX_PSD_LAYERS, MAX_PSD_TOTAL_PIXELS, PsdBlendMode, PsdCompression,
