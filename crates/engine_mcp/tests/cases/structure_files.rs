@@ -4,7 +4,8 @@
 //! and the check's own first finding, as export words it. Validation reports only: it refuses
 //! and writes nothing, and reads an oversized file's length, not the file, as the check does.
 //! A recipe set as well is refused first (`destruction.source_conflict`), before the file is
-//! read, and reported so. The oversized files here are sparse, so they take no disk space.
+//! read, and reported so, and so is a destructible with neither a recipe nor a file
+//! (`destruction.not_cooked`). The oversized files here are sparse, so they take no disk space.
 use super::meadowbrook::open;
 use super::rename_prefab_references::{KIT, MAIN, with_prefabs};
 use super::uncompilable_script::{export_error, mcp_problems, studio, studio_problems};
@@ -74,19 +75,19 @@ fn str(v: &Value) -> &str {
     v.as_str().unwrap()
 }
 
-/// The destruction tool's first error finding for entity `id`, without the fields a problem
-/// carries elsewhere.
+/// The destruction tool's first error finding for entity `id` (its warning for an uncooked
+/// destructible, which export refuses), without the fields a problem carries elsewhere.
 fn tool_finding(c: &mut super::Client, id: u64) -> Value {
     let v = c.call(
         "destruction",
         json!({"operation":"validate","entity":id.to_string()}),
         true,
     );
-    let mut f = v["findings"]
-        .as_array()
-        .unwrap()
+    let findings = v["findings"].as_array().unwrap();
+    let mut f = findings
         .iter()
         .find(|f| f["severity"] == "error")
+        .or_else(|| findings.first())
         .unwrap()
         .clone();
     let f = f.as_object_mut().unwrap();
@@ -247,12 +248,14 @@ fn a_shared_structure_is_reported_once_per_entity_and_nothing_else_is_judged() {
     edit_json(&root, MAIN, |m| {
         let e = &mut m["entities"];
         e["3"]["components"][DESTRUCTIBLE] = cooked(WALL);
-        // An uncooked destructible and a recipe are their own checks', not a file's.
-        e["2"]["components"][DESTRUCTIBLE] = cooked("");
+        // A recipe alone is its own check's: an invalid one is the registry's problem only.
+        e["2"]["components"][DESTRUCTIBLE] = both("", Some(recipe([0, 1, 1])));
     });
     let mut c = open(&root, true);
     let (three, four) = (tool_finding(&mut c, 3), tool_finding(&mut c, 4));
-    let want = [problem(3, WALL, &three), problem(4, WALL, &four)];
+    let own = json!({"severity":"error","entity":"2","asset_ref":null,
+        "message":"Invalid value for `engine.destructible.recipe`: recipe.cells: expected at least 1 cell on each axis, got [0, 1, 1]"});
+    let want = [own, problem(3, WALL, &three), problem(4, WALL, &four)];
     assert_eq!(mcp_problems(&mut c), want);
     assert_eq!(studio_problems(&studio(&root)), want);
     assert_ne!(three["path"], four["path"], "each names its own entity");
@@ -591,4 +594,181 @@ fn removing_either_source_clears_the_conflict_in_both_hosts() {
         "{out}"
     );
     assert_ne!(out["result"]["isError"], true, "{out}");
+}
+
+/// The one problem validation reports for uncooked destructible `id`, whose check found
+/// `finding`.
+fn uncooked(id: u64, finding: &Value) -> Value {
+    let f = finding;
+    json!({
+        "severity": "error",
+        "message": format!(
+            "Entity #{id}'s destructible has no structure, so it does not stand in Play and export refuses this map: {} at {} (expected {}, got {}). {}",
+            str(&f["code"]), str(&f["path"]), str(&f["expected"]), str(&f["got"]), str(&f["hint"])
+        ),
+        "entity": id.to_string(),
+        "asset_ref": null,
+        "code": STRUCTURE_UNUSABLE,
+        "finding": f,
+    })
+}
+
+#[test]
+fn an_uncooked_destructible_is_reported_alike() {
+    // The component's defaults, no fields at all, and a cover: none names a recipe or a file.
+    for value in [
+        cooked(""),
+        json!({}),
+        json!({"preset":"cover","material":"wood","structure":"","recipe":null}),
+    ] {
+        let (_p, root) = fixture(None);
+        set_destructible(&root, "4", value.clone());
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 4);
+        assert_eq!(finding["code"], "destruction.not_cooked", "{value}");
+        assert_eq!(
+            finding["path"],
+            "scene/entities/4/components/engine.destructible/recipe"
+        );
+        // The destruction tool calls it a warning and `ok`; export refuses it.
+        let tool = c.call(
+            "destruction",
+            json!({"operation":"validate","entity":"4"}),
+            true,
+        );
+        assert_eq!(
+            (&tool["ok"], &tool["findings"][0]["severity"]),
+            (&json!(true), &json!("warning"))
+        );
+        let want = [uncooked(4, &finding)];
+        assert_eq!(mcp_problems(&mut c), want, "{value}");
+        assert_eq!(export_error(&mut c), Some(refusal(4, &finding)), "{value}");
+        assert_eq!(studio_problems(&studio(&root)), want, "{value}");
+        let log = play_log(&root);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains("destruction.not_cooked"), "{log:?}");
+    }
+}
+
+#[test]
+fn prefab_and_instance_uncooked_destructibles_are_judged_alike() {
+    // A prefab file with no source, an instance clearing the prefab's recipe, and an instance
+    // clearing the prefab's structure file.
+    let cases = [
+        (cooked(""), None),
+        (
+            both("", Some(recipe([2, 1, 1]))),
+            Some(json!({"recipe": null})),
+        ),
+        (cooked(WALL), Some(json!({"structure": ""}))),
+    ];
+    for (kit, instance) in cases {
+        let (_p, root) = fixture(Some(HOUSE));
+        edit_json(&root, MAIN, |m| {
+            let e = &mut m["entities"];
+            e["4"]["components"]
+                .as_object_mut()
+                .unwrap()
+                .remove(DESTRUCTIBLE);
+            if let Some(over) = &instance {
+                e["12"]["components"][DESTRUCTIBLE] = over.clone();
+            }
+        });
+        edit_json(&root, KIT, |k| k["components"][DESTRUCTIBLE] = kit.clone());
+        let mut c = open(&root, true);
+        let finding = tool_finding(&mut c, 12);
+        assert_eq!(finding["code"], "destruction.not_cooked", "{instance:?}");
+        let want = [uncooked(12, &finding)];
+        assert_eq!(mcp_problems(&mut c), want, "{instance:?}");
+        assert_eq!(export_error(&mut c), Some(refusal(12, &finding)));
+        assert_eq!(studio_problems(&studio(&root)), want, "{instance:?}");
+    }
+}
+
+#[test]
+fn giving_an_uncooked_destructible_a_source_clears_both_hosts() {
+    let (_p, root) = fixture(Some(HOUSE));
+    set_destructible(&root, "4", cooked(""));
+    let mut c = open(&root, true);
+    let mut s = studio(&root);
+    assert_eq!(mcp_problems(&mut c).len(), 1);
+    assert_eq!(studio_problems(&s).len(), 1);
+    let set = |c: &mut super::Client, rev: &str, field: &str, value: Value| {
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":rev,"label":"Edit","dry_run":false,"edits":[{
+                "op":"component.set","entity":"4","component":DESTRUCTIBLE,
+                "field":field,"value":value}]}),
+            true,
+        );
+    };
+    // A recipe clears it; Undo brings it back.
+    set(&mut c, "0", "recipe", recipe([2, 1, 1]));
+    s.set_entity_property(
+        SceneEntityId(4),
+        DESTRUCTIBLE,
+        "recipe",
+        recipe([2, 1, 1]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    s.undo().unwrap();
+    let back = [uncooked(4, &tool_finding(&mut c, 4))];
+    assert_eq!(mcp_problems(&mut c), back);
+    assert_eq!(studio_problems(&s), back);
+    // So does a structure file that stands.
+    set(&mut c, "2", "structure", json!(WALL));
+    s.set_entity_property(
+        SceneEntityId(4),
+        DESTRUCTIBLE,
+        "structure",
+        json!(WALL),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
+    assert_eq!(studio_problems(&s), Vec::<Value>::new());
+}
+
+#[test]
+fn settings_that_do_not_read_keep_their_own_problem_and_a_missing_transform_is_unchanged() {
+    // Settings the registry refuses: its problem only, and Play and export refuse as before.
+    let (_p, root) = fixture(None);
+    set_destructible(&root, "4", json!({"structure": "", "wat": 1}));
+    let mut c = open(&root, true);
+    let own = json!({"severity":"error","entity":"4","asset_ref":null,
+        "message":"Unknown property `wat` on component `engine.destructible`"});
+    assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own));
+    assert_eq!(studio_problems(&studio(&root)), std::slice::from_ref(&own));
+    assert_eq!(
+        export_error(&mut c),
+        Some("Scene entity 4 has an engine.destructible that does not read: unknown field `wat`, expected one of `preset`, `material`, `structure`, `recipe`".into())
+    );
+    assert_eq!(
+        studio(&root).start_play().unwrap_err().to_string(),
+        own["message"]
+    );
+    drop(c);
+    // An uncooked destructible with nowhere to stand is reported as uncooked; export still
+    // refuses it for the missing transform first.
+    let (_q, root) = fixture(None);
+    edit_json(&root, MAIN, |m| {
+        m["entities"]["4"]["components"]
+            .as_object_mut()
+            .unwrap()
+            .remove(DESTRUCTIBLE);
+        m["entities"]["20"] = json!({"id":20,"components":{DESTRUCTIBLE: cooked("")}});
+        m["next_entity_id"] = json!(21);
+    });
+    let mut c = open(&root, true);
+    let want = [uncooked(20, &tool_finding(&mut c, 20))];
+    assert_eq!(mcp_problems(&mut c), want);
+    assert_eq!(studio_problems(&studio(&root)), want);
+    assert_eq!(
+        export_error(&mut c),
+        Some("Scene entity 20 is destructible but has no engine.transform, so it has nowhere to stand. Give it a position.".into())
+    );
 }
