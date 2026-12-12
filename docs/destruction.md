@@ -60,7 +60,7 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
   - The floor on one corner pillar sags for more than a quarter second at that joint, then comes loose as one section.
   - The four-pillar floor never fails.
   - In the dollhouse, the cut at tick 120 leaves the floor joint creeping (strain between 0 and 1 at tick 160, everything still standing). It gives way at 209, the roof's joint at 255, and the left side comes loose at 256.
-- **Not saved yet:** strain is deterministic simulation state. It belongs in the planned save diff, and is not in a save yet.
+- **Saved:** strain and partial damage are in the save diff (`wear`, version 2). A one-pillar floor saved halfway through its sag and loaded from the bytes gives way on the same tick as the unsaved run.
 
 **Stress and sag cues, drawn only.**
 - `SideView2d::cue` gives each intact piece the highest utilisation of its intact joints (`stress`). It also gives a sag offset (`sag_px`): its most strained joint's strain times `SAG_DRAW_M` (0.15 m).
@@ -129,7 +129,7 @@ The Phase 0 corner-pillar house is in the tests.
   - A bond breaks once its damage reaches its tensile capacity × 1 mm (`TOUGHNESS_M`). With that toughness a brick joint takes 30 J, and a 30 cm concrete column joint 270 J.
   - Damage returns the journal events (the damage, then each bond broken, by ID). Pieces that come loose are reported by `Structure::detach` only from a finished analysis of the current revision, so analysis stays budgeted. Pieces already loose are not reported again.
   - The journal for a set of hits is pinned and identical native and on `wasm32-wasip1`.
-  - Partial bond damage is not in the save diff yet; replaying the journal rebuilds it.
+  - Partial bond damage is in the save diff (version 2 `wear`).
 
   The structure is named by its owning entity's ID, whatever ID the file was cooked with. Discovery, `schema_describe`, `docs_search`, `entity_get`, `transaction_apply` (`component.set`, with dry run), validation, undo, redo and save come from the generic reflected tools, with no destruction-specific write tool.
 - **Checks:** `engine_scene::destruction::inspect` runs for every destructible entity, or for one. It reads the cooked file inside the project (bounded at `MAX_STRUCTURE_BYTES`), runs the data checks and, for structural presets, the load checks, then analyses the structure at rest. Findings are `{ severity, code, entity, path, expected, got, hint }`. `path` names the component field (`scene/entities/<id>/components/engine.destructible/structure`) or a value in the cooked file (`house.structure.json#bonds[3].area_m2`). Codes:
@@ -264,7 +264,13 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
 
 - **Built (`engine_destruction::journal`):**
   - `JournalEvent` covers damage, bond broken, detached and reset. `encode_journal` and `decode_journal` use the fixed-width little-endian form, with the magic `PDJ1`, a version byte and `u32` counts.
-  - `SaveDiff` (`PDS1`) holds the structure, the cooked content hash, the sorted broken bonds and the journal position. `Structure::save_diff` and `apply_diff` produce and apply it; `apply_diff` refuses other cooked data or unknown bonds and then changes nothing.
+  - `SaveDiff` (`PDS1`) holds the structure, the cooked content hash, the sorted broken bonds and the journal position. `Structure::save_diff` and `apply_diff` produce and apply it.
+    - **Version 2** (`DIFF_VERSION`) adds the pieces already reported loose (`u32` count, sorted IDs) and the intact bonds' wear (`u32` count; per bond `u32` ID, `f64` damage joules and `f64` strain).
+    - **Why loose pieces are saved:** a loaded structure does not report them again, but still reports islands whose analysis was pending.
+    - **Why wear is saved:** a sagging joint keeps creeping where it left off.
+    - Version 1 bytes still decode, with neither. Version 3 is refused.
+    - `apply_diff` checks everything before it changes anything. It refuses other cooked data, unknown bonds or pieces, wear on a bond the diff breaks, and wear at or past what the bond can take (`destruction.bad_wear`).
+    - The v2 golden bytes were written independently with Python `struct`; native and `wasm32-wasip1` agree.
   - `StructureDef::content_hash` ignores listing order.
   - Decoding is bounded. Counts are checked against named caps and the bytes left before anything is allocated (a `u32::MAX` count is refused at once), and truncated, trailing, unknown or unsorted data is refused with structured issues.
   - Golden bytes are pinned in `tests/journal.rs`. The journal golden was written independently from this layout with Python `struct`, and it is identical native and on `wasm32-wasip1`.

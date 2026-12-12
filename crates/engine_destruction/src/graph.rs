@@ -28,7 +28,7 @@
 //! budgeted steps across ticks, and [`StructureSet`] only analyses structures marked dirty.
 use crate::{
     ids::{BondId, PieceId, StructureId},
-    journal::{DamageKind, JournalEvent, SaveDiff},
+    journal::{BondWear, DamageKind, JournalEvent, SaveDiff},
     model::{Issue, Role, StructureDef},
     vector::{V3, add, cross, dot, length, scale, sub},
 };
@@ -268,6 +268,23 @@ impl Structure {
                 .map(|b| b.id)
                 .collect(),
             journal_seq,
+            loose: self
+                .pieces
+                .iter()
+                .zip(&self.loose)
+                .filter(|(_, loose)| **loose)
+                .map(|(p, _)| p.id)
+                .collect(),
+            wear: self
+                .bonds
+                .iter()
+                .filter(|b| b.intact && (b.damage_j > 0.0 || b.strain > 0.0))
+                .map(|b| BondWear {
+                    bond: b.id,
+                    damage_j: b.damage_j,
+                    strain: b.strain,
+                })
+                .collect(),
         }
     }
 
@@ -301,11 +318,66 @@ impl Structure {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let loose = diff
+            .loose
+            .iter()
+            .map(|&p| {
+                self.piece_slot(p).ok_or_else(|| {
+                    Issue::new(
+                        "destruction.unknown_piece",
+                        format!("save_diff.loose[id={}]", p.0),
+                        format!("a piece of {}", self.id),
+                        "no such piece",
+                        "The save is corrupt or from other cooked data.",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut wear = Vec::with_capacity(diff.wear.len());
+        for w in &diff.wear {
+            let path = format!("save_diff.wear[bond={}]", w.bond.0);
+            let Some(i) = self
+                .bond_slot(w.bond)
+                .filter(|_| !diff.broken.contains(&w.bond))
+            else {
+                return Err(Issue::new(
+                    "destruction.unknown_bond",
+                    path,
+                    format!("an intact bond of {}", self.id),
+                    "no such bond, or one the diff breaks",
+                    "The save is corrupt or from other cooked data.",
+                ));
+            };
+            let toughness = self.bonds[i].toughness_j;
+            let ok = w.damage_j.is_finite()
+                && (0.0..toughness).contains(&w.damage_j)
+                && w.strain.is_finite()
+                && (0.0..1.0).contains(&w.strain);
+            if !ok {
+                return Err(Issue::new(
+                    "destruction.bad_wear",
+                    path,
+                    format!("damage 0 to below {toughness} J and strain 0 to below 1"),
+                    format!("damage {} J, strain {}", w.damage_j, w.strain),
+                    "The save is corrupt: a bond that far gone would have broken.",
+                ));
+            }
+            wear.push((i, *w));
+        }
+        // Everything is checked: apply it.
         for i in slots {
             if std::mem::replace(&mut self.bonds[i].intact, false) {
                 self.revision = self.revision.wrapping_add(1);
             }
         }
+        for i in loose {
+            self.loose[i] = true;
+        }
+        for (i, w) in wear {
+            self.bonds[i].damage_j = w.damage_j;
+            self.bonds[i].strain = w.strain;
+        }
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 

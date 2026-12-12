@@ -373,3 +373,49 @@ fn hits_through_the_set_mark_only_what_broke_dirty() {
         "destruction.unknown_structure"
     );
 }
+
+#[test]
+fn a_floor_saved_while_it_sags_gives_way_on_the_same_tick_after_loading() {
+    let def: StructureDef = serde_json::from_str(include_str!(
+        "../../../testdata/destruction/one_pillar.structure.json"
+    ))
+    .unwrap();
+    let broken_at = |journal: &[JournalEvent]| {
+        journal.iter().find_map(|e| match e {
+            JournalEvent::BondBroken { tick, bond, .. } => Some((*tick, *bond)),
+            _ => None,
+        })
+    };
+    // Unsaved: run until it gives way.
+    let mut set = StructureSet::default();
+    set.insert(Structure::new(&def).unwrap());
+    let mut journal = Vec::new();
+    for tick in 1..200u64 {
+        set.tick(4096);
+        journal.extend(set.settle(tick));
+    }
+    let first = broken_at(&journal).unwrap();
+    // Saved halfway through the sag, through the bytes, then loaded into a fresh set.
+    let mut set = StructureSet::default();
+    set.insert(Structure::new(&def).unwrap());
+    let half = first.0 / 2;
+    for tick in 1..=half {
+        set.tick(4096);
+        assert!(set.settle(tick).is_empty());
+    }
+    let diff = set.get(def.id).unwrap().save_diff(half);
+    assert!(!diff.wear.is_empty(), "the joint was creeping");
+    let bytes = diff.encode().unwrap();
+    let mut loaded = Structure::new(&def).unwrap();
+    loaded
+        .apply_diff(&engine_destruction::SaveDiff::decode(&bytes).unwrap())
+        .unwrap();
+    let mut set = StructureSet::default();
+    set.insert(loaded);
+    let mut journal = Vec::new();
+    for tick in half + 1..200u64 {
+        set.tick(4096);
+        journal.extend(set.settle(tick));
+    }
+    assert_eq!(broken_at(&journal), Some(first), "{journal:?}");
+}

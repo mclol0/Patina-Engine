@@ -16,8 +16,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The binary format's version byte.
+/// The binary format's version byte for journals.
 pub const FORMAT_VERSION: u8 = 1;
+
+/// The save diff's version byte: 2 adds loose pieces and bond wear. Version 1 diffs still
+/// decode, with neither.
+pub const DIFF_VERSION: u8 = 2;
 
 /// What kind of damage an event applies. Extension kinds (cutting, fire, corrosion, magic,
 /// or a game's own) use `Custom` with a game-chosen number.
@@ -108,6 +112,24 @@ pub struct SaveDiff {
     pub broken: Vec<BondId>,
     /// The journal position the diff includes, so reconnect resumes after it.
     pub journal_seq: u64,
+    /// Pieces already reported as come loose, sorted, without repeats: a loaded structure
+    /// does not report them again, and still reports islands that were pending.
+    #[serde(default)]
+    pub loose: Vec<PieceId>,
+    /// Intact bonds carrying partial damage or sag strain, by bond, sorted: a loaded
+    /// structure keeps sagging and failing where it left off.
+    #[serde(default)]
+    pub wear: Vec<BondWear>,
+}
+
+/// An intact bond's partial damage and creep ([`crate::Structure::strain`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BondWear {
+    pub bond: BondId,
+    /// Damage energy taken, joules: at least 0 and below the bond's toughness.
+    pub damage_j: f64,
+    /// Creep toward giving way: at least 0 and below 1.
+    pub strain: f64,
 }
 
 struct Writer(Vec<u8>);
@@ -126,6 +148,9 @@ impl Writer {
     }
     fn f32(&mut self, v: f32) {
         self.u32(v.to_bits());
+    }
+    fn f64(&mut self, v: f64) {
+        self.u64(v.to_bits());
     }
     fn count(&mut self, n: usize, cap: u32, what: &str) -> Result<(), Issue> {
         let n = u32::try_from(n).ok().filter(|n| *n <= cap).ok_or_else(|| {
@@ -181,6 +206,9 @@ impl<'a> Reader<'a> {
     fn f32(&mut self) -> Result<f32, Issue> {
         Ok(f32::from_bits(self.u32()?))
     }
+    fn f64(&mut self) -> Result<f64, Issue> {
+        Ok(f64::from_bits(self.u64()?))
+    }
     fn v3(&mut self) -> Result<[f32; 3], Issue> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
     }
@@ -210,21 +238,26 @@ impl<'a> Reader<'a> {
         })
     }
     fn header(&mut self, magic: &[u8; 4]) -> Result<(), Issue> {
+        self.header_of(magic, FORMAT_VERSION, FORMAT_VERSION)
+            .map(|_| ())
+    }
+    /// The magic and a version from `oldest` to `newest`; returns the version.
+    fn header_of(&mut self, magic: &[u8; 4], oldest: u8, newest: u8) -> Result<u8, Issue> {
         let got = self.array::<4>()?;
         let version = self.u8()?;
-        if &got != magic || version != FORMAT_VERSION {
-            return Err(Issue::new(
-                "destruction.decode_header",
-                self.what,
-                format!(
-                    "{} version {FORMAT_VERSION}",
-                    String::from_utf8_lossy(magic)
-                ),
-                format!("{} version {version}", String::from_utf8_lossy(&got)),
-                "Load it with the build that wrote it, or migrate it.",
-            ));
+        if &got == magic && (oldest..=newest).contains(&version) {
+            return Ok(version);
         }
-        Ok(())
+        Err(Issue::new(
+            "destruction.decode_header",
+            self.what,
+            format!(
+                "{} version {oldest} to {newest}",
+                String::from_utf8_lossy(magic)
+            ),
+            format!("{} version {version}", String::from_utf8_lossy(&got)),
+            "Load it with the build that wrote it, or migrate it.",
+        ))
     }
     fn end(&self) -> Result<(), Issue> {
         if self.at != self.bytes.len() {
@@ -378,11 +411,11 @@ pub fn decode_journal(bytes: &[u8]) -> Result<Vec<JournalEvent>, Issue> {
 }
 
 impl SaveDiff {
-    /// Encode the diff.
+    /// Encode the diff (version [`DIFF_VERSION`]).
     pub fn encode(&self) -> Result<Vec<u8>, Issue> {
         let mut w = Writer(Vec::new());
         w.0.extend_from_slice(DIFF_MAGIC);
-        w.u8(FORMAT_VERSION);
+        w.u8(DIFF_VERSION);
         w.u64(self.structure.0);
         w.u64(self.cooked_hash);
         w.u64(self.journal_seq);
@@ -390,17 +423,27 @@ impl SaveDiff {
         for b in &self.broken {
             w.u32(b.0);
         }
+        w.count(self.loose.len(), MAX_PIECES, "loose")?;
+        for p in &self.loose {
+            w.u32(p.0);
+        }
+        w.count(self.wear.len(), MAX_BONDS, "wear")?;
+        for x in &self.wear {
+            w.u32(x.bond.0);
+            w.f64(x.damage_j);
+            w.f64(x.strain);
+        }
         Ok(w.0)
     }
 
-    /// Decode a diff, refusing anything malformed or unsorted.
+    /// Decode a diff of version 1 or 2, refusing anything malformed or unsorted.
     pub fn decode(bytes: &[u8]) -> Result<Self, Issue> {
         let mut r = Reader {
             bytes,
             at: 0,
             what: "save_diff",
         };
-        r.header(DIFF_MAGIC)?;
+        let version = r.header_of(DIFF_MAGIC, 1, DIFF_VERSION)?;
         let structure = StructureId(r.u64()?);
         let cooked_hash = r.u64()?;
         let journal_seq = r.u64()?;
@@ -408,16 +451,34 @@ impl SaveDiff {
         let mut broken = Vec::with_capacity(n);
         for _ in 0..n {
             let b = BondId(r.u32()?);
-            if broken.last().is_some_and(|last: &BondId| *last >= b) {
-                return Err(Issue::new(
-                    "destruction.decode_unsorted",
-                    "save_diff.broken",
-                    "bond IDs in increasing order without repeats",
-                    b.0.to_string(),
-                    "The data is corrupt.",
-                ));
-            }
+            sorted(broken.last().map(|l: &BondId| l.0), b.0, "save_diff.broken")?;
             broken.push(b);
+        }
+        let mut loose = Vec::new();
+        let mut wear = Vec::new();
+        if version >= 2 {
+            let n = r.count(MAX_PIECES, 4, "loose")?;
+            loose.reserve_exact(n);
+            for _ in 0..n {
+                let p = PieceId(r.u32()?);
+                sorted(loose.last().map(|l: &PieceId| l.0), p.0, "save_diff.loose")?;
+                loose.push(p);
+            }
+            let n = r.count(MAX_BONDS, 20, "wear")?;
+            wear.reserve_exact(n);
+            for _ in 0..n {
+                let bond = BondId(r.u32()?);
+                sorted(
+                    wear.last().map(|l: &BondWear| l.bond.0),
+                    bond.0,
+                    "save_diff.wear",
+                )?;
+                wear.push(BondWear {
+                    bond,
+                    damage_j: r.f64()?,
+                    strain: r.f64()?,
+                });
+            }
         }
         r.end()?;
         Ok(Self {
@@ -425,8 +486,23 @@ impl SaveDiff {
             cooked_hash,
             broken,
             journal_seq,
+            loose,
+            wear,
         })
     }
+}
+
+fn sorted(last: Option<u32>, next: u32, path: &str) -> Result<(), Issue> {
+    if last.is_some_and(|last| last >= next) {
+        return Err(Issue::new(
+            "destruction.decode_unsorted",
+            path,
+            "IDs in increasing order without repeats",
+            next.to_string(),
+            "The data is corrupt.",
+        ));
+    }
+    Ok(())
 }
 
 impl StructureDef {

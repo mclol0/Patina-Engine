@@ -1,8 +1,8 @@
 //! The destruction journal and save diff: fixed-width bytes pinned, bounded decoding, and a
 //! damaged structure rebuilt from cooked data plus its diff.
 use engine_destruction::{
-    BondDef, BondId, DamageKind, JournalEvent, MaterialPreset, PieceDef, PieceId, Role, SaveDiff,
-    Structure, StructureDef, StructureId,
+    BondDef, BondId, BondWear, DamageKind, Hit, JournalEvent, MaterialPreset, PieceDef, PieceId,
+    Role, SaveDiff, Structure, StructureDef, StructureId,
     journal::{decode_journal, encode_journal},
 };
 
@@ -149,10 +149,38 @@ fn a_damaged_structure_is_rebuilt_from_cooked_data_and_its_diff() {
     );
     live.break_bond(BondId(4)).unwrap();
     live.break_bond(BondId(2)).unwrap();
+    // The right column came loose and was reported; the left one took a blow it survived.
+    let analysis = live.analyze();
+    assert_eq!(live.detach(5, &analysis).unwrap().len(), 1);
+    let tap = Hit {
+        piece: PieceId(1),
+        kind: DamageKind::Melee,
+        amount: 2.0,
+        position: [-1.9, 0.2, 0.0],
+        direction: [1.0, 0.0, 0.0],
+        source: 9,
+    };
+    let events = live.damage(6, &tap).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, JournalEvent::BondBroken { .. }))
+    );
     let diff = live.save_diff(17);
     assert_eq!(diff.broken, [BondId(2), BondId(4)]);
+    assert_eq!(diff.loose, [PieceId(2)]);
+    assert_eq!(diff.wear.len(), 1, "{:?}", diff.wear);
+    let worn = diff.wear[0];
+    assert!(worn.damage_j > 0.0 && worn.strain == 0.0, "{worn:?}");
     let bytes = diff.encode().unwrap();
-    assert_eq!(hex(&bytes), DIFF_GOLDEN);
+    // The v2 layout, written independently with Python struct from the fields:
+    // '<4sBQQQI2II1II' + 'I d d' per wear entry.
+    assert_eq!(
+        hex(&bytes),
+        diff_golden_v2(worn),
+        "{worn:?} {:#x}",
+        worn.damage_j.to_bits()
+    );
     let decoded = SaveDiff::decode(&bytes).unwrap();
     assert_eq!(decoded, diff);
 
@@ -160,6 +188,67 @@ fn a_damaged_structure_is_rebuilt_from_cooked_data_and_its_diff() {
     loaded.apply_diff(&decoded).unwrap();
     assert_eq!(loaded.analyze().loads, live.analyze().loads);
     assert_eq!(loaded.analyze().islands, live.analyze().islands);
+    assert_eq!(
+        loaded.save_diff(17),
+        diff,
+        "loose pieces and wear survive the round trip"
+    );
+    // A loaded structure does not report the loose column again.
+    let again = loaded.analyze();
+    assert_eq!(loaded.detach(18, &again).unwrap(), []);
+    // Version 1 bytes (no loose pieces or wear) still load.
+    let v1 = SaveDiff::decode(&unhex(DIFF_GOLDEN_V1)).unwrap();
+    assert_eq!(
+        (v1.broken.clone(), v1.loose.len(), v1.wear.len()),
+        (diff.broken.clone(), 0, 0)
+    );
+    // Wear the diff also breaks, or past what the bond can take, is refused.
+    for bad in [
+        BondWear {
+            bond: BondId(2),
+            damage_j: 0.0,
+            strain: 0.1,
+        },
+        BondWear {
+            bond: BondId(1),
+            damage_j: 1.0e12,
+            strain: 0.0,
+        },
+        BondWear {
+            bond: BondId(1),
+            damage_j: 0.0,
+            strain: 1.0,
+        },
+        BondWear {
+            bond: BondId(1),
+            damage_j: f64::NAN,
+            strain: 0.0,
+        },
+    ] {
+        let mut d = diff.clone();
+        d.wear = vec![bad];
+        let mut fresh = Structure::new(&def).unwrap();
+        let code = fresh.apply_diff(&d).unwrap_err().code;
+        assert!(
+            matches!(code, "destruction.unknown_bond" | "destruction.bad_wear"),
+            "{code}"
+        );
+        assert_eq!(
+            fresh.save_diff(0),
+            Structure::new(&def).unwrap().save_diff(0),
+            "nothing applied"
+        );
+    }
+    let mut d = diff.clone();
+    d.loose = vec![PieceId(77)];
+    assert_eq!(
+        Structure::new(&def)
+            .unwrap()
+            .apply_diff(&d)
+            .unwrap_err()
+            .code,
+        "destruction.unknown_piece"
+    );
 
     // A diff for other cooked data is refused and changes nothing.
     let mut edited = def.clone();
@@ -179,18 +268,49 @@ fn a_damaged_structure_is_rebuilt_from_cooked_data_and_its_diff() {
     );
     assert_eq!(fresh.is_intact(BondId(2)), Some(true), "nothing applied");
 
-    // Unsorted or repeated bonds in the bytes are refused.
-    let mut unsorted = bytes.clone();
-    let n = unsorted.len();
-    unsorted.swap(n - 8, n - 4);
-    unsorted.swap(n - 7, n - 3);
+    // Unsorted or repeated IDs in the bytes are refused.
+    let mut repeated = diff.clone();
+    repeated.broken = vec![BondId(4), BondId(2)];
+    let unsorted = repeated.encode().unwrap();
     assert_eq!(
         SaveDiff::decode(&unsorted).unwrap_err().code,
         "destruction.decode_unsorted"
     );
+    let mut twice = diff.clone();
+    twice.loose = vec![PieceId(2), PieceId(2)];
+    assert_eq!(
+        SaveDiff::decode(&twice.encode().unwrap()).unwrap_err().code,
+        "destruction.decode_unsorted"
+    );
+    // Version 3 is refused.
+    let mut future = bytes.clone();
+    future[4] = 3;
+    assert_eq!(
+        SaveDiff::decode(&future).unwrap_err().code,
+        "destruction.decode_header"
+    );
 }
-const DIFF_GOLDEN: &str =
+/// A version 1 diff, as an older build wrote it.
+const DIFF_GOLDEN_V1: &str =
     "50445331011f00000000000000d05d0479caf08db01100000000000000020000000200000004000000";
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The v2 golden: header, the v1 fields, one loose piece and the one worn bond, whose
+/// damage comes from the hit (its bits are printed on mismatch).
+fn diff_golden_v2(w: BondWear) -> String {
+    let fixed = "50445331021f00000000000000d05d0479caf08db0110000000000000002000000020000000400000001000000020000000100000001000000";
+    format!(
+        "{fixed}{}{}",
+        hex(&w.damage_j.to_le_bytes()),
+        hex(&w.strain.to_le_bytes())
+    )
+}
 
 #[test]
 fn the_cooked_content_hash_ignores_listing_order_and_sees_every_change() {

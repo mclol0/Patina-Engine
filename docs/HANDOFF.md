@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-50.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: 2D A rendering and the save diff.
+- **Current: destruction Phase 1 (hub #2587), items 42-51.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: the 2D side-view save record, then 2D A rendering.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -565,7 +565,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - CI runs native, wasip1 and Chromium.
     - **Size:** the stripped gate module is 453,495 Brotli bytes (1.52 MB raw). That is an upper bound; with the 2D depot it is 1.80 MB, inside the 5 MB budget (`tools/physics3d_gate/size.py`).
     - **Not yet:** no MCP or Studio surface, because there are no 3D scene components to drive it; it gets one with the 3D destruction view. aarch64 is unmeasured. Peter's ruling (#2595): no upstream issue to dimforge; the finding is recorded only here and in `docs/destruction.md`.
-    - **Next:** 2D A rendering and the save diff, then a 3D structure view that spawns loose sections into this boundary.
+    - **Next:** item 51 (the save diff), then 2D A rendering, then a 3D structure view that spawns loose sections into this boundary.
+51. **Destruction 2D A: the save diff keeps loose pieces and bond wear (hub #2587).**
+    - **Core (`PDS1` version 2):** a structure's diff now also carries the pieces already reported loose and each intact bond's partial damage and sag strain. Version 1 still decodes. `apply_diff` checks everything first (`destruction.unknown_piece`, `destruction.bad_wear`).
+    - **Proof:**
+      - golden v2 bytes written independently with Python `struct`, identical on native and wasip1;
+      - a loaded structure does not re-report a loose column;
+      - the one-pillar floor saved halfway through its sag and loaded from bytes gives way on the same tick, 16. With strain not restored it gives way at 24, so the test catches that.
+    - **Next:** the side-view record (sections falling, waiting and settled, with their poses) so a 2D world restores, then 2D A rendering.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
