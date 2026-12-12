@@ -391,6 +391,8 @@ mod rename_prefab_references;
 mod rename_recovery_references;
 #[path = "cases/rename_references.rs"]
 mod rename_references;
+#[path = "cases/uncompilable_script.rs"]
+mod uncompilable_script;
 
 #[path = "cases/save_unknown_keys.rs"]
 mod save_unknown_keys;
