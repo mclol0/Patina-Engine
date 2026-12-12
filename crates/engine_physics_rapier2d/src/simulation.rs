@@ -1,5 +1,8 @@
 //! Solver boundary. Conversion into metres occurs only here; handles never escape.
-use super::{BodyKind, CollisionLayers, Joint2d, RigidBody2d, Shape, finite, twice_area};
+use super::{
+    BodyKind, Collider2d, CollisionLayers, CompoundBody2d, Joint2d, MAX_BODIES, RigidBody2d, Shape,
+    finite, twice_area,
+};
 use rapier2d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,7 +43,7 @@ pub struct RayHit2d {
 }
 struct Entry {
     body: RigidBodyHandle,
-    collider: ColliderHandle,
+    colliders: Vec<ColliderHandle>,
     kind: BodyKind,
 }
 fn groups(layers: CollisionLayers) -> InteractionGroups {
@@ -102,7 +105,7 @@ impl DynamicsWorld {
         angle: f32,
     ) -> Result<(), String> {
         def.validate()?;
-        if self.entries.len() >= 4096
+        if !self.has_room()
             || self.entries.contains_key(&def.id)
             || !finite(position)
             || !angle.is_finite()
@@ -121,7 +124,71 @@ impl DynamicsWorld {
         if def.lock_rotation {
             body = body.lock_rotations();
         }
-        let c = &def.collider;
+        let collider = self.collider(&def.collider, &def.id)?;
+        let (body, collider) = self.world.insert(body, collider);
+        self.names.insert(collider.into_raw_parts(), def.id.clone());
+        self.entries.insert(
+            def.id.clone(),
+            Entry {
+                body,
+                colliders: vec![collider],
+                kind: def.kind,
+            },
+        );
+        Ok(())
+    }
+    fn has_room(&self) -> bool {
+        u32::try_from(self.entries.len()).is_ok_and(|n| n < MAX_BODIES)
+    }
+    /// Spawn an engine-made body of several colliders, each with its own mass. Its
+    /// contacts, state, impulses and removal use `id` like any other body.
+    pub fn spawn_compound(
+        &mut self,
+        def: &CompoundBody2d,
+        position: [f32; 2],
+        angle: f32,
+    ) -> Result<(), String> {
+        def.validate()?;
+        if !self.has_room()
+            || self.entries.contains_key(&def.id)
+            || !finite(position)
+            || !angle.is_finite()
+        {
+            return Err(format!("invalid or duplicate body {}", def.id));
+        }
+        let builders = def
+            .parts
+            .iter()
+            .map(|p| Ok(self.collider(&p.collider, &def.id)?.mass(p.mass_kg)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let builder = if def.kind == BodyKind::Fixed {
+            RigidBodyBuilder::fixed()
+        } else {
+            RigidBodyBuilder::dynamic()
+        };
+        let body = self.world.insert_body(
+            builder
+                .translation(self.units(position))
+                .rotation(angle)
+                .linvel(self.units(def.velocity)),
+        );
+        let mut colliders = Vec::with_capacity(builders.len());
+        for b in builders {
+            let c = self.world.insert_collider(b, Some(body));
+            self.names.insert(c.into_raw_parts(), def.id.clone());
+            colliders.push(c);
+        }
+        self.entries.insert(
+            def.id.clone(),
+            Entry {
+                body,
+                colliders,
+                kind: def.kind,
+            },
+        );
+        Ok(())
+    }
+    fn collider(&self, c: &Collider2d, id: &str) -> Result<ColliderBuilder, String> {
         let scale = self.settings.pixels_per_metre;
         let collider = match &c.shape {
             Shape::Box { half } => ColliderBuilder::cuboid(half[0] / scale, half[1] / scale),
@@ -137,7 +204,7 @@ impl DynamicsWorld {
                     metres.reverse();
                 }
                 ColliderBuilder::convex_polyline(metres)
-                    .ok_or_else(|| format!("the solver refused the polygon on {}", def.id))?
+                    .ok_or_else(|| format!("the solver refused the polygon on {id}"))?
             }
         }
         .translation(self.units(c.offset))
@@ -148,17 +215,7 @@ impl DynamicsWorld {
         .restitution(c.material.restitution)
         .collision_groups(groups(c.layers))
         .active_collision_types(ActiveCollisionTypes::all());
-        let (body, collider) = self.world.insert(body, collider);
-        self.names.insert(collider.into_raw_parts(), def.id.clone());
-        self.entries.insert(
-            def.id.clone(),
-            Entry {
-                body,
-                collider,
-                kind: def.kind,
-            },
-        );
-        Ok(())
+        Ok(collider)
     }
     pub fn remove(&mut self, id: &str) -> bool {
         let Some(e) = self.entries.remove(id) else {
@@ -167,7 +224,9 @@ impl DynamicsWorld {
         self.joints
             .retain(|_, (j, _)| j.first != id && j.second != id);
         self.world.remove_body(e.body);
-        self.names.remove(&e.collider.into_raw_parts());
+        for c in &e.colliders {
+            self.names.remove(&c.into_raw_parts());
+        }
         true
     }
     pub fn state(&self, id: &str) -> Option<BodyState> {
@@ -214,7 +273,9 @@ impl DynamicsWorld {
             return Err("invalid surface friction".into());
         }
         let e = self.entries.get(id).ok_or("unknown surface")?;
-        self.world.colliders[e.collider].set_friction(value);
+        for c in &e.colliders {
+            self.world.colliders[*c].set_friction(value);
+        }
         Ok(())
     }
     pub fn add_joint(&mut self, joint: &Joint2d) -> Result<(), String> {

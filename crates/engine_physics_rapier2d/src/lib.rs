@@ -200,24 +200,92 @@ impl RigidBody2d {
         if !valid_id(&self.id) {
             return Err("invalid dynamic body ID".into());
         }
-        let c = &self.collider;
+        if !finite(self.velocity) {
+            return Err(format!("invalid shape, offset or velocity for {}", self.id));
+        }
+        self.collider.validate(&self.id)
+    }
+}
+impl Collider2d {
+    /// Check the shape, offset and material; `id` names the body in the message.
+    pub fn validate(&self, id: &str) -> Result<(), String> {
+        let c = self;
         let m = c.material;
         let shape_ok = match &c.shape {
             Shape::Box { half } => half.iter().copied().all(dimension),
             Shape::Circle { radius } => dimension(*radius),
             Shape::Polygon { points } => {
-                check_polygon(points).map_err(|e| format!("invalid shape for {}: {e}", self.id))?;
+                check_polygon(points).map_err(|e| format!("invalid shape for {id}: {e}"))?;
                 true
             }
         };
-        if !shape_ok || !finite(self.velocity) || !finite(c.offset) {
-            return Err(format!("invalid shape, offset or velocity for {}", self.id));
+        if !shape_ok || !finite(c.offset) {
+            return Err(format!("invalid shape, offset or velocity for {id}"));
         }
         if !(0.0..=8.).contains(&m.friction)
             || !(0.0..=1.).contains(&m.restitution)
             || !(0.001..=10_000.).contains(&m.density)
         {
-            return Err(format!("invalid physics material on {}", self.id));
+            return Err(format!("invalid physics material on {id}"));
+        }
+        Ok(())
+    }
+}
+
+/// Most colliders one compound body may have.
+pub const MAX_COMPOUND_PARTS: u32 = 256;
+/// The mass range of one compound part, in kilograms.
+pub const PART_MASS_KG: std::ops::RangeInclusive<f32> = 0.001..=10_000_000.;
+
+/// One collider of a compound body, with its own mass. The part's material density is
+/// ignored: the mass is given, so engine-made bodies (destruction debris) weigh what their
+/// pieces weigh whatever their 2D area.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part2d {
+    pub collider: Collider2d,
+    pub mass_kg: f32,
+}
+
+/// A body made by the engine at run time from several colliders, such as a chunk of a wall
+/// that came loose (dynamic) or settled rubble (fixed). It is never authored, so it has no
+/// reflected component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundBody2d {
+    pub id: String,
+    /// Dynamic or fixed; engine-made bodies are never kinematic.
+    pub kind: BodyKind,
+    pub parts: Vec<Part2d>,
+    pub velocity: [f32; 2],
+}
+impl CompoundBody2d {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.id) {
+            return Err("invalid compound body ID".into());
+        }
+        let n = self.parts.len();
+        if u32::try_from(n).map_or(true, |n| !(1..=MAX_COMPOUND_PARTS).contains(&n)) {
+            return Err(format!(
+                "compound body {} needs 1 to {MAX_COMPOUND_PARTS} parts, got {n}",
+                self.id
+            ));
+        }
+        if !finite(self.velocity) {
+            return Err(format!("invalid velocity for {}", self.id));
+        }
+        if self.kind == BodyKind::Kinematic {
+            return Err(format!(
+                "compound body {} must be dynamic or fixed",
+                self.id
+            ));
+        }
+        for (i, p) in self.parts.iter().enumerate() {
+            p.collider.validate(&format!("{} part {i}", self.id))?;
+            if !PART_MASS_KG.contains(&p.mass_kg) {
+                return Err(format!(
+                    "part {i} of {} must weigh 0.001 kg to 10,000 t, got {}",
+                    self.id, p.mass_kg
+                ));
+            }
         }
         Ok(())
     }
@@ -241,6 +309,9 @@ impl Joint2d {
 mod simulation;
 #[cfg(feature = "solver")]
 pub use simulation::{BodyState, DynamicsWorld, Pair2d, RayHit2d, Settings};
+
+/// Bodies one world may hold, authored and engine-made together.
+pub const MAX_BODIES: u32 = 4096;
 
 #[cfg(feature = "solver")]
 mod plugin;
