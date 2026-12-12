@@ -28,7 +28,7 @@ fn with_transform(entity: &str, value: Option<Value>) -> (tempfile::TempDir, std
     (project, root)
 }
 
-fn export(c: &mut super::Client, revision: &str, dry_run: bool) -> Value {
+pub(super) fn export(c: &mut super::Client, revision: &str, dry_run: bool) -> Value {
     c.rpc(
         "tools/call",
         json!({"name":"scene_export","arguments":
@@ -38,7 +38,7 @@ fn export(c: &mut super::Client, revision: &str, dry_run: bool) -> Value {
 }
 
 /// Studio's real export of its open scene, as its Export window runs it, with a stand-in player.
-fn studio_export(root: &Path) -> Result<Value, String> {
+pub(super) fn studio_export(root: &Path) -> Result<Value, String> {
     let players = tempfile::tempdir().unwrap();
     let env = stub_players(players.path());
     let web = &env
