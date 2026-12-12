@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-57.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612).
+- **Current: destruction Phase 1 (hub #2587), items 42-58.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -647,6 +647,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The tower and block pins are unchanged.
       - Mutations that drop the impulse, never clear a blast, or apply the impulse twice each fail.
     - **Also fixed:** the 2D push measured distances with libm `hypot`, a platform function. It now uses products and `sqrt`, and every 2D pin is unchanged.
+
+58. **Destruction: reference scenes measured against the gates (hub #2615).**
+    - **What:** ignored timing tests sit beside the scenes they time. They cover the large walls (256/4,096/16,384, `engine_destruction/tests/measure.rs`, analysis digests now pinned in `WALL_PINS`), the 2D one-wall charge (`engine_destruction_2d/tests/blast.rs`), the 2D A dollhouse cut (`tests/dollhouse.rs`) and the 3D 32-block wall (`engine_destruction_3d/tests/blast.rs`). They share `engine_destruction/tests/support/timing.rs`. Each scene runs 5 times per binary, and each timed run asserts its pin. Nothing is in a shipped or default path.
+    - **Browser:** `tools/destruction_verify/measure.mjs` runs the same `wasm32-wasip1` binaries in Playwright's headless Chromium. It uses a cross-origin isolated page with a minimal WASI shim and no GPU, so its numbers are labelled CPU only.
+    - **Run:** Homebase, Ryzen 7 9700X, rustc 1.98.1, `release` profile. Native, Wasmtime 51.0.1 and Chromium 159.0.8154.6 each ran every binary three times. Every pin held on all three.
+    - **Result:** every scene is well under every time gate measured. The worst quiet step is 0.6 us (idle gate 0.05 ms). The worst budgeted analysis tick is 0.24 ms at 4,096 units and 0.22 ms at 2,048. The worst destruction+solver tick is 0.59 ms (gate 3.0). The tables are in `docs/destruction.md` "Measured against the gates".
+    - **Ruling:** 4,096/2,048 units stay; counts, caps, push and solver are unchanged.
+    - **Unmeasured:** weak devices (2,048 holds only if they are at most about 4x slower), aarch64, Firefox, Safari/WebKit, GPU frame time and the 60 fps p99 gate, collapse draw calls, and Multiplayer Safe bandwidth (waits for networking).
+    - **CI:** the wasip1 job now also runs `--test measure`, so the wall pins are checked there.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

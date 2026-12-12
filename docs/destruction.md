@@ -72,15 +72,7 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 
 **Deterministic.** Sums run in a fixed order, using only `+ - * /` and `sqrt`. `Analysis::digest` hashes IDs and counts at fixed widths and floats by their bits. A pinned digest test runs native and on `wasm32-wasip1`.
 
-**Measured, one machine only.** `tests/measure.rs` is ignored by default; run it in release. It analyses a brick wall in which each brick is bonded below and beside, with one bottom bond broken. Native release on an AMD Ryzen 7 9700X (Homebase), on 2026-12-12, two runs:
-
-| Wall | Whole analysis (best) | At 4,096 units per tick |
-|---|---|---|
-| 256 pieces | 0.009 ms | |
-| 4,096 pieces | 0.135 ms | worst tick 0.10 ms over 3 ticks |
-| 16,384 pieces | 0.54 ms | worst tick 0.29–0.34 ms over 9 ticks |
-
-A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on this desktop. Wasm, browsers, weak devices and other machines are not measured. One ground anchor holds at most `MAX_BONDS_PER_PIECE` (64) bonds, so wide foundations need several anchor pieces; that cap is open to review.
+**Measured on one desktop, three targets.** See [Measured against the gates](#measured-against-the-gates). In short, every reference scene and large wall is well under every time gate it was measured against, on native, `wasm32-wasip1` and Chromium (CPU only). One ground anchor holds at most `MAX_BONDS_PER_PIECE` (64) bonds, so wide foundations need several anchor pieces; that cap is open to review.
 
 **Limits, on purpose.** This is game physics, not civil engineering.
 - Load follows shortest support paths, counted in bonds. Neighbours at the same distance from an anchor do not share load.
@@ -95,7 +87,7 @@ A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on th
   - Weak devices get half.
   - Multiplayer Safe: 64 in 2D and 3D (`MULTIPLAYER_SAFE_BODIES`). One quantized moving chunk is about 24 bytes at 20 Hz, so 64 of them fit the 256 kbit/s collapse gate. It is measured against the gate when networking lands.
   - The 2D Cover cap is not set, and Custom is the creator's (`None`).
-- **Analysis units per tick** (4,096, or 2,048 on weak devices) are provisional until they are measured against the time gates.
+- **Analysis units per tick:** 4,096, or 2,048 on weak devices. Both are measured against the time gates below; the weak-device figure is unproven on a real weak device.
 - **Gates:** `preset::gates` holds the plan's target gates (idle check, analysis normal and cap, physics share, draws, Multiplayer Safe bandwidth). Reference scenes are measured against these on named hardware. None of them is a claim about current Patina.
 
 **Reference scenes**, defined now and built as their phases land:
@@ -111,6 +103,70 @@ A quiet tick costs about 2 ns. These are under the 1.0 ms normal-tick gate on th
 | 2D: a tunnel through mask terrain | 2D B |
 
 The Phase 0 corner-pillar house is in the tests.
+
+### Measured against the gates
+
+**What was run.** The timing tests are ignored by default and live with the scenes they time. Each asserts its scene's pinned digest on every timed run, so every target times the same simulation.
+- `engine_destruction/tests/measure.rs` covers the large walls of 256, 4,096 and 16,384 bricks, each bonded below and beside, with one bottom bond broken. Its analysis digests are pinned (`WALL_PINS`).
+- `engine_destruction_2d/tests/blast.rs` covers the one-wall reference: the 4 m brick wall of 210 bricks and a 60 kJ charge, through `step_destruction` (`BLAST_DIGEST`).
+- `engine_destruction_2d/tests/dollhouse.rs` covers the 2D A dollhouse support cut (`RUIN_PIN`).
+- `engine_destruction_3d/tests/blast.rs` covers the 3D structure view's 32-block wall and a 4 MJ charge (`BLAST_PIN`).
+- Each test runs each scene five times and reports one `MEASURE` line per metric: the median of the runs' means and p99s, and the worst tick of all runs.
+
+Timing wraps the calls a game makes anyway; it never feeds the simulation and is not in any shipped or default path.
+
+**Where it ran.** All runs were on Homebase on 2026-12-12: an AMD Ryzen 7 9700X (8 cores, 16 threads), Linux, rustc 1.98.1, the workspace `release` profile (opt-level 3, thin LTO, one codegen unit). Each target ran each test binary three times, so a figure covers 15 scene runs. The machine was shared with other work, so worst ticks include its noise.
+- **Native:** `cargo test --release ... -- --include-ignored --nocapture --test-threads=1`.
+- **`wasm32-wasip1`:** the same tests built `--release --target wasm32-wasip1`, under Wasmtime 51.0.1.
+- **Chromium (CPU only):** the same `wasm32-wasip1` binaries, run in Playwright's headless Chromium 159.0.8154.6 by `tools/destruction_verify/measure.mjs`.
+  - The page is cross-origin isolated and touches no GPU, so these are CPU timings in Chromium's Wasm engine, not WebGPU or WebGL2 evidence.
+  - Its `performance.now()` steps in 5 µs. Single-tick figures under about 0.01 ms are coarse there; quiet-tick figures are means over 1,000 or 10,000 ticks.
+- **Determinism:** every pin held on every run on all three targets.
+
+**Large walls, analysis only (ms).**
+
+| Wall | Target | Whole analysis, median | 4,096 units/tick: mean, worst | 2,048 units/tick: mean, worst |
+|---|---|---|---|---|
+| 256 | native | 0.009 | 0.009, 0.011 | 0.009, 0.009 |
+| 256 | wasip1 | 0.012 | 0.012, 0.012 | 0.012, 0.023 |
+| 256 | Chromium | 0.015 | 0.015, 0.085 | 0.010, 0.025 |
+| 4,096 | native | 0.139 | 0.066, 0.109 | 0.039, 0.074 |
+| 4,096 | wasip1 | 0.188 | 0.065, 0.136 | 0.038, 0.071 |
+| 4,096 | Chromium | 0.160 | 0.055, 0.120 | 0.033, 0.055 |
+| 16,384 | native | 0.586 | 0.090, 0.236 | 0.047, 0.218 |
+| 16,384 | wasip1 | 0.768 | 0.085, 0.223 | 0.045, 0.079 |
+| 16,384 | Chromium | 0.650 | 0.073, 0.170 | 0.038, 0.085 |
+
+A quiet analysis tick (nothing dirty) costs 2–3 ns on every target.
+
+**Reference scenes, per 60 Hz tick (ms).** The *share* is the whole solver step plus the destruction step. Every moving body in these scenes is destruction's, so the share is an upper bound on destruction's part of physics. In the 2D wall, analysis runs inside `step_destruction`, so its step time is an upper bound on analysis. *Quiet* is the destruction step with the structure standing, enabled and with nothing breaking.
+
+| Scene | Target | Analysis ticks: mean, worst | Destruction step, worst | Share: mean, p99, worst | Quiet |
+|---|---|---|---|---|---|
+| 2D wall, 60 kJ | native | in the step | 0.233 | 0.031, 0.138, 0.340 | 0.00037 |
+| 2D wall, 60 kJ | wasip1 | in the step | 0.223 | 0.065, 0.248, 0.510 | 0.00052 |
+| 2D wall, 60 kJ | Chromium | in the step | 0.295 | 0.057, 0.230, 0.590 | 0.00058 |
+| 2D dollhouse cut | native | 0.0016, 0.0029 | 0.016 | 0.0005, 0.0031, 0.036 | 0.00004 |
+| 2D dollhouse cut | wasip1 | 0.0020, 0.0040 | 0.020 | 0.0012, 0.0082, 0.052 | 0.00013 |
+| 2D dollhouse cut | Chromium | 0.0033, 0.015 | 0.140 | 0.0014, 0.010, 0.140 | 0.00017 |
+| 3D wall, 4 MJ | native | 0.0027, 0.0036 | 0.043 | 0.0057, 0.040, 0.201 | 0.00004 |
+| 3D wall, 4 MJ | wasip1 | 0.0040, 0.0041 | 0.058 | 0.0167, 0.127, 0.365 | 0.00018 |
+| 3D wall, 4 MJ | Chromium | 0.0050, 0.010 | 0.155 | 0.0144, 0.110, 0.450 | 0.00029 |
+
+**Against the gates**, on this desktop:
+- **Idle check** (0.05 ms): the worst quiet step is 0.6 µs, about 1% of the gate.
+- **Analysis normal** (desktop 1.0 ms, 2D 0.5 ms, weak 0.5 ms): the worst *single* budgeted tick of any scene is under 0.5 ms at either budget, so even the worst tick is under the normal gates.
+- **Analysis cap** (desktop 2.0 ms, weak 1.0 ms): the worst budgeted tick is 0.24 ms at 4,096 units and 0.22 ms at 2,048 units.
+- **Physics share** (3.0 ms, weak 2.0 ms): the worst tick of any reference scene is 0.59 ms (2D wall, Chromium).
+- One-shot analysis of the 16,384-brick wall takes 0.59–0.77 ms. Spreading it over ticks is what keeps the worst tick near 0.2 ms.
+
+**Ruling on the analysis units.** 4,096 units per tick on desktop and 2,048 on weak devices stay as they are. Both hold every time gate on all three targets here, with about 8× headroom on the desktop cap and about 4.5× on the weak cap, measured against the worst 2,048-unit tick.
+
+**Not measured.**
+- Weak devices, aarch64, other machines, Firefox and Safari/WebKit are not measured. So the 2,048-unit budget is unproven on a real weak device. It holds only if that device is no more than about 4× slower than this desktop.
+- WebGPU and WebGL2 frame time, the 60 fps p99 frame gate and the reference collapse's extra draw calls need real GPU hardware or a renderer-side count. This slice did not measure them; the CPU-only browser run says nothing about them.
+- The Multiplayer Safe bandwidth gates wait for networking.
+- The house, tower, street and multiplayer reference scenes wait for their phases.
 
 ## Make Destructible (Phase 1, built)
 
