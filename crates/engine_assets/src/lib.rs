@@ -3,18 +3,18 @@
 //! `AssetManifest` with cache-busting filenames, per-area streaming bundles, and desktop hot-reload
 //! (`engine-seams-v1` seam `(e)`).
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_family = "wasm", test))]
 mod browser_png;
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::time::SystemTime;
 
 use engine_core::{App, Plugin, Resources, Stage};
@@ -601,17 +601,17 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
 
 type CompletedFetch = Box<dyn FnOnce(&mut AssetServer) + Send>;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 type ReloadFn = Box<dyn FnMut(&Path, Option<&Path>) -> Option<CompletedFetch> + Send + Sync>;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: SystemTime,
     len: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn file_stamps(path: &Path, sidecar: Option<&Path>) -> [Option<FileStamp>; 2] {
     let stamp = |p: &Path| {
         let meta = std::fs::metadata(p).ok()?;
@@ -630,7 +630,7 @@ fn file_stamps(path: &Path, sidecar: Option<&Path>) -> [Option<FileStamp>; 2] {
 pub const HOT_RELOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A stamp observed before its files settled: when they will have, and their content then.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct Recheck {
     due: SystemTime,
     content: u64,
@@ -638,7 +638,7 @@ struct Recheck {
 
 /// In-memory hash of the primary file and sidecar, streamed through a fixed buffer so a large
 /// file costs one read and no allocation of its size. Never stored or sent.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn content_hash(path: &Path, sidecar: Option<&Path>) -> u64 {
     use std::hash::Hasher;
     use std::io::Read;
@@ -669,7 +669,7 @@ fn content_hash(path: &Path, sidecar: Option<&Path>) -> u64 {
 /// For stamps observed at `now`: `None` once every file is [`HOT_RELOAD_SETTLE`] old, else the
 /// content to compare when they are. Called before the files are read for loading, so a save
 /// between the two reads is caught by the later check.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn recheck_for(
     stamps: &[Option<FileStamp>; 2],
     path: &Path,
@@ -687,7 +687,7 @@ fn recheck_for(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct WatchedFile {
     asset_id: u64,
     disk_path: PathBuf,
@@ -706,7 +706,7 @@ pub struct AssetServer {
     next_id: AtomicU64,
     storages: HashMap<TypeId, Box<dyn ErasedStorage>>,
     completed_queue: Arc<Mutex<Vec<CompletedFetch>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     watched_files: Vec<WatchedFile>,
 }
 
@@ -722,7 +722,7 @@ impl std::fmt::Debug for AssetServer {
         s.field("base_dir", &self.base_dir)
             .field("next_id", &self.next_id.load(Ordering::Relaxed))
             .field("asset_types_count", &self.storages.len());
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         s.field("watched_files_count", &self.watched_files.len());
         s.finish()
     }
@@ -737,7 +737,7 @@ impl AssetServer {
             next_id: AtomicU64::new(1),
             storages: HashMap::new(),
             completed_queue: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             watched_files: Vec::new(),
         }
     }
@@ -826,7 +826,7 @@ impl AssetServer {
     /// Unloads an asset explicitly and queues `AssetEvent::Unloaded`.
     pub fn unload<T: Asset>(&mut self, id: AssetId<T>) -> bool {
         let removed = self.storage_mut::<T>().remove(id);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if removed {
             self.watched_files.retain(|watch| watch.asset_id != id.raw);
         }
@@ -858,13 +858,13 @@ impl AssetServer {
 
     /// Loads a PNG `ImageAsset` asynchronously (web `fetch` or desktop disk + hot-reload).
     pub fn load_image(&mut self, logical_path: &str) -> ImageHandle {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             self.load_with_decoder(logical_path, None, |bytes, _meta, _path| {
                 ImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
             })
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             let (handle, url) = match self.reserve_path(logical_path) {
                 Ok(new) => new,
@@ -1030,7 +1030,7 @@ impl AssetServer {
         let decoder = Arc::new(decoder);
         let logical_owned = logical_path.to_owned();
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let disk_path = PathBuf::from(&full_url_or_path);
             let sidecar_path = sidecar_full.as_ref().map(PathBuf::from);
@@ -1086,7 +1086,7 @@ impl AssetServer {
             });
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             let _ = confined; // Both logical and manifest URL paths were checked before reservation.
             let queue = Arc::clone(&self.completed_queue);
@@ -1172,13 +1172,13 @@ impl AssetServer {
         for storage in self.storages.values_mut() {
             storage.collect_unused(&mut removed);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if !removed.is_empty() {
             removed.sort_unstable();
             self.watched_files
                 .retain(|watch| removed.binary_search(&watch.asset_id).is_err());
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let mut reloads = Vec::new();
             let now = SystemTime::now();
@@ -1282,12 +1282,12 @@ fn join_base(base: &str, rel: &str) -> String {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 async fn fetch_bytes_web(url: &str) -> Result<Vec<u8>, String> {
     Ok(fetch_web_array(url).await?.to_vec())
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 async fn fetch_web_array(url: &str) -> Result<js_sys::Uint8Array, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;

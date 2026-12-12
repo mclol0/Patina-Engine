@@ -1,6 +1,6 @@
 //! Browser test driver used by tools/assets_verify/png.mjs. Exercises the normal
 //! manifest, typed-handle and completion pump path rather than a direct decode helper.
-#![cfg(target_arch = "wasm32")]
+#![cfg(target_family = "wasm")]
 use engine_assets::{AssetLoadState, AssetManifest, AssetServer, ImageHandle};
 use engine_core::Resources;
 use wasm_bindgen::prelude::*;

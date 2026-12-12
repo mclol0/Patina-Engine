@@ -8,10 +8,10 @@
 //! [`MIN_EXPECTED_DOWNSTREAM_PNGS`] (`1,186`) PNG files (or `PATINA_DOWNSTREAM_MIN_PNG_FILES`,
 //! whichever is greater) are discovered.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 const MIN_EXPECTED_DOWNSTREAM_PNGS: usize = 1_186;
 
 fn build_valid_1x1_rgba_png() -> Vec<u8> {
@@ -57,7 +57,7 @@ fn append_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CorpusSummary {
     png_files: usize,
@@ -66,7 +66,7 @@ struct CorpusSummary {
     total_rgba_bytes: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn collect_png_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
@@ -104,7 +104,7 @@ fn collect_png_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn validate_png_corpus_dir(root: &Path, min_png_files: usize) -> Result<CorpusSummary, String> {
     if !root.is_dir() {
         return Err(format!(
@@ -180,7 +180,7 @@ fn downstream_png_corpus_and_fail_closed_guard() {
         .expect("synthetic 1x1 PNG must decode");
     assert_eq!(img.rgba8, vec![42, 128, 220, 255]);
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         // 1. Self-check fail-closed guards (missing root, `< 1000` count floor, `.git` skip, and
         //    `> 64 KiB` ancillary chunk rejection) on every `cargo test -p engine_assets` run.

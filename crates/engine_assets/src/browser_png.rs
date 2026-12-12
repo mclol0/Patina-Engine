@@ -34,7 +34,7 @@ fn bitmap_eligible(bytes: &[u8], framing: PngFramingInfo) -> Result<bool, AssetD
     Ok(true)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub(super) async fn load(url: &str) -> Result<crate::ImageAsset, String> {
     let compressed = crate::fetch_web_array(url).await?;
     let bytes = compressed.to_vec();
@@ -47,7 +47,7 @@ pub(super) async fn load(url: &str) -> Result<crate::ImageAsset, String> {
     crate::ImageAsset::from_png_bytes(&bytes).map_err(|e| e.to_string())
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 async fn bitmap(
     compressed: &js_sys::Uint8Array,
     size: PngFramingInfo,
@@ -92,13 +92,15 @@ async fn bitmap(
         .flatten();
     canvas.set_width(0);
     let rgba8 = data?.data().0;
-    (rgba8.len() == (u64::from(size.width) * u64::from(size.height) * 4) as usize).then_some(
-        crate::ImageAsset {
+    // Checked: on wasm32 an `as usize` of a 2^32-byte product would wrap and could match.
+    let expected = u64::from(size.width) * u64::from(size.height) * 4;
+    usize::try_from(expected)
+        .is_ok_and(|n| n == rgba8.len())
+        .then_some(crate::ImageAsset {
             width: size.width,
             height: size.height,
             rgba8,
-        },
-    )
+        })
 }
 
 #[cfg(test)]

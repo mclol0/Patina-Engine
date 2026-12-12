@@ -1,7 +1,7 @@
 //! Hot reload compares a file's modification time and length. Two saves within one timestamp
 //! tick (coarse on Windows, FAT and some network shares) with the same length looked
 //! unchanged, so the second save was never loaded (HANDOFF item 19).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 use engine_assets::{Asset, AssetServer};
 use engine_core::Resources;
 use std::{

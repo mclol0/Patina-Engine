@@ -1,6 +1,6 @@
 //! The Studio loop-point editor replaces only the optional metadata file. The shared audio
 //! handle must update on create, overwrite and deletion without rewriting the encoded track.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 use engine_assets::{AssetEvent, AssetManifest, AssetServer, AudioAsset};
 use engine_core::{EventReader, Resources};
 use std::{

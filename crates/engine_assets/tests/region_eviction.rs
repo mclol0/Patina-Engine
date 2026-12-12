@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 use engine_assets::{Asset, AssetLoadState, AssetServer};
 use engine_core::Resources;
 use std::sync::{

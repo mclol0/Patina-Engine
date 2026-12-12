@@ -1,6 +1,6 @@
 //! Finite primary/sidecar reads for custom loaders accepting source documents.
 type Payload = (Vec<u8>, Option<Vec<u8>>);
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn disk_pair(
     path: &std::path::Path,
     sidecar: Option<&std::path::Path>,
@@ -42,6 +42,7 @@ pub(crate) fn disk_pair(
         if len > limit as u64 {
             return Err(error());
         }
+        // Lossless: `len <= limit`, and `limit` is a `usize`.
         let mut bytes = Vec::with_capacity(len as usize);
         file.take((limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
@@ -68,7 +69,7 @@ pub(crate) fn disk_pair(
         ))
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub(crate) async fn pair(
     url: &str,
     sidecar: Option<&str>,
@@ -92,7 +93,7 @@ pub(crate) async fn pair(
         Ok((bytes, sidecar))
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 async fn stream(url: &str, limit: usize, optional: bool) -> Result<Option<Vec<u8>>, String> {
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
