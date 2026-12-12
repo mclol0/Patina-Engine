@@ -12,8 +12,9 @@ use engine_gpu::{BlendMode, GpuDevice, NegotiationPolicy, ResourceTableMode};
 use engine_gpu_2d::{
     AseBlendMode, AseCel2d, AseColorDepth, AseFrame2d, AseLayer2d, AseSlice2d, AseTag2d,
     AseTagDirection, AsepriteDoc2d, AtlasPackConfig2d, Bone2d, BoneChannel2d, BoneTransform2d,
-    Camera2d, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings, NineSlice2d,
-    Palette2d, PixelFont2d, PointLight2d, PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
+    Camera2d, Camera2dRig, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings,
+    NineSlice2d, Palette2d, ParallaxLayer2d, PixelFont2d, PointLight2d, PostFx2dSettings,
+    PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
     Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
@@ -1911,6 +1912,169 @@ fn normal_mapped_2d_sprites_react_to_light_direction_flip_and_rotation() {
 
     eprintln!(
         "[gpu_2d_proof] normal_map_2d_ok: backend={:?} left_light=({left_cheek_l},{right_cheek_l}) right_light=({left_cheek_r},{right_cheek_r}) rot_flip_bevel=({bevel_left},{bevel_right})",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 2D camera rig, parallax, and Post-FX proof"
+)]
+fn camera_rig_parallax_and_2d_postfx_bloom_grading_and_flash_live() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [12, 16, 26, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let neon_tex = renderer
+        .register_rgba8_texture(&mut gpu, "neon_orb", 2, 2, &make_solid([255, 250, 120, 255]))
+        .unwrap();
+    let ui_tex = renderer
+        .register_rgba8_texture(&mut gpu, "hud_badge", 2, 2, &make_solid([42, 224, 118, 255]))
+        .unwrap();
+    let sky_tile = renderer
+        .register_rgba8_texture(
+            &mut gpu,
+            "parallax_sky",
+            2,
+            2,
+            &make_checker([24, 34, 62, 255], [36, 52, 86, 255]),
+        )
+        .unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let orb = Sprite2d::new(neon_tex, [72.0, 37.0], [16.0, 16.0]);
+    let mut hud = Sprite2d::new(ui_tex, [8.0, 8.0], [12.0, 12.0]);
+    hud.layer = Layer2d::UI;
+    hud.stable_id = 77;
+    let sprites = [orb, hud];
+
+    // 1. Neutral PostFx2dSettings skips postfx passes completely (`postfx_active == false`).
+    let (base_tex, base_stats) = renderer
+        .render_full(
+            &mut gpu,
+            &cam,
+            &sprites,
+            &[],
+            None,
+            Some(&PostFx2dSettings::default()),
+        )
+        .unwrap();
+    assert!(!base_stats.postfx_active);
+    let base_rgba = gpu.readback_rgba8(base_tex).unwrap();
+    let halo_off = pixel(&base_rgba, 91, 45);
+    assert_eq!(halo_off, [12, 16, 26, 255], "without bloom, outside orb stays clear color");
+
+    // 2. 2D Post-FX Bloom + Grayscale + Vignette + Screen Flash with UI kept crisp & unaffected!
+    let bloom_fx = PostFx2dSettings {
+        bloom_threshold: 0.55,
+        bloom_intensity: 1.45,
+        vignette_intensity: 0.85,
+        vignette_smoothness: 0.45,
+        affect_ui: false,
+        ..PostFx2dSettings::default()
+    };
+    let (bloom_tex, bloom_stats) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&bloom_fx))
+        .unwrap();
+    assert!(bloom_stats.postfx_active);
+    let bloom_rgba = gpu.readback_rgba8(bloom_tex).unwrap();
+    let halo_on = pixel(&bloom_rgba, 91, 45);
+    assert!(
+        halo_on[0] > halo_off[0].saturating_add(25) && halo_on[1] > halo_off[1].saturating_add(25),
+        "2D bloom must cast warm halo outside neon orb ({halo_off:?} -> {halo_on:?})"
+    );
+    // HUD badge at (14, 14) on Layer2d::UI stayed razor-sharp and un-vignetted because affect_ui=false!
+    assert_eq!(
+        pixel(&bloom_rgba, 14, 14),
+        [42, 224, 118, 255],
+        "UI layer must stay un-vignetted and crisp when affect_ui == false"
+    );
+
+    // 3. Grayscale + red damage flash over world + UI (`affect_ui = true`)!
+    let flash_fx = PostFx2dSettings {
+        saturation: 0.0,
+        screen_flash_rgba: [1.0, 0.1, 0.1, 0.5],
+        affect_ui: true,
+        ..PostFx2dSettings::default()
+    };
+    let (flash_tex, _) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&flash_fx))
+        .unwrap();
+    let flash_rgba = gpu.readback_rgba8(flash_tex).unwrap();
+    let flashed_hud = pixel(&flash_rgba, 14, 14);
+    assert!(
+        flashed_hud[0] > 165 && flashed_hud[1] < 130,
+        "affect_ui=true grayscale + red flash must tint HUD red, got {flashed_hud:?}"
+    );
+
+    // 4. Camera2dRig zoom (2x) + ParallaxLayer2d live render!
+    let mut rig = Camera2dRig {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        zoom: 2.0,
+        ..Camera2dRig::default()
+    };
+    rig.add_trauma(0.0);
+    let mut p_sprites = Vec::new();
+    let parallax = ParallaxLayer2d {
+        texture: sky_tile,
+        tile_size_px: [32.0, 90.0],
+        scroll_factor: [0.3, 0.0],
+        offset_px: [0.0, 0.0],
+        repeat_x: true,
+        repeat_y: false,
+        tint: [1.0; 4],
+        layer: Layer2d::GROUND,
+        sort_y: -10.0,
+    };
+    let emitted = parallax.emit_sprites(&rig.camera(), 200, &mut p_sprites);
+    assert!(emitted >= 5);
+    p_sprites.push(orb);
+    let (zoom_tex, _) = renderer
+        .render_with_rig(&mut gpu, &rig, &p_sprites, &[], None, None)
+        .unwrap();
+    let zoom_rgba = gpu.readback_rgba8(zoom_tex).unwrap();
+    // At 2x zoom, the 16x16 orb centered at (80, 45) spans 32x32 screen pixels -> (94, 45) is STILL inside the orb!
+    assert_eq!(
+        pixel(&zoom_rgba, 94, 45),
+        [255, 250, 120, 255],
+        "2x zoomed Camera2dRig must double orb screen footprint"
+    );
+
+    // Also verify resize cleans up and rebinds all PostFx2dResources cleanly!
+    renderer.resize(&mut gpu, 200, 120).unwrap();
+    let (res_tex, res_stats) = renderer
+        .render_full(&mut gpu, &cam, &sprites, &[], None, Some(&bloom_fx))
+        .unwrap();
+    assert!(res_stats.postfx_active);
+    assert_eq!(gpu.readback_rgba8(res_tex).unwrap().len(), 200 * 120 * 4);
+
+    eprintln!(
+        "[gpu_2d_proof] postfx_rig_parallax_ok: backend={:?} halo={halo_off:?}->{halo_on:?} flashed_hud={flashed_hud:?} parallax_tiles={emitted}",
         gpu.capabilities().backend,
     );
 

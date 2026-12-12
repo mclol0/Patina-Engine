@@ -16,10 +16,14 @@ use engine_gpu::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::camera::Camera2d;
+use crate::camera::{Camera2d, Camera2dRig, Camera2dUniform};
 use crate::lighting::{
     DynamicLighting2dFeature, GpuLighting2dBlock, Lighting2dSettings,
     pack_raw_lights_with_normal_height, preprocess_lights_cpu,
+};
+use crate::postfx::{
+    GpuBloom2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL,
+    PostFx2dSettings,
 };
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
@@ -153,6 +157,8 @@ pub struct FrameStats2d {
     pub lighting_active: bool,
     /// Whether lighting used the `Tier1+` GPU compute+storage path (`false` = `Tier0` CPU+uniform fallback).
     pub used_compute_lighting: bool,
+    /// Whether the 2D post-FX bloom/color-grading pass executed this frame.
+    pub postfx_active: bool,
 }
 
 struct CoreSprites2dFeature;
@@ -997,6 +1003,448 @@ impl LightingResources {
     }
 }
 
+struct PostFx2dResources {
+    bloom_ping: TextureHandle,
+    bloom_pong: TextureHandle,
+    postfx_color: TextureHandle,
+    linear_sampler: SamplerHandle,
+    extract_ubo: BufferHandle,
+    blur_h_ubo: BufferHandle,
+    blur_v_ubo: BufferHandle,
+    comp_ubo: BufferHandle,
+    bgl_1tex: BindGroupLayoutHandle,
+    bgl_2tex: BindGroupLayoutHandle,
+    extract_bg_scene: BindGroupHandle,
+    extract_bg_lit: BindGroupHandle,
+    blur_h_bg: BindGroupHandle,
+    blur_v_bg: BindGroupHandle,
+    comp_bg_scene: BindGroupHandle,
+    comp_bg_lit: BindGroupHandle,
+    extract_shader: engine_gpu::ShaderHandle,
+    extract_pipe: RenderPipelineHandle,
+    blur_shader: engine_gpu::ShaderHandle,
+    blur_pipe: RenderPipelineHandle,
+    comp_shader: engine_gpu::ShaderHandle,
+    comp_pipe: RenderPipelineHandle,
+}
+
+impl PostFx2dResources {
+    #[allow(clippy::too_many_arguments)]
+    fn create_bind_groups(
+        gpu: &mut GpuDevice,
+        bgl_1tex: BindGroupLayoutHandle,
+        bgl_2tex: BindGroupLayoutHandle,
+        scene_color: TextureHandle,
+        lit_color: TextureHandle,
+        bloom_ping: TextureHandle,
+        bloom_pong: TextureHandle,
+        linear_sampler: SamplerHandle,
+        extract_ubo: BufferHandle,
+        blur_h_ubo: BufferHandle,
+        blur_v_ubo: BufferHandle,
+        comp_ubo: BufferHandle,
+    ) -> Result<[BindGroupHandle; 6], GpuError> {
+        let mk1 = |gpu: &mut GpuDevice, label: &str, tex: TextureHandle, ubo: BufferHandle| {
+            gpu.create_bind_group(&BindGroupDesc {
+                label: label.to_owned(),
+                layout: bgl_1tex,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer {
+                            buffer: ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+        };
+        let mk2 = |gpu: &mut GpuDevice, label: &str, src: TextureHandle| {
+            gpu.create_bind_group(&BindGroupDesc {
+                label: label.to_owned(),
+                layout: bgl_2tex,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(src),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(bloom_ping),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: comp_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+        };
+        Ok([
+            mk1(gpu, "postfx2d_extract_scene_bg", scene_color, extract_ubo)?,
+            mk1(gpu, "postfx2d_extract_lit_bg", lit_color, extract_ubo)?,
+            mk1(gpu, "postfx2d_blur_h_bg", bloom_ping, blur_h_ubo)?,
+            mk1(gpu, "postfx2d_blur_v_bg", bloom_pong, blur_v_ubo)?,
+            mk2(gpu, "postfx2d_comp_scene_bg", scene_color)?,
+            mk2(gpu, "postfx2d_comp_lit_bg", lit_color)?,
+        ])
+    }
+
+    fn new(
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        scene_color: TextureHandle,
+        lit_color: TextureHandle,
+    ) -> Result<Self, GpuError> {
+        let bw = (width / 2).max(16);
+        let bh = (height / 2).max(16);
+        let bloom_ping = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_bloom_ping".to_owned(),
+            width: bw,
+            height: bh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let bloom_pong = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_bloom_pong".to_owned(),
+            width: bw,
+            height: bh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let postfx_color = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_output".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let linear_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "postfx2d_linear".to_owned(),
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+
+        #[allow(clippy::cast_precision_loss)]
+        let inv_bw = 1.0 / (bw as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_bh = 1.0 / (bh as f32);
+        let extract_ubo = gpu.create_buffer_init(
+            "postfx2d_extract_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&GpuBloom2dUniform {
+                params: [0.78, 0.22, 0.0, 0.0],
+            }),
+        )?;
+        let blur_h_ubo = gpu.create_buffer_init(
+            "postfx2d_blur_h_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&GpuBloom2dUniform {
+                params: [1.0, 0.0, inv_bw, inv_bh],
+            }),
+        )?;
+        let blur_v_ubo = gpu.create_buffer_init(
+            "postfx2d_blur_v_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&GpuBloom2dUniform {
+                params: [0.0, 1.0, inv_bw, inv_bh],
+            }),
+        )?;
+        let comp_ubo = gpu.create_buffer_init(
+            "postfx2d_comp_ubo",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&PostFx2dSettings::default().to_uniform()),
+        )?;
+
+        let bgl_1tex = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "postfx2d_1tex_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let bgl_2tex = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "postfx2d_2tex_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+
+        let [
+            extract_bg_scene,
+            extract_bg_lit,
+            blur_h_bg,
+            blur_v_bg,
+            comp_bg_scene,
+            comp_bg_lit,
+        ] = Self::create_bind_groups(
+            gpu,
+            bgl_1tex,
+            bgl_2tex,
+            scene_color,
+            lit_color,
+            bloom_ping,
+            bloom_pong,
+            linear_sampler,
+            extract_ubo,
+            blur_h_ubo,
+            blur_v_ubo,
+            comp_ubo,
+        )?;
+
+        let extract_shader = gpu.create_shader(&ShaderDesc {
+            label: "postfx2d_extract_wgsl".to_owned(),
+            wgsl: POSTFX_2D_EXTRACT_WGSL.to_owned(),
+        })?;
+        let blur_shader = gpu.create_shader(&ShaderDesc {
+            label: "postfx2d_blur_wgsl".to_owned(),
+            wgsl: POSTFX_2D_BLUR_WGSL.to_owned(),
+        })?;
+        let comp_shader = gpu.create_shader(&ShaderDesc {
+            label: "postfx2d_comp_wgsl".to_owned(),
+            wgsl: POSTFX_2D_COMPOSITE_WGSL.to_owned(),
+        })?;
+
+        let mk_pipe = |gpu: &mut GpuDevice,
+                       label: &str,
+                       shader: engine_gpu::ShaderHandle,
+                       frag: &str,
+                       bgl: BindGroupLayoutHandle| {
+            gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: label.to_owned(),
+                shader,
+                vertex_entry: "vs_fullscreen".to_owned(),
+                fragment_entry: Some(frag.to_owned()),
+                bind_group_layouts: vec![bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })
+        };
+        let extract_pipe = mk_pipe(
+            gpu,
+            "postfx2d_extract_pipe",
+            extract_shader,
+            "fs_extract",
+            bgl_1tex,
+        )?;
+        let blur_pipe = mk_pipe(gpu, "postfx2d_blur_pipe", blur_shader, "fs_blur", bgl_1tex)?;
+        let comp_pipe = mk_pipe(
+            gpu,
+            "postfx2d_comp_pipe",
+            comp_shader,
+            "fs_composite",
+            bgl_2tex,
+        )?;
+
+        Ok(Self {
+            bloom_ping,
+            bloom_pong,
+            postfx_color,
+            linear_sampler,
+            extract_ubo,
+            blur_h_ubo,
+            blur_v_ubo,
+            comp_ubo,
+            bgl_1tex,
+            bgl_2tex,
+            extract_bg_scene,
+            extract_bg_lit,
+            blur_h_bg,
+            blur_v_bg,
+            comp_bg_scene,
+            comp_bg_lit,
+            extract_shader,
+            extract_pipe,
+            blur_shader,
+            blur_pipe,
+            comp_shader,
+            comp_pipe,
+        })
+    }
+
+    fn resize(
+        &mut self,
+        gpu: &mut GpuDevice,
+        width: u32,
+        height: u32,
+        scene_color: TextureHandle,
+        lit_color: TextureHandle,
+    ) -> Result<(), GpuError> {
+        let bw = (width / 2).max(16);
+        let bh = (height / 2).max(16);
+        let new_ping = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_bloom_ping".to_owned(),
+            width: bw,
+            height: bh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_pong = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_bloom_pong".to_owned(),
+            width: bw,
+            height: bh,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let new_out = gpu.create_texture(&TextureDesc {
+            label: "postfx2d_output".to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        })?;
+        let [bg0, bg1, bg2, bg3, bg4, bg5] = Self::create_bind_groups(
+            gpu,
+            self.bgl_1tex,
+            self.bgl_2tex,
+            scene_color,
+            lit_color,
+            new_ping,
+            new_pong,
+            self.linear_sampler,
+            self.extract_ubo,
+            self.blur_h_ubo,
+            self.blur_v_ubo,
+            self.comp_ubo,
+        )?;
+        #[allow(clippy::cast_precision_loss)]
+        let inv_bw = 1.0 / (bw as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_bh = 1.0 / (bh as f32);
+        gpu.write_buffer(
+            self.blur_h_ubo,
+            0,
+            bytemuck::bytes_of(&GpuBloom2dUniform {
+                params: [1.0, 0.0, inv_bw, inv_bh],
+            }),
+        )?;
+        gpu.write_buffer(
+            self.blur_v_ubo,
+            0,
+            bytemuck::bytes_of(&GpuBloom2dUniform {
+                params: [0.0, 1.0, inv_bw, inv_bh],
+            }),
+        )?;
+        let old_bgs = [
+            std::mem::replace(&mut self.extract_bg_scene, bg0),
+            std::mem::replace(&mut self.extract_bg_lit, bg1),
+            std::mem::replace(&mut self.blur_h_bg, bg2),
+            std::mem::replace(&mut self.blur_v_bg, bg3),
+            std::mem::replace(&mut self.comp_bg_scene, bg4),
+            std::mem::replace(&mut self.comp_bg_lit, bg5),
+        ];
+        let old_ping = std::mem::replace(&mut self.bloom_ping, new_ping);
+        let old_pong = std::mem::replace(&mut self.bloom_pong, new_pong);
+        let old_out = std::mem::replace(&mut self.postfx_color, new_out);
+        for bg in old_bgs {
+            gpu.destroy_bind_group(bg)?;
+        }
+        gpu.destroy_texture(old_out)?;
+        gpu.destroy_texture(old_pong)?;
+        gpu.destroy_texture(old_ping)?;
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        gpu.destroy_render_pipeline(self.comp_pipe)?;
+        gpu.destroy_render_pipeline(self.blur_pipe)?;
+        gpu.destroy_render_pipeline(self.extract_pipe)?;
+        gpu.destroy_shader(self.comp_shader)?;
+        gpu.destroy_shader(self.blur_shader)?;
+        gpu.destroy_shader(self.extract_shader)?;
+        gpu.destroy_bind_group(self.comp_bg_lit)?;
+        gpu.destroy_bind_group(self.comp_bg_scene)?;
+        gpu.destroy_bind_group(self.blur_v_bg)?;
+        gpu.destroy_bind_group(self.blur_h_bg)?;
+        gpu.destroy_bind_group(self.extract_bg_lit)?;
+        gpu.destroy_bind_group(self.extract_bg_scene)?;
+        gpu.destroy_bind_group_layout(self.bgl_2tex)?;
+        gpu.destroy_bind_group_layout(self.bgl_1tex)?;
+        gpu.destroy_buffer(self.comp_ubo)?;
+        gpu.destroy_buffer(self.blur_v_ubo)?;
+        gpu.destroy_buffer(self.blur_h_ubo)?;
+        gpu.destroy_buffer(self.extract_ubo)?;
+        gpu.destroy_sampler(self.linear_sampler)?;
+        gpu.destroy_texture(self.postfx_color)?;
+        gpu.destroy_texture(self.bloom_pong)?;
+        gpu.destroy_texture(self.bloom_ping)?;
+        Ok(())
+    }
+}
+
 /// Complete lean 2D renderer built exclusively on [`engine_gpu`].
 pub struct Renderer2d {
     config: Renderer2dConfig,
@@ -1025,6 +1473,7 @@ pub struct Renderer2d {
     nearest_sampler: SamplerHandle,
     lighting: Option<LightingResources>,
     retired_lighting: Vec<LightingResources>,
+    postfx: PostFx2dResources,
     present_bgl: BindGroupLayoutHandle,
     present_shader: engine_gpu::ShaderHandle,
 }
@@ -1282,6 +1731,13 @@ impl Renderer2d {
         } else {
             None
         };
+        let postfx = PostFx2dResources::new(
+            gpu,
+            config.width,
+            config.height,
+            scene_color,
+            lit_color,
+        )?;
 
         let present_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "renderer2d_present_bgl".to_owned(),
@@ -1332,6 +1788,7 @@ impl Renderer2d {
             nearest_sampler,
             lighting,
             retired_lighting: Vec::new(),
+            postfx,
             present_bgl,
             present_shader,
         })
@@ -1679,6 +2136,7 @@ impl Renderer2d {
         if let Some(lighting) = self.lighting.as_mut() {
             lighting.rebind_scene_textures(gpu, new_scene, new_normal, self.nearest_sampler)?;
         }
+        self.postfx.resize(gpu, new_w, new_h, new_scene, new_lit)?;
         let old_scene = std::mem::replace(&mut self.scene_color, new_scene);
         let old_normal = std::mem::replace(&mut self.scene_normal, new_normal);
         let old_lit = std::mem::replace(&mut self.lit_color, new_lit);
@@ -1741,6 +2199,60 @@ impl Renderer2d {
         shapes: &[VectorShape2d],
         lighting_settings: Option<&Lighting2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_full(gpu, camera, sprites, shapes, lighting_settings, None)
+    }
+
+    /// Renders sorted 2D sprites + SDF vector shapes + optional dynamic 2D lighting + optional 2D
+    /// post-FX bloom glow, color grading, radial vignette, and screen flash/fade.
+    pub fn render_full(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a full 2D frame using a [`Camera2dRig`] (applying its zoom + deterministic trauma
+    /// screen shake automatically).
+    pub fn render_with_rig(
+        &mut self,
+        gpu: &mut GpuDevice,
+        rig: &Camera2dRig,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            rig.to_uniform(),
+            sprites,
+            shapes,
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    fn render_internal(
+        &mut self,
+        gpu: &mut GpuDevice,
+        cam_ubo: Camera2dUniform,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
             Shape(&'a VectorShape2d),
@@ -1784,7 +2296,10 @@ impl Renderer2d {
                 .iter()
                 .any(|p| p == "lighting_2d_compute_prep");
 
-        let cam_ubo = camera.to_uniform();
+        let postfx_active = post_fx.is_some_and(|p| !p.is_identity());
+        let defer_ui_overlay =
+            lighting_active || (postfx_active && post_fx.is_some_and(|p| !p.affect_ui));
+
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
 
         // Sort sprites and SDF vector shapes together deterministically by (64-bit SortKey2d, stable_id).
@@ -1840,7 +2355,7 @@ impl Renderer2d {
                         rot_sin,
                         _pad: 0,
                     });
-                    let is_ui_unlit = lighting_active && sprite.layer >= Layer2d::UI;
+                    let is_ui_unlit = defer_ui_overlay && sprite.layer >= Layer2d::UI;
                     if lighting_active
                         && !is_ui_unlit
                         && let Some(norm_slot) = sprite.normal_texture
@@ -1912,7 +2427,7 @@ impl Renderer2d {
                     } else {
                         BlendMode::PremultipliedAlpha
                     };
-                    let target_ops = if lighting_active && shape.layer >= Layer2d::UI {
+                    let target_ops = if defer_ui_overlay && shape.layer >= Layer2d::UI {
                         &mut ui_ops
                     } else {
                         &mut world_ops
@@ -2104,7 +2619,7 @@ impl Renderer2d {
             )?;
         }
 
-        let output_tex = if lighting_active {
+        let mut output_tex = if lighting_active {
             if let Some(lighting) = self.lighting.as_ref() {
                 let (lit_pipe, lit_bg) = match lighting {
                     LightingResources::ComputeStorage {
@@ -2140,6 +2655,107 @@ impl Renderer2d {
             self.scene_color
         };
 
+        // Run optional 2D Post-FX bloom + color grading + vignette + screen flash/fade!
+        if postfx_active && let Some(pfx) = post_fx {
+            let from_lit = output_tex == self.lit_color;
+            if pfx.uses_bloom() {
+                let ext_u = GpuBloom2dUniform {
+                    params: [pfx.bloom_threshold.clamp(0.0, 0.99), 0.22, 0.0, 0.0],
+                };
+                gpu.write_buffer(self.postfx.extract_ubo, 0, bytemuck::bytes_of(&ext_u))?;
+                let ext_bg = if from_lit {
+                    self.postfx.extract_bg_lit
+                } else {
+                    self.postfx.extract_bg_scene
+                };
+                let ext_pipe = self.postfx.extract_pipe;
+                let blur_pipe = self.postfx.blur_pipe;
+                let blur_h_bg = self.postfx.blur_h_bg;
+                let blur_v_bg = self.postfx.blur_v_bg;
+                enc.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "postfx_2d_bloom_extract".to_owned(),
+                        color_attachments: vec![ColorAttachment::clear_texture(
+                            self.postfx.bloom_ping,
+                            ClearColor::BLACK,
+                        )],
+                        depth_attachment: None,
+                    },
+                    |pass| {
+                        pass.set_pipeline(ext_pipe)?;
+                        pass.set_bind_group(0, ext_bg)?;
+                        pass.draw(0..3, 0..1);
+                        Ok(())
+                    },
+                )?;
+                enc.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "postfx_2d_bloom_blur_h".to_owned(),
+                        color_attachments: vec![ColorAttachment::clear_texture(
+                            self.postfx.bloom_pong,
+                            ClearColor::BLACK,
+                        )],
+                        depth_attachment: None,
+                    },
+                    |pass| {
+                        pass.set_pipeline(blur_pipe)?;
+                        pass.set_bind_group(0, blur_h_bg)?;
+                        pass.draw(0..3, 0..1);
+                        Ok(())
+                    },
+                )?;
+                enc.render_pass(
+                    gpu,
+                    None,
+                    &RenderPassDesc {
+                        label: "postfx_2d_bloom_blur_v".to_owned(),
+                        color_attachments: vec![ColorAttachment::clear_texture(
+                            self.postfx.bloom_ping,
+                            ClearColor::BLACK,
+                        )],
+                        depth_attachment: None,
+                    },
+                    |pass| {
+                        pass.set_pipeline(blur_pipe)?;
+                        pass.set_bind_group(0, blur_v_bg)?;
+                        pass.draw(0..3, 0..1);
+                        Ok(())
+                    },
+                )?;
+            }
+            let comp_u = pfx.to_uniform();
+            gpu.write_buffer(self.postfx.comp_ubo, 0, bytemuck::bytes_of(&comp_u))?;
+            let comp_bg = if from_lit {
+                self.postfx.comp_bg_lit
+            } else {
+                self.postfx.comp_bg_scene
+            };
+            let comp_pipe = self.postfx.comp_pipe;
+            enc.render_pass(
+                gpu,
+                None,
+                &RenderPassDesc {
+                    label: "postfx_2d_composite".to_owned(),
+                    color_attachments: vec![ColorAttachment::clear_texture(
+                        self.postfx.postfx_color,
+                        ClearColor::BLACK,
+                    )],
+                    depth_attachment: None,
+                },
+                |pass| {
+                    pass.set_pipeline(comp_pipe)?;
+                    pass.set_bind_group(0, comp_bg)?;
+                    pass.draw(0..3, 0..1);
+                    Ok(())
+                },
+            )?;
+            output_tex = self.postfx.postfx_color;
+        }
+
         // Composite unlit Layer2d::UI overlay (sprites + SDF vector UI shapes) on top of the lit frame.
         if !ui_ops.is_empty() {
             enc.render_pass(
@@ -2171,6 +2787,7 @@ impl Renderer2d {
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
+                postfx_active,
             },
         ))
     }
@@ -2243,6 +2860,7 @@ impl Renderer2d {
         for retired in self.retired_lighting.drain(..) {
             retired.destroy(gpu)?;
         }
+        self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
         gpu.destroy_bind_group_layout(self.present_bgl)?;
 
@@ -2285,6 +2903,7 @@ mod shader_tests {
     use super::*;
     use crate::camera::Camera2dUniform;
     use crate::lighting::GpuLight2d;
+    use crate::postfx::GpuPostFx2dUniform;
 
     #[test]
     fn all_2d_shaders_validate_for_their_tiers_and_match_rust_struct_layouts() {
@@ -2446,5 +3065,64 @@ mod shader_tests {
             )],
         )
         .unwrap();
+
+        let pfx_ext = validate_contract(&ShaderContract {
+            name: "postfx_2d_extract".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: POSTFX_2D_EXTRACT_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_extract"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        pfx_ext
+            .assert_struct_layout::<GpuBloom2dUniform>(
+                "GpuBloom2dUniform",
+                &[("params", offset_of!(GpuBloom2dUniform, params))],
+            )
+            .unwrap();
+
+        let _pfx_blur = validate_contract(&ShaderContract {
+            name: "postfx_2d_blur".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: POSTFX_2D_BLUR_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_blur"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+
+        let pfx_comp = validate_contract(&ShaderContract {
+            name: "postfx_2d_composite".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: POSTFX_2D_COMPOSITE_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_fullscreen"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_composite"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        pfx_comp
+            .assert_struct_layout::<GpuPostFx2dUniform>(
+                "GpuPostFx2dUniform",
+                &[
+                    (
+                        "bloom_sat_contrast_temp",
+                        offset_of!(GpuPostFx2dUniform, bloom_sat_contrast_temp),
+                    ),
+                    (
+                        "tint_vig_smooth_pad",
+                        offset_of!(GpuPostFx2dUniform, tint_vig_smooth_pad),
+                    ),
+                    ("flash_rgba", offset_of!(GpuPostFx2dUniform, flash_rgba)),
+                    ("_pad", offset_of!(GpuPostFx2dUniform, _pad)),
+                ],
+            )
+            .unwrap();
     }
 }

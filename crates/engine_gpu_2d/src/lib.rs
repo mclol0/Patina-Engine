@@ -20,6 +20,7 @@ pub mod atlas;
 pub mod camera;
 pub mod lighting;
 pub mod particles;
+pub mod postfx;
 pub mod psd;
 pub mod renderer;
 pub mod rig;
@@ -42,7 +43,7 @@ pub use atlas::{
     AtlasError, AtlasPackConfig2d, AtlasSpriteInput, MAX_ATLAS_DIM, MAX_ATLAS_ENTRIES,
     PackedAtlas2d, pack_sprite_atlas, slice_rgba8_grid,
 };
-pub use camera::{Camera2d, Camera2dUniform, ResolvedCamera2d};
+pub use camera::{Camera2d, Camera2dRig, Camera2dUniform, ParallaxLayer2d, ResolvedCamera2d};
 pub use lighting::{
     DynamicLighting2dFeature, GpuLight2d, GpuLighting2dBlock, Lighting2dSettings, MAX_LIGHTS_2D,
     MAX_SHADOW_SEGMENTS_2D, PointLight2d, ShadowSegment2d, generate_beveled_tile_normal_map_2d,
@@ -51,6 +52,10 @@ pub use lighting::{
     spot_cone_attenuation_2d,
 };
 pub use particles::{Particle2d, ParticleEmitterConfig2d, ParticlePool2d};
+pub use postfx::{
+    GpuBloom2dUniform, GpuPostFx2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL,
+    POSTFX_2D_EXTRACT_WGSL, PostFx2dSettings,
+};
 pub use psd::{
     MAX_PSD_BYTES, MAX_PSD_DIM, MAX_PSD_LAYERS, MAX_PSD_TOTAL_PIXELS, PsdBlendMode, PsdCompression,
     PsdDocument2d, PsdError, PsdLayer2d, UploadedPsdLayer2d, emit_psd_layer_sprites, encode_psd,

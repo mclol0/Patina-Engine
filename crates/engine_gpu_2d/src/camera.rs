@@ -1,7 +1,11 @@
 //! GPU-free pixel-perfect 2D camera policy and texel snapping.
 
 use bytemuck::{Pod, Zeroable};
+use engine_gpu::{BlendMode, TextureSlotHandle};
 use serde::{Deserialize, Serialize};
+
+use crate::renderer::Sprite2d;
+use crate::sort_key::Layer2d;
 
 /// Pixel-perfect 2D orthographic camera operating in world pixels (origin top-left, `+Y` down).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -84,6 +88,26 @@ impl Camera2d {
         }
     }
 
+    /// Packs the camera into a 16-byte GPU uniform with a zoom factor (`> 1.0` zooms in, `< 1.0`
+    /// zooms out, clamped to `0.1..=16.0`), keeping `self.center` anchored at screen center.
+    #[must_use]
+    pub fn to_uniform_zoomed(&self, zoom: f32) -> Camera2dUniform {
+        let z = zoom.clamp(0.1, 16.0);
+        let r = self.resolve();
+        let eff_w = r.size[0] / z;
+        let eff_h = r.size[1] / z;
+        let raw_x = self.center[0] - eff_w * 0.5;
+        let raw_y = self.center[1] - eff_h * 0.5;
+        let (ox, oy) = if self.snap_to_texels {
+            ((raw_x * z).floor() / z, (raw_y * z).floor() / z)
+        } else {
+            (raw_x, raw_y)
+        };
+        Camera2dUniform {
+            origin_inv_size: [ox, oy, 1.0 / eff_w, 1.0 / eff_h],
+        }
+    }
+
     /// Returns the visible world-space bounding rectangle `[min_x, min_y, max_x, max_y]`.
     #[must_use]
     pub fn visible_world_rect(&self) -> [f32; 4] {
@@ -137,6 +161,280 @@ impl Camera2d {
     }
 }
 
+/// Deterministic fixed-tick 2D camera controller with deadzone target follow, world-bounds
+/// clamping, zoom, and quadratic trauma screen shake.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Camera2dRig {
+    /// Current logical camera center before screen shake.
+    pub center: [f32; 2],
+    /// Logical render target dimensions in pixels `(width, height)`.
+    pub viewport_px: [u32; 2],
+    /// Camera zoom factor (`1.0` = 1:1 native pixels, `> 1.0` zooms in).
+    pub zoom: f32,
+    /// Snap camera origin to integer texels.
+    pub snap_to_texels: bool,
+    /// Half-extents `(half_w, half_h)` of the follow deadzone around `center` in world pixels.
+    pub deadzone_half_px: [f32; 2],
+    /// Exponential follow stiffness in `1/sec` (`<= 0.0` snaps immediately onto the deadzone edge).
+    pub follow_stiffness: f32,
+    /// Optional world-space clamping rectangle `[min_x, min_y, max_x, max_y]`.
+    pub world_bounds: Option<[f32; 4]>,
+    /// Current trauma level in `[0.0, 1.0]`; shake amplitude scales quadratically (`trauma^2`).
+    pub trauma: f32,
+    /// Linear trauma decay rate in `1/sec` (default `1.8`).
+    pub trauma_decay_per_sec: f32,
+    /// Maximum peak screen-shake displacement in world pixels at `trauma == 1.0`.
+    pub max_shake_offset_px: f32,
+    /// Fixed-tick simulation counter (used for deterministic cross-width shake noise).
+    pub tick: u64,
+    /// Deterministic noise seed.
+    pub seed: u64,
+}
+
+impl Default for Camera2dRig {
+    fn default() -> Self {
+        Self {
+            center: [80.0, 45.0],
+            viewport_px: [160, 90],
+            zoom: 1.0,
+            snap_to_texels: true,
+            deadzone_half_px: [0.0, 0.0],
+            follow_stiffness: 8.0,
+            world_bounds: None,
+            trauma: 0.0,
+            trauma_decay_per_sec: 1.8,
+            max_shake_offset_px: 6.0,
+            tick: 0,
+            seed: 0x517c_c1b7_2722_0a95,
+        }
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_signed_unit(seed: u64, sample: u64) -> f32 {
+    let h = splitmix64(seed ^ sample.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    // Map top 24 bits cleanly to [-1.0, +1.0].
+    let u24 = u32::try_from(h >> 40).unwrap_or(0);
+    #[allow(clippy::cast_precision_loss)]
+    let unit = (u24 as f32) / 16_777_215.0;
+    unit * 2.0 - 1.0
+}
+
+impl Camera2dRig {
+    /// Adds trauma in `[0.0, 1.0]`, clamping at `1.0`.
+    pub fn add_trauma(&mut self, amount: f32) {
+        self.trauma = (self.trauma + amount.max(0.0)).clamp(0.0, 1.0);
+    }
+
+    /// Advances the rig by one deterministic fixed tick toward `target_px`, enforcing deadzone,
+    /// exponential smoothing, world-bounds clamping, and trauma decay.
+    pub fn step_follow(&mut self, target_px: [f32; 2], dt_sec: f32) {
+        let dt = dt_sec.max(0.0);
+        self.tick = self.tick.wrapping_add(1);
+
+        let dz_x = self.deadzone_half_px[0].max(0.0);
+        let dz_y = self.deadzone_half_px[1].max(0.0);
+        let mut desired = self.center;
+        let dx = target_px[0] - self.center[0];
+        let dy = target_px[1] - self.center[1];
+        if dx > dz_x {
+            desired[0] = target_px[0] - dz_x;
+        } else if dx < -dz_x {
+            desired[0] = target_px[0] + dz_x;
+        }
+        if dy > dz_y {
+            desired[1] = target_px[1] - dz_y;
+        } else if dy < -dz_y {
+            desired[1] = target_px[1] + dz_y;
+        }
+
+        let alpha = if self.follow_stiffness <= 0.0 {
+            1.0
+        } else {
+            1.0 - (-self.follow_stiffness * dt).exp()
+        };
+        self.center[0] += (desired[0] - self.center[0]) * alpha;
+        self.center[1] += (desired[1] - self.center[1]) * alpha;
+
+        if let Some([min_x, min_y, max_x, max_y]) = self.world_bounds {
+            let z = self.zoom.clamp(0.1, 16.0);
+            #[allow(clippy::cast_precision_loss)]
+            let half_w = (self.viewport_px[0].max(1) as f32 * 0.5) / z;
+            #[allow(clippy::cast_precision_loss)]
+            let half_h = (self.viewport_px[1].max(1) as f32 * 0.5) / z;
+            let lo_x = min_x + half_w;
+            let hi_x = max_x - half_w;
+            self.center[0] = if lo_x <= hi_x {
+                self.center[0].clamp(lo_x, hi_x)
+            } else {
+                (min_x + max_x) * 0.5
+            };
+            let lo_y = min_y + half_h;
+            let hi_y = max_y - half_h;
+            self.center[1] = if lo_y <= hi_y {
+                self.center[1].clamp(lo_y, hi_y)
+            } else {
+                (min_y + max_y) * 0.5
+            };
+        }
+
+        self.trauma = (self.trauma - self.trauma_decay_per_sec.max(0.0) * dt).clamp(0.0, 1.0);
+    }
+
+    /// Computes the current deterministic quadratic trauma screen-shake displacement in world pixels.
+    #[must_use]
+    pub fn shake_offset_px(&self) -> [f32; 2] {
+        let shake = self.trauma * self.trauma;
+        if shake <= 1e-5 {
+            return [0.0, 0.0];
+        }
+        let amp = shake * self.max_shake_offset_px.max(0.0);
+        let nx = hash_signed_unit(self.seed, self.tick.wrapping_mul(2));
+        let ny = hash_signed_unit(self.seed, self.tick.wrapping_mul(2).wrapping_add(1));
+        [nx * amp, ny * amp]
+    }
+
+    /// Resolves the current frame [`Camera2d`] including trauma screen-shake offset.
+    #[must_use]
+    pub fn camera(&self) -> Camera2d {
+        let shake = self.shake_offset_px();
+        Camera2d {
+            center: [self.center[0] + shake[0], self.center[1] + shake[1]],
+            viewport_px: self.viewport_px,
+            snap_to_texels: self.snap_to_texels,
+        }
+    }
+
+    /// Packs the rig's current camera (with zoom + trauma shake) into a 16-byte GPU uniform.
+    #[must_use]
+    pub fn to_uniform(&self) -> Camera2dUniform {
+        self.camera().to_uniform_zoomed(self.zoom)
+    }
+
+    /// Deterministic fixed-width 64-bit state digest for cross-width replay checks.
+    #[must_use]
+    pub fn state_digest_u64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&self.center[0].to_bits().to_le_bytes());
+        mix(&self.center[1].to_bits().to_le_bytes());
+        mix(&self.zoom.to_bits().to_le_bytes());
+        mix(&self.trauma.to_bits().to_le_bytes());
+        mix(&self.tick.to_le_bytes());
+        h
+    }
+}
+
+/// Infinite-wrapping pixel-snapped 2D parallax background layer emitting only on-screen tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParallaxLayer2d {
+    /// Background tile texture handle registered in [`crate::Renderer2d`].
+    pub texture: TextureSlotHandle,
+    /// Size of one repeating background tile in world pixels `(width, height)`.
+    pub tile_size_px: [f32; 2],
+    /// Parallax scroll multiplier relative to camera motion (`[0.0, 0.0]` = sky-locked, `[1.0, 1.0]` = world-locked).
+    pub scroll_factor: [f32; 2],
+    /// Base world-space anchor offset in pixels.
+    pub offset_px: [f32; 2],
+    /// Whether to wrap horizontally across the visible viewport.
+    pub repeat_x: bool,
+    /// Whether to wrap vertically across the visible viewport.
+    pub repeat_y: bool,
+    /// Linear RGBA tint multiplier.
+    pub tint: [f32; 4],
+    /// Target render layer (typically `Layer2d::GROUND`).
+    pub layer: Layer2d,
+    /// Painter sort Y coordinate.
+    pub sort_y: f32,
+}
+
+impl ParallaxLayer2d {
+    /// Emits only the wrapped background tiles intersecting `camera.visible_world_rect()`.
+    pub fn emit_sprites(
+        &self,
+        camera: &Camera2d,
+        stable_id_base: u64,
+        out: &mut Vec<Sprite2d>,
+    ) -> u32 {
+        let tw = self.tile_size_px[0];
+        let th = self.tile_size_px[1];
+        if tw <= 0.5 || th <= 0.5 {
+            return 0;
+        }
+        let r = camera.resolve();
+        let vis_min_x = r.origin[0];
+        let vis_min_y = r.origin[1];
+        let vis_max_x = r.origin[0] + r.size[0];
+        let vis_max_y = r.origin[1] + r.size[1];
+
+        // A parallax layer with factor `f` moves by `(1 - f) * camera_origin` in world space!
+        let mut base_x = self.offset_px[0] + r.origin[0] * (1.0 - self.scroll_factor[0]);
+        let mut base_y = self.offset_px[1] + r.origin[1] * (1.0 - self.scroll_factor[1]);
+        if camera.snap_to_texels {
+            base_x = base_x.floor();
+            base_y = base_y.floor();
+        }
+
+        let (x_start, x_end) = if self.repeat_x {
+            let k0 = ((vis_min_x - base_x) / tw).floor();
+            let k1 = ((vis_max_x - base_x) / tw).ceil();
+            #[allow(clippy::cast_possible_truncation)]
+            (k0 as i32, (k1 as i32).max(k0 as i32 + 1))
+        } else {
+            (0, 1)
+        };
+        let (y_start, y_end) = if self.repeat_y {
+            let k0 = ((vis_min_y - base_y) / th).floor();
+            let k1 = ((vis_max_y - base_y) / th).ceil();
+            #[allow(clippy::cast_possible_truncation)]
+            (k0 as i32, (k1 as i32).max(k0 as i32 + 1))
+        } else {
+            (0, 1)
+        };
+
+        let mut emitted: u32 = 0;
+        for ky in y_start..y_end {
+            #[allow(clippy::cast_precision_loss)]
+            let py = base_y + (ky as f32) * th;
+            if py + th <= vis_min_y || py >= vis_max_y {
+                continue;
+            }
+            for kx in x_start..x_end {
+                if emitted >= 256 {
+                    return emitted;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let px = base_x + (kx as f32) * tw;
+                if px + tw <= vis_min_x || px >= vis_max_x {
+                    continue;
+                }
+                let mut s = Sprite2d::new(self.texture, [px, py], [tw, th]);
+                s.tint = self.tint;
+                s.layer = self.layer;
+                s.blend = BlendMode::AlphaBlend;
+                s.sort_y = self.sort_y;
+                s.stable_id = stable_id_base.saturating_add(u64::from(emitted));
+                out.push(s);
+                emitted += 1;
+            }
+        }
+        emitted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +482,78 @@ mod tests {
         let px_center = cam.pixel_to_world([0, 0]);
         assert!((px_center[0] - 130.5).abs() < 1e-6);
         assert!((px_center[1] - (-79.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_rig_deadzone_bounds_trauma_shake_zoom_and_parallax_are_deterministic() {
+        let mut rig = Camera2dRig {
+            center: [100.0, 60.0],
+            viewport_px: [160, 90],
+            zoom: 2.0,
+            deadzone_half_px: [12.0, 8.0],
+            follow_stiffness: 10.0,
+            world_bounds: Some([0.0, 0.0, 320.0, 180.0]),
+            max_shake_offset_px: 8.0,
+            ..Camera2dRig::default()
+        };
+        // Target inside deadzone does not move camera center!
+        rig.step_follow([108.0, 64.0], 1.0 / 60.0);
+        assert!((rig.center[0] - 100.0).abs() < 1e-5);
+        assert!((rig.center[1] - 60.0).abs() < 1e-5);
+
+        // Moving target far beyond right world bound clamps center to `max_x - (160/2)/zoom = 280`!
+        for _ in 0..120 {
+            rig.step_follow([500.0, 400.0], 1.0 / 60.0);
+        }
+        assert!(
+            (rig.center[0] - 280.0).abs() < 0.05 && (rig.center[1] - 157.5).abs() < 0.05,
+            "world bounds clamp failed: {:?}",
+            rig.center
+        );
+
+        // Quadratic trauma shake produces non-zero deterministic displacement and decays to zero!
+        rig.add_trauma(1.0);
+        let shake_hi = rig.shake_offset_px();
+        assert!(shake_hi[0].abs() > 0.01 || shake_hi[1].abs() > 0.01);
+        let digest_a = rig.state_digest_u64();
+        for _ in 0..60 {
+            rig.step_follow([280.0, 157.5], 1.0 / 60.0);
+        }
+        assert_eq!(rig.trauma, 0.0);
+        assert_eq!(rig.shake_offset_px(), [0.0, 0.0]);
+        assert_ne!(digest_a, 0);
+
+        // Zoomed uniform halves visible world span at 2x zoom!
+        let u2 = rig.to_uniform();
+        assert!((u2.origin_inv_size[2] - (1.0 / 80.0)).abs() < 1e-5);
+        assert!((u2.origin_inv_size[3] - (1.0 / 45.0)).abs() < 1e-5);
+
+        // Parallax horizontal layer emits exact minimal tiles spanning the 160px viewport!
+        let cam = Camera2d {
+            center: [240.0, 45.0],
+            viewport_px: [160, 90],
+            snap_to_texels: true,
+        };
+        let layer = ParallaxLayer2d {
+            texture: TextureSlotHandle::invalid(),
+            tile_size_px: [64.0, 90.0],
+            scroll_factor: [0.25, 0.0],
+            offset_px: [0.0, 0.0],
+            repeat_x: true,
+            repeat_y: false,
+            tint: [1.0; 4],
+            layer: Layer2d::GROUND,
+            sort_y: -100.0,
+        };
+        let mut tiles = Vec::new();
+        let count = layer.emit_sprites(&cam, 1000, &mut tiles);
+        assert!(
+            (3..=4).contains(&count),
+            "expected 3..=4 wrapped 64px tiles across 160px viewport, got {count}"
+        );
+        // First tile covers left edge vis_min_x=160 and last tile covers right edge vis_max_x=320!
+        assert!(tiles.first().unwrap().pos_px[0] <= 160.0);
+        let last = tiles.last().unwrap();
+        assert!(last.pos_px[0] + last.size_px[0] >= 320.0);
     }
 }
