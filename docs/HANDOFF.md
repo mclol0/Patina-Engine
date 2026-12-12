@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635), and a prefab save keeps them too (item 67, hub #2637). A script rename re-points prefab files and held prefab drafts too (item 68, hub #2639), and the `.autosave.json` recovery copies of maps and prefabs, keeping each exactly as recoverable (item 69, hub #2641). Studio's Problems list and MCP's `scene_validate` report an entity whose script is missing (item 70, hub #2643).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -977,7 +977,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remains:**
       - **Held drafts:** a held prefab draft stays as its file says until it is saved, so instances of a held prefab resolve the old path (Play refuses) until the draft is saved.
       - **Named, not fixed:** script references in `.autosave.json` recovery copies of maps and prefabs (fixed in item 69, hub #2641); number spelling; the prefab `UnknownField` validation decision.
-      - **Missing scripts:** MCP's `scene_validate` does not report an entity whose script is missing.
+      - **Missing scripts:** MCP's `scene_validate` does not report an entity whose script is missing (fixed in item 70, hub #2643).
       - **No Studio dry-run UI.**
 69. **A script rename re-points the recovery copies of maps and prefabs (hub #2641, queue item 3).**
     - **Who writes and reads them:** only Studio. MCP has no autosave code and sees the copies as plain files.
@@ -1029,15 +1029,58 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - tests: `engine_scene` 22/30/40 (default, project-files, all features), `engine_mcp` 103, `engine_editor` 155, `engine_sprite` 23 (scene) and 31 (destruction), `engine` area_streaming 5, destruction2d 6, `engine_playtest` 4;
       - **export proofs, same numbers as items 64 and 66-68:** on Chromium WebGPU and WebGL2 with the backend asserted, and natively the same three destruction digests.
     - **Remains:**
-      - **The item 68 limits:** held drafts unsaved, number spelling, the `UnknownField` decision, `scene_validate` missing-script reporting, and no Studio dry-run UI.
+      - **The item 68 limits:** held drafts unsaved, number spelling, the `UnknownField` decision, `scene_validate` missing-script reporting (fixed in item 70, hub #2643), and no Studio dry-run UI.
       - **Undo covers only what the rename recorded,** as for maps and prefabs. A recovery copy Studio first autosaves after the rename, from a map or draft already on the new path, keeps the new path through Undo.
       - **Untouched:** script and loop-point recovery copies, which hold no script references.
+70. **Studio's Problems list and MCP's `scene_validate` report a missing script (hub #2643, queue item 3).**
+    - **Reproduced at `da6d40a`** on the item 68 fixture. Entity 2's `patina.behavior.asset` was set to `behaviors/missing.pscript`.
+      - **Not reported:** MCP's `scene_validate` returned no problems, and Studio's Problems list was empty.
+      - **Play refused:** "Play didn't start because `behaviors/missing.pscript` (attached to #2) is missing."
+      - **Export refused:** MCP's `scene_export` dry run failed with `export_error`, "Scene entity 2 script behaviors/missing.pscript: missing or invalid sprite file ...".
+    - **What each path checks:** both hosts' validation is one function, `engine_sprite::project_checks::scene_problems`. It runs `validate_scene` (built-in and starter checks, plus each component validated against the registry) and then the import asset checks; there was no script check.
+      - **Play** resolves each behavior through its prefab, falls back to the descriptor's default script when `asset` is absent, and looks the script up among Studio's open scripts.
+      - **Export** reads the script file from the project.
+    - **Neighbouring cases, checked at `da6d40a`:**
+      - **Prefab instance whose prefab's script is missing:** silently passed; Play and export refused entity 12. This is the same code path and the same bug, so it is fixed.
+      - **Empty script path (`""`):** silently passed; Play refused it as missing and export refused it. The same bug, so it is fixed, with a "no script" message.
+      - **No `asset` key:** the default script is used. Clean before and after.
+      - **Path outside the project (`../outside.pscript`):** already reported, as an error from the component's own validation (`validate_rel`). Not reported twice.
+      - **Script present but uncompilable:** silently passes. Play and export refuse it with the compile error, and Studio's script workspace shows the diagnostic. Not fixed here.
+      - **Missing non-script assets** (an audio emitter's sound, a material file): silently pass, and export refuses them. Not fixed here.
+    - **Fix, in the shared path:** `engine_scene::preview::missing_script_problems` adds one error for each entity whose behavior script, resolved through its prefab as Play resolves it, the host does not know. `scene_problems` calls it for both hosts.
+      - **What counts as known:** a script the host holds (Studio: its open scripts, the same set Play checks; MCP: none) or a regular file in the project.
+      - **Structured:** `ValidationProblem` gains `code: Option<&'static str>`. The new problem has code `scene.script_missing` (`preview::SCRIPT_MISSING`), the entity, and the script's path in `asset_ref`. MCP's problem JSON adds `code` only when a problem has one, so existing problems are unchanged.
+      - **Browser Studio** runs the same check against its open scripts.
+      - **Reports only:** nothing is refused or changed. Saves, renames and loading work as before, and `scene_validate` stays read-only (the same revision, the same bytes).
+      - **Wording:** the `scene_validate` description now lists "missing scripts" (+17 bytes, within the `tools/list` budget).
+    - **Tests (`engine_mcp` `missing_script`, 7):**
+      - **Missing script:** MCP reports `scene.script_missing` with entity 2 and the path, Studio's problems are word for word the same, and Play refuses the same entity.
+      - **Prefab instance:** reported on instance 12 alike.
+      - **Empty path:** reported alike.
+      - **Clean:** a valid scene, a behavior with no `asset` key, and the sample Studio starts with stay clean. An outside path keeps its single existing error.
+      - **Fixing clears it:** pointing the entity at a present script clears it in both hosts. Trashing the script reports it on entities 2 and 12, Undo File Action clears it, and writing the file by hand clears it.
+      - **Refuses nothing:** validating twice changes nothing. MCP saves and renames, and Studio edits, saves and renames, with the problem still reported.
+      - **Held script:** a script Studio holds unsaved counts in Studio, as its Play counts it. MCP reports the file missing until Studio saves it.
+      - **Failed on the old code:** the `da6d40a` probe above.
+      - **Mutations, each failing tests:** dropping the check fails 6, ignoring held scripts fails 1, ignoring project files fails 7, and not resolving through prefabs fails 2.
+      - The existing `validate`, `file_ops`, `rename_references`, `rename_prefab_references`, `rename_recovery_references`, prefab and `unknown_keys` tests pass.
+    - **Run:**
+      - fmt;
+      - clippy: the item 68 targets, native and wasm32 (`engine_editor` for the browser Studio too);
+      - workspace check;
+      - tests: `engine_scene` 22/30/40, `engine_mcp` 110, `engine_editor` 155, `engine_sprite` 23/31, `engine` area_streaming 5, destruction2d 6, `engine_playtest` 4;
+      - **export proofs:** they pass on Chromium WebGPU and WebGL2 with the backend asserted, and natively the three destruction digests are unchanged.
+    - **Remains:**
+      - **Studio and MCP can differ only by what Studio holds:** a script Studio holds in its script workspace but not on disk (for example a new one not yet saved) counts in Studio, as in its Play, and is missing for MCP and export.
+      - **Not reported by validation:** uncompilable scripts and missing non-script assets (sounds, materials). Play and export refuse them.
+      - **Only the new problem has a code;** the other problems are still identified by their message.
+      - **The item 68 limits:** held drafts unsaved, number spelling, the `UnknownField` decision, and no Studio dry-run UI.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40, 65, 66, 67, 68 and 69).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65-70).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
