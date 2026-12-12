@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), item 42.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
+- **Current: destruction Phase 1 (hub #2587), items 42-43.** Section 11 is decided (see `docs/destruction.md`). Next: breakable pieces, 2D A with rapier2d convex polygons, then Rapier 3D behind its gates.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -481,7 +481,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 42. **Destruction Phase 1, slice 1: Make Destructible and its checks (hub #2587).** Nothing breaks in a game yet.
     - **Decisions:** Section 11 was approved by Matthew and ruled on by Peter (#2587), and is recorded in `docs/destruction.md`. Multiplayer Safe now has a 64-body cap in 2D and 3D (`MULTIPLAYER_SAFE_BODIES`), sized to the 256 kbit/s collapse bandwidth gate. The 64-bond limit per piece stays.
     - **Component:** `engine.destructible` (preset, material, cooked `*.structure.json`) is registered by `engine_scene`'s `destruction` feature. Studio and MCP enable that feature; the engine's default graph still excludes the crate (the gate passes). Generic reflected tools cover discovery, docs, editing, dry run, undo and save, with no destruction-specific write tool.
-    - **Checks:** `engine_scene::destruction::inspect` is shared by Studio's inspector **Destruction check** section and by MCP `destruction_validate` and `destruction_report` (read tier). Findings are structured `{severity, code, entity, path, expected, got, hint}`, with paths into the component or the cooked file. The report adds supports at rest, islands, weak points, cooked hash, analysis work and preset budgets. Studio has a **Make destructible** button.
+    - **Checks:** `engine_scene::destruction::inspect` is shared by Studio's inspector **Destruction check** section and by MCP `destruction` (read tier; `validate` and `report`; merged into one tool in item 43). Findings are structured `{severity, code, entity, path, expected, got, hint}`, with paths into the component or the cooked file. The report adds supports at rest, islands, weak points, cooked hash, analysis work and preset budgets. Studio has a **Make destructible** button.
     - **Render seam contract:** `engine_destruction::PieceKey { structure: u64, piece: u32 }` names a piece outside its structure, for Antigravity's debris input to match.
     - **Tests:**
       - `tests/cases/destruction.rs` (MCP stdio): read-only discovery and reads, a denied write, refused invalid values, dry run, apply, undo, redo and save. It covers every finding class (overloaded on one corner pillar, missing file, not cooked) and checks that export refuses honestly. Studio makes the same edits, gets an identical scene document, and gets the same report.
@@ -490,6 +490,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Mutation: with load validation removed, both the MCP and the Studio tests fail.
       - Full `engine_mcp` (63 stdio) and `engine_editor` suites pass, along with clippy for `engine_scene` (default, `destruction`, `wasm32`), `engine_destruction` (all feature sets, `wasm32`), Studio and MCP, plus the workspace check and the destruction-off gate.
     - **Not done:** cooking, fracture, damage, bodies, debris, rendering, networking and export of destructibles. The `network class` field waits for Phase 4.
+
+43. **Destruction Phase 1, slice 2: breakable pieces, solver-independent (hub #2587).** Nothing breaks in a running game yet: there are no bodies, debris rendering or export.
+    - **Cooking:** deterministic recipes, `brick_wall` (running bond) and `grid` (slabs, panels, crates), set as the reflected `recipe` field on `engine.destructible`. Cooking is therefore one undoable `component.set` in Studio and MCP. Wide bases get several ground anchors to stay within the 64-bond limit; a 40 m wall gets two.
+    - **Damage:** typed hits (melee, bullet, explosive, impact, debris, custom) damage bonds within their reach. Bonds break at their tensile capacity × 1 mm. Loose islands are reported only from a finished, budgeted analysis. The journal is pinned and identical native and on `wasm32-wasip1`.
+    - **Preview:** shared `preview` for MCP `destruction` `preview` and Studio's **Test hit**. The three reads are now one `destruction` tool with `operation`, because tools/list was 33.8 KB, over its 32 KiB budget. It is now 32,561 bytes, with the courier scene and `--write --execute`, against a limit of 32,768. **The budget is nearly spent:** the next domain tool from any slice needs schema trimming or a budget decision from Peter first, plus **Cook as brick wall** and **Cook as crate**. Hits go on a sandbox copy, and the scene and history are untouched.
+    - **Tests:**
+      - `tests/breakable.rs`, 7 tests, native and wasip1; mutation-checked;
+      - a second MCP stdio test: cook, five sledgehammer previews, the scene unchanged, Studio's preview equal, and refusals;
+      - the Studio panel test, extended.
+    - **Not done:** Phase 1's playable proof (sledgehammer a wall in a running game) needs bodies and rendering. Next is 2D A: rapier2d convex polygon colliders, approved in #2587, then loose pieces as Rapier2D bodies. Partial bond damage is not in the save diff yet.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

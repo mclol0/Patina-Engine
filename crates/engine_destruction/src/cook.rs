@@ -26,7 +26,7 @@ pub const MAX_SIZE_M: f64 = 1000.0;
 
 /// How to cut an authored shape into pieces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "recipe", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Recipe {
     /// A wall of bricks in running bond on the ground. Each course is offset by half a
     /// brick, so the ends have half bricks.

@@ -18,6 +18,7 @@ base64 = "0.22"
 png.workspace = true
 engine_core.workspace = true
 engine_debug.workspace = true
+engine_destruction.workspace = true
 engine_ecs.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import"] }
 engine_ui = { workspace = true, features=["accessibility"] }

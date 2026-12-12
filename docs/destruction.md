@@ -93,28 +93,57 @@ The Phase 0 corner-pillar house is in the tests.
 
 ## Make Destructible (Phase 1, built)
 
-- **Component:** `engine.destructible` is reflected and registered by `engine_scene`'s `destruction` feature, which Studio and MCP enable and games do not. It has three fields:
+- **Component:** `engine.destructible` is reflected and registered by `engine_scene`'s `destruction` feature, which Studio and MCP enable and games do not. It has four fields:
   - `preset`: cosmetic, cover, structural (the default), full collapse, multiplayer safe or custom;
-  - `material`: concrete (the default), brick, rock, wood, metal or glass, for cooked pieces that do not name their own;
-  - `structure`: the project-relative cooked `*.structure.json` (a `StructureDef`), empty until cooked.
+  - `material`: concrete (the default), brick, rock, wood, metal or glass, used for cooked pieces;
+  - `structure`: a project-relative cooked `*.structure.json` (a `StructureDef`) for structures authored elsewhere;
+  - `recipe`: how to cook the structure, or null. Only one of `structure` and `recipe` may be set (`destruction.source_conflict`).
+- **Cooking** (`engine_destruction::cook`) is deterministic pre-fracture from a recipe, in metres local to the entity, with `y` up:
+  - `brick_wall { size_m, brick_m }` is running bond, with half bricks at the ends of odd courses;
+  - `grid { size_m, cells }` covers slabs, panels, crates and columns.
+
+  IDs are assigned in a fixed order and the content hash is pinned. Each ground anchor carries at most 64 bonds, so a 40 m wall gets two anchors. Sizes, the piece limit and the bond limit are checked before allocating (`destruction.recipe_invalid`). Because the recipe is a reflected field, cooking is one undoable `component.set` everywhere, and there is no separate cook tool.
+- **Damage** (`Structure::damage`, `Hit`):
+  - A hit has a type, an energy in joules, a position and a direction. Each intact bond within the type's reach takes the energy scaled down linearly with distance. Reach is 0.05 m for a bullet, 0.3 m for melee, 0.4 m for debris, 0.6 m for an impact and 1.5 m for an explosive.
+  - A bond breaks once its damage reaches its tensile capacity × 1 mm (`TOUGHNESS_M`). With that toughness a brick joint takes 30 J, and a 30 cm concrete column joint 270 J.
+  - Damage returns the journal events (the damage, then each bond broken, by ID). Pieces that come loose are reported by `Structure::detach` only from a finished analysis of the current revision, so analysis stays budgeted. Pieces already loose are not reported again.
+  - The journal for a set of hits is pinned and identical native and on `wasm32-wasip1`.
+  - Partial bond damage is not in the save diff yet; replaying the journal rebuilds it.
 
   The structure is named by its owning entity's ID, whatever ID the file was cooked with. Discovery, `schema_describe`, `docs_search`, `entity_get`, `transaction_apply` (`component.set`, with dry run), validation, undo, redo and save come from the generic reflected tools, with no destruction-specific write tool.
 - **Checks:** `engine_scene::destruction::inspect` runs for every destructible entity, or for one. It reads the cooked file inside the project (bounded at `MAX_STRUCTURE_BYTES`), runs the data checks and, for structural presets, the load checks, then analyses the structure at rest. Findings are `{ severity, code, entity, path, expected, got, hint }`. `path` names the component field (`scene/entities/<id>/components/engine.destructible/structure`) or a value in the cooked file (`house.structure.json#bonds[3].area_m2`). Codes:
   - `destruction.not_cooked`, a warning;
   - `destruction.structure_path`, `destruction.structure_missing`, `destruction.structure_too_large`, `destruction.structure_invalid`, `destruction.no_project` and `destruction.component_invalid`;
   - every `StructureDef` issue code (`destruction.no_anchor`, `destruction.overloaded_at_rest`, and so on).
-- **MCP:** `destruction_validate` returns `{ ok, destructibles, errors, warnings, findings }`. `destruction_report` returns the same per structure, plus the analysis:
+- **Preview:** `engine_scene::destruction::preview` applies up to 64 hits to a sandbox copy at ticks 1, 2, and so on, then analyses within the preset's budget. It returns the journal, bonds broken, pieces loose and the analysis afterwards. It never changes the scene. MCP `destruction` with `operation: "preview"` and Studio's **Test hit** call it.
+- **MCP:** one read-tier `destruction` tool, keeping tools/list inside its 32 KiB budget, with `operation`:
+  - `validate` returns `{ ok, destructibles, errors, warnings, findings }`;
+  - `preview` needs `entity` and `hits`, and passing `hits` to another operation is refused (`invalid_arguments`);
+  - `report` returns the same per structure, plus the analysis:
   - pieces, anchors, bonds and mass;
   - unsupported pieces and islands, and overloaded bonds;
   - up to 8 weak points, worst first;
-  - the cooked hash, analysis work units and ticks at the desktop budget;
+  - the cooked hash, the centre of mass (a default aim point), analysis work units and ticks at the desktop budget;
   - the preset's 2D and 3D budgets on desktop and on weak devices.
 
   Both are read tools, so read-only sessions can use them. They take `{ entity? }` and refuse an unknown or non-destructible entity with `unknown_entity` or `not_destructible`.
-- **Studio:** the inspector has a **Make destructible** button, which uses the same `set_entity_property` path as any reflected field. For a destructible entity it shows a **Destruction check** section built from the same `inspect`. The check reruns on every scene revision, including undo, and **Check again** re-reads the file.
+- **Studio:** the inspector has a **Make destructible** button, which uses the same `set_entity_property` path as any reflected field. For a destructible entity it shows a **Destruction check** section built from the same `inspect`. The check reruns on every scene revision, including undo, and **Check again** re-reads the file. The section also has:
+  - **Cook as brick wall** and **Cook as crate**, which set the reflected recipe;
+  - **Test hit**, which takes a damage type and an energy and hits a sandbox copy at the centre of mass.
 - **Tests:**
   - `crates/engine_mcp/tests/cases/destruction.rs`: discovery, read-only reads and denied writes, refused invalid values, dry run, apply, undo, redo and save, plus each finding class. Studio makes the same edits, gets the same scene document, and gets the same report bytes.
-  - `crates/engine_editor/src/destruction_panel.rs`: the inspector check equals the shared check and follows undo.
+  - The same file: a recipe cooks a 211-piece wall. Five sledgehammer previews break bonds and free pieces only near the hit, and the scene and history stay unchanged. Studio's preview gives the same result. The test also covers refusals: a recipe and a file at once, too many hits, an unknown entity, an unknown piece, and a recipe the cooker refuses.
+  - `crates/engine_destruction/tests/breakable.rs` (7 tests, native and `wasm32-wasip1`):
+    - cooking is deterministic and keeps to the anchor cap;
+    - recipes are refused by count, before allocating;
+    - a hole appears where the hammer hits and nowhere else;
+    - explosives reach further than hammers, and bullets do not break concrete;
+    - a crate breaks into planks;
+    - bad hits are refused;
+    - the journal is pinned.
+
+    Mutation: with damage ignoring reach, three of these fail.
+  - `crates/engine_editor/src/destruction_panel.rs`: the inspector check equals the shared check and follows undo. A cook and a test hit change nothing but the recipe.
   - Fixtures are in `testdata/destruction/`: the 6 m floor on four corner pillars (valid), and on one corner pillar (`destruction.overloaded_at_rest`).
 - **Export:** an exported game does not run destruction yet. Export refuses a scene with `engine.destructible` with the same unsupported-component message as any component the player does not run.
 
@@ -125,10 +154,10 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
 | Shape | Tier | Inverse and notes |
 |---|---|---|
 | `engine.destructible` component: preset, material, cooked-structure reference (built); network class (planned) | write, via generic reflected tools | Removing the component is the inverse. "Make Destructible" adds it. |
-| `destruction_cook` (cook a structure from its pieces; seeded, deterministic) | write (asset) | Restores the previous cooked data. |
-| `destruction_validate` (the issues above, for a structure or a scene), built | read | |
-| `destruction_report` (supports, load paths, weak points, cost, budget use), built | read | |
-| `destruction_preview` (collapse preview in a sandbox copy) | read | Never dirties the scene. |
+| Cooking, built as the reflected `recipe` field (deterministic) | write, via generic reflected tools | Undo restores the previous recipe. |
+| `destruction` `validate` (the issues above, for a structure or a scene), built | read | |
+| `destruction` `report` (supports, load paths, weak points, cost, budget use), built | read | |
+| `destruction` `preview` (hits on a sandbox copy), built | read | Never dirties the scene. |
 | `destruction_damage` (typed damage at a fixed tick) | execute | Journaled; server-validated in multiplayer. |
 | `destruction_reset` (structure back to cooked state) | destructive | Journaled; the inverse restores the diff. |
 

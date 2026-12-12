@@ -4,16 +4,16 @@
 //! Marking an entity destructible ("Make Destructible") adds the reflected component: a preset,
 //! a default material, and the project-relative cooked structure (`*.structure.json`, an
 //! [`engine_destruction::StructureDef`]). Generic reflected editing covers it everywhere,
-//! with validation, dry run and undo. Studio's inspector and MCP `destruction_validate` and
-//! `destruction_report` all call [`inspect`], so they report the same findings for the same
+//! with validation, dry run and undo. Studio's inspector and MCP `destruction` (validate and
+//! report) all call [`inspect`], so they report the same findings for the same
 //! scene. Nothing here runs unless a scene has a destructible entity.
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabRegistry, SceneDocument,
-    SceneEntityId,
+    SceneEntityId, registry::JsonField,
 };
 use engine_destruction::{
-    BondLoad, Budgets, Issue, MaterialPreset, PieceId, Preset, Role, Structure, StructureDef,
-    StructureId,
+    Analysis, BondLoad, Budgets, CookSpec, Hit, JournalEvent, MaterialPreset, PieceId, Preset,
+    Recipe, Role, Structure, StructureDef, StructureId, StructureSet,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ const PRESETS: &[&str] = &[
 const MATERIALS: &[&str] = &["concrete", "brick", "rock", "wood", "metal", "glass"];
 
 /// The component's data, attached to the entity in a running world.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Destructible {
     #[serde(default = "default_preset")]
@@ -51,6 +51,9 @@ pub struct Destructible {
     /// Project-relative cooked structure, or empty before it is cooked.
     #[serde(default)]
     pub structure: String,
+    /// How to cook the structure, in metres local to the entity; `None` to use `structure`.
+    #[serde(default)]
+    pub recipe: Option<Recipe>,
 }
 fn default_preset() -> Preset {
     Preset::Structural
@@ -92,7 +95,38 @@ static FIELDS: &[FieldSpec] = &[
             kind: "destruction_structure",
         },
     },
+    FieldSpec {
+        name: "recipe",
+        label: "Recipe",
+        tooltip: "Cook the destructible from a recipe: a brick wall in running bond, or a grid box (slabs, panels, crates). Null uses the cooked structure file.",
+        category: "Destruction",
+        default_value: || Value::Null,
+        step: None,
+        hidden: false,
+        kind: FieldKind::ValidatedJson(&RECIPE),
+    },
 ];
+
+static RECIPE: JsonField = JsonField {
+    id: "engine.destructible.recipe",
+    schema: || {
+        serde_json::from_str(include_str!("destruction.recipe.schema.json")).expect("recipe schema")
+    },
+    validate: |v| {
+        if v.is_null() {
+            return Ok(());
+        }
+        let recipe: Recipe = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        CookSpec {
+            recipe,
+            material: MaterialPreset::Concrete,
+            origin: [0.0; 3],
+        }
+        .cook(StructureId(0))
+        .map(|_| ())
+        .map_err(|i| format!("{}: expected {}, got {}", i.path, i.expected, i.got))
+    },
+};
 
 /// The reflected `engine.destructible` descriptor.
 #[must_use]
@@ -102,7 +136,7 @@ pub fn descriptor() -> ComponentDescriptor {
         display_name: "Destructible",
         category: "Destruction",
         fields: FIELDS,
-        default_json: || json!({"preset":"structural","material":"concrete","structure":""}),
+        default_json: || json!({"preset":"structural","material":"concrete","structure":"","recipe":null}),
         serialize_entity: |w, e| serde_json::to_value(&*w.get::<&Destructible>(e).ok()?).ok(),
         apply_to_entity: |w, e, v| {
             let d: Destructible = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
@@ -159,6 +193,9 @@ pub struct Summary {
     pub anchors: u32,
     pub bonds: u32,
     pub mass_kg: f64,
+    /// Centre of mass of the structural pieces, metres local to the entity: a default
+    /// place to aim a test hit.
+    pub centre_m: [f64; 3],
     /// Pieces nothing holds up.
     pub unsupported: Vec<PieceId>,
     /// Unsupported pieces grouped as they would come loose, one body each.
@@ -243,6 +280,15 @@ pub fn inspect(
 }
 
 fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
+    check_full(root, id, value).0
+}
+
+/// The report, plus the structure when it loaded and passed its data checks.
+fn check_full(
+    root: Option<&Path>,
+    id: u64,
+    value: &Value,
+) -> (StructureReport, Option<(Structure, StructureDef)>) {
     let entity = id.to_string();
     let finding = |severity, code, path: String, expected: &str, got: String, hint: &str| Finding {
         severity,
@@ -256,7 +302,7 @@ fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
     let settings = match serde_json::from_value::<Destructible>(value.clone()) {
         Ok(s) => s,
         Err(e) => {
-            return StructureReport {
+            let report = StructureReport {
                 entity: entity.clone(),
                 preset: default_preset(),
                 material: default_material(),
@@ -265,12 +311,13 @@ fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
                     Severity::Error,
                     "destruction.component_invalid",
                     format!("scene/entities/{id}/components/{COMPONENT}"),
-                    "preset, material and structure fields",
+                    "preset, material, structure and recipe fields",
                     e.to_string(),
                     "Fix the component in the inspector or with component.set.",
                 )],
                 analysis: None,
             };
+            return (report, None);
         }
     };
     let mut report = StructureReport {
@@ -282,35 +329,72 @@ fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
         analysis: None,
     };
     let rel = settings.structure.as_str();
-    if rel.is_empty() {
-        report.findings.push(finding(
-            Severity::Warning,
-            "destruction.not_cooked",
-            component_path(id, "structure"),
-            "a cooked *.structure.json",
-            "none".into(),
-            "Cook the structure, or point structure at a cooked *.structure.json in the project.",
-        ));
-        return report;
-    }
-    let def = match load(root, rel) {
-        Ok(def) => def,
-        Err((code, expected, got, hint)) => {
+    let (def, source) = match (&settings.recipe, rel.is_empty()) {
+        (Some(_), false) => {
             report.findings.push(finding(
                 Severity::Error,
-                code,
-                component_path(id, "structure"),
-                expected,
-                got,
-                hint,
+                "destruction.source_conflict",
+                component_path(id, "recipe"),
+                "a recipe or a cooked structure file, not both",
+                format!("recipe and {rel}"),
+                "Clear the recipe to use the file, or clear structure to cook the recipe.",
             ));
-            return report;
+            return (report, None);
         }
-    };
-    // The structure is named by its owning entity, whatever ID the file was cooked with.
-    let def = StructureDef {
-        id: StructureId(id),
-        ..def
+        (Some(recipe), true) => {
+            let spec = CookSpec {
+                recipe: recipe.clone(),
+                material: settings.material,
+                origin: [0.0; 3],
+            };
+            match spec.cook(StructureId(id)) {
+                Ok(def) => (def, component_path(id, "recipe")),
+                Err(i) => {
+                    report.findings.push(Finding {
+                        severity: Severity::Error,
+                        code: i.code,
+                        entity: entity.clone(),
+                        path: format!("{}#{}", component_path(id, "recipe"), i.path),
+                        expected: i.expected,
+                        got: i.got,
+                        hint: i.hint,
+                    });
+                    return (report, None);
+                }
+            }
+        }
+        (None, true) => {
+            report.findings.push(finding(
+                Severity::Warning,
+                "destruction.not_cooked",
+                component_path(id, "recipe"),
+                "a recipe, or a cooked *.structure.json",
+                "none".into(),
+                "Set a recipe (brick_wall or grid), or point structure at a cooked *.structure.json.",
+            ));
+            return (report, None);
+        }
+        (None, false) => match load(root, rel) {
+            // The structure is named by its owning entity, whatever ID the file was cooked with.
+            Ok(def) => (
+                StructureDef {
+                    id: StructureId(id),
+                    ..def
+                },
+                rel.to_owned(),
+            ),
+            Err((code, expected, got, hint)) => {
+                report.findings.push(finding(
+                    Severity::Error,
+                    code,
+                    component_path(id, "structure"),
+                    expected,
+                    got,
+                    hint,
+                ));
+                return (report, None);
+            }
+        },
     };
     let structural = settings.preset.structural();
     let checked = def.check();
@@ -320,23 +404,36 @@ fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
     } else {
         checked
     };
-    let from_issue = |i: Issue| Finding {
+    report.findings.extend(issues.into_iter().map(|i| Finding {
         severity: Severity::Error,
         code: i.code,
         entity: entity.clone(),
-        path: format!("{rel}#{}", i.path),
+        path: format!("{source}#{}", i.path),
         expected: i.expected,
         got: i.got,
         hint: i.hint,
-    };
-    report.findings.extend(issues.into_iter().map(from_issue));
+    }));
     if !data_ok {
-        return report;
+        return (report, None);
     }
     let Ok(structure) = Structure::new(&def) else {
-        return report;
+        return (report, None);
     };
-    let analysis = structure.analyze();
+    report.analysis = Some(summarize(
+        &def,
+        &structure,
+        &structure.analyze(),
+        settings.preset,
+    ));
+    (report, Some((structure, def)))
+}
+
+fn summarize(
+    def: &StructureDef,
+    structure: &Structure,
+    analysis: &Analysis,
+    preset: Preset,
+) -> Summary {
     let mut weak: Vec<BondLoad> = analysis.loads.clone();
     weak.sort_by(|a, b| {
         b.utilisation
@@ -345,35 +442,176 @@ fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
     });
     weak.truncate(usize::try_from(MAX_WEAK_POINTS).unwrap_or(usize::MAX));
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let units = u64::from(
-        settings
-            .preset
-            .budgets_3d(false)
-            .analysis_units_per_tick
-            .max(1),
-    );
-    report.analysis = Some(Summary {
+    let units = u64::from(preset.budgets_3d(false).analysis_units_per_tick.max(1));
+    Summary {
         cooked_hash: format!("{:016x}", structure.cooked_hash()),
         pieces: count(def.pieces.len()),
         anchors: count(def.pieces.iter().filter(|p| p.role == Role::Anchor).count()),
         bonds: count(def.bonds.len()),
         mass_kg: def.pieces.iter().map(|p| p.mass_kg).sum(),
+        centre_m: centre(def),
         overloaded: count(analysis.overloaded().count()),
         unsupported: analysis.unsupported.clone(),
         islands: analysis.islands.clone(),
         weak_points: weak,
         analysis_units: analysis.work,
-        analysis_ticks: if structural {
+        analysis_ticks: if preset.structural() {
             analysis.work.div_ceil(units)
         } else {
             0
         },
-        budgets_2d: settings.preset.budgets_2d(false),
-        budgets_3d: settings.preset.budgets_3d(false),
-        budgets_2d_weak: settings.preset.budgets_2d(true),
-        budgets_3d_weak: settings.preset.budgets_3d(true),
-    });
-    report
+        budgets_2d: preset.budgets_2d(false),
+        budgets_3d: preset.budgets_3d(false),
+        budgets_2d_weak: preset.budgets_2d(true),
+        budgets_3d_weak: preset.budgets_3d(true),
+    }
+}
+
+fn centre(def: &StructureDef) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    let mut mass = 0.0;
+    for p in def.pieces.iter().filter(|p| p.role == Role::Structural) {
+        for (s, c) in sum.iter_mut().zip(p.centre_of_mass) {
+            *s += c * p.mass_kg;
+        }
+        mass += p.mass_kg;
+    }
+    if mass > 0.0 {
+        sum.map(|s| s / mass)
+    } else {
+        sum
+    }
+}
+
+/// Most hits one preview applies.
+pub const MAX_PREVIEW_HITS: u32 = 64;
+
+/// What a sandboxed set of hits does to one destructible. The scene is never changed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Preview {
+    pub entity: String,
+    /// Findings about the destructible; with an error there is no structure to hit.
+    pub findings: Vec<Finding>,
+    /// The journal the hits produce: each damage, the bonds it broke, then what came loose.
+    pub events: Vec<JournalEvent>,
+    pub bonds_broken: u32,
+    pub pieces_loose: u32,
+    /// The structure after the hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<Summary>,
+}
+
+/// Apply `hits` to a sandbox copy of `entity`'s structure, at ticks 1, 2, ..., then analyse
+/// it within the preset's budget and report what came loose. Studio's Test and MCP
+/// `destruction` (operation preview) share it. Refuses more than [`MAX_PREVIEW_HITS`] hits and any hit
+/// the structure refuses.
+pub fn preview(
+    root: Option<&Path>,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    entity: SceneEntityId,
+    hits: &[Hit],
+) -> Result<Preview, LookupError> {
+    if u32::try_from(hits.len()).map_or(true, |n| n > MAX_PREVIEW_HITS) {
+        return Err(LookupError {
+            code: "too_many_hits",
+            message: format!("{} hits", hits.len()),
+            path: "hits".into(),
+            hint: "Preview at most 64 hits at a time.".into(),
+        });
+    }
+    let value = lookup(doc, registry, prefabs, entity)?;
+    let (report, loaded) = check_full(root, entity.0, &value);
+    let mut out = Preview {
+        entity: report.entity,
+        findings: report.findings,
+        events: Vec::new(),
+        bonds_broken: 0,
+        pieces_loose: 0,
+        analysis: None,
+    };
+    let Some((mut structure, def)) = loaded else {
+        return Ok(out);
+    };
+    for (tick, hit) in (1u64..).zip(hits) {
+        let events = structure.damage(tick, hit).map_err(|i| LookupError {
+            code: i.code,
+            message: format!("expected {}, got {}", i.expected, i.got),
+            path: format!("hits/{}", tick - 1),
+            hint: i.hint,
+        })?;
+        out.events.extend(events);
+    }
+    let mut set = StructureSet::default();
+    set.insert(structure.clone());
+    let units = report
+        .preset
+        .budgets_3d(false)
+        .analysis_units_per_tick
+        .max(1);
+    while set.dirty() > 0 {
+        set.tick(units);
+    }
+    let analysis = set
+        .analysis(structure.id())
+        .cloned()
+        .unwrap_or_else(|| structure.analyze());
+    let end = u64::try_from(hits.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    out.events
+        .extend(structure.detach(end, &analysis).unwrap_or_default());
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    out.bonds_broken = count(
+        out.events
+            .iter()
+            .filter(|e| matches!(e, JournalEvent::BondBroken { .. }))
+            .count(),
+    );
+    out.pieces_loose = count(
+        out.events
+            .iter()
+            .map(|e| match e {
+                JournalEvent::Detached { island, .. } => island.len(),
+                _ => 0,
+            })
+            .sum(),
+    );
+    out.analysis = Some(summarize(&def, &structure, &analysis, report.preset));
+    Ok(out)
+}
+
+/// The resolved `engine.destructible` value of `entity`.
+fn lookup(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    entity: SceneEntityId,
+) -> Result<Value, LookupError> {
+    let record = doc.entities.get(&entity).ok_or_else(|| LookupError {
+        code: "unknown_entity",
+        message: format!("Scene entity {} does not exist", entity.0),
+        path: format!("scene/entities/{}", entity.0),
+        hint: "Read the entities in scene_summary.".into(),
+    })?;
+    let components = record
+        .resolve_components(registry, prefabs)
+        .map_err(|e| LookupError {
+            code: "scene_error",
+            message: e.to_string(),
+            path: format!("scene/entities/{}", entity.0),
+            hint: "Fix the entity's prefab so its components resolve.".into(),
+        })?;
+    components
+        .get(COMPONENT)
+        .cloned()
+        .ok_or_else(|| LookupError {
+            code: "not_destructible",
+            message: format!("Scene entity {} has no {COMPONENT}", entity.0),
+            path: format!("scene/entities/{}/components", entity.0),
+            hint: "Make it destructible: add engine.destructible with component.set.".into(),
+        })
 }
 
 type LoadError = (&'static str, &'static str, String, &'static str);

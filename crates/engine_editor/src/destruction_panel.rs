@@ -1,24 +1,50 @@
 //! The inspector's destruction check for an `engine.destructible` entity: the same
-//! [`inspect`] MCP `destruction_validate` and `destruction_report` run, so Studio and an agent
+//! [`inspect`] MCP `destruction` (validate, report) runs, so Studio and an agent
 //! see the same findings, supports and weak points. It only reads; settings change through
 //! the reflected component's fields, which are undoable like any other edit.
 use crate::StudioState;
+use engine_destruction::{Hit, PieceId, journal::DamageKind};
 use engine_scene::{
     SceneEntityId,
-    destruction::{Severity, StructureReport, inspect},
+    destruction::{COMPONENT, Preview, Severity, StructureReport, inspect, preview},
 };
+use serde_json::{Value, json};
 
-#[derive(Default)]
 pub(super) struct Panel {
     /// The entity and scene revision `report` describes.
     checked: Option<(SceneEntityId, u64)>,
     report: Option<Result<StructureReport, String>>,
+    /// The test hit: kind and energy in joules.
+    kind: DamageKind,
+    amount: f32,
+    tested: Option<Result<Preview, String>>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            checked: None,
+            report: None,
+            kind: DamageKind::Melee,
+            amount: 400.0,
+            tested: None,
+        }
+    }
+}
+
+/// Recipes the inspector offers in one click, as the reflected `recipe` value.
+pub(super) fn recipe(name: &str) -> Value {
+    match name {
+        "crate" => json!({"shape":"grid","size_m":[0.8,0.8,0.8],"cells":[4,1,1]}),
+        _ => json!({"shape":"brick_wall","size_m":[4.0,2.0,0.2],"brick_m":[0.4,0.1]}),
+    }
 }
 
 impl Panel {
     /// Check `id` again now (the cooked file may have changed on disk).
     pub(super) fn refresh(&mut self, studio: &StudioState, id: SceneEntityId) {
         self.checked = Some((id, studio.undo.revision()));
+        self.tested = None;
         let reports = inspect(
             studio.files.project_root.as_deref(),
             &studio.doc,
@@ -39,7 +65,50 @@ impl Panel {
         self.report.as_ref()
     }
 
-    pub(super) fn draw(&mut self, ui: &mut egui::Ui, studio: &StudioState, id: SceneEntityId) {
+    /// Hit a sandbox copy of `id`'s structure once at its centre with the panel's hit, as
+    /// MCP `destruction` preview does. The scene is not changed.
+    pub(super) fn test(&mut self, studio: &StudioState, id: SceneEntityId) {
+        let centre = match &self.report {
+            Some(Ok(r)) => r.analysis.as_ref().map(|a| a.centre_m),
+            _ => None,
+        };
+        let Some(c) = centre else {
+            self.tested = Some(Err("Fix the findings above before testing.".into()));
+            return;
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "hit positions are f32 in the journal"
+        )]
+        let position = c.map(|v| v as f32);
+        let hit = Hit {
+            piece: PieceId(0),
+            kind: self.kind,
+            amount: self.amount,
+            position,
+            direction: [0.0, 0.0, -1.0],
+            source: 0,
+        };
+        self.tested = Some(
+            preview(
+                studio.files.project_root.as_deref(),
+                &studio.doc,
+                &studio.registry,
+                &studio.prefabs,
+                id,
+                &[hit],
+            )
+            .map_err(|e| format!("{} ({})", e.message, e.code)),
+        );
+    }
+
+    /// The latest test.
+    #[cfg(test)]
+    pub(super) fn tested(&self) -> Option<&Result<Preview, String>> {
+        self.tested.as_ref()
+    }
+
+    pub(super) fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState, id: SceneEntityId) {
         if self.checked != Some((id, studio.undo.revision())) {
             self.refresh(studio, id);
         }
@@ -60,6 +129,64 @@ impl Panel {
                         ui.colored_label(ui.visuals().error_fg_color, e);
                     }
                     Some(Ok(r)) => show(ui, r),
+                }
+                // Cooking sets the reflected recipe field, so it is one undoable edit.
+                let mut cook = None;
+                ui.horizontal(|ui| {
+                    if ui.button("Cook as brick wall").clicked() {
+                        cook = Some(recipe("brick_wall"));
+                    }
+                    if ui.button("Cook as crate").clicked() {
+                        cook = Some(recipe("crate"));
+                    }
+                });
+                if let Some(value) = cook {
+                    studio.last_error_banner = studio
+                        .set_entity_property(id, COMPONENT, "recipe", value, None)
+                        .err()
+                        .map(|e| e.to_string());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(("destruction_kind", id.0))
+                        .selected_text(kind_name(self.kind))
+                        .show_ui(ui, |ui| {
+                            for k in [
+                                DamageKind::Melee,
+                                DamageKind::Bullet,
+                                DamageKind::Explosive,
+                                DamageKind::Impact,
+                                DamageKind::Debris,
+                            ] {
+                                ui.selectable_value(&mut self.kind, k, kind_name(k));
+                            }
+                        });
+                    ui.add(
+                        egui::DragValue::new(&mut self.amount)
+                            .range(0.0..=1.0e7)
+                            .suffix(" J"),
+                    );
+                    if ui
+                        .button("Test hit")
+                        .on_hover_text(
+                            "Hit a sandbox copy at its centre; the scene is not changed.",
+                        )
+                        .clicked()
+                    {
+                        self.test(studio, id);
+                    }
+                });
+                match &self.tested {
+                    None => {}
+                    Some(Err(e)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                    Some(Ok(p)) => {
+                        ui.label(format!(
+                            "Test: {} bonds broke, {} pieces came loose.",
+                            p.bonds_broken, p.pieces_loose
+                        ));
+                    }
                 }
             });
     }
@@ -115,6 +242,17 @@ fn show(ui: &mut egui::Ui, r: &StructureReport) {
             format!("{}: expected {}, got {}", f.code, f.expected, f.got),
         );
         ui.weak(format!("{} ({})", f.hint, f.path));
+    }
+}
+
+fn kind_name(k: DamageKind) -> &'static str {
+    match k {
+        DamageKind::Melee => "Sledgehammer",
+        DamageKind::Bullet => "Bullet",
+        DamageKind::Explosive => "Explosive",
+        DamageKind::Impact => "Impact",
+        DamageKind::Debris => "Debris",
+        DamageKind::Custom(_) => "Custom",
     }
 }
 
@@ -174,10 +312,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&shared[0], report);
+        // Cooking a recipe is a reflected edit; Studio's Test hits a sandbox copy.
+        studio
+            .set_entity_property(id, COMPONENT, "structure", json!(""), None)
+            .unwrap();
+        studio
+            .set_entity_property(id, COMPONENT, "recipe", recipe("brick_wall"), None)
+            .unwrap();
+        panel.refresh(&studio, id);
+        let Some(Ok(wall)) = panel.report() else {
+            panic!("{:?}", panel.report());
+        };
+        assert!(wall.findings.is_empty(), "{:?}", wall.findings);
+        let before = studio.doc.clone();
+        panel.test(&studio, id);
+        let Some(Ok(hit)) = panel.tested() else {
+            panic!("{:?}", panel.tested());
+        };
+        assert!(hit.bonds_broken > 0 && hit.pieces_loose > 0, "{hit:?}");
+        assert_eq!(studio.doc, before, "a test never changes the scene");
+        studio.undo().unwrap();
+        studio.undo().unwrap();
         // Drawing re-checks after an undo, without a manual refresh.
         studio.undo().unwrap();
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(Default::default(), |ui| panel.draw(ui, &studio, id));
+        let mut out = ctx.run_ui(Default::default(), |ui| panel.draw(ui, &mut studio, id));
         out.textures_delta.clear();
         assert!(panel.report().unwrap().is_err());
     }

@@ -43,7 +43,8 @@ const UNREACHED: u32 = u32::MAX;
 pub const TOUGHNESS_M: f64 = 1.0e-3;
 
 /// One hit on a structure, as the server accepted it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hit {
     /// The piece that was struck.
     pub piece: PieceId,

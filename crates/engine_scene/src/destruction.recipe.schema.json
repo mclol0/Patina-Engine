@@ -1,0 +1,26 @@
+{
+  "description": "How to cook the destructible into pieces, in metres local to the entity, or null to use the cooked structure file.",
+  "oneOf": [
+    { "type": "null" },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "size_m", "brick_m"],
+      "properties": {
+        "shape": { "const": "brick_wall" },
+        "size_m": { "description": "Width, height, thickness.", "type": "array", "items": { "type": "number", "minimum": 0.01, "maximum": 1000 }, "minItems": 3, "maxItems": 3 },
+        "brick_m": { "description": "Brick length and height.", "type": "array", "items": { "type": "number", "minimum": 0.01, "maximum": 1000 }, "minItems": 2, "maxItems": 2 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "size_m", "cells"],
+      "properties": {
+        "shape": { "const": "grid" },
+        "size_m": { "description": "Width, height, depth.", "type": "array", "items": { "type": "number", "minimum": 0.01, "maximum": 1000 }, "minItems": 3, "maxItems": 3 },
+        "cells": { "description": "Pieces along width, height, depth.", "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65536 }, "minItems": 3, "maxItems": 3 }
+      }
+    }
+  ]
+}
