@@ -228,3 +228,58 @@ fn a_restored_section_keeps_its_spin_and_fixed_bodies_refuse_it() {
     w.spawn(&ground(), [0.0, 300.0], 0.0).unwrap();
     assert!(w.set_angular_velocity(&ground().id, 1.0).is_err());
 }
+
+#[test]
+fn a_body_spawned_at_a_reported_angle_reports_it_back_exactly() {
+    // Angles as a turning body reports them, across the circle. Spawned plainly, some come
+    // back an ulp off; through `angle_to_restore`, every one comes back bit for bit.
+    let (mut plain_off, mut checked) = (0u32, 0u32);
+    for i in 0..2000u16 {
+        let mut sim = DynamicsWorld::new(Settings::default()).unwrap();
+        let start = (f32::from(i) - 1000.0) * 0.003_141_7;
+        sim.spawn_compound(&ell(), [0., 0.], start).unwrap();
+        let saved = sim.state("chunk-7-12").unwrap().rotation;
+        sim.remove("chunk-7-12");
+        sim.spawn_compound(&ell(), [0., 0.], saved).unwrap();
+        plain_off +=
+            u32::from(sim.state("chunk-7-12").unwrap().rotation.to_bits() != saved.to_bits());
+        sim.remove("chunk-7-12");
+        let at = DynamicsWorld::angle_to_restore(saved);
+        assert!((at - saved).abs() <= 1e-6, "{saved} -> {at}");
+        sim.spawn_compound(&ell(), [0., 0.], at).unwrap();
+        let back = sim.state("chunk-7-12").unwrap().rotation;
+        assert_eq!(back.to_bits(), saved.to_bits(), "{saved} came back {back}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2000);
+    assert!(
+        plain_off > 0,
+        "the plain round trip is the case this covers"
+    );
+    // A turning body's rotation, made by the solver rather than by a spawn: saved through
+    // `savable_angle`, it loads and reports that angle back exactly, every tick.
+    let mut sim = DynamicsWorld::new(Settings::default()).unwrap();
+    sim.spawn_compound(&ell(), [0., 0.], 0.3).unwrap();
+    sim.set_angular_velocity("chunk-7-12", 2.7).unwrap();
+    let mut adjusted = 0u32;
+    for _ in 0..600 {
+        sim.step();
+        let reported = sim.state("chunk-7-12").unwrap().rotation;
+        let saved = DynamicsWorld::savable_angle(reported);
+        assert!((saved - reported).abs() <= 1e-6, "{reported} -> {saved}");
+        adjusted += u32::from(saved.to_bits() != reported.to_bits());
+        let mut fresh = DynamicsWorld::new(Settings::default()).unwrap();
+        fresh
+            .spawn_compound(&ell(), [0., 0.], DynamicsWorld::angle_to_restore(saved))
+            .unwrap();
+        let back = fresh.state("chunk-7-12").unwrap().rotation;
+        assert_eq!(back.to_bits(), saved.to_bits(), "{saved} came back {back}");
+        assert_eq!(
+            DynamicsWorld::savable_angle(back).to_bits(),
+            saved.to_bits()
+        );
+    }
+    assert!(adjusted > 0, "a turning body reaches angles no spawn makes");
+    assert!(DynamicsWorld::angle_to_restore(f32::NAN).is_nan());
+    assert_eq!(DynamicsWorld::angle_to_restore(0.0), 0.0);
+}

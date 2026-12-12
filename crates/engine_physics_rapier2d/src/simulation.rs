@@ -21,6 +21,29 @@ impl Default for Settings {
         }
     }
 }
+/// How many `f32` steps each way [`DynamicsWorld::angle_to_restore`] searches.
+pub const RESTORE_ULPS: u32 = 8;
+
+/// A spawn angle the solver reports back as exactly `saved`, nearest first; `Some(saved)` for
+/// non-finite input, which spawning refuses anyway.
+fn spawn_angle_for(saved: f32) -> Option<f32> {
+    let reported = |a: f32| Rotation::new(a).angle();
+    if !saved.is_finite() || reported(saved) == saved {
+        return Some(saved);
+    }
+    let (mut up, mut down) = (saved, saved);
+    for _ in 0..RESTORE_ULPS {
+        up = up.next_up();
+        down = down.next_down();
+        for a in [up, down] {
+            if reported(a) == saved {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyState {
     pub position: [f32; 2],
@@ -249,6 +272,33 @@ impl DynamicsWorld {
         }
         true
     }
+    /// The angle to spawn a body at so that [`Self::state`] reports `saved` back exactly.
+    ///
+    /// The solver keeps a rotation as a unit complex number, so an angle read from a body and
+    /// spawned again can come back an ulp or two off, and a save loaded and saved again would
+    /// differ. This tries `saved`, then its neighbouring `f32`s nearest first (at most
+    /// [`RESTORE_ULPS`] each way), for one the solver turns back into `saved`. It returns
+    /// `saved` when none does, and non-finite input unchanged. An angle from
+    /// [`Self::savable_angle`] always has one.
+    #[must_use]
+    pub fn angle_to_restore(saved: f32) -> f32 {
+        spawn_angle_for(saved).unwrap_or(saved)
+    }
+
+    /// The angle to save for a body that reports `reported`: `reported` itself when a body
+    /// can be spawned to report it again ([`Self::angle_to_restore`]), otherwise the angle a
+    /// body spawned at `reported` reports. A turning body's rotation is not always one a spawn
+    /// can make; saving this instead keeps load-then-save byte for byte, and loads the same
+    /// body either way.
+    #[must_use]
+    pub fn savable_angle(reported: f32) -> f32 {
+        if spawn_angle_for(reported).is_some() {
+            reported
+        } else {
+            Rotation::new(reported).angle()
+        }
+    }
+
     pub fn state(&self, id: &str) -> Option<BodyState> {
         let b = self.world.bodies.get(self.entries.get(id)?.body)?;
         let k = self.settings.pixels_per_metre;

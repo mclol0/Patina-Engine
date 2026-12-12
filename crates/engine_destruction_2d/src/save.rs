@@ -76,7 +76,8 @@ impl SideView2d {
                     pieces,
                     settled,
                     position: s.position,
-                    rotation: s.rotation,
+                    // An angle a load can give back exactly.
+                    rotation: DynamicsWorld::savable_angle(s.rotation),
                     velocity: if settled { [0.0; 2] } else { s.velocity },
                     angular_velocity: if settled { 0.0 } else { s.angular_velocity },
                 });
@@ -206,7 +207,13 @@ impl SideView2d {
                 body.velocity = sec.velocity;
             }
             world
-                .spawn_compound(&body, sec.position, sec.rotation)
+                // Spawned so the body reports the saved angle back: a loaded game saves to
+                // the same bytes.
+                .spawn_compound(
+                    &body,
+                    sec.position,
+                    DynamicsWorld::angle_to_restore(sec.rotation),
+                )
                 .map_err(|e| solver_refused(&id, e))?;
             let state = if sec.settled {
                 world.set_fixed_pair_contacts(&id, false);

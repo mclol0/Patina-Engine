@@ -308,7 +308,7 @@ impl Joint2d {
 #[cfg(feature = "solver")]
 mod simulation;
 #[cfg(feature = "solver")]
-pub use simulation::{BodyState, DynamicsWorld, Pair2d, RayHit2d, Settings};
+pub use simulation::{BodyState, DynamicsWorld, Pair2d, RESTORE_ULPS, RayHit2d, Settings};
 
 /// Bodies one world may hold, authored and engine-made together.
 pub const MAX_BODIES: u32 = 4096;
