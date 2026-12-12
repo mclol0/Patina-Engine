@@ -1247,10 +1247,21 @@ impl StudioState {
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
+        // A behavior's script is known when Studio holds it, as Play checks.
+        let documents = &self.scripts.documents;
+        let held = |rel: &str| documents.contains_key(rel);
         #[cfg(target_family = "wasm")]
         {
-            self.problems =
+            let mut problems =
                 engine_scene::validate_scene(&self.doc, &self.registry, &self.prefabs, &refs);
+            engine_scene::preview::missing_script_problems(
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+                &held,
+                &mut problems,
+            );
+            self.problems = problems;
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -1265,6 +1276,7 @@ impl StudioState {
                 &self.registry,
                 &self.prefabs,
                 &refs,
+                &held,
                 &mut self.import_checks,
             );
         }

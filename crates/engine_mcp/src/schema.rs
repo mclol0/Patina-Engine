@@ -197,7 +197,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_validate",
-            description: "List the scene's problems exactly as Studio's Problems panel does: built-in and starter checks (missing prefabs, unregistered components, map bounds, Player Spawn, patrols) and project asset checks (broken imported sprites and tilemaps, missing LDtk sprite PNGs). Validates the open scene including unsaved edits.",
+            description: "List the scene's problems exactly as Studio's Problems panel does: built-in and starter checks (missing prefabs, missing scripts, unregistered components, map bounds, Player Spawn, patrols) and project asset checks (broken imported sprites and tilemaps, missing LDtk sprite PNGs). Validates the open scene including unsaved edits.",
             access: Access::Read,
             input: none.clone(),
         },

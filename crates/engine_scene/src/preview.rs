@@ -102,6 +102,74 @@ pub struct ValidationProblem {
     pub entity: Option<SceneEntityId>,
     /// Optional asset/prefab path associated with the issue.
     pub asset_ref: Option<String>,
+    /// Stable code for a problem an agent or tool may act on, such as [`SCRIPT_MISSING`];
+    /// `None` for problems identified by their message only.
+    pub code: Option<&'static str>,
+}
+
+/// Problem code: an entity's `patina.behavior` names a script the project does not have, so
+/// Play and export refuse the scene. `asset_ref` is the script's path.
+pub const SCRIPT_MISSING: &str = "scene.script_missing";
+
+/// One [`SCRIPT_MISSING`] error for each entity whose behavior script, resolved through its
+/// prefab as Play resolves it, `has_script` does not know. An entity's host decides what a known
+/// script is (Studio: its open scripts or a project file; MCP: a project file). A path outside
+/// the project is left to the component's own validation, which already reports it. Reports
+/// only; nothing is refused or changed.
+pub fn missing_script_problems(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    has_script: &dyn Fn(&str) -> bool,
+    out: &mut Vec<ValidationProblem>,
+) {
+    const BEHAVIOR: &str = "patina.behavior";
+    let default = registry.get(BEHAVIOR).and_then(|d| {
+        (d.default_json)()
+            .get("asset")
+            .and_then(|a| a.as_str().map(str::to_owned))
+    });
+    for (&id, rec) in &doc.entities {
+        let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
+            continue; // Reported by the built-in validator.
+        };
+        let Some(behavior) = resolved.get(BEHAVIOR) else {
+            continue;
+        };
+        let asset = match behavior.get("asset") {
+            Some(serde_json::Value::String(asset)) => asset.clone(),
+            // What Play falls back to.
+            None => match &default {
+                Some(asset) => asset.clone(),
+                None => continue,
+            },
+            Some(_) => continue, // Not a path: the component's validation reports it.
+        };
+        if !asset.is_empty() && crate::project_path::validate_rel(&asset).is_err() {
+            continue; // Outside the project: the component's validation reports it.
+        }
+        if !asset.is_empty() && has_script(&asset) {
+            continue;
+        }
+        let message = if asset.is_empty() {
+            format!(
+                "Entity #{} has a behavior with no script, so Play and export refuse this map. Choose a `.pscript` for it in the Inspector.",
+                id.0
+            )
+        } else {
+            format!(
+                "Entity #{}'s script `{asset}` is missing, so Play and export refuse this map. Restore or create it, or choose another script in the Inspector.",
+                id.0
+            )
+        };
+        out.push(ValidationProblem {
+            severity: ProblemSeverity::Error,
+            message,
+            entity: Some(id),
+            asset_ref: Some(asset),
+            code: Some(SCRIPT_MISSING),
+        });
+    }
 }
 
 /// Pluggable validator interface allowing games (like Keepkin) to add domain rules
@@ -134,6 +202,7 @@ impl SceneValidator for BuiltInSceneValidator {
                 && prefabs.get(pid).is_none()
             {
                 out.push(ValidationProblem {
+                    code: None,
                     severity: ProblemSeverity::Error,
                     message: format!("Entity {} references missing prefab `{pid}`", id.0),
                     entity: Some(id),
@@ -149,6 +218,7 @@ impl SceneValidator for BuiltInSceneValidator {
                             Some(desc) => {
                                 if let Err(err) = desc.validate_object(val) {
                                     out.push(ValidationProblem {
+                                        code: None,
                                         severity: ProblemSeverity::Error,
                                         message: err.to_string(),
                                         entity: Some(id),
@@ -157,6 +227,7 @@ impl SceneValidator for BuiltInSceneValidator {
                                 }
                             }
                             None => out.push(ValidationProblem {
+                                code: None,
                                 severity: ProblemSeverity::Error,
                                 message: format!(
                                     "Entity {} uses unregistered component `{comp_id}`",
@@ -169,6 +240,7 @@ impl SceneValidator for BuiltInSceneValidator {
                     }
                 }
                 Err(err) => out.push(ValidationProblem {
+                    code: None,
                     severity: ProblemSeverity::Error,
                     message: err.to_string(),
                     entity: Some(id),

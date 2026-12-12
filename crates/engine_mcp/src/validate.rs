@@ -23,18 +23,25 @@ pub(crate) fn scene_problems(
         registry,
         prefabs,
         &[&StarterSceneValidator],
+        // MCP holds no script drafts: a script is known when its file is in the project.
+        &|_| false,
         checks,
     )
 }
 
 /// One problem as JSON: entity IDs are decimal strings, as in every other tool.
+/// A problem with a stable code (`engine_scene::preview::SCRIPT_MISSING`) carries it as `code`.
 pub(crate) fn problem_json(p: &ValidationProblem) -> Value {
-    json!({
+    let mut out = json!({
         "severity": p.severity.as_str(),
         "message": p.message,
         "entity": p.entity.map(|id| id.0.to_string()),
         "asset_ref": p.asset_ref,
-    })
+    });
+    if let Some(code) = p.code {
+        out["code"] = json!(code);
+    }
+    out
 }
 
 pub(crate) fn report(problems: &[ValidationProblem], revision: u64) -> Value {

@@ -155,16 +155,36 @@ impl ImportChecks {
 /// (Studio passes its registered validators, by default
 /// [`engine_scene::starter::StarterSceneValidator`]), then, when the scene belongs to a project
 /// at `root`, [`asset_problems`]. MCP's `scene_validate` calls this too.
+///
+/// A behavior's script is known when the host holds it (`held_script`: Studio's open scripts,
+/// none in MCP) or it is a regular file in the project at `root`; any other is reported missing
+/// ([`engine_scene::preview::SCRIPT_MISSING`]).
 pub fn scene_problems(
     root: Option<&Path>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     validators: &[&dyn SceneValidator],
+    held_script: &dyn Fn(&str) -> bool,
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
-    if let Some(root) = root.filter(|r| r.exists()) {
+    let root = root.filter(|r| r.exists());
+    let has_script = |rel: &str| {
+        held_script(rel)
+            || root.is_some_and(|root| {
+                engine_scene::project_path::confined_join(root, rel)
+                    .is_ok_and(|full| full.is_file())
+            })
+    };
+    engine_scene::preview::missing_script_problems(
+        doc,
+        registry,
+        prefabs,
+        &has_script,
+        &mut problems,
+    );
+    if let Some(root) = root {
         asset_problems(root, doc, registry, prefabs, checks, &mut problems);
     }
     problems
@@ -200,6 +220,7 @@ pub fn asset_problems(
         };
         if let Some((source, Some(error))) = reference {
             out.push(ValidationProblem {
+                code: None,
                 severity: ProblemSeverity::Warning,
                 message: format!("Entity #{} cannot draw `{source}`: {error}", id.0),
                 entity: Some(id),
@@ -222,6 +243,7 @@ pub fn asset_problems(
                 && engine_scene::project_path::find_project_png(root, stem, false).is_none()
             {
                 out.push(ValidationProblem {
+                    code: None,
                     severity: ProblemSeverity::Warning,
                     message: format!(
                         "{ident} (#{}) references missing {what} `{stem}.png` under `{}`.",
