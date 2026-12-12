@@ -504,12 +504,13 @@ fn missing_files(
 }
 
 /// One [`STRUCTURE_UNUSABLE`] problem when entity `id`'s `resolved` `engine.destructible`
-/// names a cooked structure file, and no recipe, that the check Studio's Play, MCP's
-/// `debug_session` and export stand it with refuses ([`ImportChecks::structure`]). That check
-/// reads the file confined to the project and bounded by its cap, from its metadata first, so
-/// an oversized file is not read; with no recipe every error it can give is about the file. The
-/// problem carries the first error, as export reports it. Settings that do not read, an
-/// uncooked destructible and a recipe are left to the component's own checks.
+/// names a cooked structure file that the check Studio's Play, MCP's `debug_session` and export
+/// stand it with refuses ([`ImportChecks::structure`]). That check refuses a recipe set as well
+/// (`destruction.source_conflict`) before it reads the file; otherwise it reads the file
+/// confined to the project and bounded by its cap, from its metadata first, so an oversized
+/// file is not read, and every error it can give is about the file. The problem carries the
+/// first error, as export reports it. Settings that do not read, an uncooked destructible and a
+/// recipe alone are left to the component's own checks.
 #[cfg(feature = "destruction")]
 fn structure_file(
     id: engine_scene::SceneEntityId,
@@ -522,7 +523,7 @@ fn structure_file(
     let Some(d) = resolved
         .get(destruction::COMPONENT)
         .and_then(|v| serde_json::from_value::<Destructible>(v.clone()).ok())
-        .filter(|d| d.recipe.is_none() && !d.structure.is_empty())
+        .filter(|d| !d.structure.is_empty())
     else {
         return;
     };
