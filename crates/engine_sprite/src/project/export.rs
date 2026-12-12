@@ -626,6 +626,19 @@ fn prepare(
                     .checked_add(1)
                     .ok_or("too many destructibles to export")?;
             }
+            if name == DESTRUCTIBLE_PLACE
+                && let Some(transform) = registry.get(name)
+            {
+                // The game places the entity as Studio's Play does, through the registry's
+                // judgement of the resolved transform, so a transform Play refuses is refused
+                // here in the registry's words rather than shipped to a game that cannot load.
+                transform.validate_object(value).map_err(|e| {
+                    format!(
+                        "Scene entity {} has an engine.transform the game cannot place: {e}",
+                        record.id.0
+                    )
+                })?;
+            }
             if name == "engine.tweens" {
                 // Clips play in the game through the same tween host as Studio's Play; a
                 // clip's targets are checked when it plays, and a failure is reported there.
