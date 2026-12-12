@@ -901,3 +901,51 @@ fn the_view_record_bytes_are_pinned() {
     assert_eq!(SideViewSave::decode(&bytes).unwrap(), record);
 }
 const VIEW_GOLDEN: &str = "50445631012a00000000000000030000000000000001000000020000000300000004000000010000c03f000000c00000803e000000000000000000000000010000000100000009000000010000000b000000";
+
+#[test]
+fn an_island_too_big_for_one_body_falls_as_touching_slabs() {
+    // A 10 m by 5 m panel of 400 pieces, more than one compound body holds (256).
+    let panel = CookSpec {
+        recipe: Recipe::Grid {
+            size_m: [10.0, 5.0, 0.2],
+            cells: [20, 20, 1],
+        },
+        material: MaterialPreset::Wood,
+        origin: [0.0; 3],
+    }
+    .cook(StructureId(11))
+    .unwrap();
+    let roomy = Budgets {
+        active_bodies: Some(256),
+        analysis_units_per_tick: 4096,
+    };
+    let mut g = Game::new(&panel, roomy);
+    let island: Vec<PieceId> = panel
+        .pieces
+        .iter()
+        .filter(|p| p.role == Role::Structural)
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(island.len(), 400);
+    g.view
+        .apply(
+            &mut g.world,
+            &[JournalEvent::Detached {
+                tick: 1,
+                structure: StructureId(11),
+                island: island.clone(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(g.view.active(), 2, "cut in two slabs");
+    assert!(
+        island
+            .iter()
+            .all(|p| g.view.state(*p) == Some(PieceState::Falling))
+    );
+    for _ in 0..1200 {
+        g.world.step();
+        g.view.tick(&mut g.world).unwrap();
+    }
+    assert_eq!((g.view.active(), g.view.rubble()), (0, 2));
+}

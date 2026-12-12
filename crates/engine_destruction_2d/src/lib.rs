@@ -581,13 +581,23 @@ impl SideView2d {
                     world.remove(&self.piece_body(*p));
                     self.state.insert(*p, PieceState::Gone);
                 }
-            } else if self.has_slot() {
-                self.fall(world, &island)?;
             } else {
-                for p in &island {
-                    self.state.insert(*p, PieceState::Waiting);
+                // An island too big for one body comes loose as touching slabs.
+                let sections = engine_destruction::split_island(
+                    &island,
+                    engine_physics_rapier2d::MAX_COMPOUND_PARTS,
+                    |p| self.pieces[&p].centre_m,
+                );
+                for section in sections {
+                    if self.has_slot() {
+                        self.fall(world, &section)?;
+                    } else {
+                        for p in &section {
+                            self.state.insert(*p, PieceState::Waiting);
+                        }
+                        self.waiting.push_back(section);
+                    }
                 }
-                self.waiting.push_back(island);
             }
         }
         Ok(())

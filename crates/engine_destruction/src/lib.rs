@@ -30,6 +30,7 @@ pub mod journal;
 pub mod material;
 pub mod model;
 pub mod preset;
+pub mod sections;
 mod vector;
 
 pub use cook::{CookSpec, Recipe};
@@ -41,3 +42,4 @@ pub use journal::{BondWear, DIFF_VERSION, DamageKind, JournalEvent, SaveDiff};
 pub use material::{Material, MaterialPreset};
 pub use model::{BondDef, Issue, PieceDef, PieceShape, Role, StructureDef};
 pub use preset::{Budgets, Preset};
+pub use sections::split_island;
