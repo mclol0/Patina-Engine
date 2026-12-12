@@ -1,6 +1,6 @@
 # Structural destruction (optional)
 
-Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn from each destructible's own art (boxes where there is none). Games built on the `engine` feature `destruction-2d` run and draw it (the `breaking_wall` sample); Studio's game export does not wire it yet. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
+Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails, drops and settles sections in Studio's Play and MCP's `debug_session`, drawn from each destructible's own art (boxes where there is none). Games built on the `engine` feature `destruction-2d` run and draw it (the `breaking_wall` sample), and Studio's and MCP's shared game export carries 2D destructibles into exported games with a player built with it ("Exported games" below). This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
 
 **Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
 1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates. See [the 3D rigid-body gates](#3d-rigid-body-gates): as specified, determinism failed, then passed after the fix in our boundary.
@@ -258,7 +258,7 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
     Mutation: with damage ignoring reach, three of these fail.
   - `crates/engine_editor/src/destruction_panel.rs`: the inspector check equals the shared check and follows undo. A cook and a test hit change nothing but the recipe.
   - Fixtures are in `testdata/destruction/`: the 6 m floor on four corner pillars (valid), and on one corner pillar (`destruction.overloaded_at_rest`).
-- **Export:** an exported game does not run destruction yet. Export refuses a scene with `engine.destructible` with the same unsupported-component message as any component the player does not run.
+- **Export:** see "Exported games" under the side view.
 
 ## Side view on the 2D solver (2D A, in progress)
 
@@ -387,7 +387,65 @@ The counts were taken on Vulkan llvmpipe (Mesa 26.2.4, LLVM 22.1.2). The game re
 
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
-- Studio's game export running destruction (games use the `engine` feature directly for now).
+- the export gaps listed under "Exported games" below.
+
+### Exported games (2D, hub #2621)
+
+Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with at least one `engine.destructible` exports with the **destruction player**, `authored_scene_destruction`. Every other scene keeps the plain `authored_scene` player. `player_for_scene` names the choice; `template_for_scene` locates that player. No MCP tool or argument was added.
+
+- **What it runs:** the plain player's code (`#[path]` to `authored_scene.rs`), plus, with `destruction-2d`:
+  - `DynamicsPlugin`, `Destruction2dPlugin` and `DestructionSpritesPlugin`;
+  - each destructible stood by `destruction2d::start` when the scene is instantiated, before its first fixed tick, as in Studio's Play and MCP's `debug_session`;
+  - the preset's 1% blast push.
+
+  The runtime, art crops, push, counts, caps, materials and solver are the engine feature's, unchanged.
+- **Art that loads later:** only drawing waits for art. `destruction2d::take_loaded_art` takes a destructible's sprite once its image has loaded, and the player calls it each frame for up to 600 frames. The simulation, and every digest, is the same whenever the art arrives.
+- **Not actors:** destructibles are left out of the actors the arrow keys drive and Tab selects.
+- **Before (reproduced over stdio):** `scene_export` refused a scene with `engine.destructible` and wrote nothing. The message was "Scene entity 1 uses engine.destructible, which needs a game-specific engine entry point." It did this for Web dry runs, Web exports and Linux dry runs. A Linux export stopped earlier, at `player_unavailable`. The same scene without the component exported.
+- **Players:**
+  - The Web player is found at `player-destruction/` in the SDK, `target/web-dist/authored_scene_destruction`, or `PATINA_WEB_PLAYER_DESTRUCTION`.
+  - The native player is found at `player/patina-player-destruction`, the built example, or `PATINA_NATIVE_PLAYER_DESTRUCTION`. Its file name must end in `destruction`.
+  - The SDK bundle and `release.yml` package both players.
+- **Refusals (nothing written, dry run and export alike):**
+  - a destructible the game could not stand. Export runs the check Studio's inspector, Play and MCP use (`engine_scene::destruction::cooked`) and names the first error: uncooked (`destruction.not_cooked`, the component's defaults), a recipe that does not cook, a structure overloaded at rest, or no `engine.transform`;
+  - a destructible from a cooked `structure` file. A Web game has no file system for it; give it a recipe instead;
+  - a destructible scene with the plain player, which would stand unrun;
+  - a scene without destructibles with the destruction player;
+  - a destructible in a build of export without `engine_sprite`'s `destruction` feature. Studio and patina-mcp enable it; no player does.
+- **Cost:**
+  - The export's dry run counts the destruction player in `estimated_bytes`.
+  - The plan has no field for "destruction on" or a destructible count. `warnings` would turn `ready` off, so the cost is not stated there. Adding a field needs a tools/list budget decision (asked on the hub).
+  - Measured on Homebase, `xtask web-build` default profile: the destruction player's Wasm is 18,660,618 bytes raw, 2,735.1 KB Brotli. The plain player is 14,982,160 bytes, 2,147.5 KB Brotli.
+- **Off gate:** the plain player is unchanged.
+  - Rebuilt from HEAD and with this change, its Wasm is the same 14,982,160 bytes. Its JS is byte-identical.
+  - The 19 bytes that differ are panic-location line numbers in `authored_scene.rs`, which moved down.
+  - With the plain player's features, `cargo tree` shows no `engine_destruction` on native or `wasm32`, and `tools/check_destruction_off.sh` passes.
+- **Proof:**
+  - `engine_mcp` `a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_alike` (stub players):
+    - the MCP dry run is ready and counts the destruction player;
+    - MCP's export carries it and not the plain player;
+    - with Studio's registry and prefabs, `player_for_scene` picks the destruction player for this scene and the plain one without destructibles;
+    - Studio's `export_scene` returns a receipt equal to MCP's, with the same files and sha256, and an equal plan;
+    - every refusal above is checked in Studio's export and dry run, and the uncooked and structure-file ones over MCP too; the project's files are unchanged after them all.
+
+    Mutation: with the stand check ignored, the test fails.
+  - `engine` `art_that_arrives_after_destruction_starts_is_drawn_without_changing_the_simulation`: art arriving mid-collapse is drawn from then on, and the digest, sections and drawn pieces equal a run whose art was there from the start.
+  - `tools/export_verify` `wall`: a 4 m brick wall on a 40 m rock slab, built and exported through MCP.
+    - **Native (real player):** `--smoke-hit 1,100,90,explosive,60000` with `--smoke-ticks 600` gives destruction digest `0xf3a52dd6e81add87`: 180 intact, 0 falling, 70 rubble. The digest is identical at 1,200 ticks (settled) and on repeat runs. It equals MCP `debug_session` running the same hit for the same ticks.
+    - **Browser:** `wall.mjs` checks the exported Web game in Chromium. On WebGPU and on WebGL2 (SwiftShader), the wall stands drawn from its own art (5,333 brick, 2,859 mortar pixels) on the slab (3,840 rock pixels), with no GPU errors.
+    - CI's `browser-2d` job runs both.
+  - `tools/distribution/bundle.py` `verify` (release CI) exports the wall through the installed SDK's `patina-mcp` with no player overrides:
+    - the Web export must carry the bundled destruction player byte for byte;
+    - the desktop export must run the bundled native player to the pinned digest.
+
+    This was run here against a staged SDK layout, not a release archive.
+- **Unproven or not built:**
+  - **Breaking in a browser:** nothing in a plain exported game hits a destructible. There is no script verb for hits, so breaking in the browser is not shown. It is proven natively with `--smoke-hit` and in MCP's `debug_session`.
+  - **Not carried:** cooked structure files and game saves of destruction state.
+  - **Not tested:**
+    - macOS and Windows exports (Linux only here);
+    - a release-profile size;
+    - the release job's bundle verify, which has not run on a tag yet.
 
 ## Command shapes (Studio and MCP)
 
@@ -442,7 +500,7 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
     - The record's golden bytes were written independently with Python `struct`; native and `wasm32-wasip1` agree.
   - **Exactness:** a section restored in mid-fall is not bit for bit the unsaved continuation, because the solver's contact caches are not saved. Rubble poses can differ slightly.
   - `DynamicsWorld::set_angular_velocity` was added to the 2D seam for the spin.
-- **Not wired yet:** the runtime (`Destruction2d`), game saves (`engine_save` sections), Studio and MCP do not write or read these records yet. They come with the exported-game wiring.
+- **Wired since:** a running `Destruction2d` writes and reads these records inside its game-save record (`PDR1`, "Game saves" above), which a game keeps in its `engine_save` state. MCP's `save_archive` reads and edits archives carrying it. Studio's Play and MCP's `debug_session` have no game-save slots. The exported player does not save destruction state ("Exported games").
 - **Not built yet:** the 3D `settled` record (it needs the 3D transform seam) and the journal tail with resume-after-ack (it comes with Phase 4 networking).
 
 ## Render seam (Antigravity's debris proof, hub #2581)

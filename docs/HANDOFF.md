@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-59.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618).
+- **Current: destruction Phase 1 (hub #2587), items 42-60.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -670,6 +670,35 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - MCP's capture is CPU raster and submits no GPU draws.
       - No batching fix was needed; pins, counts and the draw path are unchanged.
     - **Still unmeasured:** GPU frame time and the 60 fps p99 gate, weak devices, aarch64, Safari and physical hardware.
+
+60. **Destruction: Studio and MCP game export runs 2D destruction (hub #2621).**
+    - **Before:** reproduced over stdio. The shared export refused `engine.destructible` ("needs a game-specific engine entry point") and wrote nothing.
+    - **What:**
+      - A second player, `authored_scene_destruction` (the plain player's code plus `destruction-2d`), runs the engine feature's runtime, art crops and preset push, unchanged.
+      - Destructibles stand at instantiation, before the first fixed tick, as in Studio's Play and MCP. Art that loads later is taken by the new `destruction2d::take_loaded_art`; only drawing waits. Destructibles are not drivable actors.
+      - `template_for_scene` (`player_for_scene` names the choice) picks the player; Studio's Export window and `scene_export` both call it. No MCP tool or argument was added.
+      - Export refuses with the same stand check Studio and MCP use (`cooked`), before writing anything:
+        - a destructible that would not stand (uncooked, bad recipe, overloaded, no transform);
+        - a cooked structure file;
+        - a mismatched player either way.
+
+        The check is `engine_sprite`'s `destruction` feature, enabled by Studio and MCP only.
+      - The SDK bundle and `release.yml` ship both players. `bundle.py verify` exports and breaks the wall through the installed SDK.
+    - **Off gate:** the plain player is the same size and its JS is identical; only 19 panic-line bytes differ. `cargo tree` shows no destruction crate. `check_destruction_off.sh` passes.
+    - **Proof:**
+      - MCP/Studio parity test: equal receipt and plan, Studio's own player choice, every refusal, refusals change nothing. A mutation that ignores the stand check fails it.
+      - Engine test: late art is drawn without changing the digest.
+      - Native (real exported player): the `export_verify` `wall` game breaks and settles to digest `0xf3a52dd6e81add87` at tick 600, the same as MCP `debug_session`. Repeat runs and 1,200 ticks give the same digest.
+      - Browser: the exported Web game draws the wall on WebGPU and WebGL2 (Chromium, SwiftShader).
+      - CI runs these in `browser-2d`.
+    - **Review:** an independent review of the diff, with adversarial verification, found seven issues; all are fixed above. They were: the stand check, the start tick, actors, smoke counts, one stale doc line, a test gap and a bundle-verify gap.
+    - **Unproven:**
+      - breaking inside a browser (no in-game hit verb);
+      - cooked structure files and destruction saves in exports;
+      - macOS/Windows exports;
+      - a release-profile size;
+      - the release job's bundle verify on a real tag;
+      - a plan field for the destruction cost, which needs a tools/list decision (asked Peter).
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
