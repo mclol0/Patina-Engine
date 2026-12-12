@@ -46,8 +46,8 @@ impl Reference {
     }
 }
 type Key = (PathBuf, String, Option<(u32, bool)>);
-type Stamp = Option<(SystemTime, u64)>;
-fn stamp(file: &Path) -> Stamp {
+pub(super) type Stamp = Option<(SystemTime, u64)>;
+pub(super) fn stamp(file: &Path) -> Stamp {
     let m = fs::metadata(file).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
@@ -55,10 +55,10 @@ fn stamp(file: &Path) -> Stamp {
 /// A file changed this recently may change again within its timestamp's resolution without
 /// its size changing, or may have been written while it was being read, so a stamp taken
 /// then cannot prove the file unchanged later.
-const SETTLE: Duration = Duration::from_secs(2);
+pub(super) const SETTLE: Duration = Duration::from_secs(2);
 
 /// Whether every stamp in `files` is old enough, at `read_at`, to detect the next change.
-fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
+pub(super) fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
     files.iter().all(|(_, t)| match t {
         Some((modified, _)) => read_at
             .duration_since(*modified)

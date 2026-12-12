@@ -665,6 +665,22 @@ fn compute_region_foot_pivot(
     }
 }
 
+/// When an external texture was last loaded or looked for, and what to watch for changes.
+struct ExternalProbe {
+    /// The PNG and its `.json` sheet, as stamped when read.
+    files: Vec<(PathBuf, imported::Stamp)>,
+    /// Whether the stamps can show the next change (see [`imported::SETTLE`]).
+    settled: bool,
+    /// No file was found; look for it again from time to time.
+    missing: bool,
+    checked: std::time::Instant,
+}
+
+/// How often a loaded external texture's files are checked for edits.
+const EXTERNAL_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often a texture that was not found is looked for again (a project search).
+const EXTERNAL_MISSING_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct ExternalTextureGpu {
     bind_group: wgpu::BindGroup,
     width: u32,
@@ -912,6 +928,10 @@ pub struct WgpuViewportRenderer {
     draw_runs: Vec<(Option<String>, Range<u32>)>,
     imports: imported::Cache,
     external_textures: HashMap<String, Option<ExternalTextureGpu>>,
+    /// Reload bookkeeping for the `{scope}::{name}` entries of `external_textures`.
+    external_probes: HashMap<String, ExternalProbe>,
+    /// The project or scene the external textures were loaded for.
+    external_scope: String,
 }
 
 impl WgpuViewportRenderer {
@@ -1084,6 +1104,8 @@ impl WgpuViewportRenderer {
             draw_runs: Vec::with_capacity(16),
             imports: Default::default(),
             external_textures: HashMap::new(),
+            external_probes: HashMap::new(),
+            external_scope: String::new(),
         }
     }
 
@@ -1119,8 +1141,16 @@ impl WgpuViewportRenderer {
         #[cfg(target_arch = "wasm32")]
         let scope_prefix = String::from("wasm");
 
+        // Textures of a project or scene no longer open would otherwise stay on the GPU (and
+        // their pixels in memory) for the rest of the session. Imports manage their own.
+        if self.external_scope != scope_prefix {
+            self.external_textures
+                .retain(|k, _| k.starts_with("import/"));
+            self.external_probes.clear();
+            self.external_scope.clone_from(&scope_prefix);
+        }
         let key = format!("{scope_prefix}::{stem_or_rel}");
-        if !self.external_textures.contains_key(&key) {
+        if self.external_needs_load(&key) {
             #[cfg(not(target_arch = "wasm32"))]
             let resolved_file = {
                 let scene_dir = studio.scene_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1155,6 +1185,24 @@ impl WgpuViewportRenderer {
                 None
             };
 
+            let read_at = std::time::SystemTime::now();
+            let mut probe = ExternalProbe {
+                files: Vec::new(),
+                settled: true,
+                missing: resolved_file.is_none(),
+                checked: std::time::Instant::now(),
+            };
+            if let Some(png_path) = &resolved_file {
+                probe.files = [png_path.clone(), png_path.with_extension("json")]
+                    .into_iter()
+                    .map(|p| {
+                        let t = imported::stamp(&p);
+                        (p, t)
+                    })
+                    .collect();
+                probe.settled = imported::settled(&probe.files, read_at);
+            }
+            self.external_probes.insert(key.clone(), probe);
             let loaded = resolved_file.and_then(|png_path| {
                 let max_side = device.limits().max_texture_dimension_2d;
                 let (w, h, rgba) = decode_rgba_png(&png_path, max_side)?;
@@ -1164,7 +1212,7 @@ impl WgpuViewportRenderer {
                     .ok()
                     .and_then(|raw| AsepriteSheetMeta::parse(&raw, &rgba, w, h));
 
-                Some(self.upload_external(
+                let mut uploaded = self.upload_external(
                     device,
                     queue,
                     engine_assets::ImageAsset {
@@ -1174,7 +1222,13 @@ impl WgpuViewportRenderer {
                     },
                     visible_foot_pivot,
                     aseprite,
-                ))
+                );
+                // Only Aseprite sheets sample the pixels again (per-frame pivots); everything
+                // else needs just the GPU copy.
+                if uploaded.aseprite.is_none() {
+                    uploaded.rgba = Vec::new();
+                }
+                Some(uploaded)
             });
             self.external_textures.insert(key.clone(), loaded);
         }
@@ -1182,6 +1236,28 @@ impl WgpuViewportRenderer {
         self.external_textures
             .get(&key)
             .and_then(|opt| opt.as_ref().map(|_| key))
+    }
+
+    /// Whether the external texture `key` must be (re)loaded: never loaded, its PNG or sheet
+    /// changed on disk, or it was missing and is due to be looked for again.
+    fn external_needs_load(&mut self, key: &str) -> bool {
+        if !self.external_textures.contains_key(key) {
+            return true;
+        }
+        let Some(probe) = self.external_probes.get_mut(key) else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let every = if probe.missing {
+            EXTERNAL_MISSING_RECHECK
+        } else {
+            EXTERNAL_RECHECK
+        };
+        if now.duration_since(probe.checked) < every {
+            return false;
+        }
+        probe.checked = now;
+        probe.missing || !probe.settled || probe.files.iter().any(|(p, t)| imported::stamp(p) != *t)
     }
 
     fn upload_external(
@@ -3109,6 +3185,61 @@ mod external_png_tests {
         let tall = dir.path().join("tall.png");
         write_png(&tall, 1, 8193, png::BitDepth::Eight);
         assert!(decode_rgba_png(&tall, 8192).is_none());
+    }
+
+    /// Ages `key`'s probe past its recheck interval, as if time had passed.
+    fn age_probe(renderer: &mut WgpuViewportRenderer, key: &str) {
+        let probe = renderer.external_probes.get_mut(key).expect("probe");
+        probe.checked -= std::time::Duration::from_secs(5);
+    }
+
+    #[test]
+    fn external_textures_follow_the_files_and_the_open_project() {
+        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("art")).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(dir.path().to_path_buf());
+        studio.scene_path = dir.path().join("scenes/a.scene.json");
+        let hero = dir.path().join("art/hero.png");
+
+        // Missing: nothing to draw, but it is looked for again.
+        assert!(
+            renderer
+                .ensure_external_texture(device, queue, &studio, "../art/hero.png")
+                .is_none()
+        );
+        let key = format!("{}::../art/hero.png", dir.path().display());
+        write_png(&hero, 4, 4, png::BitDepth::Eight);
+        age_probe(&mut renderer, &key);
+        let got = renderer.ensure_external_texture(device, queue, &studio, "../art/hero.png");
+        assert_eq!(got.as_deref(), Some(key.as_str()));
+        let tex = renderer.external_textures[&key].as_ref().unwrap();
+        assert_eq!((tex.width, tex.height), (4, 4));
+        // A plain PNG keeps no CPU copy of its pixels.
+        assert!(tex.rgba.is_empty());
+
+        // Edited on disk: reloaded at the next check.
+        write_png(&hero, 8, 2, png::BitDepth::Eight);
+        age_probe(&mut renderer, &key);
+        renderer.ensure_external_texture(device, queue, &studio, "../art/hero.png");
+        let tex = renderer.external_textures[&key].as_ref().unwrap();
+        assert_eq!((tex.width, tex.height), (8, 2));
+
+        // Another project opened: the old project's textures are released.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join("scenes")).unwrap();
+        studio.files.project_root = Some(other.path().to_path_buf());
+        studio.scene_path = other.path().join("scenes/a.scene.json");
+        renderer.ensure_external_texture(device, queue, &studio, "../art/hero.png");
+        assert!(!renderer.external_textures.contains_key(&key));
+        assert!(!renderer.external_probes.contains_key(&key));
     }
 
     #[test]
