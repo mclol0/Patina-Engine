@@ -44,6 +44,7 @@ pub mod ibl;
 pub mod renderer3d;
 pub mod skinning;
 pub mod ssao;
+pub mod ssr;
 pub mod textures;
 
 pub use camera3d::{
@@ -97,6 +98,7 @@ pub use ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,
 };
+pub use ssr::{SSR_PREPASS_WGSL, SSR_TRACE_WGSL, Ssr3dFeature, SsrUniform3d};
 pub use textures::{
     PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,
     generate_riveted_metal_textures, heightfield_to_normal_rgba8,

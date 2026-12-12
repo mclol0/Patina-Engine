@@ -47,6 +47,7 @@ use crate::ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,
 };
+use crate::ssr::{SSR_PREPASS_WGSL, SSR_TRACE_WGSL, Ssr3dFeature, SsrUniform3d};
 use crate::textures::PbrTextureSet;
 
 /// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`13,312` bytes UBO).
@@ -291,6 +292,8 @@ pub enum DebugView3d {
     SpecularIbl,
     /// Live half-resolution bilateral-blurred Screen-Space Ambient Occlusion factor (`0..1`).
     Ssao,
+    /// Live half-resolution Screen-Space Reflection buffer (`Ssr3dFeature`).
+    Ssr,
 }
 
 impl DebugView3d {
@@ -304,6 +307,7 @@ impl DebugView3d {
             Self::ShadowCascades => 5.0,
             Self::SpecularIbl => 6.0,
             Self::Ssao => 7.0,
+            Self::Ssr => 0.0,
         }
     }
 
@@ -619,8 +623,16 @@ pub struct Scene3d {
     pub bloom_intensity: f32,
     /// World-space sampling radius in meters for [`Ssao3dFeature`] (default `0.80`).
     pub ssao_radius: f32,
-    /// Occlusion strength multiplier for [`Ssao3dFeature`] (`0.0` = neutral, default `1.40`).
+    /// Occlusion strength multiplier for [`Ssao3dFeature`] (`0.0` = neutral, default `1.15`).
     pub ssao_intensity: f32,
+    /// Maximum view-space raymarch distance in meters for [`Ssr3dFeature`] (default `14.0`).
+    pub ssr_max_distance: f32,
+    /// Reflection blend strength multiplier for [`Ssr3dFeature`] (`0.0` = off, default `0.85`).
+    pub ssr_intensity: f32,
+    /// Depth intersection thickness threshold in meters for [`Ssr3dFeature`] (default `0.65`).
+    pub ssr_thickness: f32,
+    /// Roughness cutoff above which surfaces skip SSR raymarching (default `0.55`).
+    pub ssr_max_roughness: f32,
     /// Live diagnostic/visualization mode (default [`DebugView3d::Lit`]).
     pub debug_view: DebugView3d,
     /// Optional custom Order-2 SH environment irradiance probe (`None` auto-projects from sky/sun/ground).
@@ -655,6 +667,10 @@ impl Default for Scene3d {
             bloom_intensity: 0.35,
             ssao_radius: 0.90,
             ssao_intensity: 1.15,
+            ssr_max_distance: 14.0,
+            ssr_intensity: 0.85,
+            ssr_thickness: 0.65,
+            ssr_max_roughness: 0.55,
             debug_view: DebugView3d::Lit,
             custom_sh_irradiance: None,
             skin_palette: SkinPalette3d::default(),
@@ -681,6 +697,8 @@ pub struct Renderer3dConfig {
     pub enable_shadows: bool,
     /// Whether [`Ssao3dFeature`] (half-res screen-space ambient occlusion) is registered and active.
     pub enable_ssao: bool,
+    /// Whether [`Ssr3dFeature`] (half-res screen-space reflections) is registered and active.
+    pub enable_ssr: bool,
     /// Whether [`CelOutline3dFeature`] (inverted-hull ink outlines) is registered and active.
     pub enable_cel_outlines: bool,
     /// Whether [`HdrBloom3dFeature`] (bright-extract + separable Gaussian bloom) is registered and active.
@@ -706,6 +724,7 @@ impl Default for Renderer3dConfig {
             shadow_map_size: 512,
             enable_shadows: true,
             enable_ssao: true,
+            enable_ssr: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 1,
@@ -736,6 +755,8 @@ pub struct Frame3dStats {
     pub shadows_enabled: bool,
     /// Whether the `Ssao3dFeature` half-res ambient occlusion pipeline ran.
     pub ssao_enabled: bool,
+    /// Whether the `Ssr3dFeature` half-res screen-space reflection pipeline ran.
+    pub ssr_enabled: bool,
     /// Whether the `CelOutline3dFeature` inverted-hull pass ran.
     pub cel_outlines_enabled: bool,
     /// Whether the `HdrBloom3dFeature` multi-pass bloom pipeline ran.
@@ -979,10 +1000,10 @@ pub struct TonemapUniform3d {
     pub bloom_intensity: f32,
     /// `1.0` to bypass filmic tonemapping for raw diagnostic views, `0.0` for normal lit output.
     pub debug_bypass: f32,
-    /// Explicit alignment padding.
-    pub _pad0: f32,
-    /// Explicit alignment padding.
-    pub _pad1: f32,
+    /// `1.0` when [`Ssr3dFeature`] reflection composite is active, `0.0` when disabled.
+    pub ssr_scale: f32,
+    /// `1.0` when [`DebugView3d::Ssr`] is active to visualize raw SSR buffer, `0.0` otherwise.
+    pub ssr_debug: f32,
     /// Explicit alignment padding.
     pub _pad2: f32,
 }
@@ -2082,7 +2103,7 @@ fn fs_bloom_blur(in: BlurVsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Declared HDR -> sRGB LDR tonemap shader with optional HDR bloom composite (`ShaderTier::WebGl2Compat`).
+/// Declared HDR -> sRGB LDR tonemap shader with optional HDR bloom & SSR composite (`ShaderTier::WebGl2Compat`).
 pub const TONEMAP_WGSL: &str = r#"
 struct TonemapUniform3d {
     exposure: f32,
@@ -2090,8 +2111,8 @@ struct TonemapUniform3d {
     mode: f32,
     bloom_intensity: f32,
     debug_bypass: f32,
-    _pad0: f32,
-    _pad1: f32,
+    ssr_scale: f32,
+    ssr_debug: f32,
     _pad2: f32,
 };
 
@@ -2099,6 +2120,7 @@ struct TonemapUniform3d {
 @group(0) @binding(1) var hdr_sampler: sampler;
 @group(0) @binding(2) var<uniform> params: TonemapUniform3d;
 @group(0) @binding(3) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(4) var ssr_tex: texture_2d<f32>;
 
 struct TmVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -2165,6 +2187,19 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
 fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
     let sample_rgba = textureSample(hdr_tex, hdr_sampler, in.uv);
     let bloom_rgb = max(textureSample(bloom_tex, hdr_sampler, in.uv).rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+    let ssr_sample = textureSample(ssr_tex, hdr_sampler, in.uv);
+    let ssr_rgb = max(ssr_sample.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+    let ssr_conf = clamp(ssr_sample.a, 0.0, 1.0) * params.ssr_scale;
+
+    if (params.ssr_debug > 0.5) {
+        let raw_ssr = clamp(ssr_rgb * ssr_conf, vec3<f32>(0.0), vec3<f32>(1.0));
+        let srgb_ssr = vec3<f32>(
+            linear_to_srgb_channel(raw_ssr.r),
+            linear_to_srgb_channel(raw_ssr.g),
+            linear_to_srgb_channel(raw_ssr.b),
+        );
+        return vec4<f32>(srgb_ssr, 1.0);
+    }
 
     if (params.debug_bypass > 0.5) {
         let raw_dbg = clamp(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2176,8 +2211,10 @@ fn fs_tonemap(in: TmVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb_dbg, 1.0);
     }
 
+    let base_hdr = max(sample_rgba.rgb * params.hdr_decode_scale, vec3<f32>(0.0));
+    let refl_hdr = mix(base_hdr, ssr_rgb, ssr_conf);
     let hdr = max(
-        (sample_rgba.rgb * params.hdr_decode_scale + bloom_rgb * params.bloom_intensity) * params.exposure,
+        (refl_hdr + bloom_rgb * params.bloom_intensity) * params.exposure,
         vec3<f32>(0.0),
     );
     let influence = clamp(sample_rgba.a, 0.0, 1.0);
@@ -2274,6 +2311,27 @@ struct SsaoResources {
 }
 
 #[derive(Debug)]
+struct SsrResources {
+    width: u32,
+    height: u32,
+    nearest_sampler: SamplerHandle,
+    gbuf_nd_tex: TextureHandle,
+    gbuf_mat_tex: TextureHandle,
+    gbuf_depth_tex: TextureHandle,
+    color_tex: TextureHandle,
+    ssr_uniform_buf: BufferHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    trace_bgl: engine_gpu::BindGroupLayoutHandle,
+    trace_bg: BindGroupHandle,
+    trace_shader: ShaderHandle,
+    trace_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 struct BloomResources {
     width: u32,
     height: u32,
@@ -2362,6 +2420,7 @@ pub struct Renderer3d {
     forward_transparent_double_sided_pipeline: RenderPipelineHandle,
 
     ssao: Option<SsaoResources>,
+    ssr: Option<SsrResources>,
     cel_outline: Option<CelOutlineResources>,
     bloom: Option<BloomResources>,
 
@@ -2400,6 +2459,9 @@ impl Renderer3d {
         registry.register(Box::new(CoreForwardPlus3dFeature))?;
         if config.enable_cel_outlines {
             registry.register(Box::new(CelOutline3dFeature))?;
+        }
+        if config.enable_ssr {
+            registry.register(Box::new(Ssr3dFeature))?;
         }
         if config.enable_bloom {
             registry.register(Box::new(HdrBloom3dFeature))?;
@@ -3635,7 +3697,7 @@ impl Renderer3d {
                 vertex_entry: "vs_outline".to_owned(),
                 fragment_entry: Some("fs_outline".to_owned()),
                 bind_group_layouts: vec![frame_bgl, object_bgl],
-                vertex_buffers: vec![pos_norm_layout, instance_idx_layout],
+                vertex_buffers: vec![pos_norm_layout, instance_idx_layout.clone()],
                 color_targets: vec![ColorTargetState {
                     format: hdr_format,
                     blend: BlendMode::Opaque,
@@ -3655,6 +3717,272 @@ impl Renderer3d {
                 frame_bg,
                 shader,
                 pipeline,
+            })
+        } else {
+            None
+        };
+
+        // 7b2. Removable Ssr3dFeature resources (half-res MRT Normal+Depth + Mat prepass -> view-space raymarch)
+        let ssr = if config.enable_ssr {
+            let sw = (config.width / 2).max(16);
+            let sh = (config.height / 2).max(16);
+            let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+                label: "ssr_nearest_sampler_3d".to_owned(),
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Nearest,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            })?;
+            let gbuf_nd_tex = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_nd_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let gbuf_mat_tex = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_mat_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let gbuf_depth_tex = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_depth_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let color_tex = gpu.create_texture(&TextureDesc {
+                label: "ssr_color_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let ssr_uniform_buf = gpu.create_buffer_init(
+                "ssr_uniform_3d",
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&SsrUniform3d::default()),
+            )?;
+            let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ssr_prepass_frame_bgl_3d".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                }],
+            })?;
+            let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssr_prepass_frame_bg_3d".to_owned(),
+                layout: prepass_frame_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?;
+            let prepass_shader = gpu.create_shader(&ShaderDesc {
+                label: "ssr_prepass_3d".to_owned(),
+                wgsl: SSR_PREPASS_WGSL.to_owned(),
+            })?;
+            let ssr_vtx_layout = VertexBufferLayout {
+                array_stride: 56,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 12,
+                        shader_location: 1,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        offset: 48,
+                        shader_location: 5,
+                        format: VertexFormat::Uint32,
+                    },
+                    VertexAttribute {
+                        offset: 52,
+                        shader_location: 6,
+                        format: VertexFormat::Unorm8x4,
+                    },
+                ],
+            };
+            let ssr_targets = vec![
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+                ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Opaque,
+                },
+            ];
+            let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ssr_prepass_pipeline_3d".to_owned(),
+                shader: prepass_shader,
+                vertex_entry: "vs_ssr_prepass".to_owned(),
+                fragment_entry: Some("fs_ssr_prepass".to_owned()),
+                bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                vertex_buffers: vec![ssr_vtx_layout.clone(), instance_idx_layout.clone()],
+                color_targets: ssr_targets.clone(),
+                depth: Some(DepthState {
+                    format: TextureFormat::Depth24Plus,
+                    depth_write: true,
+                    depth_compare: CompareOp::LessEqual,
+                    ..DepthState::default()
+                }),
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::Back,
+                sample_count: 1,
+            })?;
+            let prepass_double_sided_pipeline =
+                gpu.create_render_pipeline(&RenderPipelineDesc {
+                    label: "ssr_prepass_double_sided_pipeline_3d".to_owned(),
+                    shader: prepass_shader,
+                    vertex_entry: "vs_ssr_prepass".to_owned(),
+                    fragment_entry: Some("fs_ssr_prepass".to_owned()),
+                    bind_group_layouts: vec![prepass_frame_bgl, object_bgl],
+                    vertex_buffers: vec![ssr_vtx_layout, instance_idx_layout],
+                    color_targets: ssr_targets,
+                    depth: Some(DepthState {
+                        format: TextureFormat::Depth24Plus,
+                        depth_write: true,
+                        depth_compare: CompareOp::LessEqual,
+                        ..DepthState::default()
+                    }),
+                    topology: PrimitiveTopology::TriangleList,
+                    cull_mode: CullMode::None,
+                    sample_count: 1,
+                })?;
+            let trace_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "ssr_trace_bgl_3d".to_owned(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Texture2d,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::Sampler,
+                        array_count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: ShaderStages::FRAGMENT,
+                        kind: BindingKind::UniformBuffer,
+                        array_count: None,
+                    },
+                ],
+            })?;
+            let trace_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssr_trace_bg_3d".to_owned(),
+                layout: trace_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(hdr_color_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(gbuf_nd_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(gbuf_mat_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Buffer {
+                            buffer: ssr_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let trace_shader = gpu.create_shader(&ShaderDesc {
+                label: "ssr_trace_3d".to_owned(),
+                wgsl: SSR_TRACE_WGSL.to_owned(),
+            })?;
+            let trace_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+                label: "ssr_trace_pipeline_3d".to_owned(),
+                shader: trace_shader,
+                vertex_entry: "vs_ssr_quad".to_owned(),
+                fragment_entry: Some("fs_ssr_trace".to_owned()),
+                bind_group_layouts: vec![trace_bgl],
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: hdr_format,
+                    blend: BlendMode::Opaque,
+                }],
+                depth: None,
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: CullMode::None,
+                sample_count: 1,
+            })?;
+            Some(SsrResources {
+                width: sw,
+                height: sh,
+                nearest_sampler,
+                gbuf_nd_tex,
+                gbuf_mat_tex,
+                gbuf_depth_tex,
+                color_tex,
+                ssr_uniform_buf,
+                prepass_frame_bgl,
+                prepass_frame_bg,
+                prepass_shader,
+                prepass_pipeline,
+                prepass_double_sided_pipeline,
+                trace_bgl,
+                trace_bg,
+                trace_shader,
+                trace_pipeline,
             })
         } else {
             None
@@ -4131,9 +4459,16 @@ impl Renderer3d {
                     kind: BindingKind::Texture2d,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
             ],
         })?;
         let bloom_bound_tex = bloom.as_ref().map_or(black_fallback_tex, |b| b.ping_tex);
+        let ssr_bound_tex = ssr.as_ref().map_or(black_fallback_tex, |s| s.color_tex);
         let tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "tonemap_bg_3d".to_owned(),
             layout: tonemap_bgl,
@@ -4157,6 +4492,10 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 3,
                     resource: BindingResource::Texture(bloom_bound_tex),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Texture(ssr_bound_tex),
                 },
             ],
         })?;
@@ -4259,6 +4598,7 @@ impl Renderer3d {
             forward_transparent_pipeline,
             forward_transparent_double_sided_pipeline,
             ssao,
+            ssr,
             cel_outline,
             bloom,
             debug_line_bgl,
@@ -4812,7 +5152,96 @@ impl Renderer3d {
             gpu.destroy_texture(old_prepass)?;
         }
 
-        // 3. Rebuild tonemap bind group pointing at new HDR + bloom textures.
+        // 2c. Rebuild half-resolution SSR targets & bind group if SSR is active.
+        let ssr_bound_tex = if let Some(ssr) = &mut self.ssr {
+            let sw = (new_w / 2).max(16);
+            let sh = (new_h / 2).max(16);
+            let new_gbuf_nd = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_nd_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_gbuf_mat = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_mat_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_gbuf_depth = gpu.create_texture(&TextureDesc {
+                label: "ssr_gbuf_depth_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_color = gpu.create_texture(&TextureDesc {
+                label: "ssr_color_3d".to_owned(),
+                width: sw,
+                height: sh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_trace_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "ssr_trace_bg_3d".to_owned(),
+                layout: ssr.trace_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(new_hdr_color),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_gbuf_nd),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(new_gbuf_mat),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(ssr.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Buffer {
+                            buffer: ssr.ssr_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+
+            let old_trace_bg = std::mem::replace(&mut ssr.trace_bg, new_trace_bg);
+            let old_nd = std::mem::replace(&mut ssr.gbuf_nd_tex, new_gbuf_nd);
+            let old_mat = std::mem::replace(&mut ssr.gbuf_mat_tex, new_gbuf_mat);
+            let old_depth = std::mem::replace(&mut ssr.gbuf_depth_tex, new_gbuf_depth);
+            let old_color = std::mem::replace(&mut ssr.color_tex, new_color);
+            ssr.width = sw;
+            ssr.height = sh;
+
+            gpu.destroy_bind_group(old_trace_bg)?;
+            gpu.destroy_texture(old_color)?;
+            gpu.destroy_texture(old_depth)?;
+            gpu.destroy_texture(old_mat)?;
+            gpu.destroy_texture(old_nd)?;
+            new_color
+        } else {
+            self.black_fallback_tex
+        };
+
+        // 3. Rebuild tonemap bind group pointing at new HDR + bloom + SSR textures.
         let new_tonemap_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "tonemap_bg_3d".to_owned(),
             layout: self.tonemap_bgl,
@@ -4836,6 +5265,10 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 3,
                     resource: BindingResource::Texture(bloom_bound_tex),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Texture(ssr_bound_tex),
                 },
             ],
         })?;
@@ -5290,6 +5723,12 @@ impl Renderer3d {
                 self.compiled_plan.feature_statuses.get("hdr_bloom_3d"),
                 Some(FeatureStatus::Active)
             );
+        let ssr_enabled = self.ssr.is_some()
+            && (matches!(scene.debug_view, DebugView3d::Lit | DebugView3d::Ssr))
+            && matches!(
+                self.compiled_plan.feature_statuses.get("ssr_3d"),
+                Some(FeatureStatus::Active)
+            );
         let sun_dir: Vec3 = scene.sun.normalized_direction();
         let shadow_texel = 1.0 / f32::from(u16::try_from(self.shadow_tile_dim).unwrap_or(512));
         let sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
@@ -5380,6 +5819,20 @@ impl Renderer3d {
             gpu.write_buffer(ssao.ssao_uniform_buf, 0, bytemuck::bytes_of(&ssao_u))?;
         }
 
+        if let Some(ssr) = &self.ssr {
+            let sw_f = f32::from(u16::try_from(ssr.width).unwrap_or(160));
+            let ssr_u = SsrUniform3d {
+                params0: [tan_x, tan_y, far, scene.ssr_max_distance.max(1.0)],
+                params1: [
+                    scene.ssr_thickness.max(0.05),
+                    scene.ssr_intensity.max(0.0),
+                    scene.ssr_max_roughness.clamp(0.05, 0.95),
+                    1.0 / sw_f,
+                ],
+            };
+            gpu.write_buffer(ssr.ssr_uniform_buf, 0, bytemuck::bytes_of(&ssr_u))?;
+        }
+
         if let Some(bloom) = &self.bloom {
             let _ = (bloom.width, bloom.height);
             let extract_u = BloomUniform3d {
@@ -5423,6 +5876,7 @@ impl Renderer3d {
         };
         gpu.write_buffer(self.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_u))?;
 
+        let ssr_debug = matches!(scene.debug_view, DebugView3d::Ssr);
         let tm_u = TonemapUniform3d {
             exposure: scene.exposure.max(0.01),
             hdr_decode_scale: self.hdr_decode_scale,
@@ -5432,13 +5886,13 @@ impl Renderer3d {
             } else {
                 0.0
             },
-            debug_bypass: if scene.debug_view.is_diagnostic() {
+            debug_bypass: if scene.debug_view.is_diagnostic() && !ssr_debug {
                 1.0
             } else {
                 0.0
             },
-            _pad0: 0.0,
-            _pad1: 0.0,
+            ssr_scale: if ssr_enabled { 1.0 } else { 0.0 },
+            ssr_debug: if ssr_debug { 1.0 } else { 0.0 },
             _pad2: 0.0,
         };
         gpu.write_buffer(self.tonemap_uniform_buf, 0, bytemuck::bytes_of(&tm_u))?;
@@ -6154,6 +6608,138 @@ impl Renderer3d {
             Ok(())
         })?;
 
+        // Pass C1b (Removable Ssr3dFeature): half-res MRT Normal+Depth + Roughness/Metallic prepass -> view-space raymarch
+        if ssr_enabled && let Some(ssr) = &self.ssr {
+            let ssr_prepass_desc = RenderPassDesc {
+                label: "ssr_prepass_3d".to_owned(),
+                color_attachments: vec![
+                    ColorAttachment::clear_texture(
+                        ssr.gbuf_nd_tex,
+                        ClearColor {
+                            r: 0.5,
+                            g: 0.5,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                    ),
+                    ColorAttachment::clear_texture(
+                        ssr.gbuf_mat_tex,
+                        ClearColor {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                    ),
+                ],
+                depth_attachment: Some(DepthAttachment::clear(ssr.gbuf_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &ssr_prepass_desc, |pass| {
+                let mut ssr_is_ds = false;
+                pass.set_pipeline(ssr.prepass_pipeline)?;
+                pass.set_bind_group(0, ssr.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        if item.material.double_sided != ssr_is_ds {
+                            ssr_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if ssr_is_ds {
+                                ssr.prepass_double_sided_pipeline
+                            } else {
+                                ssr.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "ssr_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != ssr_is_ds {
+                            ssr_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if ssr_is_ds {
+                                ssr.prepass_double_sided_pipeline
+                            } else {
+                                ssr.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            let ssr_trace_desc = RenderPassDesc {
+                label: "ssr_trace_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    ssr.color_tex,
+                    ClearColor {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    },
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &ssr_trace_desc, |pass| {
+                pass.set_pipeline(ssr.trace_pipeline)?;
+                pass.set_bind_group(0, ssr.trace_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
+
         // Pass C2 (Removable HdrBloom3dFeature): bright extract -> blur H -> blur V
         if bloom_enabled && let Some(bloom) = &self.bloom {
             let extract_desc = RenderPassDesc {
@@ -6263,6 +6849,7 @@ impl Renderer3d {
                 cpu_culled_items,
                 shadows_enabled,
                 ssao_enabled,
+                ssr_enabled,
                 cel_outlines_enabled,
                 bloom_enabled,
                 used_hdr_float: self.used_hdr_float,
@@ -6319,6 +6906,23 @@ impl Renderer3d {
             gpu.destroy_buffer(b.extract_uniform_buf)?;
             gpu.destroy_texture(b.pong_tex)?;
             gpu.destroy_texture(b.ping_tex)?;
+        }
+        if let Some(r) = self.ssr.take() {
+            gpu.destroy_render_pipeline(r.trace_pipeline)?;
+            gpu.destroy_shader(r.trace_shader)?;
+            gpu.destroy_bind_group(r.trace_bg)?;
+            gpu.destroy_bind_group_layout(r.trace_bgl)?;
+            gpu.destroy_render_pipeline(r.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(r.prepass_pipeline)?;
+            gpu.destroy_shader(r.prepass_shader)?;
+            gpu.destroy_bind_group(r.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(r.prepass_frame_bgl)?;
+            gpu.destroy_buffer(r.ssr_uniform_buf)?;
+            gpu.destroy_texture(r.color_tex)?;
+            gpu.destroy_texture(r.gbuf_depth_tex)?;
+            gpu.destroy_texture(r.gbuf_mat_tex)?;
+            gpu.destroy_texture(r.gbuf_nd_tex)?;
+            gpu.destroy_sampler(r.nearest_sampler)?;
         }
         if let Some(o) = self.cel_outline.take() {
             gpu.destroy_render_pipeline(o.pipeline)?;
@@ -6671,8 +7275,8 @@ mod shader_contract_tests {
                         offset_of!(TonemapUniform3d, bloom_intensity),
                     ),
                     ("debug_bypass", offset_of!(TonemapUniform3d, debug_bypass)),
-                    ("_pad0", offset_of!(TonemapUniform3d, _pad0)),
-                    ("_pad1", offset_of!(TonemapUniform3d, _pad1)),
+                    ("ssr_scale", offset_of!(TonemapUniform3d, ssr_scale)),
+                    ("ssr_debug", offset_of!(TonemapUniform3d, ssr_debug)),
                     ("_pad2", offset_of!(TonemapUniform3d, _pad2)),
                 ],
             )
@@ -6801,6 +7405,45 @@ mod shader_contract_tests {
             .assert_struct_layout::<SsaoBlurUniform3d>(
                 "SsaoBlurUniform3d",
                 &[("dir_thresh", offset_of!(SsaoBlurUniform3d, dir_thresh))],
+            )
+            .unwrap();
+
+        let ssr_prepass_val = validate_contract(&ShaderContract {
+            name: "ssr_prepass_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SSR_PREPASS_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_ssr_prepass"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_ssr_prepass"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ssr_prepass_3d must validate for GLSL ES 3.00");
+        ssr_prepass_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        ssr_prepass_val
+            .assert_struct_layout::<ObjectUniform3d>("ObjectUniform3d", obj_fields)
+            .unwrap();
+
+        let ssr_trace_val = validate_contract(&ShaderContract {
+            name: "ssr_trace_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SSR_TRACE_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_ssr_quad"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_ssr_trace"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("ssr_trace_3d must validate for GLSL ES 3.00");
+        ssr_trace_val
+            .assert_struct_layout::<SsrUniform3d>(
+                "SsrUniform3d",
+                &[
+                    ("params0", offset_of!(SsrUniform3d, params0)),
+                    ("params1", offset_of!(SsrUniform3d, params1)),
+                ],
             )
             .unwrap();
 
@@ -6948,9 +7591,9 @@ mod shader_contract_tests {
 
 /// Pinned 64-bit FNV-1a digest of the serialized 3D feature plan and CPU cluster masks,
 /// proven identical on both 64-bit native (`usize::BITS == 64`) and 32-bit Wasm (`usize::BITS == 32`).
-pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0xaadf_5b98_a87e_232b;
+pub const EXPECTED_CROSS_WIDTH_DIGEST: u64 = 0xb816_b9fc_a04c_2ebb;
 
-/// Computes the deterministic cross-width golden digest over the compiled 6-feature 3D plan
+/// Computes the deterministic cross-width golden digest over the compiled 7-feature 3D plan
 /// JSON bytes and little-endian `ClusterMasks3d` words (pointer-width clean).
 ///
 /// # Panics
@@ -6980,6 +7623,9 @@ pub fn cross_width_golden_digest() -> u64 {
     full_reg
         .register(Box::new(CelOutline3dFeature))
         .expect("outline feature");
+    full_reg
+        .register(Box::new(Ssr3dFeature))
+        .expect("ssr feature");
     full_reg
         .register(Box::new(HdrBloom3dFeature))
         .expect("bloom feature");
@@ -7065,8 +7711,8 @@ mod cross_width_and_feature_tests {
         let caps_t0 = synthetic_golden_caps(GpuTier::Tier0WebGl2Compat);
         let caps_t3 = synthetic_golden_caps(GpuTier::Tier3NativeModern);
 
-        // Verify all 16 combinations of the 4 removable features compile cleanly on BOTH tiers!
-        for mask in 0u8..16u8 {
+        // Verify all 32 combinations of the 5 removable features compile cleanly on BOTH tiers!
+        for mask in 0u8..32u8 {
             let mut reg = RenderFeatureRegistry::new();
             if (mask & 1) != 0 {
                 reg.register(Box::new(DirectionalShadow3dFeature)).unwrap();
@@ -7077,6 +7723,9 @@ mod cross_width_and_feature_tests {
             reg.register(Box::new(CoreForwardPlus3dFeature)).unwrap();
             if (mask & 2) != 0 {
                 reg.register(Box::new(CelOutline3dFeature)).unwrap();
+            }
+            if (mask & 16) != 0 {
+                reg.register(Box::new(Ssr3dFeature)).unwrap();
             }
             if (mask & 4) != 0 {
                 reg.register(Box::new(HdrBloom3dFeature)).unwrap();

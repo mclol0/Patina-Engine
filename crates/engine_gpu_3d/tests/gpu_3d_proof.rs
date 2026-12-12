@@ -236,6 +236,10 @@ fn build_showcase_scene(
         bloom_intensity: 0.42,
         ssao_radius: 0.90,
         ssao_intensity: 1.15,
+        ssr_max_distance: 14.0,
+        ssr_intensity: 0.85,
+        ssr_thickness: 0.65,
+        ssr_max_roughness: 0.55,
         debug_view: DebugView3d::Lit,
         custom_sh_irradiance: None,
         skin_palette,
@@ -411,6 +415,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             shadow_map_size: 512,
             enable_shadows: true,
             enable_ssao: true,
+            enable_ssr: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 1,
@@ -1069,6 +1074,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 shadow_map_size: 512,
                 enable_shadows: true,
                 enable_ssao: true,
+                enable_ssr: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
                 msaa_samples: 1,
@@ -1111,6 +1117,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             shadow_map_size: 512,
             enable_shadows: true,
             enable_ssao: true,
+            enable_ssr: true,
             enable_cel_outlines: true,
             enable_bloom: true,
             msaa_samples: 4,
@@ -1162,6 +1169,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 shadow_map_size: 512,
                 enable_shadows: true,
                 enable_ssao: true,
+                enable_ssr: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
                 msaa_samples: 1,
@@ -1202,6 +1210,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
                 shadow_map_size: 512,
                 enable_shadows: true,
                 enable_ssao: false,
+                enable_ssr: true,
                 enable_cel_outlines: true,
                 enable_bloom: true,
                 msaa_samples: 1,
@@ -1290,6 +1299,7 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
             shadow_map_size: 512,
             enable_shadows: true,
             enable_ssao: true,
+            enable_ssr: false,
             enable_cel_outlines: true,
             enable_bloom: false,
             msaa_samples: 1,
@@ -1523,6 +1533,7 @@ fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_g
             shadow_map_size: 512,
             enable_shadows: true,
             enable_ssao: true,
+            enable_ssr: false,
             enable_cel_outlines: false,
             enable_bloom: false,
             msaa_samples: 1,
@@ -1781,6 +1792,7 @@ fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invaria
             shadow_map_size: 256,
             enable_shadows: false,
             enable_ssao: false,
+            enable_ssr: false,
             enable_cel_outlines: false,
             enable_bloom: false,
             msaa_samples: 1,
@@ -1930,6 +1942,210 @@ fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invaria
     );
 
     renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_removal() {
+    if !gpu_tests_enabled() {
+        eprintln!("skipping live GPU 3D SSR proof (set ENGINE_GPU_TESTS=1)");
+        return;
+    }
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GpuDevice init failed");
+
+    let mut ssr_renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: true,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new (SSR on) failed");
+
+    let floor_data = generate_ground_plane(12.0, 12.0);
+    let sphere_data = generate_uv_sphere(0.95, 24, 16);
+    let floor = ssr_renderer
+        .upload_mesh(&mut gpu, "ssr_floor", &floor_data)
+        .unwrap();
+    let sphere = ssr_renderer
+        .upload_mesh(&mut gpu, "ssr_sphere", &sphere_data)
+        .unwrap();
+
+    let build_scene = |floor_roughness: f32, debug_view: DebugView3d| -> Scene3d {
+        let mut red_orb = Material3d::pbr([0.96, 0.12, 0.10], 0.05, 0.65);
+        red_orb.emissive_or_rim = [1.4, 0.08, 0.06];
+        let mut green_orb = Material3d::pbr([0.10, 0.96, 0.24], 0.05, 0.65);
+        green_orb.emissive_or_rim = [0.06, 1.4, 0.18];
+        Scene3d {
+            camera: Camera3d {
+                position_world: [0.0, 1.35, 5.2],
+                target_world: [0.0, 0.45, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 44.0_f32.to_radians(),
+                near: 0.2,
+                far: 50.0,
+            },
+            ssr_max_distance: 14.0,
+            ssr_intensity: 0.95,
+            ssr_thickness: 0.85,
+            ssr_max_roughness: 0.55,
+            debug_view,
+            items: vec![
+                DrawItem3d {
+                    mesh: floor,
+                    position_world: [0.0, 0.0, 0.0],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.10, 0.11, 0.14], 0.92, floor_roughness),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: [-1.45, 1.10, -0.4],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: red_orb,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                DrawItem3d {
+                    mesh: sphere,
+                    position_world: [1.45, 1.10, -0.4],
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: green_orb,
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Glossy mirror floor (roughness = 0.06) reflects BOTH crimson & emerald spheres in DebugView3d::Ssr!
+    let (dbg_stats, _) = ssr_renderer
+        .render_frame(&mut gpu, &build_scene(0.06, DebugView3d::Ssr), None)
+        .unwrap();
+    assert!(dbg_stats.ssr_enabled);
+    assert!(dbg_stats.active_features.iter().any(|f| f == "ssr_3d"));
+    let ssr_dbg_rgba = gpu
+        .readback_rgba8(ssr_renderer.ldr_output_texture())
+        .unwrap();
+    let ssr_red_px = ssr_dbg_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 120 && px[0] > px[1].saturating_add(60))
+        .count();
+    let ssr_green_px = ssr_dbg_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 120 && px[1] > px[0].saturating_add(60))
+        .count();
+    assert!(
+        ssr_red_px > 250 && ssr_green_px > 250,
+        "glossy floor DebugView3d::Ssr must reflect > 250 red & > 250 green pixels each, got red={ssr_red_px} green={ssr_green_px}"
+    );
+
+    // 2. Rough matte floor (roughness = 0.85 > ssr_max_roughness) produces ZERO SSR pixels!
+    let _ = ssr_renderer
+        .render_frame(&mut gpu, &build_scene(0.85, DebugView3d::Ssr), None)
+        .unwrap();
+    let matte_ssr_rgba = gpu
+        .readback_rgba8(ssr_renderer.ldr_output_texture())
+        .unwrap();
+    let matte_bright_px = matte_ssr_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+        .count();
+    assert_eq!(
+        matte_bright_px, 0,
+        "matte floor above ssr_max_roughness must produce 0 SSR pixels, got {matte_bright_px}"
+    );
+
+    // 3. Lit glossy scene WITH SSR visibly reflects spheres onto floor vs removable Ssr3dFeature OFF!
+    let _ = ssr_renderer
+        .render_frame(&mut gpu, &build_scene(0.06, DebugView3d::Lit), None)
+        .unwrap();
+    let lit_with_ssr = gpu
+        .readback_rgba8(ssr_renderer.ldr_output_texture())
+        .unwrap();
+    ssr_renderer.destroy(&mut gpu).unwrap();
+
+    let mut no_ssr_renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: 320,
+            height: 180,
+            shadow_map_size: 256,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            force_cpu_clusters: false,
+            force_cpu_culling: false,
+            force_table_mode: None,
+            present_format: None,
+        },
+    )
+    .expect("Renderer3d::new (SSR off) failed");
+    let _ = no_ssr_renderer
+        .upload_mesh(&mut gpu, "ssr_floor", &floor_data)
+        .unwrap();
+    let _ = no_ssr_renderer
+        .upload_mesh(&mut gpu, "ssr_sphere", &sphere_data)
+        .unwrap();
+    let (no_ssr_stats, _) = no_ssr_renderer
+        .render_frame(&mut gpu, &build_scene(0.06, DebugView3d::Lit), None)
+        .unwrap();
+    assert!(!no_ssr_stats.ssr_enabled);
+    assert!(!no_ssr_stats.active_features.iter().any(|f| f == "ssr_3d"));
+    let lit_no_ssr = gpu
+        .readback_rgba8(no_ssr_renderer.ldr_output_texture())
+        .unwrap();
+    let lit_ssr_diff_px = lit_with_ssr
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(lit_no_ssr.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 25 || a[1].abs_diff(b[1]) > 25 || a[2].abs_diff(b[2]) > 25
+        })
+        .count();
+    assert!(
+        lit_ssr_diff_px > 500,
+        "enabling Ssr3dFeature must visibly reflect > 500 glossy floor pixels vs disabled SSR, got {lit_ssr_diff_px}"
+    );
+    eprintln!(
+        "[gpu_3d_proof] ssr_ok: backend={:?} ssr_red_px={ssr_red_px} ssr_green_px={ssr_green_px} matte_px=0 lit_diff_px={lit_ssr_diff_px}",
+        gpu.capabilities().backend,
+    );
+
+    no_ssr_renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

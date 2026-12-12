@@ -245,7 +245,8 @@ fn vs_ssao_prepass(
     var out: SsaoPrepassOut;
     out.clip_pos = frame.view_proj * rel_world;
     out.view_normal = view_n;
-    out.view_depth = max(-view_pos.z, 0.0);
+    // Keep signed linear view depth unclamped in VS so near-plane clipping stays affine.
+    out.view_depth = -view_pos.z;
     return out;
 }
 
@@ -257,7 +258,7 @@ fn fs_ssao_prepass(
     let face_n = select(-in.view_normal, in.view_normal, front_facing);
     let enc_n = oct_encode_view_n(face_n);
     let max_d = max(frame.sky_zenith_far.w, 1.0);
-    let d_norm = clamp(in.view_depth / max_d, 0.0, 0.996);
+    let d_norm = clamp(max(in.view_depth, 0.0) / max_d, 0.0, 0.996);
     let scaled = d_norm * 255.0;
     let d_hi = floor(scaled) / 255.0;
     let d_lo = fract(scaled);
