@@ -212,3 +212,19 @@ fn engine_made_static_pieces_can_skip_contacts_with_each_other_but_not_with_movi
     let mut w = DynamicsWorld::new(Settings::default()).unwrap();
     assert!(!w.set_fixed_pair_contacts("nobody", false));
 }
+
+#[test]
+fn a_restored_section_keeps_its_spin_and_fixed_bodies_refuse_it() {
+    let mut w = DynamicsWorld::new(Settings {
+        gravity: [0.0, 0.0],
+        ..Settings::default()
+    })
+    .unwrap();
+    w.spawn_compound(&ell(), [0.0, 0.0], 0.0).unwrap();
+    w.set_angular_velocity(&ell().id, 1.5).unwrap();
+    assert_eq!(w.state(&ell().id).unwrap().angular_velocity, 1.5);
+    assert!(w.set_angular_velocity(&ell().id, f32::NAN).is_err());
+    assert!(w.set_angular_velocity("nope", 1.0).is_err());
+    w.spawn(&ground(), [0.0, 300.0], 0.0).unwrap();
+    assert!(w.set_angular_velocity(&ground().id, 1.0).is_err());
+}

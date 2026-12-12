@@ -272,6 +272,20 @@ impl DynamicsWorld {
         self.world.bodies[e.body].apply_impulse(impulse, true);
         Ok(())
     }
+    /// Set a dynamic body's spin, radians per second: restoring a saved section that was
+    /// turning as it fell.
+    pub fn set_angular_velocity(
+        &mut self,
+        id: &str,
+        radians_per_second: f32,
+    ) -> Result<(), String> {
+        let e = self.entries.get(id).ok_or("unknown spin target")?;
+        if e.kind != BodyKind::Dynamic || !radians_per_second.is_finite() {
+            return Err("spin requires a dynamic body and a finite rate".into());
+        }
+        self.world.bodies[e.body].set_angvel(radians_per_second, true);
+        Ok(())
+    }
     pub fn move_kinematic(
         &mut self,
         id: &str,
