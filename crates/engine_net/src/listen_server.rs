@@ -134,6 +134,75 @@ pub struct ListenServerReport {
     /// Both games' worlds showed both avatars exactly where the server had them at the end.
     pub worlds_match_server: bool,
     pub passed: bool,
+    /// SHA-256 of the end state in a fixed-width encoding ([`listen_state_digest`]): the
+    /// server's replicated entities and what each game showed. The same on every target.
+    pub state_digest: String,
+}
+
+/// Where one game showed the two avatars, if it showed them.
+type AvatarView = [Option<[f32; 2]>; 2];
+
+/// SHA-256 over a fixed-width, little-endian encoding of the listen check's end state: the
+/// tick counts, every replicated entity on the server in ID order, both games' views of the
+/// two avatars (as `f32` bits) and the snapshots each applied. No `usize` is encoded, so the
+/// digest is the same on 64-bit native and `wasm32`.
+fn listen_state_digest(
+    ticks: u32,
+    server: &crate::ReplicationServer,
+    views: [AvatarView; 2],
+    snapshots: [u64; 2],
+) -> String {
+    use crate::replication::InterestScope;
+    let mut raw = b"patina.listen_check.v1".to_vec();
+    raw.extend_from_slice(&ticks.to_le_bytes());
+    raw.extend_from_slice(&server.tick.to_le_bytes());
+    let ids: Vec<_> = server.entity_ids().collect();
+    let count = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+    raw.extend_from_slice(&count.to_le_bytes());
+    for e in ids.into_iter().filter_map(|id| server.entity(id)) {
+        raw.extend_from_slice(&e.id.0.to_le_bytes());
+        raw.extend_from_slice(&e.pos_x_q64.to_le_bytes());
+        raw.extend_from_slice(&e.pos_y_q64.to_le_bytes());
+        raw.extend_from_slice(&e.vel_x_q16.to_le_bytes());
+        raw.extend_from_slice(&e.vel_y_q16.to_le_bytes());
+        raw.extend_from_slice(&e.health.to_le_bytes());
+        raw.extend_from_slice(&e.flags.to_le_bytes());
+        match e.owner {
+            Some(p) => {
+                raw.push(1);
+                raw.extend_from_slice(&p.0.to_le_bytes());
+            }
+            None => raw.push(0),
+        }
+        match e.scope {
+            InterestScope::SpatialPublic => raw.push(0),
+            InterestScope::OwnerOnly { owner } => {
+                raw.push(1);
+                raw.extend_from_slice(&owner.0.to_le_bytes());
+            }
+            InterestScope::TeamOnly { team_id } => {
+                raw.push(2);
+                raw.extend_from_slice(&team_id.to_le_bytes());
+            }
+            InterestScope::Global => raw.push(3),
+        }
+    }
+    for view in views {
+        for avatar in view {
+            match avatar {
+                Some([x, y]) => {
+                    raw.push(1);
+                    raw.extend_from_slice(&x.to_bits().to_le_bytes());
+                    raw.extend_from_slice(&y.to_bits().to_le_bytes());
+                }
+                None => raw.push(0),
+            }
+        }
+    }
+    for n in snapshots {
+        raw.extend_from_slice(&n.to_le_bytes());
+    }
+    engine_core::digest::sha256_hex(&raw)
 }
 
 fn net(app: &App) -> Option<&NetReplicationResource> {
@@ -268,6 +337,20 @@ pub fn run_listen_server_check(preset: &NetPresetConfig) -> Result<ListenServerR
     });
     let (host_moved_px, remote_moved_px) = (moved(0), moved(1));
     let worlds_match_server = agreed == 10;
+    let view = |app: &App| [ecs_pos(app, host_avatar), ecs_pos(app, remote_avatar)];
+    let snapshot_counts = [snapshots(&host), snapshots(&remote)];
+    let state_digest = host
+        .resources
+        .get::<ListenServer>()
+        .map(|s| {
+            listen_state_digest(
+                ticks,
+                s.host.replication(),
+                [view(&host), view(&remote)],
+                snapshot_counts,
+            )
+        })
+        .unwrap_or_default();
     Ok(ListenServerReport {
         players,
         ticks,
@@ -282,6 +365,7 @@ pub fn run_listen_server_check(preset: &NetPresetConfig) -> Result<ListenServerR
             && host_moved_px[1] == 0.0
             && remote_moved_px[1] > 0.0
             && remote_moved_px[0] == 0.0,
+        state_digest,
     })
 }
 
@@ -298,5 +382,11 @@ mod tests {
             report.host_snapshots > 20 && report.remote_snapshots > 20,
             "{report:?}"
         );
+        // Pinned on 64-bit native and on wasm32-wasip1 under wasmtime: the same inputs give
+        // the same end state on both, so a divergence fails here.
+        assert_eq!(report.state_digest, GOLDEN_LISTEN_DIGEST, "{report:?}");
     }
+
+    const GOLDEN_LISTEN_DIGEST: &str =
+        "4419e0228edcb5516c7022d133c97631e8c32995e4b69346b53d7444bbd587eb";
 }
