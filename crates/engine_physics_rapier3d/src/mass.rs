@@ -4,7 +4,7 @@
 //!
 //! rapier3d 0.36.1's own paths go through glamx 0.3.1's analytic eigen solver, which calls
 //! the platform `acos`/`cos` and so differs between glibc and wasm (docs/destruction.md).
-use crate::{Part3, Shape3};
+use crate::{MAX_PARTS, Part3, Refusal, Shape3};
 
 /// A convex hull: the points used, and outward-facing (counter-clockwise) triangles.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,11 +56,28 @@ fn narrow<const N: usize>(v: [f64; N]) -> [f32; N] {
     v.map(|x| x as f32)
 }
 
-/// The convex hull of `points` (already checked: 4 to 64 finite points spanning a volume),
-/// built incrementally from the first tetrahedron in input order. Points on or inside the
-/// hull, within a millionth of its size, are dropped. `None` if no tetrahedron spans a volume.
-#[must_use]
-pub fn hull(points: &[[f32; 3]]) -> Option<Hull> {
+/// The convex hull of `points`, built incrementally from the first tetrahedron in input
+/// order. Points on or inside the hull, within a millionth of its size, are dropped. Refused
+/// (`physics3d.bad_shape`, `physics3d.flat_hull`) unless `points` are 4 to
+/// [`crate::MAX_HULL_POINTS`] finite points within [`crate::MAX_EXTENT_M`] spanning a volume;
+/// `path` names them in the refusal.
+pub fn hull(points: &[[f32; 3]], path: &str) -> Result<Hull, Refusal> {
+    Shape3::Hull {
+        points: points.to_vec(),
+    }
+    .validate(path)?;
+    build_hull(points).ok_or_else(|| {
+        Refusal::new(
+            "physics3d.flat_hull",
+            format!("{path}.points"),
+            "points spanning a volume",
+            "points in one plane or line",
+            "Give the fragment some thickness.",
+        )
+    })
+}
+
+fn build_hull(points: &[[f32; 3]]) -> Option<Hull> {
     let p: Vec<V> = points.iter().map(|q| wide(*q)).collect();
     let first = *p.first()?;
     let farthest = |score: &dyn Fn(V) -> f64| {
@@ -323,9 +340,59 @@ fn quaternion(m: M) -> [f64; 4] {
     q.map(|x| x / n)
 }
 
-/// A body's mass properties from its parts (`hulls[i]` is part `i`'s hull, if it is one).
-#[must_use]
-pub fn mass_props(parts: &[Part3], hulls: &[Option<Hull>]) -> MassProps {
+/// A body's mass properties from its parts: `hulls[i]` is part `i`'s hull from [`hull`] for a
+/// hull part and `None` for a box. Refused, never clamped, if a part is out of limits, the
+/// hulls do not match the parts, or the result is not finite.
+pub fn mass_props(parts: &[Part3], hulls: &[Option<Hull>]) -> Result<MassProps, Refusal> {
+    let count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    if count == 0 || count > MAX_PARTS || parts.len() != hulls.len() {
+        return Err(Refusal::new(
+            "physics3d.bad_parts",
+            "parts",
+            format!("1 to {MAX_PARTS} parts, each with its hull or None"),
+            format!("{} parts, {} hulls", parts.len(), hulls.len()),
+            "Pass one hull() result per hull part and None per box.",
+        ));
+    }
+    for (i, (part, h)) in parts.iter().zip(hulls).enumerate() {
+        let path = format!("parts[{i}]");
+        if !part.mass_kg.is_finite() || part.mass_kg <= 0.0 {
+            return Err(Refusal::new(
+                "physics3d.bad_part",
+                format!("{path}.mass_kg"),
+                "a positive finite mass",
+                part.mass_kg.to_string(),
+                "Use the piece's mass from its material and volume.",
+            ));
+        }
+        if !part
+            .offset
+            .iter()
+            .all(|x| x.is_finite() && x.abs() <= crate::MAX_EXTENT_M)
+        {
+            return Err(Refusal::new(
+                "physics3d.bad_part",
+                format!("{path}.offset"),
+                format!("finite metres within {}", crate::MAX_EXTENT_M),
+                format!("{:?}", part.offset),
+                "Keep part offsets near the body origin.",
+            ));
+        }
+        part.shape.validate(&format!("{path}.shape"))?;
+        if matches!(part.shape, Shape3::Hull { .. }) != h.is_some() {
+            return Err(Refusal::new(
+                "physics3d.bad_parts",
+                format!("{path}.shape"),
+                "a hull for each hull part and None for each box",
+                if h.is_some() {
+                    "a hull for a box"
+                } else {
+                    "no hull for a hull part"
+                },
+                "Pass one hull() result per hull part and None per box.",
+            ));
+        }
+    }
     let mut mass = 0.0;
     let mut moment = [0.0; 3];
     let mut second = [[0.0; 3]; 3];
@@ -354,10 +421,27 @@ pub fn mass_props(parts: &[Part3], hulls: &[Option<Hull>]) -> MassProps {
             row[2] = -row[2];
         }
     }
-    MassProps {
+    let props = MassProps {
         mass_kg: narrow([mass])[0],
         com: narrow(com),
         principal: narrow(principal),
         frame: narrow(quaternion(axes)),
+    };
+    let finite = props.mass_kg.is_finite()
+        && props
+            .com
+            .iter()
+            .chain(&props.principal)
+            .chain(&props.frame)
+            .all(|x| x.is_finite());
+    if !finite {
+        return Err(Refusal::new(
+            "physics3d.bad_mass",
+            "parts",
+            "finite mass properties",
+            format!("{props:?}"),
+            "Check that masses and sizes are within the limits; very thin hulls lose precision.",
+        ));
     }
+    Ok(props)
 }

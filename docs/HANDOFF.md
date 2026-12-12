@@ -560,10 +560,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Determinism failed as specified, then passed:**
       - glamx's eigen solver calls the platform `acos`/`cos`, so parry's hull triangulation and multi-collider inertia differed native vs wasm.
       - The fix: our own sqrt-only hull, mass properties and Jacobi frame (`mass.rs`), with one collider per body carrying explicit mass properties.
-      - The gate scene (48 sections, 900 ticks) now matches its pin on native, wasip1, and Chromium 159, Firefox 159 and WebKit 27.2. Per-tick digests are identical.
+      - The gate scene (48 sections, 900 ticks) now matches its pin on native, wasip1, and Chromium 159, Firefox 159 and WebKit 27.2. Native and wasip1 per-tick digests are identical on all 900 ticks. Browsers are compared by the final digest, the folded trail of every 30th tick's digest, the contact-start count and the sleep count.
+      - `mass::hull` and `mass::mass_props` refuse out-of-limit input (for example 65 hull points, a missing hull, a bad mass) with a code and path. Nothing is truncated or clamped.
       - CI runs native, wasip1 and Chromium.
     - **Size:** the stripped gate module is 453,495 Brotli bytes (1.52 MB raw). That is an upper bound; with the 2D depot it is 1.80 MB, inside the 5 MB budget (`tools/physics3d_gate/size.py`).
-    - **Not yet:** no MCP or Studio surface, because there are no 3D scene components to drive it; it gets one with the 3D destruction view. aarch64 is unmeasured. Peter has not yet answered whether to file the acos/cos issue upstream (public, needs his OK).
+    - **Not yet:** no MCP or Studio surface, because there are no 3D scene components to drive it; it gets one with the 3D destruction view. aarch64 is unmeasured. Peter's ruling (#2595): no upstream issue to dimforge; the finding is recorded only here and in `docs/destruction.md`.
     - **Next:** 2D A rendering and the save diff, then a 3D structure view that spawns loose sections into this boundary.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)

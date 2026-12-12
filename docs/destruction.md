@@ -319,7 +319,7 @@ Phase 0 claims none of these.
   - It is pinned in `tests/gate.rs` as the last digest, the trail of every 30th tick's digest, 229 contact starts and 41 sections asleep.
 - **Results:**
   - Native x86_64 and `wasm32-wasip1` under Wasmtime match the pin, and their per-tick digests are identical on all 900 ticks.
-  - Real browsers match it through `tools/physics3d_gate/browser.mjs`, which reads the pin from the test file: Chromium 159, Firefox 159 and WebKit 27.2 (Playwright, Homebase), each in 120 to 130 ms for the whole run. CI runs it in Chromium.
+  - Real browsers match it (final digest, every-30th-tick trail, contact starts, sleepers) through `tools/physics3d_gate/browser.mjs`, which reads the pin from the test file: Chromium 159, Firefox 159 and WebKit 27.2 (Playwright, Homebase), each in 120 to 130 ms for the whole run. CI runs it in Chromium.
   - Mutation checks: with parry's own hull and mass, wasip1 diverges. With a wrong pin, the browser harness fails.
 - **Other checks:**
   - The fixed bricks never report contacts with each other, and never move.

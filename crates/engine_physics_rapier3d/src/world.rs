@@ -93,12 +93,13 @@ impl Bodies3d {
         let mut hulls = Vec::with_capacity(piece.parts.len());
         let mut shapes = Vec::with_capacity(piece.parts.len());
         for (i, part) in piece.parts.iter().enumerate() {
+            let at = format!("{path}.parts[{i}].shape");
             let flat = || {
                 Refusal::new(
                     "physics3d.flat_hull",
-                    format!("{path}.parts[{i}].shape.points"),
-                    "points spanning a volume",
-                    "points in one plane or line",
+                    format!("{at}.points"),
+                    "a convex mesh the solver accepts",
+                    "a hull the solver refused",
                     "Give the fragment some thickness.",
                 )
             };
@@ -108,7 +109,7 @@ impl Bodies3d {
                     SharedShape::cuboid(half[0], half[1], half[2])
                 }
                 Shape3::Hull { points } => {
-                    let h = mass::hull(points).ok_or_else(flat)?;
+                    let h = mass::hull(points, &at)?;
                     let pts: Vec<Vector> = h.points.iter().map(|p| v3(*p)).collect();
                     let shape = SharedShape::convex_mesh(pts, &h.triangles).ok_or_else(flat)?;
                     hulls.push(Some(h));
@@ -117,7 +118,10 @@ impl Bodies3d {
             };
             shapes.push((part.offset, shape));
         }
-        let props = mass::mass_props(&piece.parts, &hulls);
+        let props = mass::mass_props(&piece.parts, &hulls).map_err(|mut r| {
+            r.path = format!("{path}.{}", r.path);
+            r
+        })?;
         let [x, y, z, w] = props.frame;
         let frame = Rotation::from_xyzw(x, y, z, w).normalize();
         let (builder, com) = if let [(offset, shape)] = shapes.as_slice() {
