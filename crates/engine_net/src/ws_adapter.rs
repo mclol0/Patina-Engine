@@ -430,6 +430,33 @@ pub(crate) fn ws_would_block(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
+/// Unsent bytes the kernel may hold for one WebSocket peer before a write would block, so a
+/// stalled connection pushes back on the server within this much data instead of letting the
+/// kernel's autotuned send buffer (megabytes on Linux) absorb seconds of states that would all be
+/// delivered stale after the stall. Once a write would block the peer is backlogged and its
+/// unreliable frames are shed; reliable frames wait in the bounded write buffer as before.
+/// Linux and Android enforce it with `TCP_NOTSENT_LOWAT` (unsent bytes only, so throughput on a
+/// healthy connection is unaffected); other platforms cap `SO_SNDBUF`, which also counts bytes
+/// in flight.
+pub const MAX_WS_UNSENT_KERNEL_BYTES: u32 = 16 * 1024;
+
+/// Applies [`MAX_WS_UNSENT_KERNEL_BYTES`] to an accepted socket. A platform that refuses the
+/// option keeps its default buffering: the connection still works, it only sheds later.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn bound_unsent_bytes(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        socket.set_tcp_notsent_lowat(MAX_WS_UNSENT_KERNEL_BYTES)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // u32 -> usize: usize is at least 32 bits on every native target this builds for.
+        let bytes = usize::try_from(MAX_WS_UNSENT_KERNEL_BYTES).unwrap_or(usize::MAX);
+        socket.set_send_buffer_size(bytes)
+    }
+}
+
 /// How long a closed socket may take to flush its close frame.
 #[cfg(not(target_family = "wasm"))]
 const WS_CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -552,6 +579,9 @@ impl TransportAdapter for WsServerAdapter {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_nonblocking(true);
+                    if let Err(e) = bound_unsent_bytes(&stream) {
+                        log::warn!("websocket peer keeps default send buffering: {e}");
+                    }
                     let check = OriginCheck {
                         allowed_origins: std::sync::Arc::clone(&self.allowed_origins),
                         require_origin: self.require_origin,
@@ -657,6 +687,21 @@ impl TransportAdapter for WsServerAdapter {
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(NetError::Disconnected { peer });
         };
+        // A backlog may have drained since the last poll: try it before shedding a state.
+        if slot.backlogged {
+            match slot.ws.flush() {
+                Ok(()) => slot.backlogged = false,
+                Err(ref e) if ws_would_block(e) => {}
+                Err(e) => {
+                    self.peers.remove(&peer);
+                    self.local_events.push(TransportEvent::Disconnected {
+                        peer,
+                        reason: format!("websocket io error: {e}"),
+                    });
+                    return Err(NetError::Disconnected { peer });
+                }
+            }
+        }
         if !lane.is_reliable() && slot.backlogged {
             self.stats.packets_dropped_stale = self.stats.packets_dropped_stale.saturating_add(1);
             return Ok(());
@@ -941,6 +986,109 @@ mod tests {
             }
         }
         assert_eq!(received, (0..=refused).collect::<Vec<u32>>());
+    }
+
+    /// A peer whose connection stalls (here: it stops reading) must not have the kernel's send
+    /// buffer absorb seconds of states that all arrive stale afterwards. The server holds at
+    /// most `MAX_WS_UNSENT_KERNEL_BYTES` unsent, then sheds states; every state is counted once
+    /// as sent or shed, a reliable message sent during the stall still arrives once, and the
+    /// first state sent after the peer catches up is delivered, not shed.
+    #[test]
+    fn a_stalled_peer_sheds_states_instead_of_receiving_the_backlog_stale() {
+        let mut server = WsServerAdapter::bind(WsServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            max_peers: 1,
+            allow_non_loopback: false,
+            behind_tls_proxy: false,
+            ..WsServerConfig::default()
+        })
+        .unwrap();
+        let url = format!("ws://{}/", server.local_addr());
+        let connecting = std::thread::spawn(move || tungstenite::connect(url).unwrap().0);
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            server.poll(0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut client = connecting.join().unwrap();
+        let peer = PeerId(1);
+        // A 15 s stall at 60 Hz with 1200-byte states: about 1 MiB, which the kernel used to
+        // take in full.
+        const STALL_TICKS: u32 = 900;
+        let state = |n: u32| {
+            let mut m = vec![0u8; 1200];
+            m[..4].copy_from_slice(&n.to_le_bytes());
+            m
+        };
+        for n in 0..STALL_TICKS {
+            server.send(peer, Lane::StateUnreliable, &state(n)).unwrap();
+            if n == STALL_TICKS / 2 {
+                server
+                    .send(peer, Lane::ControlReliable, b"reliable")
+                    .unwrap();
+            }
+            server.poll(0, &mut events);
+        }
+        let stats = server.stats();
+        assert_eq!(
+            stats.packets_sent + stats.packets_dropped_stale,
+            u64::from(STALL_TICKS) + 1
+        );
+        assert!(stats.packets_dropped_stale > 0, "nothing shed: {stats:?}");
+
+        // The peer catches up. The server is not polled, so the first send after it must
+        // notice the drained backlog itself.
+        if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = client.get_mut() {
+            tcp.set_nonblocking(true).unwrap();
+        }
+        let mut states = Vec::new();
+        let mut reliable = 0;
+        let read_all =
+            |client: &mut tungstenite::WebSocket<_>, states: &mut Vec<u32>, reliable: &mut u32| {
+                let mut idle = 0;
+                while idle < 100 {
+                    match client.read() {
+                        Ok(tungstenite::Message::Binary(b)) => {
+                            idle = 0;
+                            if b[0] == Lane::ControlReliable.to_wire() {
+                                assert_eq!(&b[1..], b"reliable");
+                                *reliable += 1;
+                            } else {
+                                states.push(u32::from_le_bytes(b[1..5].try_into().unwrap()));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(ref e) if ws_would_block(e) => {
+                            idle += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            };
+        read_all(&mut client, &mut states, &mut reliable);
+        let fresh = STALL_TICKS + 1000;
+        server
+            .send(peer, Lane::StateUnreliable, &state(fresh))
+            .unwrap();
+        read_all(&mut client, &mut states, &mut reliable);
+        assert_eq!(states.last(), Some(&fresh), "the fresh state was shed");
+        assert_eq!(reliable, 1);
+        // Every state counted as sent arrived, in order, and they are a bounded few: what the
+        // capped kernel buffers held when the stall began, not the whole stall.
+        let stats = server.stats();
+        assert_eq!(stats.packets_sent, u64::try_from(states.len()).unwrap() + 1);
+        assert!(states.windows(2).all(|w| w[0] < w[1]), "{states:?}");
+        assert!(
+            states.len() < usize::try_from(STALL_TICKS / 4).unwrap(),
+            "{} stale states delivered",
+            states.len()
+        );
     }
 
     /// When the server stops reading, the native client's socket buffer fills and its send

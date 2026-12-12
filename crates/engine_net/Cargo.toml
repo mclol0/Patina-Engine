@@ -28,6 +28,8 @@ web-time.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tungstenite.workspace = true
+# Bounds the unsent bytes the kernel holds for a WebSocket peer, so stale states are shed.
+socket2.workspace = true
 # OS randomness for the dedicated host's session secret key (already in the tree via ring).
 getrandom = "0.2"
 

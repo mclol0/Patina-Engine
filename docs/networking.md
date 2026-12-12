@@ -65,6 +65,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
        `MultiTransportAdapter<P, F>` (`multi_transport.rs`) so ONE `DedicatedServerHost` or
        `patina-net-server --ws-fallback-bind <addr>` can serve encrypted Native QUIC TLS 1.3 and
        degraded WebSocket fallback peers simultaneously in one authoritative world.
+       - **Server send backlog:** each accepted WebSocket peer may hold at most
+         `MAX_WS_UNSENT_KERNEL_BYTES` (16 KiB) unsent in the kernel (`TCP_NOTSENT_LOWAT` on
+         Linux/Android, `SO_SNDBUF` elsewhere). Past it a write would block, the peer is
+         backlogged, and its states are shed and counted in `packets_dropped_stale` until the
+         backlog drains (`send` retries the flush first). Reliable frames still wait in the
+         bounded 256 KiB write buffer. Without the cap, the kernel's autotuned send buffer took a
+         stalled peer's whole 15 s outage of states and delivered them stale afterwards.
        - **Inbound limits:** a client holds at most 4096 received messages or 4 MiB for
          `poll`. It refuses a message over 64 KiB + 1, natively and in the browser, where the
          size is checked before the message is copied into Wasm memory. When the queue is full,
