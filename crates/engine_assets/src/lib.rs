@@ -623,12 +623,78 @@ fn file_stamps(path: &Path, sidecar: Option<&Path>) -> [Option<FileStamp>; 2] {
     [stamp(path), sidecar.and_then(stamp)]
 }
 
+/// A file changed this recently may change again within its timestamp's resolution (coarse on
+/// Windows, FAT and some network shares) without its size changing, so a modification time and
+/// length read then cannot prove the file unchanged later. Hot reload checks such a file's
+/// content once after this long; Studio's project checks wait as long before trusting a stamp.
+pub const HOT_RELOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A stamp observed before its files settled: when they will have, and their content then.
+#[cfg(not(target_arch = "wasm32"))]
+struct Recheck {
+    due: SystemTime,
+    content: u64,
+}
+
+/// In-memory hash of the primary file and sidecar, streamed through a fixed buffer so a large
+/// file costs one read and no allocation of its size. Never stored or sent.
+#[cfg(not(target_arch = "wasm32"))]
+fn content_hash(path: &Path, sidecar: Option<&Path>) -> u64 {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for file in [Some(path), sidecar].into_iter().flatten() {
+        match std::fs::File::open(file) {
+            Ok(mut f) => {
+                hasher.write_u8(1);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.write(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            hasher.write_u8(2);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => hasher.write_u8(0),
+        }
+    }
+    hasher.finish()
+}
+
+/// For stamps observed at `now`: `None` once every file is [`HOT_RELOAD_SETTLE`] old, else the
+/// content to compare when they are. Called before the files are read for loading, so a save
+/// between the two reads is caught by the later check.
+#[cfg(not(target_arch = "wasm32"))]
+fn recheck_for(
+    stamps: &[Option<FileStamp>; 2],
+    path: &Path,
+    sidecar: Option<&Path>,
+    now: SystemTime,
+) -> Option<Recheck> {
+    let due = stamps
+        .iter()
+        .flatten()
+        .map(|s| s.modified + HOT_RELOAD_SETTLE)
+        .max()?;
+    (due > now).then(|| Recheck {
+        due,
+        content: content_hash(path, sidecar),
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct WatchedFile {
     asset_id: u64,
     disk_path: PathBuf,
     sidecar: Option<PathBuf>,
     observed: [Option<FileStamp>; 2],
+    /// Set while `observed` is too recent to prove the files unchanged.
+    recheck: Option<Recheck>,
     reload: ReloadFn,
 }
 
@@ -969,6 +1035,12 @@ impl AssetServer {
             let disk_path = PathBuf::from(&full_url_or_path);
             let sidecar_path = sidecar_full.as_ref().map(PathBuf::from);
             let observed = file_stamps(&disk_path, sidecar_path.as_deref());
+            let recheck = recheck_for(
+                &observed,
+                &disk_path,
+                sidecar_path.as_deref(),
+                SystemTime::now(),
+            );
             let root = confined.then(|| {
                 PathBuf::from(if self.base_dir.is_empty() {
                     "."
@@ -999,6 +1071,7 @@ impl AssetServer {
                 disk_path,
                 sidecar: sidecar_path,
                 observed,
+                recheck,
                 reload: Box::new(move |p: &Path, sidecar: Option<&Path>| {
                     let result = bounded::disk_pair(p, sidecar, limits, root.as_deref());
                     let h = handle_watch;
@@ -1108,16 +1181,31 @@ impl AssetServer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut reloads = Vec::new();
+            let now = SystemTime::now();
             for wf in &mut self.watched_files {
                 let stamp = file_stamps(&wf.disk_path, wf.sidecar.as_deref());
                 if stamp == wf.observed {
-                    continue;
+                    // Unchanged stamps prove nothing until the files settle; then compare the
+                    // content once, to catch a same-length save inside the observed tick.
+                    let Some(recheck) = &wf.recheck else { continue };
+                    if now < recheck.due {
+                        continue;
+                    }
+                    if content_hash(&wf.disk_path, wf.sidecar.as_deref()) == recheck.content {
+                        wf.recheck = None;
+                        continue;
+                    }
                 }
                 if stamp[0].is_none() {
                     // Keep a resident asset while its primary file is being replaced.
                     wf.observed = stamp;
-                } else if let Some(done) = (wf.reload)(&wf.disk_path, wf.sidecar.as_deref()) {
+                    wf.recheck = None;
+                    continue;
+                }
+                let recheck = recheck_for(&stamp, &wf.disk_path, wf.sidecar.as_deref(), now);
+                if let Some(done) = (wf.reload)(&wf.disk_path, wf.sidecar.as_deref()) {
                     wf.observed = stamp;
+                    wf.recheck = recheck;
                     reloads.push(done);
                 }
             }

@@ -24,8 +24,8 @@ pub fn stamp(file: &Path) -> Stamp {
 
 /// A file changed this recently may change again within its timestamp's resolution without
 /// its size changing, or may have been written while it was being read, so a stamp taken
-/// then cannot prove the file unchanged later.
-pub const SETTLE: Duration = Duration::from_secs(2);
+/// then cannot prove the file unchanged later. The same window asset hot reload uses.
+pub const SETTLE: Duration = engine_assets::HOT_RELOAD_SETTLE;
 
 /// Whether every stamp in `files` is old enough, at `read_at`, to detect the next change.
 pub fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
