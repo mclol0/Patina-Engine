@@ -446,6 +446,9 @@ pub struct LivePieRuntime {
     /// last, at most [`SCRIPT_DAMAGE_REPORTS`]. Studio on the web has no destruction runtime.
     #[cfg(not(target_family = "wasm"))]
     pub script_damage: VecDeque<ScriptDamageReport>,
+    /// Script effects Play did not play (`engine_script::unplayed`), newest last, at most
+    /// [`SCRIPT_NOT_PLAYED_REPORTS`].
+    pub script_not_played: VecDeque<engine_script::unplayed::NotPlayed>,
     /// Accumulated seconds toward the next `60 Hz` 2D skeletal rig tick.
     pub rig_accum: f32,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
@@ -465,6 +468,9 @@ pub struct LivePieRuntime {
     /// Number of temporary Inspector tweaks applied during Play mode.
     pub temp_tweak_count: usize,
 }
+
+/// Not-played script effect reports a Play session keeps.
+pub const SCRIPT_NOT_PLAYED_REPORTS: usize = 64;
 
 /// Script damage reports a Play session keeps.
 #[cfg(not(target_family = "wasm"))]
@@ -560,7 +566,10 @@ impl LivePieRuntime {
         }
     }
 
-    fn apply_tween_cues(
+    /// Play a committed script tick's effects beyond dialogue, as the exported game does:
+    /// tweens, destructible hits, then a report of everything not played
+    /// (`engine_script::unplayed`), logged and kept.
+    fn apply_script_tick(
         &mut self,
         registry: &ComponentRegistry,
         tick: &engine_script::TickOutcome,
@@ -572,8 +581,16 @@ impl LivePieRuntime {
             &self.session.map,
             &mut self.session.app.world,
         );
-        for error in result.errors {
-            log::warn!("Tween at script tick {}: {}", tick.tick, error);
+        self.apply_destruction_damage(tick);
+        for n in engine_script::unplayed::tween_failures(tick.tick, result.errors)
+            .into_iter()
+            .chain(engine_script::unplayed::not_played(tick))
+        {
+            log::warn!("Script effect not played: {n}");
+            if self.script_not_played.len() == SCRIPT_NOT_PLAYED_REPORTS {
+                self.script_not_played.pop_front();
+            }
+            self.script_not_played.push_back(n);
         }
     }
 }
@@ -3812,6 +3829,7 @@ impl StudioState {
             pending_hits: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             script_damage: VecDeque::new(),
+            script_not_played: VecDeque::new(),
         });
         self.log(
             LogLevel::Info,
@@ -4099,8 +4117,7 @@ impl StudioState {
                 .resources
                 .get::<engine_core::jobs::JobPool>();
             let tick_out = pie.script_runtime.step_tick(tick, &[], pool_opt);
-            pie.apply_tween_cues(&self.registry, &tick_out);
-            pie.apply_destruction_damage(&tick_out);
+            pie.apply_script_tick(&self.registry, &tick_out);
             for cue in tick_out.dialogue {
                 let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
                 pie.scripted_dialogue = Some((speaker, cue.text));
@@ -4190,8 +4207,7 @@ impl StudioState {
             }],
             pool_opt,
         );
-        pie.apply_tween_cues(&self.registry, &out);
-        pie.apply_destruction_damage(&out);
+        pie.apply_script_tick(&self.registry, &out);
         let mut latest = None;
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4255,8 +4271,7 @@ impl StudioState {
             }],
             pool_opt,
         );
-        pie.apply_tween_cues(&self.registry, &out);
-        pie.apply_destruction_damage(&out);
+        pie.apply_script_tick(&self.registry, &out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4324,8 +4339,7 @@ impl StudioState {
             }],
             pool_opt,
         );
-        pie.apply_tween_cues(&self.registry, &out);
-        pie.apply_destruction_damage(&out);
+        pie.apply_script_tick(&self.registry, &out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));

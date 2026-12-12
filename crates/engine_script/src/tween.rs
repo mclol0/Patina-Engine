@@ -23,9 +23,10 @@ pub fn step(
         .filter(|cmd| cmd.action_id == PLAY_TWEEN_ACTION)
     {
         let Some(ScriptValue::Text(name)) = cmd.args.get("clip") else {
-            result
-                .errors
-                .push("tween cue requires a clip name".to_owned());
+            result.errors.push(format!(
+                "entity {}: tween cue requires a clip name",
+                cmd.source_instance
+            ));
             continue;
         };
         if let Err(error) = tweens.play(
@@ -35,7 +36,10 @@ pub fn step(
             scene,
             world,
         ) {
-            result.errors.push(error);
+            result.errors.push(format!(
+                "entity {} clip {name}: {error}",
+                cmd.source_instance
+            ));
         }
     }
     tweens.step(

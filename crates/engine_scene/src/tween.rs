@@ -179,7 +179,7 @@ impl SceneTweens {
             .ok_or_else(|| format!("scene entity {} does not exist", owner.0))?;
         let mut clip = world
             .get::<&TweenLibrary>(*entity)
-            .map_err(|e| e.to_string())?
+            .map_err(|_| "it has no Tween clips component".to_owned())?
             .clips
             .get(name)
             .ok_or_else(|| format!("missing tween clip {name} on entity {}", owner.0))?

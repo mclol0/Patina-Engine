@@ -12,6 +12,7 @@ pub mod runtime;
 pub mod scene_play;
 pub mod tween;
 pub mod types;
+pub mod unplayed;
 
 pub use ast::ScriptFile;
 pub use cards::{
