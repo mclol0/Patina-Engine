@@ -102,6 +102,10 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 
 [[example]]
+name = "breaking_wall"
+required-features = ["destruction-2d", "render", "input"]
+
+[[example]]
 name = "first_light_3d"
 required-features = ["mesh3d"]
 

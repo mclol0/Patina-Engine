@@ -227,9 +227,22 @@ The Phase 0 corner-pillar house is in the tests.
   - the MCP stdio test `a_debug_session_hit_knocks_bricks_loose_that_fall_are_drawn_and_replay_from_a_pin`. It also proves Studio's Play gives the same destruction digest mid-fall and settled;
   - the Studio test `hits_in_play_are_journaled_and_a_fresh_studio_replays_the_wall_coming_down`.
 
+**In a game (`engine` feature `destruction-2d`, off by default):** the same runtime, drawn with the game's own art.
+- **Setup:** add `DynamicsPlugin`, then `destruction2d::Destruction2dPlugin` (`destruction.step` after `dynamics.step` each fixed tick), then `DestructionSpritesPlugin`. After instantiating the scene, call `destruction2d::start(world, res, &ids, root)` with the scene-to-live entity map. Recipes cook without files, so `root` is `None` on the web. Without a `DynamicsWorld` it is refused (`destruction.no_dynamics`).
+- **Drawing:** each standing destructible's `Sprite` is taken over. Every standing piece, falling section part and piece of rubble becomes its own sprite: the crop of that art where the piece stood when the structure was whole (`SideView2d::piece_frame_px`), at the solver's pose, lowered by its sag. Sprites are synced in `Update` and never feed the simulation.
+- **Art that cannot be cut:** a rotated, scaled or flipped sprite, or an image not loaded yet, is listed in `DestructionSprites::issues` (`destruction.sprite_not_cut`, `destruction.sprite_not_loaded`). It keeps its whole sprite and is still simulated.
+- **Explosives push nothing:** a hit decides what breaks. How hard an explosion throws the freed pieces is the game's choice: a fixed-tick system calls `DynamicsWorld::apply_impulse` on the bodies `Destruction2d::bodies_of` reports, as the sample does. Without a push, a dry-stacked wall's loose bricks rest where they are, which is correct.
+- **Proof:** the `breaking_wall` sample.
+  - A 4 m brick wall is drawn as 68 bricks cropped from one 128 by 64 image.
+  - Space fires a charge in the wall's left end: 22 bricks come loose, are thrown clear and settle as rubble on screen. The rest stands unmoved.
+  - Real browsers: `tools/destruction_verify/wall.mjs` checks the whole wall, the clear ground, the thrown rubble, the open hole and the standing remainder on Chromium WebGPU (Dawn) and WebGL2 (ANGLE), asserting which backend wgpu selected. CI runs it in the browser-2d matrix. Firefox 159 (both backends) and WebKit 27.2 (WebGL2; WebKitGTK has no WebGPU) pass locally.
+  - Engine unit tests: the crop maths, a rotated destructible keeping its sprite, and the refusal without dynamics.
+- **Studio and MCP:** Play and `debug_session` run this runtime and draw its bodies as coloured boxes (`capture`, physics gizmos). They do not yet draw the art crops.
+
 **Not done yet:**
 - debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
-- rendering, and the save diff for bodies.
+- game saves through `engine_save` carrying the save diff and side-view record;
+- art crops in Studio's Play view and MCP's `capture`.
 
 ## Command shapes (Studio and MCP)
 

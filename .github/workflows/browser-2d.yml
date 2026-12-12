@@ -58,6 +58,8 @@ jobs:
             verify: tools/psd_verify/atelier.mjs
           - example: coop_relay
             verify: tools/net_verify/coop.mjs
+          - example: breaking_wall
+            verify: tools/destruction_verify/wall.mjs
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

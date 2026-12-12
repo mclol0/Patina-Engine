@@ -97,6 +97,9 @@ jobs:
           cargo clippy --locked -p engine_physics_rapier3d --all-targets --features solver -- -D warnings
           cargo test --locked -p engine_physics_rapier3d --features solver
           cargo check --locked -p engine --features destruction
+          cargo clippy --locked -p engine --features destruction-2d --lib --tests --example breaking_wall -- -D warnings
+          cargo test --locked -p engine --features destruction-2d --lib destruction2d
+          cargo test --locked -p engine --features destruction-2d --example breaking_wall
 
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
         run: |

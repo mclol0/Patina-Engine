@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-51.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Next: 2D A rendering, then exported-game wiring (with saves).
+- **Current: destruction Phase 1 (hub #2587), items 42-52.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52). Next: game saves through `engine_save`.
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -581,6 +581,17 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Mid-fall continuation is not bit for bit the unsaved run, because contact caches are not saved; the docs say so.
     - **Not wired yet:** the `Destruction2d` runtime, `engine_save` game saves, Studio and MCP. They come with the exported-game wiring.
     - **Next:** 2D A rendering (a game renderer for destruction bodies), then the exported-game wiring that carries these saves.
+52. **Destruction 2D A: games run destruction and draw it from their own art (hub #2587).**
+    - **Engine feature `destruction-2d`** (off by default; `tools/check_destruction_off.sh` checks that `engine_destruction_2d` links only with it, native and wasm32). It adds `Destruction2dPlugin`, `destruction2d::start` and `DestructionSpritesPlugin`.
+    - **Drawing:** every piece, falling section and piece of rubble is drawn as a crop of the destructible's own sprite at the solver's pose. Art that cannot be cut (rotated, scaled, flipped, not loaded) is reported and keeps its whole sprite.
+    - **Sample `breaking_wall`:** Space fires a charge, and 22 of the wall's 68 bricks are thrown clear and settle as rubble. A blast push is game code, because hits carry no impulse.
+    - **Proof:**
+      - native example test;
+      - engine unit tests (crop maths, uncut art, refusal without dynamics);
+      - real-browser pixel checks on Chromium WebGPU (Dawn/SwiftShader) and WebGL2 (ANGLE/SwiftShader), with the backend asserted. Added to the browser-2d CI matrix.
+      - Locally also Firefox 159 WebGPU and WebGL2, and WebKit 27.2 WebGL2, all pass. WebKit WebGPU is unavailable (WebKitGTK offers none, wgpu selects GL).
+    - **Not yet:** art crops in Studio's Play view and MCP's `capture` (both draw the same bodies as boxes); game saves.
+    - **Next:** game saves through `engine_save` with `SaveDiff` and `SideViewSave`.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
