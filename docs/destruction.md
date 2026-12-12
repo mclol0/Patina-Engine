@@ -165,6 +165,21 @@ The Phase 0 corner-pillar house is in the tests.
 - Other tests cover the cap queue (one at a time, in order, never over the cap), a cap of zero, and the refusals.
 - Mutation checks: removing overload failure, the cap or settling fails tests.
 
+**Falling debris:** a falling section damages what it lands on (`debris_hits`), in Studio's Play, in `debug_session` and in any game loop.
+- **What counts:** the first touch between a falling section and an intact piece of any structure. A structure's own lower floors count too.
+- **The hit:** the section's kinetic energy from before the step, linear plus rotational, of which half (`DEBRIS_SHARE`) becomes a `debris` hit. It lands on the struck piece's joint nearest the impactor.
+- **Several pieces at once:** a section touching several pieces in one step shares its energy among them.
+- **Bounds:**
+  - touches under 50 J (`DEBRIS_MIN_J`) deal nothing, so settling rubble and slow contacts cost no damage;
+  - at most 16 debris hits per tick (`MAX_DEBRIS_HITS`);
+  - rubble and the ground absorb hits.
+- **Order:** debris lands after the solver step, and before settling and analysis.
+- **Proof:** `a_toppled_tower_crushes_the_roof_and_the_roof_pancakes_onto_the_floor`, pinned native and wasip1.
+  - An 11 m concrete tower beside the dollhouse is cut at its base, topples, and lands on the roof.
+  - Roof pieces come loose and fall onto the first floor. The house's own debris then breaks the floor, which falls too.
+  - The ground-floor columns stand among the rubble.
+  - Mutation checks: removing the energy floor or the energy split fails tests.
+
 **Running it, in Studio and over MCP:** `engine_destruction_2d::runtime` (feature `ecs`) is the one runtime both use.
 - **Standing:** `Destruction2d::build` stands every `engine.destructible` with a transform, at the entity's position. It is cooked from its recipe or read from its structure file. Destructibles that cannot stand are listed with their findings (`skipped`); the session still starts.
 - **Each fixed tick:** `step_destruction` runs after `step_dynamics`. It settles sleeping sections, analyses within budget, fails overloaded joints and drops loose sections. It does nothing without a destructible.
@@ -183,7 +198,7 @@ The Phase 0 corner-pillar house is in the tests.
   - the Studio test `hits_in_play_are_journaled_and_a_fresh_studio_replays_the_wall_coming_down`.
 
 **Not done yet:**
-- falling-debris damage (pancaking onto lower floors, Phase 3 chain reactions);
+- debris from game bodies (vehicles, boulders) rather than destruction sections; chain reactions through barrels (Phase 3);
 - stress cues and sag;
 - rubble as character collision (climbable);
 - rendering, and the save diff for bodies.

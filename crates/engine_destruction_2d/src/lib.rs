@@ -8,6 +8,13 @@
 //! fixed bodies, so nothing vanishes under a player. Debris that falls asleep settles into
 //! fixed rubble, which frees its slot and stays until the structure is removed (decision 7).
 //!
+//! Falling sections hurt what they land on. When a falling section first touches an intact
+//! piece of any structure, half the kinetic energy it carried into the step becomes a
+//! [`DamageKind::Debris`] hit on that piece's joint nearest the impact ([`debris_hits`]).
+//! That is how an upper floor pancakes a lower one and a toppled tower crushes a roof. The
+//! energy floor ([`DEBRIS_MIN_J`]) and the per-tick cap ([`MAX_DEBRIS_HITS`]) stop one
+//! brick from demolishing a city: settling rubble and slow contacts deal nothing.
+//!
 //! Body IDs are stable and come from piece IDs, never from allocation order:
 //! - an intact piece is `destruct-{structure}-p{piece}`;
 //! - a falling or settled section is `destruct-{structure}-c{its lowest piece}`.
@@ -18,7 +25,8 @@
 #[cfg(feature = "ecs")]
 pub mod runtime;
 use engine_destruction::{
-    Budgets, Issue, JournalEvent, PieceId, PieceShape, Role, StructureDef, StructureId,
+    Budgets, Hit, Issue, JournalEvent, PieceId, PieceShape, Role, StructureDef, StructureId,
+    journal::DamageKind,
 };
 use engine_physics_rapier2d::{
     BodyKind, Collider2d, CompoundBody2d, DynamicsWorld, PART_MASS_KG, Part2d, RigidBody2d, Shape,
@@ -27,6 +35,31 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Largest pixel coordinate or size the bridge hands the solver.
 pub const MAX_PX: f64 = 1_000_000.0;
+
+/// Kinetic energy, in joules, below which a falling section's touch deals no damage.
+pub const DEBRIS_MIN_J: f64 = 50.0;
+
+/// Share of a falling section's kinetic energy that a struck joint takes as damage; the rest
+/// is lost to the solver's contact.
+pub const DEBRIS_SHARE: f64 = 0.5;
+
+/// Most debris hits one fixed tick deals, across every structure in a world.
+pub const MAX_DEBRIS_HITS: u32 = 16;
+
+/// A falling section that touched another body during the latest solver step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Impact {
+    /// The structure the section came from.
+    pub source: StructureId,
+    /// The section's body.
+    pub section: String,
+    /// The body it touched.
+    pub other: String,
+    /// Kinetic energy it carried into the step, joules.
+    pub energy_j: f64,
+    /// Where the section is now, world pixels.
+    pub at_px: [f32; 2],
+}
 
 /// Where a piece is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +126,10 @@ pub struct SideView2d {
     falling: BTreeMap<String, (CompoundBody2d, Vec<PieceId>)>,
     waiting: VecDeque<Vec<PieceId>>,
     rubble: BTreeMap<String, (CompoundBody2d, Vec<PieceId>)>,
+    /// Each structural piece's joint contacts, metres.
+    joints: BTreeMap<PieceId, Vec<[f64; 3]>>,
+    /// Falling sections' velocities after the previous step: pixels and radians per second.
+    speed: BTreeMap<String, ([f32; 2], f32)>,
 }
 
 fn issue(code: &'static str, path: String, expected: &str, got: String, hint: &str) -> Issue {
@@ -155,7 +192,14 @@ impl SideView2d {
             falling: BTreeMap::new(),
             waiting: VecDeque::new(),
             rubble: BTreeMap::new(),
+            joints: BTreeMap::new(),
+            speed: BTreeMap::new(),
         };
+        for b in &def.bonds {
+            for p in [b.a, b.b] {
+                view.joints.entry(p).or_default().push(b.contact);
+            }
+        }
         for (i, p) in def.pieces.iter().enumerate() {
             if p.role != Role::Structural {
                 continue;
@@ -422,7 +466,108 @@ impl SideView2d {
             };
             self.fall(world, &island)?;
         }
+        self.speed = self
+            .falling
+            .keys()
+            .filter_map(|id| {
+                world
+                    .state(id)
+                    .map(|s| (id.clone(), (s.velocity, s.angular_velocity)))
+            })
+            .collect();
         Ok(())
+    }
+
+    /// This view's falling sections that touched another body during the latest step, with
+    /// the kinetic energy each carried into it, at or above [`DEBRIS_MIN_J`]. Call after
+    /// [`DynamicsWorld::step`] and before [`Self::tick`], in contact order.
+    #[must_use]
+    pub fn impacts(&self, world: &DynamicsWorld) -> Vec<Impact> {
+        let mut out = Vec::new();
+        for pair in world.entered() {
+            if pair.sensor {
+                continue;
+            }
+            for (section, other) in [(&pair.first, &pair.second), (&pair.second, &pair.first)] {
+                let Some((body, _)) = self.falling.get(section) else {
+                    continue;
+                };
+                let (v, w) = self.speed.get(section).copied().unwrap_or(([0.0; 2], 0.0));
+                let v_m = v.map(|c| f64::from(c) / self.ppm);
+                let w = f64::from(w);
+                let energy_j = 0.5 * self.mass_kg(body) * (v_m[0] * v_m[0] + v_m[1] * v_m[1])
+                    + 0.5 * self.inertia(body) * w * w;
+                // Not finite, or under the floor: no damage.
+                if !energy_j.is_finite() || energy_j < DEBRIS_MIN_J {
+                    continue;
+                }
+                let Some(at) = world.state(section) else {
+                    continue;
+                };
+                out.push(Impact {
+                    source: self.id,
+                    section: section.clone(),
+                    other: other.clone(),
+                    energy_j,
+                    at_px: at.position,
+                });
+            }
+        }
+        out
+    }
+
+    fn mass_kg(&self, body: &CompoundBody2d) -> f64 {
+        body.parts.iter().map(|p| f64::from(p.mass_kg)).sum()
+    }
+
+    /// Moment of inertia about the body's origin (its centre of mass), kg m^2: each part a
+    /// uniform box at its offset.
+    fn inertia(&self, body: &CompoundBody2d) -> f64 {
+        body.parts
+            .iter()
+            .map(|p| {
+                let m = f64::from(p.mass_kg);
+                let [ox, oy] = p.collider.offset.map(|c| f64::from(c) / self.ppm);
+                let [hx, hy] = match &p.collider.shape {
+                    Shape::Box { half } => half.map(|c| f64::from(c) / self.ppm),
+                    _ => [0.0; 2],
+                };
+                m * ((4.0 * (hx * hx + hy * hy)) / 12.0 + ox * ox + oy * oy)
+            })
+            .sum()
+    }
+
+    /// The debris hit `impact` deals this structure, if it touched one of its intact
+    /// pieces: [`DEBRIS_SHARE`] of its energy, at that piece's joint nearest the impactor.
+    #[must_use]
+    pub fn struck(&self, impact: &Impact) -> Option<Hit> {
+        let prefix = format!("destruct-{}-p", self.id.0);
+        let piece = PieceId(impact.other.strip_prefix(&prefix)?.parse().ok()?);
+        if self.state(piece) != Some(PieceState::Intact) {
+            return None;
+        }
+        let at = self.to_metres(impact.at_px);
+        let centre = self.pieces.get(&piece)?.centre_m;
+        let d = |c: &[f64; 3]| (c[0] - at[0]).powi(2) + (c[1] - at[1]).powi(2);
+        let joint = self
+            .joints
+            .get(&piece)
+            .and_then(|js| js.iter().min_by(|a, b| d(a).total_cmp(&d(b))))
+            .copied()
+            .unwrap_or(centre);
+        let amount = (impact.energy_j * DEBRIS_SHARE).min(f64::from(f32::MAX));
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "amount is capped to f32::MAX above; joints are within MAX_PX of the origin"
+        )]
+        Some(Hit {
+            piece,
+            kind: DamageKind::Debris,
+            amount: amount as f32,
+            position: joint.map(|c| c as f32),
+            direction: [0.0, -1.0, 0.0],
+            source: impact.source.0,
+        })
     }
 
     /// Remove every body this view spawned, standing or loose. The view is spent.
@@ -546,6 +691,38 @@ impl SideView2d {
         self.falling.insert(id, (body, island.to_vec()));
         Ok(())
     }
+}
+
+/// The debris hits the latest solver step dealt: every view's [`SideView2d::impacts`] on
+/// every view's intact pieces, in view and contact order, at most [`MAX_DEBRIS_HITS`]. A
+/// section that touched several intact pieces in one step shares its energy among them. Call
+/// after [`DynamicsWorld::step`] and before each view's [`SideView2d::tick`], then damage the
+/// struck structures with the hits on the same tick.
+#[must_use]
+pub fn debris_hits(views: &[&SideView2d], world: &DynamicsWorld) -> Vec<(StructureId, Hit)> {
+    let cap = usize::try_from(MAX_DEBRIS_HITS).unwrap_or(usize::MAX);
+    let mut hits: Vec<(String, StructureId, Hit)> = views
+        .iter()
+        .flat_map(|v| v.impacts(world))
+        .filter_map(|impact| {
+            views.iter().find_map(|v| {
+                v.struck(&impact)
+                    .map(|hit| (impact.section.clone(), v.id(), hit))
+            })
+        })
+        .collect();
+    let mut shares: BTreeMap<String, u16> = BTreeMap::new();
+    for (section, ..) in &hits {
+        let n = shares.entry(section.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+    for (section, _, hit) in &mut hits {
+        hit.amount /= f32::from(shares[section.as_str()]);
+    }
+    hits.into_iter()
+        .take(cap)
+        .map(|(_, id, hit)| (id, hit))
+        .collect()
 }
 
 fn solver_refused(id: &str, e: String) -> Issue {

@@ -148,6 +148,10 @@ impl Game {
             self.view.apply(&mut self.world, &events).unwrap();
             self.journal.extend(events);
             self.world.step();
+            for (id, hit) in engine_destruction_2d::debris_hits(&[&self.view], &self.world) {
+                self.journal
+                    .extend(self.set.damage(id, self.tick, &hit).unwrap());
+            }
             self.view.tick(&mut self.world).unwrap();
         }
     }
@@ -389,3 +393,260 @@ fn the_same_cut_gives_the_same_ruin_on_every_target() {
 }
 /// Pinned from native x86_64; `wasm32-wasip1` must give the same.
 const RUIN_PIN: (usize, u64) = (5, 0x7d78_9d79_0db1_8b26);
+
+const TOWER_SEGMENTS: u32 = 22;
+
+/// A concrete tower of [`TOWER_SEGMENTS`] 0.5 m segments at x = -3.4 m, 11 m tall, with a
+/// three-piece arm at the top reaching over the dollhouse. It stands, leaning on its base
+/// joint.
+fn leaning_tower() -> StructureDef {
+    let concrete = MaterialPreset::Concrete.material();
+    let density = concrete.density_kg_m3;
+    let mut pieces = vec![PieceDef {
+        id: PieceId(0),
+        role: Role::Anchor,
+        material: 0,
+        mass_kg: 0.0,
+        centre_of_mass: [-3.4, -0.5, 0.0],
+        shape: None,
+    }];
+    let mut bonds = Vec::new();
+    let mut add = |centre: [f64; 3], half_m: [f64; 3]| {
+        let id = u32::try_from(pieces.len()).unwrap();
+        pieces.push(PieceDef {
+            id: PieceId(id),
+            role: Role::Structural,
+            material: 0,
+            mass_kg: density * 8.0 * half_m[0] * half_m[1] * half_m[2],
+            centre_of_mass: centre,
+            shape: Some(PieceShape::Box { half_m }),
+        });
+        id
+    };
+    let mut joints = Vec::new();
+    let mut below = 0;
+    for k in 0..TOWER_SEGMENTS {
+        let y = 0.25 + 0.5 * f64::from(k);
+        let id = add([-3.4, y, 0.0], [0.15, 0.25, 0.15]);
+        joints.push((id, below, [-3.4, y - 0.25, 0.0], [0.0, -1.0, 0.0], 0.09));
+        below = id;
+    }
+    let top = below;
+    let mut left = top;
+    for i in 0..3u32 {
+        let x = -3.25 + 0.5 + f64::from(i);
+        let arm_y = 0.5 * f64::from(TOWER_SEGMENTS) + 0.1;
+        let id = add([x, arm_y, 0.0], [0.5, 0.1, 0.15]);
+        joints.push((id, left, [x - 0.5, arm_y, 0.0], [-1.0, 0.0, 0.0], 0.06));
+        left = id;
+    }
+    for (n, (a, b, contact, normal, area_m2)) in joints.into_iter().enumerate() {
+        bonds.push(BondDef {
+            id: BondId(u32::try_from(n + 1).unwrap()),
+            a: PieceId(a),
+            b: PieceId(b),
+            contact,
+            normal,
+            area_m2,
+            material: 0,
+        });
+    }
+    StructureDef {
+        id: StructureId(7),
+        gravity: [0.0, -9.81, 0.0],
+        materials: vec![concrete],
+        pieces,
+        bonds,
+    }
+}
+
+/// Several structures in one world, run as the runtime runs them: debris from the last
+/// step lands first, then analysis, settling and falls.
+struct Town {
+    set: StructureSet,
+    world: DynamicsWorld,
+    views: Vec<SideView2d>,
+    journal: Vec<JournalEvent>,
+    tick: u64,
+}
+impl Town {
+    fn new(defs: &[StructureDef]) -> Self {
+        let mut world = world();
+        let mut set = StructureSet::default();
+        let budgets = Preset::Structural.budgets_2d(false);
+        let views = defs
+            .iter()
+            .map(|d| {
+                set.insert(Structure::new(d).unwrap());
+                SideView2d::build(&mut world, d, ORIGIN, budgets).unwrap()
+            })
+            .collect();
+        Self {
+            set,
+            world,
+            views,
+            journal: Vec::new(),
+            tick: 0,
+        }
+    }
+    fn hit(&mut self, structure: StructureId, at_m: [f32; 2]) {
+        let hit = Hit {
+            piece: PieceId(1),
+            kind: DamageKind::Melee,
+            amount: 400.0,
+            position: [at_m[0], at_m[1], 0.0],
+            direction: [1.0, 0.0, 0.0],
+            source: 1,
+        };
+        self.journal
+            .extend(self.set.damage(structure, self.tick, &hit).unwrap());
+    }
+    fn run(&mut self, ticks: u64) {
+        let units = Preset::Structural.budgets_2d(false).analysis_units_per_tick;
+        for _ in 0..ticks {
+            self.tick += 1;
+            self.set.tick(units);
+            let events = self.set.settle(self.tick);
+            for v in &mut self.views {
+                v.apply(&mut self.world, &events).unwrap();
+            }
+            self.journal.extend(events);
+            self.world.step();
+            let views: Vec<&SideView2d> = self.views.iter().collect();
+            for (id, hit) in engine_destruction_2d::debris_hits(&views, &self.world) {
+                self.journal
+                    .extend(self.set.damage(id, self.tick, &hit).unwrap());
+            }
+            for v in &mut self.views {
+                v.tick(&mut self.world).unwrap();
+            }
+        }
+    }
+    /// Debris hits in journal order: tick, struck structure, piece, source structure.
+    fn debris(&self) -> Vec<(u64, u64, u32, u64)> {
+        self.journal
+            .iter()
+            .filter_map(|e| match e {
+                JournalEvent::Damage {
+                    tick,
+                    structure,
+                    piece,
+                    kind: DamageKind::Debris,
+                    source,
+                    ..
+                } => Some((*tick, structure.0, piece.0, *source)),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Pieces of `structure` that came loose, in journal order.
+    fn loose(&self, structure: u64) -> Vec<u32> {
+        self.journal
+            .iter()
+            .flat_map(|e| match e {
+                JournalEvent::Detached {
+                    structure: s,
+                    island,
+                    ..
+                } if s.0 == structure => island.iter().map(|p| p.0).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+    fn digest(&self) -> (usize, u64) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |b: &[u8]| {
+            for x in b {
+                h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&encode_journal(&self.journal).unwrap());
+        for v in &self.views {
+            let ids: Vec<String> = v.sections().map(|(id, _)| id.to_owned()).collect();
+            for id in ids {
+                eat(id.as_bytes());
+                let s = self.world.state(&id).unwrap();
+                for x in [s.position[0], s.position[1], s.rotation] {
+                    eat(&x.to_bits().to_le_bytes());
+                }
+            }
+        }
+        (self.journal.len(), h)
+    }
+}
+
+#[test]
+fn a_toppled_tower_crushes_the_roof_and_the_roof_pancakes_onto_the_floor() {
+    let tower = leaning_tower();
+    assert!(tower.validate().is_empty(), "{:#?}", tower.validate());
+    let mut t = Town::new(&[dollhouse(), tower]);
+    t.run(120);
+    assert!(t.journal.is_empty(), "both stand: {:?}", t.journal);
+
+    // Cut the tower at its base; it tips over onto the house.
+    t.hit(StructureId(7), [-3.4, 0.0]);
+    t.run(1800);
+    let debris = t.debris();
+    assert!(!debris.is_empty(), "{:?}", t.journal);
+    // The tower lands on the roof first.
+    let (first_tick, struck, piece, source) = debris[0];
+    assert_eq!((struck, source), (42, 7), "{debris:?}");
+    assert!((22..=26).contains(&piece), "a roof piece: {debris:?}");
+    // The crushed roof comes loose...
+    let house = t.loose(42);
+    let roof: Vec<u32> = house
+        .iter()
+        .copied()
+        .filter(|p| (22..=26).contains(p))
+        .collect();
+    assert!(!roof.is_empty(), "{house:?}");
+    // ...falls onto the floor and breaks it in turn: the house's own debris, later.
+    let floor_hits: Vec<_> = debris
+        .iter()
+        .filter(|(_, s, p, src)| *s == 42 && (9..=13).contains(p) && *src == 42)
+        .collect();
+    assert!(!floor_hits.is_empty(), "pancake: {debris:?}");
+    assert!(floor_hits.iter().all(|(tick, ..)| *tick > first_tick));
+    let floor: Vec<u32> = house
+        .iter()
+        .copied()
+        .filter(|p| (9..=13).contains(p))
+        .collect();
+    assert!(!floor.is_empty(), "the floor gives way: {house:?}");
+    // Bounded: never more debris hits in one tick than the cap, and everything settles.
+    let mut per_tick = std::collections::BTreeMap::new();
+    for (tick, ..) in &debris {
+        *per_tick.entry(*tick).or_insert(0u32) += 1;
+    }
+    assert!(
+        per_tick
+            .values()
+            .all(|n| *n <= engine_destruction_2d::MAX_DEBRIS_HITS)
+    );
+    for v in &t.views {
+        assert_eq!((v.active(), v.waiting()), (0, 0), "settled");
+    }
+    let house = &t.views[0];
+    for p in &floor {
+        assert_eq!(house.state(PieceId(*p)), Some(PieceState::Rubble));
+    }
+    // The ground-floor columns still stand among the rubble.
+    assert_eq!(house.state(PieceId(1)), Some(PieceState::Intact));
+    assert_eq!(house.state(PieceId(5)), Some(PieceState::Intact));
+}
+
+#[test]
+fn the_same_toppled_tower_gives_the_same_ruin_on_every_target() {
+    let run = || {
+        let mut t = Town::new(&[dollhouse(), leaning_tower()]);
+        t.run(10);
+        t.hit(StructureId(7), [-3.4, 0.0]);
+        t.run(900);
+        t.digest()
+    };
+    let first = run();
+    assert_eq!(first, run());
+    assert_eq!(first, PANCAKE_PIN, "{:#x}", first.1);
+}
+/// Pinned from native x86_64; `wasm32-wasip1` must give the same.
+const PANCAKE_PIN: (usize, u64) = (33, 0x7a49_148a_99b8_ada6);

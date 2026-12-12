@@ -248,8 +248,14 @@ impl Destruction2d {
             .collect()
     }
 
-    /// One fixed tick, after the solver stepped: settle, analyse, fail, drop.
+    /// One fixed tick, after the solver stepped: debris damage, settle, analyse, fail, drop.
     pub fn step(&mut self, sim: &mut DynamicsWorld) -> Result<Vec<JournalEvent>, Issue> {
+        let views: Vec<&SideView2d> = self.views.values().collect();
+        let debris = crate::debris_hits(&views, sim);
+        let mut out = Vec::new();
+        for (structure, hit) in debris {
+            out.extend(self.set.damage(structure, self.tick, &hit)?);
+        }
         for view in self.views.values_mut() {
             view.tick(sim)?;
         }
@@ -259,8 +265,9 @@ impl Destruction2d {
         for view in self.views.values_mut() {
             view.apply(sim, &events)?;
         }
-        self.record(&events);
-        Ok(events)
+        out.extend(events);
+        self.record(&out);
+        Ok(out)
     }
 
     /// A digest of the journal and of every destruction body's pose, for replays.
