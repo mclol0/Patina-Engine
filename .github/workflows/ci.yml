@@ -91,6 +91,8 @@ jobs:
           tools/check_destruction_off.sh
           cargo clippy --locked -p engine_destruction --all-targets --all-features -- -D warnings
           cargo test --locked -p engine_destruction --all-features
+          cargo clippy --locked -p engine_destruction_2d --all-targets -- -D warnings
+          cargo test --locked -p engine_destruction_2d
           cargo check --locked -p engine --features destruction
 
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
@@ -254,8 +256,8 @@ jobs:
         run: |
           cargo test --locked -p engine_camera -p engine_mesh --target wasm32-wasip1 --lib --tests
           cargo test --locked -p engine_ecs --target wasm32-wasip1 --lib physics2d
-          cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon
-          cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon
+          cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
+          cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
@@ -266,6 +268,7 @@ jobs:
           cargo test --locked -p engine_timeline --target wasm32-wasip1 --test gate_intro
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween
           cargo test --locked -p engine_destruction --all-features --target wasm32-wasip1 --test support_graph --test journal --test breakable
+          cargo test --locked -p engine_destruction_2d --target wasm32-wasip1 --test dollhouse
           cargo test --locked -p engine_core --features animator --test animator
           cargo test --locked -p engine_core --features animator --target wasm32-wasip1 --test animator
           cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene

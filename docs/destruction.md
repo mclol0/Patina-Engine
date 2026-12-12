@@ -1,6 +1,6 @@
 # Structural destruction (optional)
 
-Status: **Phase 0 (seams) is done. Phase 1 has started; nothing breaks in a game yet.** Creators and agents can mark an entity destructible and check it (below), but no pieces fracture, fall or render. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
+Status: **Phase 0 (seams) is done. Phase 1 and 2D A are in progress; nothing breaks in a shipped game yet.** In Studio and over MCP, creators and agents can mark an entity destructible, cook it, check it and preview hits. The 2D solver bridge breaks, fails and drops sections in tests, but it is not yet wired into Play, `debug_session` or rendering. This page covers the optional crate boundary, the data model, the support-and-stress graph, budgets, the Studio and MCP commands, and the journal and save-diff model. It also reviews those seams against the 3D scene and networking code at HEAD. The plan is `patina-destruction-plan-2026-12-11.md` (Matthew's order to start, hub #2574).
 
 **Section 11, decided** (Matthew approved the recommendations; Peter's ruling, hub #2587):
 1. Rapier 3D behind a Patina-owned rigid-body boundary, for loose pieces only. The support graph stays ours. Rapier 3D is added only after a pinned version, native/WASI/browser determinism and the wasm size pass their gates.
@@ -29,7 +29,7 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 - **`StructureDef`** is the cooked structure:
   - Gravity, as a vector, so there is no up axis and 2D and 3D share the model.
   - Materials.
-  - **Pieces:** an ID, a role (`anchor`: ground, foundation or indestructible; or `structural`), a material, a mass and a centre of mass.
+  - **Pieces:** an ID, a role (`anchor`: ground, foundation or indestructible; or `structural`), a material, a mass, a centre of mass, and an optional shape. A shape is a `box` with half extents centred on the centre of mass; recipes give every structural piece one. A structure without shapes hashes exactly as before shapes existed; shapes are hashed in a tagged section after the bonds.
   - **Bonds:** an ID, the two pieces, the contact centre, a unit normal from `a` to `b`, the contact area and the joint material.
   - Unknown fields are refused.
 - **Limits** are named policy constants (`MAX_PIECES`, `MAX_BONDS`, `MAX_BONDS_PER_PIECE`, and the mass range), not accidental overflow.
@@ -46,6 +46,8 @@ All IDs and counts are fixed-width. Nothing stored or sent is `usize`.
 3. **Stress.** Each support's force is split along the bond normal into compression or tension, plus shear across the contact. Bending is checked against the contact's section modulus: tensile strength × area × side / 6. Utilisation is the worst of force over capacity across these modes; above 1 the bond is overloaded.
 
 **One corner pillar does not cheat.** A 6 m × 6 m × 0.2 m concrete floor on four corner pillars puts a quarter of its weight on each, in compression. On one corner pillar, the floor is still connected to the ground, but that pillar's joint would have to carry the floor's weight times about 4 m in bending. That is roughly 50 times what the joint can take, so the bond is overloaded. A light wooden tabletop on one leg does hold, because the numbers say it can. Tests: `crates/engine_destruction/tests/support_graph.rs`.
+
+**Progressive failure.** `Structure::fail_overloaded` breaks the single worst overloaded bond of a finished analysis, with ties going to the lower bond ID. Loads re-solve before the next failure, so a cut support makes a structure fail one joint at a time over a few ticks instead of shattering at once. `StructureSet::settle(tick)` acts once on each finished analysis, lowest structure first: it reports loose islands, then fails the worst bond and marks the structure dirty. A settled world does no work. `StructureSet::damage` applies a hit and marks the structure dirty only if a bond broke. On the fixture, the floor on one corner pillar fails at that joint and comes loose as one section; the four-pillar floor never fails.
 
 **Budgeted and dirty-only.** `Analyzer::step(structure, units)` advances by a budget of work units, where one unit is one piece visited by one pass. Budgets are counts, not time, so they behave the same on every target. A budgeted run gives exactly the one-shot result, compared by value and by digest. If the structure changes during an analysis, the analysis restarts on the new revision. `StructureSet::tick(budget)` analyses dirty structures, lowest ID first. Breaking a bond marks only that structure dirty.
 
@@ -146,6 +148,29 @@ The Phase 0 corner-pillar house is in the tests.
   - `crates/engine_editor/src/destruction_panel.rs`: the inspector check equals the shared check and follows undo. A cook and a test hit change nothing but the recipe.
   - Fixtures are in `testdata/destruction/`: the 6 m floor on four corner pillars (valid), and on one corner pillar (`destruction.overloaded_at_rest`).
 - **Export:** an exported game does not run destruction yet. Export refuses a scene with `engine.destructible` with the same unsupported-component message as any component the player does not run.
+
+## Side view on the 2D solver (2D A, in progress)
+
+`engine_destruction_2d` is a separate optional crate, so `engine_destruction` keeps no solver dependency. It stands a structure in a `DynamicsWorld` (`SideView2d::build`). Structure metres run `y` up from `origin_px`, while pixels run `y` down, at the world's pixels per metre.
+- **Intact pieces:** each is a fixed body, `destruct-{structure}-p{piece}`.
+- **Loose islands:** each `Detached` island swaps its fixed bodies for one dynamic compound body at its centre of mass, `destruct-{structure}-c{lowest piece}`, with every piece's mass. A section falls as one body, not fifty.
+- **The cap:** at most the preset's 2D active-body cap fall at once. Islands over the cap wait in journal order and keep their fixed bodies, so nothing vanishes under a player. A cap of zero takes loose pieces out of collision.
+- **Rubble:** after each solver step, `SideView2d::tick` turns sleeping sections into fixed rubble where they lie, which frees their slots. Rubble stays until the view is removed (decision 7).
+- **Refusals:** a structural piece without a shape, a value beyond 1,000,000 px, and an island event applied twice. A refused build spawns nothing.
+
+**Proof:** `crates/engine_destruction_2d/tests/dollhouse.rs`, 5 tests, native and `wasm32-wasip1`, with a pinned ruin digest. It uses a two-storey concrete dollhouse, built from columns of 0.5 m segments under five-piece slabs.
+- It stands for 120 ticks without an event.
+- One sledgehammer blow breaks the left ground-floor column's middle joint. The next two analyses fail the floor's joint and then the roof's joint next to the right column.
+- The whole left side, 14 pieces, then comes loose as one section, falls, and settles into one rubble body. The right column and the roof's right end still stand.
+- Other tests cover the cap queue (one at a time, in order, never over the cap), a cap of zero, and the refusals.
+- Mutation checks: removing overload failure, the cap or settling fails tests.
+
+**Not done yet:**
+- falling-debris damage (pancaking onto lower floors, Phase 3 chain reactions);
+- stress cues and sag;
+- rubble as character collision (climbable);
+- the runtime wired into Studio's Play and MCP `debug_session`;
+- rendering, and the save diff for bodies.
 
 ## Command shapes (Studio and MCP)
 

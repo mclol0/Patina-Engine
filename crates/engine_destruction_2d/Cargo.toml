@@ -1,0 +1,14 @@
+[package]
+name = "engine_destruction_2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional side-view destruction on the 2D solver: intact pieces as fixed colliders, loose islands as compound bodies within the preset's cap, settled debris as rubble."
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_destruction = { workspace = true, features = ["side-view-2d"] }
+engine_physics_rapier2d = { workspace = true, features = ["solver"] }

@@ -1302,6 +1302,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_destruction_2d"
+version = "0.1.0"
+dependencies = [
+ "engine_destruction",
+ "engine_physics_rapier2d",
+]
+
+[[package]]
 name = "engine_ecs"
 version = "0.1.0"
 dependencies = [

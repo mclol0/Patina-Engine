@@ -32,6 +32,12 @@ The solver gets the authored corners unchanged, reversed to counter-clockwise wh
 
 Mutation checks: removing the convexity loop, or the winding fix, fails tests. Over stdio, the depot test turns a crate into a wedge. It discovers the shape in `schema_describe` and `docs_search`, checks that concave, straight and two-point outlines are refused with the reason, and dry-runs, applies, undoes and redoes the edit. It then steps the wedge in `debug_session` without issues and saves.
 
+## Engine-made compound bodies
+
+`DynamicsWorld::spawn_compound` takes a `CompoundBody2d`: a stable ID, dynamic or fixed, and 1 to 256 parts (`MAX_COMPOUND_PARTS`). Each part is a collider with its own given mass, from 0.001 kg to 10,000 t, rather than a density, so destruction debris weighs what its pieces weigh. Contacts, state, impulses, raycasts and removal use the one ID for every part. Compound bodies are made at run time by the engine, for destruction sections and rubble, and are never authored, so they have no reflected component.
+
+`tests/compound.rs` covers mass, falling and resting as one piece, whole removal, fixed compounds holding still and holding things up, the refusals, and a pinned digest of 12 falling chunks, identical on native and `wasm32-wasip1`. The existing `stack` digests are unchanged.
+
 ## Local measurements
 
 The fixture adds 48 seeded loads to 19 authored bodies, drives the forklift for 200 ticks and applies periodic impulses to a crate. The golden records six IEEE-754 values per body and all active contact/sensor pairs every 17 ticks over 6,000 ticks. Both targets produced SHA-256 `79af7d4e95f6f93e5ca3add91b270561d6cd1462c1496768e58f0f07d30d0eca`. Peak simultaneous pairs numbered 116. CI runs this same assertion on both targets.
