@@ -3,7 +3,7 @@
 //! keybinds, reduced-motion, window/scaling mode).
 
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -26,7 +26,7 @@ pub enum StorageError {
 pub struct LocalStorage {
     namespace: String,
     cache: HashMap<String, String>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     file_path: Option<PathBuf>,
 }
 
@@ -34,7 +34,7 @@ impl LocalStorage {
     /// Opens or initializes local storage under `namespace` (e.g. `"engine_settings"`).
     pub fn new(namespace: impl Into<String>) -> Self {
         let namespace = namespace.into();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let path = default_settings_path(&namespace);
             let cache = path
@@ -49,7 +49,7 @@ impl LocalStorage {
             }
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             Self {
                 namespace,
@@ -63,14 +63,14 @@ impl LocalStorage {
         Self {
             namespace: namespace.into(),
             cache: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             file_path: None,
         }
     }
 
     /// Reads and deserializes a typed setting under `key`.
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StorageError> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         if let Some(raw) = web_storage_get(&self.scoped_key(key)) {
             return Ok(Some(serde_json::from_str(&raw)?));
         }
@@ -86,12 +86,12 @@ impl LocalStorage {
         let raw = serde_json::to_string(value)?;
         self.cache.insert(key.to_owned(), raw.clone());
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             web_storage_set(&self.scoped_key(key), &raw)?;
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(path) = &self.file_path {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -107,12 +107,12 @@ impl LocalStorage {
     pub fn remove(&mut self, key: &str) -> Result<(), StorageError> {
         self.cache.remove(key);
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             web_storage_remove(&self.scoped_key(key))?;
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(path) = &self.file_path
             && path.exists()
         {
@@ -127,13 +127,13 @@ impl LocalStorage {
         &self.namespace
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     fn scoped_key(&self, key: &str) -> String {
         format!("{}:{}", self.namespace, key)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn default_settings_path(namespace: &str) -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
@@ -152,14 +152,14 @@ fn default_settings_path(namespace: &str) -> Option<PathBuf> {
     Some(base.join(&safe_ns).join("settings.json"))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn web_storage_get(scoped_key: &str) -> Option<String> {
     let window = web_sys::window()?;
     let storage = window.local_storage().ok().flatten()?;
     storage.get_item(scoped_key).ok().flatten()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn web_storage_set(scoped_key: &str, value: &str) -> Result<(), StorageError> {
     let window = web_sys::window().ok_or_else(|| StorageError::Io("no browser window".into()))?;
     let storage = window
@@ -171,7 +171,7 @@ fn web_storage_set(scoped_key: &str, value: &str) -> Result<(), StorageError> {
         .map_err(|e| StorageError::Io(format!("{e:?}")))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn web_storage_remove(scoped_key: &str) -> Result<(), StorageError> {
     if let Some(window) = web_sys::window()
         && let Ok(Some(storage)) = window.local_storage()

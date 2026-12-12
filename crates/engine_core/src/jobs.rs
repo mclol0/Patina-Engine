@@ -16,11 +16,11 @@
 //!   [`WasmThreadingCapability`] rather than silently assumed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::thread::{self, JoinHandle, ThreadId};
 
 use hecs::World;
@@ -61,7 +61,7 @@ impl WasmThreadingCapability {
     /// Queries the current target's browser threading posture.
     pub const fn current() -> Self {
         Self {
-            is_wasm: cfg!(target_arch = "wasm32"),
+            is_wasm: cfg!(target_family = "wasm"),
             shared_memory_workers_active: false,
             required_isolation_headers: &[
                 ("Cross-Origin-Opener-Policy", "same-origin"),
@@ -247,7 +247,7 @@ impl MainThreadQueue {
 
 struct SharedResultSlot<T> {
     state: Mutex<Option<Result<T, JobError>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     cvar: Condvar,
 }
 
@@ -264,7 +264,7 @@ impl<T> JobHandle<T> {
 
     /// Blocks the calling thread until the job completes or is cancelled.
     pub fn wait(self) -> Result<T, JobError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let mut guard = self
                 .slot
@@ -280,7 +280,7 @@ impl<T> JobHandle<T> {
             }
             guard.take().unwrap_or(Err(JobError::Cancelled))
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             self.slot
                 .state
@@ -292,14 +292,14 @@ impl<T> JobHandle<T> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct QueuedJob {
     cancel: JobCancelToken,
     run: Box<dyn FnOnce() + Send + 'static>,
     on_cancel: Box<dyn FnOnce() + Send + 'static>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct NativePoolShared {
     state: Mutex<NativeQueueState>,
     not_empty: Condvar,
@@ -308,19 +308,19 @@ struct NativePoolShared {
     observed_threads: Mutex<Vec<ThreadId>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct NativeQueueState {
     queue: VecDeque<QueuedJob>,
     shutting_down: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct NativePoolInner {
     shared: Arc<NativePoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl Drop for NativePoolInner {
     fn drop(&mut self) {
         if let Ok(mut st) = self.shared.state.lock() {
@@ -342,7 +342,7 @@ impl Drop for NativePoolInner {
 #[derive(Clone)]
 pub struct JobPool {
     backend: WorkerBackendKind,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     inner: Option<Arc<NativePoolInner>>,
 }
 
@@ -367,7 +367,7 @@ impl JobPool {
     /// Creates a `JobPool` sized to hardware parallelism on desktop (`1..=16` workers) or
     /// `WasmSingleThreadFallback` on `wasm32`.
     pub fn new_default() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let hw = thread::available_parallelism()
                 .map(|n| n.get())
@@ -375,7 +375,7 @@ impl JobPool {
                 .clamp(1, 16);
             Self::with_workers(hw, Self::DEFAULT_QUEUE_CAPACITY)
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             Self {
                 backend: WorkerBackendKind::WasmSingleThreadFallback,
@@ -385,7 +385,7 @@ impl JobPool {
 
     /// Creates the canonical 1-worker reference pool (`SCRIPTING_DESIGN.md` serial reference oracle).
     pub fn single_worker_reference() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let mut pool = Self::with_workers(1, Self::DEFAULT_QUEUE_CAPACITY);
             pool.backend = WorkerBackendKind::SingleWorkerReference {
@@ -393,7 +393,7 @@ impl JobPool {
             };
             pool
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             Self {
                 backend: WorkerBackendKind::WasmSingleThreadFallback,
@@ -406,7 +406,7 @@ impl JobPool {
         let workers_n = worker_count.clamp(1, 64);
         let cap = queue_capacity.max(1);
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let shared = Arc::new(NativePoolShared {
                 state: Mutex::new(NativeQueueState {
@@ -440,7 +440,7 @@ impl JobPool {
                 })),
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             let _ = (workers_n, cap);
             Self {
@@ -465,14 +465,14 @@ impl JobPool {
 
     /// Number of distinct OS worker threads that have executed jobs on this pool (telemetry/test proof).
     pub fn active_worker_thread_ids_count(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             self.inner
                 .as_ref()
                 .and_then(|p| p.shared.observed_threads.lock().ok().map(|v| v.len()))
                 .unwrap_or(1)
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             1
         }
@@ -512,11 +512,11 @@ impl JobPool {
 
         let slot = Arc::new(SharedResultSlot {
             state: Mutex::new(None),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             cvar: Condvar::new(),
         });
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(inner) = &self.inner {
             let slot_run = Arc::clone(&slot);
             let slot_cancel = Arc::clone(&slot);
@@ -677,7 +677,7 @@ impl JobPool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn worker_loop(shared: Arc<NativePoolShared>) {
     let tid = thread::current().id();
     if let Ok(mut seen) = shared.observed_threads.lock()
@@ -891,7 +891,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     use std::time::Duration;
 
     #[test]
@@ -982,7 +982,7 @@ mod tests {
         );
 
         // Verify queue back-pressure when workers are busy holding a barrier!
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let small_pool = JobPool::with_workers(1, 2);
             let gate = Arc::new((Mutex::new(false), Condvar::new()));
