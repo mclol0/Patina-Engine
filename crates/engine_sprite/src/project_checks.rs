@@ -516,6 +516,10 @@ fn missing_files(
 /// file is not read, and every error it can give is about the file. An uncooked destructible
 /// has no file to read. The problem carries the first error, as export reports it. Settings
 /// that do not read and a recipe alone are left to the component's own checks.
+///
+/// Export refuses a destructible with nowhere to stand ([`export::destructible_has_place`])
+/// before it judges anything else about it, so that is its one problem instead,
+/// [`DESTRUCTIBLE_NO_TRANSFORM`], whatever its settings.
 #[cfg(feature = "destruction")]
 fn structure_file(
     id: engine_scene::SceneEntityId,
@@ -524,7 +528,30 @@ fn structure_file(
     out: &mut Vec<ValidationProblem>,
 ) {
     use engine_scene::destruction::{self, Destructible};
-    use engine_scene::preview::STRUCTURE_UNUSABLE;
+    use engine_scene::preview::{DESTRUCTIBLE_NO_TRANSFORM, STRUCTURE_UNUSABLE};
+    if !resolved.contains_key(destruction::COMPONENT) {
+        return;
+    }
+    if !export::destructible_has_place(resolved) {
+        out.push(ValidationProblem {
+            severity: ProblemSeverity::Error,
+            message: format!(
+                "Entity #{} is destructible but has no {}, so it has nowhere to stand: it does not stand in Play and export refuses this map. Give it a position.",
+                id.0,
+                export::DESTRUCTIBLE_PLACE
+            ),
+            entity: Some(id),
+            asset_ref: None,
+            code: Some(DESTRUCTIBLE_NO_TRANSFORM),
+            diagnostic: None,
+            asset_kind: None,
+            parameter: None,
+            material: None,
+            size: None,
+            finding: None,
+        });
+        return;
+    }
     let Some(d) = resolved
         .get(destruction::COMPONENT)
         .and_then(|v| serde_json::from_value::<Destructible>(v.clone()).ok())

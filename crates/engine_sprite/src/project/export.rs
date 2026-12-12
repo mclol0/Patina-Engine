@@ -318,7 +318,7 @@ fn check_destructible(
             },
         )
     };
-    if !components.contains_key("engine.transform") {
+    if !destructible_has_place(components) {
         return Err(format!(
             "Scene entity {id} is destructible but has no engine.transform, so it has nowhere to stand. Give it a position."
         ));
@@ -337,6 +337,16 @@ fn check_destructible(
     let carried = BTreeMap::from([(d.structure.clone(), bytes)]);
     cooked_from(StructureFiles::Carried(&carried), id, &d).map_err(refuse)?;
     Ok(carried.into_iter().next())
+}
+
+/// The component a destructible stands at, which export requires of it.
+pub const DESTRUCTIBLE_PLACE: &str = "engine.transform";
+
+/// Whether a destructible with these resolved `components` has somewhere to stand: export
+/// refuses one without [`DESTRUCTIBLE_PLACE`] before it reads its settings, and Studio's Play
+/// and MCP's `debug_session` do not stand it.
+pub fn destructible_has_place(components: &BTreeMap<String, serde_json::Value>) -> bool {
+    components.contains_key(DESTRUCTIBLE_PLACE)
 }
 
 /// Without destruction built in, export cannot check a destructible, so it refuses it.

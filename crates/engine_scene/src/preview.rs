@@ -225,6 +225,11 @@ pub const ASSET_TOO_LARGE: &str = "scene.asset_too_large";
 /// export reports it.
 pub const STRUCTURE_UNUSABLE: &str = "scene.structure_unusable";
 
+/// Problem code: an entity is destructible but has no `engine.transform`, so it has nowhere to
+/// stand: Play does not stand it and export refuses the scene, before it judges anything else
+/// about the destructible. `entity` is the entity.
+pub const DESTRUCTIBLE_NO_TRANSFORM: &str = "scene.destructible_no_transform";
+
 /// Problem code: an entity's `patina.behavior.params` names a parameter its script does not
 /// declare, so Play and export refuse the scene. `asset_ref` is the script, `parameter` the
 /// override.
