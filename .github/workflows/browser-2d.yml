@@ -108,6 +108,16 @@ jobs:
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev
           cargo build --locked -p engine_mcp --bin patina-mcp
           python3 tools/distribution/authored_smoke.py target/debug/patina-mcp target/authored-project testdata/aseprite > target/authored-export-path.txt
+          # Every built-in script effect: the tween plays, what the game cannot play is reported.
+          cargo build --locked -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text materials"
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-web cues web > target/cues-export-path.txt
+          native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-linux cues linux)
+          "$native/cues" --smoke-ticks 200 --smoke-interact | tee target/cues-native.txt
+          grep -q "PATINA_SCRIPTED entity=2 at=32,32" target/cues-native.txt
+          for code in message_unlocalized camera_not_played haptic_not_played runtime_error; do
+            test "$(grep -c "PATINA_SCRIPT_NOT_PLAYED .* code=script.$code:" target/cues-native.txt)" = 1
+          done
+          ! grep -q "code=script.tween_failed" target/cues-native.txt
       - name: Export the destructible wall, and break it natively
         if: matrix.example == 'authored_scene_destruction'
         run: |
@@ -146,6 +156,15 @@ jobs:
       - name: Verify the exported cooked structure on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' && (steps.cookedgpu.outcome == 'success' || steps.cookedgpu.outcome == 'failure') }}
         run: node tools/export_verify/cooked.mjs target/web-dist/authored_scene_destruction webgl2
+      - name: Verify an exported game playing and reporting script effects on WebGPU
+        id: cuesgpu
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/cues.mjs target/web-dist/authored_scene webgpu
+      - name: Verify an exported game playing and reporting script effects on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.cuesgpu.outcome == 'success' || steps.cuesgpu.outcome == 'failure') }}
+        run: node tools/export_verify/cues.mjs target/web-dist/authored_scene webgl2
       - name: Verify a script breaking the exported wall on WebGPU
         id: scripthitgpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' }}

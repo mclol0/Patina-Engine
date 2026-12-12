@@ -140,6 +140,18 @@ Use a game-agnostic `BehaviorRegistry`. A descriptor supplies a stable, namespac
 
 Studio generates cards, autocomplete, pickers and diagnostics from these descriptors. A Rust project registers additional triggers, queries and actions through its normal plugin setup. The script runner receives a narrow context with staged state, queries and commands. Scripts cannot access arbitrary Rust objects. Expensive host actions must meter their work or enqueue bounded game jobs. An asset loader supplies project-bundled sources on web and desktop.
 
+## Scene hosts
+
+Studio's Play and the exported game (`authored_scene`) host scene scripts. Each committed tick goes through the same shared code:
+- **Lines:** `say` lines are shown.
+- **Tweens:** `engine_script::tween::step` advances tweens once per script tick, on entities with `engine.tweens`.
+- **Hits:** `engine_destruction_2d::runtime::land_script_hits` lands destructible hits.
+- **Reports:** `engine_script::unplayed::not_played` names everything else once per occurrence, in a fixed order, with a stable code. Studio logs these and keeps the last 64; the game prints them.
+
+The camera shake presets and haptic patterns a script names are game data. Patina's scene hosts have no camera profile or pattern library to resolve them, so they report them (`script.camera_not_played`, `script.haptic_not_played`) and never guess. A game with its own entry point plays them in its own code; `engine::player_cues::haptics` is that host for haptics. Keyed lines (`show_message`) are shown as their key, because exports carry no message catalog (`script.message_unlocalized`). Run-time errors that roll an invocation back are reported (`script.runtime_error`). A new built-in action must be played by both hosts or reported: `every_built_in_action_is_played_or_reported` fails until it takes a side.
+
+MCP runs no scene scripts. Its `docs_search` lists the script manual.
+
 ## Fixed ticks, authority and failure
 
 Keep the compiler, runtime and UI usable independently. The compiler accepts a source snapshot, dependencies and registry schema and returns diagnostics or a typed artifact with its source map. The runtime accepts that artifact, a tick input and a host transaction and returns an ordered effect batch or a diagnostic. Studio's language service consumes the compiler's symbols and spans for both Cards and Text. Game plugins implement the registry callbacks and supply serializable descriptions for tools. None of those three first components should depend on the Studio window or on Keepkin. Exercise the same linked artifact in a headless game and in Studio before adding more syntax.

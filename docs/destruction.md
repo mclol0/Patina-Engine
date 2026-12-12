@@ -525,7 +525,7 @@ do patina.destruction_damage(entity: self, x: 160, y: 168, kind: "explosive", am
 
   Each refusal carries a path, expected, got and a hint.
 - **Who runs scripts:**
-  - **Exported game:** native and Web. Scripts run at 20 Hz in `FixedUpdate`, and only in a scene with a Player Spawn; without one the game says "This scene's scripts need a player spawn to talk to". Before this slice, the player read only a script tick's dialogue and dropped its commands and camera cues; it now lands its destructible hits. Camera cues are still dropped there.
+  - **Exported game:** native and Web. Scripts run at 20 Hz in `FixedUpdate`, and only in a scene with a Player Spawn; without one the game says "This scene's scripts need a player spawn to talk to". Before this slice, the player read only a script tick's dialogue and dropped its commands and camera cues; it now lands its destructible hits. Since hub #2631 it also plays tweens and reports what it cannot play (`docs/design/SCRIPTING_DESIGN.md` "Scene hosts").
   - **Studio's Play:** lands hits at every script tick: the Play step, Interact and UI actions. Studio built for the web has no destruction runtime, so there each hit is logged as `destruction.not_built` and changes nothing.
   - **MCP:** MCP runs no scene scripts. `debug_session` steps physics and destruction, and `playtest_bot_run` runs registered scenarios. So MCP's part is authoring and exporting the scripted scene, plus `debug_session` `hit` with the same arguments. There is no new MCP tool or argument, which keeps the tools/list budget.
 - **Before (reproduced at `cb34ab2`, exported Linux games):**

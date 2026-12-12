@@ -44,6 +44,19 @@ Choose **File → Export game…**. Studio opens the unified export window listi
 
 A scene with destructible entities (`engine.destructible`) exports with the player built with 2D destruction: the SDK's `player-destruction/` and `player/patina-player-destruction`, or in a source checkout `patina-build web-build --example authored_scene_destruction` and `cargo build -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials destruction-2d" --release`. Every other scene keeps the plain player, which carries no destruction code. A destructible may stand from a recipe or a cooked `*.structure.json`, which the game carries. Export refuses a destructible the game could not stand, with the inspector's reason. See [destruction](destruction.md).
 
+Scripts (`patina.behavior`) run in the exported game as in Studio's Play, at 20 Hz, in a scene with a Player Spawn. The game shows `say` lines, plays tweens on entities that carry **Tween clips** (`engine.tweens`, exported with the scene; clips the game cannot play are refused at export) and lands destructible hits. What it cannot play it reports once per occurrence, changing nothing. Natively it prints `PATINA_SCRIPT_NOT_PLAYED`; on the web it writes to the console. Studio's Play logs the same report:
+
+| Effect | Code | Why |
+|---|---|---|
+| `show_message` | `script.message_unlocalized` | shown as its key; the game carries no message catalog |
+| `camera_shake` | `script.camera_not_played` | presets are game data |
+| `camera_shake` past the cue limit | `script.camera_rate_limited` | dropped by the per-recipient cue limit |
+| `haptic` | `script.haptic_not_played` | patterns are game data |
+| a tween that cannot start or loses its target | `script.tween_failed` | names the entity and clip |
+| a run-time error | `script.runtime_error` | the invocation was rolled back |
+
+See [the scripting design](design/SCRIPTING_DESIGN.md#scene-hosts).
+
 MCP exposes `sprite_place`, `sprite_tilemap`, `sprite_place_tilemap`, `scene_export_targets`, `scene_export` (with `target: "web" | "linux" | "windows" | "macos"`; `dry_run: true` runs Studio's export check and returns the same plan without writing, and works in a read-only session; a refusal names the entity in its `path` when it is about one), and `scene_export_web` (alias for `target: "web"`). Placement supports dry-run and commit against the current scene revision. Persist with `scene_save`. For shell automation, pipe an array of the same tool calls into `patina-mcp --batch --write --project <folder> --scene <map.scene.json>`. For a saved sprite and a fresh scene session, the complete placement and export commands are:
 
 ```json

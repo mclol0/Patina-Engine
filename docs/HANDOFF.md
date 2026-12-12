@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-63.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -791,6 +791,45 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `wasm-opt` size;
       - the release-tag bundle verify;
       - CI results.
+
+64. **Exported games stop silently dropping built-in script effects (hub #2631).**
+    - **Enumerated from code at `0f5ffb4`.** A script tick commits:
+      - dialogue (literal `say`/`show_dialogue` and keyed `show_message`);
+      - camera cues (`camera_shake`) and cues dropped by the rate limit;
+      - domain commands (`haptic`, `play_tween`, `destruction_damage`, game actions);
+      - runtime errors.
+    - **What each host did before:**
+      - **Studio's Play:** showed lines (a keyed line as its key), played tweens through the shared `engine_script::tween::step` and landed hits. It silently ignored camera cues, haptics and runtime errors.
+      - **The exported player:** showed lines and landed hits. It silently dropped tweens, camera cues, haptics and runtime errors.
+      - **Export:** refused any scene with Tween clips (`engine.tweens`, "needs a game-specific engine entry point").
+    - **Reproduced in a real exported Linux game:** `say` and the keyed line (`⟦bell-rings⟧`) were shown. `camera_shake`, `haptic`, `play_tween` and a division by zero printed nothing. The clip scene was refused at export.
+    - **Wired, through the same shared code:**
+      - The exported player now gives each script tick to `engine_script::tween::step`, as Studio does.
+      - Export carries `engine.tweens` and refuses clips the registry rejects.
+      - `SceneTweens::play`'s missing-clips error now reads "it has no Tween clips component". The shared host prefixes the entity and clip.
+    - **Reported, never silent:** `engine_script::unplayed::not_played` (shared by both hosts) names everything else once per occurrence, in a fixed order:
+      - `script.message_unlocalized`: shown as its key; no catalog in exports;
+      - `script.camera_not_played`: presets are game data; neither host has a camera profile that names them;
+      - `script.camera_rate_limited`;
+      - `script.haptic_not_played`: patterns are game data;
+      - `script.command_not_played`: for any other command;
+      - `script.runtime_error`;
+      - `script.tween_failed` (via `tween_failures`).
+
+      The player prints `PATINA_SCRIPT_NOT_PLAYED`. Studio logs it and keeps 64 in `LivePieRuntime::script_not_played`. No preset, pattern, curve or language change was invented.
+    - **Proof:**
+      - **`engine_script` `unplayed` tests:** every built-in is reported once, in order, and a registry test fails if a new built-in action takes no side.
+      - **`engine_editor` `script_host_tests`:** Studio's Play and the exported player's path (`doc.instantiate`, `ScenePlay`, `tween::step`, `not_played`) give the same 25-tick tween path and the same reports. A tween without clips is reported, naming entity and clip, and nothing moves.
+      - **`engine_mcp`:** a clip scene exports equally from Studio and MCP, and a 0-tick clip is refused by both with nothing written.
+      - **Mutations:** Studio not reporting, haptics treated as played, the player not reporting, and the player not stepping tweens each fail a test or the CI grep.
+      - **Native:** `export_verify` `cues` prints the four codes once each and `PATINA_SCRIPTED entity=2 at=32,32` (the bell swung from y 96), repeatably.
+      - **Browser:** `cues.mjs` runs on Chromium WebGPU and WebGL2 with the backend asserted. Its 189 wood pixels stand at the bell before E and are at the top of the view after it (185, clipped). Exactly the four codes are reported, and no tween failure. CI `browser-2d` runs both backends and the native greps.
+      - **Still passing, same numbers:** painted, starter, lit, material, Meadowbrook (browser and native greeting), authored, wall, cooked and scripthit (digests `0xf3a52dd6e81add87`, `0x9acde81a0317bdc3`, `0x9c1fe4eb35ddb243`).
+    - **Cost:** the tween host now links into both players. In `dev` builds the plain player is +112,428 B (+13.3 KB Brotli) and the destruction player +111,951 B (+11.0 KB Brotli). The off gate passes.
+    - **Reported, not played:** camera shake presets, haptic patterns and localized keyed lines in exports. Each needs a design decision: a camera profile with named presets, a pattern library, and catalogs in exports.
+    - **Unchanged:** game-registered actions stay the game's own code. MCP runs no scene scripts.
+    - **Not built:** entity references, destruction saves, player save slots, multiplayer, spot lights and dynamics in exports.
+    - **Unproven:** macOS and Windows, CI results, and bundle verify (it does not run `cues`).
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

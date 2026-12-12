@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|cues|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -27,6 +27,10 @@ scripthit: the brick wall of `wall` (scene entity 1) with its foot at (160, 200)
          wall's script behaviors/wall.pscript: on interact it says a line and hits itself with
          patina.destruction_damage, 60,000 J explosive at (160, 168). The meadow ends at
          y = 288, so the camera stays on the wall (tools/export_verify/scripthit.mjs).
+cues:    a player spawn at (64, 96) beside a signpost bell (scene entity 2) at (32, 96). On interact
+         the bell's script commits every built-in effect (CUES_SCRIPT); its tween clip
+         "swing" moves it to (32, 32) over 20 script ticks, and what the game cannot play is
+         reported (tools/export_verify/cues.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
@@ -121,6 +125,28 @@ doc = {"schema_version": 1, "name": kind.title(), "tile_size": 32, "next_entity_
 with open(os.path.join(root, "scene.scene.json"), "w") as f:
     json.dump(doc, f)
 
+# The `cues` bell commits every built-in script effect on interact: a line, a keyed line, a
+# camera shake, haptics, a tween, and two ticks later a runtime error.
+CUES_SCRIPT = """object Bell
+  state zero: Int = 0
+  state n: Int = 0
+  signal oops()
+
+  on interact(player)
+    say "Bong" to player
+    do patina.show_message(key: "bell-rings", to: player)
+    do patina.camera_shake(to: player, preset: "tremor")
+    do patina.haptic(to: player, pattern: "bell")
+    do patina.play_tween(clip: "swing")
+    after 2 ticks emit oops()
+  end
+
+  on oops()
+    set n = 1 / zero
+  end
+end
+"""
+
 def paint(layer, x, y, tile):
     return {"op": "tile.paint", "layer": layer, "cell": [x, y], "tile": tile}
 
@@ -199,6 +225,18 @@ elif kind == "scripthit":
                                  "clip": "default"}}}]
     slab(root, edits, 200.0)
     edits += [spawn(144.0, 216.0, "Hero", "player.spawn")]
+elif kind == "cues":
+    os.makedirs(os.path.join(root, "behaviors"), exist_ok=True)
+    with open(os.path.join(root, "behaviors/bell.pscript"), "w") as f:
+        f.write(CUES_SCRIPT)
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 9) for x in range(-2, 24)]
+    edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
+              {"op": "entity.spawn", "position": [32.0, 96.0], "name": "Bell", "prefab": "prop.signpost",
+               "components": {
+                   "patina.behavior": {"asset": "behaviors/bell.pscript"},
+                   "engine.tweens": {"clips": {"swing": {"span": {
+                       "target": {"component": "engine.transform", "field": "xy"},
+                       "from": [32, 96], "to": [32, 32], "ticks": 20, "ease": "linear"}}}}}}]
 elif kind == "cooked":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     os.makedirs(os.path.join(root, "structures"), exist_ok=True)
