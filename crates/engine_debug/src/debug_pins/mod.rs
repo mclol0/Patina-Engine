@@ -13,9 +13,9 @@
 
 pub mod annotate;
 pub mod bundle;
-#[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
 pub mod overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod rolling;
 #[cfg(not(target_family = "wasm"))]
 pub mod store;
@@ -32,7 +32,7 @@ use engine_platform::{
     WindowResource,
 };
 use engine_render::CameraRigComponent;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use engine_render::{ExternalTarget, Renderer, wgpu};
 use glam::{UVec2, Vec2};
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -151,7 +151,7 @@ struct SharedPinsState {
     saved_receipts: Vec<SavedPinReceipt>,
     exported_zips: Vec<ZipExportReceipt>,
     last_status: Option<String>,
-    #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
     pending_synthetic_inputs: Vec<(Vec2, PlatformHookInput)>,
 }
 
@@ -188,7 +188,7 @@ impl DebugPinsController {
                 saved_receipts: Vec::new(),
                 exported_zips: Vec::new(),
                 last_status: None,
-                #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+                #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
                 pending_synthetic_inputs: Vec::new(),
             })),
         }
@@ -534,12 +534,12 @@ impl DebugPinsController {
                 (dp.paused_at_frame(), dp.paused_at_fixed_tick())
             });
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let video = res.get::<rolling::FrozenClip>().and_then(|c| {
             res.get::<DebugPause>()
                 .and_then(|p| c.path(p.pause_epoch()))
         });
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let video: Option<PathBuf> = None;
         let receipt = bundle::write_pin_with_video(
             WritePinBundleArgs {
@@ -597,7 +597,7 @@ impl DebugPinsController {
         Ok(receipt)
     }
 
-    #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
     pub(crate) fn drain_egui_events(&self, ppp: f32) -> Vec<egui::Event> {
         let pending = {
             let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -709,14 +709,14 @@ impl PlatformEventInterceptor for DebugPinsEventInterceptor {
         }
 
         let paused = DebugPause::is_active(res);
-        #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
         if let Some(win) = window {
             let egui_consumed = overlay::feed_winit_event_to_egui(win, event);
             if !paused && egui_consumed && matches!(event, WindowEvent::MouseInput { .. }) {
                 return WindowEventOutcome::Consume;
             }
         }
-        #[cfg(not(all(feature = "egui_overlay", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(feature = "egui_overlay", not(target_family = "wasm"))))]
         let _ = window;
 
         if !paused {
@@ -731,7 +731,7 @@ impl PlatformEventInterceptor for DebugPinsEventInterceptor {
                 button: MouseButton::Left,
                 ..
             } => {
-                #[cfg(not(all(feature = "egui_overlay", not(target_arch = "wasm32"))))]
+                #[cfg(not(all(feature = "egui_overlay", not(target_family = "wasm"))))]
                 {
                     let mut s = self
                         .controller
@@ -751,7 +751,7 @@ impl PlatformEventInterceptor for DebugPinsEventInterceptor {
                         s.pin_dirty = true;
                     }
                 }
-                #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+                #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
                 let _ = state;
                 WindowEventOutcome::Consume
             }
@@ -819,7 +819,7 @@ impl PlatformEventInterceptor for DebugPinsEventInterceptor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let cursor = s.cursor_phys;
-            #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
             s.pending_synthetic_inputs.push((cursor, input.clone()));
 
             match input {
@@ -902,12 +902,12 @@ impl Plugin for DebugPinsPlugin {
             controller: controller.clone(),
         }));
 
-        #[cfg(all(feature = "egui_overlay", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
         app.insert_render_resource(engine_render::OverlayPassHook::new(
             overlay::EguiDebugOverlayPass::new(),
         ));
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         rolling::install(app, &self.config);
         let post_update_ctrl = controller.clone();
         app.add_system(Stage::PostUpdate, move |world, res| {
@@ -972,11 +972,11 @@ impl Plugin for DebugPinsPlugin {
                     .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 let pending_clip = res
                     .get::<rolling::FrozenClip>()
                     .is_some_and(|c| c.pending(pause_epoch));
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 let pending_clip = false;
                 let save = s.save_requested && s.clean_frame.is_some() && !pending_clip;
                 if save {
@@ -1027,7 +1027,7 @@ impl Plugin for DebugPinsPlugin {
             }
         });
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             let render_ctrl = controller;
             app.add_render_system(move |render_world, res, render_res| {

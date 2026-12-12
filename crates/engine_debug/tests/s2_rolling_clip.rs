@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 use engine_core::{App, AppConfig, DebugPause, ViewportConfig};
 use engine_debug::{
     DebugPinsConfig, DebugPinsController, DebugPinsPlugin, MemoryClipboard,

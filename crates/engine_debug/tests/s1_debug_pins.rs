@@ -10,7 +10,7 @@
 //! - Headless Lavapipe GPU end-to-end test: `F9` pause -> `render_to_external` window-size clean
 //!   PNG without `DebugOverlay` -> `OverlayPass` (`EguiDebugOverlayPass`) verification ->
 //!   annotated PNG -> allow-list `comment.json` -> `.zip` bundle export.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::path::PathBuf;
 use std::sync::Arc;

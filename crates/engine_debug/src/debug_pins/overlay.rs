@@ -8,7 +8,7 @@
 //!   category pills, note `TextEdit` (tracking keyboard focus so gameplay keys stay dropped),
 //!   `Save & Copy ID (Ctrl+Enter)`, **`Export Bundle (.zip)`**, and session pin history.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -24,7 +24,7 @@ use glam::Vec2;
 
 use crate::debug_pins::{DebugPinsController, PinCategory, PinKind, PinSpace};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 thread_local! {
     static WINIT_EGUI_STATE: RefCell<Option<(Context, egui_winit::State)>> = const { RefCell::new(None) };
 }
@@ -38,7 +38,7 @@ fn new_overlay_context() -> Context {
 }
 
 /// Forwards a live `winit` [`winit::event::WindowEvent`] into `egui_winit::State` on the window thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn feed_winit_event_to_egui(
     window: &winit::window::Window,
     event: &winit::event::WindowEvent,
@@ -111,12 +111,12 @@ impl OverlayPass for EguiDebugOverlayPass {
 
         let synthetic_events = controller.drain_egui_events(ppp);
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let win_handle = sim_resources
             .get::<WindowResource>()
             .map(|w| w.window.clone());
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let (active_ctx, mut full_output) = if let Some(window) = win_handle.as_deref() {
             WINIT_EGUI_STATE.with(|slot| {
                 let mut borrow = slot.borrow_mut();
@@ -207,7 +207,7 @@ impl OverlayPass for EguiDebugOverlayPass {
             (self.headless_ctx.clone(), out)
         };
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let (active_ctx, mut full_output) = {
             let mut raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen_points)),

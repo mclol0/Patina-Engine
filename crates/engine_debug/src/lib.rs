@@ -80,6 +80,8 @@ impl FrameDiagnostics {
 
     /// Records a frame duration in milliseconds and updates `p95_frame_ms`.
     pub fn push_frame_ms(&mut self, ms: f32, fps: f32) {
+        // `target_arch`, not `target_family`: `core::arch::wasm32::memory_size` exists only on
+        // wasm32 (wasm64 has its own `core::arch::wasm64`).
         #[cfg(target_arch = "wasm32")]
         {
             let pages = core::arch::wasm32::memory_size::<0>();
@@ -217,6 +219,7 @@ mod diagnostics_tests {
     fn frame_diagnostics_report_linear_memory_pages_only_on_wasm() {
         let mut diagnostics = FrameDiagnostics::default();
         diagnostics.push_frame_ms(16., 60.);
+        // On `target_arch` to match `push_frame_ms`, which reads wasm32's `memory_size`.
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(diagnostics.peak_wasm_pages, None);
         #[cfg(target_arch = "wasm32")]

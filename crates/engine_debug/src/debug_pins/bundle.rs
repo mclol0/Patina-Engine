@@ -296,7 +296,7 @@ impl ClipboardProvider for SystemClipboard {
                 Err(format!("clip.exe exited with {status}"))
             }
         }
-        #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+        #[cfg(all(not(target_os = "windows"), not(target_family = "wasm")))]
         {
             use std::io::Write;
             use std::process::{Command, Stdio};
@@ -323,7 +323,7 @@ impl ClipboardProvider for SystemClipboard {
             // Non-fatal on headless Linux servers without an X11/Wayland clipboard daemon.
             Ok(())
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             let _ = text;
             Ok(())
@@ -353,9 +353,9 @@ pub fn generate_comment_id(unix_secs: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     let pid = u64::from(std::process::id());
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     let pid = 0x5741_534Du64;
     let seq = ID_NONCE.fetch_add(1, Ordering::Relaxed);
     let mixed = splitmix64(
@@ -427,7 +427,7 @@ fn strip_forbidden_nested(val: &Value) -> Value {
 /// Resolves the local Patina debug data root (`%LOCALAPPDATA%\Patina` on Windows,
 /// `$XDG_DATA_HOME/patina` or `$HOME/.local/share/patina` on Unix/macOS) without reading any `.env`.
 pub fn resolve_default_data_root() -> PathBuf {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         if cfg!(target_os = "windows")
             && let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
@@ -455,7 +455,7 @@ pub fn resolve_default_data_root() -> PathBuf {
         }
         std::env::temp_dir().join("patina")
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         PathBuf::from("patina")
     }
