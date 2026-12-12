@@ -240,3 +240,84 @@ fn authored_surface_and_tile_selection_match_studio_and_survive_undo() {
     );
     assert!(reverted["components"].get("engine.material2d").is_none());
 }
+
+#[test]
+fn unsaved_material_drafts_read_as_studio_reads_them_and_clear_on_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let path = "Materials/fountain.material.json";
+    let asset: Value = serde_json::from_str(WATER).unwrap();
+    let request = |dry_run| json!({"path":path,"expected_revision":"0","dry_run":dry_run,"edit":{"op":"material.replace","definition":asset}});
+    let ver = |r: u64| json!({"path":path,"expected_revision":r.to_string()});
+    let mut client = Client::new(tmp.path(), true);
+    assert!(
+        client
+            .call("docs_search", json!({"query":"unsaved_drafts"}), true)
+            .to_string()
+            .contains("unsaved-changes prompt")
+    );
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([])
+    );
+    client.call("material_edit", request(true), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([]),
+        "a dry run leaves nothing unsaved"
+    );
+    client.call("material_edit", request(false), true);
+    let drafts = client.call("unsaved_drafts", json!({}), true)["drafts"].clone();
+    assert_eq!(drafts[0]["kind"], "material");
+    assert_eq!(drafts[0]["path"], path);
+    assert_eq!(drafts[0]["revision"], "1");
+    assert_eq!(drafts[0]["unapplied"], false);
+
+    // Studio's state, given the same edit, reads the same draft through the same store.
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    let edit = serde_json::from_value::<MaterialEdit>(request(false)["edit"].clone()).unwrap();
+    studio
+        .material_drafts
+        .open(tmp.path(), path)
+        .unwrap()
+        .edit_at(0, edit, false)
+        .unwrap();
+    assert_eq!(drafts, json!(studio.unsaved_drafts()));
+    assert!(studio.has_any_unsaved_changes());
+    assert!(
+        studio.unsaved_drafts()[0]
+            == engine_scene::drafts::UnsavedDraft::Material {
+                path: path.into(),
+                text: studio
+                    .material_drafts
+                    .get_mut(tmp.path(), path)
+                    .unwrap()
+                    .text()
+                    .into(),
+                unapplied: false,
+                revision: 1,
+            }
+    );
+
+    client.call("material_persist", ver(1), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([])
+    );
+    client.call("material_undo", ver(1), true);
+    assert_eq!(
+        client.call("unsaved_drafts", json!({}), true)["drafts"][0]["revision"],
+        "2"
+    );
+
+    // The read is read-tier: a read-only session lists its (empty) drafts.
+    let mut reader = Client::new(tmp.path(), false);
+    assert_eq!(
+        reader.call("unsaved_drafts", json!({}), true)["drafts"],
+        json!([])
+    );
+    assert_eq!(
+        reader.call("unsaved_drafts", json!({"extra":1}), false)["code"],
+        "invalid_arguments"
+    );
+}

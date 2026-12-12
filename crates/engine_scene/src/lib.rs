@@ -14,6 +14,8 @@ mod collider;
 pub mod command_bus;
 pub mod commands;
 pub mod document;
+#[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+pub mod drafts;
 #[cfg(feature = "dynamic-physics")]
 mod dynamics;
 #[cfg(feature = "project-files")]

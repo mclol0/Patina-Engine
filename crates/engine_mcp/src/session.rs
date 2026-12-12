@@ -459,6 +459,13 @@ impl Session {
             }
             return Ok(result);
         }
+        if name == "unsaved_drafts" {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Empty {}
+            let _: Empty = arguments(args)?;
+            return Ok(json!({"drafts": self.materials.unsaved()}));
+        }
         if name.starts_with("material_") {
             let writable = self.writable();
             let result = self.materials.call(&self.root, name, args, writable)?;

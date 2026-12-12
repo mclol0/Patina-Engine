@@ -2,13 +2,13 @@ use crate::{
     schema::{Access, Tool},
     session::{ToolResult, arguments, conflict, decimal, failure},
 };
-use engine_scene::material::{
-    definition_schema,
-    project::{MaterialEdit, ProjectMaterial},
+use engine_scene::{
+    drafts::{MaterialDraft, MaterialDrafts},
+    material::{definition_schema, project::MaterialEdit},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,8 +30,9 @@ struct Edit {
     edit: MaterialEdit,
 }
 
+/// This session's material drafts: the same draft store Studio's Material Editor uses.
 #[derive(Default)]
-pub struct Materials(BTreeMap<String, ProjectMaterial>);
+pub struct Materials(MaterialDrafts);
 fn issue(path: &str, message: impl ToString) -> Value {
     failure(
         "material_error",
@@ -41,12 +42,12 @@ fn issue(path: &str, message: impl ToString) -> Value {
     )
 }
 impl Materials {
-    fn open(&mut self, root: &Path, path: &str) -> Result<&mut ProjectMaterial, Value> {
-        if !self.0.contains_key(path) {
-            let doc = ProjectMaterial::open(root, path).map_err(|e| issue(path, e))?;
-            self.0.insert(path.into(), doc);
-        }
-        Ok(self.0.get_mut(path).expect("opened material"))
+    fn open(&mut self, root: &Path, path: &str) -> Result<&mut MaterialDraft, Value> {
+        self.0.open(root, path).map_err(|e| issue(path, e))
+    }
+    /// Every material this session has edited and not saved, with its content.
+    pub fn unsaved(&self) -> Value {
+        json!(self.0.read_unsaved())
     }
     pub fn call(&mut self, root: &Path, name: &str, args: Value, writable: bool) -> ToolResult {
         match name {
@@ -61,7 +62,7 @@ impl Materials {
             }
             "material_read" => {
                 let a: PathArgs = arguments(args)?;
-                let doc = self.open(root, &a.path)?;
+                let doc = self.open(root, &a.path)?.document();
                 let mut v = doc.inspect();
                 match doc.source() {
                     Ok(source) => v["shader_source"] = json!(source),
@@ -82,13 +83,13 @@ impl Materials {
                 }
                 let d = self.open(root, &a.path)?;
                 let revision = decimal(&a.expected_revision, "expected_revision")?;
-                if revision != d.revision() {
-                    return Err(conflict(revision, d.revision()));
+                if revision != d.document().revision() {
+                    return Err(conflict(revision, d.document().revision()));
                 }
                 let changes = d
-                    .edit(revision, a.edit, a.dry_run)
+                    .edit_at(revision, a.edit, a.dry_run)
                     .map_err(|e| issue(&a.path, e))?;
-                let mut v = d.inspect();
+                let mut v = d.document().inspect();
                 v["changes"] = changes;
                 v["dry_run"] = json!(a.dry_run);
                 Ok(v)
@@ -97,16 +98,16 @@ impl Materials {
                 let a: Version = arguments(args)?;
                 let doc = self.open(root, &a.path)?;
                 let revision = decimal(&a.expected_revision, "expected_revision")?;
-                if revision != doc.revision() {
-                    return Err(conflict(revision, doc.revision()));
+                if revision != doc.document().revision() {
+                    return Err(conflict(revision, doc.document().revision()));
                 }
                 if name == "material_persist" {
-                    doc.save(revision)
+                    doc.persist(revision)
                 } else {
-                    doc.history(revision, name == "material_redo")
+                    doc.history_at(revision, name == "material_redo")
                 }
                 .map_err(|e| issue(&a.path, e))?;
-                Ok(doc.inspect())
+                Ok(doc.document().inspect())
             }
             _ => Err(issue("name", "unknown material operation")),
         }
@@ -146,6 +147,12 @@ pub fn tools() -> Vec<Tool> {
             description: "Redo a material asset edit.",
             access: Access::Write,
             input: expected.clone(),
+        },
+        Tool {
+            name: "unsaved_drafts",
+            description: "List this session's unsaved editor drafts (materials edited and not persisted) with their path, revision and definition text: the same draft read Patina Studio's unsaved-changes prompt uses for its own drafts. Drafts belong to the process holding them; another running Studio's are not visible here.",
+            access: Access::Read,
+            input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         Tool {
             name: "material_persist",

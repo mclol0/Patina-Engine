@@ -3,20 +3,16 @@ use crate::StudioState;
 use engine_scene::{
     SceneEntityId,
     command_bus::{SceneEdit, SceneTransaction},
-    material::{
-        COMPONENT, MaterialDef, Parameter, Stage, TILE_FILTER,
-        project::{MaterialEdit, ProjectMaterial, discover},
-    },
+    material::{COMPONENT, MaterialDef, Parameter, Stage, TILE_FILTER, project::discover},
 };
 use serde_json::{Map, Value, json};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-const POST_TEMPLATE: &str = "{\n  \"id\": \"effect\",\n  \"shader\": \"effect.wgsl\",\n  \"stage\": \"post_fog\",\n  \"blend\": \"replace\",\n  \"vertex_hook\": false,\n  \"uniforms\": []\n}";
+use engine_scene::drafts::POST_TEMPLATE;
 const SURFACE_TEMPLATE: &str = "{\n  \"id\": \"surface_effect\",\n  \"shader\": \"surface.wgsl\",\n  \"stage\": \"surface\",\n  \"blend\": \"replace\",\n  \"vertex_hook\": false,\n  \"uniforms\": []\n}";
 
+/// The Material Editor window. The drafts it edits live in [`StudioState::material_drafts`];
+/// the panel keeps only what it is showing.
 #[derive(Default)]
 pub(super) struct MaterialEditor {
     pub open: bool,
@@ -24,70 +20,7 @@ pub(super) struct MaterialEditor {
     paths: Vec<String>,
     target: String,
     selected: String,
-    documents: BTreeMap<(PathBuf, String), Draft>,
     status: String,
-}
-struct Draft {
-    doc: ProjectMaterial,
-    text: String,
-    edited: bool,
-    source: Result<Option<String>, String>,
-}
-impl MaterialEditor {
-    /// Material files with edits not yet saved: unapplied text or applied revisions.
-    pub(super) fn unsaved(&self) -> Vec<String> {
-        self.documents
-            .iter()
-            .filter(|(_, d)| d.edited || d.doc.dirty())
-            .map(|((_, rel), _)| rel.clone())
-            .collect()
-    }
-    /// Save every material with unsaved edits; stops at the first that fails.
-    pub(super) fn save_unsaved(&mut self) -> Result<(), String> {
-        for ((_, rel), draft) in &mut self.documents {
-            if draft.edited || draft.doc.dirty() {
-                draft.save().map_err(|e| format!("{rel}: {e}"))?;
-            }
-        }
-        Ok(())
-    }
-    /// Drop unsaved edits; the files on disk are unchanged and reopen as saved.
-    pub(super) fn discard_unsaved(&mut self) {
-        self.documents.retain(|_, d| !(d.edited || d.doc.dirty()));
-    }
-}
-impl Draft {
-    fn reset(&mut self) {
-        self.text = self
-            .doc
-            .definition()
-            .and_then(|d| serde_json::to_string_pretty(d).ok())
-            .unwrap_or_else(|| POST_TEMPLATE.into());
-        self.source = self.doc.source();
-        self.edited = false;
-    }
-    fn load_template(&mut self, template: &str) {
-        self.text = template.to_owned();
-        self.edited = true;
-    }
-    fn save(&mut self) -> Result<(), String> {
-        if self.edited || (self.doc.definition().is_none() && self.doc.revision() == 0) {
-            self.apply(false)?;
-        }
-        self.doc.save(self.doc.revision())
-    }
-    fn apply(&mut self, preview: bool) -> Result<(), String> {
-        let definition = serde_json::from_str(&self.text).map_err(|e| e.to_string())?;
-        self.doc.edit(
-            self.doc.revision(),
-            MaterialEdit::Replace { definition },
-            preview,
-        )?;
-        if !preview {
-            self.reset();
-        }
-        Ok(())
-    }
 }
 
 fn default_overrides_json(def: &MaterialDef) -> Value {
@@ -200,24 +133,8 @@ impl MaterialEditor {
                     ui.label("Asset path");
                     ui.text_edit_singleline(&mut self.target);
                     if ui.button("Open / create").clicked() {
-                        let key = (root.clone(), self.target.clone());
-                        let result = match self.documents.entry(key) {
-                            std::collections::btree_map::Entry::Occupied(_) => Ok(()),
-                            std::collections::btree_map::Entry::Vacant(slot) => {
-                                ProjectMaterial::open(&root, &self.target).map(|doc| {
-                                    let mut draft = Draft {
-                                        doc,
-                                        text: String::new(),
-                                        edited: false,
-                                        source: Ok(None),
-                                    };
-                                    draft.reset();
-                                    slot.insert(draft);
-                                })
-                            }
-                        };
-                        match result {
-                            Ok(()) => {
+                        match studio.material_drafts.open(&root, &self.target) {
+                            Ok(_) => {
                                 self.selected.clone_from(&self.target);
                                 self.status.clear();
                             }
@@ -225,21 +142,22 @@ impl MaterialEditor {
                         }
                     }
                 });
-                if let Some(draft) = self
-                    .documents
-                    .get_mut(&(root.clone(), self.selected.clone()))
-                {
+                let selected_entity = studio.selected_entity;
+                let playing = studio.pie.is_some();
+                // An assignment edits the scene, so it waits until the draft is no longer borrowed.
+                let mut assign = None;
+                if let Some(draft) = studio.material_drafts.get_mut(&root, &self.selected) {
                     ui.heading(&self.selected);
                     ui.label(format!(
                         "Revision {} · {}",
-                        draft.doc.revision(),
-                        if draft.doc.dirty() {
+                        draft.document().revision(),
+                        if draft.document().dirty() {
                             "Unsaved"
                         } else {
                             "Saved"
                         }
                     ));
-                    if let Some(def) = draft.doc.definition() {
+                    if let Some(def) = draft.document().definition() {
                         let stage_label = match def.stage {
                             Stage::Surface => "Sprite / tile surface",
                             Stage::PostLights => "Post (lights)",
@@ -275,14 +193,19 @@ impl MaterialEditor {
                             self.status = "Loaded post-process material template.".to_owned();
                         }
                     });
-                    draft.edited |= ui
+                    // Typing goes through `set_text`, the same edit every client of the draft uses.
+                    let mut text = draft.text().to_owned();
+                    if ui
                         .add(
-                            egui::TextEdit::multiline(&mut draft.text)
+                            egui::TextEdit::multiline(&mut text)
                                 .code_editor()
                                 .desired_rows(12)
                                 .desired_width(f32::INFINITY),
                         )
-                        .changed();
+                        .changed()
+                    {
+                        draft.set_text(text);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Validate").clicked() {
                             self.status = draft
@@ -295,11 +218,8 @@ impl MaterialEditor {
                         }
                         for (label, redo) in [("Undo", false), ("Redo", true)] {
                             if ui.button(label).clicked() {
-                                match draft.doc.history(draft.doc.revision(), redo) {
-                                    Ok(()) => {
-                                        draft.reset();
-                                        self.status.clear()
-                                    }
+                                match draft.history(redo) {
+                                    Ok(()) => self.status.clear(),
                                     Err(e) => self.status = e,
                                 }
                             }
@@ -310,26 +230,17 @@ impl MaterialEditor {
                                 .map(|()| "Material saved.".into())
                                 .unwrap_or_else(|e| e);
                         }
-                        let can_assign = !draft.doc.dirty()
-                            && draft.doc.definition().is_some()
-                            && studio.pie.is_none();
-                        if let Some(id) = studio.selected_entity {
+                        let can_assign =
+                            !draft.document().dirty() && draft.document().definition().is_some() && !playing;
+                        if let Some(id) = selected_entity {
                             if ui
                                 .add_enabled(can_assign, egui::Button::new("Assign to selected entity"))
                                 .clicked()
-                                && let Some(def) = draft.doc.definition().cloned()
+                                && let Some(def) = draft.document().definition().cloned()
                             {
-                                self.status = assign_material_to_entity(
-                                    studio,
-                                    id,
-                                    &self.selected,
-                                    &def,
-                                    false,
-                                    false,
-                                )
-                                .unwrap_or_else(|e| e);
+                                assign = Some((id, def, false, false));
                             }
-                            if let Some(def) = draft.doc.definition().cloned() {
+                            if let Some(def) = draft.document().definition().cloned() {
                                 if !def.uniforms.is_empty()
                                     && ui
                                         .add_enabled(
@@ -338,15 +249,7 @@ impl MaterialEditor {
                                         )
                                         .clicked()
                                 {
-                                    self.status = assign_material_to_entity(
-                                        studio,
-                                        id,
-                                        &self.selected,
-                                        &def,
-                                        true,
-                                        false,
-                                    )
-                                    .unwrap_or_else(|e| e);
+                                    assign = Some((id, def.clone(), true, false));
                                 }
                                 if def.stage == Stage::Surface
                                     && ui
@@ -356,20 +259,13 @@ impl MaterialEditor {
                                         )
                                         .clicked()
                                 {
-                                    self.status = assign_material_to_entity(
-                                        studio,
-                                        id,
-                                        &self.selected,
-                                        &def,
-                                        !def.uniforms.is_empty(),
-                                        true,
-                                    )
-                                    .unwrap_or_else(|e| e);
+                                    let populate_defaults = !def.uniforms.is_empty();
+                                    assign = Some((id, def.clone(), populate_defaults, true));
                                 }
                             }
                         }
                     });
-                    ui.collapsing("WGSL source", |ui| match &draft.source {
+                    ui.collapsing("WGSL source", |ui| match draft.source() {
                         Ok(Some(source)) => {
                             ui.monospace(source);
                         }
@@ -380,6 +276,17 @@ impl MaterialEditor {
                             ui.colored_label(ui.visuals().error_fg_color, e);
                         }
                     });
+                }
+                if let Some((id, def, populate_defaults, tile_filter)) = assign {
+                    self.status = assign_material_to_entity(
+                        studio,
+                        id,
+                        &self.selected,
+                        &def,
+                        populate_defaults,
+                        tile_filter,
+                    )
+                    .unwrap_or_else(|e| e);
                 }
                 if !self.status.is_empty() {
                     ui.label(&self.status);
@@ -404,6 +311,7 @@ impl MaterialEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_scene::drafts::{MaterialDraft, UnsavedDraft};
 
     #[test]
     fn an_unsaved_material_blocks_closing_until_the_prompt_saves_it() {
@@ -415,44 +323,95 @@ mod tests {
         .unwrap();
         let root = temp.path().to_path_buf();
         let mut ui = crate::ui::StudioUiInteraction::new();
-        ui.materials.documents.insert(
-            (root.clone(), "river.material.json".to_owned()),
-            Draft {
-                doc: ProjectMaterial::open(&root, "river.material.json").unwrap(),
-                text: include_str!("../../../testdata/materials/water.material.json").into(),
-                edited: true,
-                source: Ok(None),
-            },
-        );
         let mut studio = crate::StudioState::new_with_sample();
-        studio.ui_unsaved_drafts = ui.unsaved_drafts();
-        assert_eq!(studio.ui_unsaved_drafts, ["river.material.json"]);
+        let text = include_str!("../../../testdata/materials/water.material.json");
+        studio
+            .material_drafts
+            .open(&root, "river.material.json")
+            .unwrap()
+            .set_text(text.into());
+        // The draft is Studio state: it is read with the text the editor shows, no frame drawn.
+        assert_eq!(
+            studio.unsaved_drafts(),
+            [UnsavedDraft::Material {
+                path: "river.material.json".into(),
+                text: text.into(),
+                unapplied: true,
+                revision: 0,
+            }]
+        );
         assert!(!studio.request_close_window(), "closing asks first");
         ui.save_unsaved_drafts(&mut studio).unwrap();
         assert!(root.join("river.material.json").is_file());
-        assert!(studio.ui_unsaved_drafts.is_empty());
+        assert!(studio.unsaved_drafts().is_empty());
         studio.modal = None;
         assert!(studio.request_close_window());
 
         // Applied but unsaved revisions count too, and Discard drops them without writing.
-        let draft = ui
-            .materials
-            .documents
-            .get_mut(&(root.clone(), "river.material.json".to_owned()))
-            .unwrap();
         std::fs::copy(root.join("water.wgsl"), root.join("lake.wgsl")).unwrap();
-        draft.text = draft.text.replace("water", "lake");
+        let draft = studio
+            .material_drafts
+            .get_mut(&root, "river.material.json")
+            .unwrap();
+        let lake = draft.text().replace("water", "lake");
+        draft.set_text(lake);
         draft.apply(false).unwrap();
-        draft.edited = false;
-        assert_eq!(ui.unsaved_drafts(), ["river.material.json"]);
+        assert!(!draft.edited());
+        assert_eq!(studio.material_drafts.unsaved(), ["river.material.json"]);
+        assert!(matches!(
+            &studio.unsaved_drafts()[..],
+            [UnsavedDraft::Material { unapplied: false, revision: 2, text, .. }] if text.contains("lake")
+        ));
         let saved = std::fs::read_to_string(root.join("river.material.json")).unwrap();
         ui.discard_unsaved_drafts(&mut studio);
-        assert!(studio.ui_unsaved_drafts.is_empty());
+        assert!(studio.unsaved_drafts().is_empty());
+        assert!(!studio.has_any_unsaved_changes());
         assert_eq!(
             std::fs::read_to_string(root.join("river.material.json")).unwrap(),
             saved
         );
     }
+
+    #[test]
+    fn material_drafts_stay_per_file_and_per_project() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut studio = crate::StudioState::new_with_sample();
+        for root in [first.path(), second.path()] {
+            studio
+                .material_drafts
+                .open(root, "a.material.json")
+                .unwrap();
+        }
+        studio
+            .material_drafts
+            .open(first.path(), "a.material.json")
+            .unwrap()
+            .set_text("{\"edited\": 1}".into());
+        studio
+            .material_drafts
+            .open(first.path(), "b.material.json")
+            .unwrap();
+        // Opening another file or project shows that file's own draft; the edit stays put.
+        assert_eq!(
+            studio
+                .material_drafts
+                .open(second.path(), "a.material.json")
+                .unwrap()
+                .text(),
+            POST_TEMPLATE
+        );
+        assert_eq!(
+            studio
+                .material_drafts
+                .get_mut(first.path(), "a.material.json")
+                .unwrap()
+                .text(),
+            "{\"edited\": 1}"
+        );
+        assert_eq!(studio.material_drafts.unsaved(), ["a.material.json"]);
+    }
+
     #[test]
     fn studio_draft_validates_without_writing_then_can_save_an_undone_creation() {
         let temp = tempfile::tempdir().unwrap();
@@ -461,19 +420,14 @@ mod tests {
             include_str!("../../../testdata/materials/water.wgsl"),
         )
         .unwrap();
-        let mut draft = Draft {
-            doc: ProjectMaterial::open(temp.path(), "river.material.json").unwrap(),
-            text: include_str!("../../../testdata/materials/water.material.json").into(),
-            edited: true,
-            source: Ok(None),
-        };
+        let mut draft = MaterialDraft::open(temp.path(), "river.material.json").unwrap();
+        draft.set_text(include_str!("../../../testdata/materials/water.material.json").into());
         draft.apply(true).unwrap();
         assert!(!temp.path().join("river.material.json").exists());
-        assert_eq!(draft.doc.revision(), 0);
+        assert_eq!(draft.document().revision(), 0);
         draft.save().unwrap();
         assert!(temp.path().join("river.material.json").is_file());
-        draft.doc.history(1, false).unwrap();
-        draft.reset();
+        draft.history(false).unwrap();
         draft.save().unwrap();
         assert!(!temp.path().join("river.material.json").exists());
     }
@@ -487,14 +441,10 @@ mod tests {
             include_str!("../../../testdata/materials/ink.wgsl"),
         )
         .unwrap();
-        let mut draft = Draft {
-            doc: ProjectMaterial::open(temp.path(), "Materials/ink.material.json").unwrap(),
-            text: include_str!("../../../testdata/materials/ink.material.json").into(),
-            edited: true,
-            source: Ok(None),
-        };
+        let mut draft = MaterialDraft::open(temp.path(), "Materials/ink.material.json").unwrap();
+        draft.set_text(include_str!("../../../testdata/materials/ink.material.json").into());
         draft.save().unwrap();
-        let def = draft.doc.definition().unwrap().clone();
+        let def = draft.document().definition().unwrap().clone();
         assert_eq!(def.stage, Stage::Surface);
         assert_eq!(def.uniforms.len(), 2);
 
