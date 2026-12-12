@@ -79,6 +79,9 @@ pub use engine_script as script;
 #[cfg(feature = "debug")]
 pub use engine_debug as debug;
 
+/// Optional structural destruction core (`destruction` feature, off by default).
+#[cfg(feature = "destruction")]
+pub use engine_destruction as destruction;
 #[cfg(feature = "dynamic-physics")]
 pub use engine_physics_rapier2d as dynamics;
 #[cfg(all(feature = "steam", not(target_family = "wasm")))]

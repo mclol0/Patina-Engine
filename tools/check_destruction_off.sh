@@ -1,0 +1,20 @@
+#!/bin/sh
+# The destruction gate (docs/destruction.md): a game that does not enable the `engine`
+# crate's `destruction` feature must not link engine_destruction, natively or on the web.
+# Fails if the default engine dependency graph contains it, or if enabling the feature does
+# not (so the check cannot pass vacuously).
+set -eu
+cd "$(dirname "$0")/.."
+for target in "" "--target wasm32-unknown-unknown"; do
+    # shellcheck disable=SC2086
+    if cargo tree --locked -p engine -e normal --prefix none $target | grep -q '^engine_destruction '; then
+        echo "engine_destruction is linked into the default engine build ${target:-(native)}" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2086
+    if ! cargo tree --locked -p engine -e normal --prefix none --features destruction $target | grep -q '^engine_destruction '; then
+        echo "the destruction feature no longer links engine_destruction ${target:-(native)}; fix this check" >&2
+        exit 1
+    fi
+done
+echo "destruction gate: off by default, linked only with the feature (native and wasm32)"

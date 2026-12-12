@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Current: destruction Phase 0 seams (hub #2574), item 41.** Phase 1 waits for Peter's answer to the section 11 check-in.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
 ### Done in this batch
@@ -432,6 +433,40 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Item 4: every reproduced scripting audit item is fixed. Every reproduced Studio and scripting audit item is fixed. Autosave covers maps, parked maps, scripts, prefabs and loop points. Unsaved material, sprite and animator drafts are Studio state, read over MCP within the owning process. Cross-process live reads are not built (hub #2565).
     - **Fixed (hub #2508), MCP parity for Studio's Files panel.** Studio's file list, its scan and the Files-panel operations moved from engine_editor into `engine_scene` (feature `project-files`, off for games): `project_files` (the list and `ProjectScanNote`s), `file_relocation` (disk relocate/Trash/restore) and the new `file_ops`. `file_ops` holds create script/rename/move/Trash/Undo File Action end to end (validation, refusals, disk, file list, tabs, undo records) behind `ProjectFileHost`; Studio's `StudioState` methods and MCP both call it, each as host (Studio: script drafts, prefab/loop drafts, tabs, banners, map path; MCP: its open scene). New MCP tools: `project_files` (read: entries with path/kind/folder/missing, `scan_notes`, next undo, paged by path) and `project_file_edit` (preview-or-write: `create`/`rename`/`move`/`trash`/`undo`, `expected_revision`, `dry_run`; structured `path_outside_project` / `file_operation_refused` errors; audited). Trash is Studio's recoverable `.patina-trash/<n>/`; there is no permanent delete. Rename-reference semantics are unchanged: the open map's `patina.behavior.asset` references get one grouped, undoable, unsaved `SceneEdit::Set` (`file_ops::point_script_references`); parked and unopened maps are still not rewritten (known gap, unchanged). Tests (`engine_mcp/tests/cases/file_ops.rs`): create/rename/move/trash over MCP and in Studio on two copies of Meadowbrook leave identical disk trees, listings and references, and four Undo File Actions return both to the template; dry run changes nothing and lists the references; `..`, a folder linked out of the project and trashing the open map are refused in both; scan notes match Studio's; a read session can list and preview but gets `permission_denied` for changes. The reference test fails if the MCP rewrite is disabled. Permission tier: Trash is `write` (recoverable through Undo File Action), as MCP has no destructive tier and Studio has no permanent delete.
     - **Fixed (hub #2503), MCP read parity for Studio's Problems list.** New read-tier MCP tool `scene_validate` returns `problems` (`severity` `warning`/`error`, `message`, `entity` as a decimal ID or null, `asset_ref`), plus `total`, `errors`, `warnings`, `truncated` (more than 256) and `revision`, for the open scene including unsaved edits. One code path: `engine_sprite::project_checks::scene_problems` (moved from `engine_editor/src/import_checks.rs`) runs `validate_scene` with the given validators, then `asset_problems` (imported sprite/tilemap import checks and LDtk sprite PNGs); Studio's `refresh_validation` and MCP both call it. Studio's default validator moved to `engine_scene::starter::StarterSceneValidator` (`StudioSceneValidator` is now an alias), and the project PNG lookup to `engine_scene::project_path::find_project_png`. Tests (`engine_mcp/tests/cases/validate.rs`): Meadowbrook has no problems in Studio or over MCP; a scene broken over MCP (off-map entity, missing Aseprite source, patrol with zero speed) lists identical problems over MCP before and after saving and in Studio, and undo clears them; a missing prefab is the same error in both. Limit: MCP runs Studio's built-in validators only; validators a game registers through a Studio `EditorPlugin` are not loaded by the `patina-mcp` binary (a custom host passes its own registry but not validators yet).
+
+41. **Destruction Phase 0, seams (hub #2574, Matthew's order; plan `~/WorkDIR/codex-patina/patina-destruction-plan-2026-12-11.md`). No visible feature.**
+    - **Crate:** new `engine_destruction`, the shared, solver-independent core. It depends only on `serde` and has no rapier3d or other big dependency. Its `side-view-2d` and `structure-3d` features name the per-dimension budget tables.
+    - **Engine feature:** `engine/destruction` is off by default and in no other feature.
+    - **Gate:** `tools/check_destruction_off.sh` (in CI) fails if the default engine graph, native or `wasm32-unknown-unknown`, contains the crate. It also fails if enabling the feature stops linking it. Mutation-checked: with `destruction` in the default features the check fails.
+    - **Model:** fixed-width stable IDs (`StructureId u64` = owning entity, `PieceId u32`, `BondId u32`), materials and presets, presets with the plan's body caps (open decisions stay `None`), provisional analysis unit budgets, the plan's target gates as named constants, and the cooked `StructureDef`. Unknown fields are refused, and limits are named constants.
+    - **Validation:** structured `Issue { code, path, expected, got, hint }`, including `no_anchor`, `unsupported_piece` and `overloaded_at_rest`.
+    - **Support-and-stress graph:**
+      - Breadth-first support paths from the anchors.
+      - Farthest-first load passing, split as a rigid plate on springs over each piece's supports, with uplift carried as tension and unbalanced eccentricity as bending.
+      - Compression, tension, shear and bending utilisation per bond.
+      - Unsupported pieces grouped into islands, each of which comes loose as one body.
+      - Budgeted, resumable `Analyzer`, which restarts if the structure changes, and a dirty-only `StructureSet`.
+    - **Tests** (`tests/support_graph.rs`, 10, passing native and on `wasm32-wasip1` under wasmtime):
+      - A 6 m concrete floor on four corner pillars puts W/4 on each in compression. On one corner pillar it stays connected but is overloaded in bending, about 50 times capacity.
+      - A light tabletop on one leg holds.
+      - Hanging pieces pull in tension, and wall-mounted ones shear.
+      - A 2D side-view beam follows the lever rule.
+      - Detached islands, validation codes and round-trip/unknown-field refusal.
+      - Budgeted equals one-shot, bit for bit, at budgets 1 to 100.
+      - A quiet world does no work.
+      - The pinned digest `0x9bc4_74ef_caba_6529` is identical native and on `wasm32-wasip1`.
+      - Mutation: with bending removed, the corner-pillar, validation and side-view tests fail.
+    - **Design, review and limits:** `docs/destruction.md`:
+      - the command shapes Studio and MCP will share (planned, not built);
+      - the journal and save-diff model (codec and golden bytes come with their slice);
+      - the render-seam correction for Antigravity's `4cc21a4` debris proof (a piece is `(structure u64, piece u32)`, not one `u64`);
+      - the seams at HEAD (2D `engine.transform`, no 3D scene components or physics, net lanes and interest fit, the save section);
+      - the missing 3D prerequisites.
+    - **Not done in Phase 0, honestly:**
+      - No Studio or MCP commands or `engine.destructible` component yet, so there is nothing new for `docs_search` until that component is registered.
+      - No fracture, cooking, rigid bodies, rendering or networking code.
+      - No timing measured against the gates yet.
+      - Section 11 decisions stay open; the recommendation goes to Peter in a hub check-in before Phase 1.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
