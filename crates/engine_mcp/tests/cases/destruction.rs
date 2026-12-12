@@ -1736,3 +1736,157 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
     expected.retain(|p| !p.ends_with(".lock"));
     assert_eq!(after, expected, "refusals wrote nothing");
 }
+
+/// A scene whose script hits its destructible (`patina.destruction_damage`) exports from
+/// Studio and MCP alike, carrying the script; a hit with the wrong argument types is refused
+/// by the script compiler before anything is written; `docs_search` finds the action as
+/// Studio's script manual shows it. MCP runs no scene scripts, so landing
+/// the hit is proven in Studio's Play and the exported game (docs/destruction.md).
+#[test]
+fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike() {
+    use engine_sprite::project::export::{ExportTarget, export_scene, preflight_export};
+    let root = tempfile::tempdir().unwrap();
+    let players = tempfile::tempdir().unwrap();
+    let env = stub_players(players.path());
+    let with = env
+        .iter()
+        .find(|(k, _)| *k == "PATINA_WEB_PLAYER_DESTRUCTION")
+        .unwrap()
+        .1
+        .clone();
+    let (mut doc, wall, _) = walled_project(root.path());
+    fs::create_dir_all(root.path().join("behaviors")).unwrap();
+    let script = |args: &str| {
+        format!(
+            "object Wall\n  on interact(player)\n    do patina.destruction_damage(entity: self, {args})\n  end\nend\n"
+        )
+    };
+    let good = script("x: 160, y: 88, kind: \"explosive\", amount: 60000");
+    fs::write(root.path().join("behaviors/wall.pscript"), &good).unwrap();
+    doc.entities.get_mut(&wall).unwrap().components.insert(
+        "patina.behavior".into(),
+        json!({"asset":"behaviors/wall.pscript"}),
+    );
+    doc.save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let mut c = Client::launch(cmd);
+    // An agent finds the action as Studio's script manual shows it.
+    let docs = c.call("docs_search", json!({"query":"destruction_damage"}), true);
+    let action = docs["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["script"] == "patina.destruction_damage")
+        .unwrap_or_else(|| panic!("{docs}"));
+    assert_eq!(action["kind"], "Action");
+    assert!(
+        action["example"]
+            .as_str()
+            .unwrap()
+            .contains("do patina.destruction_damage(entity: self"),
+        "{action}"
+    );
+    let plan = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0","dry_run":true}),
+        true,
+    );
+    assert_eq!(plan["ready"].as_bool(), Some(true), "{plan}");
+    let mcp = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0"}),
+        true,
+    );
+    let dir = root.path().join(mcp["directory"].as_str().unwrap());
+    let game: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    assert_eq!(
+        game["scripts"]["behaviors/wall.pscript"].as_str(),
+        Some(good.as_str())
+    );
+    let studio = StudioState::new_with_sample();
+    let receipt = export_scene(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        &with,
+    )
+    .unwrap();
+    assert_eq!(receipt, mcp, "Studio and MCP export the same game");
+    let studio_plan = preflight_export(
+        root.path(),
+        &doc,
+        &studio.registry,
+        &studio.prefabs,
+        ExportTarget::Web,
+        Ok(&with),
+    )
+    .unwrap();
+    let mut mcp_plan = plan.clone();
+    mcp_plan.as_object_mut().unwrap().remove("dry_run");
+    assert_eq!(serde_json::to_value(studio_plan).unwrap(), mcp_plan);
+
+    // Wrong argument types do not compile: refused in Studio and over MCP, nothing written.
+    drop(c);
+    let before = tree(root.path());
+    for bad in [
+        "x: \"160\", y: 88, kind: \"explosive\", amount: 60000",
+        "x: 160, y: 88, kind: 3, amount: 60000",
+        "x: 160, y: 88, kind: \"explosive\"",
+    ] {
+        fs::write(root.path().join("behaviors/wall.pscript"), script(bad)).unwrap();
+        for e in [
+            export_scene(
+                root.path(),
+                &doc,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                &with,
+            )
+            .unwrap_err(),
+            preflight_export(
+                root.path(),
+                &doc,
+                &studio.registry,
+                &studio.prefabs,
+                ExportTarget::Web,
+                Ok(&with),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                e.contains("behaviors/wall.pscript") && e.contains("PS0"),
+                "{bad}: {e}"
+            );
+        }
+        let mut cmd = command(root.path(), "map.scene.json", true);
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        let mut c = Client::launch(cmd);
+        for dry_run in [true, false] {
+            let refused = c.call(
+                "scene_export",
+                json!({"target":"web","expected_revision":"0","dry_run":dry_run}),
+                false,
+            );
+            assert!(
+                refused["message"].as_str().unwrap().contains("PS0"),
+                "{bad}: {refused}"
+            );
+        }
+    }
+    fs::write(root.path().join("behaviors/wall.pscript"), &good).unwrap();
+    let mut after = tree(root.path());
+    after.retain(|p| !p.ends_with(".lock"));
+    let mut expected = before;
+    expected.retain(|p| !p.ends_with(".lock"));
+    assert_eq!(after, expected, "refusals wrote nothing");
+}

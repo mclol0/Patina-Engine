@@ -482,6 +482,167 @@ mod tests {
         let _ = fs::remove_dir_all(folder);
     }
 
+    /// `walled()` with a script on the wall: on interact it hits itself with
+    /// `patina.destruction_damage(..., kind, amount)` at the wall's middle, (160, 88).
+    fn scripted(kind: &str, amount: i64) -> (StudioState, SceneEntityId) {
+        let (mut studio, wall) = walled();
+        let path = "behaviors/wall.pscript".to_owned();
+        studio
+            .doc
+            .entities
+            .get_mut(&wall)
+            .unwrap()
+            .components
+            .insert("patina.behavior".into(), json!({"asset": path}));
+        let source = format!(
+            "object Wall\n  on interact(player)\n    do patina.destruction_damage(entity: self, x: 160, y: 88, kind: \"{kind}\", amount: {amount})\n  end\nend\n"
+        );
+        let doc = crate::script_workspace::ScriptDocument::new(
+            path.clone(),
+            source,
+            true,
+            &studio.scripts.behavior_registry,
+        );
+        assert!(
+            doc.compile.artifact.is_some(),
+            "{:?}",
+            doc.compile.diagnostics
+        );
+        studio.scripts.documents.insert(path, doc);
+        studio.scripts.recompile_all_package();
+        (studio, wall)
+    }
+
+    /// Ticks of Play with `intent` at tick 10: what the Play recorder does each tick.
+    fn play(
+        studio: &mut StudioState,
+        intent: StudioIntent,
+        writer: Option<&mut JournalWriter<File>>,
+    ) {
+        let mut writer = writer;
+        studio.start_play().unwrap();
+        for tick in 1..=80 {
+            let intents = if tick == 10 {
+                vec![intent.clone()]
+            } else {
+                Vec::new()
+            };
+            let actions: Vec<Value> = intents
+                .iter()
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect();
+            studio
+                .step(tick, &json!({"movement":[0.0, 0.0]}), &actions)
+                .unwrap();
+            if let Some(w) = writer.as_deref_mut() {
+                record_tick(w, studio, tick, Vec2::ZERO, &intents).unwrap();
+            }
+        }
+    }
+
+    /// A script's `patina.destruction_damage` in Play lands as Studio's Hit in Play does, to
+    /// the same digest; a recorded session replays it from the interaction alone; and a
+    /// refused script hit changes nothing.
+    #[test]
+    fn a_script_hit_in_play_lands_as_hit_in_play_does_and_replays_from_the_interaction() {
+        let folder = std::env::temp_dir().join(format!(
+            "patina-replay-script-hit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        let (mut live, wall) = scripted("explosive", 60_000);
+        let header = SessionHeader {
+            schema_version: 1,
+            fixed_hz: 20,
+            session_seed: 0,
+            encounter_seed: 0,
+            starting_unix_secs: 10,
+            starting_area: live.doc.name.clone(),
+            build: BuildProvenanceV1::default(),
+        };
+        let mut writer = start_recording(&folder, &live, header).unwrap();
+        play(
+            &mut live,
+            StudioIntent::Interact { target: wall },
+            Some(&mut writer),
+        );
+        drop(writer);
+        let reports: Vec<_> = live
+            .pie
+            .as_ref()
+            .unwrap()
+            .script_damage
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let (_, broke) = reports[0].outcome.clone().unwrap();
+        assert!(broke > 0);
+        let (d, sim) = live.play_destruction().unwrap();
+        let scripted_digest = d.digest(sim);
+        assert!(d.summary()[0].intact < 210);
+
+        // The same hit from Studio's Hit in Play, at the same tick.
+        let (mut direct, wall) = walled();
+        play(
+            &mut direct,
+            StudioIntent::Hit {
+                target: wall,
+                kind: DamageKind::Explosive,
+                amount: 60_000.0,
+                position: [160.0, 88.0],
+            },
+            None,
+        );
+        let (d, sim) = direct.play_destruction().unwrap();
+        assert_eq!(
+            d.digest(sim),
+            scripted_digest,
+            "the script hit is Play's hit"
+        );
+
+        // The journal holds the interaction, not the hit; replay re-runs the script.
+        let journal = fs::read_to_string(folder.join("session_journal.jsonl")).unwrap();
+        assert!(journal.contains(r#""action":"interact""#));
+        assert!(!journal.contains(r#""action":"hit""#), "{journal}");
+        let save = fs::read(folder.join("starting_save_redacted.json")).unwrap();
+        let state = live.canonical_state().unwrap();
+        let (restored, _) = replay::verify(
+            Cursor::new(&save),
+            BufReader::new(journal.as_bytes()),
+            80,
+            |header, save| restore(scripted("explosive", 60_000).0, header, save, false),
+        )
+        .unwrap();
+        assert_eq!(restored.canonical_state().unwrap(), state);
+        let _ = fs::remove_dir_all(folder);
+
+        // A kind the runtime does not know: refused, reported, nothing changes.
+        let (mut refused, wall) = scripted("pebble", 60_000);
+        refused.start_play().unwrap();
+        let (d, sim) = refused.play_destruction().unwrap();
+        let before = (d.digest(sim), d.journal());
+        refused.interact_with_entity_in_play(wall);
+        let report = refused
+            .pie
+            .as_ref()
+            .unwrap()
+            .script_damage
+            .back()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            report.outcome.unwrap_err().code,
+            "destruction.damage_kind_unknown"
+        );
+        let (d, sim) = refused.play_destruction().unwrap();
+        assert_eq!((d.digest(sim), d.journal()), before);
+    }
+
     #[test]
     fn studio_replays_sparse_inputs_and_intents_and_detects_first_divergence() {
         let mut live = StudioState::new_with_sample();

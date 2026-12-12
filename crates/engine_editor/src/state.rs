@@ -442,6 +442,10 @@ pub struct LivePieRuntime {
     /// journals them (see [`crate::replay::PlayHit`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) pending_hits: Vec<crate::replay::PlayHit>,
+    /// What became of the scripts' destructible hits (`patina.destruction_damage`), newest
+    /// last, at most [`SCRIPT_DAMAGE_REPORTS`]. Studio on the web has no destruction runtime.
+    #[cfg(not(target_family = "wasm"))]
+    pub script_damage: VecDeque<ScriptDamageReport>,
     /// Accumulated seconds toward the next `60 Hz` 2D skeletal rig tick.
     pub rig_accum: f32,
     /// Next monotonic interaction sequence number for the `"local"` preview session.
@@ -462,7 +466,100 @@ pub struct LivePieRuntime {
     pub temp_tweak_count: usize,
 }
 
+/// Script damage reports a Play session keeps.
+#[cfg(not(target_family = "wasm"))]
+pub const SCRIPT_DAMAGE_REPORTS: usize = 64;
+
+/// What became of one script hit in Play: the destruction tick it landed on and the bonds it
+/// broke, or why it was refused, changing nothing.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptDamageReport {
+    /// Script tick the hit was committed on.
+    pub script_tick: u64,
+    /// Destructible the script named.
+    pub entity: u64,
+    pub outcome: Result<(u64, u32), engine_destruction::Issue>,
+}
+
 impl LivePieRuntime {
+    /// Land a committed script tick's destructible hits through the destruction runtime, as
+    /// the exported game does, and keep and log what became of each.
+    #[cfg(not(target_family = "wasm"))]
+    fn apply_destruction_damage(&mut self, tick: &engine_script::TickOutcome) {
+        use engine_destruction_2d::runtime::{Destruction2d, ScriptHit, land_script_hits};
+        let mut wanted = Vec::new();
+        for hit in engine_script::damage::destruction_damage(tick) {
+            match hit {
+                Ok(h) => wanted.push(ScriptHit {
+                    entity: h.entity,
+                    at_px: h.at_px,
+                    kind: h.kind,
+                    amount_j: h.amount_j,
+                }),
+                Err(m) => log::warn!(
+                    "Script damage at script tick {}: argument {} is missing or of the wrong type",
+                    tick.tick,
+                    m.argument
+                ),
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let out = land_script_hits(
+            self.session.app.resources.get_mut::<Destruction2d>(),
+            &wanted,
+        );
+        for (hit, result) in wanted.iter().zip(out) {
+            let outcome = result.map(|(at, events)| {
+                let broke = events
+                    .iter()
+                    .filter(|e| matches!(e, engine_destruction::JournalEvent::BondBroken { .. }))
+                    .count();
+                (at, u32::try_from(broke).unwrap_or(u32::MAX))
+            });
+            match &outcome {
+                Ok((at, broke)) => log::info!(
+                    "Script damage on entity {} landed at destruction tick {at}, {broke} bonds broke",
+                    hit.entity
+                ),
+                Err(i) => log::warn!(
+                    "Script damage on entity {} refused: {} at {} (expected {}, got {}). {}",
+                    hit.entity,
+                    i.code,
+                    i.path,
+                    i.expected,
+                    i.got,
+                    i.hint
+                ),
+            }
+            if self.script_damage.len() == SCRIPT_DAMAGE_REPORTS {
+                self.script_damage.pop_front();
+            }
+            self.script_damage.push_back(ScriptDamageReport {
+                script_tick: tick.tick,
+                entity: hit.entity,
+                outcome,
+            });
+        }
+    }
+
+    /// Studio on the web is built without destruction: each script hit is reported and
+    /// changes nothing, as in a game built without it.
+    #[cfg(target_family = "wasm")]
+    fn apply_destruction_damage(&mut self, tick: &engine_script::TickOutcome) {
+        for hit in engine_script::damage::destruction_damage(tick)
+            .into_iter()
+            .flatten()
+        {
+            log::warn!(
+                "Script damage on entity {} refused: destruction.not_built (Studio on the web is built without destruction, so the hit changes nothing)",
+                hit.entity
+            );
+        }
+    }
+
     fn apply_tween_cues(
         &mut self,
         registry: &ComponentRegistry,
@@ -3713,6 +3810,8 @@ impl StudioState {
             temp_tweak_count: 0,
             #[cfg(not(target_family = "wasm"))]
             pending_hits: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            script_damage: VecDeque::new(),
         });
         self.log(
             LogLevel::Info,
@@ -4001,6 +4100,7 @@ impl StudioState {
                 .get::<engine_core::jobs::JobPool>();
             let tick_out = pie.script_runtime.step_tick(tick, &[], pool_opt);
             pie.apply_tween_cues(&self.registry, &tick_out);
+            pie.apply_destruction_damage(&tick_out);
             for cue in tick_out.dialogue {
                 let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
                 pie.scripted_dialogue = Some((speaker, cue.text));
@@ -4091,6 +4191,7 @@ impl StudioState {
             pool_opt,
         );
         pie.apply_tween_cues(&self.registry, &out);
+        pie.apply_destruction_damage(&out);
         let mut latest = None;
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4155,6 +4256,7 @@ impl StudioState {
             pool_opt,
         );
         pie.apply_tween_cues(&self.registry, &out);
+        pie.apply_destruction_damage(&out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));
@@ -4223,6 +4325,7 @@ impl StudioState {
             pool_opt,
         );
         pie.apply_tween_cues(&self.registry, &out);
+        pie.apply_destruction_damage(&out);
         let mut lines = Vec::with_capacity(out.dialogue.len());
         for cue in out.dialogue {
             let speaker = speaker_name_for_scene_id(&pie.session, SceneEntityId(cue.from));

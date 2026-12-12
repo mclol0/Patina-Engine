@@ -611,6 +611,22 @@ impl Session {
                         }
                     }
                 }
+                // Studio's script manual (F1): the scene-script vocabulary export compiles with.
+                for entry in engine_script::scene_play::script_registry().offline_manual() {
+                    if [
+                        &entry.symbol,
+                        &entry.summary,
+                        &entry.signature,
+                        &entry.breadcrumb,
+                    ]
+                    .iter()
+                    .any(|v| v.to_lowercase().contains(&needle))
+                    {
+                        hits.push(json!({"script":entry.symbol,"kind":entry.kind_badge,
+                            "signature":entry.signature,"description":entry.summary,
+                            "example":entry.example_pscript}));
+                    }
+                }
                 let mut tools = schema::tools();
                 if self.archive.is_some() {
                     tools.extend(crate::progress::tools());

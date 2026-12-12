@@ -510,10 +510,16 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
     };
     scripts.pending_ns = scripts.pending_ns.saturating_add(step_ns);
     let mut said = Vec::new();
+    // Each script tick's destructible hits, landed after the ticks run, in order.
+    let mut damage = Vec::new();
     while scripts.pending_ns >= SCRIPT_TICK_NS {
         scripts.pending_ns -= SCRIPT_TICK_NS;
         let out = scripts.play.step();
         let tick = scripts.play.ticks();
+        let hits = engine::script::damage::destruction_damage(&out);
+        if !hits.is_empty() {
+            damage.push(hits);
+        }
         said.extend(
             out.dialogue
                 .into_iter()
@@ -537,12 +543,55 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
         engine::log::info!("PATINA_DIALOGUE {line}");
         latest = Some((line, tick));
     }
+    for hits in damage {
+        land_script_damage(res, hits);
+    }
     let Some((line, tick)) = latest else {
         return;
     };
     if let Some(banner) = res.get_mut::<Banner>() {
         banner.line = Some(line);
         banner.until_tick = tick + BANNER_TICKS;
+    }
+}
+
+/// Print one line of what became of a script's destructible hit (`patina.destruction_damage`).
+fn report_damage(line: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    println!("PATINA_DESTRUCTION_DAMAGE {line}");
+    #[cfg(target_family = "wasm")]
+    engine::log::info!("PATINA_DESTRUCTION_DAMAGE {line}");
+}
+
+/// Land one script tick's destructible hits through the destruction runtime, as Studio's
+/// Play does, and report each one.
+fn land_script_damage(
+    res: &mut Resources,
+    hits: Vec<
+        Result<engine::script::damage::ScriptDamage, engine::script::damage::MalformedDamage>,
+    >,
+) {
+    let mut wanted = Vec::new();
+    for hit in hits {
+        match hit {
+            Ok(hit) => wanted.push(hit),
+            Err(m) => report_damage(&format!(
+                "refused code=script.damage_arguments path={} delivery={}: the argument is missing or of the wrong type",
+                m.argument, m.delivery_id
+            )),
+        }
+    }
+    #[cfg(feature = "destruction-2d")]
+    destruction::land_script_damage(res, &wanted);
+    #[cfg(not(feature = "destruction-2d"))]
+    {
+        let _ = res;
+        for hit in wanted {
+            report_damage(&format!(
+                "refused entity={} code=destruction.not_built: this game is built without destruction, so the hit changes nothing",
+                hit.entity
+            ));
+        }
     }
 }
 
@@ -749,6 +798,44 @@ mod destruction {
             .add_plugin(destruction2d::Destruction2dPlugin)
             .add_plugin(destruction2d::DestructionSpritesPlugin)
             .add_system(Stage::Update, take_art);
+    }
+
+    /// Land one script tick's hits, in order, and report each: the destruction tick and
+    /// bonds broken, or the refusal's code, path, expected and got.
+    pub fn land_script_damage(res: &mut Resources, hits: &[engine::script::damage::ScriptDamage]) {
+        let wanted: Vec<destruction2d::ScriptHit> = hits
+            .iter()
+            .map(|h| destruction2d::ScriptHit {
+                entity: h.entity,
+                at_px: h.at_px,
+                kind: h.kind.clone(),
+                amount_j: h.amount_j,
+            })
+            .collect();
+        let out =
+            destruction2d::land_script_hits(res.get_mut::<destruction2d::Destruction2d>(), &wanted);
+        for (hit, result) in wanted.iter().zip(out) {
+            let head = format!(
+                "entity={} at={},{} kind={} amount={}",
+                hit.entity, hit.at_px[0], hit.at_px[1], hit.kind, hit.amount_j
+            );
+            super::report_damage(&match result {
+                Ok((tick, events)) => format!(
+                    "landed {head} tick={tick} broke={}",
+                    events
+                        .iter()
+                        .filter(|e| matches!(
+                            e,
+                            engine::destruction::JournalEvent::BondBroken { .. }
+                        ))
+                        .count()
+                ),
+                Err(i) => format!(
+                    "refused {head} code={} path={} expected={} got={}: {}",
+                    i.code, i.path, i.expected, i.got, i.hint
+                ),
+            });
+        }
     }
 
     /// Stand the scene's destructibles now.
