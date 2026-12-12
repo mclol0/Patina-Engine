@@ -38,6 +38,7 @@ pub mod camera3d;
 pub mod cluster;
 pub mod culling;
 pub mod debug_lines;
+pub mod decals;
 pub mod geometry;
 pub mod gltf_glb;
 pub mod ibl;
@@ -70,6 +71,10 @@ pub use culling::{
 pub use debug_lines::{
     DEBUG_LINES_WGSL, DebugLine3d, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
     SkeletonDebugStyle3d,
+};
+pub use decals::{
+    DECAL_3D_WGSL, Decal3d, DecalBatch3d, DecalBlend3d, DecalGpu3d, DecalPassUniform3d,
+    DecalShape3d, DecalTable3d, MAX_DECALS_3D, decal_unit_cube_geometry,
 };
 pub use geometry::{MeshData3d, Vertex3d, generate_box, generate_ground_plane, generate_uv_sphere};
 pub use gltf_glb::{

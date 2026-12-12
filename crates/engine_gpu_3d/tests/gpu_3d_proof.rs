@@ -25,7 +25,8 @@ use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d,
     CullObjectGpu3d, CullObjectTable3d, DEFAULT_HIZ_DEPTH_BIAS, DebugLines3d, DebugView3d,
-    DirectionalLight3d, DrawItem3d, FabrikIk3d, Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput,
+    Decal3d, DecalBatch3d, DecalBlend3d, DecalShape3d, DirectionalLight3d, DrawItem3d, FabrikIk3d,
+    Fog3dSettings, FrustumPlanes3d, GlbSceneMeshInput,
     GlbSceneNodeInput, HIZ_TOTAL_TEXELS, Heightfield3d, HiZPyramid3d, IndirectBatch3d,
     InstancedBatch3d, Joint3d, JointTransform3d, Material3d,
     MaterialTexturesHandle3d, MeshCollider3d, MeshData3d, MeshHandle3d, MeshInstance3d,
@@ -281,6 +282,7 @@ fn build_showcase_scene(
         fog: Fog3dSettings::default(),
         debug_lines: DebugLines3d::default(),
         billboards: engine_gpu_3d::BillboardBatch3d::default(),
+        decals: DecalBatch3d::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -4054,6 +4056,321 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
 
     renderer_hiz.destroy(&mut gpu).unwrap();
     renderer_plain.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: true,
+            msaa_samples: 4,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "decal_floor", &generate_ground_plane(24.0, 2.0))
+        .unwrap();
+    let wall_mesh = renderer
+        .upload_mesh(&mut gpu, "decal_wall", &generate_box([2.2, 1.5, 0.35]))
+        .unwrap();
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "decal_sphere", &generate_uv_sphere(0.9, 24, 16))
+        .unwrap();
+    let pillar_mesh = renderer
+        .upload_mesh(&mut gpu, "decal_pillar", &generate_box([0.42, 1.2, 0.42]))
+        .unwrap();
+    let emblem_tex = renderer
+        .upload_pbr_texture_set(&mut gpu, "decal_emblem", &generate_painted_cel_textures(64))
+        .unwrap();
+
+    let build_scene = |offset: [f64; 3], with_decals: bool, cam_inside_box: bool| -> Scene3d {
+        let p = |local: [f64; 3]| {
+            [
+                offset[0] + local[0],
+                offset[1] + local[1],
+                offset[2] + local[2],
+            ]
+        };
+        let mut decals = DecalBatch3d::new();
+        if with_decals {
+            // 0: Dark alpha-blended scorch mark on the LEFT floor (-2.1, 0, 0.8)
+            decals.push(Decal3d::scorch(p([-2.1, 0.0, 0.8]), 1.15, 0.5, 0.92));
+
+            // 1: Glowing cyan additive AoE ring draped across BOTH floor AND curved center sphere!
+            //    Large depth half-extent (2.6 m) so when cam_inside_box is true, camera sits INSIDE box!
+            let mut ring = Decal3d::ground_ring(
+                p([0.0, 0.6, 0.0]),
+                1.95,
+                if cam_inside_box { 4.2 } else { 1.4 },
+                [0.10, 0.92, 1.0, 0.96],
+                [0.15, 2.4, 3.2],
+            );
+            ring.ring_inner = 0.62;
+            ring.sort_order = 10;
+            decals.push(ring);
+
+            // 2: Top-down crimson decal centered at the base of the back wall (z = -2.2):
+            //    paints the horizontal floor in front of the wall while normal_fade=0.55 prevents
+            //    vertical wall smearing!
+            let mut floor_only_crimson = Decal3d {
+                position_world: p([1.8, 0.35, -1.85]),
+                half_extents: [1.0, 1.1, 0.95],
+                color: [0.98, 0.12, 0.12, 0.95],
+                shape: DecalShape3d::SolidRect,
+                blend: DecalBlend3d::Alpha,
+                normal_fade: 0.55,
+                unlit: true,
+                sort_order: 2,
+                ..Decal3d::default()
+            };
+            floor_only_crimson.edge_softness = 0.04;
+            decals.push(floor_only_crimson);
+
+            // 3: Wall-oriented textured emblem decal projected cleanly onto the vertical +Z wall face!
+            let mut wall_emblem = Decal3d::on_surface(
+                p([-1.2, 1.55, -2.0]),
+                [0.0, 0.0, 1.0],
+                0.0,
+                [0.85, 0.55, 0.85],
+                DecalShape3d::Textured,
+                [1.0, 0.72, 0.04, 0.96],
+            );
+            wall_emblem.textures = emblem_tex;
+            wall_emblem.unlit = true;
+            wall_emblem.sort_order = 5;
+            decals.push(wall_emblem);
+        }
+
+        let cam_pos = if cam_inside_box {
+            p([0.0, 2.2, 1.6]) // Strictly inside the cyan ring box (x in [-1.95,1.95], y in [-3.6,4.8], z in [-1.95,1.95])!
+        } else {
+            p([0.0, 2.8, 5.8])
+        };
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: cam_pos,
+                target_world: p([0.0, 0.7, -0.5]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.2,
+                far: 50.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.35, 0.92, 0.45],
+                color: [1.0, 0.98, 0.95],
+                intensity: 2.0,
+                ..DirectionalLight3d::default()
+            },
+            decals,
+            items: vec![
+                // Neutral slate-gray floor with headroom both upward (glow/paint) and downward (scorch)
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.20, 0.22, 0.25], 0.0, 0.85),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Back vertical wall at z = -2.35 (front face at z = -2.0)
+                DrawItem3d {
+                    mesh: wall_mesh,
+                    position_world: p([0.0, 1.5, -2.35]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.22, 0.24, 0.27], 0.0, 0.85),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Center curved sphere resting on the floor (cyan AoE ring wraps right over it)
+                DrawItem3d {
+                    mesh: sphere_mesh,
+                    position_world: p([0.0, 0.9, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.20, 0.22, 0.25], 0.05, 0.75),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Foreground occluder pillar standing in front of the scorch/floor area
+                DrawItem3d {
+                    mesh: pillar_mesh,
+                    position_world: p([-2.1, 1.2, 2.3]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.22, 0.35, 0.78], 0.0, 0.75),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Baseline without decals vs with decals!
+    let base_scene = build_scene([0.0, 0.0, 0.0], false, false);
+    let (base_stats, _) = renderer.render_frame(&mut gpu, &base_scene, None).unwrap();
+    assert_eq!(base_stats.decals_drawn, 0);
+    let base_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let decal_scene = build_scene([0.0, 0.0, 0.0], true, false);
+    let (decal_stats, _) = renderer.render_frame(&mut gpu, &decal_scene, None).unwrap();
+    assert_eq!(decal_stats.decals_drawn, 4);
+    let decal_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut cyan_glow_px = 0usize;
+    let mut scorch_darkened_px = 0usize;
+    let mut crimson_floor_px = 0usize;
+    let mut wall_emblem_px = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = usize::try_from((y * w + x) * 4).unwrap();
+            let b = [base_rgba[i], base_rgba[i + 1], base_rgba[i + 2]];
+            let d = [decal_rgba[i], decal_rgba[i + 1], decal_rgba[i + 2]];
+            if d[2] > b[2].saturating_add(55) && d[1] > b[1].saturating_add(40) {
+                cyan_glow_px += 1;
+            }
+            if x < w / 2
+                && y > h / 2
+                && b[0] > 90
+                && d[0].saturating_add(35) < b[0]
+                && d[1].saturating_add(35) < b[1]
+            {
+                scorch_darkened_px += 1;
+            }
+            if x > w / 2 && d[0] > b[0].saturating_add(65) && d[1].saturating_add(20) < d[0] {
+                crimson_floor_px += 1;
+            }
+            // Upper-left wall region (gold textured emblem projected on +Z wall face)
+            if x < w / 2
+                && y < h / 2 + 20
+                && d[0] > b[0].saturating_add(25)
+                && d[1] > b[1].saturating_add(15)
+                && d[2].saturating_add(15) < b[2]
+            {
+                wall_emblem_px += 1;
+            }
+        }
+    }
+    assert!(
+        cyan_glow_px > 400,
+        "additive cyan AoE ring decal must visibly glow on floor/sphere, got {cyan_glow_px} px"
+    );
+    assert!(
+        scorch_darkened_px > 120,
+        "alpha-blended scorch burst decal must visibly darken the left floor, got {scorch_darkened_px} px"
+    );
+    assert!(
+        crimson_floor_px > 80,
+        "top-down crimson decal must paint the floor in front of the wall, got {crimson_floor_px} px"
+    );
+    assert!(
+        wall_emblem_px > 80,
+        "wall-aligned textured emblem decal must project onto the vertical wall, got {wall_emblem_px} px"
+    );
+
+    // 2. Normal-angle fade check: sample vertical wall ABOVE the floor right at x where crimson decal sits
+    //    (right half, upper wall band y in 55..80, x in 205..235) -> must have ZERO crimson smear!
+    let mut crimson_wall_smear_px = 0usize;
+    for y in 50..78 {
+        for x in 200..240 {
+            let i = usize::try_from((y * w + x) * 4).unwrap();
+            let b = [base_rgba[i], base_rgba[i + 1], base_rgba[i + 2]];
+            let d = [decal_rgba[i], decal_rgba[i + 1], decal_rgba[i + 2]];
+            if d[0] > b[0].saturating_add(45) && d[1].saturating_add(25) < d[0] {
+                crimson_wall_smear_px += 1;
+            }
+        }
+    }
+    assert_eq!(
+        crimson_wall_smear_px, 0,
+        "normal_fade must prevent top-down crimson floor decal from smearing onto vertical wall, got {crimson_wall_smear_px} px"
+    );
+
+    // 3. Camera-inside-box resilience: camera sits strictly INSIDE the cyan ring's bounding box!
+    let inside_base = build_scene([0.0, 0.0, 0.0], false, true);
+    renderer.render_frame(&mut gpu, &inside_base, None).unwrap();
+    let inside_base_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let inside_decal = build_scene([0.0, 0.0, 0.0], true, true);
+    renderer.render_frame(&mut gpu, &inside_decal, None).unwrap();
+    let inside_decal_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let inside_cyan_px = inside_base_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(inside_decal_rgba.as_chunks::<4>().0.iter())
+        .filter(|(b, d)| d[2] > b[2].saturating_add(50) && d[1] > b[1].saturating_add(35))
+        .count();
+    assert!(
+        inside_cyan_px > 500,
+        "CullMode::Front decal box must stay visible when camera is inside box, got {inside_cyan_px} px"
+    );
+
+    // 4. +100 km camera-relative invariance: bit-identical pixels!
+    let far_scene = build_scene([100_000.0, -4_500.0, 100_000.0], true, false);
+    renderer.render_frame(&mut gpu, &far_scene, None).unwrap();
+    let far_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = decal_rgba
+        .iter()
+        .zip(far_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "projected 3D decals at +100 km must be 100% bit-identical to origin (max_diff={max_100km_diff})"
+    );
+
+    // 5. Live viewport resize roundtrip keeps decal prepass in sync with zero leaked handles!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &decal_scene, None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &decal_scene, None).unwrap();
+    let after_resize_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_resize_diff = decal_rgba
+        .iter()
+        .zip(after_resize_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "projected 3D decals must roundtrip resize bit-identically (max_diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_decals_ok: backend={:?} msaa={} cyan_px={cyan_glow_px} scorch_px={scorch_darkened_px} crimson_floor_px={crimson_floor_px} wall_emblem_px={wall_emblem_px} wall_smear_px={crimson_wall_smear_px} cam_inside_px={inside_cyan_px} 100km_exact=true resize_exact=true",
+        gpu.capabilities().backend,
+        decal_stats.msaa_samples,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
     let leaked = gpu.resource_stats();
     assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
     assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");

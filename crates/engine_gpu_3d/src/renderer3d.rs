@@ -8,13 +8,13 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupHandle, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindingKind, BindingResource, BlendMode, BufferHandle, BufferRingDesc,
-    BufferUsage, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CompiledFeaturePlan,
-    ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass, DeclaredTarget,
-    DepthAttachment, DepthBias, DepthState, DynamicBufferRing, FeatureManifest, FeatureStatus,
-    FilterMode, FrameTimings, GpuDevice, GpuError, GpuTier, IndexFormat, MipFilterMode, PassKind,
-    PrimitiveTopology, RenderFeature, RenderFeatureRegistry, RenderPassDesc, RenderPipelineDesc,
-    RenderPipelineHandle, ResourceTableMode, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
-    ShaderStages, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle,
+    BufferUsage, ClearColor, ColorAttachment, ColorTarget, ColorTargetState, CompareOp,
+    CompiledFeaturePlan, ComputePipelineDesc, ComputePipelineHandle, CullMode, DeclaredPass,
+    DeclaredTarget, DepthAttachment, DepthBias, DepthState, DynamicBufferRing, FeatureManifest,
+    FeatureStatus, FilterMode, FrameTimings, GpuDevice, GpuError, GpuTier, IndexFormat, LoadOp,
+    MipFilterMode, PassKind, PrimitiveTopology, RenderFeature, RenderFeatureRegistry,
+    RenderPassDesc, RenderPipelineDesc, RenderPipelineHandle, ResourceTableMode, SamplerDesc,
+    SamplerHandle, ShaderDesc, ShaderHandle, ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureFormat, TextureHandle, TextureSlotHandle,
     TextureTable, TextureTableDesc, TextureUsage, VertexAttribute, VertexBufferLayout,
     VertexFormat, VertexStepMode, generate_rgba8_mip_chain,
 };
@@ -38,6 +38,10 @@ use crate::culling::{
 };
 use crate::debug_lines::{
     DEBUG_LINES_WGSL, DebugLineVertex3d, DebugLines3d, MAX_DEBUG_LINE_SEGMENTS,
+};
+use crate::decals::{
+    DECAL_3D_WGSL, DecalBatch3d, DecalBlend3d, DecalPassUniform3d, DecalShape3d, DecalTable3d,
+    MAX_DECALS_3D, decal_unit_cube_geometry,
 };
 use crate::geometry::{MeshData3d, Vertex3d};
 use crate::ibl::{
@@ -699,6 +703,8 @@ pub struct Scene3d {
     pub debug_lines: DebugLines3d,
     /// Optional camera-relative `f64` 3D billboards, particles, and view-aligned ribbon trails.
     pub billboards: BillboardBatch3d,
+    /// Optional camera-relative `f64` projected 3D box decals conforming to opaque geometry/terrain.
+    pub decals: DecalBatch3d,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -732,6 +738,7 @@ impl Default for Scene3d {
             fog: Fog3dSettings::default(),
             debug_lines: DebugLines3d::default(),
             billboards: BillboardBatch3d::default(),
+            decals: DecalBatch3d::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -845,6 +852,8 @@ pub struct Frame3dStats {
     pub debug_line_segments_drawn: u32,
     /// Total 3D billboard & ribbon trail quads rendered across alpha and additive batches.
     pub billboard_quads_drawn: u32,
+    /// Total projected 3D box decals rendered onto opaque scene geometry this frame.
+    pub decals_drawn: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2429,6 +2438,31 @@ struct HiZBuildResources {
 }
 
 #[derive(Debug)]
+struct DecalResources {
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    nearest_sampler: SamplerHandle,
+    cube_vtx_buf: BufferHandle,
+    cube_idx_buf: BufferHandle,
+    decal_idx_buf: BufferHandle,
+    pass_ubo: BufferHandle,
+    table_ubo: BufferHandle,
+    pass_bgl: engine_gpu::BindGroupLayoutHandle,
+    pass_bg: BindGroupHandle,
+    albedo_bgl: engine_gpu::BindGroupLayoutHandle,
+    default_albedo_bg: BindGroupHandle,
+    material_albedo_bgs: Vec<(u32, BindGroupHandle)>,
+    decal_shader: ShaderHandle,
+    alpha_pipeline: RenderPipelineHandle,
+    additive_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -2624,6 +2658,7 @@ pub struct Renderer3d {
     compute_clusters: Option<ComputeClusterResources>,
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
     hiz_build: Option<HiZBuildResources>,
+    decals: Option<DecalResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -5428,6 +5463,7 @@ impl Renderer3d {
             compute_clusters,
             compute_frustum_cull,
             hiz_build,
+            decals: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -6110,6 +6146,70 @@ impl Renderer3d {
             self.black_fallback_tex
         };
 
+        // 2d. Rebuild full-resolution decal prepass targets & bind group if decals were initialized.
+        if let Some(decals) = &mut self.decals {
+            let new_decal_prepass = gpu.create_texture(&TextureDesc {
+                label: "decal_prepass_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_decal_depth = gpu.create_texture(&TextureDesc {
+                label: "decal_prepass_depth_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_decal_pass_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "decal_pass_bg_3d".to_owned(),
+                layout: decals.pass_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: self.frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_decal_prepass),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(decals.nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Buffer {
+                            buffer: decals.pass_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Buffer {
+                            buffer: decals.table_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })?;
+            let old_bg = std::mem::replace(&mut decals.pass_bg, new_decal_pass_bg);
+            let old_pre = std::mem::replace(&mut decals.prepass_tex, new_decal_prepass);
+            let old_dep = std::mem::replace(&mut decals.prepass_depth_tex, new_decal_depth);
+            gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_dep)?;
+            gpu.destroy_texture(old_pre)?;
+        }
+
         // 3. Rebuild tonemap + probe-stitch bind groups pointing at new HDR + bloom + SSR textures.
         let new_probe_stitch_bg = gpu.create_bind_group(&BindGroupDesc {
             label: "ibl_probe_stitch_bg_3d".to_owned(),
@@ -6554,6 +6654,381 @@ impl Renderer3d {
     #[must_use]
     pub fn hiz_prepass_texture(&self) -> Option<TextureHandle> {
         self.hiz_build.as_ref().map(|h| h.prepass_tex)
+    }
+
+    fn ensure_decal_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.decals.is_some() {
+            return Ok(());
+        }
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let prepass_tex = gpu.create_texture(&TextureDesc {
+            label: "decal_prepass_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "decal_prepass_depth_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "decal_prepass_frame_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "decal_prepass_frame_bg_3d".to_owned(),
+            layout: prepass_frame_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: self.frame_uniform_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let prepass_shader = gpu.create_shader(&ShaderDesc {
+            label: "decal_prepass_3d".to_owned(),
+            wgsl: SSAO_PREPASS_WGSL.to_owned(),
+        })?;
+        let prepass_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let inst_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "decal_prepass_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout.clone(), inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "decal_prepass_double_sided_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout, inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "decal_nearest_sampler_3d".to_owned(),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let (cube_verts, cube_indices) = decal_unit_cube_geometry();
+        let cube_vtx_buf = gpu.create_buffer_init(
+            "decal_cube_vtx_3d",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&cube_verts),
+        )?;
+        let cube_idx_buf = gpu.create_buffer_init(
+            "decal_cube_idx_3d",
+            BufferUsage::INDEX,
+            bytemuck::cast_slice(&cube_indices),
+        )?;
+        let decal_ids: [u32; 64] = std::array::from_fn(|i| u32::try_from(i).unwrap_or(0));
+        let decal_idx_buf = gpu.create_buffer_init(
+            "decal_instance_ids_3d",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&decal_ids),
+        )?;
+        let pass_ubo = gpu.create_buffer_init(
+            "decal_pass_ubo_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&DecalPassUniform3d::default()),
+        )?;
+        let table_ubo = gpu.create_buffer_init(
+            "decal_table_ubo_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&DecalTable3d::default()),
+        )?;
+        let pass_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "decal_pass_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let pass_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "decal_pass_bg_3d".to_owned(),
+            layout: pass_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(prepass_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Buffer {
+                        buffer: pass_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Buffer {
+                        buffer: table_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+            ],
+        })?;
+        let albedo_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "decal_albedo_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let default_albedo_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "decal_albedo_default_bg_3d".to_owned(),
+            layout: albedo_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(self.white_fallback_tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+            ],
+        })?;
+        let decal_shader = gpu.create_shader(&ShaderDesc {
+            label: "decal_project_3d".to_owned(),
+            wgsl: DECAL_3D_WGSL.to_owned(),
+        })?;
+        let decal_vtx_layout = VertexBufferLayout {
+            array_stride: 12,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: VertexFormat::Float32x3,
+            }],
+        };
+        let decal_inst_layout = VertexBufferLayout {
+            array_stride: 4,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![VertexAttribute {
+                offset: 0,
+                shader_location: 1,
+                format: VertexFormat::Uint32,
+            }],
+        };
+        let alpha_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "decal_alpha_pipeline_3d".to_owned(),
+            shader: decal_shader,
+            vertex_entry: "vs_decal".to_owned(),
+            fragment_entry: Some("fs_decal_alpha".to_owned()),
+            bind_group_layouts: vec![pass_bgl, albedo_bgl],
+            vertex_buffers: vec![decal_vtx_layout.clone(), decal_inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Front,
+            sample_count: 1,
+        })?;
+        let additive_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "decal_additive_pipeline_3d".to_owned(),
+            shader: decal_shader,
+            vertex_entry: "vs_decal".to_owned(),
+            fragment_entry: Some("fs_decal_additive".to_owned()),
+            bind_group_layouts: vec![pass_bgl, albedo_bgl],
+            vertex_buffers: vec![decal_vtx_layout, decal_inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Additive,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Front,
+            sample_count: 1,
+        })?;
+        self.decals = Some(DecalResources {
+            prepass_tex,
+            prepass_depth_tex,
+            prepass_frame_bgl,
+            prepass_frame_bg,
+            prepass_shader,
+            prepass_pipeline,
+            prepass_double_sided_pipeline,
+            nearest_sampler,
+            cube_vtx_buf,
+            cube_idx_buf,
+            decal_idx_buf,
+            pass_ubo,
+            table_ubo,
+            pass_bgl,
+            pass_bg,
+            albedo_bgl,
+            default_albedo_bg,
+            material_albedo_bgs: Vec::new(),
+            decal_shader,
+            alpha_pipeline,
+            additive_pipeline,
+        });
+        Ok(())
     }
 
     fn pack_object_uniform(
@@ -7178,6 +7653,92 @@ impl Renderer3d {
         let cpu_culled_items = cpu_cull_batch.as_ref().map_or(0, |batch| {
             active_items_u32.saturating_sub(batch.visible_forward_count(active_item_count))
         });
+
+        // 4c. Prepare frustum-culled, deterministically sorted projected 3D decals (lazy GPU init).
+        let mut prepared_decals: Vec<(DecalBlend3d, u32)> = Vec::new();
+        if !scene.decals.is_empty() && !scene.debug_view.is_diagnostic() {
+            let mut visible_decals: Vec<(i32, usize, crate::decals::Decal3d)> = scene
+                .decals
+                .decals
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &d)| {
+                    if d.color[3] <= 0.001 {
+                        return None;
+                    }
+                    let (center, radius) = d.bounding_sphere_camera_relative(&scene.camera);
+                    frustum_planes
+                        .sphere_visible(center, radius)
+                        .then_some((d.sort_order, idx, d))
+                })
+                .collect();
+            visible_decals.sort_unstable_by_key(|(order, idx, _)| (*order, *idx));
+            let max_decals = usize::try_from(MAX_DECALS_3D).unwrap_or(64);
+            visible_decals.truncate(max_decals);
+            if !visible_decals.is_empty() {
+                self.ensure_decal_resources(gpu)?;
+                let mut decal_table = DecalTable3d::default();
+                for (slot, (_, _, decal)) in visible_decals.iter().enumerate() {
+                    decal_table.items[slot] = decal.to_gpu(&scene.camera, view);
+                    let mat_slot = if matches!(decal.shape, DecalShape3d::Textured) {
+                        decal.textures.index()
+                    } else {
+                        0
+                    };
+                    prepared_decals.push((decal.blend, mat_slot));
+                }
+                // Pre-create any missing albedo bind groups for textured decals before recording passes.
+                if let Some(dres) = &mut self.decals {
+                    for &(_, mat_slot) in &prepared_decals {
+                        if mat_slot != 0
+                            && !dres
+                                .material_albedo_bgs
+                                .iter()
+                                .any(|(k, _)| *k == mat_slot)
+                        {
+                            let mat_tex = self
+                                .material_sets
+                                .get(usize::try_from(mat_slot).unwrap_or(0))
+                                .map_or(self.white_fallback_tex, |entry| {
+                                    self.texture_table.texture_or_error(entry.albedo_slot)
+                                });
+                            let bg = gpu.create_bind_group(&BindGroupDesc {
+                                label: format!("decal_albedo_mat{mat_slot}_bg_3d"),
+                                layout: dres.albedo_bgl,
+                                entries: vec![
+                                    BindGroupEntry {
+                                        binding: 0,
+                                        resource: BindingResource::Texture(mat_tex),
+                                    },
+                                    BindGroupEntry {
+                                        binding: 1,
+                                        resource: BindingResource::Sampler(self.linear_sampler),
+                                    },
+                                ],
+                            })?;
+                            dres.material_albedo_bgs.push((mat_slot, bg));
+                        }
+                    }
+                    let pass_u = DecalPassUniform3d {
+                        inv_wh_far_scale: [
+                            1.0 / width_f.max(1.0),
+                            1.0 / height_f.max(1.0),
+                            far,
+                            self.hdr_encode_scale,
+                        ],
+                        tan_xy_amb_rg: [
+                            tan_x,
+                            tan_y,
+                            scene.ground_ambient[0],
+                            scene.ground_ambient[1],
+                        ],
+                    };
+                    gpu.write_buffer(dres.pass_ubo, 0, bytemuck::bytes_of(&pass_u))?;
+                    gpu.write_buffer(dres.table_ubo, 0, bytemuck::bytes_of(&decal_table))?;
+                }
+            }
+        }
+        let decals_drawn = u32::try_from(prepared_decals.len()).unwrap_or(0);
 
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
@@ -7987,6 +8548,152 @@ impl Renderer3d {
             Ok(())
         })?;
 
+        // Pass C1a: Full-res camera-relative projected 3D box decals (Alpha + Additive onto resolved HDR)
+        if !prepared_decals.is_empty()
+            && let Some(dres) = &self.decals
+        {
+            let decal_prepass_desc = RenderPassDesc {
+                label: "decal_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    dres.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(dres.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &decal_prepass_desc, |pass| {
+                let mut dec_is_ds = false;
+                pass.set_pipeline(dres.prepass_pipeline)?;
+                pass.set_bind_group(0, dres.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        if item.material.double_sided != dec_is_ds {
+                            dec_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if dec_is_ds {
+                                dres.prepass_double_sided_pipeline
+                            } else {
+                                dres.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "decal_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != dec_is_ds {
+                            dec_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if dec_is_ds {
+                                dres.prepass_double_sided_pipeline
+                            } else {
+                                dres.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            let decal_proj_desc = RenderPassDesc {
+                label: "decal_project_3d".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(self.hdr_color_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &decal_proj_desc, |pass| {
+                let mut active_blend: Option<DecalBlend3d> = None;
+                let mut active_bg: Option<BindGroupHandle> = None;
+                pass.set_bind_group(0, dres.pass_bg)?;
+                pass.set_vertex_buffer(0, dres.cube_vtx_buf)?;
+                pass.set_vertex_buffer(1, dres.decal_idx_buf)?;
+                pass.set_index_buffer(dres.cube_idx_buf, IndexFormat::Uint32)?;
+                for (slot, &(blend, mat_slot)) in prepared_decals.iter().enumerate() {
+                    if active_blend != Some(blend) {
+                        active_blend = Some(blend);
+                        pass.set_pipeline(match blend {
+                            DecalBlend3d::Alpha => dres.alpha_pipeline,
+                            DecalBlend3d::Additive => dres.additive_pipeline,
+                        })?;
+                    }
+                    let target_bg = if mat_slot == 0 {
+                        dres.default_albedo_bg
+                    } else {
+                        dres.material_albedo_bgs
+                            .iter()
+                            .find_map(|(k, bg)| (*k == mat_slot).then_some(*bg))
+                            .unwrap_or(dres.default_albedo_bg)
+                    };
+                    if active_bg != Some(target_bg) {
+                        active_bg = Some(target_bg);
+                        pass.set_bind_group(1, target_bg)?;
+                    }
+                    let slot_u32 = u32::try_from(slot).unwrap_or(0);
+                    pass.draw_indexed(0..36, 0, slot_u32..(slot_u32 + 1));
+                }
+                Ok(())
+            })?;
+        }
+
         // Pass C1b (Removable Ssr3dFeature): half-res MRT Normal+Depth + Roughness/Metallic prepass -> view-space raymarch
         if ssr_enabled && let Some(ssr) = &self.ssr {
             let ssr_prepass_desc = RenderPassDesc {
@@ -8244,6 +8951,7 @@ impl Renderer3d {
                 instanced_instances_culled,
                 debug_line_segments_drawn,
                 billboard_quads_drawn,
+                decals_drawn,
                 material_bind_group_switches,
                 active_features,
             },
@@ -8298,6 +9006,31 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(d) = self.decals.take() {
+            gpu.destroy_render_pipeline(d.additive_pipeline)?;
+            gpu.destroy_render_pipeline(d.alpha_pipeline)?;
+            gpu.destroy_shader(d.decal_shader)?;
+            for (_, bg) in d.material_albedo_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
+            gpu.destroy_bind_group(d.default_albedo_bg)?;
+            gpu.destroy_bind_group_layout(d.albedo_bgl)?;
+            gpu.destroy_bind_group(d.pass_bg)?;
+            gpu.destroy_bind_group_layout(d.pass_bgl)?;
+            gpu.destroy_buffer(d.table_ubo)?;
+            gpu.destroy_buffer(d.pass_ubo)?;
+            gpu.destroy_buffer(d.decal_idx_buf)?;
+            gpu.destroy_buffer(d.cube_idx_buf)?;
+            gpu.destroy_buffer(d.cube_vtx_buf)?;
+            gpu.destroy_sampler(d.nearest_sampler)?;
+            gpu.destroy_render_pipeline(d.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(d.prepass_pipeline)?;
+            gpu.destroy_shader(d.prepass_shader)?;
+            gpu.destroy_bind_group(d.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(d.prepass_frame_bgl)?;
+            gpu.destroy_texture(d.prepass_depth_tex)?;
+            gpu.destroy_texture(d.prepass_tex)?;
+        }
         if let Some(hiz) = self.hiz_build.take() {
             gpu.destroy_compute_pipeline(hiz.build_pipeline)?;
             gpu.destroy_shader(hiz.build_shader)?;
@@ -9001,6 +9734,65 @@ mod shader_contract_tests {
                     ("params0", offset_of!(SsrUniform3d, params0)),
                     ("params1", offset_of!(SsrUniform3d, params1)),
                 ],
+            )
+            .unwrap();
+
+        let decal_val = validate_contract(&ShaderContract {
+            name: "decal_project_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: DECAL_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_decal"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_decal_alpha"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_decal_additive"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("decal_project_3d must validate for GLSL ES 3.00");
+        decal_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        decal_val
+            .assert_struct_layout::<DecalPassUniform3d>(
+                "DecalPassUniform3d",
+                &[
+                    (
+                        "inv_wh_far_scale",
+                        offset_of!(DecalPassUniform3d, inv_wh_far_scale),
+                    ),
+                    (
+                        "tan_xy_amb_rg",
+                        offset_of!(DecalPassUniform3d, tan_xy_amb_rg),
+                    ),
+                ],
+            )
+            .unwrap();
+        decal_val
+            .assert_struct_layout::<crate::decals::DecalGpu3d>(
+                "DecalGpu3d",
+                &[
+                    ("model", offset_of!(crate::decals::DecalGpu3d, model)),
+                    ("inv_mv", offset_of!(crate::decals::DecalGpu3d, inv_mv)),
+                    (
+                        "color_alpha",
+                        offset_of!(crate::decals::DecalGpu3d, color_alpha),
+                    ),
+                    (
+                        "emissive_shape",
+                        offset_of!(crate::decals::DecalGpu3d, emissive_shape),
+                    ),
+                    (
+                        "axis_view_fade",
+                        offset_of!(crate::decals::DecalGpu3d, axis_view_fade),
+                    ),
+                    ("params", offset_of!(crate::decals::DecalGpu3d, params)),
+                ],
+            )
+            .unwrap();
+        decal_val
+            .assert_struct_layout::<DecalTable3d>(
+                "DecalTable3d",
+                &[("items", offset_of!(DecalTable3d, items))],
             )
             .unwrap();
 
