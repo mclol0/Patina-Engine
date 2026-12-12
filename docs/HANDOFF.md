@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-62.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627).
+- **Current: destruction Phase 1 (hub #2587), items 42-63.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -750,6 +750,45 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - breaking in a browser (no hit verb);
       - destruction saves in exports;
       - macOS/Windows;
+      - the release-tag bundle verify;
+      - CI results.
+63. **Destruction: a script hit breaks a wall in an exported game (hub #2629, 2D single-player).**
+    - **Reproduced at `cb34ab2`** (exported Linux games):
+      - without a Player Spawn, scripts never start;
+      - with one, `say` reaches the player, but the player read only dialogue, so `do patina.camera_shake` did nothing;
+      - `do patina.destruction_damage(...)` was refused at export with PS0103 "Unknown action".
+    - **The verb:** `do patina.destruction_damage(entity: self, x, y, kind, amount)`.
+      - Whole world pixels and whole joules, because the language has no fractions. The kinds are melee, bullet, explosive, impact and debris.
+      - It is registered with the built-in actions. `docs/design/SCRIPTING_DESIGN.md` and `docs/destruction.md` "Script hits" describe it.
+    - **One runtime path:** `land_script_hits` checks each hit and calls the same `Destruction2d::hit` (source 0) as Hit in Play and `debug_session`. That gives the same journal, caps and blast push.
+      - At most 8 hits land per script tick (`MAX_SCRIPT_HITS_PER_TICK`).
+      - Each refusal carries a code and changes nothing: unknown kind, out of range, unknown structure, none standing, `destruction.not_built` in the plain player, and malformed arguments.
+      - Wrong argument types do not compile.
+    - **Hosts:**
+      - the exported player lands a script tick's hits after its dialogue (camera cues are still dropped there);
+      - Studio's Play lands them at all four script-tick sites (Studio's web build has no destruction runtime and logs `destruction.not_built`);
+      - MCP runs no scene scripts, so that is not claimed. MCP's `docs_search` now lists Studio's script manual, so an agent finds the action. No tool or argument was added.
+    - **Proof:**
+      - **Runtime tests:** equal to direct hits, pinned `0x128f57edbcca39e2` on native and wasip1. The refusal and cap tests change nothing.
+      - **Studio:** a script hit equals Hit in Play's digest, the Play journal (an interaction, no hit) replays to the same state, and a refused kind changes nothing.
+      - **MCP:** the export from MCP equals Studio's and carries the script, badly typed scripts are refused by both, and `docs_search` finds the action.
+      - **Mutations:** each fails a test.
+      - **Native game and MCP agree:** `export_verify` `scripthit` lands at tick 2, breaking 402 bonds, and settles to `0x9c1fe4eb35ddb243` (126 intact, 124 rubble) at tick 600, repeatably. MCP `debug_session` with the same hit gives the same digest.
+      - **Browser:** in Chromium on WebGPU and WebGL2, with the backend asserted, `scripthit.mjs` shows the wall standing, then E, then one landed hit, a hole in the upper wall, bricks outside its outline and the lower wall standing.
+      - **CI and SDK:** `browser-2d` runs both backends and the native digest. `bundle.py` `verify` checks it too, run here on a staged SDK.
+    - **Starter replay:** re-recorded, because the new action changes the script schema hash in every checkpoint. Only the tick-60 digest and the annotated frame changed.
+    - **Cost:** the plain `dev` web player grows 9,101 B (1.0 KB Brotli). It has no destruction crate, and the off script passes.
+    - **Not built:**
+      - multiplayer or server-validated damage;
+      - destruction saves in exports;
+      - chain reactions;
+      - debris from game bodies;
+      - custom kinds from scripts;
+      - hitting an entity other than the script's own, which needs entity references, a language change.
+    - **Not run:** MCP running scripts. Exported games record no replay.
+    - **Unproven:**
+      - macOS and Windows;
+      - `wasm-opt` size;
       - the release-tag bundle verify;
       - CI results.
 

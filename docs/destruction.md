@@ -487,13 +487,84 @@ Studio's **File → Export game…** and MCP's `scene_export` call the same `pre
 
     This was run here against a staged SDK layout, not a release archive.
 - **Unproven or not built:**
-  - **Breaking in a browser:** nothing in a plain exported game hits a destructible. There is no script verb for hits, so breaking in the browser is not shown. It is proven natively with `--smoke-hit` and in MCP's `debug_session`.
+  - **Breaking in a browser:** now shown by a script hit (next section, hub #2629). Nothing else in an exported game hits a destructible.
   - **Not carried:** game saves of destruction state.
   - **Not tested:**
     - macOS and Windows exports (Linux only here);
     - the size after `wasm-opt -Oz` (no `wasm-opt` here or in the workflows);
     - the release job's bundle verify, which has not run on a tag yet;
     - CI results, which cannot be read from Homebase (no `gh`).
+
+### Script hits (2D, single-player, hub #2629)
+
+A `.pscript` behavior hits a destructible with one action, registered with the other built-in actions in `BehaviorRegistry::with_patina_defaults`:
+
+```text
+do patina.destruction_damage(entity: self, x: 160, y: 168, kind: "explosive", amount: 60000)
+```
+
+- **Arguments:** these mirror `debug_session` `op="hit"` and `Destruction2d::hit`: the entity, a world position, a damage kind and an amount.
+  - The script language has no fractions, so the position is in whole world pixels and the amount in whole joules.
+  - `kind` is `melee`, `bullet`, `explosive`, `impact` or `debris`.
+  - The compiler refuses wrong or missing argument types (`PS0`, with the line). Studio, `scene_export` and its dry run all refuse such a script and write nothing.
+- **One runtime path:** `engine_destruction_2d::runtime::land_script_hits` takes a script tick's hits in the order the script tick committed them. For each one it checks the arguments and calls the same `Destruction2d::hit` that Studio's Hit in Play and `debug_session` call, with source 0 as theirs.
+  - The hit lands on the destruction runtime's current tick, through the same journal, caps, blast push and stand checks.
+  - Every outcome is reported. The exported game prints `PATINA_DESTRUCTION_DAMAGE landed …` or `refused …`; Studio's Play logs it and keeps the last 64 in `LivePieRuntime::script_damage`.
+- **Bounded:** at most `MAX_SCRIPT_HITS_PER_TICK` (8) hits land per script tick. Later ones are refused with `destruction.too_many_hits`.
+- **Refused, changing nothing:**
+
+  | Refusal | Code |
+  |---|---|
+  | An unknown kind | `destruction.damage_kind_unknown` |
+  | A position outside ±2^24 px | `destruction.hit_out_of_range` |
+  | An amount outside 0..=2^24 J | `destruction.hit_out_of_range` |
+  | An entity with no destructible standing | `destruction.unknown_structure` |
+  | No destruction runtime in the session | `destruction.none_standing` |
+  | The plain player, built without destruction | `destruction.not_built` (reported for every hit; the plain player has no destruction crate) |
+  | A command whose arguments did not arrive typed | `script.damage_arguments` |
+
+  Each refusal carries a path, expected, got and a hint.
+- **Who runs scripts:**
+  - **Exported game:** native and Web. Scripts run at 20 Hz in `FixedUpdate`, and only in a scene with a Player Spawn; without one the game says "This scene's scripts need a player spawn to talk to". Before this slice, the player read only a script tick's dialogue and dropped its commands and camera cues; it now lands its destructible hits. Camera cues are still dropped there.
+  - **Studio's Play:** lands hits at every script tick: the Play step, Interact and UI actions. Studio built for the web has no destruction runtime, so there each hit is logged as `destruction.not_built` and changes nothing.
+  - **MCP:** MCP runs no scene scripts. `debug_session` steps physics and destruction, and `playtest_bot_run` runs registered scenarios. So MCP's part is authoring and exporting the scripted scene, plus `debug_session` `hit` with the same arguments. There is no new MCP tool or argument, which keeps the tools/list budget.
+- **Before (reproduced at `cb34ab2`, exported Linux games):**
+  - `say` reached the player (`PATINA_DIALOGUE Wall: Stand back!`).
+  - `do patina.camera_shake` compiled and did nothing.
+  - `do patina.destruction_damage(...)` was refused at export with "PS0103 Unknown action `patina.destruction_damage`".
+- **What a script can hit:** a script names only `self` and its event's parameters (such as `player`), so it hits the destructible it is attached to. A lever cannot name a wall elsewhere: the language has no entity references, and adding them is a language change not made here.
+- **Proof:**
+  - `engine_destruction_2d` `script_hits_land_as_play_and_debug_session_hits_do`: script hits at ticks 30 to 32 give the same journal and digest as direct `hit` calls, pinned at `0x128f57edbcca39e2` on native and `wasm32-wasip1`.
+  - `refused_script_hits_change_nothing_and_a_script_tick_lands_at_most_the_cap`: every refusal above leaves the journal and digest unchanged, and a tick of 10 hits lands 8.
+  - `engine_editor` `a_script_hit_in_play_lands_as_hit_in_play_does_and_replays_from_the_interaction`:
+    - pressing Interact on a scripted wall in Play breaks it to the same digest as Studio's Hit in Play with the same arguments on the same tick;
+    - the recorded Play journal holds the interaction and no hit, and `replay::verify` re-runs the script to the same canonical state;
+    - a refused kind is reported and changes nothing.
+  - `engine_script` `damage` tests: the arguments reach the host in order, and wrong argument types do not compile.
+  - `engine_mcp` `a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike`:
+    - Studio's and MCP's export of the scripted scene are equal, carry the script and pick the destruction player;
+    - three badly typed scripts are refused by both, dry run and export, and the project is unchanged.
+  - **Mutations:** with `land_script_hits` not calling `hit`, two runtime tests fail. With Studio's Play not landing script hits, the Studio test fails.
+  - **Same digest, game and MCP:** `tools/export_verify` `scripthit` (README) is exported through MCP and run in the real native destruction player with `--smoke-ticks 600 --smoke-interact`.
+    - The game prints `landed entity=1 at=160,168 kind=explosive amount=60000 tick=2 broke=402`, then `destruction=0x9c1fe4eb35ddb243 destruction_tick=600 intact=126 falling=0 rubble=124`, repeatably.
+    - MCP `debug_session` on the same project scene (start, step 2, the same `hit`, step 597) reaches tick 600 with the same digest.
+    - Studio's test compares against its own Hit in Play on a test wall, not against this scene's digest.
+  - **Browser:** `scripthit.mjs` checks the Web export in Chromium (SwiftShader), with the selected backend asserted, on WebGPU and on WebGL2.
+    - Before E, the wall stands whole and nothing is reported.
+    - The check presses E, and the game reports exactly one landed hit.
+    - After E: the wall's upper half is holed, at least 300 fewer brick and mortar pixels; bricks lie outside its outline; the lower wall beside the player still stands, within 80% of before.
+    - Measured here: before, 4,096 upper and 1,408 lower pixels. After, on WebGL2 (ANGLE on SwiftShader) 3,456 upper and 138 outside; on WebGPU (SwiftShader) 3,483 and 152. The lower band stayed at 1,408 on both.
+    - CI's `browser-2d` job runs both backends and the native digest. `bundle.py` `verify` runs the native digest from the installed SDK (staged here, not from a tag).
+  - **Replay:** Studio's Play journal reproduces script hits, because it re-runs scripts from the recorded interaction. An exported game records no replay. MCP's `debug_session` replay covers its own `hit` ops, not scripts, which it does not run.
+  - **Starter replay:** the new action changes the registry's schema hash, which every script artifact hash includes and checkpoints record. So the bundled starter replay was re-recorded with `record_starter_replay`. Only the tick-60 digest and the annotated frame changed; the clean frame is byte-identical.
+  - **Cost:** the plain `dev` web player grows by 9,101 bytes (1.0 KB Brotli). This is the action's descriptor and the not-built report; it has no destruction crate, and `tools/check_destruction_off.sh` passes.
+- **Not built:**
+  - multiplayer or server-validated damage;
+  - destruction saves in exports;
+  - chain reactions;
+  - debris from game bodies;
+  - custom damage kinds from scripts;
+  - hits on entities other than the script's own.
 
 ## Command shapes (Studio and MCP)
 
@@ -506,7 +577,7 @@ Rows marked built exist; the others are planned. They are shared, undoable comma
 | `destruction` `validate` (the issues above, for a structure or a scene), built | read | |
 | `destruction` `report` (supports, load paths, weak points, cost, budget use), built | read | |
 | `destruction` `preview` (hits on a sandbox copy), built | read | Never dirties the scene. |
-| `debug_session` `hit` (typed damage at a fixed tick in an isolated session), built; Studio's "Hit in Play" | execute | Journaled in the rolling replay and Play journal; never dirties the scene. A game-facing `destruction_damage`, server-validated in multiplayer, is planned. |
+| `debug_session` `hit` (typed damage at a fixed tick in an isolated session), built; Studio's "Hit in Play" | execute | Journaled in the rolling replay and Play journal; never dirties the scene. A game-facing `patina.destruction_damage` script action lands through the same `hit` (built for single-player 2D, above); server-validated damage in multiplayer is planned. |
 | `destruction_reset` (structure back to cooked state) | destructive | Journaled; the inverse restores the diff. |
 
 ## Journal and save diff, model

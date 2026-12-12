@@ -236,12 +236,15 @@ def verify_mcp(executable, project, cwd):
 
 
 # The destruction proofs' settled states 600 ticks after their smoke hits
-# (tools/export_verify/README.md): the recipe wall, and the dollhouse from a cooked file.
+# (tools/export_verify/README.md): the recipe wall, the dollhouse from a cooked file, and the
+# wall its own script breaks when the player interacts.
 SETTLED = {
-    "wall": ("1,100,90,explosive,60000",
+    "wall": (["--smoke-hit", "1,100,90,explosive,60000"],
              "destruction=0xf3a52dd6e81add87 destruction_tick=600 intact=180 falling=0 rubble=70"),
-    "cooked": ("2,230,192,explosive,60000",
+    "cooked": (["--smoke-hit", "2,230,192,explosive,60000"],
                "destruction=0x9acde81a0317bdc3 destruction_tick=600 intact=50 falling=0 rubble=4"),
+    "scripthit": (["--smoke-interact"],
+                  "destruction=0x9c1fe4eb35ddb243 destruction_tick=600 intact=126 falling=0 rubble=124"),
 }
 
 
@@ -270,7 +273,7 @@ def verify_destruction_export(bundle, where, suffix):
         binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
         if len(binaries) != 1:
             raise ValueError(f"the desktop {kind} export does not carry the bundled destruction player: {binaries}")
-        smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", "--smoke-hit", hit],
+        smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600", *hit],
                                         cwd=where, text=True, timeout=120)
         if settled not in smoke:
             raise ValueError(f"the exported {kind} did not break and settle as pinned: {smoke}")

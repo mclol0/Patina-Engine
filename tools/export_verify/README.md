@@ -33,6 +33,12 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   from its own art on the slab. Natively,
   `--smoke-ticks 600 --smoke-hit 2,230,192,explosive,60000` prints
   `destruction=0x9acde81a0317bdc3 destruction_tick=600 intact=50 falling=0 rubble=4`.
+- `scripthit` / `scripthit.mjs`: the brick wall with a script that hits it
+  (`patina.destruction_damage`, 60,000 J explosive at (160, 168)) when the player interacts.
+  In the browser the check presses E and sees the wall standing, then holed with bricks thrown
+  out and its lower part standing. Natively, `--smoke-ticks 600 --smoke-interact` prints
+  `PATINA_DESTRUCTION_DAMAGE landed entity=1 at=160,168 kind=explosive amount=60000 tick=2 broke=402`
+  and `destruction=0x9c1fe4eb35ddb243 destruction_tick=600 intact=126 falling=0 rubble=124`.
 - `meadowbrook` / `meadowbrook.mjs`: the bundled template exported unchanged; the player walks
   to Rowan, the talk hint shows, **E** runs `behaviors/guide.pscript`, and the greeting shows
   in the dialogue banner.

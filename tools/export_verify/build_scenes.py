@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -22,6 +22,11 @@ cooked:  testdata's cooked dollhouse (structures/dollhouse.structure.json, 5 m x
          entity 2, its foot at (160, 200), drawn from its own 160 x 141 art (plaster pillars, timber floors), on
          a 40 m rock slab (entity 3, top at y = 200); entity 1 only places the camera at
          (160, 130). The game carries the structure file (tools/export_verify/cooked.mjs).
+scripthit: the brick wall of `wall` (scene entity 1) with its foot at (160, 200) on the slab
+         (entity 2, top at y = 200), a player spawn at (144, 216) within reach, and the
+         wall's script behaviors/wall.pscript: on interact it says a line and hits itself with
+         patina.destruction_damage, 60,000 J explosive at (160, 168). The meadow ends at
+         y = 288, so the camera stays on the wall (tools/export_verify/scripthit.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
@@ -173,6 +178,27 @@ elif kind == "wall":
                                                      "cells": [40, 1, 1]}},
                   "engine.sprite_source": {"source": "art/slab.sprite.json", "sheet": "merged",
                                            "clip": "default"}}}]
+elif kind == "scripthit":
+    os.makedirs(os.path.join(root, "art"), exist_ok=True)
+    os.makedirs(os.path.join(root, "behaviors"), exist_ok=True)
+    with open(os.path.join(root, "behaviors/wall.pscript"), "w") as f:
+        f.write("object Wall\n  on interact(player)\n    say \"Stand back!\" to player\n"
+                "    do patina.destruction_damage(entity: self, x: 160, y: 168, kind: \"explosive\","
+                " amount: 60000)\n  end\nend\n")
+    write_png(os.path.join(root, "art/wall.png"), wall_art())
+    with open(os.path.join(root, "art/wall.sprite.json"), "w") as f:
+        json.dump({"version": 1, "id": "wall", "name": "Wall", "pivot": [64, 64],
+                   "sources": [{"id": "wall", "path": "art/wall.png"}], "layout": {"kind": "images"}}, f)
+    edits += [paint("Ground", x, y, 1) for y in range(-2, 9) for x in range(-2, 24)]
+    edits += [{"op": "entity.spawn", "position": [160.0, 200.0], "name": "Wall", "components": {
+        "engine.destructible": {"preset": "structural", "material": "brick", "structure": "",
+                                "recipe": {"shape": "brick_wall", "size_m": [4.0, 2.0, 0.2],
+                                           "brick_m": [0.4, 0.1]}},
+        "patina.behavior": {"asset": "behaviors/wall.pscript"},
+        "engine.sprite_source": {"source": "art/wall.sprite.json", "sheet": "merged",
+                                 "clip": "default"}}}]
+    slab(root, edits, 200.0)
+    edits += [spawn(144.0, 216.0, "Hero", "player.spawn")]
 elif kind == "cooked":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     os.makedirs(os.path.join(root, "structures"), exist_ok=True)
