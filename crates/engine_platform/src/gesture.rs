@@ -74,7 +74,7 @@ pub fn notify_user_gesture() {
 
 /// Installs synchronous DOM capture listeners on `window` (`wasm32`) so `notify_user_gesture()`
 /// runs directly inside the browser's native gesture dispatch stack.
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub fn install_web_dom_gesture_listeners() {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;

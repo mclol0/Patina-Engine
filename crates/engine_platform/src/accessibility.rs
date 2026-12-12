@@ -33,7 +33,7 @@
 //! On native targets the result is cached in a [`std::sync::OnceLock`] on first call so subsequent
 //! queries are instantaneous and deterministic within a process.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::sync::OnceLock;
 
 /// The user's OS or browser request to minimise non-essential motion:
@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 /// `reduced-motion == 0` with no positive animations-enabled signal).
 ///
 /// Never panics; on native targets the result is cached after the first call.
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 pub fn prefers_reduced_motion() -> Option<bool> {
     use wasm_bindgen::{JsCast, JsValue};
     let window: JsValue = web_sys::window()?.into();
@@ -67,13 +67,13 @@ pub fn prefers_reduced_motion() -> Option<bool> {
 /// reported as enabled (`enable-animations == true` on Linux portal or `true`/`1` in GTK
 /// `settings.ini`; portal `reduced-motion == 0` alone means "no preference" and returns `None`),
 /// and `None` where unknown. Cached after the first call; never panics.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub fn prefers_reduced_motion() -> Option<bool> {
     static CACHED: OnceLock<Option<bool>> = OnceLock::new();
     cached_reduced_motion(&CACHED, query_native_reduced_motion)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn cached_reduced_motion(
     cell: &OnceLock<Option<bool>>,
     query: impl FnOnce() -> Option<bool>,
@@ -81,7 +81,7 @@ fn cached_reduced_motion(
     *cell.get_or_init(query)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "windows"))]
 fn query_native_reduced_motion() -> Option<bool> {
     // Note: `UISettings::new()` activates a WinRT RoActivateInstance class and initialises COM's
     // implicit MTA (`CoIncrementMTAUsage`) on the process if COM is not yet initialised. That does
@@ -93,19 +93,19 @@ fn query_native_reduced_motion() -> Option<bool> {
         .map(|enabled| !enabled)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "macos"))]
 fn query_native_reduced_motion() -> Option<bool> {
     use objc2_app_kit::NSWorkspace;
     Some(NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
 }
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "linux"))]
 const PORTAL_THREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "linux"))]
 const PORTAL_METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "linux"))]
 fn query_native_reduced_motion() -> Option<bool> {
     let config_dir = xdg_config_dir_from(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -122,7 +122,7 @@ fn query_native_reduced_motion() -> Option<bool> {
 /// Unified Linux reduced-motion query combining XDG Desktop Portal votes (`bus_address`: `None`
 /// for the process session bus, `Some(addr)` for an explicit D-Bus address) with GTK
 /// `settings.ini` under `config_dir`.
-#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+#[cfg(all(not(target_family = "wasm"), target_os = "linux"))]
 fn query_linux(
     bus_address: Option<&str>,
     config_dir: Option<&std::path::Path>,
@@ -140,7 +140,7 @@ fn query_linux(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     not(target_os = "windows"),
     not(target_os = "macos"),
     not(target_os = "linux"),
@@ -150,7 +150,7 @@ fn query_native_reduced_motion() -> Option<bool> {
 }
 
 /// Single-source observation feeding [`combine_motion_votes`].
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "linux", all(test, not(target_family = "wasm"))))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotionVote {
     /// Source was absent, errored, timed out, or reported "no preference"
@@ -169,7 +169,7 @@ enum MotionVote {
 /// - `Some(false)` only when at least one source positively reported [`MotionVote::Full`] and
 ///   none reported [`MotionVote::Reduce`];
 /// - `None` otherwise (`reduced-motion == 0` alone is `None`, never `Some(false)`).
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "linux", all(test, not(target_family = "wasm"))))]
 fn combine_motion_votes(votes: impl IntoIterator<Item = MotionVote>) -> Option<bool> {
     let mut saw_full = false;
     for vote in votes {
@@ -186,7 +186,7 @@ fn combine_motion_votes(votes: impl IntoIterator<Item = MotionVote>) -> Option<b
 /// `1` = reduce; `0` = no preference (not `Full`); unknown values = `NoPreference`.
 #[cfg(any(
     all(target_os = "linux", feature = "linux-portal"),
-    all(test, not(target_arch = "wasm32"))
+    all(test, not(target_family = "wasm"))
 ))]
 fn decode_portal_appearance_u32(value: Option<u32>) -> MotionVote {
     match value {
@@ -199,7 +199,7 @@ fn decode_portal_appearance_u32(value: Option<u32>) -> MotionVote {
 /// `false` = reduce; `true` = animations enabled (`Full`); missing/error = `NoPreference`.
 #[cfg(any(
     all(target_os = "linux", feature = "linux-portal"),
-    all(test, not(target_arch = "wasm32"))
+    all(test, not(target_family = "wasm"))
 ))]
 fn decode_portal_gnome_bool(value: Option<bool>) -> MotionVote {
     match value {
@@ -211,7 +211,7 @@ fn decode_portal_gnome_bool(value: Option<bool>) -> MotionVote {
 
 /// Resolves the XDG base config directory from `XDG_CONFIG_HOME` (if non-empty and absolute)
 /// else `$HOME/.config`.
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "linux", all(test, not(target_family = "wasm"))))]
 fn xdg_config_dir_from(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -232,7 +232,7 @@ fn xdg_config_dir_from(
 /// Reads `gtk-4.0/settings.ini` before `gtk-3.0/settings.ini` under `config_dir`.
 /// Falls through to `gtk-3.0/settings.ini` if `gtk-4.0/settings.ini` is missing, unreadable,
 /// or contains no valid `[Settings] gtk-enable-animations` entry.
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "linux", all(test, not(target_family = "wasm"))))]
 fn read_gtk_reduced_motion_from_config_dir(config_dir: &std::path::Path) -> MotionVote {
     for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
         if let Ok(contents) = std::fs::read_to_string(config_dir.join(rel)) {
@@ -248,7 +248,7 @@ fn read_gtk_reduced_motion_from_config_dir(config_dir: &std::path::Path) -> Moti
 /// Parses `[Settings] gtk-enable-animations` from a GTK `settings.ini` file following GLib
 /// `GKeyFile` rules: `#` comments only (`;` is not a comment in `GKeyFile`) and case-sensitive
 /// boolean literals `true`/`false`/`1`/`0`.
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "linux", all(test, not(target_family = "wasm"))))]
 fn parse_gtk_settings_ini(contents: &str) -> MotionVote {
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut in_settings = false;
@@ -290,7 +290,7 @@ fn parse_gtk_settings_ini(contents: &str) -> MotionVote {
 /// Returns `None` if thread creation fails, `work` panics, or `timeout` elapses.
 #[cfg(any(
     all(target_os = "linux", feature = "linux-portal"),
-    all(test, not(target_arch = "wasm32"))
+    all(test, not(target_family = "wasm"))
 ))]
 fn run_with_timeout<T: Send + 'static>(
     timeout: std::time::Duration,
@@ -307,7 +307,7 @@ fn run_with_timeout<T: Send + 'static>(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     not(feature = "linux-portal")
 ))]
@@ -326,7 +326,7 @@ fn query_linux_portal(
 /// would make `zbus` expect an entered Tokio runtime on this thread instead of `async-io`,
 /// breaking `futures_lite::future::block_on`.
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -352,7 +352,7 @@ fn query_linux_portal(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -366,7 +366,7 @@ fn unwrap_portal_value<'a>(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -379,7 +379,7 @@ fn decode_portal_appearance_owned(owned: &zbus::zvariant::OwnedValue) -> MotionV
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -392,7 +392,7 @@ fn decode_portal_gnome_owned(owned: &zbus::zvariant::OwnedValue) -> MotionVote {
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -418,7 +418,7 @@ async fn portal_call_setting_method(
 /// `Read` when `ReadOne` returns a D-Bus `MethodError` other than
 /// `org.freedesktop.portal.Error.NotFound` (for example `UnknownMethod` on older portals).
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -441,7 +441,7 @@ async fn portal_read_one(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_family = "wasm"),
     target_os = "linux",
     feature = "linux-portal"
 ))]
@@ -466,7 +466,7 @@ async fn query_portal_with_builder(
     [appearance, gnome]
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;

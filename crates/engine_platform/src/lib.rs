@@ -13,13 +13,13 @@ use engine_core::{App, AppConfig, DebugPause, Plugin, Resources, Stage, Time};
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use winit::dpi::LogicalSize;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use winit::window::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -130,7 +130,7 @@ impl WindowResource {
     /// Applies a new `WindowMode` at runtime (desktop windowed <-> borderless fullscreen, or web Fullscreen API).
     pub fn set_mode(&mut self, mode: WindowMode) {
         self.mode = mode;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             match mode {
                 WindowMode::Windowed => self.window.set_fullscreen(None),
@@ -140,7 +140,7 @@ impl WindowResource {
                 }
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             if matches!(
                 mode,
@@ -438,7 +438,7 @@ impl Plugin for PlatformPlugin {
                 res.send_event(FirstUserGestureEvent);
             }
 
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             sync_web_visibility(res);
         });
 
@@ -483,7 +483,7 @@ impl ApplicationHandler for WinitAppHandler {
             .with_resizable(win_cfg.resizable);
         // On web the host page owns CSS layout. Winit observes the canvas device-pixel content box,
         // falling back to its content rect times DPR, and sends WindowEvent::Resized.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             attrs = attrs
                 .with_inner_size(LogicalSize::new(
@@ -496,7 +496,7 @@ impl ApplicationHandler for WinitAppHandler {
                 ));
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if matches!(
             win_cfg.mode,
             WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen
@@ -504,7 +504,7 @@ impl ApplicationHandler for WinitAppHandler {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             attrs = attach_or_create_web_canvas(attrs, &win_cfg.canvas_id);
             gesture::install_web_dom_gesture_listeners();
@@ -753,7 +753,7 @@ impl ApplicationHandler for WinitAppHandler {
 fn run_winit_app(app: App) {
     let event_loop = EventLoop::new().expect("Failed to create winit EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         let mut handler = WinitAppHandler {
             app,
@@ -769,7 +769,7 @@ fn run_winit_app(app: App) {
             .expect("winit event loop exited with error");
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         use winit::platform::web::EventLoopExtWebSys;
         let handler = WinitAppHandler {
@@ -785,7 +785,7 @@ fn run_winit_app(app: App) {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn attach_or_create_web_canvas(attrs: WindowAttributes, canvas_id: &str) -> WindowAttributes {
     use wasm_bindgen::JsCast;
     use winit::platform::web::WindowAttributesExtWebSys;
@@ -816,7 +816,7 @@ fn attach_or_create_web_canvas(attrs: WindowAttributes, canvas_id: &str) -> Wind
     attrs.with_canvas(canvas)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 fn sync_web_visibility(res: &mut engine_core::Resources) {
     let Some(web_win) = web_sys::window() else {
         return;
