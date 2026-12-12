@@ -55,6 +55,7 @@ use crate::particles3d::{
     BILLBOARD_3D_WGSL, BillboardBatch3d, BillboardVertex3d, MAX_BILLBOARD_QUADS_3D,
 };
 use crate::skinning::SkinPalette3d;
+use crate::sky3d::SkyAtmosphere3d;
 use crate::ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,
@@ -711,6 +712,9 @@ pub struct Scene3d {
     pub decals: DecalBatch3d,
     /// Optional camera-relative `f64` 3D animated Gerstner water planes (up to [`MAX_WATER_PLANES_3D`]).
     pub water_planes: Vec<WaterPlane3d>,
+    /// Procedural Rayleigh/Mie atmospheric sky dome, animated FBM clouds, sun disk & night stars
+    /// (`enabled: false` by default so legacy `sky_horizon`/`sky_zenith` scenes stay bit-identical).
+    pub sky_atmosphere: SkyAtmosphere3d,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -746,6 +750,7 @@ impl Default for Scene3d {
             billboards: BillboardBatch3d::default(),
             decals: DecalBatch3d::default(),
             water_planes: Vec::new(),
+            sky_atmosphere: SkyAtmosphere3d::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -1030,7 +1035,7 @@ impl Default for ObjectTable3d {
     }
 }
 
-/// Procedural sky uniform (`112` bytes).
+/// Procedural sky uniform (`224` bytes).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct SkyUniform3d {
@@ -1040,7 +1045,7 @@ pub struct SkyUniform3d {
     pub cam_up_tan_y: [f32; 4],
     /// `xyz` = camera forward axis, `w` = `hdr_encode_scale`.
     pub cam_forward_hdr_scale: [f32; 4],
-    /// `xyz` = sun direction, `w` = sun intensity.
+    /// `xyz` = sun direction (legacy directional light), `w` = sun intensity.
     pub sun_dir_intensity: [f32; 4],
     /// `xyz` = linear horizon color, `w = 0.0`.
     pub sky_horizon: [f32; 4],
@@ -1048,6 +1053,20 @@ pub struct SkyUniform3d {
     pub sky_zenith: [f32; 4],
     /// `xyz` = linear ground color, `w = 0.0`.
     pub ground_color: [f32; 4],
+    /// `[enabled (0.0/1.0), rayleigh_strength, mie_strength, mie_g]`.
+    pub atmo_params: [f32; 4],
+    /// `[sun_disk_cos_radius, sun_disk_intensity, sun_elevation_sin, exposure_scale]`.
+    pub sun_disk_params: [f32; 4],
+    /// `[cloud_coverage, cloud_density, cloud_altitude, time_secs]`.
+    pub cloud_params: [f32; 4],
+    /// `[star_intensity, cloud_speed, night_factor, 0.0]`.
+    pub star_wind_params: [f32; 4],
+    /// `xyz` = linear warm sunset/dawn horizon band tint, `w = 0.0`.
+    pub sunset_tint: [f32; 4],
+    /// `xyz` = linear sunlit cloud scatter tint, `w = 0.0`.
+    pub cloud_tint: [f32; 4],
+    /// `xyz` = normalized atmospheric solar direction, `w = 0.0`.
+    pub atmo_sun_dir: [f32; 4],
 }
 
 /// Bloom extract / separable blur uniform (`16` bytes).
@@ -1098,7 +1117,7 @@ const _: () = {
     assert!(std::mem::size_of::<FrameUniform3d>() == 720);
     assert!(std::mem::size_of::<ObjectUniform3d>() == 208);
     assert!(std::mem::size_of::<ObjectTable3d>() == 13_312);
-    assert!(std::mem::size_of::<SkyUniform3d>() == 112);
+    assert!(std::mem::size_of::<SkyUniform3d>() == 224);
     assert!(std::mem::size_of::<BloomUniform3d>() == 16);
     assert!(std::mem::size_of::<TonemapUniform3d>() == 80);
 };
@@ -1215,6 +1234,10 @@ fn fs_shadow() {}
 "#;
 
 /// Procedural skybox shader (`ShaderTier::WebGl2Compat`).
+///
+/// When `atmo_params.x < 0.5`, runs the legacy 3-stop gradient + solar halo path bit-identically.
+/// When `atmo_params.x >= 0.5`, evaluates Rayleigh/Mie atmospheric scattering, sunset horizon band,
+/// HDR sun disk, animated 3-octave trig-free FBM cloud dome, and 3D cell-hashed twinkling stars.
 pub const SKY_WGSL: &str = r#"
 struct SkyUniform3d {
     cam_right_tan_x: vec4<f32>,
@@ -1224,6 +1247,13 @@ struct SkyUniform3d {
     sky_horizon: vec4<f32>,
     sky_zenith: vec4<f32>,
     ground_color: vec4<f32>,
+    atmo_params: vec4<f32>,
+    sun_disk_params: vec4<f32>,
+    cloud_params: vec4<f32>,
+    star_wind_params: vec4<f32>,
+    sunset_tint: vec4<f32>,
+    cloud_tint: vec4<f32>,
+    atmo_sun_dir: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> sky: SkyUniform3d;
@@ -1247,6 +1277,67 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVsOut {
     return out;
 }
 
+fn sky_hash21(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, vec3<f32>(p3.y, p3.z, p3.x) + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn sky_value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (vec2<f32>(3.0) - f * 2.0);
+    let a = sky_hash21(i);
+    let b = sky_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = sky_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = sky_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn sky_fbm3(p: vec2<f32>) -> f32 {
+    var sum = 0.0;
+    var amp = 0.55;
+    var q = p;
+    sum = sum + amp * sky_value_noise(q);
+    q = vec2<f32>(q.x * 1.62 - q.y * 1.18 + 13.7, q.x * 1.18 + q.y * 1.62 + 7.3);
+    amp = amp * 0.48;
+    sum = sum + amp * sky_value_noise(q);
+    q = vec2<f32>(q.x * 1.62 - q.y * 1.18 + 13.7, q.x * 1.18 + q.y * 1.62 + 7.3);
+    amp = amp * 0.48;
+    sum = sum + amp * sky_value_noise(q);
+    return clamp(sum, 0.0, 1.0);
+}
+
+fn sky_hash33(p: vec3<f32>) -> vec3<f32> {
+    var p3 = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 = p3 + vec3<f32>(dot(p3, vec3<f32>(p3.y, p3.x, p3.z) + vec3<f32>(33.33)));
+    return fract(vec3<f32>(
+        (p3.x + p3.y) * p3.z,
+        (p3.x + p3.z) * p3.y,
+        (p3.y + p3.z) * p3.x,
+    ));
+}
+
+fn sky_sample_stars(ray: vec3<f32>, time_secs: f32) -> vec3<f32> {
+    let scaled = ray * 68.0;
+    let cell = floor(scaled);
+    let local = scaled - cell;
+    let rnd = sky_hash33(cell);
+    if (rnd.x < 0.925) {
+        return vec3<f32>(0.0);
+    }
+    let center = vec3<f32>(0.2) + rnd * 0.6;
+    let dist = length(local - center);
+    let core = 1.0 - smoothstep(0.04, 0.24, dist);
+    if (core <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let twinkle = 0.72 + 0.28 * cos(time_secs * (1.8 + rnd.y * 3.0) + rnd.z * 6.2831853);
+    let bright = smoothstep(0.925, 0.998, rnd.x);
+    let tint = mix(vec3<f32>(0.84, 0.90, 1.0), vec3<f32>(1.0, 0.90, 0.74), rnd.y);
+    return tint * (core * twinkle * (0.45 + 1.35 * bright));
+}
+
 @fragment
 fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {
     let ray = normalize(
@@ -1254,16 +1345,88 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {
         + in.ndc.x * sky.cam_right_tan_x.w * sky.cam_right_tan_x.xyz
         + in.ndc.y * sky.cam_up_tan_y.w * sky.cam_up_tan_y.xyz
     );
+
+    // Legacy 3-stop gradient path (bit-identical when sky_atmosphere.enabled == false).
+    if (sky.atmo_params.x < 0.5) {
+        let up_t = clamp(ray.y, 0.0, 1.0);
+        let sky_grad = mix(sky.sky_horizon.xyz, sky.sky_zenith.xyz, pow(up_t, 0.58));
+        let below_t = clamp(-ray.y * 4.0, 0.0, 1.0);
+        var color = mix(sky_grad, sky.ground_color.xyz, below_t);
+
+        let sun_dot = max(dot(ray, normalize(sky.sun_dir_intensity.xyz)), 0.0);
+        let sun_halo = pow(sun_dot, 48.0) * 0.45 + pow(sun_dot, 384.0) * 1.4;
+        color = color + vec3<f32>(1.0, 0.94, 0.80) * sun_halo;
+
+        return vec4<f32>(color * sky.cam_forward_hdr_scale.w, 1.0);
+    }
+
+    // Procedural Rayleigh/Mie atmospheric sky + FBM clouds + HDR sun disk + night starfield.
+    let sun_dir = normalize(sky.atmo_sun_dir.xyz);
+    let sun_elev_sin = sky.sun_disk_params.z;
+    let sun_dot = dot(ray, sun_dir);
+    let sun_dot_pos = max(sun_dot, 0.0);
+
     let up_t = clamp(ray.y, 0.0, 1.0);
-    let sky_grad = mix(sky.sky_horizon.xyz, sky.sky_zenith.xyz, pow(up_t, 0.58));
-    let below_t = clamp(-ray.y * 4.0, 0.0, 1.0);
-    var color = mix(sky_grad, sky.ground_color.xyz, below_t);
+    let rayleigh_exp = 0.52 / max(sky.atmo_params.y, 0.25);
+    let rayleigh_t = clamp(pow(max(up_t, 0.0), rayleigh_exp), 0.0, 1.0);
+    var sky_col = mix(sky.sky_horizon.xyz, sky.sky_zenith.xyz, rayleigh_t);
 
-    let sun_dot = max(dot(ray, normalize(sky.sun_dir_intensity.xyz)), 0.0);
-    let sun_halo = pow(sun_dot, 48.0) * 0.45 + pow(sun_dot, 384.0) * 1.4;
-    color = color + vec3<f32>(1.0, 0.94, 0.80) * sun_halo;
+    // Warm sunset / dawn horizon band.
+    let low_sun = clamp(1.0 - abs(sun_elev_sin) * 2.6, 0.0, 1.0) * smoothstep(-0.26, 0.04, sun_elev_sin);
+    let horizon_band = exp(-up_t * 4.2);
+    let sun_side = 0.42 + 0.58 * sun_dot_pos * sun_dot_pos;
+    sky_col = sky_col + sky.sunset_tint.xyz * (low_sun * horizon_band * sun_side * 0.85);
 
-    return vec4<f32>(color * sky.cam_forward_hdr_scale.w, 1.0);
+    // Henyey-Greenstein Mie forward scattering glow.
+    let day_vis = smoothstep(-0.14, 0.08, sun_elev_sin);
+    let g = clamp(sky.atmo_params.w, 0.0, 0.95);
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * sun_dot, 0.02);
+    let hg = min((1.0 - g2) / (12.5663706 * denom * sqrt(denom)), 4.5);
+    let mie_tint = mix(sky.sunset_tint.xyz, vec3<f32>(1.0, 0.96, 0.88), smoothstep(0.05, 0.45, sun_elev_sin));
+    sky_col = sky_col + mie_tint * (hg * max(sky.atmo_params.z, 0.0) * day_vis * (0.45 + 0.55 * horizon_band));
+
+    // Crisp HDR sun disk.
+    let disk_cos = clamp(sky.sun_disk_params.x, 0.95, 0.9999);
+    let disk_mask = smoothstep(disk_cos - 0.0012, disk_cos + 0.0005, sun_dot)
+        * smoothstep(-0.04, 0.02, ray.y)
+        * smoothstep(-0.06, 0.02, sun_elev_sin);
+    sky_col = sky_col + mie_tint * (disk_mask * max(sky.sun_disk_params.y, 0.0));
+
+    // Animated 3-octave FBM procedural cloud layer.
+    var cloud_alpha = 0.0;
+    let cloud_cov = clamp(sky.cloud_params.x, 0.0, 1.0);
+    let cloud_dens = clamp(sky.cloud_params.y, 0.0, 2.0);
+    if (cloud_cov > 0.001 && cloud_dens > 0.001 && ray.y > 0.015) {
+        let proj_scale = max(sky.cloud_params.z, 0.2) / (ray.y + 0.16);
+        let t_sec = sky.cloud_params.w;
+        let wind_spd = sky.star_wind_params.y;
+        let wind = vec2<f32>(t_sec * wind_spd, t_sec * wind_spd * 0.43);
+        let cuv = ray.xz * proj_scale + wind;
+        let fbm = sky_fbm3(cuv);
+        let threshold = 1.0 - cloud_cov;
+        let raw_mask = smoothstep(threshold, threshold + 0.34, fbm);
+        let horizon_fade = smoothstep(0.015, 0.18, ray.y);
+        cloud_alpha = clamp(raw_mask * cloud_dens * horizon_fade, 0.0, 0.94);
+
+        let silver = pow(sun_dot_pos, 6.0) * 0.65 * day_vis;
+        let lit_top = clamp(0.55 + 0.45 * fbm, 0.0, 1.0);
+        let shadow_base = sky_col * 0.58 + sky.ground_color.xyz * 0.25;
+        let cloud_shaded = mix(shadow_base, sky.cloud_tint.xyz, lit_top) + mie_tint * silver;
+        sky_col = mix(sky_col, cloud_shaded, cloud_alpha);
+    }
+
+    // Procedural twinkling night starfield.
+    let star_str = max(sky.star_wind_params.x, 0.0) * clamp(sky.star_wind_params.z, 0.0, 1.0);
+    if (star_str > 0.001 && ray.y > 0.02) {
+        let star_vis = star_str * (1.0 - cloud_alpha) * smoothstep(0.02, 0.16, ray.y);
+        sky_col = sky_col + sky_sample_stars(ray, sky.cloud_params.w) * star_vis;
+    }
+
+    // Lower hemisphere ground transition.
+    let below_t = clamp(-ray.y * 5.0, 0.0, 1.0);
+    let final_col = mix(sky_col, sky.ground_color.xyz, below_t) * max(sky.sun_disk_params.w, 0.0);
+    return vec4<f32>(final_col * sky.cam_forward_hdr_scale.w, 1.0);
 }
 "#;
 
@@ -7858,14 +8021,18 @@ impl Renderer3d {
         let sun_dir: Vec3 = scene.sun.normalized_direction();
         let shadow_texel = 1.0 / f32::from(u16::try_from(self.shadow_tile_dim).unwrap_or(512));
         let sh_probe = scene.custom_sh_irradiance.unwrap_or_else(|| {
-            ShIrradianceL2::from_sky(
-                scene.sky_zenith,
-                scene.sky_horizon,
-                scene.ground_ambient,
-                scene.sun.direction_to_light,
-                scene.sun.color,
-                0.35,
-            )
+            if scene.sky_atmosphere.enabled {
+                scene.sky_atmosphere.compute_sh_irradiance()
+            } else {
+                ShIrradianceL2::from_sky(
+                    scene.sky_zenith,
+                    scene.sky_horizon,
+                    scene.ground_ambient,
+                    scene.sun.direction_to_light,
+                    scene.sun.color,
+                    0.35,
+                )
+            }
         });
         let csm_splits = scene.sun.csm_4_splits();
         let frame_u = FrameUniform3d {
@@ -7973,6 +8140,13 @@ impl Renderer3d {
         }
 
         let (cam_right, cam_up, cam_fwd) = scene.camera.basis_vectors();
+        let atmo = scene.sky_atmosphere;
+        let atmo_sun = atmo.sun_direction();
+        let (eff_horizon, eff_zenith, eff_ground) = if atmo.enabled {
+            (atmo.horizon_tint, atmo.zenith_tint, atmo.ground_color)
+        } else {
+            (scene.sky_horizon, scene.sky_zenith, scene.ground_ambient)
+        };
         let sky_u = SkyUniform3d {
             cam_right_tan_x: [cam_right.x, cam_right.y, cam_right.z, tan_x],
             cam_up_tan_y: [cam_up.x, cam_up.y, cam_up.z, tan_y],
@@ -7983,24 +8157,46 @@ impl Renderer3d {
                 sun_dir.z,
                 scene.sun.intensity.max(0.0),
             ],
-            sky_horizon: [
-                scene.sky_horizon[0],
-                scene.sky_horizon[1],
-                scene.sky_horizon[2],
+            sky_horizon: [eff_horizon[0], eff_horizon[1], eff_horizon[2], 0.0],
+            sky_zenith: [eff_zenith[0], eff_zenith[1], eff_zenith[2], 0.0],
+            ground_color: [eff_ground[0], eff_ground[1], eff_ground[2], 0.0],
+            atmo_params: [
+                if atmo.enabled { 1.0 } else { 0.0 },
+                atmo.rayleigh_strength,
+                atmo.mie_strength,
+                atmo.mie_g,
+            ],
+            sun_disk_params: [
+                atmo.sun_disk_cos_radius,
+                atmo.sun_disk_intensity,
+                atmo_sun.y,
+                atmo.exposure_scale,
+            ],
+            cloud_params: [
+                atmo.cloud_coverage,
+                atmo.cloud_density,
+                atmo.cloud_altitude,
+                atmo.time_secs,
+            ],
+            star_wind_params: [
+                atmo.star_intensity,
+                atmo.cloud_speed,
+                atmo.night_factor(),
                 0.0,
             ],
-            sky_zenith: [
-                scene.sky_zenith[0],
-                scene.sky_zenith[1],
-                scene.sky_zenith[2],
+            sunset_tint: [
+                atmo.sunset_tint[0],
+                atmo.sunset_tint[1],
+                atmo.sunset_tint[2],
                 0.0,
             ],
-            ground_color: [
-                scene.ground_ambient[0],
-                scene.ground_ambient[1],
-                scene.ground_ambient[2],
+            cloud_tint: [
+                atmo.cloud_color[0],
+                atmo.cloud_color[1],
+                atmo.cloud_color[2],
                 0.0,
             ],
+            atmo_sun_dir: [atmo_sun.x, atmo_sun.y, atmo_sun.z, 0.0],
         };
         gpu.write_buffer(self.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_u))?;
 
@@ -9996,6 +10192,13 @@ mod shader_contract_tests {
                     ("sky_horizon", offset_of!(SkyUniform3d, sky_horizon)),
                     ("sky_zenith", offset_of!(SkyUniform3d, sky_zenith)),
                     ("ground_color", offset_of!(SkyUniform3d, ground_color)),
+                    ("atmo_params", offset_of!(SkyUniform3d, atmo_params)),
+                    ("sun_disk_params", offset_of!(SkyUniform3d, sun_disk_params)),
+                    ("cloud_params", offset_of!(SkyUniform3d, cloud_params)),
+                    ("star_wind_params", offset_of!(SkyUniform3d, star_wind_params)),
+                    ("sunset_tint", offset_of!(SkyUniform3d, sunset_tint)),
+                    ("cloud_tint", offset_of!(SkyUniform3d, cloud_tint)),
+                    ("atmo_sun_dir", offset_of!(SkyUniform3d, atmo_sun_dir)),
                 ],
             )
             .unwrap();

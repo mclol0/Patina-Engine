@@ -285,6 +285,7 @@ fn build_showcase_scene(
         billboards: engine_gpu_3d::BillboardBatch3d::default(),
         decals: DecalBatch3d::default(),
         water_planes: Vec::new(),
+        sky_atmosphere: engine_gpu_3d::SkyAtmosphere3d::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -4607,6 +4608,356 @@ fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km()
         "[gpu_3d_proof] live_water3d_ok: backend={:?} msaa={} water_blue_px={water_blue_px} foam_px={foam_ring_px} island_dry_px={dry_island_peak_px} wave_anim_px={wave_anim_px} cel_diff_px={cel_diff_px} 100km_exact=true resize_exact=true",
         gpu.capabilities().backend,
         stats_t0.msaa_samples,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: true,
+            enable_hiz_occlusion: false,
+            msaa_samples: 4,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d");
+
+    let sphere_mesh = renderer
+        .upload_mesh(&mut gpu, "chrome_sphere", &generate_uv_sphere(1.15, 28, 18))
+        .expect("upload chrome sphere");
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // 1. Sunset Rayleigh/Mie sky + HDR sun disk + animated FBM clouds.
+    let mut sunset_t0 = engine_gpu_3d::SkyAtmosphere3d::sunset();
+    sunset_t0.sun_azimuth_rad = 0.0; // sun along +Z
+    sunset_t0.time_secs = 0.0;
+    let sun_dir = sunset_t0.sun_direction();
+
+    let sky_cam = Camera3d {
+        position_world: [0.0, 2.0, 0.0],
+        target_world: [
+            f64::from(sun_dir.x) * 10.0,
+            2.0 + f64::from(sun_dir.y) * 10.0 + 1.8,
+            f64::from(sun_dir.z) * 10.0,
+        ],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 56.0_f32.to_radians(),
+        near: 0.1,
+        far: 200.0,
+    };
+
+    let sunset_scene_t0 = Scene3d {
+        camera: sky_cam,
+        sun: sunset_t0.matching_sun_light(),
+        sky_atmosphere: sunset_t0,
+        exposure: 1.0,
+        bloom_threshold: 1.1,
+        bloom_intensity: 0.35,
+        ..Scene3d::default()
+    };
+    renderer
+        .render_frame(&mut gpu, &sunset_scene_t0, None)
+        .expect("render sunset t0");
+    let rgba_sunset_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut sunset_t14 = sunset_t0;
+    sunset_t14.time_secs = 14.0;
+    let sunset_scene_t14 = Scene3d {
+        sky_atmosphere: sunset_t14,
+        ..sunset_scene_t0.clone()
+    };
+    renderer
+        .render_frame(&mut gpu, &sunset_scene_t14, None)
+        .expect("render sunset t14");
+    let rgba_sunset_t14 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut warm_horizon_px = 0u32;
+    let mut sun_disk_px = 0u32;
+    let mut cloud_drift_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let p0 = pixel_at(&rgba_sunset_t0, x, y);
+            let p1 = pixel_at(&rgba_sunset_t14, x, y);
+            if p0[0] > p0[2].saturating_add(35) && p0[0] > 125 {
+                warm_horizon_px = warm_horizon_px.saturating_add(1);
+            }
+            if p0[0] > 235 && p0[1] > 205 {
+                sun_disk_px = sun_disk_px.saturating_add(1);
+            }
+            if y < (h * 3) / 4 {
+                let d = p0[0]
+                    .abs_diff(p1[0])
+                    .max(p0[1].abs_diff(p1[1]))
+                    .max(p0[2].abs_diff(p1[2]));
+                if d >= 10 {
+                    cloud_drift_px = cloud_drift_px.saturating_add(1);
+                }
+            }
+        }
+    }
+    assert!(
+        warm_horizon_px >= 4000,
+        "sunset sky must render rich warm amber horizon band (warm_px={warm_horizon_px})"
+    );
+    assert!(
+        sun_disk_px >= 40,
+        "sunset sky must render crisp HDR solar disk (sun_disk_px={sun_disk_px})"
+    );
+    assert!(
+        cloud_drift_px >= 400,
+        "procedural FBM clouds must drift visibly across time_secs (cloud_drift_px={cloud_drift_px})"
+    );
+
+    // 2. Noon azure sky preset.
+    let noon = engine_gpu_3d::SkyAtmosphere3d::noon();
+    let noon_scene = Scene3d {
+        camera: Camera3d {
+            position_world: [0.0, 2.0, 0.0],
+            target_world: [0.0, 5.2, -10.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_radians: 56.0_f32.to_radians(),
+            near: 0.1,
+            far: 200.0,
+        },
+        sun: noon.matching_sun_light(),
+        sky_atmosphere: noon,
+        ..Scene3d::default()
+    };
+    renderer
+        .render_frame(&mut gpu, &noon_scene, None)
+        .expect("render noon sky");
+    let rgba_noon = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let mut noon_blue_px = 0u32;
+    for y in 0..h / 2 {
+        for x in 0..w {
+            let p = pixel_at(&rgba_noon, x, y);
+            if p[2] > p[0].saturating_add(25) && p[2] > 100 {
+                noon_blue_px = noon_blue_px.saturating_add(1);
+            }
+        }
+    }
+    assert!(
+        noon_blue_px >= 4000,
+        "noon sky upper dome must be strongly azure (noon_blue_px={noon_blue_px})"
+    );
+
+    // 3. Night starfield preset (clear sky + twinkling pinpoint stars).
+    let mut night_t0 = engine_gpu_3d::SkyAtmosphere3d::night();
+    night_t0.cloud_coverage = 0.0;
+    night_t0.time_secs = 0.0;
+    let night_cam = Camera3d {
+        position_world: [0.0, 2.0, 0.0],
+        target_world: [0.0, 6.2, -10.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_radians: 58.0_f32.to_radians(),
+        near: 0.1,
+        far: 200.0,
+    };
+    let night_scene_t0 = Scene3d {
+        camera: night_cam,
+        sun: night_t0.matching_sun_light(),
+        sky_atmosphere: night_t0,
+        bloom_intensity: 0.25,
+        ..Scene3d::default()
+    };
+    renderer
+        .render_frame(&mut gpu, &night_scene_t0, None)
+        .expect("render night t0");
+    let rgba_night_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut night_t2 = night_t0;
+    night_t2.time_secs = 2.0;
+    let night_scene_t2 = Scene3d {
+        sky_atmosphere: night_t2,
+        ..night_scene_t0.clone()
+    };
+    renderer
+        .render_frame(&mut gpu, &night_scene_t2, None)
+        .expect("render night t2");
+    let rgba_night_t2 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut dark_sky_px = 0u32;
+    let mut star_px = 0u32;
+    let mut twinkle_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let p0 = pixel_at(&rgba_night_t0, x, y);
+            let p1 = pixel_at(&rgba_night_t2, x, y);
+            if p0[0] < 40 && p0[1] < 50 && p0[2] < 75 {
+                dark_sky_px = dark_sky_px.saturating_add(1);
+            }
+            let peak = p0[0].max(p0[1]).max(p0[2]);
+            if peak >= 95 {
+                star_px = star_px.saturating_add(1);
+            }
+            let d = p0[0]
+                .abs_diff(p1[0])
+                .max(p0[1].abs_diff(p1[1]))
+                .max(p0[2].abs_diff(p1[2]));
+            if d >= 8 {
+                twinkle_px = twinkle_px.saturating_add(1);
+            }
+        }
+    }
+    assert!(
+        dark_sky_px >= (w * h) / 2,
+        "night sky must be predominantly dark midnight indigo (dark_sky_px={dark_sky_px})"
+    );
+    assert!(
+        star_px >= 20,
+        "clear night sky must display crisp bright stars (star_px={star_px})"
+    );
+    assert!(
+        twinkle_px >= 8,
+        "night stars must twinkle over time_secs (twinkle_px={twinkle_px})"
+    );
+
+    // 4. Automatic Live 360° Reflection Probe + Chrome Sphere IBL integration.
+    let chrome_mat = Material3d::pbr([0.96, 0.96, 0.96], 1.0, 0.06);
+    let build_chrome_scene = |offset: [f64; 3], sky_atmo: engine_gpu_3d::SkyAtmosphere3d| -> Scene3d {
+        let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+        Scene3d {
+            camera: Camera3d {
+                position_world: shift([0.0, 1.5, 3.6]),
+                target_world: shift([0.0, 1.5, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.1,
+                far: 200.0,
+            },
+            sun: sky_atmo.matching_sun_light(),
+            sky_atmosphere: sky_atmo,
+            items: vec![DrawItem3d {
+                mesh: sphere_mesh,
+                position_world: shift([0.0, 1.5, 0.0]),
+                rotation_y_radians: 0.0,
+                scale: [1.0, 1.0, 1.0],
+                material: chrome_mat,
+                casts_shadow: false,
+                skin_joint_base: None,
+            }],
+            ..Scene3d::default()
+        }
+    };
+
+    let sample_center_rgb = |rgba: &[u8]| -> [u32; 3] {
+        let mut r_sum = 0u64;
+        let mut g_sum = 0u64;
+        let mut b_sum = 0u64;
+        let mut n = 0u64;
+        for y in (h / 2 - 14)..(h / 2 + 14) {
+            for x in (w / 2 - 14)..(w / 2 + 14) {
+                let p = pixel_at(rgba, x, y);
+                r_sum += u64::from(p[0]);
+                g_sum += u64::from(p[1]);
+                b_sum += u64::from(p[2]);
+                n += 1;
+            }
+        }
+        let denom = n.max(1);
+        [
+            u32::try_from(r_sum / denom).unwrap_or(0),
+            u32::try_from(g_sum / denom).unwrap_or(0),
+            u32::try_from(b_sum / denom).unwrap_or(0),
+        ]
+    };
+
+    let chrome_sunset = build_chrome_scene([0.0, 0.0, 0.0], sunset_t0);
+    renderer
+        .capture_environment_probe(
+            &mut gpu,
+            &chrome_sunset,
+            &engine_gpu_3d::ProbeCapture3dConfig {
+                origin_world: [0.0, 1.5, 0.0],
+                near: 0.1,
+                far: 200.0,
+                skip_item_indices: vec![0],
+            },
+        )
+        .expect("capture sunset probe");
+    renderer
+        .render_frame(&mut gpu, &chrome_sunset, None)
+        .expect("render sunset chrome");
+    let rgba_chrome_sunset = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let sunset_rgb = sample_center_rgb(&rgba_chrome_sunset);
+
+    // 5. +100 km camera-relative bit-identity with atmospheric sky + live probe!
+    let far_offset = [100_000.0, -5_000.0, 100_000.0];
+    let chrome_sunset_far = build_chrome_scene(far_offset, sunset_t0);
+    renderer
+        .render_frame(&mut gpu, &chrome_sunset_far, None)
+        .expect("render +100km sunset chrome");
+    let rgba_chrome_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_chrome_sunset
+        .iter()
+        .zip(rgba_chrome_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "atmospheric sky + clouds + chrome IBL must be bit-identical at +100 km (max_diff={max_100km_diff})"
+    );
+
+    // Re-capture probe under night sky and verify chrome reflection drops sharply.
+    let chrome_night = build_chrome_scene([0.0, 0.0, 0.0], night_t0);
+    renderer
+        .capture_environment_probe(
+            &mut gpu,
+            &chrome_night,
+            &engine_gpu_3d::ProbeCapture3dConfig {
+                origin_world: [0.0, 1.5, 0.0],
+                near: 0.1,
+                far: 200.0,
+                skip_item_indices: vec![0],
+            },
+        )
+        .expect("capture night probe");
+    renderer
+        .render_frame(&mut gpu, &chrome_night, None)
+        .expect("render night chrome");
+    let rgba_chrome_night = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let night_rgb = sample_center_rgb(&rgba_chrome_night);
+
+    assert!(
+        sunset_rgb[0] > night_rgb[0].saturating_add(45)
+            && sunset_rgb[0] > sunset_rgb[2].saturating_add(18),
+        "chrome sphere must reflect warm sunset probe vs dark night probe: sunset={sunset_rgb:?} night={night_rgb:?}"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_sky3d_ok: backend={:?} warm_px={warm_horizon_px} sun_disk_px={sun_disk_px} cloud_drift_px={cloud_drift_px} noon_blue_px={noon_blue_px} star_px={star_px} twinkle_px={twinkle_px} chrome_sunset_r={} chrome_night_r={} 100km_exact=true",
+        gpu.capabilities().backend,
+        sunset_rgb[0],
+        night_rgb[0],
     );
 
     renderer.destroy(&mut gpu).unwrap();

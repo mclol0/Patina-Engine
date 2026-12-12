@@ -47,6 +47,7 @@ pub mod particles3d;
 pub mod picking;
 pub mod renderer3d;
 pub mod skinning;
+pub mod sky3d;
 pub mod ssao;
 pub mod ssr;
 pub mod terrain;
@@ -114,7 +115,7 @@ pub use renderer3d::{
     HdrBloom3dFeature, InstanceGpu3d, InstancedBatch3d, MAX_OBJECTS_3D, Material3d,
     MaterialTexturesHandle3d, MeshHandle3d, MeshInstance3d, ObjectTable3d, ObjectUniform3d,
     PostFx3dSettings, Renderer3d, Renderer3dConfig, Scene3d, ShadingStyle3d,
-    ShadowCascadeUniform3d, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
+    ShadowCascadeUniform3d, SKY_WGSL, SkyUniform3d, Tonemap3dFeature, TonemapMode, TonemapUniform3d,
     cross_width_golden_digest,
 };
 pub use skinning::{
@@ -124,6 +125,7 @@ pub use skinning::{
     generate_articulated_pillar, pack_joint_indices, pack_joint_weights, solve_fabrik_ik,
     solve_two_bone_ik,
 };
+pub use sky3d::SkyAtmosphere3d;
 pub use ssao::{
     SSAO_BLUR_WGSL, SSAO_OCCLUSION_WGSL, SSAO_PREPASS_WGSL, Ssao3dFeature, SsaoBlurUniform3d,
     SsaoUniform3d,
