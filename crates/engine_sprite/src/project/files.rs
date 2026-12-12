@@ -45,9 +45,25 @@ pub(super) fn read(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, Strin
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{name}: {e}"))?;
     if bytes.len() > max {
-        return Err(format!("{name} exceeds the {max}-byte sprite import limit"));
+        return Err(too_large(name, max));
     }
     Ok(bytes)
+}
+/// The length of the project file `name` as [`read`] judges it with limit `max`, without
+/// reading it: it opens the file as `read` does and refuses it in `read`'s words when it is
+/// longer than `max`.
+pub(super) fn measure(root: &Path, name: &str, max: usize) -> Result<u64, String> {
+    let len = open(root, name)?
+        .metadata()
+        .map_err(|e| format!("{name}: {e}"))?
+        .len();
+    if u64::try_from(max).is_ok_and(|max| len > max) {
+        return Err(too_large(name, max));
+    }
+    Ok(len)
+}
+fn too_large(name: &str, max: usize) -> String {
+    format!("{name} exceeds the {max}-byte sprite import limit")
 }
 pub(super) fn json(root: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     let path = resolve(root, name, true)?;

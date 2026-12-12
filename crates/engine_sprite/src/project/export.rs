@@ -1095,8 +1095,13 @@ pub fn preflight_export(
     let prepared = prepare(&root, doc, registry, prefabs)?;
     let too_big = || "export exceeds 768 MiB".to_owned();
     let mut bytes = u64::try_from(prepared.payload.len()).map_err(|_| too_big())?;
+    // Judged as the export's copy reads each one (`files::read` at `MAX_ASSET_FILE_BYTES`), so
+    // preflight refuses what the copy refuses, in its words: a material's shader and textures
+    // are read nowhere else. Measured, not read.
+    let copy_limit = usize::try_from(MAX_ASSET_FILE_BYTES)
+        .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
     for source in &prepared.source_paths {
-        let len = file_len(&files::resolve(&root, source, false)?)?;
+        let len = files::measure(&root, source, copy_limit)?;
         bytes = bytes.checked_add(len).ok_or_else(too_big)?;
     }
     let mut assets = prepared.source_paths.len();
