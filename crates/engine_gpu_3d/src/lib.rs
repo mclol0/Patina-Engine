@@ -51,6 +51,7 @@ pub mod ssao;
 pub mod ssr;
 pub mod terrain;
 pub mod textures;
+pub mod water3d;
 
 pub use camera3d::{
     Camera3d, DirectionalLight3d, Fog3dSettings, PointLight3d, SpotLight3d,
@@ -132,4 +133,8 @@ pub use terrain::{Heightfield3d, MAX_TERRAIN_DIM, TerrainChunkConfig3d, TerrainE
 pub use textures::{
     PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,
     generate_riveted_metal_textures, heightfield_to_normal_rgba8,
+};
+pub use water3d::{
+    MAX_WATER_PLANES_3D, WATER_3D_GRID_SEGMENTS, WATER_3D_WGSL, Water3dUniform, WaterPlane3d,
+    WaterWave3d, generate_water_grid_3d,
 };

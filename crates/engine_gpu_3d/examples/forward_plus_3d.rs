@@ -235,6 +235,7 @@ fn build_showcase_scene(assets: &ShowcaseAssets) -> Scene3d {
         debug_lines: engine_gpu_3d::DebugLines3d::default(),
         billboards: engine_gpu_3d::BillboardBatch3d::default(),
         decals: engine_gpu_3d::DecalBatch3d::default(),
+        water_planes: Vec::new(),
         instanced_batches: vec![InstancedBatch3d {
             mesh: assets.pedestal,
             material: colonnade_mat,

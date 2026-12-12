@@ -35,7 +35,8 @@ use engine_gpu_3d::{
     PrefilteredEnvMap3d, ProbeCapture3dConfig, Renderer3d,
     Renderer3dConfig, RibbonTrail3d, Scene3d, ShIrradianceL2, Skeleton3d, SkeletonDebugStyle3d,
     SkinPalette3d, SpotLight3d, TerrainChunkConfig3d, TonemapMode, TrailPoint3d, TwoBoneIk3d,
-    Vertex3d, assign_clusters_cpu, cull_objects_cpu, cull_objects_with_hiz_cpu, encode_glb_scene,
+    Vertex3d, WaterPlane3d, assign_clusters_cpu, cull_objects_cpu, cull_objects_with_hiz_cpu,
+    encode_glb_scene,
     encode_glb_with_morph_targets, encode_glb_with_textures, generate_articulated_pillar,
     generate_box, generate_brushed_stone_textures, generate_ground_plane,
     generate_painted_cel_textures, generate_riveted_metal_textures, generate_uv_sphere, parse_glb,
@@ -283,6 +284,7 @@ fn build_showcase_scene(
         debug_lines: DebugLines3d::default(),
         billboards: engine_gpu_3d::BillboardBatch3d::default(),
         decals: DecalBatch3d::default(),
+        water_planes: Vec::new(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -4368,6 +4370,243 @@ fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
         "[gpu_3d_proof] live_decals_ok: backend={:?} msaa={} cyan_px={cyan_glow_px} scorch_px={scorch_darkened_px} crimson_floor_px={crimson_floor_px} wall_emblem_px={wall_emblem_px} wall_smear_px={crimson_wall_smear_px} cam_inside_px={inside_cyan_px} 100km_exact=true resize_exact=true",
         gpu.capabilities().backend,
         decal_stats.msaa_samples,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: false,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: true,
+            msaa_samples: 4,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let seabed_mesh = renderer
+        .upload_mesh(&mut gpu, "water_seabed", &generate_ground_plane(28.0, 2.0))
+        .unwrap();
+    let island_mesh = renderer
+        .upload_mesh(&mut gpu, "water_island", &generate_uv_sphere(1.6, 24, 16))
+        .unwrap();
+
+    let build_scene = |offset: [f64; 3], time_sec: Option<f32>, cel: bool| -> Scene3d {
+        let p = |local: [f64; 3]| {
+            [
+                offset[0] + local[0],
+                offset[1] + local[1],
+                offset[2] + local[2],
+            ]
+        };
+        let water_planes = if let Some(t) = time_sec {
+            let mut wp = WaterPlane3d {
+                center_world: p([0.0, 0.0, 0.0]),
+                half_extents_xz: [11.0, 11.0],
+                time_sec: t,
+                foam_depth_m: 1.35,
+                absorption_rate: 0.65,
+                stylized_cel: cel,
+                ..WaterPlane3d::default()
+            };
+            wp.waves[0].amplitude_m = 0.20;
+            vec![wp]
+        } else {
+            Vec::new()
+        };
+        Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 3.8, 6.8]),
+                target_world: p([0.0, 0.0, 0.0]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 45.0_f32.to_radians(),
+                near: 0.2,
+                far: 60.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.30, 0.72, -0.62],
+                color: [1.0, 0.96, 0.90],
+                intensity: 2.3,
+                ..DirectionalLight3d::default()
+            },
+            water_planes,
+            items: vec![
+                // Warm sandy seabed submerged at y = -1.6 m below calm sea level (y = 0)
+                DrawItem3d {
+                    mesh: seabed_mesh,
+                    position_world: p([0.0, -1.6, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.62, 0.50, 0.28], 0.0, 0.9),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Crimson volcanic island dome emerging through y = 0 (top at y = +1.2 m!)
+                DrawItem3d {
+                    mesh: island_mesh,
+                    position_world: p([0.0, -0.4, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.35, 1.0, 1.35],
+                    material: Material3d::pbr([0.85, 0.14, 0.12], 0.0, 0.7),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    // 1. Dry baseline vs water at t=0.0
+    let dry_scene = build_scene([0.0, 0.0, 0.0], None, false);
+    let (dry_stats, _) = renderer.render_frame(&mut gpu, &dry_scene, None).unwrap();
+    assert_eq!(dry_stats.water_planes_drawn, 0);
+    let dry_rgba = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let water_t0 = build_scene([0.0, 0.0, 0.0], Some(0.0), false);
+    let (stats_t0, _) = renderer.render_frame(&mut gpu, &water_t0, None).unwrap();
+    assert_eq!(stats_t0.water_planes_drawn, 1);
+    let rgba_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Count ocean blue-shifted water pixels, emerging crimson island peak pixels, and shoreline foam pixels!
+    let mut water_blue_px = 0usize;
+    let mut foam_ring_px = 0usize;
+    let mut dry_island_peak_px = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = usize::try_from((y * w + x) * 4).unwrap();
+            let d = [dry_rgba[i], dry_rgba[i + 1], dry_rgba[i + 2]];
+            let p = [rgba_t0[i], rgba_t0[i + 1], rgba_t0[i + 2]];
+            // Ocean surface turned warm sandy seabed (R > B) into cool ocean blue/teal (B > R)
+            if y > h / 3 && d[0] > d[2] && p[2] > p[0].saturating_add(12) {
+                water_blue_px += 1;
+            }
+            // Bright shoreline contact foam around island perimeter
+            if y > h / 3
+                && (90..230).contains(&x)
+                && p[0] > 185
+                && p[1] > 195
+                && p[2] > 200
+                && d[2] < 160
+            {
+                foam_ring_px += 1;
+            }
+            // Emerging crimson island peak (center-upper dome) stays vivid crimson (depth-occluded!)
+            if (135..185).contains(&x)
+                && (55..92).contains(&y)
+                && p[0] > 150
+                && p[0] > p[2].saturating_add(75)
+            {
+                dry_island_peak_px += 1;
+            }
+        }
+    }
+    assert!(
+        water_blue_px > 5000,
+        "3D Gerstner water must cover submerged sandy seabed with cool ocean hues, got {water_blue_px} px"
+    );
+    assert!(
+        foam_ring_px > 120,
+        "3D water must emit contact shoreline foam around emerging island, got {foam_ring_px} px"
+    );
+    assert!(
+        dry_island_peak_px > 250,
+        "emerging crimson island above sea level must stay depth-occluded and dry, got {dry_island_peak_px} px"
+    );
+
+    // 2. Advancing time_sec animates 3D Gerstner waves & specular highlights visibly!
+    let water_t1 = build_scene([0.0, 0.0, 0.0], Some(1.35), false);
+    renderer.render_frame(&mut gpu, &water_t1, None).unwrap();
+    let rgba_t1 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let wave_anim_px = rgba_t0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_t1.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 6 || a[1].abs_diff(b[1]) > 6 || a[2].abs_diff(b[2]) > 6
+        })
+        .count();
+    assert!(
+        wave_anim_px > 1200,
+        "advancing Gerstner wave time must visibly animate 3D waves & reflections, got {wave_anim_px} px"
+    );
+
+    // 3. Stylized Cel water mode also renders cleanly and differs from realistic PBR water!
+    let water_cel = build_scene([0.0, 0.0, 0.0], Some(0.0), true);
+    renderer.render_frame(&mut gpu, &water_cel, None).unwrap();
+    let rgba_cel = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let cel_diff_px = rgba_t0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_cel.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10)
+        .count();
+    assert!(
+        cel_diff_px > 500,
+        "stylized Cel water banding must visibly differ from smooth PBR water, got {cel_diff_px} px"
+    );
+
+    // 4. +100 km camera-relative invariance: bit-identical pixels!
+    let water_far = build_scene([100_000.0, -4_500.0, 100_000.0], Some(0.0), false);
+    renderer.render_frame(&mut gpu, &water_far, None).unwrap();
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_t0
+        .iter()
+        .zip(rgba_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "3D Gerstner water at +100 km must be 100% bit-identical to origin (max_diff={max_100km_diff})"
+    );
+
+    // 5. Live viewport resize roundtrip keeps water prepass & bind groups in sync with zero leaks!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &water_t0, None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &water_t0, None).unwrap();
+    let rgba_after_resize = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_resize_diff = rgba_t0
+        .iter()
+        .zip(rgba_after_resize.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "3D Gerstner water must roundtrip resize bit-identically (max_diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_water3d_ok: backend={:?} msaa={} water_blue_px={water_blue_px} foam_px={foam_ring_px} island_dry_px={dry_island_peak_px} wave_anim_px={wave_anim_px} cel_diff_px={cel_diff_px} 100km_exact=true resize_exact=true",
+        gpu.capabilities().backend,
+        stats_t0.msaa_samples,
     );
 
     renderer.destroy(&mut gpu).unwrap();

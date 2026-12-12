@@ -61,6 +61,10 @@ use crate::ssao::{
 };
 use crate::ssr::{SSR_PREPASS_WGSL, SSR_TRACE_WGSL, Ssr3dFeature, SsrUniform3d};
 use crate::textures::PbrTextureSet;
+use crate::water3d::{
+    MAX_WATER_PLANES_3D, WATER_3D_GRID_SEGMENTS, WATER_3D_WGSL, Water3dUniform, WaterPlane3d,
+    generate_water_grid_3d,
+};
 
 /// Maximum renderable mesh instances per frame in [`ObjectTable3d`] (`13,312` bytes UBO).
 pub const MAX_OBJECTS_3D: u32 = 64;
@@ -705,6 +709,8 @@ pub struct Scene3d {
     pub billboards: BillboardBatch3d,
     /// Optional camera-relative `f64` projected 3D box decals conforming to opaque geometry/terrain.
     pub decals: DecalBatch3d,
+    /// Optional camera-relative `f64` 3D animated Gerstner water planes (up to [`MAX_WATER_PLANES_3D`]).
+    pub water_planes: Vec<WaterPlane3d>,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -739,6 +745,7 @@ impl Default for Scene3d {
             debug_lines: DebugLines3d::default(),
             billboards: BillboardBatch3d::default(),
             decals: DecalBatch3d::default(),
+            water_planes: Vec::new(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -854,6 +861,8 @@ pub struct Frame3dStats {
     pub billboard_quads_drawn: u32,
     /// Total projected 3D box decals rendered onto opaque scene geometry this frame.
     pub decals_drawn: u32,
+    /// Total 3D animated Gerstner water planes rendered this frame.
+    pub water_planes_drawn: u32,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2463,6 +2472,26 @@ struct DecalResources {
 }
 
 #[derive(Debug)]
+struct Water3dResources {
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    nearest_sampler: SamplerHandle,
+    grid_vtx_buf: BufferHandle,
+    grid_idx_buf: BufferHandle,
+    grid_idx_count: u32,
+    plane_ubos: [BufferHandle; 8],
+    water_bgl: engine_gpu::BindGroupLayoutHandle,
+    plane_bgs: [BindGroupHandle; 8],
+    water_shader: ShaderHandle,
+    water_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -2659,6 +2688,7 @@ pub struct Renderer3d {
     compute_frustum_cull: Option<ComputeFrustumCullResources>,
     hiz_build: Option<HiZBuildResources>,
     decals: Option<DecalResources>,
+    water3d: Option<Water3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -5464,6 +5494,7 @@ impl Renderer3d {
             compute_frustum_cull,
             hiz_build,
             decals: None,
+            water3d: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -6206,6 +6237,81 @@ impl Renderer3d {
             let old_pre = std::mem::replace(&mut decals.prepass_tex, new_decal_prepass);
             let old_dep = std::mem::replace(&mut decals.prepass_depth_tex, new_decal_depth);
             gpu.destroy_bind_group(old_bg)?;
+            gpu.destroy_texture(old_dep)?;
+            gpu.destroy_texture(old_pre)?;
+        }
+
+        // 2e. Rebuild full-resolution 3D water depth prepass targets & bind groups if initialized.
+        if let Some(w3d) = &mut self.water3d {
+            let new_water_prepass = gpu.create_texture(&TextureDesc {
+                label: "water3d_prepass_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_water_depth = gpu.create_texture(&TextureDesc {
+                label: "water3d_prepass_depth_3d".to_owned(),
+                width: new_w,
+                height: new_h,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let mut new_bgs_vec = Vec::with_capacity(8);
+            for (slot, &ubo) in w3d.plane_ubos.iter().enumerate() {
+                new_bgs_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                    label: format!("water3d_plane{slot}_bg_3d"),
+                    layout: w3d.water_bgl,
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::Buffer {
+                                buffer: self.frame_uniform_buf,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Buffer {
+                                buffer: ubo,
+                                offset: 0,
+                                size: None,
+                            },
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Texture(new_water_prepass),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Sampler(w3d.nearest_sampler),
+                        },
+                        BindGroupEntry {
+                            binding: 4,
+                            resource: BindingResource::Texture(self.env_prefilter_tex),
+                        },
+                        BindGroupEntry {
+                            binding: 5,
+                            resource: BindingResource::Sampler(self.ibl_sampler),
+                        },
+                    ],
+                })?);
+            }
+            let new_bgs: [BindGroupHandle; 8] = new_bgs_vec.try_into().map_err(|_| {
+                GpuError::InvalidDescriptor {
+                    field: "water3d_plane_bgs",
+                    detail: "expected 8 water plane bind groups".to_owned(),
+                }
+            })?;
+            let old_bgs = std::mem::replace(&mut w3d.plane_bgs, new_bgs);
+            let old_pre = std::mem::replace(&mut w3d.prepass_tex, new_water_prepass);
+            let old_dep = std::mem::replace(&mut w3d.prepass_depth_tex, new_water_depth);
+            for bg in old_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
             gpu.destroy_texture(old_dep)?;
             gpu.destroy_texture(old_pre)?;
         }
@@ -7031,6 +7137,336 @@ impl Renderer3d {
         Ok(())
     }
 
+    fn ensure_water3d_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.water3d.is_some() {
+            return Ok(());
+        }
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let prepass_tex = gpu.create_texture(&TextureDesc {
+            label: "water3d_prepass_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "water3d_prepass_depth_3d".to_owned(),
+            width: self.config.width,
+            height: self.config.height,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water3d_prepass_frame_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "water3d_prepass_frame_bg_3d".to_owned(),
+            layout: prepass_frame_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: self.frame_uniform_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let prepass_shader = gpu.create_shader(&ShaderDesc {
+            label: "water3d_prepass_3d".to_owned(),
+            wgsl: SSAO_PREPASS_WGSL.to_owned(),
+        })?;
+        let prepass_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let inst_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "water3d_prepass_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout.clone(), inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "water3d_prepass_double_sided_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout, inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                ..DepthState::default()
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "water3d_nearest_sampler_3d".to_owned(),
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+
+        let (grid_verts, grid_indices) = generate_water_grid_3d(WATER_3D_GRID_SEGMENTS);
+        let grid_vtx_buf = gpu.create_buffer_init(
+            "water3d_grid_vtx_3d",
+            BufferUsage::VERTEX,
+            bytemuck::cast_slice(&grid_verts),
+        )?;
+        let grid_idx_buf = gpu.create_buffer_init(
+            "water3d_grid_idx_3d",
+            BufferUsage::INDEX,
+            bytemuck::cast_slice(&grid_indices),
+        )?;
+        let grid_idx_count = u32::try_from(grid_indices.len()).unwrap_or(0);
+
+        let water_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water3d_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let mut ubos_vec = Vec::with_capacity(8);
+        let mut bgs_vec = Vec::with_capacity(8);
+        for slot in 0..8usize {
+            let ubo = gpu.create_buffer_init(
+                format!("water3d_plane{slot}_ubo_3d"),
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                bytemuck::bytes_of(&Water3dUniform::default()),
+            )?;
+            let bg = gpu.create_bind_group(&BindGroupDesc {
+                label: format!("water3d_plane{slot}_bg_3d"),
+                layout: water_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: self.frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(prepass_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(nearest_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(self.env_prefilter_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Sampler(self.ibl_sampler),
+                    },
+                ],
+            })?;
+            ubos_vec.push(ubo);
+            bgs_vec.push(bg);
+        }
+        let plane_ubos: [BufferHandle; 8] =
+            ubos_vec.try_into().map_err(|_| GpuError::InvalidDescriptor {
+                field: "water3d_plane_ubos",
+                detail: "expected 8 water UBO handles".to_owned(),
+            })?;
+        let plane_bgs: [BindGroupHandle; 8] =
+            bgs_vec.try_into().map_err(|_| GpuError::InvalidDescriptor {
+                field: "water3d_plane_bgs",
+                detail: "expected 8 water BG handles".to_owned(),
+            })?;
+
+        let water_shader = gpu.create_shader(&ShaderDesc {
+            label: "water3d_wgsl".to_owned(),
+            wgsl: WATER_3D_WGSL.to_owned(),
+        })?;
+        let water_vtx_layout = VertexBufferLayout {
+            array_stride: 8,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: VertexFormat::Float32x2,
+            }],
+        };
+        let water_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "water3d_pipeline_3d".to_owned(),
+            shader: water_shader,
+            vertex_entry: "vs_water".to_owned(),
+            fragment_entry: Some("fs_water".to_owned()),
+            bind_group_layouts: vec![water_bgl],
+            vertex_buffers: vec![water_vtx_layout],
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::AlphaBlend,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        self.water3d = Some(Water3dResources {
+            prepass_tex,
+            prepass_depth_tex,
+            prepass_frame_bgl,
+            prepass_frame_bg,
+            prepass_shader,
+            prepass_pipeline,
+            prepass_double_sided_pipeline,
+            nearest_sampler,
+            grid_vtx_buf,
+            grid_idx_buf,
+            grid_idx_count,
+            plane_ubos,
+            water_bgl,
+            plane_bgs,
+            water_shader,
+            water_pipeline,
+        });
+        Ok(())
+    }
+
     fn pack_object_uniform(
         &self,
         model: Mat4,
@@ -7739,6 +8175,29 @@ impl Renderer3d {
             }
         }
         let decals_drawn = u32::try_from(prepared_decals.len()).unwrap_or(0);
+
+        // 4d. Prepare camera-relative 3D Gerstner water planes (lazy GPU init).
+        let water_cap = usize::try_from(MAX_WATER_PLANES_3D).unwrap_or(8);
+        let water_planes_drawn = if !scene.water_planes.is_empty() && !scene.debug_view.is_diagnostic()
+        {
+            let count = scene.water_planes.len().min(water_cap);
+            self.ensure_water3d_resources(gpu)?;
+            if let Some(w3d) = &self.water3d {
+                for (slot, wp) in scene.water_planes[..count].iter().enumerate() {
+                    let wu = wp.to_uniform(
+                        &scene.camera,
+                        self.config.width,
+                        self.config.height,
+                        far,
+                        self.hdr_encode_scale,
+                    );
+                    gpu.write_buffer(w3d.plane_ubos[slot], 0, bytemuck::bytes_of(&wu))?;
+                }
+            }
+            u32::try_from(count).unwrap_or(0)
+        } else {
+            0
+        };
 
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
@@ -8694,6 +9153,131 @@ impl Renderer3d {
             })?;
         }
 
+        // Pass C1a-water: 3D animated Gerstner water planes with depth-based absorption & shoreline foam
+        if water_planes_drawn > 0
+            && let Some(w3d) = &self.water3d
+        {
+            let water_prepass_desc = RenderPassDesc {
+                label: "water3d_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    w3d.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(w3d.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &water_prepass_desc, |pass| {
+                let mut w_is_ds = false;
+                pass.set_pipeline(w3d.prepass_pipeline)?;
+                pass.set_bind_group(0, w3d.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        if item.material.double_sided != w_is_ds {
+                            w_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if w_is_ds {
+                                w3d.prepass_double_sided_pipeline
+                            } else {
+                                w3d.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "water3d_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != w_is_ds {
+                            w_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if w_is_ds {
+                                w3d.prepass_double_sided_pipeline
+                            } else {
+                                w3d.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            let water_desc = RenderPassDesc {
+                label: "water3d_surface_3d".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(self.hdr_color_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &water_desc, |pass| {
+                pass.set_pipeline(w3d.water_pipeline)?;
+                pass.set_vertex_buffer(0, w3d.grid_vtx_buf)?;
+                pass.set_index_buffer(w3d.grid_idx_buf, IndexFormat::Uint32)?;
+                let count = usize::try_from(water_planes_drawn).unwrap_or(0);
+                for &bg in &w3d.plane_bgs[..count] {
+                    pass.set_bind_group(0, bg)?;
+                    pass.draw_indexed(0..w3d.grid_idx_count, 0, 0..1);
+                }
+                Ok(())
+            })?;
+        }
+
         // Pass C1b (Removable Ssr3dFeature): half-res MRT Normal+Depth + Roughness/Metallic prepass -> view-space raymarch
         if ssr_enabled && let Some(ssr) = &self.ssr {
             let ssr_prepass_desc = RenderPassDesc {
@@ -8952,6 +9536,7 @@ impl Renderer3d {
                 debug_line_segments_drawn,
                 billboard_quads_drawn,
                 decals_drawn,
+                water_planes_drawn,
                 material_bind_group_switches,
                 active_features,
             },
@@ -9006,6 +9591,27 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(w) = self.water3d.take() {
+            gpu.destroy_render_pipeline(w.water_pipeline)?;
+            gpu.destroy_shader(w.water_shader)?;
+            for bg in w.plane_bgs {
+                gpu.destroy_bind_group(bg)?;
+            }
+            gpu.destroy_bind_group_layout(w.water_bgl)?;
+            for ubo in w.plane_ubos {
+                gpu.destroy_buffer(ubo)?;
+            }
+            gpu.destroy_buffer(w.grid_idx_buf)?;
+            gpu.destroy_buffer(w.grid_vtx_buf)?;
+            gpu.destroy_sampler(w.nearest_sampler)?;
+            gpu.destroy_render_pipeline(w.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(w.prepass_pipeline)?;
+            gpu.destroy_shader(w.prepass_shader)?;
+            gpu.destroy_bind_group(w.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(w.prepass_frame_bgl)?;
+            gpu.destroy_texture(w.prepass_depth_tex)?;
+            gpu.destroy_texture(w.prepass_tex)?;
+        }
         if let Some(d) = self.decals.take() {
             gpu.destroy_render_pipeline(d.additive_pipeline)?;
             gpu.destroy_render_pipeline(d.alpha_pipeline)?;
@@ -9793,6 +10399,43 @@ mod shader_contract_tests {
             .assert_struct_layout::<DecalTable3d>(
                 "DecalTable3d",
                 &[("items", offset_of!(DecalTable3d, items))],
+            )
+            .unwrap();
+
+        let water_val = validate_contract(&ShaderContract {
+            name: "water3d_surface_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: WATER_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_water"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_water"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("water3d_surface_3d must validate for GLSL ES 3.00");
+        water_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        water_val
+            .assert_struct_layout::<Water3dUniform>(
+                "Water3dUniform",
+                &[
+                    ("origin_hx", offset_of!(Water3dUniform, origin_hx)),
+                    (
+                        "size_time_scale",
+                        offset_of!(Water3dUniform, size_time_scale),
+                    ),
+                    (
+                        "screen_far_foam",
+                        offset_of!(Water3dUniform, screen_far_foam),
+                    ),
+                    ("shallow_rgba", offset_of!(Water3dUniform, shallow_rgba)),
+                    ("deep_rgba", offset_of!(Water3dUniform, deep_rgba)),
+                    ("foam_absorb", offset_of!(Water3dUniform, foam_absorb)),
+                    ("optical_params", offset_of!(Water3dUniform, optical_params)),
+                    ("wave_geom", offset_of!(Water3dUniform, wave_geom)),
+                    ("wave_kin", offset_of!(Water3dUniform, wave_kin)),
+                ],
             )
             .unwrap();
 
