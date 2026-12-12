@@ -1,0 +1,22 @@
+[package]
+name = "engine_physics_rapier3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional fixed-tick 3D rigid bodies for loose destruction pieces, behind a Patina-owned boundary."
+
+[lints]
+workspace = true
+
+[features]
+solver = ["dep:rapier3d"]
+
+[dependencies]
+# Pinned exactly: the determinism and size gates in docs/destruction.md were measured on it.
+rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"], optional = true }
+
+[[example]]
+name = "gate_wasm"
+crate-type = ["cdylib"]
+required-features = ["solver"]

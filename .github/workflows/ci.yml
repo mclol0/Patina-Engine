@@ -93,6 +93,9 @@ jobs:
           cargo test --locked -p engine_destruction --all-features
           cargo clippy --locked -p engine_destruction_2d --all-targets --features ecs -- -D warnings
           cargo test --locked -p engine_destruction_2d --features ecs
+          cargo clippy --locked -p engine_physics_rapier3d --all-targets -- -D warnings
+          cargo clippy --locked -p engine_physics_rapier3d --all-targets --features solver -- -D warnings
+          cargo test --locked -p engine_physics_rapier3d --features solver
           cargo check --locked -p engine --features destruction
 
       - name: Verify modular feature subsets (sprites + audio without tilemap/net)
@@ -270,6 +273,7 @@ jobs:
           cargo test --locked -p engine_destruction --all-features --target wasm32-wasip1 --test support_graph --test journal --test breakable
           cargo test --locked -p engine_destruction_2d --target wasm32-wasip1 --test dollhouse
           cargo test --locked -p engine_destruction_2d --features ecs --target wasm32-wasip1 --test runtime
+          cargo test --locked -p engine_physics_rapier3d --features solver --target wasm32-wasip1 --test gate --test mass
           cargo test --locked -p engine_core --features animator --test animator
           cargo test --locked -p engine_core --features animator --target wasm32-wasip1 --test animator
           cargo test --locked -p engine_script --target wasm32-wasip1 --test tween_scene
