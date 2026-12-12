@@ -480,6 +480,9 @@ impl ScriptDocument {
         engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
             .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
         self.mark_saved();
+        // The draft is on disk now; its crash-recovery copy is obsolete. If removing it fails,
+        // it is older than the file just written and is ignored on the next load.
+        let _ = std::fs::remove_file(engine_scene::document::autosave_path_for(&path));
         Ok(())
     }
 }
@@ -618,6 +621,55 @@ pub struct ScriptWorkspaceState {
     pub replace_query: String,
     /// Adjustable code & card font size (`12.0..=22.0`, default `15.0`).
     pub font_size_px: f32,
+    /// The project folder drafts were last loaded from or recovered into, where their
+    /// crash-recovery files live.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_root: Option<std::path::PathBuf>,
+    /// Scripts whose unsaved draft was restored from a crash-recovery file on load, for Studio
+    /// to report. Drained by the caller.
+    pub recovered_drafts: Vec<String>,
+}
+
+/// A script draft's crash-recovery file, `<script>.autosave.json`, written while the draft is
+/// unsaved and removed when it is saved or discarded.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScriptRecovery {
+    /// Project-relative script path, so a file copied elsewhere is not applied to another.
+    asset: String,
+    /// The unsaved source.
+    source: String,
+}
+
+/// Where `rel`'s crash-recovery file lives under `root`.
+#[cfg(not(target_arch = "wasm32"))]
+fn script_recovery_path(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    engine_scene::project_path::confined_join(root, rel)
+        .ok()
+        .map(|p| engine_scene::document::autosave_path_for(&p))
+}
+
+/// The recovered source for `rel`, if its recovery file is newer than the script on disk (or
+/// the script is gone) and holds something different from `on_disk`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_script_recovery(root: &Path, rel: &str, on_disk: Option<&str>) -> Option<String> {
+    let sidecar = script_recovery_path(root, rel)?;
+    let meta = std::fs::symlink_metadata(&sidecar).ok()?;
+    if !meta.is_file() || meta.len() > crate::project_files::MAX_PROJECT_MANIFEST_BYTES * 16 {
+        return None;
+    }
+    let script_time = engine_scene::project_path::confined_join(root, rel)
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    if let (Some(script_time), Ok(saved)) = (script_time, meta.modified())
+        && saved < script_time
+    {
+        return None; // The script was saved after this draft was.
+    }
+    let recovery: ScriptRecovery =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).ok()?).ok()?;
+    (recovery.asset == rel && Some(recovery.source.as_str()) != on_disk).then_some(recovery.source)
 }
 
 impl Default for ScriptWorkspaceState {
@@ -666,7 +718,57 @@ impl ScriptWorkspaceState {
             find_query: String::new(),
             replace_query: String::new(),
             font_size_px: 15.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery_root: None,
+            recovered_drafts: Vec::new(),
         }
+    }
+
+    /// Write a crash-recovery file for every unsaved script draft under `root`. Returns one
+    /// message per draft that could not be written.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn write_recovery_under(&mut self, root: &Path) -> Vec<String> {
+        use std::io::Write;
+        self.recovery_root = Some(root.to_path_buf());
+        let mut failures = Vec::new();
+        for (rel, doc) in &self.documents {
+            if !doc.is_dirty() {
+                continue;
+            }
+            let Some(path) = script_recovery_path(root, rel) else {
+                continue;
+            };
+            let body = ScriptRecovery {
+                asset: rel.clone(),
+                source: doc.source.clone(),
+            };
+            let written = serde_json::to_vec(&body)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    engine_scene::document::write_replacement(&path, |f| f.write_all(&bytes))
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(e) = written {
+                failures.push(format!("Autosave of script `{rel}` skipped: {e}"));
+            }
+        }
+        failures
+    }
+
+    /// Remove `rel`'s crash-recovery file: its draft was saved or discarded.
+    pub(crate) fn forget_recovery(&self, rel: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self
+            .recovery_root
+            .as_deref()
+            .and_then(|root| script_recovery_path(root, rel))
+        {
+            // Missing is the usual case. A file left behind by another failure is older than
+            // the script's next save and is then ignored on load.
+            let _ = std::fs::remove_file(path);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = rel;
     }
 
     /// Borrows the currently open `ScriptDocument`.
@@ -688,6 +790,15 @@ impl ScriptWorkspaceState {
 
     /// Applies the project-level Discard decision to surviving script buffers.
     pub(crate) fn discard_dirty_drafts(&mut self) {
+        let discarded: Vec<String> = self
+            .documents
+            .iter()
+            .filter(|(_, doc)| doc.saved_rev.is_none() || doc.is_dirty())
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        for rel in &discarded {
+            self.forget_recovery(rel);
+        }
         self.documents.retain(|_, doc| {
             if doc.saved_rev.is_none() {
                 return false;
@@ -997,10 +1108,126 @@ impl ScriptWorkspaceState {
                 continue;
             };
             if let Ok(text) = std::fs::read_to_string(&full) {
-                let doc = ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
+                let recovered = read_script_recovery(root, rel, Some(&text));
+                let mut doc =
+                    ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
+                // A draft that was unsaved when Studio stopped comes back unsaved; the file on
+                // disk is untouched until it is saved, and Discard returns to it.
+                if let Some(source) = recovered {
+                    doc.set_source(source, &self.behavior_registry);
+                    self.recovered_drafts.push(rel.to_owned());
+                }
                 self.documents.insert(rel.to_owned(), doc);
             }
         }
+        self.recovery_root = Some(root.to_path_buf());
         self.recompile_all_package();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod recovery_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const REL: &str = "behaviors/guide.pscript";
+    const ON_DISK: &str = "object Guide\nend\n";
+    const EDITED: &str = "object Guide\n  # unsaved\nend\n";
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("behaviors")).unwrap();
+        std::fs::write(dir.path().join(REL), ON_DISK).unwrap();
+        dir
+    }
+
+    fn loaded(root: &Path) -> ScriptWorkspaceState {
+        let mut ws = ScriptWorkspaceState::new_with_sample();
+        ws.documents.clear();
+        ws.load_missing_drafts_from(root, &[REL.to_owned()]);
+        ws
+    }
+
+    fn sidecar(root: &Path) -> std::path::PathBuf {
+        engine_scene::document::autosave_path_for(&root.join(REL))
+    }
+
+    #[test]
+    fn an_unsaved_script_draft_survives_a_crash_and_saving_clears_it() {
+        let dir = project();
+        let root = dir.path();
+        let mut ws = loaded(root);
+        let registry = ws.behavior_registry.clone();
+        ws.documents
+            .get_mut(REL)
+            .unwrap()
+            .set_source(EDITED.to_owned(), &registry);
+        assert!(ws.write_recovery_under(root).is_empty());
+        assert!(sidecar(root).is_file());
+
+        // Studio stops without saving; the next session gets the draft back, still unsaved.
+        let mut next = loaded(root);
+        let doc = &next.documents[REL];
+        assert_eq!(doc.source, EDITED);
+        assert!(doc.is_dirty());
+        assert_eq!(next.recovered_drafts, [REL]);
+        assert_eq!(std::fs::read_to_string(root.join(REL)).unwrap(), ON_DISK);
+
+        next.save_draft_under(root, REL).unwrap();
+        assert!(!sidecar(root).exists());
+        assert_eq!(std::fs::read_to_string(root.join(REL)).unwrap(), EDITED);
+    }
+
+    #[test]
+    fn discarding_a_recovered_draft_returns_to_the_file_and_forgets_it() {
+        let dir = project();
+        let root = dir.path();
+        let mut ws = loaded(root);
+        let registry = ws.behavior_registry.clone();
+        ws.documents
+            .get_mut(REL)
+            .unwrap()
+            .set_source(EDITED.to_owned(), &registry);
+        ws.write_recovery_under(root);
+        let mut next = loaded(root);
+        next.discard_dirty_drafts();
+        assert_eq!(next.documents[REL].source, ON_DISK);
+        assert!(!sidecar(root).exists());
+        assert!(loaded(root).recovered_drafts.is_empty());
+    }
+
+    #[test]
+    fn a_draft_older_than_the_script_or_for_another_script_is_ignored() {
+        let dir = project();
+        let root = dir.path();
+        let body = |asset: &str| {
+            serde_json::to_string(&ScriptRecovery {
+                asset: asset.to_owned(),
+                source: EDITED.to_owned(),
+            })
+            .unwrap()
+        };
+        std::fs::write(sidecar(root), body(REL)).unwrap();
+        // The script was saved (by Studio or another editor) after the draft was written.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(REL))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let ws = loaded(root);
+        assert_eq!(ws.documents[REL].source, ON_DISK);
+        assert!(ws.recovered_drafts.is_empty());
+
+        // A recovery file copied from another script does not apply here.
+        std::fs::write(sidecar(root), body("behaviors/other.pscript")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(sidecar(root))
+            .unwrap()
+            .set_modified(later + Duration::from_secs(60))
+            .unwrap();
+        assert!(loaded(root).recovered_drafts.is_empty());
     }
 }

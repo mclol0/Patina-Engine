@@ -1031,6 +1031,9 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
+    /// Seconds since unsaved script drafts were last written to their recovery files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub script_autosave_timer_secs: f32,
     /// Optional modal dialog (closing via `cancel_modal` preserves `doc` & `undo`).
     pub modal: Option<StudioModal>,
     /// Whether the `Ctrl+P` searchable Command Palette is open.
@@ -1146,6 +1149,8 @@ impl StudioState {
             #[cfg(not(target_arch = "wasm32"))]
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            script_autosave_timer_secs: 0.0,
             modal: None,
             command_palette_open: false,
             command_palette_just_opened: false,
@@ -3435,6 +3440,15 @@ impl StudioState {
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
+        for rel in std::mem::take(&mut self.scripts.recovered_drafts) {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Recovered unsaved edits to script `{rel}` from its autosave. Save to keep \
+                     them, or discard to return to the file on disk."
+                ),
+            );
+        }
         let paused = self.pie.is_some()
             || matches!(
                 self.modal,
@@ -3469,6 +3483,23 @@ impl StudioState {
             }
             for (level, note) in notes {
                 self.log(level, note);
+            }
+        }
+        // Unsaved script drafts get their own recovery files on the same one-minute rhythm.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if paused || !self.scripts.has_dirty_scripts() {
+                self.script_autosave_timer_secs = 0.0;
+            } else {
+                self.script_autosave_timer_secs += dt_secs.max(0.0);
+                if self.script_autosave_timer_secs >= 60.0
+                    && let Some(root) = self.files.project_root.clone()
+                {
+                    self.script_autosave_timer_secs = 0.0;
+                    for failure in self.scripts.write_recovery_under(&root) {
+                        self.log(LogLevel::Warn, failure);
+                    }
+                }
             }
         }
         if !self.undo.is_dirty() || paused {
@@ -5248,6 +5279,7 @@ end
     pub fn force_discard_and_close_tab(&mut self, tab_index: usize) {
         match self.files.open_tabs.get(tab_index).cloned() {
             Some(OpenTabKind::Script { rel_path }) => {
+                self.scripts.forget_recovery(&rel_path);
                 if let Some(doc) = self.scripts.documents.get_mut(&rel_path) {
                     if doc.saved_rev.is_some() {
                         doc.discard_changes();
