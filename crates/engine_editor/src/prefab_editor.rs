@@ -8,34 +8,34 @@ use std::collections::VecDeque;
 pub(crate) struct PrefabDraft {
     pub value: PrefabDocument,
     saved: PrefabDocument,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     existed_on_disk: bool,
     undo: VecDeque<PrefabDocument>,
     redo: Vec<PrefabDocument>,
     last_group: Option<u64>,
     /// The prefab file whose crash-recovery file this draft last wrote.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     recovery: Option<std::path::PathBuf>,
 }
 
 impl PrefabDraft {
     fn new(value: PrefabDocument, existed_on_disk: bool) -> Self {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let _ = existed_on_disk;
         Self {
             saved: value.clone(),
             value,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             existed_on_disk,
             undo: VecDeque::new(),
             redo: Vec::new(),
             last_group: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             recovery: None,
         }
     }
     /// Write the unsaved draft as `file`'s crash-recovery file.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_recovery(&mut self, file: &std::path::Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.value).map_err(|e| e.to_string())?;
         crate::draft_recovery::write(file, text.as_bytes())?;
@@ -45,12 +45,12 @@ impl PrefabDraft {
     /// Remove the crash-recovery file this draft wrote, if any: it was saved, discarded or
     /// moved.
     pub fn forget_recovery(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(file) = self.recovery.take() {
             crate::draft_recovery::remove(&file);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn history(&self) -> (usize, usize) {
         (self.undo.len(), self.redo.len())
     }
@@ -64,7 +64,7 @@ impl PrefabDraft {
         self.redo.clear();
         self.last_group = None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn edit(&mut self, new: PrefabDocument, group: Option<u64>) {
         if self.value == new {
             return;
@@ -116,7 +116,7 @@ impl StudioState {
             .entries
             .get(path)
             .ok_or_else(|| SceneSdkError::Io(format!("Unknown prefab file {path}")))?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(root) = &self.files.project_root {
             let file = root.join(path);
             match std::fs::read_to_string(&file) {
@@ -156,7 +156,7 @@ impl StudioState {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_prefab_draft(&mut self, path: &str) -> Result<(), SceneSdkError> {
         let draft = self
             .prefab_drafts
@@ -196,7 +196,7 @@ impl StudioState {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn draw_tab(
     root: &mut egui::Ui,
     studio: &mut StudioState,
@@ -323,7 +323,7 @@ pub(crate) fn draw_tab(
     });
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::CommandAction;

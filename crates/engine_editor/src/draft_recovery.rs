@@ -3,7 +3,7 @@
 //! written next to the file it edits as `<file>.autosave.json`, the same name map autosaves
 //! use. It is offered back when the file is next opened, and removed when the draft is saved
 //! or discarded.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

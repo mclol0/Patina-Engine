@@ -159,7 +159,7 @@ pub(crate) fn move_player(pie: &mut LivePieRuntime, from: Vec2, to: Vec2, dt: f3
 
 /// Collect authored dialogue in execution order, including both branches of nested conditions.
 /// The span always addresses the actual script literal so edits keep surrounding source intact.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct DialogueLine<'a> {
     pub branch: String,
     pub recipient: &'a str,
@@ -167,7 +167,7 @@ pub(crate) struct DialogueLine<'a> {
     pub literal: Option<engine_script::Span>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn dialogue_lines<'a>(
     cards: &'a [engine_script::ScriptCard],
     branch: &str,

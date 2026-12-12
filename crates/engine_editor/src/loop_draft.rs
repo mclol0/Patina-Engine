@@ -5,19 +5,19 @@ pub(crate) struct LoopDraft {
     undo: std::collections::VecDeque<[u64; 2]>,
     redo: Vec<[u64; 2]>,
     editing: Option<usize>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     frames: u64,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub original: Option<String>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     sidecar: std::path::PathBuf,
     /// Whether this draft wrote a crash-recovery file next to `sidecar`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     recovery_written: bool,
 }
 
 /// Unsaved loop points in a crash-recovery file, in sample frames.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LoopRecovery {
     loop_start_samples: u64,
@@ -25,7 +25,7 @@ struct LoopRecovery {
 }
 
 impl LoopDraft {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(
         range: [u64; 2],
         frames: u64,
@@ -45,7 +45,7 @@ impl LoopDraft {
         }
     }
     /// Write the unsaved loop points as a crash-recovery file next to the audio metadata.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_recovery(&mut self) -> Result<(), String> {
         let body = LoopRecovery {
             loop_start_samples: self.range[0],
@@ -58,14 +58,14 @@ impl LoopDraft {
     }
     /// Remove the crash-recovery file this draft wrote, if any.
     pub fn forget_recovery(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if std::mem::take(&mut self.recovery_written) {
             crate::draft_recovery::remove(&self.sidecar);
         }
     }
     /// Take back loop points that were unsaved when Studio stopped, if a recovery file newer
     /// than the metadata holds a valid loop for this track. Returns whether it did.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn recover(&mut self) -> bool {
         let Some(r) = crate::draft_recovery::read(&self.sidecar, &self.sidecar)
             .and_then(|text| serde_json::from_str::<LoopRecovery>(&text).ok())
@@ -91,7 +91,7 @@ impl LoopDraft {
         self.redo.clear();
         self.editing = None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn edit(&mut self, index: usize, value: u64, dragging: bool) {
         if self.range[index] != value {
             if self.editing != Some(index) {
@@ -105,11 +105,11 @@ impl LoopDraft {
             self.editing = dragging.then_some(index);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn finish_drag(&mut self) {
         self.editing = None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn history(&self) -> (usize, usize) {
         (self.undo.len(), self.redo.len())
     }
@@ -126,12 +126,12 @@ impl LoopDraft {
             .push_back(std::mem::replace(&mut self.range, next));
         Some("Edit loop points".into())
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn relocate(&mut self, audio_path: &std::path::Path) {
         self.forget_recovery();
         self.sidecar = audio_path.with_added_extension("meta.json");
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn validate(&self) -> Result<(), String> {
         if self.range[0] < self.range[1] && self.range[1] <= self.frames {
             Ok(())
@@ -139,7 +139,7 @@ impl LoopDraft {
             Err("Choose a positive loop within the track".into())
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save(&mut self) -> Result<(), String> {
         use std::io::Write;
         self.validate()?;
@@ -169,7 +169,7 @@ impl LoopDraft {
         Ok(())
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn read_optional(path: &std::path::Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(v) => Ok(Some(v)),

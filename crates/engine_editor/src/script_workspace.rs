@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 use engine_scene::{
@@ -472,7 +472,7 @@ impl ScriptDocument {
         self.redo_stack.clear();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn save_under(&mut self, root: &Path) -> Result<(), String> {
         use std::io::Write;
         let path = engine_scene::project_path::confined_join(root, &self.asset_path)
@@ -622,7 +622,7 @@ pub struct ScriptWorkspaceState {
     pub font_size_px: f32,
     /// The project folder drafts were last loaded from or recovered into, where their
     /// crash-recovery files live.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     recovery_root: Option<std::path::PathBuf>,
     /// Scripts whose unsaved draft was restored from a crash-recovery file on load, for Studio
     /// to report. Drained by the caller.
@@ -631,7 +631,7 @@ pub struct ScriptWorkspaceState {
 
 /// A script draft's crash-recovery file, `<script>.autosave.json`, written while the draft is
 /// unsaved and removed when it is saved or discarded.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ScriptRecovery {
     /// Project-relative script path, so a file copied elsewhere is not applied to another.
@@ -642,7 +642,7 @@ struct ScriptRecovery {
 
 /// The recovered source for `rel`, if its recovery file is not older than the script on disk
 /// (or the script is gone) and holds something different from `on_disk`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn read_script_recovery(root: &Path, rel: &str, on_disk: Option<&str>) -> Option<String> {
     let script = engine_scene::project_path::confined_join(root, rel).ok()?;
     let text = crate::draft_recovery::read(&script, &script)?;
@@ -696,7 +696,7 @@ impl ScriptWorkspaceState {
             find_query: String::new(),
             replace_query: String::new(),
             font_size_px: 15.0,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             recovery_root: None,
             recovered_drafts: Vec::new(),
         }
@@ -704,7 +704,7 @@ impl ScriptWorkspaceState {
 
     /// Write a crash-recovery file for every unsaved script draft under `root`. Returns one
     /// message per draft that could not be written.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn write_recovery_under(&mut self, root: &Path) -> Vec<String> {
         self.recovery_root = Some(root.to_path_buf());
         let mut failures = Vec::new();
@@ -731,7 +731,7 @@ impl ScriptWorkspaceState {
 
     /// Remove `rel`'s crash-recovery file: its draft was saved or discarded.
     pub(crate) fn forget_recovery(&self, rel: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         if let Some(path) = self
             .recovery_root
             .as_deref()
@@ -739,7 +739,7 @@ impl ScriptWorkspaceState {
         {
             crate::draft_recovery::remove(&path);
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let _ = rel;
     }
 
@@ -950,7 +950,7 @@ impl ScriptWorkspaceState {
 
     /// Resolves the project root directory beside a `*.scene.json` file:
     /// checks ancestor directories for `patina.project.json`, or strips `scenes` / `Maps` / `maps`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn project_root_for_scene(scene_path: &Path) -> PathBuf {
         let parent = scene_path.parent().unwrap_or_else(|| Path::new("."));
         let mut anc = Some(parent);
@@ -974,7 +974,7 @@ impl ScriptWorkspaceState {
 
     /// Loads `<root>/patina.project.json` if present, updating `self.behavior_registry` & `self.manual_entries`
     /// and returning the parsed `engine_script::ScriptProjectManifest`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_project_manifest_from(
         &mut self,
         root: &Path,
@@ -989,7 +989,7 @@ impl ScriptWorkspaceState {
 
     /// Writes all dirty or scene-referenced `.pscript` drafts (including incomplete work with errors!)
     /// to disk under `project_root_for_scene(scene_path)`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_all_drafts_near(
         &mut self,
         scene_path: &Path,
@@ -999,7 +999,7 @@ impl ScriptWorkspaceState {
     }
 
     /// Saves a named script without changing sibling drafts.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_draft_under(&mut self, root: &Path, rel: &str) -> Result<(), String> {
         self.documents
             .get_mut(rel)
@@ -1007,7 +1007,7 @@ impl ScriptWorkspaceState {
             .save_under(root)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_all_drafts_under(
         &mut self,
         root: &Path,
@@ -1024,7 +1024,7 @@ impl ScriptWorkspaceState {
     }
 
     /// Writes only changed scripts and new files needed by the saved project.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_dirty_drafts_under(
         &mut self,
         root: &Path,
@@ -1046,7 +1046,7 @@ impl ScriptWorkspaceState {
 
     /// Loads any `.pscript` files referenced by `referenced_assets` from `project_root_for_scene(scene_path)`,
     /// preserving invalid/incomplete drafts intact!
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_referenced_drafts_near<'a>(
         &mut self,
         scene_path: &Path,
@@ -1056,7 +1056,7 @@ impl ScriptWorkspaceState {
         self.load_referenced_drafts_from(&root, referenced_assets);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn load_missing_drafts_from(&mut self, root: &Path, paths: &[String]) {
         let missing: Vec<_> = paths
             .iter()
@@ -1068,7 +1068,7 @@ impl ScriptWorkspaceState {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn load_referenced_drafts_from<'a>(
         &mut self,
         root: &Path,
@@ -1097,7 +1097,7 @@ impl ScriptWorkspaceState {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod recovery_tests {
     use super::*;
     use std::time::{Duration, SystemTime};
