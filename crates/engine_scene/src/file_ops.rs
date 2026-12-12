@@ -21,10 +21,16 @@
 //! draft, left unsaved ([`point_prefab_reference`]); every other prefab file in the file list is
 //! rewritten on disk under the same rules, with `PREFAB_*` codes, and the host reloads its prefab
 //! registry from disk.
+//!
+//! The crash-recovery copies of maps and prefabs (`<file>.autosave.json`) are re-pointed too,
+//! on disk by every host, and only while they would be offered back: a map's whenever it exists,
+//! a prefab's while [`crate::document::draft_recovery_is_current`] holds. A prefab copy that is
+//! offered stays offered: after its prefab file is rewritten it is kept no older than the file.
+//! One that is not offered is never touched and never blocks the rename (`RECOVERY_*` codes).
 use crate::command_bus::SceneEdit;
 use crate::project_files::{
     DiskRewrite, FileUndoRecord, MapReferences, PrefabReferences, ProjectExplorerState,
-    ProjectFileEntry, ProjectItemKind, ScriptReferences,
+    ProjectFileEntry, ProjectItemKind, RecoveryReferences, ScriptReferences,
 };
 use crate::{
     ComponentRegistry, PrefabDocument, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
@@ -56,6 +62,13 @@ pub const PREFAB_UNREADABLE: &str = "project.references.prefab_unreadable";
 pub const PREFAB_UNPARSEABLE: &str = "project.references.prefab_unparseable";
 /// A prefab changed on disk after it was read for the operation.
 pub const PREFAB_CHANGED: &str = "project.references.prefab_changed";
+/// A map's recovery copy that would be offered back could not be read.
+pub const RECOVERY_UNREADABLE: &str = "project.references.recovery_unreadable";
+/// A recovery copy that would be offered back mentions the script but is not a map or prefab
+/// this build can read (it does not parse, or comes from a newer schema).
+pub const RECOVERY_UNPARSEABLE: &str = "project.references.recovery_unparseable";
+/// A recovery copy changed on disk after it was read for the operation.
+pub const RECOVERY_CHANGED: &str = "project.references.recovery_changed";
 
 /// The JSON pointer of a prefab's own script reference.
 #[cfg(not(target_family = "wasm"))]
@@ -305,19 +318,17 @@ pub fn rename_or_move<H: ProjectFileHost + ?Sized>(
         return Ok(new_norm);
     }
     let old_entry = check_relocate(host, &old_norm, &new_norm)?;
-    let disk = if old_entry.kind == ProjectItemKind::Script {
-        let mut disk = plan_rewrites(host, &old_norm, &new_norm, None)?;
-        disk.extend(plan_prefab_rewrites(host, &old_norm, &new_norm, None)?);
-        disk
+    let (disk, keep) = if old_entry.kind == ProjectItemKind::Script {
+        plan_disk(host, &old_norm, &new_norm, None)?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    write_rewrites(host, &disk)?;
+    write_rewrites(host, &disk, &keep)?;
     let (moved_disk, held) =
         match relocate_entry(host, &old_norm, &new_norm, &old_entry, None, None) {
             Ok(done) => done,
             Err(error) => {
-                put_back(&disk);
+                put_back(&disk, &keep);
                 return Err(error);
             }
         };
@@ -329,9 +340,31 @@ pub fn rename_or_move<H: ProjectFileHost + ?Sized>(
             new_rel: new_norm.clone(),
             references: found.maps,
             prefabs: found.prefabs,
+            recovery: found.recovery,
             moved_disk,
         });
     Ok(new_norm)
+}
+
+/// Every file renaming script `from` to `to` rewrites on disk, read and checked before any is
+/// written: the maps and prefabs the host does not hold, then the recovery copies; and the
+/// prefab recovery copies to keep current. With `undo`, the files the rename recorded.
+fn plan_disk<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    from: &str,
+    to: &str,
+    undo: Option<(&[MapReferences], &[PrefabReferences], &[RecoveryReferences])>,
+) -> Result<(Vec<FileRewrite>, Vec<Keep>), SceneSdkError> {
+    let mut disk = plan_rewrites(host, from, to, undo.map(|u| u.0))?;
+    disk.extend(plan_prefab_rewrites(host, from, to, undo.map(|u| u.1))?);
+    let rewritten: Vec<String> = disk
+        .iter()
+        .filter(|r| r.prefab)
+        .map(|r| r.path.clone())
+        .collect();
+    let (copies, keep) = plan_recovery_rewrites(host, from, to, undo.map(|u| u.2), &rewritten)?;
+    disk.extend(copies);
+    Ok((disk, keep))
 }
 
 /// What a rename or its undo re-pointed: the files `held` in memory and those rewritten on
@@ -343,7 +376,9 @@ fn recorded<H: ProjectFileHost + ?Sized>(
 ) -> ScriptReferences {
     let mut reload = false;
     for rewrite in disk {
-        if rewrite.prefab {
+        if rewrite.of.is_some() {
+            held.recovery.push(rewrite.into_recovery_references());
+        } else if rewrite.prefab {
             reload = true;
             held.prefabs.push(rewrite.into_prefab_references());
         } else {
@@ -355,6 +390,7 @@ fn recorded<H: ProjectFileHost + ?Sized>(
     }
     held.maps.sort_by(|a, b| a.map.cmp(&b.map));
     held.prefabs.sort_by(|a, b| a.prefab.cmp(&b.prefab));
+    held.recovery.sort_by(|a, b| a.recovery.cmp(&b.recovery));
     held
 }
 
@@ -378,6 +414,7 @@ pub fn preview_references<H: ProjectFileHost + ?Sized>(
             .filter(|(_, uses)| *uses)
             .map(|(prefab, _)| PrefabReferences { prefab, disk: None })
             .collect(),
+        recovery: Vec::new(),
     };
     if host
         .files()
@@ -385,11 +422,10 @@ pub fn preview_references<H: ProjectFileHost + ?Sized>(
         .get(old)
         .is_some_and(|e| e.kind == ProjectItemKind::Script)
     {
-        for rewrite in plan_rewrites(host, old, new, None)?
-            .into_iter()
-            .chain(plan_prefab_rewrites(host, old, new, None)?)
-        {
-            if rewrite.prefab {
+        for rewrite in plan_disk(host, old, new, None)?.0 {
+            if rewrite.of.is_some() {
+                found.recovery.push(rewrite.into_recovery_references());
+            } else if rewrite.prefab {
                 found.prefabs.push(rewrite.into_prefab_references());
             } else {
                 found.maps.push(rewrite.into_references());
@@ -398,6 +434,7 @@ pub fn preview_references<H: ProjectFileHost + ?Sized>(
     }
     found.maps.sort_by(|a, b| a.map.cmp(&b.map));
     found.prefabs.sort_by(|a, b| a.prefab.cmp(&b.prefab));
+    found.recovery.sort_by(|a, b| a.recovery.cmp(&b.recovery));
     Ok(found)
 }
 
@@ -429,7 +466,35 @@ struct FileRewrite {
     read: String,
     write: String,
     entities: Vec<u64>,
+    /// The document is a prefab (a prefab file, or a prefab's recovery copy).
     prefab: bool,
+    /// For a recovery copy, the map or prefab it recovers.
+    of: Option<String>,
+}
+
+/// A prefab's recovery copy that is offered back and must stay so: after its prefab file is
+/// rewritten, it is kept no older than the file ([`keep_current`]).
+#[derive(Debug)]
+#[cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser has no project files to rewrite")
+)]
+struct Keep {
+    copy: String,
+    copy_full: std::path::PathBuf,
+    file_full: std::path::PathBuf,
+}
+
+/// What kind of file a reference error names.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser has no project files to rewrite")
+)]
+enum Doc {
+    Map,
+    Prefab,
+    Recovery,
 }
 
 impl FileRewrite {
@@ -453,29 +518,57 @@ impl FileRewrite {
             }),
         }
     }
+
+    fn into_recovery_references(self) -> RecoveryReferences {
+        RecoveryReferences {
+            recovery: self.path,
+            file: self.of.unwrap_or_default(),
+            entities: self.entities,
+            disk: DiskRewrite {
+                before: self.read,
+                after: self.write,
+            },
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn doc(&self) -> Doc {
+        if self.of.is_some() {
+            Doc::Recovery
+        } else if self.prefab {
+            Doc::Prefab
+        } else {
+            Doc::Map
+        }
+    }
 }
 
-/// The structured error for map or prefab `path`.
+/// The structured error for the map, prefab or recovery copy at `path`.
 #[cfg(not(target_family = "wasm"))]
-fn file_error(prefab: bool, code: &'static str, path: &str, reason: String) -> SceneSdkError {
-    if prefab {
-        SceneSdkError::PrefabReference {
+fn file_error(doc: Doc, code: &'static str, path: &str, reason: String) -> SceneSdkError {
+    let path = path.to_owned();
+    match doc {
+        Doc::Map => SceneSdkError::MapReference {
             code,
-            prefab: path.to_owned(),
+            map: path,
             reason,
-        }
-    } else {
-        SceneSdkError::MapReference {
+        },
+        Doc::Prefab => SceneSdkError::PrefabReference {
             code,
-            map: path.to_owned(),
+            prefab: path,
             reason,
-        }
+        },
+        Doc::Recovery => SceneSdkError::RecoveryReference {
+            code,
+            recovery: path,
+            reason,
+        },
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn map_error(code: &'static str, map: &str, reason: String) -> SceneSdkError {
-    file_error(false, code, map, reason)
+    file_error(Doc::Map, code, map, reason)
 }
 
 /// Whether `prefab`'s own `patina.behavior.asset` is `script`: what a rename re-points.
@@ -669,6 +762,7 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
                 write: rewrite.before.clone(),
                 entities: recorded.map(|m| m.entities.clone()).unwrap_or_default(),
                 prefab: false,
+                of: None,
             });
             continue;
         }
@@ -712,6 +806,7 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
             write,
             entities,
             prefab: false,
+            of: None,
         });
     }
     Ok(plans)
@@ -757,7 +852,7 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
         }
         let full = || {
             crate::project_path::confined_join(&root, &prefab)
-                .map_err(|reason| file_error(true, PREFAB_UNREADABLE, &prefab, reason))
+                .map_err(|reason| file_error(Doc::Prefab, PREFAB_UNREADABLE, &prefab, reason))
         };
         let text = match read_map(&root, &prefab) {
             Ok(Some(text)) => text,
@@ -765,7 +860,7 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
             Err(why) => {
                 return Err(refuse_file(
                     host,
-                    true,
+                    Doc::Prefab,
                     PREFAB_UNREADABLE,
                     &prefab,
                     format!(
@@ -785,6 +880,7 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
                 write: rewrite.before.clone(),
                 entities: Vec::new(),
                 prefab: true,
+                of: None,
             });
             continue;
         }
@@ -794,7 +890,7 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
             Err(error) => {
                 return Err(refuse_file(
                     host,
-                    true,
+                    Doc::Prefab,
                     PREFAB_UNPARSEABLE,
                     &prefab,
                     format!(
@@ -809,7 +905,7 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
         let write = rewrite_text(&text, from, to, &[PREFAB_REFERENCE.to_owned()]).map_err(|why| {
             refuse_file(
                 host,
-                true,
+                Doc::Prefab,
                 MAP_REFERENCE_NOT_LOCATED,
                 &prefab,
                 format!(
@@ -824,9 +920,210 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
             write,
             entities: Vec::new(),
             prefab: true,
+            of: None,
         });
     }
     Ok(plans)
+}
+
+/// The recovery copies of maps and prefabs whose references to `from` must be re-pointed at
+/// `to`, and the prefab copies to keep current because their prefab file (in
+/// `rewritten_prefabs`) is rewritten. Only copies that would be offered back are read: a map's
+/// whenever it exists, a prefab's while [`crate::document::draft_recovery_is_current`] holds. A
+/// prefab copy that is not offered is ignored, as Studio ignores it. Every host rewrites them,
+/// held or not: a recovery copy is a file, never a document held in memory.
+#[cfg(not(target_family = "wasm"))]
+fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    from: &str,
+    to: &str,
+    undo: Option<&[RecoveryReferences]>,
+    rewritten_prefabs: &[String],
+) -> Result<(Vec<FileRewrite>, Vec<Keep>), SceneSdkError> {
+    let Some(root) = host.files().project_root.clone() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let is_prefab = |rel: &str| rel.to_ascii_lowercase().ends_with(".prefab.json");
+    let mut files: Vec<(String, Option<&RecoveryReferences>)> = match undo {
+        Some(recorded) => recorded.iter().map(|r| (r.file.clone(), Some(r))).collect(),
+        None => host
+            .files()
+            .entries
+            .values()
+            .filter(|e| {
+                matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Prefab)
+                    && !e.is_missing
+            })
+            .map(|e| (e.rel_path.clone(), None))
+            .collect(),
+    };
+    // A rewritten prefab whose copy was not recorded is still kept current.
+    for prefab in rewritten_prefabs {
+        if !files.iter().any(|(f, _)| f == prefab) {
+            files.push((prefab.clone(), None));
+        }
+    }
+    let doing = if undo.is_some() {
+        format!("Not undoing the move of `{to}`")
+    } else {
+        format!("Not moving `{from}`")
+    };
+    let mut plans = Vec::new();
+    let mut keep = Vec::new();
+    for (file, recorded) in files {
+        let prefab = is_prefab(&file);
+        let copy = format!("{file}.autosave.json");
+        let join = |rel: &str| {
+            crate::project_path::confined_join(&root, rel)
+                .map_err(|reason| file_error(Doc::Recovery, RECOVERY_UNREADABLE, &copy, reason))
+        };
+        let (copy_full, file_full) = (join(&copy)?, join(&file)?);
+        let text = if prefab {
+            if !crate::document::draft_recovery_is_current(&file_full, &file_full) {
+                continue;
+            }
+            match std::fs::read_to_string(&copy_full) {
+                Ok(text) => text,
+                Err(_) => continue, // Studio does not offer a copy it cannot read.
+            }
+        } else {
+            if !copy_full.exists() {
+                continue; // What Studio checks before offering a map's copy.
+            }
+            match read_map(&root, &copy) {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(why) => {
+                    return Err(refuse_file(
+                        host,
+                        Doc::Recovery,
+                        RECOVERY_UNREADABLE,
+                        &copy,
+                        format!(
+                            "{doing}: the recovery copy `{copy}` of `{file}` cannot be read ({why}), so its references to `{from}` cannot be re-pointed. Recover or remove it, then try again."
+                        ),
+                    ));
+                }
+            }
+        };
+        if prefab && rewritten_prefabs.contains(&file) {
+            keep.push(Keep {
+                copy: copy.clone(),
+                copy_full: copy_full.clone(),
+                file_full: file_full.clone(),
+            });
+        }
+        if undo.is_some() && recorded.is_none() {
+            continue; // Only kept current.
+        }
+        // Nothing changed in the copy since the rename wrote it: put its text back.
+        if let Some(rewrite) = recorded
+            && rewrite.disk.after == text
+        {
+            plans.push(FileRewrite {
+                path: copy,
+                full: copy_full,
+                read: text,
+                write: rewrite.disk.before.clone(),
+                entities: rewrite.entities.clone(),
+                prefab,
+                of: Some(file),
+            });
+            continue;
+        }
+        let unparseable = |host: &mut H, error: SceneSdkError| {
+            refuse_file(
+                host,
+                Doc::Recovery,
+                RECOVERY_UNPARSEABLE,
+                &copy,
+                format!(
+                    "{doing}: the recovery copy `{copy}` of `{file}` mentions `{from}` but cannot be read by this Patina ({error}), so it is not rewritten. Recover or remove it, then try again."
+                ),
+            )
+        };
+        let (entities, pointers): (Vec<u64>, Vec<String>) = if prefab {
+            match PrefabDocument::from_json(&text) {
+                Ok(doc) if prefab_uses_script(&doc, from) => {
+                    (Vec::new(), vec![PREFAB_REFERENCE.to_owned()])
+                }
+                Ok(_) => continue,
+                Err(_) if !mentions(&text, from) => continue,
+                Err(error) => return Err(unparseable(host, error)),
+            }
+        } else {
+            match SceneDocument::from_json(&text) {
+                Ok(doc) => {
+                    let ids: Vec<u64> = script_reference_targets(&doc, from)
+                        .into_iter()
+                        .filter(|id| recorded.is_none_or(|r| r.entities.contains(id)))
+                        .collect();
+                    let pointers = ids.iter().map(|&id| reference_pointer(id)).collect();
+                    (ids, pointers)
+                }
+                Err(_) if !mentions(&text, from) => continue,
+                Err(error) => return Err(unparseable(host, error)),
+            }
+        };
+        if pointers.is_empty() {
+            continue;
+        }
+        let write = rewrite_text(&text, from, to, &pointers).map_err(|why| {
+            refuse_file(
+                host,
+                Doc::Recovery,
+                MAP_REFERENCE_NOT_LOCATED,
+                &copy,
+                format!(
+                    "{doing}: in the recovery copy `{copy}`, {why}. Recover it and set the script by hand, or remove it, then try again."
+                ),
+            )
+        })?;
+        plans.push(FileRewrite {
+            path: copy,
+            full: copy_full,
+            read: text,
+            write,
+            entities,
+            prefab,
+            of: Some(file),
+        });
+    }
+    Ok((plans, keep))
+}
+
+/// Keep each prefab recovery copy in `keep` no older than its prefab file, so one that was
+/// offered back before the files were written still is. Changes no bytes.
+#[cfg(not(target_family = "wasm"))]
+fn keep_current(keep: &[Keep]) -> Result<(), (String, String)> {
+    for k in keep {
+        let Ok(file_time) = std::fs::metadata(&k.file_full).and_then(|m| m.modified()) else {
+            continue;
+        };
+        let Ok(copy_time) = std::fs::symlink_metadata(&k.copy_full).and_then(|m| m.modified())
+        else {
+            continue; // Gone meanwhile: nothing left to offer.
+        };
+        if copy_time < file_time {
+            std::fs::File::options()
+                .write(true)
+                .open(&k.copy_full)
+                .and_then(|f| f.set_modified(file_time))
+                .map_err(|e| (k.copy.clone(), e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
+    _host: &mut H,
+    _from: &str,
+    _to: &str,
+    _undo: Option<&[RecoveryReferences]>,
+    _rewritten_prefabs: &[String],
+) -> Result<(Vec<FileRewrite>, Vec<Keep>), SceneSdkError> {
+    Ok((Vec::new(), Vec::new()))
 }
 
 #[cfg(target_family = "wasm")]
@@ -856,19 +1153,19 @@ fn refuse_map<H: ProjectFileHost + ?Sized>(
     map: &str,
     reason: String,
 ) -> SceneSdkError {
-    refuse_file(host, false, code, map, reason)
+    refuse_file(host, Doc::Map, code, map, reason)
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn refuse_file<H: ProjectFileHost + ?Sized>(
     host: &mut H,
-    prefab: bool,
+    doc: Doc,
     code: &'static str,
     path: &str,
     reason: String,
 ) -> SceneSdkError {
     host.refused(reason.clone());
-    file_error(prefab, code, path, reason)
+    file_error(doc, code, path, reason)
 }
 
 /// Write `plans`, each only while its file still holds the text it was planned from. On a
@@ -877,14 +1174,15 @@ fn refuse_file<H: ProjectFileHost + ?Sized>(
 fn write_rewrites<H: ProjectFileHost + ?Sized>(
     host: &mut H,
     plans: &[FileRewrite],
+    keep: &[Keep],
 ) -> Result<(), SceneSdkError> {
     use std::io::Write;
     for (done, plan) in plans.iter().enumerate() {
         let root = host.files().project_root.clone().unwrap_or_default();
-        let (noun, changed) = if plan.prefab {
-            ("prefab", PREFAB_CHANGED)
-        } else {
-            ("map", MAP_CHANGED)
+        let (noun, changed) = match plan.doc() {
+            Doc::Map => ("map", MAP_CHANGED),
+            Doc::Prefab => ("prefab", PREFAB_CHANGED),
+            Doc::Recovery => ("recovery copy", RECOVERY_CHANGED),
         };
         let failure = match read_map(&root, &plan.path) {
             Ok(Some(now)) if now == plan.read => {
@@ -912,15 +1210,27 @@ fn write_rewrites<H: ProjectFileHost + ?Sized>(
             )),
         };
         if let Some((code, what)) = failure {
-            let restored = put_back(&plans[..done]);
+            let restored = put_back(&plans[..done], keep);
             return Err(refuse_file(
                 host,
-                plan.prefab,
+                plan.doc(),
                 code,
                 &plan.path,
                 format!("Nothing was moved: {what}. {restored}Try again."),
             ));
         }
+    }
+    if let Err((copy, why)) = keep_current(keep) {
+        let restored = put_back(plans, keep);
+        return Err(refuse_file(
+            host,
+            Doc::Recovery,
+            MAP_WRITE_FAILED,
+            &copy,
+            format!(
+                "Nothing was moved: the recovery copy `{copy}` could not be kept as recent as its prefab ({why}). {restored}Try again."
+            ),
+        ));
     }
     Ok(())
 }
@@ -929,14 +1239,16 @@ fn write_rewrites<H: ProjectFileHost + ?Sized>(
 fn write_rewrites<H: ProjectFileHost + ?Sized>(
     _host: &mut H,
     _plans: &[FileRewrite],
+    _keep: &[Keep],
 ) -> Result<(), SceneSdkError> {
     Ok(())
 }
 
 /// Put back the files `written` changed, last first, each only while it still holds what was
-/// written. Says which could not be put back.
+/// written, then keep the prefab recovery copies in `keep` current again. Says which could not
+/// be put back.
 #[cfg(not(target_family = "wasm"))]
-fn put_back(written: &[FileRewrite]) -> String {
+fn put_back(written: &[FileRewrite], keep: &[Keep]) -> String {
     let mut left = Vec::new();
     for plan in written.iter().rev() {
         use std::io::Write;
@@ -950,6 +1262,9 @@ fn put_back(written: &[FileRewrite]) -> String {
             left.push(format!("`{}`", plan.path));
         }
     }
+    if let Err((copy, _)) = keep_current(keep) {
+        left.push(format!("`{copy}` (now older than its prefab)"));
+    }
     if left.is_empty() {
         String::new()
     } else {
@@ -961,7 +1276,7 @@ fn put_back(written: &[FileRewrite]) -> String {
 }
 
 #[cfg(target_family = "wasm")]
-fn put_back(_written: &[FileRewrite]) -> String {
+fn put_back(_written: &[FileRewrite], _keep: &[Keep]) -> String {
     String::new()
 }
 
@@ -1012,7 +1327,14 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
     } else {
         Vec::new()
     };
-    Ok((moved_disk, ScriptReferences { maps, prefabs }))
+    Ok((
+        moved_disk,
+        ScriptReferences {
+            maps,
+            prefabs,
+            recovery: Vec::new(),
+        },
+    ))
 }
 
 /// Check that `rel` can go to Trash without changing anything. Returns its entry.
@@ -1160,6 +1482,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
             new_rel,
             references,
             prefabs,
+            recovery,
             moved_disk,
         } => {
             // The maps and prefabs not held now are planned and written first, then the file
@@ -1176,14 +1499,13 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                     ))
                 })
                 .and_then(|entry| {
-                    let mut disk = plan_rewrites(host, &new_rel, &old_rel, Some(&references))?;
-                    disk.extend(plan_prefab_rewrites(
+                    let (disk, keep) = plan_disk(
                         host,
                         &new_rel,
                         &old_rel,
-                        Some(&prefabs),
-                    )?);
-                    write_rewrites(host, &disk)?;
+                        Some((&references, &prefabs, &recovery)),
+                    )?;
+                    write_rewrites(host, &disk, &keep)?;
                     match relocate_entry(
                         host,
                         &new_rel,
@@ -1197,7 +1519,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                             Ok(())
                         }
                         Err(error) => {
-                            put_back(&disk);
+                            put_back(&disk, &keep);
                             Err(error)
                         }
                     }
@@ -1210,6 +1532,7 @@ pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>,
                         new_rel,
                         references,
                         prefabs,
+                        recovery,
                         moved_disk,
                     });
                 return Err(error);
@@ -1519,7 +1842,7 @@ mod tests {
         assert_eq!(plans.len(), 2);
         let edited = text.replace("\"Test\"", "\"Edited meanwhile\"");
         std::fs::write(root.join("scenes/b.scene.json"), &edited).unwrap();
-        match write_rewrites(&mut host, &plans) {
+        match write_rewrites(&mut host, &plans, &[]) {
             Err(SceneSdkError::MapReference { code, map, .. }) => {
                 assert_eq!((code, map.as_str()), (MAP_CHANGED, "scenes/b.scene.json"));
             }
@@ -1567,7 +1890,7 @@ mod tests {
         );
         let edited = prefab_text.replace("\"Kit\"", "\"Edited meanwhile\"");
         std::fs::write(root.join("prefabs/kit.prefab.json"), &edited).unwrap();
-        match write_rewrites(&mut host, &plans) {
+        match write_rewrites(&mut host, &plans, &[]) {
             Err(SceneSdkError::PrefabReference { code, prefab, .. }) => {
                 assert_eq!(
                     (code, prefab.as_str()),
@@ -1579,5 +1902,80 @@ mod tests {
         let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
         assert_eq!(read("scenes/a.scene.json"), map, "put back");
         assert_eq!(read("prefabs/kit.prefab.json"), edited, "left as it is now");
+    }
+
+    /// A recovery copy that changes on disk after it was read refuses with its own code, and
+    /// everything already written is put back: maps, prefabs and recovery copies are written as
+    /// one operation. A prefab's copy that was offered back still is, after the rename's writes
+    /// and after they are put back.
+    #[test]
+    fn a_recovery_copy_changed_meanwhile_refuses_puts_everything_back_and_stays_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        let (map_rel, kit_rel) = ("scenes/a.scene.json", "prefabs/kit.prefab.json");
+        let (map_copy, kit_copy) = (
+            "scenes/a.scene.json.autosave.json",
+            "prefabs/kit.prefab.json.autosave.json",
+        );
+        let map = map_text();
+        let mut prefab = crate::PrefabDocument::new("kit", "Kit", "Props");
+        prefab
+            .components
+            .insert("patina.behavior".into(), json!({"asset": OLD}));
+        let prefab_text = prefab.to_json_pretty().unwrap();
+        let draft_text = prefab_text.replace("\"Kit\"", "\"Kit draft\"");
+        let mut files = ProjectExplorerState::new_with_sample();
+        files.entries.clear();
+        files.project_root = Some(root.clone());
+        let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+        write(map_rel, &map);
+        write(kit_rel, &prefab_text);
+        write(map_copy, &map);
+        write(kit_copy, &draft_text);
+        files.register_map_entry(map_rel);
+        files.register_prefab_entry(kit_rel, Some("kit".into()));
+        let mut host = Host {
+            files,
+            banners: Vec::new(),
+        };
+        let offered = || {
+            let kit = root.join(kit_rel);
+            crate::document::draft_recovery_is_current(&kit, &kit)
+        };
+        assert!(offered());
+        let (plans, keep) = plan_disk(&mut host, OLD, NEW, None).unwrap();
+        let paths: Vec<&str> = plans.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, [map_rel, kit_rel, kit_copy, map_copy]);
+        assert_eq!(keep.len(), 1);
+        // Only the reference changes in each copy.
+        let pointed = |t: &str| t.replace(&format!("\"{OLD}\""), &format!("\"{NEW}\""));
+        assert_eq!(plans[2].write, pointed(&draft_text));
+        // A map's copy changes exactly as its map does: references only, not the name using
+        // the same text.
+        assert_eq!(plans[3].write, plans[0].write);
+        let map_written = plans[0].write.clone();
+        let meanwhile = format!("{map} ");
+        write(map_copy, &meanwhile);
+        match write_rewrites(&mut host, &plans, &keep) {
+            Err(SceneSdkError::RecoveryReference { code, recovery, .. }) => {
+                assert_eq!((code, recovery.as_str()), (RECOVERY_CHANGED, map_copy));
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(read(map_rel), map, "put back");
+        assert_eq!(read(kit_rel), prefab_text, "put back");
+        assert_eq!(read(kit_copy), draft_text, "put back");
+        assert_eq!(read(map_copy), meanwhile, "left as it is now");
+        assert!(offered(), "the prefab's copy is still offered");
+        // With nothing changed meanwhile, the rename writes them all and the copy stays offered.
+        write(map_copy, &map);
+        let (plans, keep) = plan_disk(&mut host, OLD, NEW, None).unwrap();
+        write_rewrites(&mut host, &plans, &keep).unwrap();
+        assert_eq!(read(kit_copy), pointed(&draft_text));
+        assert_eq!(read(map_copy), map_written);
+        assert!(offered());
     }
 }

@@ -77,6 +77,18 @@ pub enum SceneSdkError {
         /// What was found and what to do about it.
         reason: String,
     },
+    /// A crash-recovery copy of a map or prefab whose script references a file operation must
+    /// re-point could not be rewritten (`crate::file_ops`); nothing was changed.
+    #[error("{reason}")]
+    RecoveryReference {
+        /// Stable code, one of `crate::file_ops`'s `RECOVERY_*` constants, or the shared
+        /// `MAP_REFERENCE_NOT_LOCATED` / `MAP_WRITE_FAILED`.
+        code: &'static str,
+        /// Project-relative path of the recovery copy (`<file>.autosave.json`).
+        recovery: String,
+        /// What was found and what to do about it.
+        reason: String,
+    },
 }
 
 /// Schema and semantic validation for a structured JSON property.

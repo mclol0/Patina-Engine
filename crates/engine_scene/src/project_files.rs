@@ -204,6 +204,20 @@ pub struct PrefabReferences {
     pub disk: Option<DiskRewrite>,
 }
 
+/// A crash-recovery copy (`<file>.autosave.json`) of a map or prefab that a script rename
+/// rewrote on disk. Recovery copies are files, never held in memory, so every host rewrites them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReferences {
+    /// Project-relative path of the recovery copy.
+    pub recovery: String,
+    /// Project-relative path of the map or prefab it recovers.
+    pub file: String,
+    /// For a map's copy, the entities re-pointed, in id order; empty for a prefab's.
+    pub entities: Vec<u64>,
+    /// The copy's text before and after.
+    pub disk: DiskRewrite,
+}
+
 /// Everything a script rename re-points, each in path order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptReferences {
@@ -211,6 +225,8 @@ pub struct ScriptReferences {
     pub maps: Vec<MapReferences>,
     /// The prefabs.
     pub prefabs: Vec<PrefabReferences>,
+    /// The recovery copies of maps and prefabs.
+    pub recovery: Vec<RecoveryReferences>,
 }
 
 /// Reversible file-explorer operation record (`Undo` restores disk file, tree entry, tab, and references).
@@ -236,6 +252,8 @@ pub enum FileUndoRecord {
         references: Vec<MapReferences>,
         /// The prefabs whose own `patina.behavior.asset` was re-pointed, in path order.
         prefabs: Vec<PrefabReferences>,
+        /// The recovery copies of maps and prefabs re-pointed, in path order.
+        recovery: Vec<RecoveryReferences>,
         /// Whether a file was moved on disk under `project_root`.
         moved_disk: bool,
     },

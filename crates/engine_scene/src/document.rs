@@ -777,6 +777,32 @@ pub fn autosave_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Largest draft recovery file (a prefab's, a script's or loop points') read back, in bytes.
+/// Drafts are small text; a larger file is ignored.
+pub const MAX_DRAFT_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Whether the draft recovery file of `file` (at [`autosave_path_for`]) is offered back: a
+/// regular file of at most [`MAX_DRAFT_RECOVERY_BYTES`] that is not older than `reference` (the
+/// file it recovers, or what was last saved from it). A missing `reference` does not make it
+/// stale. A map's recovery copy has no such rule: it is offered whenever it exists.
+#[cfg(not(target_family = "wasm"))]
+pub fn draft_recovery_is_current(file: &Path, reference: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(autosave_path_for(file)) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_DRAFT_RECOVERY_BYTES {
+        return false;
+    }
+    let reference_time = std::fs::metadata(reference)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    match (reference_time, meta.modified()) {
+        // Saved after this draft was written.
+        (Some(reference_time), Ok(written)) => written >= reference_time,
+        _ => true,
+    }
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod disk_tests {
     use super::*;

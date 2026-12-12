@@ -8,9 +8,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Largest recovery file read back. Drafts are small text; anything bigger is not ours.
-pub(crate) const MAX_RECOVERY_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Where the recovery file for `file` lives.
 pub(crate) fn path_for(file: &Path) -> PathBuf {
     engine_scene::document::autosave_path_for(file)
@@ -31,21 +28,13 @@ pub(crate) fn remove(file: &Path) {
 /// The text of `file`'s recovery file, if there is a regular one of a sane size that is not
 /// older than `reference` (the file it recovers, or what was last saved from it). A missing
 /// `reference` does not make it stale.
+/// The rule is `engine_scene::document::draft_recovery_is_current`, which a script rename uses
+/// too, so re-pointing a recovery file never changes whether it is offered.
 pub(crate) fn read(file: &Path, reference: &Path) -> Option<String> {
-    let sidecar = path_for(file);
-    let meta = std::fs::symlink_metadata(&sidecar).ok()?;
-    if !meta.is_file() || meta.len() > MAX_RECOVERY_BYTES {
+    if !engine_scene::document::draft_recovery_is_current(file, reference) {
         return None;
     }
-    let reference_time = std::fs::metadata(reference)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    if let (Some(reference_time), Ok(written)) = (reference_time, meta.modified())
-        && written < reference_time
-    {
-        return None; // Saved after this draft was written.
-    }
-    std::fs::read_to_string(&sidecar).ok()
+    std::fs::read_to_string(path_for(file)).ok()
 }
 
 #[cfg(test)]

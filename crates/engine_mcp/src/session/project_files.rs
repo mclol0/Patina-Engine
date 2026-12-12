@@ -101,6 +101,20 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["prefab"] = json!(prefab);
             out
         }
+        SceneSdkError::RecoveryReference {
+            code,
+            recovery,
+            reason,
+        } => {
+            let mut out = failure(
+                code,
+                reason,
+                path,
+                "Recover or remove the recovery copy named in `recovery`, then retry; nothing was changed.",
+            );
+            out["recovery"] = json!(recovery);
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,
@@ -118,8 +132,12 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
 
 /// What a rename re-points, for the result: the open map's entities as `references` (as
 /// before), every map with its entities and whether it is rewritten on disk, and every prefab
-/// with whether it is rewritten on disk (MCP holds no prefab drafts, so always).
-fn listed(open_map: &str, found: &ScriptReferences) -> (Vec<String>, Vec<Value>, Vec<Value>) {
+/// with whether it is rewritten on disk (MCP holds no prefab drafts, so always), and every
+/// recovery copy rewritten (always on disk) with the map or prefab it recovers.
+fn listed(
+    open_map: &str,
+    found: &ScriptReferences,
+) -> (Vec<String>, Vec<Value>, Vec<Value>, Vec<Value>) {
     let maps = &found.maps;
     let ids = |m: &MapReferences| m.entities.iter().map(u64::to_string).collect::<Vec<_>>();
     let open = maps
@@ -136,7 +154,12 @@ fn listed(open_map: &str, found: &ScriptReferences) -> (Vec<String>, Vec<Value>,
         .iter()
         .map(|p| json!({"prefab": p.prefab, "on_disk": p.disk.is_some()}))
         .collect();
-    (open, all, prefabs)
+    let recovery = found
+        .recovery
+        .iter()
+        .map(|r| json!({"recovery": r.recovery, "file": r.file}))
+        .collect();
+    (open, all, prefabs, recovery)
 }
 
 fn required<'a>(value: Option<&'a String>, name: &str) -> Result<&'a str, Value> {
@@ -349,19 +372,21 @@ impl Session {
                         Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
                             references,
                             prefabs,
+                            recovery,
                             ..
                         }) => ScriptReferences {
                             maps: references.clone(),
                             prefabs: prefabs.clone(),
+                            recovery: recovery.clone(),
                         },
                         _ => ScriptReferences::default(),
                     }
                 };
-                let (refs, maps, prefabs) = listed(&open_map, &found);
+                let (refs, maps, prefabs, recovery) = listed(&open_map, &found);
                 (
                     "Move or rename file",
                     json!({"path": old, "new_path": new, "references": refs, "maps": maps,
-                        "prefabs": prefabs}),
+                        "prefabs": prefabs, "recovery": recovery}),
                 )
             }
             Op::Trash => {

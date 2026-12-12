@@ -5709,9 +5709,10 @@ end
         if let Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
             references,
             prefabs,
+            recovery,
             ..
         }) = self.files.file_undo_stack.last()
-            && !(references.is_empty() && prefabs.is_empty())
+            && !(references.is_empty() && prefabs.is_empty() && recovery.is_empty())
         {
             let how = |disk: bool| if disk { "rewritten on disk" } else { "unsaved" };
             let maps: Vec<String> = references
@@ -5728,6 +5729,11 @@ end
                     prefabs
                         .iter()
                         .map(|p| format!("prefab `{}` ({})", p.prefab, how(p.disk.is_some()))),
+                )
+                .chain(
+                    recovery
+                        .iter()
+                        .map(|r| format!("recovery copy `{}` (rewritten on disk)", r.recovery)),
                 )
                 .collect();
             self.log(
