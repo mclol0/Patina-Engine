@@ -51,6 +51,40 @@ fn stamp(file: &Path) -> Stamp {
     let m = fs::metadata(file).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
+
+/// A file changed this recently may change again within its timestamp's resolution without
+/// its size changing, or may have been written while it was being read, so a stamp taken
+/// then cannot prove the file unchanged later.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Whether every stamp in `files` is old enough, at `read_at`, to detect the next change.
+fn settled(files: &[(PathBuf, Stamp)], read_at: SystemTime) -> bool {
+    files.iter().all(|(_, t)| match t {
+        Some((modified, _)) => read_at
+            .duration_since(*modified)
+            .is_ok_and(|age| age >= SETTLE),
+        None => true,
+    })
+}
+
+/// The files whose change could fix a failed import: the source, its import settings and the
+/// folder holding them (which changes when a missing file appears).
+fn failure_watch(root: &Path, source: &str) -> Vec<(PathBuf, Stamp)> {
+    let source = root.join(source);
+    let mut sidecar = source.clone().into_os_string();
+    sidecar.push(".import.json");
+    let mut watch = vec![source.clone(), PathBuf::from(sidecar)];
+    if let Some(parent) = source.parent() {
+        watch.push(parent.to_path_buf());
+    }
+    watch
+        .into_iter()
+        .map(|p| {
+            let t = stamp(&p);
+            (p, t)
+        })
+        .collect()
+}
 pub(super) struct Piece {
     pub texture: String,
     pub uv: AtlasUv,
@@ -65,7 +99,13 @@ struct Sheet {
 struct Cached {
     sheet: Option<Sheet>,
     textures: Vec<String>,
+    /// Files whose change means preparing again: what the last success read, or after a
+    /// failure, what could fix it.
     files: Vec<(PathBuf, Stamp)>,
+    /// Whether `files` can be trusted to show the next change (see [`SETTLE`]).
+    settled: bool,
+    /// Why the last attempt failed, if it did. The last good sheet keeps drawing.
+    error: Option<String>,
     checked: Instant,
     last_frame: u64,
 }
@@ -275,6 +315,8 @@ impl WgpuViewportRenderer {
                 sheet: None,
                 textures: vec![],
                 files: vec![],
+                settled: false,
+                error: None,
                 checked: now,
                 last_frame: 0,
             });
@@ -285,11 +327,12 @@ impl WgpuViewportRenderer {
                 return;
             }
             cached.checked = now;
-            if !cached.files.is_empty() && cached.files.iter().all(|(p, t)| stamp(p) == *t) {
+            if cached.settled && cached.files.iter().all(|(p, t)| stamp(p) == *t) {
                 return;
             }
         }
         cached.checked = now;
+        let read_at = SystemTime::now();
         self.imports.next_texture = self.imports.next_texture.wrapping_add(1);
         match prepare(
             root,
@@ -320,10 +363,18 @@ impl WgpuViewportRenderer {
                         (p, t)
                     })
                     .collect();
+                cached.settled = !cached.files.is_empty() && settled(&cached.files, read_at);
                 cached.sheet = Some(sheet);
+                cached.error = None;
             }
-            Err(_) => {
-                cached.files.clear();
+            Err(error) => {
+                // Try again only when something that could fix it changes, not every check.
+                cached.files = failure_watch(root, r.source());
+                cached.settled = settled(&cached.files, read_at);
+                if cached.error.as_ref() != Some(&error) {
+                    log::warn!("Could not import `{}`: {error}", r.source());
+                }
+                cached.error = Some(error);
             }
         }
     }
@@ -363,5 +414,44 @@ mod checked_input_tests {
             rgba8: Vec::new(),
         };
         assert!(checked_page(&empty).is_err());
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_stamps_are_not_trusted_until_they_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hero.png");
+        fs::write(&file, b"x").unwrap();
+        let files = vec![(file.clone(), stamp(&file))];
+        let now = SystemTime::now();
+        // Just written: a same-size rewrite within the timestamp resolution would be missed.
+        assert!(!settled(&files, now));
+        assert!(settled(&files, now + SETTLE + Duration::from_millis(10)));
+        // Missing files are watched by presence, which is always reliable.
+        assert!(settled(&[(dir.path().join("gone.png"), None)], now));
+    }
+
+    #[test]
+    fn a_failed_import_watches_its_source_settings_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("art")).unwrap();
+        let watch = failure_watch(dir.path(), "art/hero.aseprite");
+        let paths: Vec<_> = watch.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                dir.path().join("art/hero.aseprite"),
+                dir.path().join("art/hero.aseprite.import.json"),
+                dir.path().join("art"),
+            ]
+        );
+        // The missing source is stamped as absent, so creating it is a change.
+        assert_eq!(watch[0].1, None);
+        fs::write(dir.path().join("art/hero.aseprite"), b"x").unwrap();
+        assert_ne!(stamp(&watch[0].0), watch[0].1);
     }
 }
