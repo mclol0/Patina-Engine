@@ -391,6 +391,23 @@ Phase 0 claims none of these.
   - A 125-piece block coming loose at once falls as sections of at most 64, one at a time under a cap of 1, in journal order, and every piece ends as rubble exactly once.
   - A cap of zero, other structures' events and the refusals are covered.
   - Mutation: without the cut, the big island is refused by the solver and the test fails.
+- **Blast push (hub #2612):** the 2D push's semantics in the 3D view.
+  - **Turning it on:** the host gives the view the preset's push, `set_blast_push(preset.blast_push())`. The view is built from budgets, not a preset, so it is off until set; `None` turns it off, for games that push pieces themselves, and drops blasts not yet applied. Cosmetic has no push.
+  - **Which hits:** `StructureView3d::throw`, called each tick after `apply` with that tick's journal events and the `StructureSet` they came from, takes each Explosive `Damage` on its structure that is followed directly by a `BondBroken` of the same structure and tick (as `StructureSet::damage` returns them) as a waiting blast. Melee, bullet, impact, debris and custom hits never push; a charge that breaks nothing waits for nothing.
+  - **When and how hard:** once the set reports the structure settled (`StructureSet::is_settled`, the same test the 2D runtime uses), every falling section holding a piece detached in that tick's events is pushed by every waiting blast, in body-ID order, and the blasts are dropped. Sections still waiting for a slot are not pushed. The speed is `BlastPush::speed_mps` from the section's mass and its centre's distance to the charge, capped at `MAX_BLAST_SPEED_MPS`. The direction is outward from the charge, tipped up by `lift`, straight up from a charge at the centre. Distances use products and square roots only.
+  - **Why the set is passed in:** settling is not in the journal. `settle` reports nothing when a structure settles with no islands, so the view cannot tell from events alone when to drop a blast. The host already owns the set; passing it keeps waiting blasts in the view without a 3D runtime.
+  - **Refused, changing nothing:** a blast that is not finite or lies outside the world's extent (`destruction.bad_blast`, at `events[i]`), and more than `MAX_PENDING_BLASTS` (64, a policy cap) waiting (`destruction.too_many_blasts`).
+  - **Not saved:** the 3D view has no save record yet. Waiting blasts last from a hit to the next settle and will join that record when it exists.
+  - **What a wall does with it:** a 4 MJ charge against a 4 m concrete wall frees 18 blocks. Those beside and below the charge are pushed into the standing wall and the ground, and friction stops them in the breach. Those above and in front are thrown up to about 6 m clear. With the push off, every block falls where it stood.
+  - **Proof:** `tests/blast.rs`, native and wasip1, the settled ruin pinned and identical on both:
+    - every pushed section is thrown away from the charge and back from the face, within the cap; with the push off, the same sections come loose and are not thrown;
+    - rubble lands clear of the face only with the push;
+    - other kinds never push;
+    - a spent blast never pushes what a later hit frees;
+    - a 1e30 J charge throws at the cap and no faster;
+    - turning the push off drops waiting blasts;
+    - bad and too many blasts are refused.
+  - The existing tower and block pins are unchanged (the push is off unless set). Mutations fail it: dropping the impulse, never clearing a blast, and applying the impulse twice.
 - **Not yet, and the surface it will need:** 3D scene components and transforms, so a 3D `engine.destructible` can stand from a scene. Then a 3D runtime beside `Destruction2d`. Then MCP and Studio:
   - `debug_session` `hit` taking a 3D position;
   - `inspect` counting 3D structures;

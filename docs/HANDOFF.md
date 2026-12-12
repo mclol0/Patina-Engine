@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-56.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). #2601's order is done.
+- **Current: destruction Phase 1 (hub #2587), items 42-57.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -637,6 +637,16 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - **Real browsers for `breaking_wall`:** Chromium WebGPU and WebGL2, Firefox WebGPU and WebGL2, WebKit WebGL2, with the backend asserted.
         - The hole check is now ≤0.7 of the charge site's brick, was 0.6. The engine push pushes bricks freed right of the charge into the standing wall, where they settle in the breach. Measured natively: 0.63 remains, against 0.59 with the old game push.
         - Stronger defaults throw a brick off the 320 px screen, so the default stays at 1%.
+57. **Destruction 3D: the structure view throws what an explosive frees (hub #2612).**
+    - **What:** `StructureView3d::set_blast_push(preset.blast_push())` gives the view the preset's push. `throw(bodies, set, events)`, called after `apply`, takes each Explosive `Damage` that broke a bond from the journal as a waiting blast. When `set.is_settled`, it pushes every falling section that came loose in that settle once, in body-ID order, then drops the blasts. Same speed, cap, lift and direction rules as 2D, with products and square roots only.
+    - **Scope:** stays inside `engine_destruction_3d`. No 3D runtime, scene components, MCP/Studio surface or save record. Off until set; `None` turns it off and drops waiting blasts.
+    - **Why the set is passed:** settling is not in the journal, since `settle` emits nothing when no island comes loose. The host's `StructureSet` gives it, so no runtime is invented.
+    - **Refusals:** `destruction.bad_blast` for a non-finite or out-of-extent charge; `destruction.too_many_blasts` past `MAX_PENDING_BLASTS` (64). Both change nothing.
+    - **Proof:** `tests/blast.rs` (7 tests), native and wasip1, with an identical pin (`0x0f40_6d51_001b_5a0a`).
+      - Covered: outward throw, back from the face, within the cap; push off throws nothing; other kinds never push; a spent blast does not push a later hit; a 1e30 J charge stays at the cap; bad and too many blasts are refused.
+      - The tower and block pins are unchanged.
+      - Mutations that drop the impulse, never clear a blast, or apply the impulse twice each fail.
+    - **Also fixed:** the 2D push measured distances with libm `hypot`, a platform function. It now uses products and `sqrt`, and every 2D pin is unchanged.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 

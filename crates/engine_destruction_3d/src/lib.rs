@@ -15,8 +15,17 @@
 //! poses are rotated with quaternion products only.
 //!
 //! The structure's metres are the world's metres, `y` up, offset by the view's origin.
+//!
+//! **Blast push.** Given the preset's push ([`StructureView3d::set_blast_push`] with
+//! `Preset::blast_push`), an explosive hit throws the sections it frees, as in 2D:
+//! [`StructureView3d::throw`] takes each Explosive `Damage` that broke a bond from the
+//! journal, waits for the structure to settle, then pushes every falling section that came
+//! loose in that settle once, away from the charge. Melee, bullet, impact and debris hits never
+//! push.
 use engine_destruction::{
-    Issue, JournalEvent, PieceId, PieceKey, StructureId,
+    BlastPush, Issue, JournalEvent, PieceId, PieceKey, StructureId,
+    graph::StructureSet,
+    journal::DamageKind,
     model::{PieceShape, Role, StructureDef},
     preset::Budgets,
     split_island,
@@ -24,7 +33,20 @@ use engine_destruction::{
 use engine_physics_rapier3d::{
     Bodies3d, MAX_EXTENT_M, MAX_PARTS, Part3, Piece3, Pose3, Refusal, Shape3,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Most explosive hits one structure holds waiting for it to settle: a policy cap. A hit
+/// past it is refused ([`StructureView3d::throw`]), never dropped.
+pub const MAX_PENDING_BLASTS: u32 = 64;
+
+/// An explosive hit that broke bonds, waiting for its structure to settle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingBlast3 {
+    /// Where the charge went off, in the structure's metres.
+    pub position_m: [f32; 3],
+    /// The charge's energy, joules.
+    pub amount_j: f32,
+}
 
 /// Friction of destruction bodies.
 const FRICTION: f32 = 0.6;
@@ -80,6 +102,8 @@ pub struct StructureView3d {
     waiting: VecDeque<Vec<PieceId>>,
     rubble: BTreeMap<String, Offsets>,
     changes: u64,
+    push: Option<BlastPush>,
+    blasts: Vec<PendingBlast3>,
 }
 
 fn issue(code: &'static str, path: String, expected: &str, got: String, hint: &str) -> Issue {
@@ -159,6 +183,8 @@ impl StructureView3d {
             waiting: VecDeque::new(),
             rubble: BTreeMap::new(),
             changes: 0,
+            push: None,
+            blasts: Vec::new(),
         };
         for (i, p) in def.pieces.iter().enumerate() {
             if p.role != Role::Structural {
@@ -425,6 +451,187 @@ impl StructureView3d {
             self.changes = self.changes.wrapping_add(1);
         }
         Ok(())
+    }
+
+    /// Set the push explosive hits give the sections they free: the structure's
+    /// `Preset::blast_push` (none for Cosmetic). `None` turns it off, for a game that pushes
+    /// pieces itself, so nothing is pushed twice, and drops blasts not yet applied. Off until
+    /// set: the view is built from budgets, not a preset.
+    pub fn set_blast_push(&mut self, push: Option<BlastPush>) {
+        self.push = push;
+        if push.is_none() {
+            self.blasts.clear();
+        }
+    }
+
+    /// The push explosive hits give, if any.
+    #[must_use]
+    pub fn blast_push(&self) -> Option<BlastPush> {
+        self.push
+    }
+
+    /// Explosive hits waiting for the structure to settle, oldest first.
+    #[must_use]
+    pub fn pending_blasts(&self) -> &[PendingBlast3] {
+        &self.blasts
+    }
+
+    /// Call each fixed tick after [`Self::apply`], with that tick's journal events (the hits'
+    /// [`StructureSet::damage`] events, each run as returned, and [`StructureSet::settle`]'s)
+    /// and the set they came from. Pass each event once.
+    ///
+    /// Each `Damage` of kind Explosive on this structure followed directly by a `BondBroken`
+    /// of the same structure and tick waits, while a push is set. Once `set` reports the
+    /// structure settled, every falling section holding a piece detached in `events` is pushed
+    /// by every waiting blast, in body-ID order, and the blasts are dropped; sections still
+    /// waiting for a slot are not pushed. Returns the IDs of the sections pushed.
+    ///
+    /// Refuses, changing nothing, a blast that is not finite or lies outside the world's
+    /// extent (`destruction.bad_blast`), or more than [`MAX_PENDING_BLASTS`] waiting
+    /// (`destruction.too_many_blasts`).
+    pub fn throw(
+        &mut self,
+        bodies: &mut Bodies3d,
+        set: &StructureSet,
+        events: &[JournalEvent],
+    ) -> Result<Vec<String>, Issue> {
+        let mut fresh = Vec::new();
+        if self.push.is_some() {
+            for (i, e) in events.iter().enumerate() {
+                let JournalEvent::Damage {
+                    tick,
+                    structure,
+                    kind: DamageKind::Explosive,
+                    amount,
+                    position,
+                    ..
+                } = e
+                else {
+                    continue;
+                };
+                let broke = matches!(
+                    events.get(i + 1),
+                    Some(JournalEvent::BondBroken { tick: t, structure: s, .. })
+                        if s == structure && t == tick
+                );
+                if *structure != self.id || !broke {
+                    continue;
+                }
+                let path = || format!("events[{i}]");
+                let inside = position
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_EXTENT_M);
+                if !(inside && amount.is_finite() && *amount >= 0.0) {
+                    return Err(issue(
+                        "destruction.bad_blast",
+                        path(),
+                        "a finite, non-negative charge inside the world's extent",
+                        format!("amount {amount}, position {position:?}"),
+                        "Pass the events StructureSet::damage returned, unchanged.",
+                    ));
+                }
+                fresh.push(PendingBlast3 {
+                    position_m: *position,
+                    amount_j: *amount,
+                });
+            }
+        }
+        let waiting = self.blasts.len().saturating_add(fresh.len());
+        if u32::try_from(waiting).map_or(true, |n| n > MAX_PENDING_BLASTS) {
+            return Err(issue(
+                "destruction.too_many_blasts",
+                format!("structures[{}].blasts", self.id.0),
+                &format!("at most {MAX_PENDING_BLASTS} explosive hits waiting to settle"),
+                waiting.to_string(),
+                "Tick the structure set so the structure settles between charges.",
+            ));
+        }
+        self.blasts.extend(fresh);
+        let (Some(push), false) = (self.push, self.blasts.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        if !set.is_settled(self.id) {
+            return Ok(Vec::new());
+        }
+        let blasts = std::mem::take(&mut self.blasts);
+        let loose: BTreeSet<PieceId> = events
+            .iter()
+            .filter_map(|e| match e {
+                JournalEvent::Detached {
+                    structure, island, ..
+                } if *structure == self.id => Some(island.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut pushed = Vec::new();
+        if loose.is_empty() {
+            return Ok(pushed);
+        }
+        for b in &blasts {
+            for id in self.blast(bodies, b, &push, &loose)? {
+                if !pushed.contains(&id) {
+                    pushed.push(id);
+                }
+            }
+        }
+        Ok(pushed)
+    }
+
+    /// Push the falling sections holding a piece of `loose` away from `b`, in body-ID order.
+    fn blast(
+        &self,
+        bodies: &mut Bodies3d,
+        b: &PendingBlast3,
+        push: &BlastPush,
+        loose: &BTreeSet<PieceId>,
+    ) -> Result<Vec<String>, Issue> {
+        let mut pushed = Vec::new();
+        for (id, offsets) in &self.falling {
+            if !offsets.iter().any(|(p, _)| loose.contains(p)) {
+                continue;
+            }
+            let Some(state) = bodies.state(id) else {
+                continue;
+            };
+            let mass: f64 = offsets
+                .iter()
+                .map(|(p, _)| f64::from(self.pieces[p].mass_kg))
+                .sum();
+            // The section's centre in the structure's metres, as the charge is.
+            let away = [0, 1, 2].map(|a| {
+                f64::from(state.pose.position[a]) - self.origin_m[a] - f64::from(b.position_m[a])
+            });
+            // Products and square roots only: no platform trigonometry or libm `hypot`.
+            let distance = (away[0] * away[0] + away[1] * away[1] + away[2] * away[2]).sqrt();
+            let speed = push.speed_mps(f64::from(b.amount_j), distance, mass);
+            if speed <= 0.0 {
+                continue;
+            }
+            // Outward from the charge, tipped up; straight up from a charge at its centre.
+            let mut dir = if distance > 1e-9 {
+                away.map(|v| v / distance)
+            } else {
+                [0.0; 3]
+            };
+            dir[1] += f64::from(push.lift);
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            let dir = if len > 1e-9 {
+                dir.map(|v| v / len)
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let p = mass * speed;
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "speed is capped and section masses are bounded (MAX_PARTS pieces of \
+                          at most 100,000 kg), so the impulse fits an f32"
+            )]
+            let impulse = dir.map(|v| (p * v) as f32);
+            bodies.apply_impulse(id, impulse).map_err(refused)?;
+            pushed.push(id.clone());
+        }
+        Ok(pushed)
     }
 
     /// Every piece still in the world, by piece, with its world pose: the render seam's input.
