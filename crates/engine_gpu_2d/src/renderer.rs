@@ -25,6 +25,10 @@ use crate::postfx::{
     GpuBloom2dUniform, POSTFX_2D_BLUR_WGSL, POSTFX_2D_COMPOSITE_WGSL, POSTFX_2D_EXTRACT_WGSL,
     PostFx2dSettings,
 };
+use crate::sdf_font::{
+    GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, SDF_TEXT_2D_WGSL, SDF_TEXT_BLEND, SdfFontHandle2d,
+    SdfGlyphQuad2d, pack_gpu_sdf_glyph,
+};
 use crate::shapes::{GpuSdfShape2d, SDF_SHAPE_2D_WGSL, VectorShape2d, pack_gpu_sdf_shape};
 use crate::sort_key::{Layer2d, SortKey2d};
 
@@ -151,6 +155,10 @@ pub struct FrameStats2d {
     pub shape_count: u32,
     /// Number of instanced SDF vector shape draw calls issued across the 2D passes.
     pub shape_draw_calls: u32,
+    /// Total GPU SDF vector text glyphs submitted this frame.
+    pub sdf_glyph_count: u32,
+    /// Number of instanced SDF vector text draw calls issued across the 2D passes.
+    pub sdf_glyph_draw_calls: u32,
     /// Active texture-table physical lowering.
     pub table_mode: ResourceTableMode,
     /// Whether the removable 2D lighting feature executed this frame.
@@ -1457,6 +1465,7 @@ pub struct Renderer2d {
     camera_bg: BindGroupHandle,
     instance_ring: DynamicBufferRing,
     sdf_ring: DynamicBufferRing,
+    sdf_text_ring: DynamicBufferRing,
     sprite_shader: engine_gpu::ShaderHandle,
     pipe_opaque: RenderPipelineHandle,
     pipe_alpha: RenderPipelineHandle,
@@ -1466,6 +1475,10 @@ pub struct Renderer2d {
     sdf_shader: engine_gpu::ShaderHandle,
     sdf_pipe_alpha: RenderPipelineHandle,
     sdf_pipe_additive: RenderPipelineHandle,
+    sdf_text_bgl: BindGroupLayoutHandle,
+    sdf_text_shader: engine_gpu::ShaderHandle,
+    sdf_text_pipe: RenderPipelineHandle,
+    sdf_font_atlases: Vec<(TextureHandle, BindGroupHandle)>,
     scene_color: TextureHandle,
     scene_normal: TextureHandle,
     lit_color: TextureHandle,
@@ -1687,6 +1700,65 @@ impl Renderer2d {
         let sdf_pipe_additive =
             make_sdf_pipe(gpu, "renderer2d_sdf_additive", BlendMode::Additive)?;
 
+        let sdf_glyph_stride = u64::try_from(std::mem::size_of::<GpuSdfGlyph2d>()).unwrap();
+        let sdf_text_ring = DynamicBufferRing::new(
+            gpu,
+            &BufferRingDesc {
+                label: "renderer2d_sdf_text_ring".to_owned(),
+                bytes_per_frame: u64::from(MAX_SDF_GLYPHS_2D) * sdf_glyph_stride + 256,
+                frames_in_flight: 2,
+                usage: BufferUsage::VERTEX,
+            },
+        )?;
+        let sdf_text_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "renderer2d_sdf_text_bgl".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let sdf_text_shader = gpu.create_shader(&ShaderDesc {
+            label: "renderer2d_sdf_text_wgsl".to_owned(),
+            wgsl: SDF_TEXT_2D_WGSL.to_owned(),
+        })?;
+        let sdf_text_layout = VertexBufferLayout {
+            array_stride: sdf_glyph_stride,
+            step_mode: VertexStepMode::Instance,
+            attributes: (0u32..6)
+                .map(|loc| VertexAttribute {
+                    offset: u64::from(loc) * 16,
+                    shader_location: loc,
+                    format: VertexFormat::Float32x4,
+                })
+                .collect(),
+        };
+        let sdf_text_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "renderer2d_sdf_text_pipe".to_owned(),
+            shader: sdf_text_shader,
+            vertex_entry: "vs_main".to_owned(),
+            fragment_entry: Some("fs_main".to_owned()),
+            bind_group_layouts: vec![camera_bgl, sdf_text_bgl],
+            vertex_buffers: vec![sdf_text_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: SDF_TEXT_BLEND,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
         let scene_color = gpu.create_texture(&TextureDesc {
             label: "renderer2d_scene_color".to_owned(),
             width: config.width,
@@ -1772,6 +1844,7 @@ impl Renderer2d {
             camera_bg,
             instance_ring,
             sdf_ring,
+            sdf_text_ring,
             sprite_shader,
             pipe_opaque,
             pipe_alpha,
@@ -1781,6 +1854,10 @@ impl Renderer2d {
             sdf_shader,
             sdf_pipe_alpha,
             sdf_pipe_additive,
+            sdf_text_bgl,
+            sdf_text_shader,
+            sdf_text_pipe,
+            sdf_font_atlases: Vec::new(),
             scene_color,
             scene_normal,
             lit_color,
@@ -2063,6 +2140,47 @@ impl Renderer2d {
         Ok(slot)
     }
 
+    /// Uploads a linearly filtered RGBA8 SDF font atlas for resolution-independent [`crate::SdfFont2d`]
+    /// vector text rendering (automatically cleaned up in [`Self::destroy`]).
+    pub fn register_sdf_font_atlas(
+        &mut self,
+        gpu: &mut GpuDevice,
+        label: &str,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<SdfFontHandle2d, GpuError> {
+        let tex = gpu.create_texture(&TextureDesc {
+            label: label.to_owned(),
+            width,
+            height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ..TextureDesc::default()
+        })?;
+        gpu.write_texture_2d(tex, rgba8)?;
+        let bg = gpu.create_bind_group(&BindGroupDesc {
+            label: format!("{label}_sdf_bg"),
+            layout: self.sdf_text_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(tex),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.postfx.linear_sampler),
+                },
+            ],
+        })?;
+        let idx =
+            u32::try_from(self.sdf_font_atlases.len()).map_err(|_| GpuError::ArithmeticOverflow {
+                context: "register_sdf_font_atlas::index",
+            })?;
+        self.sdf_font_atlases.push((tex, bg));
+        Ok(SdfFontHandle2d(idx))
+    }
+
     /// Hot-replaces the RGBA8 texture behind an existing live [`TextureSlotHandle`] (e.g. for
     /// runtime palette swaps or seasonal tileset changes) without invalidating the slot handle,
     /// destroying the superseded GPU texture immediately.
@@ -2218,6 +2336,32 @@ impl Renderer2d {
             camera.to_uniform(),
             sprites,
             shapes,
+            &[],
+            lighting_settings,
+            post_fx,
+        )
+    }
+
+    /// Renders a complete 2D scene interleaving sprites, SDF vector shapes, and resolution-independent
+    /// GPU SDF vector text glyphs in exact `(SortKey2d, stable_id)` painter order, plus optional
+    /// dynamic 2D lighting and 2D post-FX.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_2d(
+        &mut self,
+        gpu: &mut GpuDevice,
+        camera: &Camera2d,
+        sprites: &[Sprite2d],
+        shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
+        lighting_settings: Option<&Lighting2dSettings>,
+        post_fx: Option<&PostFx2dSettings>,
+    ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
+        self.render_internal(
+            gpu,
+            camera.to_uniform(),
+            sprites,
+            shapes,
+            sdf_glyphs,
             lighting_settings,
             post_fx,
         )
@@ -2239,23 +2383,27 @@ impl Renderer2d {
             rig.to_uniform(),
             sprites,
             shapes,
+            &[],
             lighting_settings,
             post_fx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_internal(
         &mut self,
         gpu: &mut GpuDevice,
         cam_ubo: Camera2dUniform,
         sprites: &[Sprite2d],
         shapes: &[VectorShape2d],
+        sdf_glyphs: &[SdfGlyphQuad2d],
         lighting_settings: Option<&Lighting2dSettings>,
         post_fx: Option<&PostFx2dSettings>,
     ) -> Result<(TextureHandle, FrameStats2d), GpuError> {
         enum DrawItem<'a> {
             Sprite(&'a Sprite2d),
             Shape(&'a VectorShape2d),
+            SdfGlyph(&'a SdfGlyphQuad2d),
         }
         enum DrawOp {
             Sprite {
@@ -2269,11 +2417,17 @@ impl Renderer2d {
                 start: u32,
                 end: u32,
             },
+            SdfGlyph {
+                bind_group: BindGroupHandle,
+                start: u32,
+                end: u32,
+            },
         }
 
         self.table.begin_frame(gpu)?;
         self.instance_ring.begin_frame();
         self.sdf_ring.begin_frame();
+        self.sdf_text_ring.begin_frame();
 
         let compiled = self
             .features
@@ -2302,9 +2456,13 @@ impl Renderer2d {
 
         gpu.write_buffer(self.camera_ubo, 0, bytemuck::bytes_of(&cam_ubo))?;
 
-        // Sort sprites and SDF vector shapes together deterministically by (64-bit SortKey2d, stable_id).
-        let mut keyed: Vec<(SortKey2d, u64, DrawItem<'_>)> =
-            Vec::with_capacity(sprites.len().saturating_add(shapes.len()));
+        // Sort sprites, SDF shapes, and SDF text glyphs deterministically by (64-bit SortKey2d, stable_id).
+        let mut keyed: Vec<(SortKey2d, u64, DrawItem<'_>)> = Vec::with_capacity(
+            sprites
+                .len()
+                .saturating_add(shapes.len())
+                .saturating_add(sdf_glyphs.len()),
+        );
         for (seq, s) in sprites.iter().enumerate() {
             let tex_bucket =
                 u16::try_from(s.texture.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
@@ -2317,16 +2475,25 @@ impl Renderer2d {
             let key = SortKey2d::new(sh.layer, sh.blend, sh.sort_y, 0, seq_u16);
             keyed.push((key, sh.stable_id, DrawItem::Shape(sh)));
         }
+        for (seq, gl) in sdf_glyphs.iter().enumerate() {
+            let font_bucket =
+                u16::try_from(gl.font.index().min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+            let seq_u16 = u16::try_from(seq.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+            let key = SortKey2d::new(gl.layer, SDF_TEXT_BLEND, gl.sort_y, font_bucket, seq_u16);
+            keyed.push((key, gl.stable_id, DrawItem::SdfGlyph(gl)));
+        }
         keyed.sort_unstable_by_key(|(k, id, _)| (*k, *id));
 
         let mut instances = Vec::with_capacity(sprites.len());
         let mut normal_instances: Vec<SpriteInstanceGpu> = Vec::new();
         let mut normal_batches: Vec<(BindGroupHandle, u32, u32)> = Vec::new();
         let mut shape_instances = Vec::with_capacity(shapes.len());
+        let mut glyph_instances = Vec::with_capacity(sdf_glyphs.len());
         let mut world_ops: Vec<DrawOp> = Vec::new();
         let mut ui_ops: Vec<DrawOp> = Vec::new();
         let mut sprite_draw_calls: u32 = 0;
         let mut shape_draw_calls: u32 = 0;
+        let mut sdf_glyph_draw_calls: u32 = 0;
 
         for (_, _, item) in &keyed {
             match item {
@@ -2445,6 +2612,37 @@ impl Renderer2d {
                         shape_draw_calls = shape_draw_calls.saturating_add(1);
                     }
                 }
+                DrawItem::SdfGlyph(glyph) => {
+                    let font_idx = usize::try_from(glyph.font.index()).unwrap_or(usize::MAX);
+                    let Some(&(_, font_bg)) = self.sdf_font_atlases.get(font_idx) else {
+                        continue;
+                    };
+                    let idx = u32::try_from(glyph_instances.len()).map_err(|_| {
+                        GpuError::ArithmeticOverflow {
+                            context: "Renderer2d::sdf_glyph_index",
+                        }
+                    })?;
+                    glyph_instances.push(pack_gpu_sdf_glyph(glyph));
+                    let target_ops = if defer_ui_overlay && glyph.layer >= Layer2d::UI {
+                        &mut ui_ops
+                    } else {
+                        &mut world_ops
+                    };
+                    if let Some(DrawOp::SdfGlyph {
+                        bind_group, end, ..
+                    }) = target_ops.last_mut()
+                        && *bind_group == font_bg
+                    {
+                        *end += 1;
+                    } else {
+                        target_ops.push(DrawOp::SdfGlyph {
+                            bind_group: font_bg,
+                            start: idx,
+                            end: idx + 1,
+                        });
+                        sdf_glyph_draw_calls = sdf_glyph_draw_calls.saturating_add(1);
+                    }
+                }
             }
         }
 
@@ -2462,6 +2660,11 @@ impl Renderer2d {
             None
         } else {
             Some(self.sdf_ring.write_slice(gpu, &shape_instances)?)
+        };
+        let glyph_slice = if glyph_instances.is_empty() {
+            None
+        } else {
+            Some(self.sdf_text_ring.write_slice(gpu, &glyph_instances)?)
         };
 
         // Upload lighting parameters if the removable lighting feature is active.
@@ -2508,6 +2711,7 @@ impl Renderer2d {
         let pipe_additive = self.pipe_additive;
         let sdf_pipe_alpha = self.sdf_pipe_alpha;
         let sdf_pipe_additive = self.sdf_pipe_additive;
+        let sdf_text_pipe = self.sdf_text_pipe;
 
         let emit_ops = |pass: &mut engine_gpu::RenderPassEncoder<'_>,
                         ops: &[DrawOp]|
@@ -2517,7 +2721,7 @@ impl Renderer2d {
             }
             pass.set_bind_group(0, camera_bg)?;
             pass.set_index_buffer(quad_ib, IndexFormat::Uint16)?;
-            let mut bound_kind: u8 = 0; // 1 = sprite slice, 2 = sdf shape slice
+            let mut bound_kind: u8 = 0; // 1 = sprite, 2 = sdf shape, 3 = sdf text glyph
             for op in ops {
                 match *op {
                     DrawOp::Sprite {
@@ -2563,6 +2767,26 @@ impl Renderer2d {
                                 sdf_pipe_alpha
                             };
                             pass.set_pipeline(pipe)?;
+                            pass.draw_indexed(0..6, 0, start..end);
+                        }
+                    }
+                    DrawOp::SdfGlyph {
+                        bind_group,
+                        start,
+                        end,
+                    } => {
+                        if let Some(slice) = glyph_slice {
+                            if bound_kind != 3 {
+                                pass.set_vertex_buffer_slice(
+                                    0,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                bound_kind = 3;
+                            }
+                            pass.set_pipeline(sdf_text_pipe)?;
+                            pass.set_bind_group(1, bind_group)?;
                             pass.draw_indexed(0..6, 0, start..end);
                         }
                     }
@@ -2784,6 +3008,8 @@ impl Renderer2d {
                 sprite_draw_calls,
                 shape_count: u32::try_from(shape_instances.len()).unwrap_or(u32::MAX),
                 shape_draw_calls,
+                sdf_glyph_count: u32::try_from(glyph_instances.len()).unwrap_or(u32::MAX),
+                sdf_glyph_draw_calls,
                 table_mode: self.table.mode(),
                 lighting_active,
                 used_compute_lighting,
@@ -2863,6 +3089,15 @@ impl Renderer2d {
         self.postfx.destroy(gpu)?;
         gpu.destroy_shader(self.present_shader)?;
         gpu.destroy_bind_group_layout(self.present_bgl)?;
+
+        for (tex, bg) in self.sdf_font_atlases.drain(..) {
+            gpu.destroy_bind_group(bg)?;
+            gpu.destroy_texture(tex)?;
+        }
+        gpu.destroy_render_pipeline(self.sdf_text_pipe)?;
+        gpu.destroy_shader(self.sdf_text_shader)?;
+        gpu.destroy_bind_group_layout(self.sdf_text_bgl)?;
+        self.sdf_text_ring.destroy(gpu)?;
 
         gpu.destroy_render_pipeline(self.sdf_pipe_additive)?;
         gpu.destroy_render_pipeline(self.sdf_pipe_alpha)?;
@@ -3122,6 +3357,27 @@ mod shader_tests {
                     ("flash_rgba", offset_of!(GpuPostFx2dUniform, flash_rgba)),
                     ("_pad", offset_of!(GpuPostFx2dUniform, _pad)),
                 ],
+            )
+            .unwrap();
+
+        let sdf_txt = validate_contract(&ShaderContract {
+            name: "sdf_text_2d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: SDF_TEXT_2D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_main"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_main"),
+            ],
+            ..ShaderContract::default()
+        })
+        .unwrap();
+        sdf_txt
+            .assert_struct_layout::<Camera2dUniform>(
+                "Camera2dUniform",
+                &[(
+                    "origin_inv_size",
+                    offset_of!(Camera2dUniform, origin_inv_size),
+                )],
             )
             .unwrap();
     }

@@ -24,6 +24,7 @@ pub mod postfx;
 pub mod psd;
 pub mod renderer;
 pub mod rig;
+pub mod sdf_font;
 pub mod shapes;
 pub mod sort_key;
 pub mod spline;
@@ -66,6 +67,11 @@ pub use rig::{
     Bone2d, BoneChannel2d, BoneTransform2d, BoneWorld2d, FabrikIk2d, FabrikIkResult2d, Rig2d,
     RigBlender2d, RigClip2d, SpriteAttachment2d, SpriteSwapOverride2d, SpriteSwapTable2d,
     TwoBoneIk2d, TwoBoneIkResult2d, lerp_angle_rad, solve_fabrik_ik_2d, solve_two_bone_ik_2d,
+};
+pub use sdf_font::{
+    GpuSdfGlyph2d, MAX_SDF_GLYPHS_2D, SDF_FONT_ATLAS_COLS, SDF_FONT_ATLAS_ROWS, SDF_FONT_CELL_DIM,
+    SDF_TEXT_2D_WGSL, SdfFont2d, SdfFontHandle2d, SdfGlyphQuad2d, SdfTextStyle2d,
+    bake_builtin_sdf_font_atlas, bake_sdf_from_alpha_mask, pack_gpu_sdf_glyph,
 };
 pub use shapes::{
     GpuSdfShape2d, MAX_SDF_SHAPES_2D, PickHit2d, SDF_SHAPE_2D_WGSL, SdfShapeKind2d,

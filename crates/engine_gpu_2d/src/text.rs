@@ -169,6 +169,18 @@ const FONT_5X7_ASCII: [[u8; 7]; 95] = [
     [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00], // '~'
 ];
 
+/// Returns the 5×7 monochrome bitmap rows for a printable ASCII character (falling back to `?`).
+#[must_use]
+pub(crate) fn ascii_5x7_bitmap(ch: char) -> [u8; 7] {
+    let code = u32::from(ch);
+    let idx = if (0x20..=0x7E).contains(&code) {
+        usize::try_from(code - 0x20).unwrap_or(0)
+    } else {
+        usize::from(b'?' - 0x20)
+    };
+    FONT_5X7_ASCII[idx]
+}
+
 /// Uploaded crisp 2D bitmap font atlas ready to emit word-wrapped [`Sprite2d`] glyph quads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelFont2d {

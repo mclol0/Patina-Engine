@@ -15,7 +15,8 @@ use engine_gpu_2d::{
     Camera2d, Camera2dRig, FabrikIk2d, FrameRect2d, IndexedImage2d, Layer2d, Lighting2dSettings,
     NineSlice2d, Palette2d, ParallaxLayer2d, PixelFont2d, PointLight2d, PostFx2dSettings,
     PsdBlendMode, PsdCompression, PsdDocument2d, PsdLayer2d,
-    Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, ShadowSegment2d, Spline2d,
+    Renderer2d, Renderer2dConfig, Rig2d, RigBlender2d, RigClip2d, SdfFont2d, SdfTextStyle2d,
+    ShadowSegment2d, Spline2d,
     SplineTerrainStyle2d, Sprite2d, SpriteAnimator2d, SpriteAttachment2d, SpriteSwapOverride2d,
     SpriteSwapTable2d, TILE_FLIP_X, TextAlign2d, TextStyle2d, TilemapChunk2d, TwoBoneIk2d,
     VectorShape2d, emit_psd_layer_sprites, emit_spline_terrain_sprites, encode_aseprite,
@@ -2076,6 +2077,121 @@ fn camera_rig_parallax_and_2d_postfx_bloom_grading_and_flash_live() {
     eprintln!(
         "[gpu_2d_proof] postfx_rig_parallax_ok: backend={:?} halo={halo_off:?}->{halo_on:?} flashed_hud={flashed_hud:?} parallax_tiles={emitted}",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live GPU SDF vector font proof"
+)]
+fn sdf_vector_font_scales_smoothly_with_outline_and_shadow_over_sdf_card() {
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [18, 22, 34, 255],
+            include_lighting_feature: true,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .expect("Renderer2d::new failed");
+
+    let sdf_font = SdfFont2d::upload_builtin(&mut renderer, &mut gpu).unwrap();
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+
+    // Rounded-rect SDF UI banner at sort_y=10 underneath crisp 40px SDF vector title at sort_y=50!
+    let banner = VectorShape2d::rounded_rect([8.0, 12.0], [144.0, 66.0], 10.0, [0.16, 0.22, 0.36, 1.0])
+        .with_stroke(2.0, [0.95, 0.80, 0.28, 1.0])
+        .with_layer(Layer2d::UI)
+        .with_sort_y(10.0)
+        .with_stable_id(1);
+
+    let title_style = SdfTextStyle2d {
+        font_size_px: 34.0,
+        fill_rgba: [1.0, 0.98, 0.94, 1.0],
+        outline_width_sdf: 0.14,
+        outline_rgba: [0.92, 0.18, 0.24, 1.0],
+        shadow_offset_px: [3.0, 3.0],
+        shadow_rgba: [0.02, 0.03, 0.06, 0.9],
+        softness: 0.0,
+        align: TextAlign2d::Center,
+        max_width_px: None,
+        extra_line_spacing_px: 0.0,
+        layer: Layer2d::UI,
+        sort_y: 50.0,
+    };
+
+    let mut glyphs = Vec::new();
+    let count = sdf_font.emit_text("HI!", [80.0, 28.0], &title_style, 100, &mut glyphs);
+    assert_eq!(count, 3);
+
+    // Dim world lighting verifies Layer2d::UI SDF vector text stays unlit & vivid on top of the SDF card!
+    let dim_light = Lighting2dSettings {
+        ambient_rgb: [0.25, 0.25, 0.30],
+        lights: Vec::new(),
+        occluders: Vec::new(),
+    };
+    let (tex, stats) = renderer
+        .render_scene_2d(
+            &mut gpu,
+            &cam,
+            &[],
+            &[banner],
+            &glyphs,
+            Some(&dim_light),
+            None,
+        )
+        .unwrap();
+    assert_eq!(stats.sdf_glyph_count, 3);
+    assert_eq!(
+        stats.sdf_glyph_draw_calls, 1,
+        "all 3 SDF glyphs must batch into ONE instanced draw call"
+    );
+
+    let rgba = gpu.readback_rgba8(tex).unwrap();
+    // Count crisp white fill pixels, crimson outline pixels, and darkened drop-shadow pixels inside banner!
+    let mut fill_px = 0u32;
+    let mut outline_px = 0u32;
+    let mut shadow_px = 0u32;
+    let card_ref = pixel(&rgba, 18, 22);
+    for y in 20..72 {
+        for x in 16..144 {
+            let p = pixel(&rgba, x, y);
+            if p[0] > 220 && p[1] > 215 && p[2] > 205 {
+                fill_px += 1;
+            } else if p[0] > 160 && p[1] < 95 && p[2] < 105 {
+                outline_px += 1;
+            } else if p[2] + 15 < card_ref[2] {
+                shadow_px += 1;
+            }
+        }
+    }
+    assert!(
+        fill_px >= 250 && outline_px >= 180 && shadow_px >= 100,
+        "34px SDF vector text must show dense crisp fill, crimson outline, and soft shadow: fill={fill_px} outline={outline_px} shadow={shadow_px}"
+    );
+
+    eprintln!(
+        "[gpu_2d_proof] sdf_font_2d_ok: backend={:?} draws={} fill_px={fill_px} outline_px={outline_px} shadow_px={shadow_px}",
+        gpu.capabilities().backend,
+        stats.sdf_glyph_draw_calls,
     );
 
     renderer.destroy(&mut gpu).unwrap();
