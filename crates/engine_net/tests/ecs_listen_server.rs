@@ -198,3 +198,37 @@ fn a_host_plays_on_its_own_listen_server_with_a_remote_player_over_websocket() {
         std::thread::sleep(Duration::from_millis(1));
     });
 }
+
+/// The same listen server with the remote player on native QUIC (TLS 1.3, pinned loopback
+/// certificate) instead of the WebSocket fallback: the host serves a QUIC peer and its own
+/// in-memory player through one `MultiTransportAdapter`, with no unencrypted opt-in.
+#[cfg(all(feature = "quic", not(target_family = "wasm")))]
+#[test]
+fn a_host_plays_on_its_own_listen_server_with_a_remote_player_over_quic() {
+    use engine_net::{
+        MAX_DATAGRAM_BYTES, QuicClientAdapter, QuicClientConfig, QuicServerAdapter,
+        QuicServerConfig, loopback_test_credentials,
+    };
+    let (cert_der, key_der, pin) = loopback_test_credentials();
+    let server = QuicServerAdapter::bind(QuicServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        cert_der,
+        key_der,
+        max_peers: 8,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .expect("bind QUIC listener");
+    let client = QuicClientAdapter::connect(QuicClientConfig {
+        server_addr: server.local_addr().to_string(),
+        server_name: "localhost".into(),
+        pinned_cert_sha256: pin,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+    })
+    .expect("connect");
+    assert!(server.security().is_encrypted_or_in_process());
+    let preset = Net::coop();
+    assert!(!preset.allow_unencrypted_transport);
+    play(preset, Box::new(server), Box::new(client), || {
+        std::thread::sleep(Duration::from_millis(1));
+    });
+}
