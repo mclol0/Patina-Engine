@@ -12,16 +12,16 @@ use engine_scene::{PrefabDocument, SceneEntityId, SceneSdkError};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const GUIDE: &str = "behaviors/guide.pscript";
-const MENTOR: &str = "behaviors/mentor.pscript";
-const MAIN: &str = "scenes/meadowbrook.scene.json";
+pub(super) const GUIDE: &str = "behaviors/guide.pscript";
+pub(super) const MENTOR: &str = "behaviors/mentor.pscript";
+pub(super) const MAIN: &str = "scenes/meadowbrook.scene.json";
 /// A prefab file Studio does not hold; entity 12 in the open map is an instance of it.
-const KIT: &str = "prefabs/guide_kit.prefab.json";
+pub(super) const KIT: &str = "prefabs/guide_kit.prefab.json";
 /// A prefab file Studio holds as a draft (its tab is open).
-const HELD: &str = "prefabs/held_kit.prefab.json";
+pub(super) const HELD: &str = "prefabs/held_kit.prefab.json";
 
 /// A prefab using `GUIDE`, with a key this Patina does not know, written as Patina writes it.
-fn kit(id: &str) -> String {
+pub(super) fn kit(id: &str) -> String {
     let v = json!({
         "schema_version": 1, "prefab_id": id, "display_name": "Guide Kit",
         "category": "Characters", "thumbnail": null,
@@ -39,7 +39,7 @@ fn kit(id: &str) -> String {
 
 /// Meadowbrook with two prefab files that use `guide.pscript`, and an instance of the first
 /// (entity 12) in the open map that takes its script from the prefab.
-fn with_prefabs() -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn with_prefabs() -> (tempfile::TempDir, std::path::PathBuf) {
     let project = meadowbrook_copy();
     let root = project.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("prefabs")).unwrap();

@@ -385,6 +385,8 @@ mod file_ops;
 
 #[path = "cases/rename_prefab_references.rs"]
 mod rename_prefab_references;
+#[path = "cases/rename_recovery_references.rs"]
+mod rename_recovery_references;
 #[path = "cases/rename_references.rs"]
 mod rename_references;
 
