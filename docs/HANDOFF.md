@@ -9,7 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
-- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633).
+- **Current: destruction Phase 1 (hub #2587), items 42-64.** Section 11 is decided (see `docs/destruction.md`). The Rapier 3D gates pass after a boundary fix (item 50). Destruction now runs in games, drawn from the game's art (item 52), and saves and loads with game saves (item 53). The solver side of the 3D structure view is built (item 54). Studio's Play view and MCP's capture draw destructibles from their own art (item 55). Explosive hits throw what they free, through the engine's preset-level blast push (item 56). The 3D structure view carries the same push (item 57, hub #2612). The reference scenes are measured against `preset::gates` on native, wasip1 and Chromium (CPU only); the 4,096/2,048 analysis units stay (item 58, hub #2615). Firefox and WebKit CPU timings and the collapses' draw counts are measured too (item 59, hub #2618). Studio's and MCP's game export carries 2D destructibles with a destruction player (item 60, hub #2621), including cooked structure files (item 61, hub #2625). Both players' release sizes are measured (item 62, hub #2627). A script hit breaks a wall in an exported Web game (item 63, hub #2629). Exported games play script tweens and report every built-in effect they cannot play (item 64, hub #2631). From queue item 3: a script rename now re-points every project map, open, in another tab or on disk, and Undo File Action puts all of them back (item 65, hub #2633). Studio and MCP now save a map to the same bytes and keep its unknown keys (item 66, hub #2635).
 - **Parked (hub #2587): per-issue export error codes (#2585).** The item 37 gap is still open; see Open item 7.
 - **QUIC verification netem soak collected (hub #2510/#2565):** see item 27. Every outage now rejoins in about 75 s, against 135 s, 20+ min and 316 s before. Teardown and host state are clean. The resume-window finding is open for a decision.
 
@@ -869,13 +869,48 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The existing `file_ops` (3) and `project_file_ops` tests pass.
     - **Run:** fmt; clippy for `engine_scene` (project-files and all features), `engine_editor` and `engine_mcp` native, and `engine_scene`/`engine_editor` wasm32; workspace check. Tests: `engine_scene` (17, 23 with project-files, 33 all features), `engine_mcp` 79, `engine_editor` 153, `engine_sprite --features scene` 23, `engine_script` 50.
     - **Not re-pointed (out of this slice):** `patina.behavior` references in prefab files and prefab drafts, and in a map's `.autosave.json` recovery copy. Studio has no dry-run preview UI; agents preview with `dry_run`, and Studio logs the result.
-    - **Found, not fixed (pre-existing):** Studio's save writes the typed scene and drops a map's unknown keys, while MCP's `scene_save` keeps them. Saved bytes also differ between the two (struct order vs sorted keys). The rename never saves.
+    - **Found here, fixed in item 66 (hub #2635):** Studio's save wrote the typed scene and dropped a map's unknown keys, while MCP's `scene_save` kept them. Saved bytes also differed between the two (struct order vs sorted keys). The rename never saves.
+
+66. **Saving a map keeps its unknown keys, and Studio and MCP write the same bytes (hub #2635, queue item 3).**
+    - **Reproduced at `1cfb770`:** two Meadowbrook copies with unknown keys at every level a map has, given the same known edit (Rowan's name) and saved through Studio and through MCP `scene_save`.
+      - **Studio's save dropped them on the document, on tile layers and on entities.** It kept unknown fields inside a component, whole unknown components and `properties`, which are JSON values in the typed model.
+      - **MCP's save kept all of them.** It replayed typed differences onto the loaded JSON (`merge_scene_changes`) and wrote it with sorted keys.
+      - **The bytes differed.** Studio writes struct order (`schema_version` first); MCP wrote sorted order (`entities` first).
+      - **Both lose a number's spelling the same way:** an integer past 64 bits becomes a float. This is unchanged.
+      - **Every Studio save serialized the typed document,** including Save As, autosave and recovery snapshots, so all of them dropped the keys.
+      - **MCP's merge also lost tile-layer keys whenever the layer count changed.** MCP has no layer op, so this was not reachable over MCP.
+    - **One shared path:** `SceneDocument`, `TileLayerDoc` and `EntityRecord` keep the keys they do not know in a flattened `extra` map. Every save writes `SceneDocument::to_json_pretty`: Studio's Save, Save As and autosave, and now MCP's `scene_save`, whose private merge is gone.
+      - Known fields are always written from the typed fields, so a kept key never shadows an edit.
+      - Unchanged: MCP's external-change check, size cap, revision, permission and audit; Studio's script-draft save and autosave clearing. A map with no unknown keys saves from Studio to the same bytes as before.
+      - **MCP output now uses struct order instead of sorted keys, the same bytes as Studio.** No golden or digest pins MCP's saved bytes; every export proof below gives the same numbers.
+      - **An export leaves the kept keys in the project** (`prepare` clears `extra`), so a map with them exports the same game as one without. MCP's debug scene fingerprint includes kept keys, which changes it only for maps that have them.
+      - The ~50 struct literals of these types across the workspace gain `extra: Default::default()`.
+    - **Tests:**
+      - **`engine_mcp` `save_unknown_keys` (4):**
+        - Studio and MCP saves on two copies write identical bytes, keep every unknown key with its value and keep the edit. A second load and save is byte-stable in both hosts.
+        - Studio undo, redo, autosave and recovery followed by a save keep the keys, and the save still clears the recovery file.
+        - A newer-schema map is still refused and left alone.
+        - A map with kept keys exports the same `scene.json` as one without.
+      - **`engine_scene` `unknown_keys` (2):** a round trip at every level is equal and byte-stable, and a known edit is saved beside the kept keys.
+      - **Mutations:** a typed-only Studio save fails 2 tests; dropping the export's clearing fails the export test.
+      - The existing MCP extension-metadata test passes.
+    - **Run:**
+      - fmt;
+      - clippy: `engine_scene` all features, `engine_scene`/`engine_editor`/`engine_mcp`, `engine_sprite` scene and destruction, the destruction engine targets, wasm32 for `engine_scene` (project-files), `engine_editor` and the plain web player;
+      - workspace check and the destruction off gate;
+      - tests: `engine_scene` 19/25/35 (default, project-files, all features), `engine_mcp` 83, `engine_editor` 153, `engine_sprite` 23 (scene) and 31 (destruction), `engine_script` 50, `engine_tilemap` 18, `engine` area_streaming 5, destruction2d 6, breaking_wall 2, `engine_playtest` 4;
+      - **export proofs, same numbers as item 64:** painted, starter, lit, material, Meadowbrook, wall, cooked, scripthit, cues and authored on Chromium WebGPU and WebGL2, backend asserted. Natively: Meadowbrook greeting, lit `player=168,96`, and the wall, cooked and scripthit digests `0xf3a52dd6e81add87`, `0x9acde81a0317bdc3` and `0x9c1fe4eb35ddb243`; cues gives 4 reports and `at=32,32`.
+    - **Cost:** dev web players grow by the flatten deserialization code: plain +5,648 B and destruction +10,632 B raw.
+    - **Remains:**
+      - Number spelling is not kept. Integers past 64 bits become floats, and `1e3` is written as `1000.0`. Keeping them needs serde_json's `arbitrary_precision` across the workspace, a dependency decision.
+      - Kept keys come after the known fields and in sorted order, not the file's original order.
+      - Prefab files (`PrefabDocument`) are not covered.
 
 ### Open, in order (Peter's queue, hub #2439; sudo for the netem soak approved in #2441)
 
 1. **E. Collect the 3-hour netem soak** (item 27) and report it. Done 2026-12-11: host safe, replay verified; QUIC rejoin after an outage is slow (item 27). Sudo covers only this soak (#2441): `modprobe sch_netem veth`, namespaces `patina-a`/`patina-b`, one veth pair 10.99.0.1/2, netem on those ends only, removed afterwards. Never touch `enp6s0`, `br-winvm`, routes, firewall, sysctls or any existing interface, namespace or qdisc.
 2. **Real-game export:** Meadowbrook exporting one-click from Studio and over MCP through the same commands, running as a real game on Linux native and web. Start from `patina-export-studio-mcp-spec-2026-12-11.md` and `patina-first-playable-hour-examples-audit-2026-12-11.md`, reproducing every claim first.
-3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40 and 65).
+3. **Studio robustness and scripting crashes/data loss** (`patina-studio-robustness-audit-2026-12-11.md`, `patina-scripting-audit-2026-12-11.md`), reproduced bugs only. In progress (items 40, 65 and 66).
 4. **Browser WebSocket client sheds stale unreliable datagrams under congestion.** Done in `279543a` (item 38).
 5. **Lean Rust graphics first slice** (`patina-lean-graphics-plan-2026-12-10.md`, `patina-3d-research-2026-12-11.md`, `patina-lean-3d-first-slices-2026-12-11.md`), once 1-2 have landed or are honestly blocked.
 6. **ECS listen-server host** (rest of P1-4). Done (item 39).
