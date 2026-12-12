@@ -17,6 +17,7 @@ use engine_destruction::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// The component's stable ID.
@@ -279,13 +280,31 @@ pub fn inspect(
     Ok(out)
 }
 
+/// Where destructibles' cooked `*.structure.json` files are read from. Either way they pass
+/// the same checks: the suffix, the [`MAX_STRUCTURE_BYTES`] cap, parsing and the structure's
+/// own validation.
+#[derive(Clone, Copy, Debug)]
+pub enum StructureFiles<'a> {
+    /// The scene's project folder, read confined to it (Studio, MCP); `None` without one.
+    Project(Option<&'a Path>),
+    /// The files an exported game carries, by the project-relative path the scene names
+    /// (a Web game has no file system to read the project from).
+    Carried(&'a BTreeMap<String, Vec<u8>>),
+}
+
+impl<'a> From<Option<&'a Path>> for StructureFiles<'a> {
+    fn from(root: Option<&'a Path>) -> Self {
+        Self::Project(root)
+    }
+}
+
 fn check(root: Option<&Path>, id: u64, value: &Value) -> StructureReport {
-    check_full(root, id, value).0
+    check_full(StructureFiles::Project(root), id, value).0
 }
 
 /// The report, plus the structure when it loaded and passed its data checks.
 fn check_full(
-    root: Option<&Path>,
+    files: StructureFiles<'_>,
     id: u64,
     value: &Value,
 ) -> (StructureReport, Option<(Structure, StructureDef)>) {
@@ -374,7 +393,7 @@ fn check_full(
             ));
             return (report, None);
         }
-        (None, false) => match load(root, rel) {
+        (None, false) => match load(files, rel) {
             // The structure is named by its owning entity, whatever ID the file was cooked with.
             Ok(def) => (
                 StructureDef {
@@ -492,6 +511,16 @@ pub fn cooked(
     id: u64,
     d: &Destructible,
 ) -> Result<StructureDef, Vec<Finding>> {
+    cooked_from(StructureFiles::Project(root), id, d)
+}
+
+/// [`cooked`], reading a cooked structure file from `files`: the project, or the files an
+/// exported game carries.
+pub fn cooked_from(
+    files: StructureFiles<'_>,
+    id: u64,
+    d: &Destructible,
+) -> Result<StructureDef, Vec<Finding>> {
     let value = serde_json::to_value(d).map_err(|e| {
         vec![Finding {
             severity: Severity::Error,
@@ -503,7 +532,7 @@ pub fn cooked(
             hint: "Fix the component in the inspector or with component.set.".into(),
         }]
     })?;
-    let (report, loaded) = check_full(root, id, &value);
+    let (report, loaded) = check_full(files, id, &value);
     let errors: Vec<Finding> = report
         .findings
         .into_iter()
@@ -568,7 +597,7 @@ pub fn preview(
         });
     }
     let value = lookup(doc, registry, prefabs, entity)?;
-    let (report, loaded) = check_full(root, entity.0, &value);
+    let (report, loaded) = check_full(StructureFiles::Project(root), entity.0, &value);
     let mut out = Preview {
         entity: report.entity,
         findings: report.findings,
@@ -662,8 +691,8 @@ fn lookup(
 
 type LoadError = (&'static str, &'static str, String, &'static str);
 
-/// Read and parse a cooked structure inside the project, bounded.
-fn load(root: Option<&Path>, rel: &str) -> Result<StructureDef, LoadError> {
+/// Read and parse a cooked structure from `files`, bounded.
+fn load(files: StructureFiles<'_>, rel: &str) -> Result<StructureDef, LoadError> {
     if !rel.ends_with(STRUCTURE_SUFFIX) {
         return Err((
             "destruction.structure_path",
@@ -672,6 +701,59 @@ fn load(root: Option<&Path>, rel: &str) -> Result<StructureDef, LoadError> {
             "Point structure at a cooked *.structure.json file.",
         ));
     }
+    let bytes = match files {
+        StructureFiles::Project(root) => read_structure(root, rel)?,
+        StructureFiles::Carried(carried) => {
+            let Some(bytes) = carried.get(rel) else {
+                return Err((
+                    "destruction.structure_missing",
+                    "a cooked structure file carried with the game",
+                    format!("{rel} is not carried"),
+                    "Export the scene again so the game carries its cooked structures.",
+                ));
+            };
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_STRUCTURE_BYTES {
+                return Err(too_large(format!("more than {MAX_STRUCTURE_BYTES} bytes")));
+            }
+            bytes.clone()
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            "destruction.structure_invalid",
+            "a cooked structure (gravity, materials, pieces, bonds)",
+            e.to_string(),
+            "Recook the structure; the file is not a valid cooked structure.",
+        )
+    })
+}
+
+fn too_large(got: String) -> LoadError {
+    (
+        "destruction.structure_too_large",
+        "a file within the cooked structure limit",
+        got,
+        "Split the structure into several destructibles.",
+    )
+}
+
+/// The bytes of the cooked structure file `rel` in the project at `root`, read confined to
+/// the project and bounded by [`MAX_STRUCTURE_BYTES`]; refused as the inspector refuses it.
+pub fn structure_bytes(root: &Path, rel: &str) -> Result<Vec<u8>, Box<Finding>> {
+    read_structure(Some(root), rel).map_err(|(code, expected, got, hint)| {
+        Box::new(Finding {
+            severity: Severity::Error,
+            code,
+            entity: String::new(),
+            path: rel.to_owned(),
+            expected: expected.into(),
+            got,
+            hint: hint.into(),
+        })
+    })
+}
+
+fn read_structure(root: Option<&Path>, rel: &str) -> Result<Vec<u8>, LoadError> {
     let Some(root) = root else {
         return Err((
             "destruction.no_project",
@@ -688,27 +770,17 @@ fn load(root: Option<&Path>, rel: &str) -> Result<StructureDef, LoadError> {
             "Point structure at a file inside the project.",
         )
     })?;
-    let bytes = read_bounded(&path).map_err(|(code, got)| {
-        let (expected, hint) = if code == "destruction.structure_too_large" {
-            (
-                "a file within the cooked structure limit",
-                "Split the structure into several destructibles.",
-            )
+    read_bounded(&path).map_err(|(code, got)| {
+        if code == "destruction.structure_too_large" {
+            too_large(got)
         } else {
             (
+                code,
                 "a readable cooked structure file",
+                got,
                 "Cook the structure, or fix the path.",
             )
-        };
-        (code, expected, got, hint)
-    })?;
-    serde_json::from_slice(&bytes).map_err(|e| {
-        (
-            "destruction.structure_invalid",
-            "a cooked structure (gravity, materials, pieces, bonds)",
-            e.to_string(),
-            "Recook the structure; the file is not a valid cooked structure.",
-        )
+        }
     })
 }
 

@@ -14,7 +14,7 @@ use engine_destruction::{
 };
 use engine_ecs::physics2d::{Aabb2d, Collider2d, CollisionKind, CollisionWorld2d};
 use engine_physics_rapier2d::DynamicsWorld;
-use engine_scene::destruction::{Destructible, Finding, cooked};
+use engine_scene::destruction::{Destructible, Finding, StructureFiles, cooked_from};
 use glam::Vec2;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -100,6 +100,17 @@ impl Destruction2d {
         sim: &mut DynamicsWorld,
         root: Option<&Path>,
     ) -> Self {
+        Self::build_from(world, ids, sim, StructureFiles::Project(root))
+    }
+
+    /// [`Self::build`], reading cooked structure files from `files`: the project, or the
+    /// files an exported game carries.
+    pub fn build_from(
+        world: &World,
+        ids: &BTreeMap<u64, Entity>,
+        sim: &mut DynamicsWorld,
+        files: StructureFiles<'_>,
+    ) -> Self {
         let mut out = Self {
             set: StructureSet::default(),
             views: BTreeMap::new(),
@@ -122,7 +133,7 @@ impl Destruction2d {
                 continue;
             };
             let origin = [t.position.x, t.position.y];
-            let def = match cooked(root, id, &d) {
+            let def = match cooked_from(files, id, &d) {
                 Ok(def) => def,
                 Err(findings) => {
                     out.skip_findings(id, &findings);
@@ -570,6 +581,17 @@ pub fn start(
     ids: &BTreeMap<u64, Entity>,
     root: Option<&Path>,
 ) -> Result<Vec<Skipped>, Issue> {
+    start_from(world, res, ids, StructureFiles::Project(root))
+}
+
+/// [`start`], reading cooked structure files from `files`: the project, or the files an
+/// exported game carries (a Web game has no file system).
+pub fn start_from(
+    world: &World,
+    res: &mut Resources,
+    ids: &BTreeMap<u64, Entity>,
+    files: StructureFiles<'_>,
+) -> Result<Vec<Skipped>, Issue> {
     let Some(mut sim) = res.remove::<DynamicsWorld>() else {
         return Err(Issue {
             code: "destruction.no_dynamics",
@@ -580,7 +602,7 @@ pub fn start(
                 .into(),
         });
     };
-    let d = Destruction2d::build(world, ids, &mut sim, root);
+    let d = Destruction2d::build_from(world, ids, &mut sim, files);
     let skipped = d.skipped().to_vec();
     res.insert(sim);
     res.insert(d);

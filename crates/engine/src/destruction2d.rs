@@ -17,6 +17,7 @@ pub use engine_destruction_2d::runtime::{
     StructureSummary,
 };
 pub use engine_destruction_2d::{DrawBody, PieceState};
+pub use engine_scene::destruction::{MAX_STRUCTURE_BYTES, StructureFiles};
 use glam::{Vec2, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -60,7 +61,18 @@ pub fn start(
     ids: &BTreeMap<u64, Entity>,
     root: Option<&Path>,
 ) -> Result<Vec<Skipped>, Issue> {
-    let skipped = engine_destruction_2d::runtime::start(world, res, ids, root)?;
+    start_from(world, res, ids, StructureFiles::Project(root))
+}
+
+/// [`start`], reading cooked structure files from `files`: the project, or the files an
+/// exported game carries ([`StructureFiles::Carried`]).
+pub fn start_from(
+    world: &mut World,
+    res: &mut Resources,
+    ids: &BTreeMap<u64, Entity>,
+    files: StructureFiles<'_>,
+) -> Result<Vec<Skipped>, Issue> {
+    let skipped = engine_destruction_2d::runtime::start_from(world, res, ids, files)?;
     let mut sprites = DestructionSprites::default();
     for id in take_art(world, res, &mut sprites, ids) {
         sprites.issues.push(Issue {
@@ -573,6 +585,74 @@ mod tests {
         assert_eq!(sprites.issues[0].code, "destruction.sprite_not_loaded");
         assert_eq!(take_loaded_art(&mut world, &mut res, &ids), 1);
         assert_eq!(res.get::<DestructionSprites>().unwrap().issues.len(), 1);
+    }
+
+    /// An exported game stands a cooked structure file from the bytes it carries exactly as
+    /// Studio and MCP stand it from the project, and without them it does not stand.
+    #[test]
+    fn a_carried_structure_file_stands_as_the_project_file_does() {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/destruction");
+        let rel = "dollhouse.structure.json";
+        let run = |files: StructureFiles<'_>| {
+            let (mut world, mut res, ids, e) = wall(0.0);
+            world
+                .insert_one(
+                    e,
+                    engine_scene::destruction::Destructible {
+                        structure: rel.into(),
+                        recipe: None,
+                        ..serde_json::from_value(serde_json::json!({})).unwrap()
+                    },
+                )
+                .unwrap();
+            let skipped = start_from(&mut world, &mut res, &ids, files).unwrap();
+            let structure = StructureId(*ids.keys().next().unwrap());
+            let mut broke = false;
+            if let Some(d) = res.get_mut::<Destruction2d>()
+                && d.view(structure).is_some()
+            {
+                broke = d
+                    .hit(
+                        structure,
+                        engine_destruction::journal::DamageKind::Explosive,
+                        60_000.0,
+                        [230.0, 150.0],
+                        1,
+                    )
+                    .unwrap()
+                    .iter()
+                    .any(|e| {
+                        matches!(
+                            e,
+                            engine_destruction::journal::JournalEvent::BondBroken { .. }
+                        )
+                    });
+            }
+            for _ in 0..120 {
+                res.get_mut::<DynamicsWorld>().unwrap().step();
+                engine_destruction_2d::runtime::step_destruction(&mut world, &mut res);
+            }
+            let d = res.get::<Destruction2d>().unwrap();
+            (
+                broke,
+                skipped.iter().map(|k| k.code).collect::<Vec<_>>(),
+                d.digest(res.get::<DynamicsWorld>().unwrap()),
+                d.summary(),
+            )
+        };
+        let project = run(StructureFiles::Project(Some(&testdata)));
+        let carried =
+            BTreeMap::from([(rel.to_owned(), std::fs::read(testdata.join(rel)).unwrap())]);
+        assert_eq!(run(StructureFiles::Carried(&carried)), project);
+        // It stood, the hit broke bonds, and pieces are still standing.
+        assert!(
+            project.0 && project.1.is_empty() && project.3[0].intact > 0,
+            "{project:?}"
+        );
+        // Not carried: it does not stand, and says why.
+        let (_, skipped, _, summary) = run(StructureFiles::Carried(&BTreeMap::new()));
+        assert_eq!(skipped, ["destruction.structure_missing"]);
+        assert!(summary.is_empty());
     }
 
     #[test]
