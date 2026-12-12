@@ -48,6 +48,7 @@ pub mod lut3d;
 pub mod morph;
 pub mod particles3d;
 pub mod picking;
+pub mod point_shadows;
 pub mod renderer3d;
 pub mod skinning;
 pub mod sky3d;
@@ -125,6 +126,12 @@ pub use picking::{
     ANALYTIC_TRIANGLE_INDEX, Aabb3d, MeshCollider3d, PickTarget3d, Ray3d, RayHit3d, ScenePickHit3d,
     pick_scene_3d, pick_scene_all_3d, ray_intersect_aabb_local, ray_intersect_mesh,
     ray_intersect_plane, ray_intersect_sphere, ray_intersect_triangle_local,
+};
+pub use point_shadows::{
+    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_ATLAS_HEIGHT_3D, POINT_SHADOW_ATLAS_WIDTH_3D,
+    POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D, POINT_SHADOW_TOTAL_TILES_3D,
+    PointShadowFaceUniform3d, PointShadowTable3d, point_light_cube_face_view_projs,
+    point_light_shadow_clip_planes, point_shadow_analytic_face_uv_depth,
 };
 pub use renderer3d::{
     AlphaMode3d, BLOOM_BLUR_WGSL, BLOOM_EXTRACT_WGSL, BloomUniform3d, CEL_OUTLINE_WGSL,

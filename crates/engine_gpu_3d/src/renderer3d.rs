@@ -67,6 +67,11 @@ use crate::particles3d::{
 };
 use crate::skinning::SkinPalette3d;
 use crate::sky3d::SkyAtmosphere3d;
+use crate::point_shadows::{
+    MAX_SHADOW_POINT_LIGHTS_3D, POINT_SHADOW_DEPTH_WGSL, POINT_SHADOW_TILE_DIM_3D,
+    POINT_SHADOW_TOTAL_TILES_3D, PointShadowFaceUniform3d, PointShadowTable3d,
+    point_light_cube_face_view_projs, point_light_shadow_clip_planes,
+};
 use crate::spot_shadows::{
     MAX_SHADOW_SPOT_LIGHTS_3D, SPOT_SHADOW_DEPTH_WGSL, SPOT_SHADOW_TILE_DIM_3D,
     SpotShadowSlotUniform3d, SpotShadowTable3d, spot_light_view_proj_camera_relative,
@@ -887,6 +892,10 @@ pub struct Frame3dStats {
     pub spot_shadow_lights_active: u32,
     /// Total draw calls issued during the perspective spotlight shadow-atlas pass.
     pub spot_shadow_draws: u32,
+    /// Active omnidirectional 360° shadow-casting point lights rendered into the `3×4` cube-face shadow atlas (`0..=2`).
+    pub point_shadow_lights_active: u32,
+    /// Total draw calls issued during the omnidirectional point-light cube-face shadow-atlas pass.
+    pub point_shadow_draws: u32,
     /// Forward+ opaque/masked draw calls issued.
     pub forward_draws: u32,
     /// Back-to-front depth-sorted transparent draw calls issued.
@@ -1525,6 +1534,11 @@ struct SpotShadowTable3d {
     params: array<vec4<f32>, 4>,
 };
 
+struct PointShadowTable3d {
+    pos_range: array<vec4<f32>, 2>,
+    params: array<vec4<f32>, 2>,
+};
+
 struct ObjectUniform3d {
     model: mat4x4<f32>,
     normal_c0_metallic: vec4<f32>,
@@ -1559,6 +1573,8 @@ struct SkinPalette3d {
 @group(0) @binding(8) var ssao_tex: texture_2d<f32>;
 @group(0) @binding(9) var<uniform> spot_shadows: SpotShadowTable3d;
 @group(0) @binding(10) var spot_shadow_map: texture_depth_2d;
+@group(0) @binding(11) var<uniform> point_shadows: PointShadowTable3d;
+@group(0) @binding(12) var point_shadow_map: texture_depth_2d;
 @group(1) @binding(0) var<uniform> objects: ObjectTable3d;
 @group(1) @binding(1) var<uniform> skin_palette: SkinPalette3d;
 "#,
@@ -1883,6 +1899,103 @@ fn eval_spot_shadow_slot(slot_encoded: f32, spot_vis: vec4<f32>) -> f32 {
     return 1.0;
 }
 
+fn sample_point_shadow_slot(
+    rel_world_pos: vec3<f32>,
+    pos_range: vec4<f32>,
+    params: vec4<f32>,
+    slot_row_base: f32,
+) -> f32 {
+    let enabled = params.x > 0.5;
+    let bias = params.y;
+    let near_p = max(params.z, 0.01);
+    let far_p = max(pos_range.w, near_p + 0.2);
+    let d = rel_world_pos - pos_range.xyz;
+    let ax = abs(d.x);
+    let ay = abs(d.y);
+    let az = abs(d.z);
+
+    var face: u32 = 5u;
+    var axis: f32 = az;
+    var sc: f32 = d.x;
+    var tc: f32 = d.y;
+    if (ax >= ay && ax >= az) {
+        axis = ax;
+        if (d.x >= 0.0) {
+            face = 0u;
+            sc = d.z;
+            tc = d.y;
+        } else {
+            face = 1u;
+            sc = -d.z;
+            tc = d.y;
+        }
+    } else if (ay >= ax && ay >= az) {
+        axis = ay;
+        if (d.y >= 0.0) {
+            face = 2u;
+            sc = d.x;
+            tc = d.z;
+        } else {
+            face = 3u;
+            sc = d.x;
+            tc = -d.z;
+        }
+    } else if (d.z >= 0.0) {
+        face = 4u;
+        axis = az;
+        sc = -d.x;
+        tc = d.y;
+    }
+
+    let safe_axis = max(axis, 1e-4);
+    let u = clamp(0.5 + 0.5 * (sc / safe_axis), 0.0, 1.0);
+    let v = clamp(0.5 - 0.5 * (tc / safe_axis), 0.0, 1.0);
+    let depth = (far_p * (safe_axis - near_p)) / (safe_axis * (far_p - near_p));
+    let in_bounds = enabled
+        && safe_axis >= near_p
+        && safe_axis <= far_p
+        && depth >= 0.0
+        && depth <= 1.0;
+
+    let col_f = f32(face % 3u);
+    let row_f = slot_row_base + f32(face / 3u);
+    let tile_w = 1.0 / 3.0;
+    let tile_h = 0.25;
+    let texel_u = params.w;
+    let texel_v = texel_u * 0.75;
+    let pad_u = 2.5 * texel_u;
+    let pad_v = 2.5 * texel_v;
+    let ox = col_f * tile_w;
+    let oy = row_f * tile_h;
+    let au = clamp(ox + u * tile_w, ox + pad_u, ox + tile_w - pad_u);
+    let av = clamp(oy + v * tile_h, oy + pad_v, oy + tile_h - pad_v);
+    let base_uv = vec2<f32>(au, av);
+    let ref_d = clamp(depth - bias, 0.0, 1.0);
+
+    // Executed unconditionally in uniform control flow for WebGPU + GLSL ES 3.00 compliance.
+    let s0 = textureSampleCompare(point_shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_u, -texel_v), ref_d);
+    let s1 = textureSampleCompare(point_shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_u, -texel_v), ref_d);
+    let s2 = textureSampleCompare(point_shadow_map, shadow_sampler, base_uv + vec2<f32>(-texel_u,  texel_v), ref_d);
+    let s3 = textureSampleCompare(point_shadow_map, shadow_sampler, base_uv + vec2<f32>( texel_u,  texel_v), ref_d);
+    let pcf = (s0 + s1 + s2 + s3) * 0.25;
+    return select(1.0, pcf, in_bounds);
+}
+
+fn sample_point_shadows_pcf(rel_world_pos: vec3<f32>) -> vec2<f32> {
+    let v0 = sample_point_shadow_slot(rel_world_pos, point_shadows.pos_range[0], point_shadows.params[0], 0.0);
+    let v1 = sample_point_shadow_slot(rel_world_pos, point_shadows.pos_range[1], point_shadows.params[1], 2.0);
+    return vec2<f32>(v0, v1);
+}
+
+fn eval_point_shadow_slot(slot_encoded: f32, point_vis: vec2<f32>) -> f32 {
+    if (slot_encoded > 1.5) {
+        return point_vis.y;
+    } else if (slot_encoded > 0.5) {
+        return point_vis.x;
+    }
+    return 1.0;
+}
+
 fn fetch_cluster_mask(frag_xy: vec2<f32>, view_pos: vec3<f32>) -> u32 {
     let grid_x = frame.counts.y;
     let grid_y = frame.counts.z;
@@ -1981,6 +2094,7 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
     let shadow = csm_eval.x;
     let cascade_t = csm_eval.y;
     let spot_vis = sample_spot_shadows_pcf(in.rel_world_pos);
+    let point_vis = sample_point_shadows_pcf(in.rel_world_pos);
     let cluster_mask = fetch_cluster_mask(in.clip_pos.xy, in.view_pos);
 
     let sun_l = normalize(frame.sun_dir_intensity.xyz);
@@ -2025,13 +2139,16 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 let window = max(1.0 - ratio * ratio, 0.0);
                 let l_dir = to_light / max(dist, 1e-4);
                 var cone: f32 = 1.0;
+                var local_vis_i: f32 = 1.0;
                 if (lp.spot_dir_cos_outer.w > -1.5) {
                     let cos_theta = dot(-l_dir, lp.spot_dir_cos_outer.xyz);
                     let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
                     cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+                    local_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
+                } else {
+                    local_vis_i = eval_point_shadow_slot(lp.spot_params.z, point_vis);
                 }
-                let spot_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
-                let atten = ((window * window) / (dist * dist + 0.25)) * cone * spot_vis_i;
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
                 if (atten > 1e-5) {
                     let rad = lp.color_intensity.xyz * (lp.color_intensity.w * atten);
                     color = color + eval_pbr_light(n, v, l_dir, rad, albedo, metallic, roughness);
@@ -2072,13 +2189,16 @@ fn shade_forward_internal(in: VsOut3d, is_transparent: bool, front_facing: bool)
                 let window = max(1.0 - ratio * ratio, 0.0);
                 let l_dir = to_light / max(dist, 1e-4);
                 var cone: f32 = 1.0;
+                var local_vis_i: f32 = 1.0;
                 if (lp.spot_dir_cos_outer.w > -1.5) {
                     let cos_theta = dot(-l_dir, lp.spot_dir_cos_outer.xyz);
                     let t_cone = clamp((cos_theta - lp.spot_dir_cos_outer.w) * lp.spot_params.x, 0.0, 1.0);
                     cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
+                    local_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
+                } else {
+                    local_vis_i = eval_point_shadow_slot(lp.spot_params.z, point_vis);
                 }
-                let spot_vis_i = eval_spot_shadow_slot(lp.spot_params.z, spot_vis);
-                let atten = ((window * window) / (dist * dist + 0.25)) * cone * spot_vis_i;
+                let atten = ((window * window) / (dist * dist + 0.25)) * cone * local_vis_i;
                 let local_ndotl = max(dot(n, l_dir), 0.0);
                 let local_step = smoothstep(0.14, 0.20, local_ndotl) * 0.6 + smoothstep(0.55, 0.62, local_ndotl) * 0.4;
                 color = color + albedo * lp.color_intensity.xyz * (lp.color_intensity.w * atten * local_step * 0.45);
@@ -2979,6 +3099,8 @@ pub struct Renderer3d {
     shadow_depth_tex: TextureHandle,
     spot_shadow_tile_dim: u32,
     spot_shadow_depth_tex: TextureHandle,
+    point_shadow_tile_dim: u32,
+    point_shadow_depth_tex: TextureHandle,
     hdr_msaa_tex: Option<TextureHandle>,
     hdr_color_tex: TextureHandle,
     scene_depth_tex: TextureHandle,
@@ -3003,6 +3125,8 @@ pub struct Renderer3d {
     shadow_cascade_bufs: [BufferHandle; 4],
     spot_shadow_table_buf: BufferHandle,
     spot_shadow_slot_bufs: [BufferHandle; 4],
+    point_shadow_table_buf: BufferHandle,
+    point_shadow_face_bufs: [BufferHandle; POINT_SHADOW_TOTAL_TILES_3D],
     light_table_buf: BufferHandle,
     cluster_masks_buf: BufferHandle,
     object_table_buf: BufferHandle,
@@ -3025,6 +3149,11 @@ pub struct Renderer3d {
     spot_shadow_shader: ShaderHandle,
     spot_shadow_pipeline: RenderPipelineHandle,
     spot_shadow_double_sided_pipeline: RenderPipelineHandle,
+    point_shadow_bgl: engine_gpu::BindGroupLayoutHandle,
+    point_shadow_bgs: [BindGroupHandle; POINT_SHADOW_TOTAL_TILES_3D],
+    point_shadow_shader: ShaderHandle,
+    point_shadow_pipeline: RenderPipelineHandle,
+    point_shadow_double_sided_pipeline: RenderPipelineHandle,
 
     sky_bgl: engine_gpu::BindGroupLayoutHandle,
     sky_bg: BindGroupHandle,
@@ -3159,6 +3288,15 @@ impl Renderer3d {
             label: "spot_shadow_depth_atlas_3d".to_owned(),
             width: spot_shadow_tile_dim.saturating_mul(2),
             height: spot_shadow_tile_dim.saturating_mul(2),
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let point_shadow_tile_dim = POINT_SHADOW_TILE_DIM_3D.min((max_dim / 4).max(64));
+        let point_shadow_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "point_shadow_depth_atlas_3d".to_owned(),
+            width: point_shadow_tile_dim.saturating_mul(3),
+            height: point_shadow_tile_dim.saturating_mul(4),
             format: TextureFormat::Depth24Plus,
             usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
             ..TextureDesc::default()
@@ -3497,6 +3635,24 @@ impl Renderer3d {
                 }),
             )?,
         ];
+        let point_shadow_table_buf = gpu.create_buffer_init(
+            "point_shadow_table_3d",
+            BufferUsage::UNIFORM,
+            bytemuck::bytes_of(&PointShadowTable3d::default()),
+        )?;
+        let default_point_face = PointShadowFaceUniform3d::default();
+        let mut point_shadow_face_vec = Vec::with_capacity(POINT_SHADOW_TOTAL_TILES_3D);
+        for f_idx in 0..POINT_SHADOW_TOTAL_TILES_3D {
+            point_shadow_face_vec.push(gpu.create_buffer_init(
+                format!("point_shadow_face{f_idx}_3d"),
+                BufferUsage::UNIFORM,
+                bytemuck::bytes_of(&default_point_face),
+            )?);
+        }
+        let point_shadow_face_bufs: [BufferHandle; POINT_SHADOW_TOTAL_TILES_3D] =
+            point_shadow_face_vec
+                .try_into()
+                .expect("exact 12 point-shadow face UBOs");
         let light_table_buf = gpu.create_buffer_init(
             "light_table_3d",
             BufferUsage::UNIFORM,
@@ -3804,6 +3960,73 @@ impl Renderer3d {
             vertex_entry: "vs_spot_shadow".to_owned(),
             fragment_entry: Some("fs_spot_shadow".to_owned()),
             bind_group_layouts: vec![shadow_bgl_frame, object_bgl],
+            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::shadow_default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let point_shadow_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "point_shadow_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let mut point_shadow_bg_vec = Vec::with_capacity(POINT_SHADOW_TOTAL_TILES_3D);
+        for (f_idx, &fbuf) in point_shadow_face_bufs.iter().enumerate() {
+            point_shadow_bg_vec.push(gpu.create_bind_group(&BindGroupDesc {
+                label: format!("point_shadow_face{f_idx}_bg_3d"),
+                layout: point_shadow_bgl,
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: fbuf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })?);
+        }
+        let point_shadow_bgs: [BindGroupHandle; POINT_SHADOW_TOTAL_TILES_3D] = point_shadow_bg_vec
+            .try_into()
+            .expect("exact 12 point-shadow face bind groups");
+        let point_shadow_shader = gpu.create_shader(&ShaderDesc {
+            label: "point_shadow_depth_3d".to_owned(),
+            wgsl: POINT_SHADOW_DEPTH_WGSL.to_owned(),
+        })?;
+        let point_shadow_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "point_shadow_depth_pipeline_3d".to_owned(),
+            shader: point_shadow_shader,
+            vertex_entry: "vs_point_shadow".to_owned(),
+            fragment_entry: Some("fs_point_shadow".to_owned()),
+            bind_group_layouts: vec![point_shadow_bgl, object_bgl],
+            vertex_buffers: vec![shadow_pos_layout.clone(), instance_idx_layout.clone()],
+            color_targets: Vec::new(),
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::shadow_default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let point_shadow_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "point_shadow_depth_double_sided_pipeline_3d".to_owned(),
+            shader: point_shadow_shader,
+            vertex_entry: "vs_point_shadow".to_owned(),
+            fragment_entry: Some("fs_point_shadow".to_owned()),
+            bind_group_layouts: vec![point_shadow_bgl, object_bgl],
             vertex_buffers: vec![shadow_pos_layout, instance_idx_layout.clone()],
             color_targets: Vec::new(),
             depth: Some(DepthState {
@@ -4259,6 +4482,18 @@ impl Renderer3d {
                     kind: BindingKind::DepthTexture2d,
                     array_count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::DepthTexture2d,
+                    array_count: None,
+                },
             ],
         })?;
         let forward_bg_scene = gpu.create_bind_group(&BindGroupDesc {
@@ -4324,6 +4559,18 @@ impl Renderer3d {
                 BindGroupEntry {
                     binding: 10,
                     resource: BindingResource::Texture(spot_shadow_depth_tex),
+                },
+                BindGroupEntry {
+                    binding: 11,
+                    resource: BindingResource::Buffer {
+                        buffer: point_shadow_table_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 12,
+                    resource: BindingResource::Texture(point_shadow_depth_tex),
                 },
             ],
         })?;
@@ -5972,6 +6219,8 @@ impl Renderer3d {
             shadow_depth_tex,
             spot_shadow_tile_dim,
             spot_shadow_depth_tex,
+            point_shadow_tile_dim,
+            point_shadow_depth_tex,
             hdr_msaa_tex,
             hdr_color_tex,
             scene_depth_tex,
@@ -5992,6 +6241,8 @@ impl Renderer3d {
             shadow_cascade_bufs,
             spot_shadow_table_buf,
             spot_shadow_slot_bufs,
+            point_shadow_table_buf,
+            point_shadow_face_bufs,
             light_table_buf,
             cluster_masks_buf,
             object_table_buf,
@@ -6012,6 +6263,11 @@ impl Renderer3d {
             spot_shadow_shader,
             spot_shadow_pipeline,
             spot_shadow_double_sided_pipeline,
+            point_shadow_bgl,
+            point_shadow_bgs,
+            point_shadow_shader,
+            point_shadow_pipeline,
+            point_shadow_double_sided_pipeline,
             sky_bgl,
             sky_bg,
             sky_shader,
@@ -6627,6 +6883,18 @@ impl Renderer3d {
                     BindGroupEntry {
                         binding: 10,
                         resource: BindingResource::Texture(self.spot_shadow_depth_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 11,
+                        resource: BindingResource::Buffer {
+                            buffer: self.point_shadow_table_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 12,
+                        resource: BindingResource::Texture(self.point_shadow_depth_tex),
                     },
                 ],
             })?;
@@ -9356,15 +9624,53 @@ impl Renderer3d {
         let mut light_table = PointLightTable3d::default();
         let max_lights = usize::try_from(MAX_POINT_LIGHTS_3D).unwrap_or(32);
         let mut light_cursor = 0usize;
+        let mut point_shadow_table = PointShadowTable3d::default();
+        let mut point_shadow_slots_used = 0usize;
+        let point_texel_u =
+            0.5 / f32::from(u16::try_from(self.point_shadow_tile_dim.saturating_mul(3)).unwrap_or(768));
+        let max_point_shadows = usize::try_from(MAX_SHADOW_POINT_LIGHTS_3D).unwrap_or(2);
         for pl in &scene.point_lights {
             if light_cursor >= max_lights {
                 break;
             }
             let rel = scene.camera.relative_position(pl.position_world);
-            light_table.items[light_cursor] =
+            let mut packed =
                 PointLightGpu3d::point([rel.x, rel.y, rel.z], pl.radius, pl.color, pl.intensity);
+            if pl.casts_shadow && point_shadow_slots_used < max_point_shadows {
+                let slot = point_shadow_slots_used;
+                let (p_near, p_far) = point_light_shadow_clip_planes(pl.radius);
+                point_shadow_table.pos_range[slot] = [rel.x, rel.y, rel.z, p_far];
+                point_shadow_table.params[slot] = [
+                    1.0,
+                    pl.shadow_bias.clamp(0.0002, 0.05),
+                    p_near,
+                    point_texel_u,
+                ];
+                let face_mats = point_light_cube_face_view_projs(pl, &scene.camera);
+                for (face_i, vp) in face_mats.iter().enumerate() {
+                    let tile_idx = slot * 6 + face_i;
+                    let face_u = PointShadowFaceUniform3d {
+                        view_proj: vp.to_cols_array_2d(),
+                    };
+                    gpu.write_buffer(
+                        self.point_shadow_face_bufs[tile_idx],
+                        0,
+                        bytemuck::bytes_of(&face_u),
+                    )?;
+                }
+                let slot_encoded = f32::from(u8::try_from(slot + 1).unwrap_or(1));
+                packed.spot_params[2] = slot_encoded;
+                point_shadow_slots_used += 1;
+            }
+            light_table.items[light_cursor] = packed;
             light_cursor += 1;
         }
+        let point_shadow_lights_active = u32::try_from(point_shadow_slots_used).unwrap_or(0);
+        gpu.write_buffer(
+            self.point_shadow_table_buf,
+            0,
+            bytemuck::bytes_of(&point_shadow_table),
+        )?;
         let mut spot_shadow_table = SpotShadowTable3d::default();
         let mut spot_shadow_slots_used = 0usize;
         let spot_texel_half =
@@ -10172,6 +10478,7 @@ impl Renderer3d {
         let mut enc = gpu.create_encoder("renderer3d_frame");
         let mut shadow_draws = 0u32;
         let mut spot_shadow_draws = 0u32;
+        let mut point_shadow_draws = 0u32;
         let mut forward_draws = 0u32;
         let mut transparent_draws = 0u32;
         let mut outline_draws = 0u32;
@@ -10379,6 +10686,111 @@ impl Renderer3d {
                             pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
                             pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
                             spot_shadow_draws += 1;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        // Pass A3: Omnidirectional 360-degree point-light 3x4 cube-face shadow-atlas depth pass
+        //          (runs ONLY when 1..=2 point lights set casts_shadow=true)
+        if point_shadow_lights_active > 0 {
+            let ptile_u = self.point_shadow_tile_dim;
+            let ptile_f = f32::from(u16::try_from(ptile_u).unwrap_or(256));
+            let active_slots = usize::try_from(point_shadow_lights_active).unwrap_or(0);
+            let point_shadow_desc = RenderPassDesc {
+                label: "point_shadow_depth_3d".to_owned(),
+                color_attachments: Vec::new(),
+                depth_attachment: Some(DepthAttachment::clear(self.point_shadow_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &point_shadow_desc, |pass| {
+                let mut pt_is_ds = false;
+                pass.set_pipeline(self.point_shadow_pipeline)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                for slot_idx in 0..active_slots {
+                    for face_idx in 0..6usize {
+                        let tile_idx = slot_idx * 6 + face_idx;
+                        let col_u = u32::try_from(face_idx % 3).unwrap_or(0);
+                        let row_u = u32::try_from(slot_idx * 2 + (face_idx / 3)).unwrap_or(0);
+                        let x_u = col_u.saturating_mul(ptile_u);
+                        let y_u = row_u.saturating_mul(ptile_u);
+                        let x_f = f32::from(u16::try_from(col_u).unwrap_or(0)) * ptile_f;
+                        let y_f = f32::from(u16::try_from(row_u).unwrap_or(0)) * ptile_f;
+                        pass.set_viewport(x_f, y_f, ptile_f, ptile_f, 0.0, 1.0);
+                        pass.set_scissor_rect(x_u, y_u, ptile_u, ptile_u);
+                        pass.set_bind_group(0, self.point_shadow_bgs[tile_idx])?;
+                        if let Some(ring_slice) = instance_slice {
+                            for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                                if !item.casts_shadow
+                                    || matches!(item.material.alpha_mode, AlphaMode3d::Blend)
+                                {
+                                    continue;
+                                }
+                                if item.material.double_sided != pt_is_ds {
+                                    pt_is_ds = item.material.double_sided;
+                                    pass.set_pipeline(if pt_is_ds {
+                                        self.point_shadow_double_sided_pipeline
+                                    } else {
+                                        self.point_shadow_pipeline
+                                    })?;
+                                }
+                                let mesh = self
+                                    .meshes
+                                    .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                                        field: "DrawItem3d.mesh",
+                                        detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                                    })?;
+                                let i_u32 = u32::try_from(i).unwrap_or(0);
+                                let inst_off = ring_slice
+                                    .offset
+                                    .checked_add(
+                                        u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE),
+                                    )
+                                    .ok_or(GpuError::ArithmeticOverflow {
+                                        context: "point_shadow_pass::instance_offset",
+                                    })?;
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    ring_slice.buffer,
+                                    inst_off,
+                                    Some(INSTANCE_GPU_3D_STRIDE),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                                point_shadow_draws += 1;
+                            }
+                        }
+                        for batch in &prepared_batches {
+                            if !batch.casts_shadow
+                                || batch.shadow_count == 0
+                                || matches!(batch.material.alpha_mode, AlphaMode3d::Blend)
+                            {
+                                continue;
+                            }
+                            if let Some(slice) = batch.shadow_slice {
+                                if batch.material.double_sided != pt_is_ds {
+                                    pt_is_ds = batch.material.double_sided;
+                                    pass.set_pipeline(if pt_is_ds {
+                                        self.point_shadow_double_sided_pipeline
+                                    } else {
+                                        self.point_shadow_pipeline
+                                    })?;
+                                }
+                                let mesh = &self.meshes[batch.mesh_index];
+                                pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                                pass.set_vertex_buffer_slice(
+                                    1,
+                                    slice.buffer,
+                                    slice.offset,
+                                    Some(slice.size_bytes),
+                                )?;
+                                pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                                pass.draw_indexed(0..mesh.index_count, 0, 0..batch.shadow_count);
+                                point_shadow_draws += 1;
+                            }
                         }
                     }
                 }
@@ -11909,6 +12321,8 @@ impl Renderer3d {
                 shadow_draws,
                 spot_shadow_lights_active,
                 spot_shadow_draws,
+                point_shadow_lights_active,
+                point_shadow_draws,
                 forward_draws,
                 transparent_draws,
                 outline_draws,
@@ -12213,6 +12627,14 @@ impl Renderer3d {
         gpu.destroy_bind_group(self.sky_bg)?;
         gpu.destroy_bind_group_layout(self.sky_bgl)?;
 
+        gpu.destroy_render_pipeline(self.point_shadow_double_sided_pipeline)?;
+        gpu.destroy_render_pipeline(self.point_shadow_pipeline)?;
+        gpu.destroy_shader(self.point_shadow_shader)?;
+        for bg in self.point_shadow_bgs.into_iter().rev() {
+            gpu.destroy_bind_group(bg)?;
+        }
+        gpu.destroy_bind_group_layout(self.point_shadow_bgl)?;
+
         gpu.destroy_render_pipeline(self.spot_shadow_double_sided_pipeline)?;
         gpu.destroy_render_pipeline(self.spot_shadow_pipeline)?;
         gpu.destroy_shader(self.spot_shadow_shader)?;
@@ -12239,6 +12661,10 @@ impl Renderer3d {
         gpu.destroy_buffer(self.object_table_buf)?;
         gpu.destroy_buffer(self.cluster_masks_buf)?;
         gpu.destroy_buffer(self.light_table_buf)?;
+        for buf in self.point_shadow_face_bufs.into_iter().rev() {
+            gpu.destroy_buffer(buf)?;
+        }
+        gpu.destroy_buffer(self.point_shadow_table_buf)?;
         for buf in self.spot_shadow_slot_bufs.into_iter().rev() {
             gpu.destroy_buffer(buf)?;
         }
@@ -12276,6 +12702,7 @@ impl Renderer3d {
         if let Some(msaa_tex) = self.hdr_msaa_tex.take() {
             gpu.destroy_texture(msaa_tex)?;
         }
+        gpu.destroy_texture(self.point_shadow_depth_tex)?;
         gpu.destroy_texture(self.spot_shadow_depth_tex)?;
         gpu.destroy_texture(self.shadow_depth_tex)?;
         Ok(())
@@ -12498,6 +12925,15 @@ mod shader_contract_tests {
             .unwrap();
         fwd_uniform_val
             .assert_struct_layout::<ObjectTable3d>("ObjectTable3d", obj_table_fields)
+            .unwrap();
+        fwd_uniform_val
+            .assert_struct_layout::<PointShadowTable3d>(
+                "PointShadowTable3d",
+                &[
+                    ("pos_range", offset_of!(PointShadowTable3d, pos_range)),
+                    ("params", offset_of!(PointShadowTable3d, params)),
+                ],
+            )
             .unwrap();
 
         let tonemap_val = validate_contract(&ShaderContract {
@@ -13107,6 +13543,24 @@ mod shader_contract_tests {
             .assert_struct_layout::<SpotShadowSlotUniform3d>(
                 "SpotShadowSlotUniform3d",
                 &[("slot_index", offset_of!(SpotShadowSlotUniform3d, slot_index))],
+            )
+            .unwrap();
+
+        let point_shadow_val = validate_contract(&ShaderContract {
+            name: "point_shadow_depth_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: POINT_SHADOW_DEPTH_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_point_shadow"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_point_shadow"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("point_shadow_depth_3d must validate for GLSL ES 3.00");
+        point_shadow_val
+            .assert_struct_layout::<PointShadowFaceUniform3d>(
+                "PointShadowFaceUniform3d",
+                &[("view_proj", offset_of!(PointShadowFaceUniform3d, view_proj))],
             )
             .unwrap();
 

@@ -349,6 +349,24 @@ pub struct PointLight3d {
     pub intensity: f32,
     /// Maximum attenuation and cluster-culling radius (`> 0.0`).
     pub radius: f32,
+    /// When `true`, renders an omnidirectional 6-face (`3×2`) perspective shadow atlas for this
+    /// point light (up to [`crate::MAX_SHADOW_POINT_LIGHTS_3D`] = 2 simultaneous point lights).
+    pub casts_shadow: bool,
+    /// Depth comparison bias in light NDC `[0, 1]` space (default `0.0025`).
+    pub shadow_bias: f32,
+}
+
+impl Default for PointLight3d {
+    fn default() -> Self {
+        Self {
+            position_world: [0.0, 2.0, 0.0],
+            color: [1.0, 0.95, 0.85],
+            intensity: 8.0,
+            radius: 10.0,
+            casts_shadow: false,
+            shadow_bias: 0.0025,
+        }
+    }
 }
 
 /// Local dynamic spotlight culled by the shared 3D froxel cluster grid alongside [`PointLight3d`].

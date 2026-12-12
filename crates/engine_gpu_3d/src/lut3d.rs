@@ -259,61 +259,61 @@ impl ColorLut3d {
             if stripped.is_empty() {
                 continue;
             }
-            if let Some(rest) = stripped.strip_prefix("TITLE") {
-                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                    let trimmed = rest.trim().trim_matches('"').trim();
-                    if !trimmed.is_empty() {
-                        title = trimmed.to_owned();
-                    }
-                    continue;
+            if let Some(rest) = stripped.strip_prefix("TITLE")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let trimmed = rest.trim().trim_matches('"').trim();
+                if !trimmed.is_empty() {
+                    title = trimmed.to_owned();
                 }
+                continue;
             }
             if stripped.starts_with("LUT_1D_SIZE") {
                 return Err(ColorLutError3d::Unsupported1dLut);
             }
-            if let Some(rest) = stripped.strip_prefix("LUT_3D_SIZE") {
-                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                    if dim.is_some() {
-                        return Err(ColorLutError3d::InvalidDimension {
-                            detail: "duplicate LUT_3D_SIZE directive".to_owned(),
-                        });
-                    }
-                    let parsed = rest
-                        .trim()
-                        .parse::<u32>()
-                        .map_err(|_| ColorLutError3d::InvalidDimension {
-                            detail: format!("cannot parse `{}` as u32", rest.trim()),
-                        })?;
-                    if !(2..=MAX_CUBE_LUT_DIM_3D).contains(&parsed) {
-                        return Err(ColorLutError3d::InvalidDimension {
-                            detail: format!(
-                                "size {parsed} outside allowed range 2..={MAX_CUBE_LUT_DIM_3D}"
-                            ),
-                        });
-                    }
-                    let total = parsed
-                        .checked_mul(parsed)
-                        .and_then(|v| v.checked_mul(parsed))
-                        .ok_or_else(|| ColorLutError3d::InvalidDimension {
-                            detail: "dimension cube overflowed u32".to_owned(),
-                        })?;
-                    dim = Some(parsed);
-                    max_expected = Some(total);
-                    entries.reserve(usize::try_from(total).unwrap_or(0));
-                    continue;
+            if let Some(rest) = stripped.strip_prefix("LUT_3D_SIZE")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                if dim.is_some() {
+                    return Err(ColorLutError3d::InvalidDimension {
+                        detail: "duplicate LUT_3D_SIZE directive".to_owned(),
+                    });
                 }
+                let parsed = rest
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| ColorLutError3d::InvalidDimension {
+                        detail: format!("cannot parse `{}` as u32", rest.trim()),
+                    })?;
+                if !(2..=MAX_CUBE_LUT_DIM_3D).contains(&parsed) {
+                    return Err(ColorLutError3d::InvalidDimension {
+                        detail: format!(
+                            "size {parsed} outside allowed range 2..={MAX_CUBE_LUT_DIM_3D}"
+                        ),
+                    });
+                }
+                let total = parsed
+                    .checked_mul(parsed)
+                    .and_then(|v| v.checked_mul(parsed))
+                    .ok_or_else(|| ColorLutError3d::InvalidDimension {
+                        detail: "dimension cube overflowed u32".to_owned(),
+                    })?;
+                dim = Some(parsed);
+                max_expected = Some(total);
+                entries.reserve(usize::try_from(total).unwrap_or(0));
+                continue;
             }
-            if let Some(rest) = stripped.strip_prefix("DOMAIN_MIN") {
-                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                    domain_min = parse_rgb_triple(rest, line_no)?;
-                    continue;
-                }
+            if let Some(rest) = stripped.strip_prefix("DOMAIN_MIN")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                domain_min = parse_rgb_triple(rest, line_no)?;
+                continue;
             }
-            if let Some(rest) = stripped.strip_prefix("DOMAIN_MAX") {
-                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                    domain_max = parse_rgb_triple(rest, line_no)?;
-                    continue;
-                }
+            if let Some(rest) = stripped.strip_prefix("DOMAIN_MAX")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                domain_max = parse_rgb_triple(rest, line_no)?;
+                continue;
             }
 
             let rgb = parse_rgb_triple(stripped, line_no)?;

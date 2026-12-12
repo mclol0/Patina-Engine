@@ -260,24 +260,32 @@ fn build_showcase_scene(
                 color: [1.0, 0.56, 0.22],
                 intensity: 5.5,
                 radius: 3.4,
+                casts_shadow: false,
+                shadow_bias: 0.0025,
             },
             PointLight3d {
                 position_world: shift([2.7, 1.35, 1.4]),
                 color: [0.24, 0.82, 1.0],
                 intensity: 5.5,
                 radius: 3.4,
+                casts_shadow: false,
+                shadow_bias: 0.0025,
             },
             PointLight3d {
                 position_world: shift([-0.8, 0.65, 2.0]),
                 color: [0.98, 0.25, 0.68],
                 intensity: 3.6,
                 radius: 2.6,
+                casts_shadow: false,
+                shadow_bias: 0.0025,
             },
             PointLight3d {
                 position_world: shift([0.9, 0.65, 2.0]),
                 color: [0.30, 0.98, 0.52],
                 intensity: 3.6,
                 radius: 2.6,
+                casts_shadow: false,
+                shadow_bias: 0.0025,
             },
         ],
         spot_lights: Vec::new(),
@@ -6372,6 +6380,298 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
     eprintln!(
         "[gpu_3d_proof] live_color_lut_ok: backend={:?} id_err={max_identity_diff} gpu_vs_cpu_err={max_gpu_vs_cpu_err} swap_sky_px={swapped_sky_px} chroma={max_base_chroma}->{max_noir_chroma} to_px={to_changed_px} resize_exact=true recovery_exact=true clear_exact=true",
         gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let w = 320u32;
+    let h = 180u32;
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: false,
+            msaa_samples: 1,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create 3D renderer for omnidirectional point shadow proof");
+
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "pt_floor", &generate_ground_plane(12.0, 12.0))
+        .unwrap();
+    let wall_mesh = renderer
+        .upload_mesh(&mut gpu, "pt_cel_wall", &generate_box([6.2, 2.6, 0.22]))
+        .unwrap();
+    let pillar_mesh = renderer
+        .upload_mesh(&mut gpu, "pt_pillar", &generate_box([0.38, 1.15, 0.38]))
+        .unwrap();
+    let (raw_skinned, skeleton, clip) = generate_articulated_pillar(2.05, 0.24, 18, 12);
+    let skinned_mesh = renderer
+        .upload_mesh(&mut gpu, "pt_skinned_caster", &raw_skinned)
+        .unwrap();
+
+    let build_scene = |offset: [f64; 3], casts_shadow: bool, anim_time: f32| -> Scene3d {
+        let p = |v: [f64; 3]| [v[0] + offset[0], v[1] + offset[1], v[2] + offset[2]];
+        let mut skin_palette = SkinPalette3d::default();
+        let pose = clip.sample_pose(&skeleton, anim_time, true);
+        skeleton.compute_skin_palette(&pose, &mut skin_palette, 0);
+
+        Scene3d {
+            camera: Camera3d {
+                position_world: p([0.0, 4.9, 5.8]),
+                target_world: p([0.0, 0.75, -0.8]),
+                up: [0.0, 1.0, 0.0],
+                fov_y_radians: 48.0_f32.to_radians(),
+                near: 0.2,
+                far: 45.0,
+            },
+            sun: DirectionalLight3d {
+                direction_to_light: [0.2, 0.9, 0.3],
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.0,
+                stabilize_texels: false,
+                ..DirectionalLight3d::default()
+            },
+            sky_horizon: [0.02, 0.02, 0.03],
+            sky_zenith: [0.01, 0.01, 0.02],
+            ground_ambient: [0.02, 0.02, 0.03],
+            exposure: 1.0,
+            tonemap_mode: TonemapMode::AcesFitted,
+            skin_palette,
+            point_lights: vec![
+                // Slot 0: Central warm amber 360-degree bulb surrounded by pillars on -X, +X, and -Z!
+                PointLight3d {
+                    position_world: p([0.0, 1.35, 0.0]),
+                    color: [1.0, 0.72, 0.18],
+                    intensity: 34.0,
+                    radius: 12.0,
+                    casts_shadow,
+                    shadow_bias: 0.0028,
+                },
+                // Slot 1: Front-right cool cyan 360-degree bulb casting an independent shadow leftward!
+                PointLight3d {
+                    position_world: p([2.6, 1.45, 1.3]),
+                    color: [0.16, 0.86, 1.0],
+                    intensity: 30.0,
+                    radius: 12.0,
+                    casts_shadow,
+                    shadow_bias: 0.0028,
+                },
+            ],
+            items: vec![
+                // Matte PBR floor
+                DrawItem3d {
+                    mesh: floor_mesh,
+                    position_world: p([0.0, 0.0, 0.0]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.80, 0.80, 0.82], 0.0, 0.88),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Neutral Cel back wall receiving -Z face radial shadow!
+                DrawItem3d {
+                    mesh: wall_mesh,
+                    position_world: p([0.0, 2.3, -3.3]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::cel([0.78, 0.78, 0.82], [0.0, 0.0, 0.0], 0.0),
+                    casts_shadow: false,
+                    skin_joint_base: None,
+                },
+                // Caster 0 (-X face of Slot 0): rigid pillar to the LEFT of the center bulb
+                DrawItem3d {
+                    mesh: pillar_mesh,
+                    position_world: p([-1.25, 1.15, 0.05]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.30, 0.32, 0.36], 0.1, 0.72),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+                // Caster 1 (+X face of Slot 0 + Slot 1): GPU-skinned pillar to the RIGHT of center bulb!
+                DrawItem3d {
+                    mesh: skinned_mesh,
+                    position_world: p([1.25, 0.0, 0.1]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.34, 0.28, 0.38], 0.1, 0.70),
+                    casts_shadow: true,
+                    skin_joint_base: Some(0),
+                },
+                // Caster 2 (-Z face of Slot 0): rigid pillar between center bulb and Cel back wall!
+                DrawItem3d {
+                    mesh: pillar_mesh,
+                    position_world: p([0.0, 1.15, -1.45]),
+                    rotation_y_radians: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    material: Material3d::pbr([0.32, 0.34, 0.34], 0.1, 0.72),
+                    casts_shadow: true,
+                    skin_joint_base: None,
+                },
+            ],
+            ..Scene3d::default()
+        }
+    };
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = usize::try_from((y * w + x) * 4).unwrap();
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    // 1. Unshadowed baseline: Pass A3 skipped completely (0 active, 0 draws).
+    let scene_un_t0 = build_scene([0.0, 0.0, 0.0], false, 0.0);
+    let (stats_un, _) = renderer
+        .render_frame(&mut gpu, &scene_un_t0, None)
+        .expect("render unshadowed point lights");
+    assert_eq!(stats_un.point_shadow_lights_active, 0);
+    assert_eq!(stats_un.point_shadow_draws, 0);
+    let rgba_un_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // 2. Shadowed frame (2 simultaneous 360-deg point lights = 12 cube faces × 3 casters = 36 draws!).
+    let scene_sh_t0 = build_scene([0.0, 0.0, 0.0], true, 0.0);
+    let (stats_sh, _) = renderer
+        .render_frame(&mut gpu, &scene_sh_t0, None)
+        .expect("render shadowed point lights");
+    assert_eq!(stats_sh.point_shadow_lights_active, 2);
+    assert_eq!(stats_sh.point_shadow_draws, 36);
+    let rgba_sh_t0 = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut neg_x_shadow_px = 0u32;
+    let mut pos_x_shadow_px = 0u32;
+    let mut neg_z_cel_shadow_px = 0u32;
+    let mut slot1_cyan_shadow_px = 0u32;
+    let mut still_lit_px = 0u32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let pu = pixel_at(&rgba_un_t0, x, y);
+            let ps = pixel_at(&rgba_sh_t0, x, y);
+            let r_drop = pu[0].saturating_sub(ps[0]);
+            let b_drop = pu[2].saturating_sub(ps[2]);
+            let max_drop = r_drop.max(pu[1].saturating_sub(ps[1])).max(b_drop);
+
+            if r_drop >= 24 && y >= h / 2 && x < w / 2 {
+                neg_x_shadow_px += 1;
+            }
+            if r_drop >= 24 && y >= h / 2 && x >= w / 2 {
+                pos_x_shadow_px += 1;
+            }
+            if max_drop >= 24 && y < h / 2 {
+                neg_z_cel_shadow_px += 1;
+            }
+            if b_drop >= 24 && b_drop > r_drop.saturating_add(8) {
+                slot1_cyan_shadow_px += 1;
+            }
+            if max_drop < 12 && ps[0].max(ps[1]).max(ps[2]) >= 85 {
+                still_lit_px += 1;
+            }
+        }
+    }
+
+    assert!(
+        neg_x_shadow_px >= 350,
+        "-X cube face must cast a crisp radial floor shadow leftward (neg_x_shadow_px={neg_x_shadow_px})"
+    );
+    assert!(
+        pos_x_shadow_px >= 350,
+        "+X cube face must cast a crisp radial floor shadow rightward (pos_x_shadow_px={pos_x_shadow_px})"
+    );
+    assert!(
+        neg_z_cel_shadow_px >= 250,
+        "-Z cube face must cast a crisp shadow onto the Cel back wall (neg_z_cel_shadow_px={neg_z_cel_shadow_px})"
+    );
+    assert!(
+        slot1_cyan_shadow_px >= 300,
+        "Slot 1 cyan 360-degree point light must independently cast shadows (slot1_cyan_shadow_px={slot1_cyan_shadow_px})"
+    );
+    assert!(
+        still_lit_px >= 4000,
+        "unoccluded room regions must stay brightly illuminated (still_lit_px={still_lit_px})"
+    );
+
+    // 3. Bending the GPU-skinned pillar visibly shifts its omnidirectional point-light shadow!
+    let scene_un_bent = build_scene([0.0, 0.0, 0.0], false, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_un_bent, None)
+        .expect("render unshadowed bent point");
+    let rgba_un_bent = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let scene_sh_bent = build_scene([0.0, 0.0, 0.0], true, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_sh_bent, None)
+        .expect("render shadowed bent point");
+    let rgba_sh_bent = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let mut skin_shift_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let u0 = pixel_at(&rgba_un_t0, x, y);
+            let s0 = pixel_at(&rgba_sh_t0, x, y);
+            let u1 = pixel_at(&rgba_un_bent, x, y);
+            let s1 = pixel_at(&rgba_sh_bent, x, y);
+            let sh0 = u0[0].saturating_sub(s0[0]).max(u0[2].saturating_sub(s0[2])) >= 22;
+            let sh1 = u1[0].saturating_sub(s1[0]).max(u1[2].saturating_sub(s1[2])) >= 22;
+            if sh0 != sh1 {
+                skin_shift_px += 1;
+            }
+        }
+    }
+    assert!(
+        skin_shift_px >= 120,
+        "bending skinned pillar must visibly deform its omnidirectional point shadow (skin_shift_px={skin_shift_px})"
+    );
+
+    // 4. +100 km camera-relative bit-identity across all 12 cube faces!
+    let scene_far = build_scene([100_000.0, -5_000.0, 100_000.0], true, 0.75);
+    renderer
+        .render_frame(&mut gpu, &scene_far, None)
+        .expect("render +100km omnidirectional point shadows");
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sh_bent, rgba_far,
+        "omnidirectional point-light shadows must be 100% bit-identical at +100 km"
+    );
+
+    // 5. Live device-loss recovery reproduces bit-identical 360-degree point-light shadows!
+    gpu.recreate_device_blocking()
+        .expect("device loss recovery for omnidirectional point shadows");
+    renderer
+        .render_frame(&mut gpu, &scene_sh_bent, None)
+        .expect("render point shadows after recovery");
+    let rgba_rec = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    assert_eq!(
+        rgba_sh_bent, rgba_rec,
+        "device-loss recovery must reproduce 360-degree point-light shadows bit-identically"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_point_shadows_ok: backend={:?} active={} draws={} -X={neg_x_shadow_px} +X={pos_x_shadow_px} -Z_cel={neg_z_cel_shadow_px} slot1_cyan={slot1_cyan_shadow_px} lit={still_lit_px} skin_shift={skin_shift_px} 100km_exact=true recovery_exact=true",
+        gpu.capabilities().backend,
+        stats_sh.point_shadow_lights_active,
+        stats_sh.point_shadow_draws,
     );
 
     renderer.destroy(&mut gpu).unwrap();
