@@ -61,6 +61,10 @@ use crate::ssao::{
     SsaoUniform3d,
 };
 use crate::ssr::{SSR_PREPASS_WGSL, SSR_TRACE_WGSL, Ssr3dFeature, SsrUniform3d};
+use crate::volumetric::{
+    VOLUMETRIC_COMPOSITE_3D_WGSL, VOLUMETRIC_RAYMARCH_3D_WGSL, VolumetricCompositeUniform3d,
+    VolumetricLight3dSettings, VolumetricRaymarchUniform3d,
+};
 use crate::textures::PbrTextureSet;
 use crate::water3d::{
     MAX_WATER_PLANES_3D, WATER_3D_GRID_SEGMENTS, WATER_3D_WGSL, Water3dUniform, WaterPlane3d,
@@ -715,6 +719,9 @@ pub struct Scene3d {
     /// Procedural Rayleigh/Mie atmospheric sky dome, animated FBM clouds, sun disk & night stars
     /// (`enabled: false` by default so legacy `sky_horizon`/`sky_zenith` scenes stay bit-identical).
     pub sky_atmosphere: SkyAtmosphere3d,
+    /// Half-resolution CSM raymarched volumetric directional sun god-rays / atmospheric light shafts
+    /// (`enabled: false` by default -> zero GPU allocations or passes).
+    pub volumetric_light: VolumetricLight3dSettings,
     /// Hardware-instanced mesh batches (each batch consumes 1 material slot and renders hundreds/thousands of instances in 1 draw call).
     pub instanced_batches: Vec<InstancedBatch3d>,
     /// Mesh draw items (up to 64 combined with `instanced_batches` slots).
@@ -751,6 +758,7 @@ impl Default for Scene3d {
             decals: DecalBatch3d::default(),
             water_planes: Vec::new(),
             sky_atmosphere: SkyAtmosphere3d::default(),
+            volumetric_light: VolumetricLight3dSettings::default(),
             instanced_batches: Vec::new(),
             items: Vec::new(),
         }
@@ -868,6 +876,8 @@ pub struct Frame3dStats {
     pub decals_drawn: u32,
     /// Total 3D animated Gerstner water planes rendered this frame.
     pub water_planes_drawn: u32,
+    /// Whether half-res CSM volumetric directional sun god-rays executed this frame.
+    pub volumetric_light_enabled: bool,
     /// Number of `@group(2)` material texture bind-group switches issued (`1` on `NativeBindingArray`).
     pub material_bind_group_switches: u32,
     /// Active `RenderFeature` IDs in registry order.
@@ -2655,6 +2665,31 @@ struct Water3dResources {
 }
 
 #[derive(Debug)]
+struct Volumetric3dResources {
+    half_width: u32,
+    half_height: u32,
+    prepass_tex: TextureHandle,
+    prepass_depth_tex: TextureHandle,
+    vol_tex: TextureHandle,
+    prepass_frame_bgl: engine_gpu::BindGroupLayoutHandle,
+    prepass_frame_bg: BindGroupHandle,
+    prepass_shader: ShaderHandle,
+    prepass_pipeline: RenderPipelineHandle,
+    prepass_double_sided_pipeline: RenderPipelineHandle,
+    nearest_sampler: SamplerHandle,
+    raymarch_ubo: BufferHandle,
+    raymarch_bgl: engine_gpu::BindGroupLayoutHandle,
+    raymarch_bg: BindGroupHandle,
+    raymarch_shader: ShaderHandle,
+    raymarch_pipeline: RenderPipelineHandle,
+    composite_ubo: BufferHandle,
+    composite_bgl: engine_gpu::BindGroupLayoutHandle,
+    composite_bg: BindGroupHandle,
+    composite_shader: ShaderHandle,
+    composite_pipeline: RenderPipelineHandle,
+}
+
+#[derive(Debug)]
 enum ProbePrefilterBackend {
     Compute {
         staging_buf: BufferHandle,
@@ -2852,6 +2887,7 @@ pub struct Renderer3d {
     hiz_build: Option<HiZBuildResources>,
     decals: Option<DecalResources>,
     water3d: Option<Water3dResources>,
+    volumetric: Option<Volumetric3dResources>,
     probe_capture: ProbeCaptureResources,
     meshes: Vec<UploadedMesh3d>,
 }
@@ -5658,6 +5694,7 @@ impl Renderer3d {
             hiz_build,
             decals: None,
             water3d: None,
+            volumetric: None,
             probe_capture,
             meshes: Vec::new(),
         })
@@ -6475,6 +6512,121 @@ impl Renderer3d {
             for bg in old_bgs {
                 gpu.destroy_bind_group(bg)?;
             }
+            gpu.destroy_texture(old_dep)?;
+            gpu.destroy_texture(old_pre)?;
+        }
+
+        // 2f. Rebuild half-resolution volumetric god-ray targets & bind groups if initialized.
+        if let Some(vol) = &mut self.volumetric {
+            let new_hw = (new_w / 2).max(1);
+            let new_hh = (new_h / 2).max(1);
+            let hdr_format = if self.used_hdr_float {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rgba8Unorm
+            };
+            let new_prepass = gpu.create_texture(&TextureDesc {
+                label: "volumetric_prepass_3d".to_owned(),
+                width: new_hw,
+                height: new_hh,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_depth = gpu.create_texture(&TextureDesc {
+                label: "volumetric_prepass_depth_3d".to_owned(),
+                width: new_hw,
+                height: new_hh,
+                format: TextureFormat::Depth24Plus,
+                usage: TextureUsage::RENDER_ATTACHMENT,
+                ..TextureDesc::default()
+            })?;
+            let new_vol = gpu.create_texture(&TextureDesc {
+                label: "volumetric_scatter_3d".to_owned(),
+                width: new_hw,
+                height: new_hh,
+                format: hdr_format,
+                usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+                ..TextureDesc::default()
+            })?;
+            let new_ray_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "volumetric_raymarch_bg_3d".to_owned(),
+                layout: vol.raymarch_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: self.frame_uniform_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Buffer {
+                            buffer: vol.raymarch_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(new_prepass),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(self.shadow_depth_tex),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(self.shadow_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Sampler(vol.nearest_sampler),
+                    },
+                ],
+            })?;
+            let new_comp_bg = gpu.create_bind_group(&BindGroupDesc {
+                label: "volumetric_composite_bg_3d".to_owned(),
+                layout: vol.composite_bgl,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Buffer {
+                            buffer: vol.composite_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(new_vol),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(new_prepass),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Sampler(self.linear_sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Sampler(vol.nearest_sampler),
+                    },
+                ],
+            })?;
+            let old_ray_bg = std::mem::replace(&mut vol.raymarch_bg, new_ray_bg);
+            let old_comp_bg = std::mem::replace(&mut vol.composite_bg, new_comp_bg);
+            let old_pre = std::mem::replace(&mut vol.prepass_tex, new_prepass);
+            let old_dep = std::mem::replace(&mut vol.prepass_depth_tex, new_depth);
+            let old_vol = std::mem::replace(&mut vol.vol_tex, new_vol);
+            vol.half_width = new_hw;
+            vol.half_height = new_hh;
+            gpu.destroy_bind_group(old_comp_bg)?;
+            gpu.destroy_bind_group(old_ray_bg)?;
+            gpu.destroy_texture(old_vol)?;
             gpu.destroy_texture(old_dep)?;
             gpu.destroy_texture(old_pre)?;
         }
@@ -7630,6 +7782,400 @@ impl Renderer3d {
         Ok(())
     }
 
+    fn ensure_volumetric_resources(&mut self, gpu: &mut GpuDevice) -> Result<(), GpuError> {
+        if self.volumetric.is_some() {
+            return Ok(());
+        }
+        let half_width = (self.config.width / 2).max(1);
+        let half_height = (self.config.height / 2).max(1);
+        let hdr_format = if self.used_hdr_float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        let prepass_tex = gpu.create_texture(&TextureDesc {
+            label: "volumetric_prepass_3d".to_owned(),
+            width: half_width,
+            height: half_height,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_depth_tex = gpu.create_texture(&TextureDesc {
+            label: "volumetric_prepass_depth_3d".to_owned(),
+            width: half_width,
+            height: half_height,
+            format: TextureFormat::Depth24Plus,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        })?;
+        let vol_tex = gpu.create_texture(&TextureDesc {
+            label: "volumetric_scatter_3d".to_owned(),
+            width: half_width,
+            height: half_height,
+            format: hdr_format,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        })?;
+        let prepass_frame_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "volumetric_prepass_frame_bgl_3d".to_owned(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            }],
+        })?;
+        let prepass_frame_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "volumetric_prepass_frame_bg_3d".to_owned(),
+            layout: prepass_frame_bgl,
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer {
+                    buffer: self.frame_uniform_buf,
+                    offset: 0,
+                    size: None,
+                },
+            }],
+        })?;
+        let prepass_shader = gpu.create_shader(&ShaderDesc {
+            label: "volumetric_prepass_3d".to_owned(),
+            wgsl: SSAO_PREPASS_WGSL.to_owned(),
+        })?;
+        let prepass_vtx_layout = VertexBufferLayout {
+            array_stride: 56,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 52,
+                    shader_location: 6,
+                    format: VertexFormat::Unorm8x4,
+                },
+            ],
+        };
+        let inst_layout = VertexBufferLayout {
+            array_stride: INSTANCE_GPU_3D_STRIDE,
+            step_mode: VertexStepMode::Instance,
+            attributes: vec![
+                VertexAttribute {
+                    offset: 0,
+                    shader_location: 3,
+                    format: VertexFormat::Uint32,
+                },
+                VertexAttribute {
+                    offset: 16,
+                    shader_location: 7,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 32,
+                    shader_location: 8,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 48,
+                    shader_location: 9,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 64,
+                    shader_location: 10,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    offset: 80,
+                    shader_location: 11,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let prepass_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "volumetric_prepass_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout.clone(), inst_layout.clone()],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::Back,
+            sample_count: 1,
+        })?;
+        let prepass_double_sided_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "volumetric_prepass_ds_pipeline_3d".to_owned(),
+            shader: prepass_shader,
+            vertex_entry: "vs_ssao_prepass".to_owned(),
+            fragment_entry: Some("fs_ssao_prepass".to_owned()),
+            bind_group_layouts: vec![prepass_frame_bgl, self.object_bgl],
+            vertex_buffers: vec![prepass_vtx_layout, inst_layout],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Opaque,
+            }],
+            depth: Some(DepthState {
+                format: TextureFormat::Depth24Plus,
+                depth_write: true,
+                depth_compare: CompareOp::LessEqual,
+                bias: DepthBias::default(),
+            }),
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let nearest_sampler = gpu.create_sampler(&SamplerDesc {
+            label: "volumetric_nearest_sampler_3d".to_owned(),
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            compare: None,
+        })?;
+        let raymarch_ubo = gpu.create_buffer_init(
+            "volumetric_raymarch_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&VolumetricRaymarchUniform3d::default()),
+        )?;
+        let raymarch_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "volumetric_raymarch_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::DepthTexture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::ComparisonSampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let raymarch_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "volumetric_raymarch_bg_3d".to_owned(),
+            layout: raymarch_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: self.frame_uniform_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Buffer {
+                        buffer: raymarch_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(prepass_tex),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(self.shadow_depth_tex),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(self.shadow_sampler),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        })?;
+        let raymarch_shader = gpu.create_shader(&ShaderDesc {
+            label: "volumetric_raymarch_3d".to_owned(),
+            wgsl: VOLUMETRIC_RAYMARCH_3D_WGSL.to_owned(),
+        })?;
+        let raymarch_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "volumetric_raymarch_pipeline_3d".to_owned(),
+            shader: raymarch_shader,
+            vertex_entry: "vs_vol_raymarch".to_owned(),
+            fragment_entry: Some("fs_vol_raymarch".to_owned()),
+            bind_group_layouts: vec![raymarch_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Opaque,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+        let composite_ubo = gpu.create_buffer_init(
+            "volumetric_composite_ubo_3d",
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            bytemuck::bytes_of(&VolumetricCompositeUniform3d::default()),
+        )?;
+        let composite_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "volumetric_composite_bgl_3d".to_owned(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::UniformBuffer,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Sampler,
+                    array_count: None,
+                },
+            ],
+        })?;
+        let composite_bg = gpu.create_bind_group(&BindGroupDesc {
+            label: "volumetric_composite_bg_3d".to_owned(),
+            layout: composite_bgl,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer {
+                        buffer: composite_ubo,
+                        offset: 0,
+                        size: None,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(vol_tex),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Texture(prepass_tex),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        })?;
+        let composite_shader = gpu.create_shader(&ShaderDesc {
+            label: "volumetric_composite_3d".to_owned(),
+            wgsl: VOLUMETRIC_COMPOSITE_3D_WGSL.to_owned(),
+        })?;
+        let composite_pipeline = gpu.create_render_pipeline(&RenderPipelineDesc {
+            label: "volumetric_composite_pipeline_3d".to_owned(),
+            shader: composite_shader,
+            vertex_entry: "vs_vol_composite".to_owned(),
+            fragment_entry: Some("fs_vol_composite".to_owned()),
+            bind_group_layouts: vec![composite_bgl],
+            vertex_buffers: Vec::new(),
+            color_targets: vec![ColorTargetState {
+                format: hdr_format,
+                blend: BlendMode::Additive,
+            }],
+            depth: None,
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: CullMode::None,
+            sample_count: 1,
+        })?;
+
+        self.volumetric = Some(Volumetric3dResources {
+            half_width,
+            half_height,
+            prepass_tex,
+            prepass_depth_tex,
+            vol_tex,
+            prepass_frame_bgl,
+            prepass_frame_bg,
+            prepass_shader,
+            prepass_pipeline,
+            prepass_double_sided_pipeline,
+            nearest_sampler,
+            raymarch_ubo,
+            raymarch_bgl,
+            raymarch_bg,
+            raymarch_shader,
+            raymarch_pipeline,
+            composite_ubo,
+            composite_bgl,
+            composite_bg,
+            composite_shader,
+            composite_pipeline,
+        });
+        Ok(())
+    }
+
     fn pack_object_uniform(
         &self,
         model: Mat4,
@@ -8394,6 +8940,38 @@ impl Renderer3d {
         } else {
             0
         };
+
+        // 4e. Prepare half-resolution CSM volumetric light shafts (lazy GPU init).
+        let volumetric_light_enabled =
+            scene.volumetric_light.enabled && !scene.debug_view.is_diagnostic();
+        if volumetric_light_enabled {
+            self.ensure_volumetric_resources(gpu)?;
+            if let Some(vol) = &self.volumetric {
+                let ray_u = scene.volumetric_light.to_raymarch_uniform(
+                    &scene.camera,
+                    self.config.width,
+                    self.config.height,
+                    vol.half_width,
+                    vol.half_height,
+                    scene.sun.color,
+                    self.hdr_encode_scale,
+                    shadows_enabled,
+                );
+                let hw_f = f32::from(u16::try_from(vol.half_width.max(1)).unwrap_or(1));
+                let hh_f = f32::from(u16::try_from(vol.half_height.max(1)).unwrap_or(1));
+                let comp_u = VolumetricCompositeUniform3d {
+                    inv_half_wh_far_sigma: [
+                        1.0 / hw_f,
+                        1.0 / hh_f,
+                        far,
+                        scene.volumetric_light.blur_depth_sigma.max(1e-3),
+                    ],
+                    params_pad: [1.0, 0.0, 0.0, 0.0],
+                };
+                gpu.write_buffer(vol.raymarch_ubo, 0, bytemuck::bytes_of(&ray_u))?;
+                gpu.write_buffer(vol.composite_ubo, 0, bytemuck::bytes_of(&comp_u))?;
+            }
+        }
 
         // 5. Record GPU passes
         let mut enc = gpu.create_encoder("renderer3d_frame");
@@ -9474,6 +10052,141 @@ impl Renderer3d {
             })?;
         }
 
+        // Pass C1a-volumetric: Half-res CSM raymarched volumetric sun god-rays + bilateral HDR additive composite
+        if volumetric_light_enabled
+            && let Some(vol) = &self.volumetric
+        {
+            let vol_prepass_desc = RenderPassDesc {
+                label: "volumetric_prepass_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    vol.prepass_tex,
+                    ClearColor {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                )],
+                depth_attachment: Some(DepthAttachment::clear(vol.prepass_depth_tex, 1.0)),
+            };
+            enc.render_pass(gpu, None, &vol_prepass_desc, |pass| {
+                let mut v_is_ds = false;
+                pass.set_pipeline(vol.prepass_pipeline)?;
+                pass.set_bind_group(0, vol.prepass_frame_bg)?;
+                pass.set_bind_group(1, self.object_bg)?;
+                if let Some(ring_slice) = instance_slice {
+                    for (i, item) in scene.items[..active_item_count].iter().enumerate() {
+                        if !matches!(item.material.alpha_mode, AlphaMode3d::Opaque) {
+                            continue;
+                        }
+                        if let Some(cpu_batch) = &cpu_cull_batch
+                            && cpu_batch.forward[i].instance_count == 0
+                        {
+                            continue;
+                        }
+                        if item.material.double_sided != v_is_ds {
+                            v_is_ds = item.material.double_sided;
+                            pass.set_pipeline(if v_is_ds {
+                                vol.prepass_double_sided_pipeline
+                            } else {
+                                vol.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = self
+                            .meshes
+                            .get(usize::try_from(item.mesh.0).unwrap_or(usize::MAX))
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                field: "DrawItem3d.mesh",
+                                detail: format!("unknown MeshHandle3d({})", item.mesh.0),
+                            })?;
+                        let i_u32 = u32::try_from(i).unwrap_or(0);
+                        let inst_off = ring_slice
+                            .offset
+                            .checked_add(u64::from(i_u32).saturating_mul(INSTANCE_GPU_3D_STRIDE))
+                            .ok_or(GpuError::ArithmeticOverflow {
+                                context: "volumetric_prepass::instance_offset",
+                            })?;
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            ring_slice.buffer,
+                            inst_off,
+                            Some(INSTANCE_GPU_3D_STRIDE),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        if let Some(fcull) = &self.compute_frustum_cull {
+                            pass.draw_indexed_indirect(
+                                fcull.indirect_draws_buf,
+                                IndirectBatch3d::forward_offset_bytes(i_u32),
+                            )?;
+                        } else {
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+                for batch in &prepared_batches {
+                    if !matches!(batch.material.alpha_mode, AlphaMode3d::Opaque)
+                        || batch.visible_count == 0
+                    {
+                        continue;
+                    }
+                    if let Some(slice) = batch.visible_slice {
+                        if batch.material.double_sided != v_is_ds {
+                            v_is_ds = batch.material.double_sided;
+                            pass.set_pipeline(if v_is_ds {
+                                vol.prepass_double_sided_pipeline
+                            } else {
+                                vol.prepass_pipeline
+                            })?;
+                        }
+                        let mesh = &self.meshes[batch.mesh_index];
+                        pass.set_vertex_buffer(0, mesh.vertex_buf)?;
+                        pass.set_vertex_buffer_slice(
+                            1,
+                            slice.buffer,
+                            slice.offset,
+                            Some(slice.size_bytes),
+                        )?;
+                        pass.set_index_buffer(mesh.index_buf, IndexFormat::Uint32)?;
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..batch.visible_count);
+                    }
+                }
+                Ok(())
+            })?;
+
+            let vol_ray_desc = RenderPassDesc {
+                label: "volumetric_raymarch_3d".to_owned(),
+                color_attachments: vec![ColorAttachment::clear_texture(
+                    vol.vol_tex,
+                    ClearColor::BLACK,
+                )],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &vol_ray_desc, |pass| {
+                pass.set_pipeline(vol.raymarch_pipeline)?;
+                pass.set_bind_group(0, vol.raymarch_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+
+            let vol_comp_desc = RenderPassDesc {
+                label: "volumetric_composite_3d".to_owned(),
+                color_attachments: vec![ColorAttachment {
+                    target: ColorTarget::Texture(self.hdr_color_tex),
+                    resolve_target: None,
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            };
+            enc.render_pass(gpu, None, &vol_comp_desc, |pass| {
+                pass.set_pipeline(vol.composite_pipeline)?;
+                pass.set_bind_group(0, vol.composite_bg)?;
+                pass.draw(0..3, 0..1);
+                Ok(())
+            })?;
+        }
+
         // Pass C1b (Removable Ssr3dFeature): half-res MRT Normal+Depth + Roughness/Metallic prepass -> view-space raymarch
         if ssr_enabled && let Some(ssr) = &self.ssr {
             let ssr_prepass_desc = RenderPassDesc {
@@ -9733,6 +10446,7 @@ impl Renderer3d {
                 billboard_quads_drawn,
                 decals_drawn,
                 water_planes_drawn,
+                volumetric_light_enabled,
                 material_bind_group_switches,
                 active_features,
             },
@@ -9787,6 +10501,27 @@ impl Renderer3d {
         gpu.destroy_bind_group_layout(self.probe_capture.stitch_bgl)?;
         gpu.destroy_buffer(self.probe_capture.stitch_ubo)?;
         gpu.destroy_texture(self.probe_capture.oct_capture_tex)?;
+        if let Some(v) = self.volumetric.take() {
+            gpu.destroy_render_pipeline(v.composite_pipeline)?;
+            gpu.destroy_shader(v.composite_shader)?;
+            gpu.destroy_bind_group(v.composite_bg)?;
+            gpu.destroy_bind_group_layout(v.composite_bgl)?;
+            gpu.destroy_buffer(v.composite_ubo)?;
+            gpu.destroy_render_pipeline(v.raymarch_pipeline)?;
+            gpu.destroy_shader(v.raymarch_shader)?;
+            gpu.destroy_bind_group(v.raymarch_bg)?;
+            gpu.destroy_bind_group_layout(v.raymarch_bgl)?;
+            gpu.destroy_buffer(v.raymarch_ubo)?;
+            gpu.destroy_sampler(v.nearest_sampler)?;
+            gpu.destroy_render_pipeline(v.prepass_double_sided_pipeline)?;
+            gpu.destroy_render_pipeline(v.prepass_pipeline)?;
+            gpu.destroy_shader(v.prepass_shader)?;
+            gpu.destroy_bind_group(v.prepass_frame_bg)?;
+            gpu.destroy_bind_group_layout(v.prepass_frame_bgl)?;
+            gpu.destroy_texture(v.vol_tex)?;
+            gpu.destroy_texture(v.prepass_depth_tex)?;
+            gpu.destroy_texture(v.prepass_tex)?;
+        }
         if let Some(w) = self.water3d.take() {
             gpu.destroy_render_pipeline(w.water_pipeline)?;
             gpu.destroy_shader(w.water_shader)?;
@@ -10638,6 +11373,91 @@ mod shader_contract_tests {
                     ("optical_params", offset_of!(Water3dUniform, optical_params)),
                     ("wave_geom", offset_of!(Water3dUniform, wave_geom)),
                     ("wave_kin", offset_of!(Water3dUniform, wave_kin)),
+                ],
+            )
+            .unwrap();
+
+        let vol_ray_val = validate_contract(&ShaderContract {
+            name: "volumetric_raymarch_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: VOLUMETRIC_RAYMARCH_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_vol_raymarch"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_vol_raymarch"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("volumetric_raymarch_3d must validate for GLSL ES 3.00");
+        vol_ray_val
+            .assert_struct_layout::<FrameUniform3d>("FrameUniform3d", frame_fields)
+            .unwrap();
+        vol_ray_val
+            .assert_struct_layout::<VolumetricRaymarchUniform3d>(
+                "VolumetricRaymarchUniform3d",
+                &[
+                    (
+                        "cam_right_tan_x",
+                        offset_of!(VolumetricRaymarchUniform3d, cam_right_tan_x),
+                    ),
+                    (
+                        "cam_up_tan_y",
+                        offset_of!(VolumetricRaymarchUniform3d, cam_up_tan_y),
+                    ),
+                    (
+                        "cam_forward_near",
+                        offset_of!(VolumetricRaymarchUniform3d, cam_forward_near),
+                    ),
+                    (
+                        "far_maxdist_camy_falloff",
+                        offset_of!(VolumetricRaymarchUniform3d, far_maxdist_camy_falloff),
+                    ),
+                    (
+                        "density_int_g_amb",
+                        offset_of!(VolumetricRaymarchUniform3d, density_int_g_amb),
+                    ),
+                    (
+                        "tint_hdr_scale",
+                        offset_of!(VolumetricRaymarchUniform3d, tint_hdr_scale),
+                    ),
+                    (
+                        "half_res_steps_shadows",
+                        offset_of!(VolumetricRaymarchUniform3d, half_res_steps_shadows),
+                    ),
+                    (
+                        "inv_full_wh_pad",
+                        offset_of!(VolumetricRaymarchUniform3d, inv_full_wh_pad),
+                    ),
+                    (
+                        "shadow_bias_pad",
+                        offset_of!(VolumetricRaymarchUniform3d, shadow_bias_pad),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let vol_comp_val = validate_contract(&ShaderContract {
+            name: "volumetric_composite_3d".to_owned(),
+            tier: ShaderTier::WebGl2Compat,
+            wgsl: VOLUMETRIC_COMPOSITE_3D_WGSL.to_owned(),
+            entry_points: vec![
+                EntryPointSpec::new(ShaderStage::Vertex, "vs_vol_composite"),
+                EntryPointSpec::new(ShaderStage::Fragment, "fs_vol_composite"),
+            ],
+            ..ShaderContract::default()
+        })
+        .expect("volumetric_composite_3d must validate for GLSL ES 3.00");
+        vol_comp_val
+            .assert_struct_layout::<VolumetricCompositeUniform3d>(
+                "VolumetricCompositeUniform3d",
+                &[
+                    (
+                        "inv_half_wh_far_sigma",
+                        offset_of!(VolumetricCompositeUniform3d, inv_half_wh_far_sigma),
+                    ),
+                    (
+                        "params_pad",
+                        offset_of!(VolumetricCompositeUniform3d, params_pad),
+                    ),
                 ],
             )
             .unwrap();

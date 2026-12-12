@@ -286,6 +286,7 @@ fn build_showcase_scene(
         decals: DecalBatch3d::default(),
         water_planes: Vec::new(),
         sky_atmosphere: engine_gpu_3d::SkyAtmosphere3d::default(),
+        volumetric_light: engine_gpu_3d::VolumetricLight3dSettings::default(),
         instanced_batches: Vec::new(),
         items: vec![
             DrawItem3d {
@@ -4958,6 +4959,270 @@ fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
         gpu.capabilities().backend,
         sunset_rgb[0],
         night_rgb[0],
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}
+
+#[test]
+fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
+    if !gpu_tests_enabled() {
+        return;
+    }
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
+        .expect("headless GPU device");
+    let (w, h) = (320u32, 180u32);
+    let mut renderer = Renderer3d::new(
+        &mut gpu,
+        Renderer3dConfig {
+            width: w,
+            height: h,
+            shadow_map_size: 512,
+            enable_shadows: true,
+            enable_ssao: false,
+            enable_ssr: false,
+            enable_cel_outlines: false,
+            enable_bloom: true,
+            enable_hiz_occlusion: false,
+            msaa_samples: 4,
+            ..Renderer3dConfig::default()
+        },
+    )
+    .expect("create Renderer3d");
+
+    let back_wall_mesh = renderer
+        .upload_mesh(&mut gpu, "vol_back_wall", &generate_box([16.0, 2.5, 0.35]))
+        .expect("upload back wall");
+    let canopy_mesh = renderer
+        .upload_mesh(&mut gpu, "vol_left_canopy", &generate_box([6.0, 0.35, 11.0]))
+        .expect("upload left canopy");
+    let floor_mesh = renderer
+        .upload_mesh(&mut gpu, "vol_floor", &generate_ground_plane(32.0, 32.0))
+        .expect("upload floor");
+
+    let dark_slate = Material3d::pbr([0.04, 0.045, 0.055], 0.0, 0.92);
+
+    let build_scene =
+        |offset: [f64; 3], vol_enabled: bool, sun_dir: [f32; 3]| -> Scene3d {
+            let shift = |p: [f64; 3]| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]];
+            let mut vol = engine_gpu_3d::VolumetricLight3dSettings::golden_shafts();
+            vol.enabled = vol_enabled;
+            vol.density = 0.055;
+            vol.intensity = 0.45;
+            vol.anisotropy = 0.72;
+            vol.max_distance = 32.0;
+            vol.height_base_world = offset[1];
+            vol.height_falloff = 0.02;
+            vol.ambient_scatter = 0.005;
+            vol.sample_count = 24;
+
+            let sun = DirectionalLight3d {
+                direction_to_light: sun_dir,
+                color: [1.0, 0.90, 0.72],
+                intensity: 2.0,
+                shadow_extent: 16.0,
+                shadow_far_extent: 36.0,
+                csm_split_distance: 24.0,
+                csm_max_distance: 60.0,
+                shadow_distance: 28.0,
+                shadow_focus_world: shift([0.0, 2.0, 0.0]),
+                stabilize_texels: true,
+            };
+
+            Scene3d {
+                camera: Camera3d {
+                    position_world: shift([0.0, 2.2, 9.0]),
+                    target_world: shift([0.0, 2.2, -2.0]),
+                    up: [0.0, 1.0, 0.0],
+                    fov_y_radians: 50.0_f32.to_radians(),
+                    near: 0.2,
+                    far: 80.0,
+                },
+                sun,
+                sky_horizon: [0.08, 0.10, 0.14],
+                sky_zenith: [0.03, 0.04, 0.07],
+                ground_ambient: [0.02, 0.02, 0.03],
+                bloom_threshold: 1.0,
+                bloom_intensity: 0.25,
+                volumetric_light: vol,
+                items: vec![
+                    DrawItem3d {
+                        mesh: floor_mesh,
+                        position_world: shift([0.0, 0.0, 0.0]),
+                        rotation_y_radians: 0.0,
+                        scale: [1.0, 1.0, 1.0],
+                        material: dark_slate,
+                        casts_shadow: true,
+                        skin_joint_base: None,
+                    },
+                    DrawItem3d {
+                        mesh: back_wall_mesh,
+                        position_world: shift([0.0, 2.5, -10.0]),
+                        rotation_y_radians: 0.0,
+                        scale: [1.0, 1.0, 1.0],
+                        material: dark_slate,
+                        casts_shadow: true,
+                        skin_joint_base: None,
+                    },
+                    // Overhead canopy spanning ONLY the LEFT half (x=-12.2..-0.2, y=4.05..4.75, z=-11..+11):
+                    // shadows 100% of the left air column while leaving the symmetric right air column sunlit.
+                    DrawItem3d {
+                        mesh: canopy_mesh,
+                        position_world: shift([-6.2, 4.4, 0.0]),
+                        rotation_y_radians: 0.0,
+                        scale: [1.0, 1.0, 1.0],
+                        material: dark_slate,
+                        casts_shadow: true,
+                        skin_joint_base: None,
+                    },
+                ],
+                ..Scene3d::default()
+            }
+        };
+
+    let pixel_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let idx = usize::try_from((y * w + x) * 4).expect("pixel index");
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    let mean_luma_rect = |rgba: &[u8], x0: u32, x1: u32, y0: u32, y1: u32| -> u32 {
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = pixel_at(rgba, x, y);
+                let l = (u64::from(p[0]) * 3 + u64::from(p[1]) * 6 + u64::from(p[2])) / 10;
+                sum += l;
+                n += 1;
+            }
+        }
+        u32::try_from(sum / n.max(1)).unwrap_or(0)
+    };
+
+    // Symmetric sun (x = 0) gives IDENTICAL Mie forward angle and IDENTICAL 19 m ray depth on left & right!
+    let fwd_sun = [0.0, 0.65, -0.76];
+    let scene_off = build_scene([0.0, 0.0, 0.0], false, fwd_sun);
+    let (stats_off, _) = renderer
+        .render_frame(&mut gpu, &scene_off, None)
+        .expect("render vol off");
+    assert!(!stats_off.volumetric_light_enabled);
+    let rgba_off = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let scene_on = build_scene([0.0, 0.0, 0.0], true, fwd_sun);
+    let (stats_on, _) = renderer
+        .render_frame(&mut gpu, &scene_on, None)
+        .expect("render vol on");
+    assert!(stats_on.volumetric_light_enabled);
+    let rgba_on = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    // Sample symmetric air patches below the canopy looking straight at the dark back wall:
+    // Left patch (x=24..96, y=82..126) enters the left canopy shadow within ~0.5 m of the camera.
+    // Right patch (x=224..296, y=82..126) has identical Mie angle & 19 m ray depth in open sunlight!
+    let left_off = mean_luma_rect(&rgba_off, 24, 96, 82, 126);
+    let left_on = mean_luma_rect(&rgba_on, 24, 96, 82, 126);
+    let right_off = mean_luma_rect(&rgba_off, 224, 296, 82, 126);
+    let right_on = mean_luma_rect(&rgba_on, 224, 296, 82, 126);
+
+    let shadow_air_gain = left_on.saturating_sub(left_off);
+    let lit_air_gain = right_on.saturating_sub(right_off);
+
+    let mut shaft_brightened_px = 0u32;
+    for y in 20..(h - 20) {
+        for x in (w / 2)..(w - 16) {
+            let a = pixel_at(&rgba_off, x, y);
+            let b = pixel_at(&rgba_on, x, y);
+            if b[0] > a[0].saturating_add(20) {
+                shaft_brightened_px = shaft_brightened_px.saturating_add(1);
+            }
+        }
+    }
+
+    assert!(
+        lit_air_gain >= 22 && shaft_brightened_px >= 1200,
+        "volumetric sun shafts must visibly illuminate sunlit air (lit_gain={lit_air_gain}, shaft_px={shaft_brightened_px}, right_off={right_off}, right_on={right_on})"
+    );
+    assert!(
+        lit_air_gain > shadow_air_gain.saturating_mul(2),
+        "CSM shadow carving must keep shadowed air dark relative to sunlit shafts (lit_gain={lit_air_gain} vs shadow_gain={shadow_air_gain}, left_off={left_off}, left_on={left_on})"
+    );
+
+    // Henyey-Greenstein Mie anisotropy check: sun behind camera produces weaker scattering than forward sun.
+    let back_sun = [0.0, 0.65, 0.76];
+    let scene_back_off = build_scene([0.0, 0.0, 0.0], false, back_sun);
+    renderer
+        .render_frame(&mut gpu, &scene_back_off, None)
+        .expect("render back sun off");
+    let rgba_back_off = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let scene_back_on = build_scene([0.0, 0.0, 0.0], true, back_sun);
+    renderer
+        .render_frame(&mut gpu, &scene_back_on, None)
+        .expect("render back sun on");
+    let rgba_back_on = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let back_lit_gain = mean_luma_rect(&rgba_back_on, 224, 296, 82, 126)
+        .saturating_sub(mean_luma_rect(&rgba_back_off, 224, 296, 82, 126));
+    assert!(
+        lit_air_gain > back_lit_gain.saturating_mul(3) / 2,
+        "Mie forward scattering must brighten forward-facing shafts over back-lit shafts (fwd_gain={lit_air_gain} vs back_gain={back_lit_gain})"
+    );
+
+    // +100 km camera-relative bit-identity (with world-grid shadow texel snapping off so arbitrary
+    // world shift does not change the absolute world-grid shadow texel phase).
+    let mut origin_unsnapped = scene_on.clone();
+    origin_unsnapped.sun.stabilize_texels = false;
+    renderer
+        .render_frame(&mut gpu, &origin_unsnapped, None)
+        .expect("render origin unsnapped vol");
+    let rgba_origin_unsnapped = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+
+    let far_offset = [100_000.0, -5_000.0, 100_000.0];
+    let mut scene_far = build_scene(far_offset, true, fwd_sun);
+    scene_far.sun.stabilize_texels = false;
+    renderer
+        .render_frame(&mut gpu, &scene_far, None)
+        .expect("render +100km vol");
+    let rgba_far = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_100km_diff = rgba_origin_unsnapped
+        .iter()
+        .zip(rgba_far.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_100km_diff, 0,
+        "volumetric god-rays must be 100% bit-identical at +100 km (max_diff={max_100km_diff})"
+    );
+
+    // Live viewport resize roundtrip keeps half-res volumetric targets & bind groups exact!
+    renderer.resize(&mut gpu, 240, 136).unwrap();
+    renderer.render_frame(&mut gpu, &scene_on, None).unwrap();
+    renderer.resize(&mut gpu, w, h).unwrap();
+    renderer.render_frame(&mut gpu, &scene_on, None).unwrap();
+    let rgba_after_resize = gpu.readback_rgba8(renderer.ldr_output_texture()).unwrap();
+    let max_resize_diff = rgba_on
+        .iter()
+        .zip(rgba_after_resize.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_resize_diff, 0,
+        "volumetric god-rays must roundtrip resize bit-identically (max_diff={max_resize_diff})"
+    );
+
+    eprintln!(
+        "[gpu_3d_proof] live_volumetric_ok: backend={:?} msaa={} lit_gain={lit_air_gain} shadow_gain={shadow_air_gain} back_gain={back_lit_gain} shaft_px={shaft_brightened_px} 100km_exact=true resize_exact=true",
+        gpu.capabilities().backend,
+        stats_on.msaa_samples,
     );
 
     renderer.destroy(&mut gpu).unwrap();

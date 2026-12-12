@@ -52,6 +52,7 @@ pub mod ssao;
 pub mod ssr;
 pub mod terrain;
 pub mod textures;
+pub mod volumetric;
 pub mod water3d;
 
 pub use camera3d::{
@@ -135,6 +136,11 @@ pub use terrain::{Heightfield3d, MAX_TERRAIN_DIM, TerrainChunkConfig3d, TerrainE
 pub use textures::{
     PbrTextureSet, generate_brushed_stone_textures, generate_painted_cel_textures,
     generate_riveted_metal_textures, heightfield_to_normal_rgba8,
+};
+pub use volumetric::{
+    MAX_VOLUMETRIC_STEPS_3D, MIN_VOLUMETRIC_STEPS_3D, VOLUMETRIC_COMPOSITE_3D_WGSL,
+    VOLUMETRIC_RAYMARCH_3D_WGSL, VolumetricCompositeUniform3d, VolumetricLight3dSettings,
+    VolumetricRaymarchUniform3d,
 };
 pub use water3d::{
     MAX_WATER_PLANES_3D, WATER_3D_GRID_SEGMENTS, WATER_3D_WGSL, Water3dUniform, WaterPlane3d,
