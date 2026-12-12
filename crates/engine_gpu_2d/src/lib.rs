@@ -107,9 +107,10 @@ pub use text::{
 pub use tilemap::{TILE_FLIP_X, TILE_FLIP_Y, TILE_ID_MASK, TilemapChunk2d};
 pub use ttf_msdf::{
     MAX_TTF_ATLAS_DIM, MAX_TTF_BYTES, MAX_TTF_COMPOSITE_DEPTH, MAX_TTF_CONTOURS, MAX_TTF_GLYPHS,
-    MAX_TTF_POINTS, MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d, MsdfGlyphMetric2d, TtfContour2d,
-    TtfEdge2d, TtfError, TtfFont2d, TtfGlyphInput2d, TtfGlyphOutline2d, bake_ttf_msdf_atlas,
-    encode_minimal_ttf, parse_ttf,
+    MAX_TTF_KERN_PAIRS, MAX_TTF_POINTS, MAX_TTF_TABLES, MsdfBakeConfig2d, MsdfFont2d,
+    MsdfGlyphMetric2d, RichTextSpan2d, TtfContour2d, TtfEdge2d, TtfError, TtfFont2d,
+    TtfGlyphInput2d, TtfGlyphOutline2d, TtfKernPairInput2d, bake_ttf_msdf_atlas,
+    encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
 };
 pub use ui::{
     ClipStack2d, IndexedImage2d, NineSlice2d, Palette2d, generate_ui_frame_rgba8,

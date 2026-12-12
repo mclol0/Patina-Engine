@@ -3963,3 +3963,246 @@ fn live_2d_hardware_scissor_clip_stack_across_sprites_shapes_text_and_meshes() {
     assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
     assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
 }
+
+#[test]
+#[ignore = "requires live GPU"]
+fn live_2d_ttf_kern_rich_text_wrapping_and_scissor_clip() {
+    use engine_gpu_2d::{
+        MsdfBakeConfig2d, RichTextSpan2d, SdfTextStyle2d, TtfGlyphInput2d, TtfKernPairInput2d,
+        bake_ttf_msdf_atlas, encode_minimal_ttf, encode_minimal_ttf_with_kerning, parse_ttf,
+    };
+
+    const W: u32 = 160;
+    const H: u32 = 90;
+
+    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut renderer = Renderer2d::new(
+        &mut gpu,
+        Renderer2dConfig {
+            width: W,
+            height: H,
+            clear_rgba8: [12, 16, 26, 255],
+            include_lighting_feature: false,
+            ..Renderer2dConfig::default()
+        },
+    )
+    .unwrap();
+
+    let glyphs_input = [
+        TtfGlyphInput2d {
+            ch: ' ',
+            advance_width: 360,
+            left_side_bearing: 0,
+            contours: Vec::new(),
+        },
+        TtfGlyphInput2d {
+            ch: 'L',
+            advance_width: 760,
+            left_side_bearing: 60,
+            contours: vec![vec![
+                (80, 0, true),
+                (80, 760, true),
+                (280, 760, true),
+                (280, 200, true),
+                (680, 200, true),
+                (680, 0, true),
+            ]],
+        },
+        TtfGlyphInput2d {
+            ch: 'O',
+            advance_width: 820,
+            left_side_bearing: 60,
+            contours: vec![
+                vec![
+                    (410, 760, true),
+                    (760, 760, false),
+                    (760, 380, true),
+                    (760, 0, false),
+                    (410, 0, true),
+                    (60, 0, false),
+                    (60, 380, true),
+                    (60, 760, false),
+                ],
+                vec![
+                    (410, 560, true),
+                    (240, 560, false),
+                    (240, 380, true),
+                    (240, 200, false),
+                    (410, 200, true),
+                    (580, 200, false),
+                    (580, 380, true),
+                    (580, 560, false),
+                ],
+            ],
+        },
+    ];
+    let kern_pairs = [TtfKernPairInput2d {
+        left: 'L',
+        right: 'O',
+        value_units: -260,
+    }];
+
+    let plain_ttf = parse_ttf(&encode_minimal_ttf(1000, 800, -200, &glyphs_input)).unwrap();
+    let kern_ttf = parse_ttf(&encode_minimal_ttf_with_kerning(
+        1000,
+        800,
+        -200,
+        &glyphs_input,
+        &kern_pairs,
+    ))
+    .unwrap();
+    assert_eq!(kern_ttf.kern_pair_count(), 1);
+
+    let cfg = MsdfBakeConfig2d {
+        cell_dim: 28,
+        ..MsdfBakeConfig2d::default()
+    };
+    let msdf_plain = bake_ttf_msdf_atlas(&plain_ttf, &[' ', 'L', 'O'], &cfg).unwrap();
+    let msdf_kern = bake_ttf_msdf_atlas(&kern_ttf, &[' ', 'L', 'O'], &cfg).unwrap();
+    let h_plain = msdf_plain.upload(&mut renderer, &mut gpu, "ttf_plain").unwrap();
+    let h_kern = msdf_kern.upload(&mut renderer, &mut gpu, "ttf_kern").unwrap();
+
+    let cam = Camera2d {
+        center: [80.0, 45.0],
+        viewport_px: [W, H],
+        snap_to_texels: true,
+    };
+    let style = SdfTextStyle2d {
+        font_size_px: 26.0,
+        fill_rgba: [1.0, 1.0, 1.0, 1.0],
+        outline_rgba: [0.0, 0.0, 0.0, 0.0],
+        outline_width_sdf: 0.0,
+        shadow_rgba: [0.0, 0.0, 0.0, 0.0],
+        layer: Layer2d::UI,
+        sort_y: 10.0,
+        ..SdfTextStyle2d::default()
+    };
+
+    // 1. Compare "LO" rendered without kerning vs with -260 UPM TrueType `kern` table:
+    //    the kerned frame must pull the 'O' visibly leftward (smaller rightmost bright pixel X)!
+    let mut quads_plain = Vec::new();
+    msdf_plain.emit_text(h_plain, "LO", [16.0, 14.0], &style, 0, &mut quads_plain);
+    let (tex_plain, _) = renderer
+        .render_scene_2d(&mut gpu, &cam, &[], &[], &quads_plain, None, None)
+        .unwrap();
+    let rgba_plain = gpu.readback_rgba8(tex_plain).unwrap();
+
+    let mut quads_kern = Vec::new();
+    msdf_kern.emit_text(h_kern, "LO", [16.0, 14.0], &style, 0, &mut quads_kern);
+    let (tex_kern, _) = renderer
+        .render_scene_2d(&mut gpu, &cam, &[], &[], &quads_kern, None, None)
+        .unwrap();
+    let rgba_kern = gpu.readback_rgba8(tex_kern).unwrap();
+
+    let rightmost_bright_x = |rgba: &[u8]| -> u32 {
+        let mut max_x = 0u32;
+        for y in 0..H {
+            for x in 0..W {
+                let i = usize::try_from((y * W + x) * 4).unwrap();
+                if rgba[i] > 180 && rgba[i + 1] > 180 && rgba[i + 2] > 180 {
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        max_x
+    };
+    let right_plain = rightmost_bright_x(&rgba_plain);
+    let right_kern = rightmost_bright_x(&rgba_kern);
+    assert!(
+        right_plain >= right_kern + 5,
+        "TrueType kern (-260 UPM at 26px = -6.76px) must visibly pull 'O' left: plain_max_x={right_plain} kern_max_x={right_kern}"
+    );
+
+    // 2. Render wrapped multi-color / multi-scale RichTextSpan2d inside hardware scissor box!
+    let clip_box = [10u32, 8, 96, 74];
+    let rich_style = SdfTextStyle2d {
+        font_size_px: 20.0,
+        outline_width_sdf: 0.0,
+        shadow_rgba: [0.0, 0.0, 0.0, 0.0],
+        layer: Layer2d::UI,
+        ..SdfTextStyle2d::default()
+    };
+    let spans = [
+        RichTextSpan2d::new("L", [1.0, 1.0, 1.0, 1.0]),
+        RichTextSpan2d::new("O ", [1.0, 0.82, 0.14, 1.0]).with_scale(1.30),
+        RichTextSpan2d::new("LO LO", [0.16, 0.88, 1.0, 1.0]),
+    ];
+    let mut rich_quads = Vec::new();
+    let (emitted, dims) = msdf_kern.emit_rich_text_wrapped(
+        h_kern,
+        &spans,
+        [14.0, 12.0],
+        68.0,
+        &rich_style,
+        Some(clip_box),
+        100,
+        &mut rich_quads,
+    );
+    assert_eq!(emitted, 6);
+    assert!(dims[1] > 35.0, "rich text must wrap onto >=2 lines: {dims:?}");
+
+    let (tex_rich, stats_rich) = renderer
+        .render_scene_2d_complete(
+            &mut gpu,
+            &cam,
+            &[],
+            &[],
+            &rich_quads,
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(stats_rich.scissor_changes >= 1);
+    let rgba_rich = gpu.readback_rgba8(tex_rich).unwrap();
+
+    let mut white_line1_px = 0u32;
+    let mut gold_line1_px = 0u32;
+    let mut cyan_line2_px = 0u32;
+    let mut leaked_outside_px = 0u32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let i = usize::try_from((y * W + x) * 4).unwrap();
+            let p = [rgba_rich[i], rgba_rich[i + 1], rgba_rich[i + 2]];
+            let inside = x >= clip_box[0]
+                && x < clip_box[0] + clip_box[2]
+                && y >= clip_box[1]
+                && y < clip_box[1] + clip_box[3];
+            let lit = p[0] > 60 || p[1] > 60 || p[2] > 60;
+            if !inside && lit {
+                leaked_outside_px += 1;
+            }
+            if y < 44 && p[0] > 190 && p[1] > 190 && p[2] > 190 {
+                white_line1_px += 1;
+            }
+            if y < 44 && p[0] > 190 && p[1] > 140 && p[2] < 80 {
+                gold_line1_px += 1;
+            }
+            if y >= 40 && p[2] > 180 && p[1] > 140 && p[0] < 90 {
+                cyan_line2_px += 1;
+            }
+        }
+    }
+
+    assert!(white_line1_px >= 40, "white span 'L' must render on line 1 ({white_line1_px})");
+    assert!(gold_line1_px >= 90, "scaled gold span 'O' must render on line 1 ({gold_line1_px})");
+    assert!(cyan_line2_px >= 120, "wrapped cyan span 'LO' must wrap cleanly onto line 2 ({cyan_line2_px})");
+    assert_eq!(leaked_outside_px, 0, "scissor clip must prevent all rich-text overflow pixels");
+
+    eprintln!(
+        "[gpu_2d_proof] ttf_kern_rich_text_ok: backend={:?} kern_shift_x={right_plain}->{right_kern} white={white_line1_px} gold={gold_line1_px} cyan_l2={cyan_line2_px} leaks=0",
+        gpu.capabilities().backend,
+    );
+
+    renderer.destroy(&mut gpu).unwrap();
+    let leaked = gpu.resource_stats();
+    assert_eq!(leaked.buffers, 0, "leaked buffers: {leaked:?}");
+    assert_eq!(leaked.textures, 0, "leaked textures: {leaked:?}");
+    assert_eq!(leaked.render_pipelines, 0, "leaked rpipes: {leaked:?}");
+    assert_eq!(leaked.compute_pipelines, 0, "leaked cpipes: {leaked:?}");
+    assert_eq!(leaked.bind_groups, 0, "leaked bind groups: {leaked:?}");
+    assert_eq!(leaked.samplers, 0, "leaked samplers: {leaked:?}");
+}

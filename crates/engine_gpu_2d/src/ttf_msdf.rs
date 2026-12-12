@@ -37,6 +37,8 @@ pub const MAX_TTF_POINTS: u32 = 4_096;
 pub const MAX_TTF_COMPOSITE_DEPTH: u32 = 8;
 /// Maximum MSDF atlas texture dimension in texels.
 pub const MAX_TTF_ATLAS_DIM: u32 = 2048;
+/// Maximum `kern` Format 0 kerning pairs accepted across subtables.
+pub const MAX_TTF_KERN_PAIRS: u32 = 65_536;
 
 /// Structured error returned by hardened TrueType `.ttf` parsing and MSDF baking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +156,7 @@ pub struct TtfFont2d {
     loca: Vec<u32>,
     glyf_span: (usize, usize),
     cmap: BTreeMap<u32, u16>,
+    kern_pairs: BTreeMap<(u16, u16), i16>,
 }
 
 #[inline]
@@ -352,6 +355,13 @@ pub fn parse_ttf(bytes: &[u8]) -> Result<TtfFont2d, TtfError> {
     let (cmap_off, cmap_len) = get_table(*b"cmap")?;
     let cmap = parse_cmap(bytes, cmap_off, cmap_len, num_glyphs)?;
 
+    // 7. Optional `kern` table (TrueType v0 / Apple v1 Format 0 horizontal kerning pairs)
+    let kern_pairs = if let Some(&(kern_off, kern_len)) = tables.get(b"kern") {
+        parse_kern(bytes, kern_off, kern_len, num_glyphs)?
+    } else {
+        BTreeMap::new()
+    };
+
     let glyf_start = usize::try_from(glyf_off).map_err(|_| TtfError::ArithmeticOverflow("glyf"))?;
     let glyf_end = usize::try_from(
         glyf_off
@@ -371,7 +381,124 @@ pub fn parse_ttf(bytes: &[u8]) -> Result<TtfFont2d, TtfError> {
         loca,
         glyf_span: (glyf_start, glyf_end),
         cmap,
+        kern_pairs,
     })
+}
+
+fn parse_kern(
+    bytes: &[u8],
+    kern_off: u64,
+    kern_len: u64,
+    num_glyphs: u16,
+) -> Result<BTreeMap<(u16, u16), i16>, TtfError> {
+    let mut pairs: BTreeMap<(u16, u16), i16> = BTreeMap::new();
+    if kern_len < 4 {
+        return Err(TtfError::Truncated { context: "kern" });
+    }
+    let kern_end = kern_off
+        .checked_add(kern_len)
+        .ok_or(TtfError::ArithmeticOverflow("kern_end"))?;
+    let version16 = read_u16_be(bytes, kern_off, "kern.version")?;
+    let (mut cursor, n_tables, is_apple_v1) = if version16 == 0 {
+        let n = u32::from(read_u16_be(bytes, kern_off + 2, "kern.nTables")?);
+        (kern_off + 4, n, false)
+    } else if kern_len >= 8 && read_u32_be(bytes, kern_off, "kern.version32")? == 0x0001_0000 {
+        let n = read_u32_be(bytes, kern_off + 4, "kern.v1.nTables")?;
+        (kern_off + 8, n, true)
+    } else {
+        // Unsupported kern header version: ignore gracefully without failing font load.
+        return Ok(pairs);
+    };
+
+    let sub_limit = n_tables.min(64);
+    let mut total_pairs_loaded: u32 = 0;
+
+    for _ in 0..sub_limit {
+        let header_size = if is_apple_v1 { 8u64 } else { 6u64 };
+        let header_end = cursor
+            .checked_add(header_size)
+            .ok_or(TtfError::ArithmeticOverflow("kern.subHeader"))?;
+        if header_end > kern_end {
+            return Err(TtfError::Truncated {
+                context: "kern.subHeader",
+            });
+        }
+        let (sub_len, is_horizontal_fmt0) = if is_apple_v1 {
+            let len = u64::from(read_u32_be(bytes, cursor, "kern.v1.length")?);
+            let cov = read_u16_be(bytes, cursor + 4, "kern.v1.coverage")?;
+            let fmt = cov & 0x00FF;
+            let vertical = (cov & 0x8000) != 0;
+            let cross_stream = (cov & 0x4000) != 0;
+            (len, fmt == 0 && !vertical && !cross_stream)
+        } else {
+            let len = u64::from(read_u16_be(bytes, cursor + 2, "kern.v0.length")?);
+            let cov = read_u16_be(bytes, cursor + 4, "kern.v0.coverage")?;
+            let fmt = cov >> 8;
+            let horizontal = (cov & 0x0001) != 0;
+            let cross_stream = (cov & 0x0004) != 0;
+            let minimum = (cov & 0x0002) != 0;
+            (len, fmt == 0 && horizontal && !cross_stream && !minimum)
+        };
+
+        if sub_len < header_size {
+            return Err(TtfError::Truncated {
+                context: "kern.subLength",
+            });
+        }
+        let sub_end = cursor
+            .checked_add(sub_len)
+            .ok_or(TtfError::ArithmeticOverflow("kern.subEnd"))?;
+        if sub_end > kern_end {
+            return Err(TtfError::Truncated {
+                context: "kern.subSpan",
+            });
+        }
+
+        if is_horizontal_fmt0 {
+            let fmt0_hdr_end = header_end
+                .checked_add(8)
+                .ok_or(TtfError::ArithmeticOverflow("kern.fmt0Header"))?;
+            if fmt0_hdr_end > sub_end {
+                return Err(TtfError::Truncated {
+                    context: "kern.fmt0Header",
+                });
+            }
+            let n_pairs = u32::from(read_u16_be(bytes, header_end, "kern.fmt0.nPairs")?);
+            total_pairs_loaded = total_pairs_loaded
+                .checked_add(n_pairs)
+                .ok_or(TtfError::ArithmeticOverflow("kern.totalPairs"))?;
+            if total_pairs_loaded > MAX_TTF_KERN_PAIRS {
+                return Err(TtfError::SizeLimitExceeded {
+                    limit: "MAX_TTF_KERN_PAIRS",
+                    got: u64::from(total_pairs_loaded),
+                    max: u64::from(MAX_TTF_KERN_PAIRS),
+                });
+            }
+            let pairs_bytes = u64::from(n_pairs)
+                .checked_mul(6)
+                .ok_or(TtfError::ArithmeticOverflow("kern.pairsBytes"))?;
+            let pairs_end = fmt0_hdr_end
+                .checked_add(pairs_bytes)
+                .ok_or(TtfError::ArithmeticOverflow("kern.pairsEnd"))?;
+            if pairs_end > sub_end {
+                return Err(TtfError::Truncated {
+                    context: "kern.fmt0.pairs",
+                });
+            }
+            for i in 0..u64::from(n_pairs) {
+                let off = fmt0_hdr_end + i * 6;
+                let left = read_u16_be(bytes, off, "kern.pair.left")?;
+                let right = read_u16_be(bytes, off + 2, "kern.pair.right")?;
+                let val = read_i16_be(bytes, off + 4, "kern.pair.value")?;
+                if left < num_glyphs && right < num_glyphs {
+                    pairs.insert((left, right), val);
+                }
+            }
+        }
+        cursor = sub_end;
+    }
+
+    Ok(pairs)
 }
 
 fn parse_cmap(
@@ -514,6 +641,33 @@ impl TtfFont2d {
             .get(usize::from(glyph_id))
             .copied()
             .unwrap_or((self.units_per_em / 2, 0))
+    }
+
+    /// Returns horizontal kerning adjustment in font design units for `(left_gid, right_gid)`.
+    #[must_use]
+    pub fn kerning_units(&self, left_gid: u16, right_gid: u16) -> i16 {
+        self.kern_pairs
+            .get(&(left_gid, right_gid))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns horizontal kerning adjustment in font design units for character pair `(left, right)`.
+    #[must_use]
+    pub fn kerning_chars_units(&self, left: char, right: char) -> i16 {
+        let l = self.glyph_id(left);
+        let r = self.glyph_id(right);
+        if l == 0 || r == 0 {
+            0
+        } else {
+            self.kerning_units(l, r)
+        }
+    }
+
+    /// Total number of parsed horizontal kerning pairs in the `kern` table.
+    #[must_use]
+    pub fn kern_pair_count(&self) -> u32 {
+        u32::try_from(self.kern_pairs.len()).unwrap_or(u32::MAX)
     }
 
     /// Extracts the vector outline (line segments + quadratic Bézier curves) for `glyph_id`.
@@ -871,6 +1025,17 @@ pub struct TtfGlyphInput2d {
     pub contours: Vec<Vec<(i16, i16, bool)>>,
 }
 
+/// Horizontal pair kerning entry for [`encode_minimal_ttf_with_kerning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtfKernPairInput2d {
+    /// Left character of the kerning pair (e.g. `'A'` or `'L'`).
+    pub left: char,
+    /// Right character of the kerning pair (e.g. `'V'` or `'O'`).
+    pub right: char,
+    /// Horizontal adjustment in font design units (negative tightens spacing, positive widens).
+    pub value_units: i16,
+}
+
 /// Encodes a spec-compliant minimal TrueType `.ttf` binary containing `cmap` (Format 4), `glyf`,
 /// `head`, `hhea`, `hmtx`, `loca` (32-bit), and `maxp` tables for deterministic testing and asset generation.
 #[must_use]
@@ -879,6 +1044,18 @@ pub fn encode_minimal_ttf(
     ascender: i16,
     descender: i16,
     glyphs: &[TtfGlyphInput2d],
+) -> Vec<u8> {
+    encode_minimal_ttf_with_kerning(units_per_em, ascender, descender, glyphs, &[])
+}
+
+/// Encodes a spec-compliant minimal TrueType `.ttf` binary with an optional `kern` Format 0 table.
+#[must_use]
+pub fn encode_minimal_ttf_with_kerning(
+    units_per_em: u16,
+    ascender: i16,
+    descender: i16,
+    glyphs: &[TtfGlyphInput2d],
+    kern_pairs: &[TtfKernPairInput2d],
 ) -> Vec<u8> {
     let upem = units_per_em.clamp(64, 16_384);
     // Glyph 0 is `.notdef` (simple empty/box), followed by sorted unique BMP chars.
@@ -1042,8 +1219,8 @@ pub fn encode_minimal_ttf(
     maxp_buf[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     maxp_buf[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
 
-    // Assemble sorted sfnt directory + padded tables
-    let raw_tables: [([u8; 4], Vec<u8>); 7] = [
+    // Assemble sorted sfnt directory + padded tables (including optional `kern` Format 0 table)
+    let mut raw_tables: Vec<([u8; 4], Vec<u8>)> = vec![
         (*b"cmap", cmap_buf),
         (*b"glyf", glyf_buf),
         (*b"head", head_buf),
@@ -1052,13 +1229,68 @@ pub fn encode_minimal_ttf(
         (*b"loca", loca_buf),
         (*b"maxp", maxp_buf),
     ];
+
+    if !kern_pairs.is_empty() {
+        let mut char_to_gid: BTreeMap<char, u16> = BTreeMap::new();
+        for (i, g) in sorted.iter().enumerate() {
+            if let Ok(gid) = u16::try_from(i + 1) {
+                char_to_gid.insert(g.ch, gid);
+            }
+        }
+        let mut resolved_pairs: Vec<(u16, u16, i16)> = Vec::new();
+        for kp in kern_pairs {
+            if let (Some(&l), Some(&r)) = (char_to_gid.get(&kp.left), char_to_gid.get(&kp.right)) {
+                resolved_pairs.push((l, r, kp.value_units));
+            }
+        }
+        resolved_pairs.sort_by_key(|&(l, r, _)| (l, r));
+        resolved_pairs.dedup_by_key(|p| (p.0, p.1));
+        if !resolved_pairs.is_empty() {
+            let n_pairs = u16::try_from(resolved_pairs.len()).unwrap_or(u16::MAX);
+            let sub_len = u16::try_from(6usize + 8usize + usize::from(n_pairs) * 6).unwrap_or(u16::MAX);
+            let mut kern_buf = Vec::with_capacity(4 + usize::from(sub_len));
+            kern_buf.extend_from_slice(&0u16.to_be_bytes()); // version 0
+            kern_buf.extend_from_slice(&1u16.to_be_bytes()); // nTables = 1
+            kern_buf.extend_from_slice(&0u16.to_be_bytes()); // subtable version 0
+            kern_buf.extend_from_slice(&sub_len.to_be_bytes());
+            kern_buf.extend_from_slice(&0x0001u16.to_be_bytes()); // format 0 + horizontal bit
+            kern_buf.extend_from_slice(&n_pairs.to_be_bytes());
+            let mut pow2 = 1u16;
+            let mut entry_sel = 0u16;
+            while pow2.saturating_mul(2) <= n_pairs {
+                pow2 *= 2;
+                entry_sel += 1;
+            }
+            let search_range = pow2.saturating_mul(6);
+            let range_shift = n_pairs.saturating_mul(6).saturating_sub(search_range);
+            kern_buf.extend_from_slice(&search_range.to_be_bytes());
+            kern_buf.extend_from_slice(&entry_sel.to_be_bytes());
+            kern_buf.extend_from_slice(&range_shift.to_be_bytes());
+            for &(l, r, val) in resolved_pairs.iter().take(usize::from(n_pairs)) {
+                kern_buf.extend_from_slice(&l.to_be_bytes());
+                kern_buf.extend_from_slice(&r.to_be_bytes());
+                kern_buf.extend_from_slice(&val.to_be_bytes());
+            }
+            raw_tables.push((*b"kern", kern_buf));
+            raw_tables.sort_by_key(|(tag, _)| *tag);
+        }
+    }
+
     let n_tables = u16::try_from(raw_tables.len()).unwrap_or(7);
     let mut out = Vec::new();
     out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
     out.extend_from_slice(&n_tables.to_be_bytes());
-    out.extend_from_slice(&64u16.to_be_bytes());
-    out.extend_from_slice(&2u16.to_be_bytes());
-    out.extend_from_slice(&48u16.to_be_bytes());
+    let mut entry_pow = 1u16;
+    let mut entry_sel = 0u16;
+    while entry_pow.saturating_mul(2) <= n_tables {
+        entry_pow *= 2;
+        entry_sel += 1;
+    }
+    let sr = entry_pow.saturating_mul(16);
+    let rs = n_tables.saturating_mul(16).saturating_sub(sr);
+    out.extend_from_slice(&sr.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&rs.to_be_bytes());
 
     let mut cur_offset = 12u32 + u32::from(n_tables) * 16;
     for (tag, data) in &raw_tables {
@@ -1579,6 +1811,49 @@ pub struct MsdfFont2d {
     pub line_height_em: f32,
     /// Per-character proportional metrics and atlas UVs.
     pub glyphs: BTreeMap<char, MsdfGlyphMetric2d>,
+    /// Baked horizontal pair-kerning adjustments in `em` units (`kern_units / units_per_em`).
+    pub kerning_em: BTreeMap<(char, char), f32>,
+}
+
+/// Styled inline run for multi-color / multi-scale RPG dialogue and Studio UI layout via
+/// [`MsdfFont2d::emit_rich_text_wrapped`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RichTextSpan2d {
+    /// Text run contents (may include spaces and explicit `\n` newlines).
+    pub text: String,
+    /// Linear RGBA interior fill color for this span.
+    pub fill_rgba: [f32; 4],
+    /// Optional per-span outline override (`None` inherits `base_style.outline_rgba`).
+    pub outline_rgba: Option<[f32; 4]>,
+    /// Relative scale multiplier on top of `base_style.font_size_px` (`1.0` = base size).
+    pub scale: f32,
+}
+
+impl RichTextSpan2d {
+    /// Creates a plain rich-text span at `scale = 1.0` with custom `fill_rgba`.
+    #[must_use]
+    pub fn new(text: impl Into<String>, fill_rgba: [f32; 4]) -> Self {
+        Self {
+            text: text.into(),
+            fill_rgba,
+            outline_rgba: None,
+            scale: 1.0,
+        }
+    }
+
+    /// Sets a relative scale factor (e.g. `1.25` for emphasis numbers or headings).
+    #[must_use]
+    pub const fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Overrides the outline RGBA color for this span.
+    #[must_use]
+    pub const fn with_outline(mut self, outline_rgba: [f32; 4]) -> Self {
+        self.outline_rgba = Some(outline_rgba);
+        self
+    }
 }
 
 /// Bakes a set of characters from a parsed [`TtfFont2d`] into a sharp-corner MSDF atlas ([`MsdfFont2d`]).
@@ -1740,6 +2015,26 @@ pub fn bake_ttf_msdf_atlas(
     let line_height_em =
         (f32::from(font.ascender) - f32::from(font.descender) + f32::from(font.line_gap)) / upem_f;
 
+    let mut kerning_em = BTreeMap::new();
+    if font.kern_pair_count() > 0 {
+        for &left in &unique {
+            let l_gid = font.glyph_id(left);
+            if l_gid == 0 {
+                continue;
+            }
+            for &right in &unique {
+                let r_gid = font.glyph_id(right);
+                if r_gid == 0 {
+                    continue;
+                }
+                let k = font.kerning_units(l_gid, r_gid);
+                if k != 0 {
+                    kerning_em.insert((left, right), f32::from(k) / upem_f);
+                }
+            }
+        }
+    }
+
     Ok(MsdfFont2d {
         atlas_width: atlas_w,
         atlas_height: atlas_h,
@@ -1748,6 +2043,7 @@ pub fn bake_ttf_msdf_atlas(
         descender_em,
         line_height_em: line_height_em.max(1.0),
         glyphs,
+        kerning_em,
     })
 }
 
@@ -1768,8 +2064,39 @@ impl MsdfFont2d {
         )
     }
 
-    /// Emits proportionally laid-out GPU [`SdfGlyphQuad2d`] instances for `text` rendered via
-    /// [`Renderer2d::render_scene_2d`], preserving razor-sharp TrueType corners at any scale.
+    /// Looks up the horizontal kerning offset in `em` units between `left` and `right` (`0.0` if none).
+    #[must_use]
+    pub fn kerning_em(&self, left: char, right: char) -> f32 {
+        self.kerning_em.get(&(left, right)).copied().unwrap_or(0.0)
+    }
+
+    /// Measures exact kerning-aware `[max_line_width_px, total_height_px]` of single- or multi-line `text`.
+    #[must_use]
+    pub fn measure_text(&self, text: &str, font_size_px: f32, extra_line_spacing_px: f32) -> [f32; 2] {
+        let size = font_size_px.max(4.0);
+        let line_h = self.line_height_em * size + extra_line_spacing_px;
+        let mut max_w = 0.0_f32;
+        let mut line_count = 0u32;
+        for line in text.split('\n') {
+            line_count = line_count.saturating_add(1);
+            let mut w = 0.0_f32;
+            let mut prev: Option<char> = None;
+            for ch in line.chars() {
+                if let Some(p) = prev {
+                    w += self.kerning_em(p, ch) * size;
+                }
+                w += self.glyphs.get(&ch).map_or(0.5 * size, |m| m.advance_em * size);
+                prev = Some(ch);
+            }
+            max_w = max_w.max(w);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let total_h = (line_count as f32) * line_h;
+        [max_w, total_h]
+    }
+
+    /// Emits proportionally laid-out, pair-kerned GPU [`SdfGlyphQuad2d`] instances for `text`
+    /// rendered via [`Renderer2d::render_scene_2d`], preserving razor-sharp TrueType corners at any scale.
     pub fn emit_text(
         &self,
         handle: SdfFontHandle2d,
@@ -1785,14 +2112,18 @@ impl MsdfFont2d {
         let mut emitted = 0u32;
 
         for (line_idx, line) in text.split('\n').enumerate() {
-            let line_w: f32 = line
-                .chars()
-                .map(|c| {
-                    self.glyphs
-                        .get(&c)
-                        .map_or(0.5 * size, |m| m.advance_em * size)
-                })
-                .sum();
+            let mut line_w = 0.0_f32;
+            let mut prev_m: Option<char> = None;
+            for c in line.chars() {
+                if let Some(p) = prev_m {
+                    line_w += self.kerning_em(p, c) * size;
+                }
+                line_w += self
+                    .glyphs
+                    .get(&c)
+                    .map_or(0.5 * size, |m| m.advance_em * size);
+                prev_m = Some(c);
+            }
             let start_x = match style.align {
                 TextAlign2d::Left => origin_px[0],
                 TextAlign2d::Center => origin_px[0] - line_w * 0.5,
@@ -1801,8 +2132,13 @@ impl MsdfFont2d {
             #[allow(clippy::cast_precision_loss)]
             let baseline_y = baseline_y0 + (line_idx as f32) * line_h;
             let mut pen_x = start_x;
+            let mut prev_ch: Option<char> = None;
 
             for ch in line.chars() {
+                if let Some(p) = prev_ch {
+                    pen_x += self.kerning_em(p, ch) * size;
+                }
+                prev_ch = Some(ch);
                 let Some(m) = self.glyphs.get(&ch) else {
                     pen_x += 0.5 * size;
                     continue;
@@ -1838,6 +2174,254 @@ impl MsdfFont2d {
             }
         }
         emitted
+    }
+
+    /// Word-wraps `text` cleanly inside `max_width_px` with TrueType pair kerning, alignment, and
+    /// optional hardware scissor `clip_rect_px`, returning `(emitted_glyphs, [max_line_w, total_h])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_text_wrapped(
+        &self,
+        handle: SdfFontHandle2d,
+        text: &str,
+        origin_px: [f32; 2],
+        max_width_px: f32,
+        style: &SdfTextStyle2d,
+        clip_rect_px: Option<[u32; 4]>,
+        stable_id_base: u64,
+        out: &mut Vec<SdfGlyphQuad2d>,
+    ) -> (u32, [f32; 2]) {
+        let single = [RichTextSpan2d::new(text, style.fill_rgba)];
+        self.emit_rich_text_wrapped(
+            handle,
+            &single,
+            origin_px,
+            max_width_px,
+            style,
+            clip_rect_px,
+            stable_id_base,
+            out,
+        )
+    }
+
+    /// Word-wraps and lays out multi-color, multi-scale [`RichTextSpan2d`] runs inside
+    /// `max_width_px` with pair kerning across span boundaries, baseline alignment, `Left`/`Center`/
+    /// `Right` alignment, and optional hardware scissor `clip_rect_px`.
+    ///
+    /// Returns `(emitted_glyphs, [max_line_width_px, total_height_px])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_rich_text_wrapped(
+        &self,
+        handle: SdfFontHandle2d,
+        spans: &[RichTextSpan2d],
+        origin_px: [f32; 2],
+        max_width_px: f32,
+        base_style: &SdfTextStyle2d,
+        clip_rect_px: Option<[u32; 4]>,
+        stable_id_base: u64,
+        out: &mut Vec<SdfGlyphQuad2d>,
+    ) -> (u32, [f32; 2]) {
+        #[derive(Clone, Copy)]
+        struct StyledChar {
+            ch: char,
+            fill_rgba: [f32; 4],
+            outline_rgba: [f32; 4],
+            size_px: f32,
+        }
+
+        let base_size = base_style.font_size_px.max(4.0);
+        let wrap_w = if max_width_px.is_finite() && max_width_px > 0.0 {
+            max_width_px
+        } else {
+            f32::INFINITY
+        };
+
+        // Tokenize into newline breaks, space runs, and indivisible word runs while preserving per-char styling.
+        enum Token {
+            Newline,
+            Space(StyledChar),
+            Word(Vec<StyledChar>),
+        }
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut cur_word: Vec<StyledChar> = Vec::new();
+
+        for span in spans {
+            let scale = if span.scale.is_finite() {
+                span.scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let sc_size = (base_size * scale).max(4.0);
+            let outline = span.outline_rgba.unwrap_or(base_style.outline_rgba);
+            for ch in span.text.chars() {
+                if ch == '\n' {
+                    if !cur_word.is_empty() {
+                        tokens.push(Token::Word(std::mem::take(&mut cur_word)));
+                    }
+                    tokens.push(Token::Newline);
+                } else if ch == ' ' {
+                    if !cur_word.is_empty() {
+                        tokens.push(Token::Word(std::mem::take(&mut cur_word)));
+                    }
+                    tokens.push(Token::Space(StyledChar {
+                        ch: ' ',
+                        fill_rgba: span.fill_rgba,
+                        outline_rgba: outline,
+                        size_px: sc_size,
+                    }));
+                } else {
+                    cur_word.push(StyledChar {
+                        ch,
+                        fill_rgba: span.fill_rgba,
+                        outline_rgba: outline,
+                        size_px: sc_size,
+                    });
+                }
+            }
+        }
+        if !cur_word.is_empty() {
+            tokens.push(Token::Word(cur_word));
+        }
+
+        let char_adv = |prev: Option<char>, sc: StyledChar| -> f32 {
+            let k = prev.map_or(0.0, |p| self.kerning_em(p, sc.ch) * sc.size_px);
+            let adv = self
+                .glyphs
+                .get(&sc.ch)
+                .map_or(0.5 * sc.size_px, |m| m.advance_em * sc.size_px);
+            k + adv
+        };
+
+        // Greedy word wrap into visual lines.
+        let mut lines: Vec<Vec<StyledChar>> = vec![Vec::new()];
+        let mut cur_line_w = 0.0_f32;
+        let mut pending_space: Option<StyledChar> = None;
+
+        for tok in tokens {
+            match tok {
+                Token::Newline => {
+                    pending_space = None;
+                    lines.push(Vec::new());
+                    cur_line_w = 0.0;
+                }
+                Token::Space(sp) => {
+                    if !lines.last().is_none_or(Vec::is_empty) {
+                        pending_space = Some(sp);
+                    }
+                }
+                Token::Word(word) => {
+                    let prev_line_ch = lines.last().and_then(|l| l.last()).map(|c| c.ch);
+                    let space_w = pending_space.map_or(0.0, |sp| char_adv(prev_line_ch, sp));
+                    let mut word_w = 0.0_f32;
+                    let mut w_prev = pending_space.map(|sp| sp.ch).or(prev_line_ch);
+                    for &sc in &word {
+                        word_w += char_adv(w_prev, sc);
+                        w_prev = Some(sc.ch);
+                    }
+
+                    let line_non_empty = !lines.last().is_none_or(Vec::is_empty);
+                    if line_non_empty && cur_line_w + space_w + word_w > wrap_w {
+                        lines.push(Vec::new());
+                        cur_line_w = 0.0;
+                        pending_space = None;
+                    } else if let Some(sp) = pending_space.take() {
+                        let p = lines.last().and_then(|l| l.last()).map(|c| c.ch);
+                        cur_line_w += char_adv(p, sp);
+                        if let Some(line) = lines.last_mut() {
+                            line.push(sp);
+                        }
+                    }
+
+                    // Push word characters, splitting mid-word only if a single word itself exceeds wrap_w.
+                    for sc in word {
+                        let p = lines.last().and_then(|l| l.last()).map(|c| c.ch);
+                        let step = char_adv(p, sc);
+                        if !lines.last().is_none_or(Vec::is_empty) && cur_line_w + step > wrap_w {
+                            lines.push(Vec::new());
+                            cur_line_w = 0.0;
+                            let fresh_step = char_adv(None, sc);
+                            cur_line_w += fresh_step;
+                        } else {
+                            cur_line_w += step;
+                        }
+                        if let Some(line) = lines.last_mut() {
+                            line.push(sc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit quads line-by-line with alignment, cross-span kerning, and baseline alignment.
+        let mut emitted = 0u32;
+        let mut max_measured_w = 0.0_f32;
+        let mut cursor_y = origin_px[1];
+
+        for line in &lines {
+            let max_size_in_line = line
+                .iter()
+                .map(|c| c.size_px)
+                .fold(base_size, f32::max);
+            let line_h = self.line_height_em * max_size_in_line + base_style.extra_line_spacing_px;
+            let baseline_y = cursor_y + self.ascender_em * max_size_in_line;
+
+            let mut line_w = 0.0_f32;
+            let mut prev_m: Option<char> = None;
+            for &sc in line {
+                line_w += char_adv(prev_m, sc);
+                prev_m = Some(sc.ch);
+            }
+            max_measured_w = max_measured_w.max(line_w);
+
+            let start_x = match base_style.align {
+                TextAlign2d::Left => origin_px[0],
+                TextAlign2d::Center => origin_px[0] - line_w * 0.5,
+                TextAlign2d::Right => origin_px[0] - line_w,
+            };
+
+            let mut pen_x = start_x;
+            let mut prev_ch: Option<char> = None;
+            for &sc in line {
+                if let Some(p) = prev_ch {
+                    pen_x += self.kerning_em(p, sc.ch) * sc.size_px;
+                }
+                prev_ch = Some(sc.ch);
+                let Some(m) = self.glyphs.get(&sc.ch) else {
+                    pen_x += 0.5 * sc.size_px;
+                    continue;
+                };
+                if m.plane_width_em > 0.0 && m.plane_height_em > 0.0 {
+                    let qw = m.plane_width_em * sc.size_px;
+                    let qh = m.plane_height_em * sc.size_px;
+                    let qx = pen_x + m.plane_left_em * sc.size_px;
+                    let qy = baseline_y + m.plane_top_em * sc.size_px;
+                    let uv_w = m.uv_rect[2] - m.uv_rect[0];
+                    let uv_h = m.uv_rect[3] - m.uv_rect[1];
+                    let sh_u = (base_style.shadow_offset_px[0] / qw.max(1.0)) * uv_w;
+                    let sh_v = (base_style.shadow_offset_px[1] / qh.max(1.0)) * uv_h;
+                    out.push(SdfGlyphQuad2d {
+                        font: handle,
+                        pos_px: [qx, qy],
+                        size_px: [qw, qh],
+                        uv_rect: m.uv_rect,
+                        fill_rgba: sc.fill_rgba,
+                        outline_rgba: sc.outline_rgba,
+                        shadow_rgba: base_style.shadow_rgba,
+                        outline_width_sdf: base_style.outline_width_sdf,
+                        shadow_offset_uv: [sh_u, sh_v],
+                        softness: base_style.softness,
+                        layer: base_style.layer,
+                        sort_y: base_style.sort_y,
+                        clip_rect_px,
+                        stable_id: stable_id_base.saturating_add(u64::from(emitted)),
+                    });
+                    emitted = emitted.saturating_add(1);
+                }
+                pen_x += m.advance_em * sc.size_px;
+            }
+            cursor_y += line_h;
+        }
+
+        (emitted, [max_measured_w, cursor_y - origin_px[1]])
     }
 }
 
@@ -2004,5 +2588,80 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn ttf_kern_format0_roundtrip_word_wrap_and_rich_text_spans_work_deterministically() {
+        let glyphs = sample_ttf_glyphs();
+        let kern_pairs = [
+            TtfKernPairInput2d {
+                left: 'L',
+                right: 'O',
+                value_units: -220,
+            },
+            TtfKernPairInput2d {
+                left: 'O',
+                right: 'L',
+                value_units: 80,
+            },
+        ];
+        let ttf_no_kern = encode_minimal_ttf(1000, 800, -200, &glyphs);
+        let ttf_kern = encode_minimal_ttf_with_kerning(1000, 800, -200, &glyphs, &kern_pairs);
+
+        let font_plain = parse_ttf(&ttf_no_kern).expect("parse plain ttf");
+        let font_kern = parse_ttf(&ttf_kern).expect("parse kerned ttf");
+        assert_eq!(font_plain.kern_pair_count(), 0);
+        assert_eq!(font_kern.kern_pair_count(), 2);
+        assert_eq!(font_kern.kerning_chars_units('L', 'O'), -220);
+        assert_eq!(font_kern.kerning_chars_units('O', 'L'), 80);
+        assert_eq!(font_kern.kerning_chars_units('L', 'L'), 0);
+
+        let cfg = MsdfBakeConfig2d {
+            cell_dim: 24,
+            ..MsdfBakeConfig2d::default()
+        };
+        let msdf_plain = bake_ttf_msdf_atlas(&font_plain, &[' ', 'L', 'O'], &cfg).unwrap();
+        let msdf_kern = bake_ttf_msdf_atlas(&font_kern, &[' ', 'L', 'O'], &cfg).unwrap();
+        assert!((msdf_kern.kerning_em('L', 'O') - (-0.22)).abs() < 1e-5);
+        assert!((msdf_kern.kerning_em('O', 'L') - 0.08).abs() < 1e-5);
+
+        let [w_plain, _] = msdf_plain.measure_text("LO", 20.0, 0.0);
+        let [w_kern, _] = msdf_kern.measure_text("LO", 20.0, 0.0);
+        assert!(
+            ((w_plain - w_kern) - 4.4).abs() < 0.05,
+            "negative -220 UPM kern at 20px must tighten 'LO' by 4.4 px: plain={w_plain} kern={w_kern}"
+        );
+
+        // Word-wrapping splits "LO LO LO" into multiple lines when max_width_px is narrow,
+        // and RichTextSpan2d preserves per-span colors, scales, cross-span kerning, and clip_rect_px!
+        let dummy_handle = SdfFontHandle2d(0);
+        let style = SdfTextStyle2d {
+            font_size_px: 16.0,
+            ..SdfTextStyle2d::default()
+        };
+        let spans = [
+            RichTextSpan2d::new("L", [1.0, 1.0, 1.0, 1.0]),
+            RichTextSpan2d::new("O ", [1.0, 0.85, 0.15, 1.0]).with_scale(1.25),
+            RichTextSpan2d::new("LO", [0.2, 0.9, 1.0, 1.0]),
+        ];
+        let mut quads = Vec::new();
+        let clip = Some([4u32, 4, 80, 60]);
+        let (count, dims) = msdf_kern.emit_rich_text_wrapped(
+            dummy_handle,
+            &spans,
+            [10.0, 10.0],
+            34.0,
+            &style,
+            clip,
+            0,
+            &mut quads,
+        );
+        assert_eq!(count, 4);
+        assert!(dims[1] > msdf_kern.line_height_em * 16.0 * 1.5, "must wrap onto 2 lines: {dims:?}");
+        assert!(quads.iter().all(|q| q.clip_rect_px == clip));
+        assert!(quads[2].pos_px[1] > quads[0].pos_px[1] + 10.0, "second word must drop to line 2");
+        assert_eq!(quads[0].fill_rgba, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(quads[1].fill_rgba, [1.0, 0.85, 0.15, 1.0]);
+        assert_eq!(quads[2].fill_rgba, [0.2, 0.9, 1.0, 1.0]);
     }
 }
