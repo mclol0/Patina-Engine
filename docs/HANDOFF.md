@@ -9,6 +9,7 @@
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
 
 - **HEAD:** see `git log -1`. This batch sits on `0d78d16`.
+- **Disk (`df -h /`), QUIC refused-resume push (`3e40b13`):** 68% used before and after; `tools/cleanup_build_junk.py` ran after the push.
 - **Disk (`df -h /`), Studio audit pushes (`840e93c`..`a5db041`):** 69% used before each push; at the end of the batch `tools/cleanup_build_junk.py` reclaimed 5.7 GiB (target 14 GiB → 8.5 GiB), 68% (285G free) after.
 - **Disk (`df -h /`), listen server push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasip1 test binary checked under wasmtime first).
 - **Disk (`df -h /`), WebSocket shedding push:** 68% used before and after; `tools/cleanup_build_junk.py` ran (wasm intermediates kept until the browser check passed, then pruned).
