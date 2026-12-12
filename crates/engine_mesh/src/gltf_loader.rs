@@ -4005,7 +4005,7 @@ mod tests {
             assert!(matches!(cycle_err, GltfError::NodeCycle(_)));
         };
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             std::thread::Builder::new()
                 .name("gltf-1mib-stack-proof".into())
@@ -4015,7 +4015,7 @@ mod tests {
                 .join()
                 .expect("1 MiB stack thread panicked or overflowed");
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         {
             check_all();
         }

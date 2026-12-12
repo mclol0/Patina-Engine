@@ -724,6 +724,8 @@ fn build_fixture_bytes(case_name: &str) -> Vec<u8> {
 
 /// Returns `(current_rss_or_wasm_bytes, high_water_mark_bytes)` without `unsafe`.
 fn current_memory_footprint_bytes() -> Option<(usize, usize)> {
+    // These three gates stay on `target_arch`: `core::arch::wasm32::memory_size` exists only on
+    // wasm32 (wasm64 has its own `core::arch::wasm64`), and the other two are its complement.
     #[cfg(target_arch = "wasm32")]
     {
         let bytes = core::arch::wasm32::memory_size::<0>().saturating_mul(65_536);
@@ -947,7 +949,7 @@ fn out_of_process_hostile_and_max_budget_glb_memory_gate() {
         return;
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         let exe = std::env::current_exe().expect("resolve current_exe for child runner");
         let work_dir =
@@ -1016,7 +1018,7 @@ fn out_of_process_hostile_and_max_budget_glb_memory_gate() {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         // Standalone `cargo test --target wasm32-wasip1 -p engine_mesh` mode (compatible with CI
         // `wasmtime` with zero filesystem preopens; fresh-instance out-of-process WASI measurement

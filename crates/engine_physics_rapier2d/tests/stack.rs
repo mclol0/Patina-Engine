@@ -63,7 +63,7 @@ fn seeded_stacking_bridge_replay() {
     let keys: Vec<_> = sim.ids().map(str::to_owned).collect();
     let mut bridge_contact = false;
     let mut peak = 0;
-    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     let mut solve_ns = Vec::with_capacity(6000);
     for tick in 0..6000 {
         // Exercise both the wrapped 2D joints and a moving infinite-mass character proxy.
@@ -74,10 +74,10 @@ fn seeded_stacking_bridge_replay() {
         if tick % 300 == 0 {
             sim.apply_impulse("crate-2", [6., -9.]).unwrap();
         }
-        #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         let start = std::time::Instant::now();
         sim.step();
-        #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         solve_ns.push(start.elapsed().as_nanos());
         peak = peak.max(sim.contacts().len());
         bridge_contact |= sim.contacts().iter().any(|p| {
@@ -108,7 +108,7 @@ fn seeded_stacking_bridge_replay() {
             }
         }
     }
-    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     {
         let avg = |ns: &[u128]| ns.iter().sum::<u128>() as f64 / ns.len() as f64 / 1000.;
         let active_avg = avg(&solve_ns[..600]);

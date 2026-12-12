@@ -4,7 +4,7 @@
 //!
 //! Ignored by default because CI may have no GPU. Run with:
 //! `ENGINE_GPU_TESTS=1 cargo test -p engine_ui --test gpu_ui`
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Color, Resources, ScalingMode, ViewportConfig};

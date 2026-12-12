@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Desktop-only Steam & Steam Deck runtime integration (`#[cfg(not(target_arch = "wasm32"))]`).
+//! Desktop-only Steam & Steam Deck runtime integration (`#[cfg(not(target_family = "wasm"))]`).
 //!
 //! Kept in its own optional crate behind `--features steam` so web builds and non-Steam
 //! desktop builds have zero Steam runtime coupling, and CI compiles cleanly without
@@ -25,18 +25,18 @@ pub struct SteamRuntime {
 impl SteamRuntime {
     /// Probes desktop environment variables (`SteamDeck`, `SteamAppId`) and initializes runtime state.
     pub fn init(app_id: u32) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         let is_steam_deck = std::env::var("SteamDeck")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         let is_steam_deck = false;
 
         Self {
             app_id,
             is_steam_deck,
-            initialized: cfg!(not(target_arch = "wasm32")),
+            initialized: cfg!(not(target_family = "wasm")),
         }
     }
 }

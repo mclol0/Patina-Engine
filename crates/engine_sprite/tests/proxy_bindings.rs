@@ -1,7 +1,7 @@
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::Transform;
 use engine_render::Sprite;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use engine_render::lighting::LightProxy;
 use engine_sprite::ProxySidecarAsset;
 use serde_json::{Value, json};
@@ -44,7 +44,7 @@ fn whole_sidecar_validation_and_density_registration() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 mod desktop {
     use super::*;
     use engine_assets::{AssetLoadState, AssetManifest, AssetPlugin};

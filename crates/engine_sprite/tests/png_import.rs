@@ -1,7 +1,7 @@
 #![cfg(all(
     feature = "sprite-import",
     feature = "scene",
-    not(target_arch = "wasm32")
+    not(target_family = "wasm")
 ))]
 use engine_assets::{AssetServer, ImageAsset};
 use engine_core::{Resources, World};

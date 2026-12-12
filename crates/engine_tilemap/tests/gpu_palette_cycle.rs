@@ -1,5 +1,5 @@
 //! GPU readback test for tile-layer palette row cycling (`T-135` M4).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use std::sync::Arc;
 

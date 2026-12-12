@@ -29,9 +29,9 @@ const OUT_W: usize = 1440;
 const OUT_H: usize = 840;
 // Faster 2x2 SSAA on native for publication-grade contact sheet; 1x on WASI debug builds so
 // interpreted/JIT WASI tests stay sub-second while exercising identical projection/winding/PNG paths.
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 const SSAA: usize = 1;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 const SSAA: usize = 2;
 
 const HI_W: usize = OUT_W * SSAA;
@@ -1347,7 +1347,7 @@ fn m1_cpu_dual_projection_primitives_and_glb_render_proof() {
     assert_eq!(frame_info.buffer_size(), OUT_W * OUT_H * 4);
 
     // Export contact-sheet PNG when M1_EXPORT_PNG is set or `/tmp` is writable on native.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         let out_path = std::env::var("M1_EXPORT_PNG")
             .unwrap_or_else(|_| "/tmp/patina_m1_dual_projection_proof.png".to_owned());
